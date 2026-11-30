@@ -1,0 +1,72 @@
+# title: Sync through a folder, two windows: the first computer puts the vault in a folder, the second opens it, a change goes each way
+@actor A
+@actor B seed=none later
+file $TMP/synced/readme.txt A folder that a sync service would keep in step.
+A: key cmd+comma
+A: wait 2
+A: click 1029 268
+A: wait 1
+A: tap "Choose folder"
+A: wait 2
+A: shot a-folder-sheet
+A: tap "Folder" field in=300,150,900,600
+A: type $TMP/synced
+A: shot a-folder-typed
+A: tap "Sync here"
+A: wait 3
+A: pass
+A: wait 6
+A: shot a-folder-sync-on
+A: ls $TMP/synced
+B: start
+B: tap "Use a vault from another computer"
+B: wait 2
+B: shot b-synced-folder
+B: tap "Choose another file"
+B: wait 2
+B: shot b-choose-file
+B: tap "Full path" field optional
+B: type $TMP/synced/Personal.apassy
+B: wait 1
+B: shot b-path-typed
+B: tap "Existing vault passphrase" field optional
+B: type $PASS
+B: shot b-passphrase-typed
+B: tap "Use this vault" optional
+B: wait 10
+B: shot b-vault-open
+B: expect "Stripe live"
+# A change on the first computer reaches the second.
+A: key cmd+1
+A: wait 1
+A: key cmd+n
+A: wait 1
+A: tap "Add Login"
+A: wait 1
+A: type From First Computer
+A: tap "Username" field
+A: type alex@example.com
+A: tap "Password" field
+A: type synthetic-Passw0rd-5
+A: tap "Add"
+A: wait 3
+A: shot a-added-login
+B: await "From First Computer" timeout=150
+B: shot b-sees-change
+B: key cmd+n
+B: wait 1
+B: tap "Add Login"
+B: wait 1
+B: type From Second Computer
+B: tap "Username" field
+B: type alex@example.com
+B: tap "Password" field
+B: type synthetic-Passw0rd-6
+B: tap "Add"
+B: wait 3
+B: shot b-added-login
+A: await "From Second Computer" timeout=150
+A: shot a-sees-change
+A: key cmd+comma
+A: wait 2
+A: shot a-settings-vault-end

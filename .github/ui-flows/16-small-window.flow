@@ -1,0 +1,29 @@
+# title: Answer a request in the small window that stays on top, without the main window
+@actor A
+ask
+wait 6
+side small-window
+shot main-with-banner
+# "Allow" in the small window: a click of the X server (the window is right of the main one).
+xclick 1230 190
+wait 2
+side small-after-allow
+shot main-after-small-allow
+pass
+wait 5
+side small-after-check
+shot main-after-check
+key cmd+3
+wait 1
+shot decisions-after
+# A second request: deny it in the small window with a comment.
+ask
+wait 6
+side small-second
+xclick 1430 190
+xtype Not now
+side small-comment-typed
+xclick 1304 190
+wait 3
+side small-after-dismiss
+shot main-after-dismiss

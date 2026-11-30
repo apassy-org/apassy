@@ -55,13 +55,22 @@ Steps of the driver:
 | `tap "TEXT" [options]` | click the text. `#2`: the second match from the top; `last`; `optional`; `in=x0,y0,x1,y1`: only in this part of the window; `row="OTHER"`: on the line of this other text; `field`: the control of the form row with this label; `rightN`, `+DX,DY`: move the click; `move`: only the pointer |
 | `expect "TEXT"`, `absent "TEXT"` | a check of the screen, counted in the summary |
 | `await "TEXT" [timeout=S]` | wait until the text shows |
+| `when "TEXT" STEP`, `unless "TEXT" STEP` | the step only when the text is (is not) on the screen |
+| `pass [PASSPHRASE]` | answer the owner check when it shows: the passphrase, then Return |
 | `clip NAME` | keep the text that the window copied, as `$NAME` |
+| `print NAME`, `ls PATH` | the value of a variable, or the names in a folder, in the log |
 | `read NAME REGEX` | keep the first match of REGEX in the text of the screen |
 | `file PATH TEXT` | write a synthetic file (`$TMP` is the scratch folder of the flow) |
-| `xclick X Y` | a click of the X server at a place of the screen, for a window but the main one |
+| `xclick X Y`, `xtype TEXT`, `xkey NAME` | a click or keys of the X server, for the other window of the app (the tour reaches only the main one) |
 | `start`, `stop` | open or close the window of an actor |
 | `sleep S`, `note TEXT` | wait without the window; a line for the log |
 
 `$PASS` is the passphrase of the seeded vault of the tour.
 
 To run only some flows, put their names (without `.flow`) in `only.txt`, one per line.
+
+Several jobs at a time: a refs file with up to four lines runs one job for each. With a
+file `shards/LABEL.txt`, the job with that label runs only the flows named there, so
+four labels of the same commit share the flows:
+
+    printf '%s\n' '@parts flows' "flows-a $sha" "flows-b $sha" "flows-c $sha" "flows-d $sha" > .github/ui-screenshots-refs.txt

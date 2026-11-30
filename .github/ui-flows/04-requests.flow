@@ -1,4 +1,4 @@
-# title: An agent asks: the signal, allow once, a second request denied with a comment, then History, Overview, Logs, Agents
+# title: An agent asks: the signal, allow once, a second request denied with a comment, History, Overview, Logs, Agents, and a request while the vault is locked
 @actor A
 ask
 wait 5
@@ -10,22 +10,25 @@ shot question
 tap "Allow" in=516,680,1180,740
 wait 2
 shot allow-check
-type $PASS
-key enter
+pass
 wait 5
 shot after-allow
 ask
 wait 5
 key cmd+3
 wait 1
+tap "Stripe live" in=224,130,510,190
+wait 1
 shot second-question
 tap "Comment" in=516,680,1180,740
 wait 1
-shot comment-field
 type Not today. Ask me tomorrow.
+shot comment-typed
 tap "Dismiss" in=516,680,1180,740
 wait 3
 shot after-dismiss
+pass
+wait 3
 tap "Asked You"
 wait 1
 shot history-asked-you
@@ -40,12 +43,28 @@ shot history-entry-details
 key cmd+2
 wait 2
 shot overview
+scroll 700 500 -3000
+wait 1
+shot overview-bottom
 key cmd+5
 wait 2
 shot logs
 key cmd+4
 wait 2
 shot agents
-click 491 16
+tap "Claude Code" in=224,290,700,340
 wait 2
-shot connect-an-agent
+shot agent-detail
+# The vault locks; then the agent asks.
+key cmd+l
+wait 2
+ask
+wait 6
+shot locked-while-agent-asks
+side locked-other-windows
+type $PASS
+key enter
+wait 5
+key cmd+3
+wait 1
+shot decisions-after-unlock

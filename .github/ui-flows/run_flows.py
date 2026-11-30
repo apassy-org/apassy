@@ -38,6 +38,7 @@ PASS = "screenshots-demo-passphrase"  # the passphrase of the seeded vault of th
 WIDTH, HEIGHT = 1180, 740  # the window of the tour; its unlock click needs this size
 SIDE = 600  # the screen right of the main window, where the other windows of the app wait
 FIELD_LABEL_WIDTH = 148  # a form row: the label column (kit.rs), then the control
+OWNER_CHECK = "Confirm that it is you"  # the title of the owner check (owner_check_view.rs)
 TOUR_STEPS = {
     "click", "type", "paste", "key", "scroll", "wait", "size", "ask", "scene", "paste-code",
     "connect-phone", "access", "embed", "minimize", "restore", "brain-host",
@@ -310,6 +311,7 @@ class Actor:
         self.steps_sent = 0
         self.live = None
         self.main = None
+        self.others = []
 
     # -- start and stop
 
@@ -425,10 +427,11 @@ class Actor:
         """Every other window of the app (the small question window) right of the main one,
         outside the part of the screen that a capture of the main window takes."""
         if not self.proc or self.proc.poll() is not None:
-            return
+            return False
         ids = subprocess.run(["xdotool", "search", "--onlyvisible", "--pid", str(self.proc.pid)],
                              env=self.xenv(), capture_output=True, text=True).stdout.split()
-        down = 0
+        down, moved = 0, False
+        self.others = []
         for wid in ids:
             if wid == self.main:
                 continue
@@ -437,10 +440,13 @@ class Actor:
             size = dict(part.split("=") for part in geo.split() if "=" in part)
             if int(size.get("WIDTH", 0)) * int(size.get("HEIGHT", 0)) < 400:
                 continue  # a helper window of the toolkit
+            self.others.append(wid)
             if int(size.get("X", 0)) != WIDTH + 20 or int(size.get("Y", -1)) != down:
                 subprocess.run(["xdotool", "windowmove", wid, str(WIDTH + 20), str(down)],
                                env=self.xenv(), capture_output=True)
+                moved = True
             down += int(size.get("HEIGHT", 0)) + 10
+        return moved
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -480,10 +486,28 @@ class Actor:
             time.sleep(0.35)
 
     def capture(self, path: Path, side=False):
-        self.tidy()
+        if self.tidy():
+            # The main window draws again the part that the other window covered.
+            time.sleep(0.8)
         crop = f"{SIDE}x{HEIGHT}+{WIDTH}+0" if side else f"{WIDTH}x{HEIGHT}+0+0"
         subprocess.run(["import", "-window", "root", "-crop", crop, "+repage", str(path)],
                        env=self.xenv(), check=True, capture_output=True)
+
+    def xtype(self, text=None, key=None):
+        """Keys of the X server for the other window of the app (the small question
+        window): it gets the keyboard focus, then the main window gets it back."""
+        self.tidy()
+        if not self.others:
+            return False
+        subprocess.run(["xdotool", "windowfocus", self.others[0]], env=self.xenv(), capture_output=True)
+        time.sleep(0.2)
+        if text is not None:
+            subprocess.run(["xdotool", "type", "--delay", "20", text], env=self.xenv(), capture_output=True)
+        if key:
+            subprocess.run(["xdotool", "key", key], env=self.xenv(), capture_output=True)
+        time.sleep(0.4)
+        subprocess.run(["xdotool", "windowfocus", self.main], env=self.xenv(), capture_output=True)
+        return True
 
     def xclick(self, x, y):
         """A click of the X server, for a window that the tour cannot reach (any window
@@ -647,6 +671,27 @@ class Run:
             self.record(n, shown, True)
         elif verb == "note":
             self.record(n, shown, True)
+        elif verb in ("when", "unless"):
+            # when "TEXT" STEP: the step only when the text is on the screen (`unless`:
+            # only when it is not). For a dialog that comes in some states only.
+            found = re.match(r'^"([^"]*)"\s+(.+)$', rest) or re.match(r"^(\S+)\s+(.+)$", rest)
+            if not found:
+                raise Failure(f"line {n}: want {verb} \"TEXT\" STEP")
+            there = bool(find_text(self.look(actor), found.group(1)))
+            if there == (verb == "when"):
+                inner_verb, _, inner_rest = found.group(2).partition(" ")
+                self.step(n, shown, actor, inner_verb, inner_rest.strip())
+            else:
+                self.record(n, shown, True, "skipped: the text is "
+                            + ("not " if verb == "when" else "") + "on the screen")
+        elif verb == "pass":
+            # pass [PASSPHRASE]: answer the owner check when it shows (on Linux: the
+            # passphrase of the vault, then Return).
+            if find_text(self.look(actor), OWNER_CHECK):
+                actor.send([f"type {rest or PASS}", "key enter"])
+                self.record(n, shown, True, "the check was there")
+            else:
+                self.record(n, shown, True, "no check on the screen")
         elif verb == "shot":
             self.look(actor, rest or "view")
             self.record(n, shown, True)
@@ -662,6 +707,19 @@ class Run:
             x, y = (int(v) for v in rest.split()[:2])
             actor.xclick(x, y)
             self.record(n, shown, True)
+        elif verb in ("xtype", "xkey"):
+            done = actor.xtype(text=rest) if verb == "xtype" else actor.xtype(key=rest)
+            self.record(n, shown, done, "" if done else "no other window")
+        elif verb == "ls":
+            # ls PATH: the names in a folder, in the log.
+            try:
+                names = sorted(os.listdir(rest))
+            except OSError as error:
+                names = [f"({error.strerror})"]
+            self.record(n, shown, True, " ".join(names)[:300])
+        elif verb == "print":
+            # print NAME: the value of a variable in the log (synthetic values only).
+            self.record(n, shown, True, self.vars.get(rest, "(not set)")[:160])
         elif verb in ("tap", "expect", "absent", "await"):
             args = shlex.split(rest)
             text = args[0]
@@ -699,7 +757,8 @@ class Run:
                 self.record(n, shown, True, f"at {x:.0f},{y:.0f}" + (f" of {len(hits)}" if len(hits) > 1 else ""))
             elif verb == "await":
                 seconds = float(opts.get("timeout", 30))
-                end = time.time() + seconds
+                began = time.time()
+                end = began + seconds
                 hits = []
                 while time.time() < end and not hits:
                     hits = self.find(actor, text, opts, tries=1)
@@ -708,7 +767,8 @@ class Run:
                 if not hits:
                     self.misses += 1
                     self.look(actor, f"miss-line{n}")
-                self.record(n, shown, bool(hits), "" if hits else f"not there after {seconds:.0f} s")
+                self.record(n, shown, bool(hits), f"there after {time.time() - began:.0f} s" if hits
+                            else f"not there after {seconds:.0f} s")
             else:
                 hits = self.find(actor, text, opts, tries=2 if verb == "expect" else 1, every=True)
                 good = bool(hits) if verb == "expect" else not hits

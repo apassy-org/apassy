@@ -1,0 +1,133 @@
+# title: An invited family member, two real windows on one test Connect: invite link, join request, confirm, share a vault, accept, join, open
+@actor A scene=connect-owner
+@actor B seed=seed-empty connect=A later
+# The owner syncs the vault through Apassy Connect first: only a synced vault can be shared.
+A: key cmd+comma
+A: wait 2
+A: tap "Vault" in=224,50,510,90
+A: wait 3
+A: click 1029 268
+A: wait 1
+A: tap "Apassy Connect" in=700,250,1180,470
+A: wait 2
+A: tap "Turn on"
+A: wait 7
+A: tap "Connect" in=224,190,510,235
+A: wait 4
+A: shot a-connect
+A: tap "Invite"
+A: wait 2
+A: shot a-invite-sheet
+A: tap "Create Link"
+A: wait 3
+A: shot a-invite-link
+A: tap "Copy"
+A: wait 1
+A: clip INVITE
+A: tap "Done"
+A: wait 1
+# The invited person: a new vault on another computer, no account yet.
+B: start
+B: shot b-vault
+B: key cmd+comma
+B: wait 2
+B: tap "Connect" in=224,190,510,235
+B: wait 3
+B: shot b-connect-none
+B: tap "Create Account"
+B: wait 2
+B: shot b-create-account
+B: tap "Your Name" field
+B: key cmd+a
+B: type Maya
+B: tap "Create Account"
+B: wait 3
+B: pass
+B: wait 5
+B: shot b-recovery-code
+B: tap "I Saved It"
+B: wait 3
+B: shot b-account
+B: tap "Join"
+B: wait 2
+B: shot b-join-sheet
+B: paste $INVITE
+B: wait 1
+B: shot b-join-pasted
+B: tap "Join"
+B: wait 3
+B: pass
+B: wait 5
+B: shot b-request-sent
+B: when "Done" tap "Done"
+B: when "OK" tap "OK"
+# The owner sees the request and confirms the person.
+A: sleep 6
+A: shot a-request
+A: tap "Confirm"
+A: wait 3
+A: shot a-confirm-member
+A: pass
+A: wait 6
+A: shot a-member-confirmed
+B: sleep 8
+B: shot b-in-family
+# The owner shares the vault with the new member.
+A: sleep 50
+A: scroll 850 450 -3000
+A: wait 1
+A: shot a-shared-vaults
+A: tap "Share with"
+A: wait 2
+A: shot a-share-pick
+A: tap "Maya"
+A: wait 1
+A: tap "Continue"
+A: wait 3
+A: shot a-share-code
+A: tap "Copy"
+A: wait 1
+A: clip SHARE
+B: scroll 850 450 -3000
+B: wait 1
+B: shot b-shared-vaults
+B: tap "Accept Shared Vault"
+B: wait 2
+B: paste $SHARE
+B: wait 1
+B: shot b-accept-code
+B: tap "Continue"
+B: wait 6
+B: shot b-words
+A: wait 2
+A: shot a-words
+A: tap "Confirm" in=300,150,900,600
+A: wait 3
+A: pass
+A: wait 6
+A: shot a-share-done
+A: when "Done" tap "Done"
+B: when "The Words Match" tap "The Words Match"
+B: wait 3
+B: pass
+B: wait 6
+B: shot b-accepted
+B: when "Done" tap "Done"
+# The offer reaches the member with the next read of the lists (every 60 s).
+B: sleep 64
+B: scroll 850 450 -3000
+B: wait 1
+B: shot b-offer
+B: tap "Join" in=516,0,1180,740
+B: wait 3
+B: pass
+B: wait 8
+B: scroll 850 450 -3000
+B: wait 1
+B: shot b-joined
+B: click 100 704
+B: wait 1
+B: shot b-vault-menu
+A: scroll 850 450 -3000
+A: wait 1
+A: shot a-end

@@ -1,0 +1,41 @@
+# title: Import logins from a CSV export file, then find the duplicate that it made
+@actor A
+file $TMP/import/export.csv Title,Url,Username,Password,Notes\nExample Shop,https://shop.example.com,alex@example.com,synthetic-pass-0003,From a flow test\nExample Bank,https://bank.example.com,alex,synthetic-pass-0004,\nNetflix,https://www.netflix.com,family@example.com,synthetic-pass-0005,The same site as a login of the vault
+key cmd+comma
+wait 2
+tap "Import" in=1000,570,1180,612
+wait 2
+shot import-sheet
+tap "Export file" field in=300,150,900,600
+type $TMP/import/export.csv
+shot import-path
+tap "Read"
+wait 4
+shot import-preview
+tap "Import" in=300,200,900,740
+wait 3
+pass
+wait 5
+shot import-result
+when "Done" tap "Done"
+wait 1
+key cmd+1
+wait 1
+key cmd+f
+type example
+wait 1
+shot imported-in-list
+tap "Example Shop" in=216,40,515,740 optional
+wait 1
+shot imported-credential
+key cmd+comma
+wait 2
+tap "Find Duplicates"
+wait 3
+shot duplicates
+tap "Merge" optional
+wait 2
+shot duplicates-merge
+pass
+wait 4
+shot duplicates-after

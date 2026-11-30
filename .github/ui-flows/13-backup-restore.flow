@@ -1,0 +1,46 @@
+# title: Back up the vault and restore it: the file, the lock after the backup, the restored vault and its review
+@actor A
+file $TMP/backup/readme.txt A folder for the backup file.
+key cmd+comma
+wait 2
+tap "Back up now"
+wait 2
+shot backup-sheet
+tap "Backup file" field in=300,150,900,600
+type $TMP/backup/apassy.backup
+shot backup-path
+tap "Back up" in=300,300,900,600
+wait 3
+shot after-back-up-click
+pass
+wait 6
+shot after-backup
+when "Apassy is locked" type $PASS
+when "Apassy is locked" key enter
+wait 5
+shot unlocked-after-backup
+key cmd+comma
+wait 2
+tap "Restore" in=1000,455,1180,500
+wait 2
+shot restore-sheet
+tap "Backup file" field in=300,150,900,600
+type $TMP/backup/apassy.backup
+tap "Passphrase" field in=300,380,900,520
+type $PASS
+shot restore-form
+tap "Restore" in=300,440,900,600
+wait 3
+pass
+wait 6
+shot after-restore
+when "locked" type $PASS
+when "locked" key enter
+wait 6
+shot restored-vault
+tap "Stripe live" in=216,40,515,740 optional
+wait 1
+shot restored-credential
+click 100 704
+wait 1
+hover vault-menu-two-vaults

@@ -1,0 +1,43 @@
+# title: A family member accepts a shared vault (the owner acts from the test process): code, words, check, offer, join, open
+@actor A scene=connect-member
+key cmd+comma
+wait 2
+tap "Connect" in=224,190,510,235
+wait 4
+shot member-connect
+scroll 850 450 -3000
+wait 1
+shot member-connect-bottom
+scene owner-shares
+tap "Accept Shared Vault"
+wait 2
+shot accept-empty
+paste-code
+wait 1
+shot accept-code
+tap "Continue"
+wait 5
+shot words-member
+when "The Words Match" tap "The Words Match"
+wait 3
+shot accept-check
+pass
+wait 6
+shot accepted
+when "Done" tap "Done"
+scene owner-confirms
+sleep 64
+scroll 850 450 -3000
+wait 1
+shot offer-join
+tap "Join" in=516,0,1180,740
+wait 3
+shot join-check
+pass
+wait 8
+scroll 850 450 -3000
+wait 1
+shot joined
+click 100 704
+wait 1
+shot vault-menu

@@ -1,4 +1,4 @@
-# title: Settings: each section, and the sheets behind the buttons of Vault and Security
+# title: Settings: each section, the sheets behind the buttons, and what an action says when its service cannot be reached
 @actor A
 key cmd+comma
 wait 2
@@ -26,49 +26,90 @@ wait 1
 click 1029 268
 wait 1
 shot sync-picker
+tap "Apassy relay" in=900,300,1180,400
+wait 2
+shot sync-relay-sheet
+key escape
+wait 1
+tap "Open a Synced Vault"
+wait 2
+shot open-synced-vault
+key escape
+wait 1
+click 1130 180
+wait 1
+shot vault-row-menu
 key escape
 wait 1
 tap "Security" in=224,90,510,140
 wait 2
 shot security
-scroll 850 450 -3000
+tap "Every time" optional
 wait 1
-shot security-bottom
+shot how-often-menu
+key escape
+tap "Never" in=900,455,1180,495 optional
+wait 1
+shot lock-after-menu
+key escape
 tap "Devices" in=224,140,510,185
 wait 3
 shot devices
-scroll 850 450 -3000
+tap "Add an iPhone or a computer"
+wait 4
+shot add-device-sheet
+key escape
 wait 1
-shot devices-bottom
+click 1124 551
+wait 4
+shot relay-questions-toggle
+key escape
+wait 1
 tap "Connect" in=224,190,510,235
 wait 3
 shot connect-none
-tap "Create Account" optional
-wait 4
-shot connect-create-account-offline
+tap "Create Account"
+wait 2
+tap "Your Name" field
+type Alex
+shot create-account-form
+tap "Create Account"
+wait 8
+shot create-account-unreachable
+key escape
+wait 1
+tap "Recover" in=516,240,1180,300 optional
+wait 2
+shot recover-sheet
 key escape
 wait 1
 tap "Bouncer" in=224,238,510,285
 wait 2
 shot bouncer
+tap "Calibration and brain versions"
+wait 1
 scroll 850 450 -3000
 wait 1
 shot bouncer-bottom
 tap "Tools" in=224,288,510,335
 wait 2
 shot tools
-scroll 850 450 -3000
+tap "Connect" in=900,290,1180,320 optional
+wait 2
+shot tools-connect-agent
+key escape
 wait 1
-shot tools-bottom
 tap "Updates" in=224,336,510,385
 wait 2
 shot updates
-tap "Check" optional
-wait 5
-shot updates-check-offline
+tap "Show" in=1000,310,1180,345
+wait 2
+shot shortcuts
+key escape
+wait 1
 click 100 704
 wait 1
-shot vault-menu
+hover vault-menu
 tap "New vault" optional
 wait 1
 shot new-vault

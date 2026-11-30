@@ -9,6 +9,7 @@
 # Usage: run.sh SHOTS_DIR LOGS_DIR
 #   APASSY_TOUR_BIN  the tour example (cargo build --all-features --example screenshots)
 #   FLOWS_ONLY       names of flows, to run only these (also only.txt in this folder)
+#   LABEL            the label of the job: with shards/LABEL.txt, only the flows named there
 # Needs sudo without a password (a GitHub runner), Xvfb, xdotool, ImageMagick,
 # tesseract and xclip.
 set -euo pipefail
@@ -18,6 +19,11 @@ out="${1:?usage: run.sh SHOTS_DIR LOGS_DIR}"
 logs="${2:?usage: run.sh SHOTS_DIR LOGS_DIR}"
 [ -x "${APASSY_TOUR_BIN:-}" ] || { echo "APASSY_TOUR_BIN is not an executable" >&2; exit 1; }
 mkdir -p "$out" "$logs"
+# One job of several: shards/LABEL.txt names the flows of the job with this label.
+if [ -z "${FLOWS_ONLY:-}" ] && [ -f "$here/shards/${LABEL:-}.txt" ]; then
+  FLOWS_ONLY="$(grep -v '^#' "$here/shards/$LABEL.txt" | tr '\n' ' ')"
+  echo "flows of $LABEL: $FLOWS_ONLY"
+fi
 
 # Inside the namespace, as root: the loopback interface, and a pair of linked interfaces
 # with a private address, so the app finds an address of a local network as on a real

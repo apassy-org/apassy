@@ -1,4 +1,4 @@
-# title: A second computer joins the account (two windows, one test Connect): code on the first, words on both, the vault on the second
+# title: A second computer joins the account (two windows, one test Connect): code on the first, words on both, the vault on the second, a change each way
 @actor A scene=connect-owner
 @actor B seed=none connect=A later
 A: key cmd+comma
@@ -27,13 +27,11 @@ B: start
 B: shot b-welcome
 B: tap "Use a vault from another computer"
 B: wait 2
-B: shot b-other-computer
 B: tap "Apassy Connect"
 B: wait 4
 B: shot b-connect-tab
 B: tap "Add This Computer"
 B: wait 2
-B: shot b-code-empty
 B: paste $CODE
 B: wait 1
 B: shot b-code-pasted
@@ -45,19 +43,58 @@ A: shot a-words
 A: tap "Confirm"
 A: wait 2
 A: shot a-check
-A: type $PASS
-A: key enter
+A: pass
 A: wait 6
 A: shot a-device-added
+A: tap "Done"
 B: wait 4
 B: shot b-added
-B: tap "Continue" optional
+B: tap "Done"
 B: wait 5
 B: shot b-vault-list
-B: tap "Use This Vault" optional
+B: tap "Personal" in=300,250,900,700 optional
+B: wait 2
+B: shot b-vault-picked
+B: tap "Use this vault"
 B: wait 6
 B: shot b-vault-passphrase
 B: type $PASS
 B: key enter
-B: wait 8
+B: wait 10
 B: shot b-vault-open
+B: expect "Stripe live"
+# A change on the first computer reaches the second.
+A: key cmd+1
+A: wait 1
+A: key cmd+n
+A: wait 1
+A: tap "Add Login"
+A: wait 1
+A: type From First Computer
+A: tap "Username" field
+A: type alex@example.com
+A: tap "Password" field
+A: type synthetic-Passw0rd-3
+A: tap "Add"
+A: wait 3
+A: shot a-added-login
+B: await "From First Computer" timeout=150
+B: shot b-sees-change
+# And a change on the second computer reaches the first.
+B: key cmd+n
+B: wait 1
+B: tap "Add Login"
+B: wait 1
+B: type From Second Computer
+B: tap "Username" field
+B: type alex@example.com
+B: tap "Password" field
+B: type synthetic-Passw0rd-4
+B: tap "Add"
+B: wait 3
+B: shot b-added-login
+A: await "From Second Computer" timeout=150
+A: shot a-sees-change
+B: key cmd+comma
+B: wait 2
+B: shot b-settings-vault

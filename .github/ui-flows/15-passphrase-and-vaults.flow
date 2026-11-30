@@ -1,0 +1,56 @@
+# title: Change the passphrase, lock, unlock with the new one; then a second vault and the way back
+@actor A
+key cmd+comma
+wait 2
+tap "Security" in=224,90,510,140
+wait 2
+tap "Change passphrase"
+wait 2
+shot change-sheet
+type $PASS
+key tab
+type a new passphrase for the flow test
+key tab
+type a new passphrase for the flow test
+shot change-filled
+tap "Change passphrase" last
+wait 5
+shot change-result
+key escape
+wait 1
+key cmd+l
+wait 2
+type $PASS
+key enter
+wait 4
+shot old-passphrase-refused
+key cmd+a
+type a new passphrase for the flow test
+key enter
+wait 5
+shot unlocked-with-new
+# A second vault.
+click 100 704
+wait 1
+hover vault-menu
+tap "New vault"
+wait 2
+shot new-vault-form
+type Work
+key enter
+type another passphrase for work
+key enter
+type another passphrase for work
+key enter
+wait 6
+shot second-vault-open
+click 100 704
+wait 1
+hover vault-menu-two
+tap "Personal" in=0,400,400,700
+wait 3
+shot back-to-first
+when "locked" type a new passphrase for the flow test
+when "locked" key enter
+wait 5
+shot first-vault-again
