@@ -29,6 +29,18 @@ pub(crate) struct UiPrefs {
     /// The owner closed the once-only notice of the end of Wi-Fi pairing (ADR 0028
     /// stage 3, plan S2–S3 unit W1). A flag of this Mac, not of a vault.
     pub(crate) wifi_notice_seen: bool,
+    /// The order of the credential list. Newest first by default.
+    pub(crate) list_order: ListOrder,
+}
+
+/// The order of the credential list, of this device: newest added first, or by name.
+/// Folder groups keep it inside each group.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ListOrder {
+    #[default]
+    Newest,
+    Name,
 }
 
 impl UiPrefs {
@@ -119,6 +131,7 @@ mod tests {
                 open_folders: ["folder-1".to_owned()].into(),
                 feed_off: false,
                 wifi_notice_seen: false,
+                list_order: ListOrder::Newest,
             }
         );
         prefs.save(&path).expect("save");
@@ -136,6 +149,7 @@ mod tests {
             open_folders: ["folder-1".to_owned()].into(),
             feed_off: true,
             wifi_notice_seen: true,
+            list_order: ListOrder::Name,
         };
         prefs.save(&path).expect("save");
         assert_eq!(UiPrefs::load(&path), prefs);
@@ -206,6 +220,46 @@ mod tests {
         assert!(next.ui.feed_off, "off after a restart");
         next.ui.set_feed_off(false);
         assert!(!UiPrefs::load(&path).feed_off);
+    }
+
+    /// The list is newest first by default; "Name" stays after a restart, and an
+    /// unknown order in the file gives the defaults, as a broken file does.
+    #[test]
+    fn the_list_order_is_newest_first_by_default_and_kept() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = UiPrefs::path(dir.path());
+        let mut app = crate::desktop::DesktopApp::new();
+        app.ui.load_prefs(dir.path().to_path_buf());
+        assert_eq!(
+            app.ui.list_order,
+            ListOrder::Newest,
+            "newest first by default"
+        );
+        app.ui.set_list_order(ListOrder::Name);
+        assert_eq!(UiPrefs::load(&path).list_order, ListOrder::Name);
+        assert!(
+            fs::read_to_string(&path)
+                .expect("read")
+                .contains(r#""list_order": "name""#)
+        );
+        let mut next = crate::desktop::DesktopApp::new();
+        next.ui.load_prefs(dir.path().to_path_buf());
+        assert_eq!(
+            next.ui.list_order,
+            ListOrder::Name,
+            "by name after a restart"
+        );
+        next.ui.set_list_order(ListOrder::Newest);
+        assert_eq!(UiPrefs::load(&path).list_order, ListOrder::Newest);
+
+        fs::write(
+            &path,
+            br#"{"sidebar_hidden": true, "list_order": "newest"}"#,
+        )
+        .expect("write");
+        assert_eq!(UiPrefs::load(&path).list_order, ListOrder::Newest);
+        fs::write(&path, br#"{"list_order": "oldest"}"#).expect("write");
+        assert_eq!(UiPrefs::load(&path), UiPrefs::default());
     }
 
     #[test]

@@ -3788,6 +3788,9 @@ pub(crate) enum Icon {
     Gauge,
     /// Lines of text: Logs.
     Lines,
+    /// Three lines, each shorter: the sort menu of the credential list.
+    #[cfg(feature = "vault")]
+    Sort,
 }
 
 /// An icon in a rounded color tile, as in System Settings.
@@ -4034,6 +4037,12 @@ pub(crate) fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color
         Icon::Lines => {
             for y in [0.26, 0.5, 0.74] {
                 line(&[(0.14, y), (0.86, y)]);
+            }
+        }
+        #[cfg(feature = "vault")]
+        Icon::Sort => {
+            for (y, right) in [(0.26, 0.86), (0.5, 0.64), (0.74, 0.42)] {
+                line(&[(0.14, y), (right, y)]);
             }
         }
     }

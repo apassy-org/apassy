@@ -470,6 +470,27 @@ impl Vault {
         Ok(items)
     }
 
+    /// When each item was added: its first event, as [`ItemTimes::added`]. An item
+    /// without an event is not in the map. One read of `item_event`, for the order of
+    /// the credential list.
+    pub fn added_times(&self) -> VaultResult<BTreeMap<u64, u64>> {
+        let conn = self.conn_ref()?;
+        let mut stmt = conn
+            .prepare("SELECT item_id, MIN(at) FROM item_event GROUP BY item_id")
+            .map_err(|_| err(VaultErrorKind::Storage))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(|_| err(VaultErrorKind::Storage))?;
+        let mut times = BTreeMap::new();
+        for row in rows {
+            let (item, at) = row.map_err(|_| err(VaultErrorKind::Storage))?;
+            if let Ok(at) = u64::try_from(at) {
+                times.insert(to_public_id(item)?, at);
+            }
+        }
+        Ok(times)
+    }
+
     /// When each item was added, last changed, and last used, for sorting.
     pub fn item_times(&self) -> VaultResult<BTreeMap<u64, ItemTimes>> {
         let conn = self.conn_ref()?;

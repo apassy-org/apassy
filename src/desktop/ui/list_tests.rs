@@ -57,6 +57,10 @@ struct Window {
     ctx: egui::Context,
     text: String,
     placed: Vec<(String, Pos2)>,
+    /// The AccessKit names of the controls and their centers, with [`Window::accessible`].
+    named: Vec<(String, Pos2)>,
+    /// The keys held down in each frame.
+    modifiers: egui::Modifiers,
 }
 
 impl Window {
@@ -65,7 +69,16 @@ impl Window {
             ctx: egui::Context::default(),
             text: String::new(),
             placed: Vec::new(),
+            named: Vec::new(),
+            modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    /// A window that also reads the AccessKit names, to click an icon button.
+    fn accessible() -> Self {
+        let window = Self::new();
+        window.ctx.enable_accesskit();
+        window
     }
 
     fn frame(&mut self, app: &mut DesktopApp, events: Vec<egui::Event>) {
@@ -85,6 +98,7 @@ impl Window {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
             events,
+            modifiers: self.modifiers,
             ..Default::default()
         };
         let output = self.ctx.run_ui(input, |ui| draw(app, ui));
@@ -92,6 +106,22 @@ impl Window {
         self.placed.clear();
         for clipped in &output.shapes {
             collect(&clipped.shape, &mut self.text, &mut self.placed);
+        }
+        if let Some(update) = &output.platform_output.accesskit_update {
+            self.named = update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| {
+                    let bounds = node.bounds()?;
+                    Some((
+                        node.label()?.to_owned(),
+                        Pos2::new(
+                            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                        ),
+                    ))
+                })
+                .collect();
         }
         output.drop_without_applying_deltas();
         assert!(!self.text.contains(CANARY), "a secret is on the screen");
@@ -127,11 +157,28 @@ impl Window {
             .find(|(text, _)| text == needle)
             .map(|(_, pos)| *pos + Vec2::new(4.0, 4.0))
             .unwrap_or_else(|| panic!("{needle} is not on the screen: {}", self.text));
+        self.click_at(app, at);
+    }
+
+    /// Click the control with the AccessKit name `name` (an [`Window::accessible`] window).
+    fn click_named(&mut self, app: &mut DesktopApp, name: &str) {
+        self.idle(app);
+        let at = self
+            .named
+            .iter()
+            .find(|(label, _)| label == name)
+            .map(|(_, pos)| *pos)
+            .unwrap_or_else(|| panic!("no control {name}: {:?}", self.named));
+        self.click_at(app, at);
+    }
+
+    fn click_at(&mut self, app: &mut DesktopApp, at: Pos2) {
+        let modifiers = self.modifiers;
         let button = |pressed| egui::Event::PointerButton {
             pos: at,
             button: egui::PointerButton::Primary,
             pressed,
-            modifiers: egui::Modifiers::NONE,
+            modifiers,
         };
         self.frame(app, vec![egui::Event::PointerMoved(at)]);
         self.frame(app, vec![button(true)]);
@@ -147,6 +194,13 @@ impl Window {
             .map(|(_, pos)| pos.y)
             .reduce(f32::min)
             .unwrap_or_else(|| panic!("{needle} is not on the screen: {}", self.text))
+    }
+
+    /// The listed names among `names`, from the top of the window down.
+    fn order_of<'a>(&self, names: &[&'a str]) -> Vec<&'a str> {
+        let mut found: Vec<&str> = names.to_vec();
+        found.sort_by(|a, b| self.top_of(a).total_cmp(&self.top_of(b)));
+        found
     }
 
     /// A painted text is exactly `line`.
@@ -629,4 +683,126 @@ fn a_selected_row_rings_its_tile_in_white() {
     app.select_item(id.to_string());
     window.idle(&mut app);
     assert_eq!(tile_rings(&window, &mut app), 1, "the selected row only");
+}
+
+fn clear_selection(app: &mut DesktopApp) {
+    app.ui.selected_items.clear();
+    app.selected_item_id = None;
+}
+
+/// A synthetic row of the list.
+fn summary(id: u64, name: &str, created_at: Option<u64>) -> OwnerSummary {
+    OwnerSummary {
+        id,
+        name: name.to_owned(),
+        kind: CredentialKind::ApiKey,
+        service: String::new(),
+        project: String::new(),
+        revision: 1,
+        created_at,
+    }
+}
+
+fn ids(items: &[OwnerSummary]) -> Vec<u64> {
+    items.iter().map(|item| item.id).collect()
+}
+
+/// Newest first: the newest add first, a tie by the newest ID, and a row without an add
+/// time after the dated rows, newest ID first.
+#[test]
+fn newest_first_orders_by_add_time_then_id_and_undated_rows_last() {
+    let mut items = vec![
+        summary(1, "Alpha", Some(100)),
+        summary(2, "bravo", None),
+        summary(3, "Charlie", Some(300)),
+        summary(4, "Delta", Some(100)),
+        summary(5, "Echo", None),
+        summary(6, "foxtrot", Some(200)),
+    ];
+    sort_listed(&mut items, ListOrder::Newest);
+    assert_eq!(ids(&items), [3, 6, 4, 1, 5, 2]);
+    // The default order of the list is newest first.
+    assert_eq!(ListOrder::default(), ListOrder::Newest);
+    assert_eq!(UiState::default().list_order, ListOrder::Newest);
+}
+
+/// By name: case ignored, a tie in the order the rows came.
+#[test]
+fn by_name_ignores_case_and_keeps_ties() {
+    let mut items = vec![
+        summary(1, "charlie", Some(300)),
+        summary(2, "Bravo", None),
+        summary(3, "alpha", Some(100)),
+        summary(4, "bravo", Some(200)),
+    ];
+    sort_listed(&mut items, ListOrder::Name);
+    assert_eq!(ids(&items), [3, 2, 4, 1]);
+}
+
+/// The list is newest first in each folder group, the toolbar menu orders it by name
+/// and back, and a range selection follows the order on the screen.
+#[test]
+fn the_list_is_newest_first_in_each_group_and_the_menu_sorts_by_name() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut app = unlocked(&dir);
+    let work = folders::create(&mut app, None, "Work").expect("folder");
+    let key = CredentialKind::ApiKey;
+    let alpha = add(&mut app, "Alpha key", key, "", "", None);
+    let charlie = add(&mut app, "Charlie key", key, "", "", None);
+    let bravo = add(&mut app, "Bravo key", key, "", "", None);
+    add(&mut app, "Ant work", key, "", "", Some(&work.uuid));
+    add(&mut app, "Zed work", key, "", "", Some(&work.uuid));
+    app.place = Place::CREDENTIALS;
+    let mut window = Window::accessible();
+    window.idle(&mut app);
+    let loose = ["Alpha key", "Bravo key", "Charlie key"];
+    let filed = ["Ant work", "Zed work"];
+    assert_eq!(
+        window.order_of(&loose),
+        ["Bravo key", "Charlie key", "Alpha key"],
+        "{}",
+        window.text
+    );
+    assert_eq!(window.order_of(&filed), ["Zed work", "Ant work"]);
+
+    // A range from Alpha to Bravo is the whole group, as the screen shows it.
+    window.click(&mut app, "Alpha key");
+    window.modifiers = egui::Modifiers::SHIFT;
+    window.click(&mut app, "Bravo key");
+    window.modifiers = egui::Modifiers::NONE;
+    assert_eq!(
+        app.ui.selected_items,
+        std::collections::BTreeSet::from([alpha, bravo, charlie])
+    );
+    // No detail: its title would be one more name on the screen.
+    clear_selection(&mut app);
+
+    // The menu: "Name" orders each group by name.
+    window.click_named(&mut app, "Sort: Newest First");
+    assert!(window.has_line("Newest First"), "{}", window.text);
+    window.click(&mut app, "Name");
+    assert_eq!(app.ui.list_order, ListOrder::Name);
+    assert_eq!(window.order_of(&loose), loose, "{}", window.text);
+    assert_eq!(window.order_of(&filed), filed);
+    window.click(&mut app, "Alpha key");
+    window.modifiers = egui::Modifiers::SHIFT;
+    window.click(&mut app, "Bravo key");
+    window.modifiers = egui::Modifiers::NONE;
+    assert_eq!(
+        app.ui.selected_items,
+        std::collections::BTreeSet::from([alpha, bravo])
+    );
+    clear_selection(&mut app);
+
+    // A search keeps the order of the menu.
+    app.search = "key".to_owned();
+    window.idle(&mut app);
+    assert_eq!(window.order_of(&loose), loose);
+    window.click_named(&mut app, "Sort: Name");
+    window.click(&mut app, "Newest First");
+    assert_eq!(app.ui.list_order, ListOrder::Newest);
+    assert_eq!(
+        window.order_of(&loose),
+        ["Bravo key", "Charlie key", "Alpha key"]
+    );
 }

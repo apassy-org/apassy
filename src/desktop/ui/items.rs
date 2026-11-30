@@ -39,6 +39,7 @@ use crate::desktop::owner_store::{
     DETAIL_PREFIX, DeclarationForm, DetailLine, MAX_DETAILS, OwnerDetails, OwnerSummary,
     PasskeyItem, SecretForm, field_label,
 };
+use crate::desktop::ui_prefs::ListOrder;
 use crate::desktop::{DesktopApp, Place};
 use crate::vault::answers::{AnswerScope, OwnerAnswer};
 use crate::vault::exceptions::{AgentException, ExceptionKind};
@@ -192,6 +193,47 @@ fn matches_filter(filter: Filter, searching: bool, archived: bool, conflict: boo
     true
 }
 
+/// The words of each order of the list, in the order of its menu.
+const LIST_ORDERS: [(ListOrder, &str); 2] = [
+    (ListOrder::Newest, "Newest First"),
+    (ListOrder::Name, "Name"),
+];
+
+/// Put the rows of the list in `order`. Newest first: the newest add first, a tie by the
+/// newest ID; a credential without an add time after the dated ones, newest ID first.
+/// By name: case ignored, a tie in the order the rows came.
+fn sort_listed(items: &mut [OwnerSummary], order: ListOrder) {
+    match order {
+        ListOrder::Newest => items.sort_by_key(|item| {
+            (
+                item.created_at.is_none(),
+                std::cmp::Reverse(item.created_at),
+                std::cmp::Reverse(item.id),
+            )
+        }),
+        ListOrder::Name => items.sort_by_key(|item| item.name.to_lowercase()),
+    }
+}
+
+/// The sort button of the list toolbar: a gray icon with a menu of the two orders, the
+/// current one checked.
+fn order_menu(ui: &mut egui::Ui, order: &mut ListOrder) {
+    let shown = LIST_ORDERS
+        .iter()
+        .find(|(option, _)| *option == *order)
+        .map_or("", |(_, label)| *label);
+    let button = kit::plain_icon_button(ui, Icon::Sort, &format!("Sort: {shown}"));
+    egui::Popup::menu(&button).show(|ui| {
+        ui.set_min_width(140.0);
+        for (option, label) in LIST_ORDERS {
+            if ui.selectable_label(*order == option, label).clicked() {
+                *order = option;
+                ui.close();
+            }
+        }
+    });
+}
+
 /// One row of the credential list, read before the list draws.
 struct ListedItem {
     id: u64,
@@ -206,8 +248,9 @@ struct ListedItem {
 }
 
 /// The list column of a credentials place: the toolbar with the title, the count, and
-/// "+", the search field, then the rows. By name, the rows
-/// group by folder, and the header of a group stays at the top while its rows scroll.
+/// "+" and the sort menu, the search field, then the rows. Newest first (or by name,
+/// the owner's choice in the sort menu), the rows group by folder, each group in that
+/// order, and the header of a group stays at the top while its rows scroll.
 pub(super) fn list_column(app: &mut DesktopApp, ui: &mut egui::Ui) {
     let title = columns::place_title(app);
     if let Place::Shared(_) = &app.place {
@@ -247,6 +290,7 @@ pub(super) fn list_column(app: &mut DesktopApp, ui: &mut egui::Ui) {
         .count();
     let mut add = false;
     let mut folder_more = false;
+    let mut order = app.ui.list_order;
     columns::list_toolbar(
         ui,
         &title,
@@ -258,6 +302,9 @@ pub(super) fn list_column(app: &mut DesktopApp, ui: &mut egui::Ui) {
                 concat!("New credential  ", crate::shortcut!("N")),
             )
             .clicked();
+            if !vault_empty {
+                order_menu(ui, &mut order);
+            }
             if let Place::Folder(Some(uuid)) = &place {
                 let uuid = uuid.clone();
                 ui.menu_button("More", |ui| {
@@ -281,6 +328,7 @@ pub(super) fn list_column(app: &mut DesktopApp, ui: &mut egui::Ui) {
             }
         },
     );
+    app.ui.set_list_order(order);
     if folder_more && let Place::Folder(Some(uuid)) = &place {
         super::folders::open_move_folder(app, uuid.clone());
     }
@@ -387,7 +435,7 @@ pub(super) fn list_column(app: &mut DesktopApp, ui: &mut egui::Ui) {
             )
         })
         .collect();
-    items.sort_by_key(|item| item.name.to_lowercase());
+    sort_listed(&mut items, app.ui.list_order);
     // Look-alikes among the listed credentials, and the folder of each when its set
     // spans several folders.
     let alike_groups = look_alike_groups(
@@ -471,9 +519,10 @@ pub(super) fn list_column(app: &mut DesktopApp, ui: &mut egui::Ui) {
         duplicate_groups
             .iter()
             .map(|group| {
-                let rows: Vec<&OwnerSummary> = group
+                // The rows of a set follow the order of the list.
+                let rows: Vec<&OwnerSummary> = items
                     .iter()
-                    .filter_map(|id| items.iter().find(|item| item.id == *id))
+                    .filter(|item| group.contains(&item.id))
                     .collect();
                 columns::Group {
                     title: rows
@@ -710,13 +759,13 @@ fn shared_list(app: &mut DesktopApp, ui: &mut egui::Ui, title: &str) {
     columns::list_note(ui, "No credentials yet.");
 }
 
-/// The search field. ⌘F puts the focus in it. The list has no filter or order menus,
-/// as in the mockup: the rows group by folder. A list of archived credentials or of
-/// conflict copies (from "Show archived" and from the review of conflicting changes)
-/// says so under the field, with "Show All" to go back. With `duplicates` credentials
-/// that "Find duplicates" also finds, "Possible duplicates (N)" under the field lists
-/// only them, with "Merge…" to open that sheet. It is a filter, not a notice: it goes
-/// away when no duplicate is left.
+/// The search field. ⌘F puts the focus in it. The list has no filter menu, as in the
+/// mockup: the rows group by folder, in the order of the sort menu of the toolbar. A
+/// list of archived credentials or of conflict copies (from "Show archived" and from the
+/// review of conflicting changes) says so under the field, with "Show All" to go back.
+/// With `duplicates` credentials that "Find duplicates" also finds, "Possible duplicates
+/// (N)" under the field lists only them, with "Merge…" to open that sheet. It is a
+/// filter, not a notice: it goes away when no duplicate is left.
 fn toolbar(app: &mut DesktopApp, ui: &mut egui::Ui, duplicates: usize) {
     let field = kit::search_field(ui, &mut app.search, "credential-search", "Search")
         .on_hover_text(concat!(

@@ -346,6 +346,9 @@ pub(crate) struct UiState {
     /// 3). `ui.json` keeps it: it is for this Mac, not for a vault.
     #[cfg(feature = "vault")]
     pub(crate) wifi_notice_seen: bool,
+    /// The order of the credential list: newest first, or by name. `ui.json` keeps it.
+    #[cfg(feature = "vault")]
+    pub(crate) list_order: crate::desktop::ui_prefs::ListOrder,
     /// Settings > Devices: its sheets, the node cache, and the demo frame.
     pub(crate) devices: devices::State,
     /// Settings > Connect: its sheet, the account and its worker, and the demo frame.
@@ -457,6 +460,7 @@ impl UiState {
         self.open_folders = prefs.open_folders;
         self.feed_off = prefs.feed_off;
         self.wifi_notice_seen = prefs.wifi_notice_seen;
+        self.list_order = prefs.list_order;
         self.prefs_path = Some(path);
     }
 
@@ -470,6 +474,7 @@ impl UiState {
                 open_folders: self.open_folders.clone(),
                 feed_off: self.feed_off,
                 wifi_notice_seen: self.wifi_notice_seen,
+                list_order: self.list_order,
             };
             let _ = prefs.save(path);
         }
@@ -497,6 +502,15 @@ impl UiState {
     pub(crate) fn set_wifi_notice_seen(&mut self) {
         self.wifi_notice_seen = true;
         self.save_prefs();
+    }
+
+    /// Order the credential list newest first or by name, and keep the choice.
+    #[cfg(feature = "vault")]
+    pub(crate) fn set_list_order(&mut self, order: crate::desktop::ui_prefs::ListOrder) {
+        if self.list_order != order {
+            self.list_order = order;
+            self.save_prefs();
+        }
     }
 
     /// Turn "Show agents on the iPhone" off or on, and keep the choice.

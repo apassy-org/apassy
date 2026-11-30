@@ -108,6 +108,40 @@ fn a_search_follows_each_change_of_the_vault() {
     assert_eq!(session.search("").expect("search").len(), 2);
 }
 
+/// Each row has the time of its add, for the order of the list. An edit keeps it, and
+/// the row of the add is the row of a later search.
+#[test]
+fn each_row_has_the_time_of_its_add() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let mut session = unlocked(&dir);
+    let before = unix_now();
+    let alpha = add(&mut session, "Alpha", "billing");
+    let after = unix_now();
+    let added = alpha.created_at.expect("an add time");
+    assert!(
+        (before..=after).contains(&added),
+        "{before} {added} {after}"
+    );
+    let rows = session.search("").expect("search");
+    assert_eq!(rows[0].created_at, Some(added));
+    assert_eq!(
+        session.search("Alpha").expect("search")[0].created_at,
+        Some(added)
+    );
+
+    let details = session.details(alpha.id).expect("details");
+    let mut draft = details.to_draft();
+    draft.service = "invoices".to_owned();
+    let edited = session
+        .update(alpha.id, details.revision, &draft, &SecretForm::default())
+        .expect("update");
+    assert_eq!(edited.created_at, Some(added), "an edit keeps the add time");
+    assert_eq!(
+        session.search("").expect("search")[0].created_at,
+        Some(added)
+    );
+}
+
 #[test]
 fn the_cache_keeps_four_searches_of_one_vault_state() {
     let row = |name: &str| OwnerSummary {
@@ -117,6 +151,7 @@ fn the_cache_keeps_four_searches_of_one_vault_state() {
         service: String::new(),
         project: String::new(),
         revision: 1,
+        created_at: Some(1),
     };
     let now = ([7u8; 32], 10);
     let mut cache = SearchCache::default();
