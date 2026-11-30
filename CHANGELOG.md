@@ -4,7 +4,7 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
-## [0.5.21] - 2026-11-22
+## [0.5.21] - 2026-11-30
 
 ### Added
 
