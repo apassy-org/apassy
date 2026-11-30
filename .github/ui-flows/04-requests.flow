@@ -1,0 +1,51 @@
+# title: An agent asks: the signal, allow once, a second request denied with a comment, then History, Overview, Logs, Agents
+@actor A
+ask
+wait 5
+shot banner-in-vault
+side question-window
+key cmd+3
+wait 1
+shot question
+tap "Allow" in=516,680,1180,740
+wait 2
+shot allow-check
+type $PASS
+key enter
+wait 5
+shot after-allow
+ask
+wait 5
+key cmd+3
+wait 1
+shot second-question
+tap "Comment" in=516,680,1180,740
+wait 1
+shot comment-field
+type Not today. Ask me tomorrow.
+tap "Dismiss" in=516,680,1180,740
+wait 3
+shot after-dismiss
+tap "Asked You"
+wait 1
+shot history-asked-you
+tap "Claude Code" in=224,440,510,740
+wait 1
+shot history-entry
+tap "Details" in=516,0,1180,740
+wait 1
+scroll 850 500 -3000
+wait 1
+shot history-entry-details
+key cmd+2
+wait 2
+shot overview
+key cmd+5
+wait 2
+shot logs
+key cmd+4
+wait 2
+shot agents
+click 491 16
+wait 2
+shot connect-an-agent

@@ -1,2 +1,2 @@
-@parts walk demo scenes
-release-0.5.21 c608d132f63f7abec4a3d224c6a755e3648cdb69
+@parts flows
+flows-0.5.21 c608d132f63f7abec4a3d224c6a755e3648cdb69

@@ -8,7 +8,11 @@ name: UI screenshots
 #   walk    the main walk of examples/screenshots.rs (seed + run, as scripts/screenshots.sh
 #           on macOS), driven by .github/ui-screenshots-walk.sh of this branch: walk-*.png
 # The PNGs go to the artifact LABEL, the logs to LABEL-logs. A line "@parts walk" (or
-# "@parts demo scenes walk", ...) in the refs file chooses the parts; without it, all.
+# "@parts demo scenes walk", ...) in the refs file chooses the parts; without it, these
+# three.
+# A fourth part runs only when a "@parts" line names it:
+#   flows   the flow tests of .github/ui-flows of this branch (README.md there): tasks of
+#           a person in the real window, without the internet: flow-*.png
 # Runs on a push to this branch only; nothing is published or deployed.
 #
 # Render other refs (in a checkout of this branch, after git fetch origin; 1 to 4 pairs
@@ -36,6 +40,7 @@ jobs:
       demo: ${{ steps.read.outputs.demo }}
       scenes: ${{ steps.read.outputs.scenes }}
       walk: ${{ steps.read.outputs.walk }}
+      flows: ${{ steps.read.outputs.flows }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,8 +52,9 @@ jobs:
           python3 -I - .github/ui-screenshots-refs.txt <<'PY' >>"$GITHUB_OUTPUT"
           import json, re, sys
           rows, seen = [], set()
-          known = ["demo", "scenes", "walk"]
-          wanted = set(known)
+          known = ["demo", "scenes", "walk", "flows"]
+          # Without a "@parts" line: the three parts of the tour. "flows" only by name.
+          wanted = {"demo", "scenes", "walk"}
           for line in open(sys.argv[1], encoding="utf-8"):
               line = line.strip()
               if not line or line.startswith("#"):
@@ -207,6 +213,23 @@ jobs:
           bash _ui-tools/.github/ui-screenshots-walk.sh "$RUNNER_TEMP/shots" "$RUNNER_TEMP/logs" 2>&1 \
             | tee "$RUNNER_TEMP/logs/walk.log" || status=$?
           { echo '```'; cat "$RUNNER_TEMP/logs/walk-status.txt" 2>/dev/null || true; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      # The flow tests (.github/ui-flows of this branch), only with "@parts flows". run.sh
+      # runs them in a network namespace without a route to the internet. A flow that
+      # is not clean does not fail the step: logs/flows/flows-status.txt says how each went.
+      - name: Install the tools of the flow tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.refs.outputs.flows == 'true' }}
+        run: sudo apt-get install -y -q --no-install-recommends tesseract-ocr xclip iproute2
+      - name: Flow tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.refs.outputs.flows == 'true' }}
+        env:
+          APASSY_TOUR_BIN: ${{ runner.temp }}/bin/screenshots
+        run: |
+          set -o pipefail
+          status=0
+          bash _ui-tools/.github/ui-flows/run.sh "$RUNNER_TEMP/shots" "$RUNNER_TEMP/logs/flows" 2>&1 \
+            | tee "$RUNNER_TEMP/logs/flows.log" || status=$?
+          { echo '```'; cat "$RUNNER_TEMP/logs/flows/flows-status.txt" 2>/dev/null || true; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
           exit "$status"
       - name: Count the screenshots
         if: always()

@@ -1,0 +1,63 @@
+# title: A second computer joins the account (two windows, one test Connect): code on the first, words on both, the vault on the second
+@actor A scene=connect-owner
+@actor B seed=none connect=A later
+A: key cmd+comma
+A: wait 2
+A: tap "Vault" in=224,50,510,90
+A: wait 3
+A: click 1029 268
+A: wait 1
+A: shot a-sync-picker
+A: tap "Apassy Connect" in=700,250,1180,470
+A: wait 2
+A: shot a-sync-sheet
+A: tap "Turn on"
+A: wait 7
+A: shot a-sync-on
+A: tap "Connect" in=224,190,510,235
+A: wait 4
+A: shot a-connect
+A: tap "Add a Device"
+A: wait 3
+A: shot a-add-device
+A: tap "Copy"
+A: wait 1
+A: clip CODE
+B: start
+B: shot b-welcome
+B: tap "Use a vault from another computer"
+B: wait 2
+B: shot b-other-computer
+B: tap "Apassy Connect"
+B: wait 4
+B: shot b-connect-tab
+B: tap "Add This Computer"
+B: wait 2
+B: shot b-code-empty
+B: paste $CODE
+B: wait 1
+B: shot b-code-pasted
+B: tap "Continue"
+B: wait 5
+B: shot b-words
+A: wait 3
+A: shot a-words
+A: tap "Confirm"
+A: wait 2
+A: shot a-check
+A: type $PASS
+A: key enter
+A: wait 6
+A: shot a-device-added
+B: wait 4
+B: shot b-added
+B: tap "Continue" optional
+B: wait 5
+B: shot b-vault-list
+B: tap "Use This Vault" optional
+B: wait 6
+B: shot b-vault-passphrase
+B: type $PASS
+B: key enter
+B: wait 8
+B: shot b-vault-open

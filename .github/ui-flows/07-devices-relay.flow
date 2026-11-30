@@ -1,0 +1,23 @@
+# title: Devices with a linked iPhone on a test relay: the pane, Add an iPhone or a computer, a request while the phone is linked
+@actor A relay=on
+key cmd+comma
+wait 2
+tap "Devices" in=224,140,510,185
+wait 5
+shot devices
+scroll 850 450 -3000
+wait 1
+shot devices-bottom
+scroll 850 450 3000
+wait 1
+tap "Add an iPhone or a computer"
+wait 4
+shot add-device
+key escape
+wait 1
+ask
+wait 5
+key cmd+3
+wait 1
+shot question-with-phone-linked
+side question-window

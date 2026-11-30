@@ -1,0 +1,45 @@
+# title: First run: create a vault, add a login by hand, lock, a wrong passphrase, unlock
+@actor A seed=none
+shot welcome
+tap "Create my first vault"
+wait 1
+shot create-form
+# The Name field has the focus. Return goes on to the next field.
+type Home
+key enter
+type correct horse battery staple
+key enter
+type correct horse battery staple
+shot create-form-filled
+key enter
+wait 5
+shot vault-created
+expect "No credentials yet"
+tap "Add Login"
+wait 1
+shot login-form
+type Example Mail
+tap "Username" field
+type alex@example.com
+tap "Website" field
+type https://mail.example.com
+tap "Password" field
+type synthetic-Passw0rd-1
+shot login-form-filled
+tap "Add"
+wait 2
+shot login-saved
+expect "Example Mail"
+key cmd+l
+wait 2
+shot locked
+type wrong passphrase here
+key enter
+wait 3
+shot unlock-wrong
+key cmd+a
+type correct horse battery staple
+key enter
+wait 4
+shot unlocked
+expect "Example Mail"

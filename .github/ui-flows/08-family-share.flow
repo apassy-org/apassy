@@ -1,0 +1,56 @@
+# title: Share the vault with a family member (Ola answers from the test process): code, words, check, the states that follow
+@actor A scene=connect-owner
+key cmd+comma
+wait 2
+tap "Vault" in=224,50,510,90
+wait 3
+click 1029 268
+wait 1
+tap "Apassy Connect" in=700,250,1180,470
+wait 2
+tap "Turn on"
+wait 7
+tap "Connect" in=224,190,510,235
+wait 4
+shot connect-account
+scroll 850 450 -3000
+wait 1
+shot connect-bottom-before
+# Shared Vaults lists the new store after its next read (every 60 s).
+sleep 62
+scroll 850 450 -3000
+wait 1
+shot share-section
+tap "Share with"
+wait 2
+shot share-pick
+tap "Continue" optional
+wait 3
+shot share-code
+tap "Copy"
+wait 1
+scene member-answers
+wait 8
+shot share-words-owner
+tap "Confirm"
+wait 2
+shot share-check
+type $PASS
+key enter
+wait 5
+shot share-done
+tap "Done" optional
+wait 1
+scroll 850 450 -3000
+wait 1
+shot share-not-compared
+scene member-accepts
+sleep 64
+scroll 850 450 -3000
+wait 1
+shot share-not-joined
+scene member-joins
+sleep 64
+scroll 850 450 -3000
+wait 1
+shot share-syncs

@@ -1,0 +1,50 @@
+# title: First run: an empty form, a short passphrase, two different passphrases, the other ways in
+@actor A seed=none
+tap "Create my first vault"
+wait 1
+key enter
+key enter
+key enter
+wait 2
+shot empty-form
+tap "Name" field
+type Home
+tap "Passphrase" field
+type short
+tap "Repeat" field
+type short
+key enter
+wait 2
+shot short-passphrase
+tap "Passphrase" field
+type correct horse battery staple
+tap "Repeat" field
+type correct horse battery stapel
+shot before-different
+key enter
+wait 2
+shot passphrases-differ
+tap "Location"
+wait 1
+shot location-open
+tap "Back"
+wait 1
+tap "Open a local vault file"
+wait 1
+shot open-vault-file
+tap "Back"
+wait 1
+tap "Restore from a backup"
+wait 1
+shot restore-backup
+tap "Back"
+wait 1
+tap "Use a vault from another computer"
+wait 2
+shot other-computer
+tap "Apassy Connect" optional
+wait 3
+shot other-computer-connect
+tap "Apassy relay" optional
+wait 2
+shot other-computer-relay
