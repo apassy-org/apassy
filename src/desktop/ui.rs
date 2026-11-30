@@ -2203,7 +2203,7 @@ mod tests {
     }
 
     /// The list hides an archived credential until a search or the "Archived" list
-    /// ("Show archived"), and goes back to all credentials by name.
+    /// ("Show archived"), and goes back to all credentials, newest first.
     #[cfg(feature = "vault")]
     #[test]
     fn the_list_hides_archived_credentials_until_asked() {
@@ -2240,13 +2240,13 @@ mod tests {
             "{text}"
         );
 
-        // "Show All" under the search field goes back to all credentials, by name.
+        // "Show All" under the search field goes back to all credentials, newest first.
         assert!(text.contains("Show All"), "{text}");
         app.ui.credential_filter = items::Filter::All;
         let (text, _) = draw_frames(&mut app, TALL_SIZE, 3);
-        let first = text.find("Alpha key").expect("alpha");
-        let second = text.find("Beta login").expect("beta");
-        assert!(first < second, "{text}");
+        let newer = text.find("Beta login").expect("beta");
+        let older = text.find("Alpha key").expect("alpha");
+        assert!(newer < older, "{text}");
         assert!(!text.contains("Show All"), "{text}");
     }
 
