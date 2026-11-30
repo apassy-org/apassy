@@ -53,8 +53,11 @@ shot open-connect-list
 when "Use This Vault" tap "Use This Vault"
 wait 6
 shot open-connect-passphrase
-when "Vault passphrase" type $PASS
-when "Vault passphrase" key enter
+# The field takes no focus when the page comes from the vault menu.
+tap "Vault passphrase" field
+type $PASS
+shot open-connect-passphrase-typed
+key enter
 wait 12
 shot shared-open
 expect "Garden gate code"

@@ -67,10 +67,23 @@ B: shot b-request-sent
 B: when "Done" tap "Done"
 B: when "OK" tap "OK"
 # The owner sees the request and confirms the person.
-# The organizer's page reads its lists again once a minute.
+# The organizer's page is open. It asks Connect for the family again every 30 minutes,
+# and when the vault opens: a minute later the request is still not on it.
 A: sleep 6
 A: shot a-request-at-once
 A: sleep 62
+A: shot a-request-after-a-minute
+A: absent "Maya"
+# A lock and an unlock make the page read the account again.
+A: key cmd+l
+A: wait 2
+A: type $PASS
+A: key enter
+A: wait 5
+A: key cmd+comma
+A: wait 2
+A: tap "Connect" in=224,190,510,235
+A: wait 6
 A: shot a-request
 A: expect "Maya"
 A: tap "Confirm" in=516,100,1180,740
@@ -79,7 +92,17 @@ A: shot a-confirm-member
 A: pass
 A: wait 6
 A: shot a-member-confirmed
-B: sleep 64
+B: sleep 20
+B: shot b-still-waiting
+B: key cmd+l
+B: wait 2
+B: type $PASS
+B: key enter
+B: wait 5
+B: key cmd+comma
+B: wait 2
+B: tap "Connect" in=224,190,510,235
+B: wait 6
 B: shot b-in-family
 # The owner shares the vault with the new member.
 A: scroll 850 450 -3000
@@ -133,6 +156,10 @@ B: wait 8
 B: scroll 850 450 -3000
 B: wait 1
 B: shot b-joined
+# The owner's computer adds the member's device to the vault at its next read.
+A: scroll 850 450 -3000
+A: sleep 64
+A: shot a-after-join
 B: tap "Download Copy" optional
 B: wait 1
 B: hover b-download-clicked
@@ -147,8 +174,10 @@ B: shot b-open-connect-list
 B: when "Use This Vault" tap "Use This Vault"
 B: wait 6
 B: shot b-open-connect-passphrase
-B: when "Vault passphrase" type $PASS
-B: when "Vault passphrase" key enter
+B: tap "Vault passphrase" field optional
+B: type $PASS
+B: shot b-open-connect-passphrase-typed
+B: key enter
 B: wait 12
 B: shot b-shared-open
 B: expect "Stripe live"
