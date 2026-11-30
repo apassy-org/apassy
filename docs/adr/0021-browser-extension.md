@@ -59,7 +59,9 @@ marker. Cross-origin form actions, OTP/search forms, ambiguous password pairs an
 mismatching confirmations are refused. Marked new-password fields take precedence
 on password-change forms. A navigation to another document in the same tab/origin,
 or a same-document URL change/form removal/hiding after submission, makes an offer
-eligible. This detects a submission and transition, not proof of authentication.
+eligible. A page that only clears the submitted password field does not: a failed
+sign-in looks the same, and an update offer could then replace a saved password with a
+mistyped one. This detects a submission and transition, not proof of authentication.
 
 The top-frame isolated content script passes the typed value directly to a worker
 Map. Each entry is bound to the tab, exact origin and source document; it is
@@ -72,7 +74,11 @@ references are cleared; this is not a claim of guaranteed heap zeroization.
 
 Existing metadata-only `suggestions` uses the app's case-insensitive duplicate
 identity, then preserves the exact stored username for the update gate. Multiple
-matches or a full prefix result suppress the offer instead of guessing. The extension never requests stored passwords to compare
+matches or a full prefix result never guess: the banner says why, offers only Close,
+and the password is erased at once. When the app is locked, not running, has no open
+vault or does not answer, the banner still shows, names the reason and the next step,
+and offers Show Apassy; Save asks the app again and proceeds only on a clear save or
+update decision. Meanwhile the password stays in worker memory under the same deadlines. The extension never requests stored passwords to compare
 them. Only a trusted banner Save/Update click sends the captured password through
 the existing `save`/`update` app paths and their owner gate (including ADR 0030).
 Protocol negotiation contains metadata only and stays inside the capture deadline.
@@ -80,7 +86,9 @@ An uncertain response offers no automatic retry.
 
 The closed-shadow top-right banner uses a private top-layer popover with
 visibility tracking and a stable trusted pointer/key activation before an action.
-Host opacity, occlusion and page focus cannot authorize a hidden action.
+Host opacity, occlusion and page focus cannot authorize a hidden action. A trusted
+press that this guard refuses says so in the banner. While the banner is up, the
+inline account suggestions stay closed, so the two panels never overlap.
 Permission-removal messages stop existing scripts even after host injection
 authority is lost, and revocation also clears credentials awaiting browser API
 validation. Ungranted navigation URLs are treated as revocation.
