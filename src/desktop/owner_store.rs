@@ -852,11 +852,15 @@ impl OwnerSession {
         {
             return Ok(rows);
         }
+        let added = vault.added_times().map_err(map_err)?;
         let rows = vault
             .search_identities(query)
             .map_err(map_err)?
             .into_iter()
-            .map(|summary| row_in(&vault, summary))
+            .map(|summary| {
+                let created_at = added.get(&summary.id).copied();
+                row_in(&vault, summary, created_at)
+            })
             .collect::<ModelResult<Vec<_>>>()?;
         drop(vault);
         if let Some(state) = state {
@@ -1988,7 +1992,12 @@ impl OwnerSession {
 
     fn row_from(&self, summary: crate::vault::ItemSummary) -> ModelResult<OwnerSummary> {
         let vault = self.unlocked()?;
-        row_in(&vault, summary)
+        let created_at = vault
+            .added_times()
+            .map_err(map_err)?
+            .get(&summary.id)
+            .copied();
+        row_in(&vault, summary, created_at)
     }
 
     fn service_project(&self, id: u64) -> ModelResult<(String, String)> {
@@ -2195,6 +2204,9 @@ pub struct OwnerSummary {
     pub service: String,
     pub project: String,
     pub revision: u64,
+    /// When the item was added, in Unix seconds: its first history event (for an item
+    /// from before the history, the start of the history). `None` without an event.
+    pub created_at: Option<u64>,
 }
 
 /// Item detail for the owner view. Debug redacts notes and revealed values.
@@ -2529,10 +2541,16 @@ fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// The list row of `summary`, with its service and project from `vault`.
-fn row_in(vault: &Vault, summary: crate::vault::ItemSummary) -> ModelResult<OwnerSummary> {
+/// The list row of `summary`, with its service and project from `vault`, and the time
+/// it was added.
+fn row_in(
+    vault: &Vault,
+    summary: crate::vault::ItemSummary,
+    created_at: Option<u64>,
+) -> ModelResult<OwnerSummary> {
     Ok(OwnerSummary {
         id: summary.id,
+        created_at,
         service: plain_value(vault, summary.id, "service")?,
         project: plain_value(vault, summary.id, "project")?,
         name: summary.title,

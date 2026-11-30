@@ -1537,6 +1537,9 @@ fn saved_rows_scroll_into_view_once_from_a_previous_large_library_offset_without
     }
     app.place = Place::CREDENTIALS;
     app.selected_item_id = None;
+    // By name, "A saved result" lands at the top of the list and "Z saved result" at
+    // the bottom: one reveal scrolls up, the other down.
+    app.ui.list_order = crate::desktop::ui_prefs::ListOrder::Name;
     let mut window = Window::new();
     window.idle(&mut app);
     let list_right = kit::SIDEBAR_WIDTH + kit::LIST_WIDTH;

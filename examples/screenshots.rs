@@ -1424,8 +1424,11 @@ struct Layout {
 const LAYOUT: Layout = Layout {
     work_triangle: (33.0, 104.0),
     work_row: (120.0, 104.0),
-    stripe_live_in_work: (307.0, 211.0),
+    // Newest first: Billing database, Stripe test, then Stripe live in Work › Acme.
+    stripe_live_in_work: (307.0, 259.0),
     infra_row: (120.0, 225.0),
+    // Newest first: Build server, Fly.io, Cloudflare Workers, then Stripe live (its add
+    // is older than theirs).
     stripe_live_in_infra: (307.0, 270.0),
     more: (1150.0, 18.0),
     more_move: (1060.0, 48.0),
