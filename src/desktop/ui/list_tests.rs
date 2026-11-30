@@ -59,7 +59,7 @@ struct Window {
     placed: Vec<(String, Pos2)>,
     /// The AccessKit names of the controls and their centers, with [`Window::accessible`].
     named: Vec<(String, Pos2)>,
-    /// The keys held down in each frame.
+    /// The keys held down during a click.
     modifiers: egui::Modifiers,
 }
 
@@ -98,7 +98,6 @@ impl Window {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
             events,
-            modifiers: self.modifiers,
             ..Default::default()
         };
         let output = self.ctx.run_ui(input, |ui| draw(app, ui));
@@ -180,9 +179,19 @@ impl Window {
             pressed,
             modifiers,
         };
-        self.frame(app, vec![egui::Event::PointerMoved(at)]);
+        self.frame(
+            app,
+            vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerMoved(at),
+            ],
+        );
         self.frame(app, vec![button(true)]);
         self.frame(app, vec![button(false)]);
+        self.frame(
+            app,
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+        );
         self.idle(app);
     }
 
