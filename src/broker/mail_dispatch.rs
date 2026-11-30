@@ -589,7 +589,17 @@ fn send_with(
     ) {
         Ok(auth) => auth,
         Err(response) => {
-            let _ = registry.finish(reservation, MailTaskOutcome::PreSendFailure);
+            // Another owner question was waiting: nothing was decided or sent, so the
+            // recipient stays open for a retry. Every other refusal ends it.
+            if response
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == "question_waiting")
+            {
+                let _ = registry.release(reservation);
+            } else {
+                let _ = registry.finish(reservation, MailTaskOutcome::PreSendFailure);
+            }
             return response;
         }
     };

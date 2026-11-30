@@ -1767,7 +1767,7 @@ impl OwnerRequest {
     /// One sentence for the owner check dialog. It has no secret value.
     pub fn describe(&self) -> String {
         match self {
-            Self::ActivateMailTask { .. } => "Let Bouncer decide each send for the exact mail task below? It may allow, ask, or deny each recipient. This does not approve sending, save a grant, or permit attachments. Confirm on this computer for this task only.".into(),
+            Self::ActivateMailTask { .. } => "Let Bouncer decide each send of the mail task below? For each recipient it may send without asking you, ask you, or refuse. It saves no grant and sends no attachments. Confirm on this computer for this task only.".into(),
             Self::RemoveOlderIphone { device, .. } => format!("Remove the older paired {} '{}'? It will no longer receive or answer this vault's requests.", if device.kind == crate::vault::TrustedDeviceKind::Watch { "Apple Watch" } else { "iPhone" }, page_text(&device.name)),
             Self::AllowAccessOnce{..} => "Allow one scoped use attempt before the original request expires. The bouncer still checks the command and may ask you. This saves no grant.".into(),
             Self::BackupVault { path } => format!("Write an encrypted vault backup to {}? The vault locks afterwards.",page_text(&path.display().to_string())),

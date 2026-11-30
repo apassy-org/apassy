@@ -329,7 +329,7 @@ mod tests {
         let request = OwnerRequest::ActivateMailTask { task: task.clone() };
         assert_eq!(request.action(), task.owner_action());
         assert!(request.action().needs_fresh_local_check());
-        assert!(request.describe().contains("does not approve sending"));
+        assert!(request.describe().contains("may send without asking you"));
     }
 
     #[test]

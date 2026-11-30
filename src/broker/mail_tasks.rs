@@ -201,6 +201,11 @@ struct Recipient {
 struct Task {
     snapshot: MailTaskSnapshot,
     deadline: Instant,
+    /// The same deadline on the clock that counts sleep. `Instant` pauses while the
+    /// computer sleeps (Darwin `CLOCK_UPTIME_RAW`, Linux `CLOCK_MONOTONIC`), and auto-lock
+    /// may be off, so without this a task approved for 30 minutes would outlive a night
+    /// of sleep. `None` when that clock failed: the task is then never live.
+    sleep_deadline: Option<Duration>,
     recipients: BTreeMap<String, Recipient>,
     operation_cancelled: bool,
 }
@@ -215,7 +220,20 @@ impl Task {
         {
             snapshot.state = MailTaskState::Expired;
         }
-        snapshot.remaining_seconds = self.deadline.saturating_duration_since(now).as_secs();
+        let sleep_left = self.sleep_left();
+        if sleep_left.is_zero()
+            && matches!(
+                snapshot.state,
+                MailTaskState::Pending | MailTaskState::Active
+            )
+        {
+            snapshot.state = MailTaskState::Expired;
+        }
+        snapshot.remaining_seconds = self
+            .deadline
+            .saturating_duration_since(now)
+            .min(sleep_left)
+            .as_secs();
         snapshot.recipient_states = self
             .recipients
             .iter()
@@ -224,7 +242,17 @@ impl Task {
         snapshot
     }
     fn live(&self, now: Instant) -> bool {
-        now < self.deadline
+        now < self.deadline && !self.sleep_left().is_zero()
+    }
+    /// Time left on the sleep-counting clock; zero when that clock fails (fail closed).
+    fn sleep_left(&self) -> Duration {
+        match (
+            self.sleep_deadline,
+            super::approvals::owner_window::sleep_inclusive_now(),
+        ) {
+            (Some(deadline), Some(now)) => deadline.saturating_sub(now),
+            _ => Duration::ZERO,
+        }
     }
 
     fn cancel_pending(&mut self, now: Instant) -> Result<(), MailTaskError> {
@@ -307,7 +335,10 @@ impl MailTaskRegistry {
             id = random_id()?;
         }
         let digest = scope_digest(&id, &draft, &binding, &account);
-        let deadline = now + Duration::from_secs(u64::from(draft.ttl_minutes) * 60);
+        let ttl = Duration::from_secs(u64::from(draft.ttl_minutes) * 60);
+        let deadline = now + ttl;
+        let sleep_deadline =
+            super::approvals::owner_window::sleep_inclusive_now().map(|start| start + ttl);
         let recipients = draft
             .recipients
             .iter()
@@ -333,6 +364,7 @@ impl MailTaskRegistry {
                 remaining_seconds: 0,
             },
             deadline,
+            sleep_deadline,
             recipients,
             operation_cancelled: false,
         };
@@ -606,6 +638,25 @@ impl MailTaskRegistry {
             })
             .ok_or(MailTaskError::InvalidReservation)?;
         recipient.state = MailTaskRecipientState::Finished(outcome);
+        recipient.nonce = None;
+        Ok(())
+    }
+
+    /// Undo a reservation that decided nothing and sent nothing: the policy could not
+    /// put its question because another owner question was waiting. The recipient is
+    /// Ready again, so a retry while the task is live asks again. Every other refusal
+    /// stays terminal through [`Self::finish`].
+    pub fn release(&self, reservation: MailTaskReservation) -> Result<(), MailTaskError> {
+        let mut tasks = self.lock()?;
+        let recipient = tasks
+            .get_mut(&reservation.task_id)
+            .and_then(|t| t.recipients.get_mut(&reservation.recipient))
+            .filter(|r| {
+                r.state == MailTaskRecipientState::InFlight
+                    && r.nonce.as_deref() == Some(reservation.nonce.as_str())
+            })
+            .ok_or(MailTaskError::InvalidReservation)?;
+        recipient.state = MailTaskRecipientState::Ready;
         recipient.nonce = None;
         Ok(())
     }
@@ -1526,5 +1577,97 @@ mod tests {
             scope_digest("id", &a, &binding(), &account()),
             scope_digest("id", &b, &binding(), &account())
         );
+    }
+
+    #[test]
+    fn a_task_ends_on_the_clock_that_counts_sleep() {
+        // `Instant` pauses while the computer sleeps. A task whose sleep-counting
+        // deadline has passed is over, even when `Instant` says time is left.
+        let registry = MailTaskRegistry::new();
+        let now = Instant::now();
+        let task = proposal(&registry, now);
+        activate(&registry, &task, now);
+        registry
+            .lock()
+            .unwrap()
+            .get_mut(&task.id)
+            .unwrap()
+            .sleep_deadline = Some(Duration::ZERO);
+        assert!(matches!(
+            registry.reserve_at(
+                &task.id,
+                &task.binding,
+                &task.account,
+                &task.draft.recipients[0],
+                now
+            ),
+            Err(MailTaskError::NotActive)
+        ));
+        let listed = registry.list_for_owner(&task.binding.vault_epoch).unwrap();
+        assert_eq!(listed[0].state, MailTaskState::Expired);
+        assert_eq!(listed[0].remaining_seconds, 0);
+        assert_eq!(
+            registry.pending_count(&task.binding.vault_epoch).unwrap(),
+            0
+        );
+
+        // A failed sleep-counting clock fails closed.
+        let fresh = proposal(&registry, now);
+        activate(&registry, &fresh, now);
+        registry
+            .lock()
+            .unwrap()
+            .get_mut(&fresh.id)
+            .unwrap()
+            .sleep_deadline = None;
+        assert!(matches!(
+            registry.reserve_at(
+                &fresh.id,
+                &fresh.binding,
+                &fresh.account,
+                &fresh.draft.recipients[0],
+                now
+            ),
+            Err(MailTaskError::NotActive)
+        ));
+    }
+
+    #[test]
+    fn a_released_reservation_can_be_reserved_again() {
+        let registry = MailTaskRegistry::new();
+        let now = Instant::now();
+        let task = proposal(&registry, now);
+        activate(&registry, &task, now);
+        let first = reserve(&registry, &task, now);
+        registry.release(first).unwrap();
+        // Ready again: a second reservation succeeds.
+        let second = reserve(&registry, &task, now);
+        // A reservation with another nonce cannot release it.
+        let stale = MailTaskReservation {
+            task_id: second.task_id.clone(),
+            recipient: second.recipient.clone(),
+            account: second.account.clone(),
+            subject: second.subject.clone(),
+            body: second.body.clone(),
+            nonce: "not-the-nonce".into(),
+        };
+        assert_eq!(
+            registry.release(stale),
+            Err(MailTaskError::InvalidReservation)
+        );
+        registry.finish(second, MailTaskOutcome::Success).unwrap();
+        // A finished recipient stays finished.
+        assert!(matches!(
+            registry.reserve_at(
+                &task.id,
+                &task.binding,
+                &task.account,
+                &task.draft.recipients[0],
+                now
+            ),
+            Ok(MailTaskReservationResult::Previous(
+                MailTaskOutcome::Success
+            ))
+        ));
     }
 }
