@@ -34,9 +34,13 @@ wait 1
 click 622 324
 wait 2
 shot open-synced-vault
-# The link leaves Settings for the start screen of a synced vault. Back returns.
+# The link leaves Settings for the start screen of a synced vault.
 tap "Back"
 wait 2
+shot after-synced-vault-back
+when "Apassy is locked" type $PASS
+when "Apassy is locked" key enter
+wait 5
 key cmd+comma
 wait 2
 click 1130 180

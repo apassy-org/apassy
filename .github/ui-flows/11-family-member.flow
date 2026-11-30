@@ -67,24 +67,21 @@ B: shot b-request-sent
 B: when "Done" tap "Done"
 B: when "OK" tap "OK"
 # The owner sees the request and confirms the person.
-A: sleep 8
-A: key cmd+1
-A: wait 1
-A: key cmd+comma
-A: wait 2
-A: tap "Connect" in=224,190,510,235
-A: wait 4
+# The organizer's page reads its lists again once a minute.
+A: sleep 6
+A: shot a-request-at-once
+A: sleep 62
 A: shot a-request
+A: expect "Maya"
 A: tap "Confirm" in=516,100,1180,740
 A: wait 3
 A: shot a-confirm-member
 A: pass
 A: wait 6
 A: shot a-member-confirmed
-B: sleep 8
+B: sleep 64
 B: shot b-in-family
 # The owner shares the vault with the new member.
-A: sleep 50
 A: scroll 850 450 -3000
 A: wait 1
 A: shot a-shared-vaults
@@ -129,7 +126,7 @@ B: sleep 64
 B: scroll 850 450 -3000
 B: wait 1
 B: shot b-offer
-B: tap "Join" in=516,0,1180,740
+B: tap "Join" in=516,380,1180,740
 B: wait 3
 B: pass
 B: wait 8
@@ -137,25 +134,22 @@ B: scroll 850 450 -3000
 B: wait 1
 B: shot b-joined
 B: tap "Download Copy" optional
-B: wait 6
-B: shot b-download
-B: when "Vault passphrase" type $PASS
-B: when "Vault passphrase" key enter
-B: wait 10
+B: wait 1
+B: hover b-download-clicked
+B: wait 8
 B: shot b-after-download
-# When the vault is not open yet: the vault menu, Use a vault from Apassy Connect.
-B: unless "Stripe live" click 100 704
+B: click 100 704
 B: wait 1
 B: hover b-vault-menu
-B: when "Use a vault from Apassy Connect" tap "Use a vault from Apassy Connect"
-B: wait 5
+B: click 120 623
+B: wait 6
 B: shot b-open-connect-list
 B: when "Use This Vault" tap "Use This Vault"
 B: wait 6
 B: shot b-open-connect-passphrase
 B: when "Vault passphrase" type $PASS
 B: when "Vault passphrase" key enter
-B: wait 10
+B: wait 12
 B: shot b-shared-open
 B: expect "Stripe live"
 A: scroll 850 450 -3000
