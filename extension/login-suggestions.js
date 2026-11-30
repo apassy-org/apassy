@@ -52,6 +52,14 @@
       suppressFocus = false;
     });
   }
+  // The save banner (login-save.js) closes this panel and keeps it closed while it is
+  // up: one in-page Apassy panel at a time, so neither covers the other.
+  const saveBannerUp = () => self.apassySaveBannerUp?.() === true;
+  self.apassyHideLoginSuggestions = () => {
+    close();
+    launcher?.remove();
+    launcher = null;
+  };
   self.apassyStopLoginSuggestions = () => {
     self.apassyLoginSuggestionsEnabled = false;
     close();
@@ -77,6 +85,11 @@
     return img;
   }
   function fieldButton() {
+    if (saveBannerUp()) {
+      launcher?.remove();
+      launcher = null;
+      return;
+    }
     if (!launcher) {
       let shadow;
       [launcher, shadow] = shadowHost("data-apassy-login-button");
@@ -300,7 +313,7 @@
     position();
   }
   async function load(all = false) {
-    if (!self.apassyLoginSuggestionsEnabled || busy || !focused?.isConnected)
+    if (!self.apassyLoginSuggestionsEnabled || busy || !focused?.isConnected || saveBannerUp())
       return;
     const capture = api.capture(focused);
     panel();

@@ -39,7 +39,7 @@ function savePage() {
     append(...nodes) { this.children.push(...nodes); }
     replaceChildren(...nodes) { this.children = nodes; }
     addEventListener() {}
-    attachShadow() { const root = new Element(); root.querySelectorAll = () => []; return root; }
+    attachShadow() { const root = new Element(); root.querySelectorAll = () => []; this.shadow = root; return root; }
     remove() { this.isConnected = false; }
     showPopover() {}
     matches() { return true; }
@@ -50,7 +50,7 @@ function savePage() {
   class IntersectionObserverEntry {}
   IntersectionObserverEntry.prototype.isVisible = false;
   const context = vm.createContext({
-    document: { addEventListener() {}, createElement: () => new Element(), documentElement, visibilityState: "visible" },
+    document: { addEventListener() {}, createElement: (tag) => Object.assign(new Element(), { tag }), documentElement, visibilityState: "visible" },
     HTMLInputElement: class {}, IntersectionObserverEntry, performance,
     IntersectionObserver: class { observe() {} takeRecords() { return []; } disconnect() {} },
     // No real timers: the banner would otherwise end the test after its lifetime.
@@ -61,7 +61,7 @@ function savePage() {
       sendMessage: async (message) => {
         if (message.type !== "login_save_offer") return { ok: true };
         page.offers += 1;
-        return { ok: true, offer: { ...page.offer, site: "localhost", username: "new@example.test", mode: "save", until: Date.now() + 60_000 } };
+        return { ok: true, offer: { site: "localhost", username: "new@example.test", mode: "save", until: Date.now() + 60_000, ...page.offer } };
       } } },
     apassyLoginTarget: { typedTracker: () => ({ input() {}, clearAll() {}, clear() {} }) },
   });
@@ -97,4 +97,47 @@ test("a second resume of the same offer keeps its banner; another offer replaces
   page.context.apassyLoginSave.resume(); await page.settle();
   assert.equal(page.banners.length, 2); assert.equal(first.isConnected, false);
   assert.deepEqual(page.shown(), [page.banners[1]]);
+});
+
+// Every text of a fake banner, and its button labels.
+function texts(node, out = []) {
+  if (typeof node.textContent === "string") out.push(node.textContent);
+  for (const child of node.children || []) texts(child, out);
+  if (node.shadow) texts(node.shadow, out);
+  return out;
+}
+function bannerOf(page) {
+  const [banner] = page.shown();
+  const buttons = [];
+  const walk = (node) => { if (node.tag === "button") buttons.push(node.textContent); for (const c of node.children || []) walk(c); if (node.shadow) walk(node.shadow); };
+  walk(banner);
+  return { text: texts(banner).join(" | "), buttons };
+}
+
+test("a blocked offer shows its reason and a Show Apassy control; an ambiguous one only Close", async () => {
+  const page = savePage();
+  let hidden = 0;
+  page.context.apassyHideLoginSuggestions = () => { hidden += 1; };
+  page.offer = { id: "offer-1", blocked: "vault_locked", message: "Apassy is locked. Unlock it, then press Save." };
+  page.run(); await page.settle();
+  let banner = bannerOf(page);
+  assert.match(banner.text, /Save this login in Apassy\?/);
+  assert.match(banner.text, /Apassy is locked\. Unlock it, then press Save\./);
+  assert.deepEqual(banner.buttons, ["Not now", "Show Apassy", "Save", "Never for this site"]);
+  // One in-page Apassy panel at a time.
+  assert.equal(hidden, 1); assert.equal(page.context.apassySaveBannerUp(), true);
+  page.offer = { id: "offer-2", mode: "ambiguous", message: "Several logins in Apassy use this username. Update the right one in Apassy." };
+  page.context.apassyLoginSave.resume(); await page.settle();
+  banner = bannerOf(page);
+  assert.match(banner.text, /Apassy cannot choose the login/);
+  assert.match(banner.text, /Several logins in Apassy use this username/);
+  assert.deepEqual(banner.buttons, ["Close"]);
+  page.listeners.get("pagehide")(); assert.equal(page.context.apassySaveBannerUp(), false);
+});
+
+test("a plain offer keeps its buttons and its first status", async () => {
+  const page = savePage(); page.run(); await page.settle();
+  const banner = bannerOf(page);
+  assert.match(banner.text, /Saving needs your approval in Apassy\./);
+  assert.deepEqual(banner.buttons, ["Not now", "Save", "Never for this site"]);
 });

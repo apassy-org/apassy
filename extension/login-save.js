@@ -7,6 +7,9 @@
   let enabled = true, activation, attempt, monitor, banner, bannerOffer, bannerTimer, bannerVisibility;
   const send = (m) => chrome.runtime.sendMessage(m).catch(() => ({ ok: false }));
   function removeBanner() { clearTimeout(bannerTimer); bannerVisibility?.disconnect(); bannerVisibility = null; banner?.remove(); banner = null; }
+  // One in-page Apassy panel at a time: the account suggestions stay closed while
+  // this banner is up (login-suggestions.js reads this in the same isolated world).
+  self.apassySaveBannerUp = () => Boolean(banner?.isConnected);
   function clearAttempt() { clearTimeout(monitor); attempt = null; }
   async function show(reply) {
     const offer = reply?.offer;
@@ -26,9 +29,11 @@
     const identity = el("div"); identity.className = "identity";
     const icon = el("img"); icon.src = chrome.runtime.getURL("icons/32.png"); icon.alt = "";
     const context = el("div");
-    context.append(el("strong", offer.mode === "update" ? "Update the password in Apassy?" : "Save this login in Apassy?"), el("small", `${offer.site} · ${offer.username}`));
+    const ambiguous = offer.mode === "ambiguous", primary = offer.mode === "update" ? "Update" : "Save";
+    context.append(el("strong", ambiguous ? "Apassy cannot choose the login" : offer.mode === "update" ? "Update the password in Apassy?" : "Save this login in Apassy?"), el("small", `${offer.site} · ${offer.username}`));
     identity.append(icon, context);
-    const status = el("p", "Saving needs your approval in Apassy."); status.setAttribute("role", "status");
+    // A blocked offer (locked, not running, no vault) or an ambiguous one says why.
+    const status = el("p", offer.message || "Saving needs your approval in Apassy."); status.setAttribute("role", "status");
     const actions = el("div"); actions.className = "actions";
     let busy = false, visibleSince = null, press;
     // A closed shadow alone does not prevent transparent-host clickjacking.
@@ -62,12 +67,30 @@
       b.addEventListener("click", async (event) => {
         const activated = press?.button === b && performance.now() - press.at < 2000;
         press = null;
-        if (!event.isTrusted || !activated || !visible() || busy || Date.now() >= offer.until) return;
+        if (!event.isTrusted || busy || Date.now() >= offer.until) return;
+        if (!activated || !visible()) {
+          // The owner did press: say why nothing happened. The guard itself stays.
+          if (banner === visibleBanner) status.textContent = `Apassy could not confirm this box is fully visible. Close anything covering it, then press ${label} again.`;
+          return;
+        }
         busy = true;
-        if (name === "dismiss") removeBanner();
-        else if (name === "never") { root.querySelectorAll("button").forEach((button) => { button.disabled = true; }); status.textContent = "Turning off login offers for this site…"; }
-        else { root.querySelectorAll("button").forEach((button) => { button.disabled = true; }); status.textContent = "Confirm in Apassy with your vault passphrase or the available system authentication."; }
+        const disable = (on) => root.querySelectorAll("button").forEach((button) => { button.disabled = on; });
+        if (name === "dismiss") { removeBanner(); if (ambiguous) return; }
+        else if (name === "never") { disable(true); status.textContent = "Turning off login offers for this site…"; }
+        else if (name === "show") { disable(true); status.textContent = "Opening Apassy…"; }
+        else { disable(true); status.textContent = "Confirm in Apassy with your vault passphrase or the available system authentication."; }
         const reply = await send({ type: "login_save_action", id: offer.id, action: name, trustedGesture: true });
+        if (name === "show" && banner === visibleBanner) {
+          status.textContent = reply.ok ? (offer.message || "Saving needs your approval in Apassy.") : reply.message || "Apassy did not answer. Open it, then press Save.";
+          disable(false); busy = false;
+          return;
+        }
+        if (name === "accept" && reply.retry && banner === visibleBanner) {
+          // Still blocked: the password stays in worker memory until the offer ends.
+          status.textContent = reply.message; offer.message = reply.message;
+          disable(false); busy = false;
+          return;
+        }
         if (name === "never" && banner === visibleBanner) {
           if (reply.ok) removeBanner();
           else {
@@ -84,9 +107,10 @@
       });
       return b;
     };
-    actions.append(action("Not now", "dismiss"), action(offer.mode === "update" ? "Update" : "Save", "accept", "primary"));
-    section.append(identity, status, actions, action("Never for this site", "never", "never"));
-    root.append(style, section); document.documentElement.append(banner);
+    if (ambiguous) actions.append(action("Close", "dismiss", "primary"));
+    else actions.append(action("Not now", "dismiss"), ...(offer.blocked ? [action("Show Apassy", "show")] : []), action(primary, "accept", "primary"));
+    section.append(identity, status, actions, ...(ambiguous ? [] : [action("Never for this site", "never", "never")]));
+    root.append(style, section); self.apassyHideLoginSuggestions?.(); document.documentElement.append(banner);
     section.showPopover(); // No focus transfer: the page cannot focus a private button.
     bannerVisibility = observer; observer.observe(section);
     bannerTimer = setTimeout(removeBanner, Math.max(0, offer.until - Date.now()));
@@ -120,8 +144,12 @@
       if (!api.submissionAllowed(scope, submitter)) {
         clearAttempt(); await send({ type: "login_save_cancel", attempt: id }); return;
       }
+      // A transition: navigation, the form or the field replaced or hidden, or the
+      // page cleared the submitted password (many sign-ins stay on the page).
+      const shown = (node) => node.checkVisibility?.({ checkVisibilityCSS: true }) ?? true;
       const changed = location.href !== href || !scope.isConnected || !passwordField.isConnected ||
-        !passwordField.getBoundingClientRect().width || !passwordField.getBoundingClientRect().height;
+        !passwordField.getBoundingClientRect().width || !passwordField.getBoundingClientRect().height ||
+        !shown(scope) || !shown(passwordField) || passwordField.value === "";
       if (changed) {
         clearAttempt();
         if ((await captured).ok) await show(await send({ type: "login_save_ready", attempt: id }));
