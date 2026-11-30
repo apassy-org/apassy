@@ -511,7 +511,7 @@ function renderSave(page, values, message, isError) {
   drawForm({
     id: "save-form",
     fields: [title.wrap, username.wrap],
-    hint: "Approve saving in Apassy. The password comes from the selected form on this page.",
+    hint: "You'll confirm in the Apassy app. The password is taken from the login form you were typing in on this page.",
     submit,
     message,
     isError,
@@ -546,6 +546,14 @@ async function submitSave(page, values, event) {
     document.getElementById("back").focus();
   } else if (result && result.code === "no_password") {
     renderSave({ ...page, hasPassword: false }, values);
+  } else if (result && result.code === "exists" && existingLogin(values.username)) {
+    // This username is already saved for the page: offer to update that login.
+    const login = existingLogin(values.username);
+    openForm(
+      (fresh) =>
+        renderUpdate(fresh, login, "This username is already in Apassy for this page."),
+      "update",
+    );
   } else {
     renderSave(
       page,
@@ -556,7 +564,19 @@ async function submitSave(page, values, event) {
   }
 }
 
-function renderUpdate(page, login) {
+// The one saved login of this page with this username (case-insensitive), or null.
+function existingLogin(username) {
+  const wanted = String(username || "").trim().toLowerCase();
+  const found = (current?.logins || []).filter(
+    (login) =>
+      Number.isInteger(login.item) &&
+      typeof login.username === "string" &&
+      login.username.trim().toLowerCase() === wanted,
+  );
+  return wanted && found.length === 1 ? found[0] : null;
+}
+
+function renderUpdate(page, login, intro = "") {
   const submit = element("button", "action", "Update this login");
   submit.type = "button";
   submit.disabled = !page.hasPassword;
@@ -583,13 +603,13 @@ function renderUpdate(page, login) {
     element("h2", "", "Update this login?"),
     accountContext(login),
     note(
-      `Update the password for ${login.username} in ${login.title || "Login"}?`,
+      `${intro ? `${intro} ` : ""}Update the password for ${login.username} in ${login.title || "Login"}?`,
     ),
     element(
       "p",
       page.hasPassword ? "hint" : "note error",
       page.hasPassword
-        ? "The password comes from the selected form on this page. Website, passkey and one-time code stay in Apassy."
+        ? "The password is taken from the login form you were typing in on this page. Website, passkey and one-time code stay in Apassy."
         : NO_PASSWORD,
     ),
     buttons,
