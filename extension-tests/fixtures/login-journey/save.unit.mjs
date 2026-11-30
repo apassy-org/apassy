@@ -103,10 +103,89 @@ for (const extra of [{ id: "other" }, { frameId: 2 }, { origin: "https://evil.ex
 }
 test("metadata decisions fail closed on errors, wrong origins, ambiguity and a full prefix result", () => {
   const { api } = setup();
-  assert.equal(api.saveDecision(ok({ type: "logins", origin: "https://evil.example", logins: [] }), origin, username), null);
-  assert.equal(api.saveDecision({ ok: false }, origin, username), null);
-  assert.equal(api.saveDecision(ok({ type: "logins", origin, logins: Array.from({ length: 50 }, (_, item) => ({ item, username: username + item })) }), origin, username), null);
-  assert.equal(api.saveDecision(ok({ type: "logins", origin, logins: [{ item: 1, username }, { item: 2, username }] }), origin, username), null);
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(api.saveDecision(ok({ type: "logins", origin: "https://evil.example", logins: [] }), origin, username)), { blocked: "host_failed" });
+  assert.deepEqual(plain(api.saveDecision({ ok: false }, origin, username)), { blocked: "host_failed" });
+  assert.deepEqual(plain(api.saveDecision({ ok: false, code: "vault_locked" }, origin, username)), { blocked: "vault_locked" });
+  assert.deepEqual(plain(api.saveDecision(ok({ type: "logins", origin, logins: Array.from({ length: 50 }, (_, item) => ({ item, username: username + item })) }), origin, username)), { ambiguous: "many" });
+  assert.deepEqual(plain(api.saveDecision(ok({ type: "logins", origin, logins: [{ item: 1, username }, { item: 2, username }] }), origin, username)), { ambiguous: "several" });
+});
+// A host that answers suggestions with `code` (an error) until the test clears it.
+function blockedHost(s, state) {
+  s.bg.setHost((r, { port }) => port.postMessage(
+    r.cmd === "suggestions" ? (state.code ? { ok: false, code: state.code, message: "app text" } : ok({ type: "logins", origin, logins: state.logins || [] })) :
+    r.cmd === "status" ? ok({ type: "status", version: "0.5.8" }) :
+    r.cmd === "show" ? (state.code === "not_running" ? { ok: false, code: "not_running" } : ok({ type: "none" })) :
+    r.cmd === "update" ? ok({ type: "updated", item: r.item, origin, username: r.username }) : ok({ type: "saved", item: 12 })));
+}
+const sent = (s, cmd) => s.bg.natives.flatMap((n) => n.sent).filter((r) => r.cmd === cmd);
+for (const [code, text] of [["vault_locked", "Apassy is locked. Unlock it, then press Save."],
+  ["none_open", "No vault is open in Apassy. Open one, then press Save."],
+  ["not_running", "Apassy is not running. Open it, then press Save."],
+  ["timeout", "Apassy did not answer in time. Open it, then press Save."]]) {
+  test(`a ${code} answer still offers, names the reason, and Save asks the app again`, async () => {
+    const s = setup(); const state = { code }; blockedHost(s, state);
+    await s.capture(); const reply = await s.ready();
+    assert.equal(reply.offer.mode, "save"); assert.equal(reply.offer.blocked, code); assert.equal(reply.offer.message, text);
+    assert(!JSON.stringify(reply).includes(password));
+    // The password waits only in worker memory, until the offer ends.
+    assert.equal(s.api.pendingSaves.get(5).password, password);
+    const accept = { type: "login_save_action", id: reply.offer.id, action: "accept", trustedGesture: true };
+    const again = await s.send(accept);
+    assert.equal(again.ok, false); assert.equal(again.retry, true); assert.equal(again.message, text);
+    assert.equal(sent(s, "suggestions").length, 2); assert.equal(sent(s, "save").length, 0);
+    assert.equal(s.api.pendingSaves.get(5).password, password);
+    state.code = null;
+    const saved = await s.send(accept);
+    assert.equal(saved.ok, true); assert.equal(saved.message, "Login saved in Apassy.");
+    assert.equal(sent(s, "save").length, 1); assert.equal(sent(s, "save")[0].password, password);
+    assert.equal(s.api.pendingSaves.size, 0);
+  });
+}
+test("a blocked offer whose retry finds the saved username updates that login", async () => {
+  const s = setup(); const state = { code: "vault_locked" }; blockedHost(s, state);
+  await s.capture(); const { offer } = await s.ready();
+  state.code = null; state.logins = [{ item: 7, title: "Alice", username }];
+  const result = await s.send({ type: "login_save_action", id: offer.id, action: "accept", trustedGesture: true });
+  assert.equal(result.ok, true); assert.equal(result.message, "Login updated in Apassy.");
+  assert.equal(sent(s, "update").length, 1); assert.equal(sent(s, "update")[0].item, 7); assert.equal(sent(s, "save").length, 0);
+});
+test("Show Apassy on a blocked offer asks the app to come forward and keeps the offer", async () => {
+  const s = setup(); const state = { code: "vault_locked" }; blockedHost(s, state);
+  await s.capture(); const { offer } = await s.ready();
+  const shown = await s.send({ type: "login_save_action", id: offer.id, action: "show", trustedGesture: true });
+  assert.equal(shown.ok, true); assert.equal(sent(s, "show").length, 1);
+  assert.equal(s.api.pendingSaves.get(5).password, password);
+  state.code = "not_running";
+  const failed = await s.send({ type: "login_save_action", id: offer.id, action: "show", trustedGesture: true });
+  assert.equal(failed.ok, false); assert.equal(failed.message, "Apassy is not running. Open it, then press Save.");
+  assert.equal((await s.send({ type: "login_save_action", id: offer.id, action: "show" })).ok, false);
+  assert(!sent(s, "show").some((r) => JSON.stringify(r).includes(password)));
+});
+for (const [logins, text] of [[[{ item: 1, username }, { item: 2, username: username.toUpperCase() }], "Several logins in Apassy use this username. Update the right one in Apassy."],
+  [Array.from({ length: 50 }, (_, item) => ({ item, username: username + item })), "This site has too many logins in Apassy to choose one here. Save or update this login in Apassy."]]) {
+  test(`an ambiguous decision (${logins.length} logins) offers only why, and erases the password`, async () => {
+    const s = setup(logins); await s.capture(); const retained = s.api.pendingSaves.get(5);
+    const { offer } = await s.ready();
+    assert.equal(offer.mode, "ambiguous"); assert.equal(offer.message, text);
+    assert.equal(retained.password, ""); assert.equal(s.api.pendingSaves.size, 0);
+    await s.send({ type: "login_save_action", id: offer.id, action: "accept", trustedGesture: true });
+    assert.equal(sent(s, "save").length + sent(s, "update").length, 0);
+  });
+}
+test("a blocked offer that turns ambiguous on Save saves nothing and erases the password", async () => {
+  const s = setup(); const state = { code: "vault_locked" }; blockedHost(s, state);
+  await s.capture(); const { offer } = await s.ready(); const retained = s.api.pendingSaves.get(5);
+  state.code = null; state.logins = [{ item: 1, username }, { item: 2, username }];
+  const result = await s.send({ type: "login_save_action", id: offer.id, action: "accept", trustedGesture: true });
+  assert.equal(result.ok, false); assert.equal(result.code, "ambiguous"); assert.match(result.message, /Several logins/);
+  assert.equal(retained.password, ""); assert.equal(sent(s, "save").length, 0);
+});
+test("a blocked offer still expires at the absolute deadline", async () => {
+  const s = setup(); blockedHost(s, { code: "vault_locked" });
+  await s.capture(); await s.ready(); const retained = s.api.pendingSaves.get(5);
+  await s.bg.clock.advance(180000);
+  assert.equal(retained.password, ""); assert.equal(s.api.pendingSaves.size, 0);
 });
 test("navigation during metadata lookup cannot resurrect an expired or dismissed offer", async () => {
   const s = setup(); await s.capture();

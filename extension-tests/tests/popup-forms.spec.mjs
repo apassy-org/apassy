@@ -37,7 +37,7 @@ test("the Save view prefills the username and disables Save without a typed pass
   await expect(popup.locator("#title")).toHaveValue(new URL(page.url()).host);
   await expect(popup.locator("#note")).toHaveText("Type your password on the page first.");
   await expect(popup.locator("#save")).toBeDisabled();
-  await expect(popup.locator("#save-form")).toContainText("The password comes from the selected form on this page.");
+  await expect(popup.locator("#save-form")).toContainText("You'll confirm in the Apassy app. The password is taken from the login form you were typing in on this page.");
   // Escape goes back to the list.
   await popup.keyboard.press("Escape");
   await expect(popup.locator("button.login")).toHaveCount(2);
@@ -65,6 +65,29 @@ test("the Save view saves the typed login after the owner check", async ({ h }) 
   await popup.locator("#back").click();
   await expect(popup.locator("button.login")).toHaveCount(2);
   expect(h.requests().map((r) => r.cmd)).toEqual(["status", "logins"]);
+});
+
+test("the Save view turns an exists answer into the update view of that login", async ({ h }) => {
+  const page = await h.openGranted("/typed");
+  // The saved username, in another case: the match is case-insensitive.
+  await page.fill("#username", LOGINS[0].username.toUpperCase());
+  await page.fill("#password", TYPED_PASSWORD);
+  const exists = `The login "Local test" (${LOGINS[0].username}) is already in Apassy for this page. Nothing was saved.`;
+  h.setScenario({ vault: "unlocked", logins: LOGINS, save: { code: "exists", message: exists } });
+  const popup = await h.openPopupPage();
+  await popup.locator("#save-open").click();
+  await popup.locator("#save").click();
+  await expect(popup.locator("main h2")).toHaveText("Update this login?");
+  await expect(popup.locator("#note")).toHaveText(`This username is already in Apassy for this page. Update the password for ${LOGINS[0].username} in ${LOGINS[0].title}?`);
+  await expect(popup.locator("main")).toContainText("The password is taken from the login form you were typing in on this page. Website, passkey and one-time code stay in Apassy.");
+  expect(h.requests("update")).toEqual([]);
+  await popup.getByRole("button", { name: "Update this login", exact: true }).click();
+  await expect(popup.locator("#note")).toContainText("Login updated in Apassy");
+  const updates = h.requests("update");
+  expect(updates).toHaveLength(1);
+  expect(updates[0].item).toBe(LOGINS[0].item); expect(updates[0].username).toBe(LOGINS[0].username);
+  expect(updates[0].password_sha256).toBe(passwordSha256(TYPED_PASSWORD));
+  expect(await popup.content()).not.toContain(TYPED_PASSWORD);
 });
 
 test("the Save view shows exists from the app and keeps the form", async ({ h }) => {

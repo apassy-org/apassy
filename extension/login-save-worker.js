@@ -47,15 +47,46 @@ async function savePeer(sender, liveDocument = false) {
 }
 
 // Match the app's case-insensitive duplicate identity, then use the exact stored
-// username for its update gate. A capped result or multiple matches is ambiguous.
+// username for its update gate. A capped result or multiple matches is ambiguous:
+// the offer then says why and saves nothing. Any other answer blocks the offer
+// with its code, so the banner can name the reason and Save can ask again.
 function saveDecision(answer, origin, username) {
-  if (!answer?.ok || answer.data?.type !== "logins" || answer.data.origin !== origin || !Array.isArray(answer.data.logins)) return null;
+  if (!answer?.ok) return { blocked: typeof answer?.code === "string" ? answer.code : "host_failed" };
+  if (answer.data?.type !== "logins" || answer.data.origin !== origin || !Array.isArray(answer.data.logins)) return { blocked: "host_failed" };
   const logins = answer.data.logins;
   const wanted = username.trim().toLowerCase();
   const exact = logins.filter((l) => typeof l.username === "string" && l.username.trim().toLowerCase() === wanted && Number.isInteger(l.item));
-  if (logins.length >= 50 || exact.length > 1) return null;
+  if (exact.length > 1) return { ambiguous: "several" };
+  if (logins.length >= 50) return { ambiguous: "many" };
   if (exact.length === 1) return { mode: "update", item: exact[0].item, username: exact[0].username };
   return { mode: "save" };
+}
+
+const SAVE_AMBIGUOUS = {
+  several: "Several logins in Apassy use this username. Update the right one in Apassy.",
+  many: "This site has too many logins in Apassy to choose one here. Save or update this login in Apassy.",
+};
+// The reason an offer waits, and the next step. `button` is the banner's action label.
+function saveBlockedMessage(code, button = "Save") {
+  const then = `then press ${button}.`;
+  switch (code) {
+    case "vault_locked": return `Apassy is locked. Unlock it, ${then}`;
+    case "none_open": return `No vault is open in Apassy. Open one, ${then}`;
+    case "not_running": return `Apassy is not running. Open it, ${then}`;
+    case "host_missing": return `${MESSAGES.host_missing} Connect it in Apassy settings, ${then}`;
+    case "busy": return `Apassy is busy with another check. Finish it, ${then}`;
+    case "timeout": return `Apassy did not answer in time. Open it, ${then}`;
+    default: return `Apassy did not answer. Open it, ${then}`;
+  }
+}
+
+// Asks the app (metadata only) whether this login is new, an update, or ambiguous.
+// "changed" when the page, the offer or the login features changed meanwhile.
+async function decideSave(entry, origin, tabId, sender) {
+  const generation = loginFeatureGeneration;
+  const answer = await ask({ cmd: "suggestions", url: origin, username: entry.username });
+  if (!(await savePeer(sender, true)) || pendingSaves.get(tabId) !== entry || entry.until <= Date.now() || generation !== loginFeatureGeneration) return "changed";
+  return saveDecision(answer, origin, entry.username);
 }
 
 async function handleLoginSave(message, sender) {
@@ -114,17 +145,31 @@ async function handleLoginSave(message, sender) {
       entry.ready = true;
       clearTimeout(entry.timer);
       entry.timer = setTimeout(() => forgetSave(tabId), Math.max(0, entry.until - Date.now()));
-      const generation = loginFeatureGeneration;
-      const answer = await ask({ cmd: "suggestions", url: origin, username: entry.username });
-      if (!(await savePeer(sender, true)) || pendingSaves.get(tabId) !== entry || entry.until <= Date.now() || generation !== loginFeatureGeneration) return failure("page_changed");
-      const decision = saveDecision(answer, origin, entry.username);
-      if (!decision) { forgetSave(tabId); return { ok: true, offer: null }; }
-      Object.assign(entry, decision, { offerDocument: sender.documentId });
-      return { ok: true, offer: { id: entry.id, username: entry.username, site: new URL(origin).host,
-        mode: entry.mode, until: entry.until } };
+      // A Save already in progress owns the entry: show no second offer for it.
+      if (entry.accepting) return { ok: true, offer: null };
+      const decision = await decideSave(entry, origin, tabId, sender);
+      if (decision === "changed") return failure("page_changed");
+      const offer = { id: entry.id, username: entry.username, site: new URL(origin).host, until: entry.until };
+      // Never drop an offer silently. An ambiguous one keeps no password: it only says why.
+      if (decision.ambiguous) {
+        forgetSave(tabId);
+        return { ok: true, offer: { ...offer, mode: "ambiguous", message: SAVE_AMBIGUOUS[decision.ambiguous] } };
+      }
+      if (decision.blocked) {
+        Object.assign(entry, { mode: null, item: undefined, blocked: decision.blocked, offerDocument: sender.documentId });
+        return { ok: true, offer: { ...offer, mode: "save", blocked: decision.blocked, message: saveBlockedMessage(decision.blocked) } };
+      }
+      Object.assign(entry, decision, { blocked: null, offerDocument: sender.documentId });
+      return { ok: true, offer: { ...offer, username: entry.username, mode: entry.mode } };
     }
     if (message.type !== "login_save_action" || message.trustedGesture !== true || message.id !== entry.id ||
-        entry.offerDocument !== sender.documentId || !entry.mode || !["accept", "dismiss", "never"].includes(message.action)) return failure("bad_request");
+        entry.offerDocument !== sender.documentId || (!entry.mode && !entry.blocked) ||
+        !["accept", "dismiss", "never", "show"].includes(message.action)) return failure("bad_request");
+    if (message.action === "show") {
+      // Metadata only: brings the app to the front, so the owner can unlock or open it.
+      const answer = await ask({ cmd: "show" });
+      return answer?.ok ? { ok: true } : { ok: false, code: answer?.code || "host_failed", message: saveBlockedMessage(answer?.code) };
+    }
     if (message.action !== "accept") {
       forgetSave(tabId);
       if (message.action === "never") await loginSiteChange(origin, false);
@@ -132,6 +177,17 @@ async function handleLoginSave(message, sender) {
     }
     if (entry.accepting) return failure("busy");
     entry.accepting = true;
+    if (!entry.mode) {
+      // A blocked offer: ask the app again. Proceed only on a clear save/update decision.
+      const decision = await decideSave(entry, origin, tabId, sender);
+      if (decision === "changed") { forgetSave(tabId); return failure("page_changed"); }
+      if (decision.ambiguous) { forgetSave(tabId); return { ok: false, code: "ambiguous", message: SAVE_AMBIGUOUS[decision.ambiguous] }; }
+      if (decision.blocked) {
+        entry.accepting = false; entry.blocked = decision.blocked;
+        return { ok: false, code: decision.blocked, retry: true, message: saveBlockedMessage(decision.blocked) };
+      }
+      Object.assign(entry, decision, { blocked: null });
+    }
     // Negotiate with metadata only. Expiry/navigation can erase the pending
     // password even if an older/missing app stalls during the status probe.
     const compatible = await compatibleGestureRequest({ trusted_gesture: true });
@@ -168,4 +224,4 @@ chrome.tabs.onUpdated?.addListener((tabId, change, tab) => {
   if (pendingSaves.get(tabId)?.origin !== origin) forgetSave(tabId);
   if (saveUsernames.get(tabId)?.origin !== origin) forgetSaveUsername(tabId);
 });
-self.apassySaveTest = { handleLoginSave, saveDecision, pendingSaves, saveUsernames };
+self.apassySaveTest = { handleLoginSave, saveDecision, saveBlockedMessage, pendingSaves, saveUsernames };
