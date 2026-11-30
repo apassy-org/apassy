@@ -144,12 +144,13 @@
       if (!api.submissionAllowed(scope, submitter)) {
         clearAttempt(); await send({ type: "login_save_cancel", attempt: id }); return;
       }
-      // A transition: navigation, the form or the field replaced or hidden, or the
-      // page cleared the submitted password (many sign-ins stay on the page).
+      // A transition: navigation, or the form or the field replaced or hidden. A page
+      // that only clears the password field is not one: a failed sign-in looks the same,
+      // and an offer then could replace a saved password with a mistyped one.
       const shown = (node) => node.checkVisibility?.({ checkVisibilityCSS: true }) ?? true;
       const changed = location.href !== href || !scope.isConnected || !passwordField.isConnected ||
         !passwordField.getBoundingClientRect().width || !passwordField.getBoundingClientRect().height ||
-        !shown(scope) || !shown(passwordField) || passwordField.value === "";
+        !shown(scope) || !shown(passwordField);
       if (changed) {
         clearAttempt();
         if ((await captured).ok) await show(await send({ type: "login_save_ready", attempt: id }));

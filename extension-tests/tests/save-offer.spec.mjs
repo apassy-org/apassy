@@ -48,7 +48,7 @@ async function submitTyped(page, username = "new@example.test") {
   await type(page, "#username", username); await type(page, "#password", OFFER_PASSWORD);
   await page.locator("#submit").click();
 }
-for (const path of ["signin", "signup", "xhr", "click", "change", "step1", "clear"]) {
+for (const path of ["signin", "signup", "xhr", "click", "change", "step1", "replace"]) {
   test(`typed ${path} offers ${path === "change" ? "update" : "save"} after navigation or a fetch transition`, async ({ h }) => {
     const existing = path === "change";
     const { page, cdp } = await setup(h, "/offer/" + path, existing);
@@ -191,8 +191,18 @@ test("a press refused by the visibility guard says why", async ({ h }) => {
   await press(cdp, "Save");
   await expect.poll(() => h.requests("save").length, HOST_WAIT).toBe(1);
 });
+test("a page that only clears the password field offers nothing", async ({ h }) => {
+  // A failed sign-in often clears the password and keeps the form: no offer, so a
+  // mistyped password cannot replace a saved one.
+  const { page } = await setup(h, "/offer/clear");
+  await submitTyped(page);
+  await expect(page.locator("#status")).toHaveText("Signed in");
+  await page.waitForTimeout(2500);
+  await expect(page.locator("[data-apassy-save-offer]")).toHaveCount(0);
+  expect(h.requests("save")).toEqual([]); expect(h.requests("update")).toEqual([]);
+});
 test("the save banner closes the account suggestions and keeps them closed", async ({ h }) => {
-  const { page, cdp } = await setup(h, "/offer/clear");
+  const { page, cdp } = await setup(h, "/offer/replace");
   const suggestions = page.locator("[data-apassy-login-suggestions]");
   await page.locator("#username").click();
   await expect(suggestions).toHaveCount(1);

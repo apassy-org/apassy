@@ -58,8 +58,10 @@ only after trusted input in that password field. Apassy filling clears that inpu
 marker. Cross-origin form actions, OTP/search forms, ambiguous password pairs and
 mismatching confirmations are refused. Marked new-password fields take precedence
 on password-change forms. A navigation to another document in the same tab/origin,
-or a same-document URL change/form removal/hiding after submission, or the page
-clearing the submitted password field, makes an offer eligible. This detects a submission and transition, not proof of authentication.
+or a same-document URL change/form removal/hiding after submission, makes an offer
+eligible. A page that only clears the submitted password field does not: a failed
+sign-in looks the same, and an update offer could then replace a saved password with a
+mistyped one. This detects a submission and transition, not proof of authentication.
 
 The top-frame isolated content script passes the typed value directly to a worker
 Map. Each entry is bound to the tab, exact origin and source document; it is
