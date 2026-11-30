@@ -2,3 +2,4 @@
 16-small-window
 07-devices-relay
 05-settings
+02-first-run-mistakes

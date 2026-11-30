@@ -36,18 +36,20 @@ hover vault-menu
 tap "New vault"
 wait 2
 shot new-vault-form
+tap "Name" field
 type Work
-key enter
+tap "Passphrase" field
 type another passphrase for work
-key enter
+tap "Repeat" field
 type another passphrase for work
+shot new-vault-filled
 key enter
 wait 6
 shot second-vault-open
 click 100 704
 wait 1
 hover vault-menu-two
-tap "Personal" in=0,400,400,700
+tap "Personal" in=0,380,420,700 optional
 wait 3
 shot back-to-first
 when "locked" type a new passphrase for the flow test

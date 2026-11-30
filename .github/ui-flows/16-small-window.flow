@@ -27,3 +27,12 @@ xclick 1304 190
 wait 3
 side small-after-dismiss
 shot main-after-dismiss
+# The main window is hidden (taken off the screen): does the small window still come?
+xhide
+ask
+wait 8
+side small-while-main-hidden
+xshow
+wait 3
+shot main-after-show
+side small-after-show

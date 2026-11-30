@@ -38,6 +38,16 @@ wait 8
 scroll 850 450 -3000
 wait 1
 shot joined
+tap "Download Copy"
+wait 4
+shot download
+pass
+wait 4
+shot shared-passphrase
+type $PASS
+key enter
+wait 10
+shot shared-open
 click 100 704
 wait 1
-shot vault-menu
+hover vault-menu

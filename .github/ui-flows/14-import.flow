@@ -12,7 +12,10 @@ shot import-path
 tap "Read"
 wait 4
 shot import-preview
-tap "Import" in=300,200,900,740
+tap "Select all"
+wait 1
+shot import-all-selected
+tap "Import 3 credentials"
 wait 3
 pass
 wait 5

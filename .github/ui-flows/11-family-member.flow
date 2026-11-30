@@ -18,13 +18,13 @@ A: shot a-connect
 A: tap "Invite"
 A: wait 2
 A: shot a-invite-sheet
-A: tap "Create Link"
-A: wait 3
-A: shot a-invite-link
-A: tap "Copy"
+A: when "Create Link" tap "Create Link"
+A: wait 2
+A: tap "Copy" in=300,150,900,600
 A: wait 1
 A: clip INVITE
-A: tap "Done"
+A: print INVITE
+A: tap "Done" in=300,150,900,600
 A: wait 1
 # The invited person: a new vault on another computer, no account yet.
 B: start
@@ -45,16 +45,22 @@ B: wait 3
 B: pass
 B: wait 5
 B: shot b-recovery-code
-B: tap "I Saved It"
-B: wait 3
+B: tap "I Saved It" in=600,440,900,570
+B: wait 4
 B: shot b-account
-B: tap "Join"
+B: tap "Choose a Plan" optional
+B: wait 3
+B: shot b-plans
+B: key escape
+B: wait 1
+B: tap "Join" in=516,100,1180,740
 B: wait 2
 B: shot b-join-sheet
+B: click 590 360
 B: paste $INVITE
 B: wait 1
 B: shot b-join-pasted
-B: tap "Join"
+B: tap "Join" in=300,300,900,560
 B: wait 3
 B: pass
 B: wait 5
@@ -62,9 +68,15 @@ B: shot b-request-sent
 B: when "Done" tap "Done"
 B: when "OK" tap "OK"
 # The owner sees the request and confirms the person.
-A: sleep 6
+A: sleep 8
+A: key cmd+1
+A: wait 1
+A: key cmd+comma
+A: wait 2
+A: tap "Connect" in=224,190,510,235
+A: wait 4
 A: shot a-request
-A: tap "Confirm"
+A: tap "Confirm" in=516,100,1180,740
 A: wait 3
 A: shot a-confirm-member
 A: pass
@@ -93,6 +105,7 @@ B: wait 1
 B: shot b-shared-vaults
 B: tap "Accept Shared Vault"
 B: wait 2
+B: click 590 380
 B: paste $SHARE
 B: wait 1
 B: shot b-accept-code
@@ -125,9 +138,16 @@ B: wait 8
 B: scroll 850 450 -3000
 B: wait 1
 B: shot b-joined
-B: click 100 704
-B: wait 1
-B: shot b-vault-menu
+B: tap "Download Copy" optional
+B: wait 4
+B: shot b-download
+B: pass
+B: wait 4
+B: shot b-shared-passphrase
+B: type $PASS
+B: key enter
+B: wait 10
+B: shot b-shared-open
 A: scroll 850 450 -3000
 A: wait 1
 A: shot a-end

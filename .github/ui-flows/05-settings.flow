@@ -31,7 +31,7 @@ wait 2
 shot sync-relay-sheet
 key escape
 wait 1
-tap "Open a Synced Vault"
+click 622 324
 wait 2
 shot open-synced-vault
 key escape
@@ -58,11 +58,14 @@ shot devices
 tap "Add an iPhone or a computer"
 wait 4
 shot add-device-sheet
+# The relay of the sheet is the hosted one: here it cannot be reached.
+tap "Connect" in=600,480,900,530
+wait 3
+pass
+wait 12
+shot add-device-unreachable
 key escape
 wait 1
-click 1124 551
-wait 4
-shot relay-questions-toggle
 key escape
 wait 1
 tap "Connect" in=224,190,510,235
@@ -98,7 +101,10 @@ tap "Connect" in=900,290,1180,320 optional
 wait 2
 shot tools-connect-agent
 key escape
-wait 1
+wait 2
+shot after-tools-connect-cancel
+key cmd+comma
+wait 2
 tap "Updates" in=224,336,510,385
 wait 2
 shot updates

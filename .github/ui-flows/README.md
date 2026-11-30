@@ -62,6 +62,7 @@ Steps of the driver:
 | `read NAME REGEX` | keep the first match of REGEX in the text of the screen |
 | `file PATH TEXT` | write a synthetic file (`$TMP` is the scratch folder of the flow) |
 | `xclick X Y`, `xtype TEXT`, `xkey NAME` | a click or keys of the X server, for the other window of the app (the tour reaches only the main one) |
+| `xhide`, `xshow` | take the main window off the screen, and bring it back |
 | `start`, `stop` | open or close the window of an actor |
 | `sleep S`, `note TEXT` | wait without the window; a line for the log |
 

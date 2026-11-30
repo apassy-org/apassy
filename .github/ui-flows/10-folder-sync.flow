@@ -23,16 +23,20 @@ B: tap "Use a vault from another computer"
 B: wait 2
 B: shot b-synced-folder
 B: tap "Choose another file"
-B: wait 2
+B: wait 3
 B: shot b-choose-file
-B: tap "Full path" field optional
-B: type $TMP/synced/Personal.apassy
+B: tap "Details"
 B: wait 1
+B: shot b-details
+B: tap "Full path" field
+B: type $TMP/synced/Personal.apassy
+B: key enter
+B: wait 2
 B: shot b-path-typed
 B: tap "Existing vault passphrase" field optional
 B: type $PASS
 B: shot b-passphrase-typed
-B: tap "Use this vault" optional
+B: tap "Use this vault"
 B: wait 10
 B: shot b-vault-open
 B: expect "Stripe live"

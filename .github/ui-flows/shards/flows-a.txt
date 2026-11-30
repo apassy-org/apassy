@@ -2,3 +2,4 @@
 13-backup-restore
 14-import
 15-passphrase-and-vaults
+01-first-run

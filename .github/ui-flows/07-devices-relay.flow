@@ -28,7 +28,7 @@ wait 3
 tap "Revoke" row="Synthetic iPhone"
 wait 2
 shot revoke-phone
-tap "Revoke" last
+tap "Revoke" in=300,300,900,560
 wait 2
 pass
 wait 4

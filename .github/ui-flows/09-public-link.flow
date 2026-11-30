@@ -23,6 +23,7 @@ shot link-made
 tap "Copy Link"
 wait 1
 clip LINK
+print LINK
 shot link-copied
 key escape
 wait 1

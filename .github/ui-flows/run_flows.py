@@ -201,7 +201,7 @@ class Screen:
                             "-negate", "-colorspace", "Gray", "-resize", "500%", str(tmp)], check=True)
             out = subprocess.run(["tesseract", str(tmp), "stdout", "--psm", "7"],
                                  capture_output=True, text=True).stdout
-            label = " ".join(out.split())
+            label = re.sub(r"^[|l1]\s+(?=[A-Z])", "I ", " ".join(out.split()))
             if plain(label):
                 words.append(Word(label, x0, y0, x1, y1, 90.0))
         return words
@@ -211,8 +211,12 @@ def lines_of(words: list) -> list:
     """Words in reading order, as lines: lists of words whose centres share a height."""
     lines = []
     for word in sorted(words, key=lambda w: (w.cy, w.x0)):
+        height = word.y1 - word.y0
         for line in lines:
-            if abs(line[0].cy - word.cy) <= 6:
+            first = line[0]
+            shared = min(first.y1, word.y1) - max(first.y0, word.y0)
+            small = max(1.0, min(first.y1 - first.y0, height))
+            if abs(first.cy - word.cy) <= 6 or (shared >= 0.55 * small and abs(first.cy - word.cy) <= 12):
                 line.append(word)
                 break
         else:
@@ -236,6 +240,7 @@ def find_text(screen: Screen, text: str, box=None, every=False) -> list:
     if not want:
         return []
     ranks = {0: [], 1: [], 2: []}
+    nearness = {}
     for name in READINGS:
         for line in lines_of(screen.reading(name)):
             for start in range(len(line)):
@@ -260,9 +265,11 @@ def find_text(screen: Screen, text: str, box=None, every=False) -> list:
                         line[end + 1].x0 - line[end].x1 <= 12
                     if got == want:
                         ranks[1 if (before or after) else 0].append(hit)
-                    elif len(want) >= 5 and abs(len(got) - len(want)) <= 2 and \
-                            difflib.SequenceMatcher(None, got, want).ratio() >= 0.84:
-                        ranks[2].append(hit)
+                    elif len(want) >= 5 and abs(len(got) - len(want)) <= 2:
+                        ratio = difflib.SequenceMatcher(None, got, want).ratio()
+                        if ratio >= 0.84:
+                            ranks[2].append(hit)
+                            nearness[hit] = max(ratio, nearness.get(hit, 0))
         if ranks[0] and not every:
             break
     hits = []
@@ -272,7 +279,11 @@ def find_text(screen: Screen, text: str, box=None, every=False) -> list:
                 hits.append(hit)
         if hits and rank == 0:
             break  # matches that stand alone: the others are parts of longer texts
-    hits.sort(key=lambda h: (round(h[1] / 4), h[0]))
+    if hits and all(hit in nearness for hit in hits) and not any(ranks[0]) and not any(ranks[1]):
+        # Only near matches: the nearest first.
+        hits.sort(key=lambda h: -nearness[h])
+    else:
+        hits.sort(key=lambda h: (round(h[1] / 4), h[0]))
     return hits
 
 
@@ -290,6 +301,15 @@ def screen_text(screen: Screen) -> str:
     for word in sorted(screen.reading("fills"), key=lambda w: (w.cy, w.x0)):
         out.append(f"{int(word.cy):4d} {int(word.x0):4d}  [button] {word.text}")
     return "\n".join(out) + "\n"
+
+
+def owner_check_on(screen: Screen) -> bool:
+    """True when the owner check shows: its title, its hint, or a Passphrase field with
+    the filled button Confirm (the title of a dimmed sheet is not always read)."""
+    if find_text(screen, OWNER_CHECK) or find_text(screen, "Type your vault passphrase"):
+        return True
+    confirm = any(plain(word.text) == "confirm" for word in screen.reading("fills"))
+    return confirm and bool(find_text(screen, "Passphrase", every=True))
 
 
 # ---------------------------------------------------------------- one window
@@ -687,7 +707,7 @@ class Run:
         elif verb == "pass":
             # pass [PASSPHRASE]: answer the owner check when it shows (on Linux: the
             # passphrase of the vault, then Return).
-            if find_text(self.look(actor), OWNER_CHECK):
+            if owner_check_on(self.look(actor)):
                 actor.send([f"type {rest or PASS}", "key enter"])
                 self.record(n, shown, True, "the check was there")
             else:
@@ -706,6 +726,17 @@ class Run:
         elif verb == "xclick":
             x, y = (int(v) for v in rest.split()[:2])
             actor.xclick(x, y)
+            self.record(n, shown, True)
+        elif verb in ("xhide", "xshow"):
+            # The main window off the screen (unmapped), and back: what the app does
+            # for a request while its window is hidden.
+            subprocess.run(["xdotool", "windowunmap" if verb == "xhide" else "windowmap", actor.main],
+                           env=actor.xenv(), capture_output=True)
+            time.sleep(1.0)
+            if verb == "xshow":
+                subprocess.run(["xdotool", "windowmove", actor.main, "0", "0"], env=actor.xenv(), capture_output=True)
+                subprocess.run(["xdotool", "windowfocus", actor.main], env=actor.xenv(), capture_output=True)
+                time.sleep(1.0)
             self.record(n, shown, True)
         elif verb in ("xtype", "xkey"):
             done = actor.xtype(text=rest) if verb == "xtype" else actor.xtype(key=rest)
@@ -726,7 +757,7 @@ class Run:
             opts = dict(a.split("=", 1) for a in args[1:] if "=" in a and not a.startswith("+"))
             flags = [a for a in args[1:] if "=" not in a]
             if verb == "tap":
-                hits = self.find(actor, text, opts, tries=1 if "optional" in flags else 3)
+                hits = self.find(actor, text, opts, tries=1 if "optional" in flags else 2)
                 index = next((int(f[1:]) - 1 for f in flags if re.fullmatch(r"#\d+", f)), 0)
                 if "last" in flags and hits:
                     index = len(hits) - 1
