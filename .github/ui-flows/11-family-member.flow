@@ -56,7 +56,6 @@ B: wait 1
 B: tap "Join" in=516,100,1180,740
 B: wait 2
 B: shot b-join-sheet
-B: click 590 360
 B: paste $INVITE
 B: wait 1
 B: shot b-join-pasted
@@ -105,7 +104,6 @@ B: wait 1
 B: shot b-shared-vaults
 B: tap "Accept Shared Vault"
 B: wait 2
-B: click 590 380
 B: paste $SHARE
 B: wait 1
 B: shot b-accept-code
@@ -139,15 +137,27 @@ B: scroll 850 450 -3000
 B: wait 1
 B: shot b-joined
 B: tap "Download Copy" optional
-B: wait 4
+B: wait 6
 B: shot b-download
-B: pass
-B: wait 4
-B: shot b-shared-passphrase
-B: type $PASS
-B: key enter
+B: when "Vault passphrase" type $PASS
+B: when "Vault passphrase" key enter
+B: wait 10
+B: shot b-after-download
+# When the vault is not open yet: the vault menu, Use a vault from Apassy Connect.
+B: unless "Stripe live" click 100 704
+B: wait 1
+B: hover b-vault-menu
+B: when "Use a vault from Apassy Connect" tap "Use a vault from Apassy Connect"
+B: wait 5
+B: shot b-open-connect-list
+B: when "Use This Vault" tap "Use This Vault"
+B: wait 6
+B: shot b-open-connect-passphrase
+B: when "Vault passphrase" type $PASS
+B: when "Vault passphrase" key enter
 B: wait 10
 B: shot b-shared-open
+B: expect "Stripe live"
 A: scroll 850 450 -3000
 A: wait 1
 A: shot a-end

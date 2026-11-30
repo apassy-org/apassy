@@ -38,16 +38,25 @@ wait 8
 scroll 850 450 -3000
 wait 1
 shot joined
-tap "Download Copy"
-wait 4
+tap "Download Copy" optional
+wait 6
 shot download
-pass
-wait 4
-shot shared-passphrase
-type $PASS
-key enter
+when "Vault passphrase" type $PASS
+when "Vault passphrase" key enter
 wait 10
-shot shared-open
-click 100 704
+shot after-download
+# When the vault is not open yet: the vault menu, Use a vault from Apassy Connect.
+unless "Garden gate code" click 100 704
 wait 1
 hover vault-menu
+when "Use a vault from Apassy Connect" tap "Use a vault from Apassy Connect"
+wait 5
+shot open-connect-list
+when "Use This Vault" tap "Use This Vault"
+wait 6
+shot open-connect-passphrase
+when "Vault passphrase" type $PASS
+when "Vault passphrase" key enter
+wait 10
+shot shared-open
+expect "Garden gate code"
