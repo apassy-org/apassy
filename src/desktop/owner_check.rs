@@ -2176,7 +2176,7 @@ impl OwnerRequest {
                 team_id: None,
             } => format!(
                 concat!(
-                    "Connect this vault to the Apassy relay at {relay_url} for iPhone approvals. No account or subscription is needed. Your other devices of this vault can then answer the questions, and ",
+                    "Connect this vault to the Apassy relay at {relay_url} for iPhone approvals. Your other devices of this vault can then answer the questions, and ",
                     crate::allow_there!(),
                     ". The relay sees no command and no credential."
                 ),

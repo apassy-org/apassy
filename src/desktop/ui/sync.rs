@@ -233,6 +233,9 @@ pub(crate) enum SyncSheet {
     // Unused since Settings > Devices lists every device itself (plan S2–S3, unit N7).
     #[allow(dead_code)]
     RemoveQuestionsDevice { id: String, uuid: String },
+    /// "Open a Synced Vault…": "Use a vault from another Mac" over Settings. The open
+    /// vault `id` stays open until another vault opens in its place.
+    OpenSynced { id: String },
 }
 
 impl SyncSheet {
@@ -250,7 +253,8 @@ impl SyncSheet {
         | Self::Devices { id }
         | Self::QuestionsTeam { id }
         | Self::AddIphone { id }
-        | Self::RemoveQuestionsDevice { id, .. }) = self;
+        | Self::RemoveQuestionsDevice { id, .. }
+        | Self::OpenSynced { id }) = self;
         id
     }
 }
@@ -1356,6 +1360,7 @@ impl DesktopApp {
         }
         self.vault_list.registry = registry;
         self.save_vault_list();
+        self.leave_unlocked_vault(ctx);
         let opened = self.owner_ui.session.open_file(&path);
         if self.apply(opened, "The synced vault is open.").is_none() {
             return;
@@ -2038,7 +2043,7 @@ pub(super) fn settings_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
     } else if sync_now {
         app.sync_now();
     } else if open_synced {
-        app.leave_vault_for(Step::OpenSynced, Some(&ctx));
+        app.open_synced_sheet(Some(&ctx));
     } else if let Some((id, pick)) = action {
         let on = app
             .vault_list
@@ -2105,7 +2110,8 @@ pub(super) fn sheet(app: &mut DesktopApp, ctx: &egui::Context, sheet: &SyncSheet
     | SyncSheet::Devices { id }
     | SyncSheet::QuestionsTeam { id }
     | SyncSheet::AddIphone { id }
-    | SyncSheet::RemoveQuestionsDevice { id, .. }) = sheet;
+    | SyncSheet::RemoveQuestionsDevice { id, .. }
+    | SyncSheet::OpenSynced { id }) = sheet;
     let Some(entry) = app.vault_list.registry.get(id).cloned() else {
         close_sheet(app, ctx);
         return false;
@@ -2129,6 +2135,7 @@ pub(super) fn sheet(app: &mut DesktopApp, ctx: &egui::Context, sheet: &SyncSheet
             questions::remove_device_sheet(app, ctx, &entry, uuid)
         }
         SyncSheet::Devices { .. } => relay::devices_sheet(app, ctx, &entry),
+        SyncSheet::OpenSynced { .. } => open_synced_sheet(app, ctx, &entry),
     };
     if escape {
         app.relay_sheet_closed();
@@ -2441,6 +2448,15 @@ fn replace_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &VaultEntry) 
 
 /// Begin second-Mac setup. Discard stale panel results and old form data.
 pub(super) fn begin_open(app: &mut DesktopApp) {
+    clear_open_form(app);
+    app.ui.start = Step::OpenSynced;
+    app.ui.focus_start_field = true;
+    app.ui.focus.focus_page_start();
+}
+
+/// The form of "Use a vault from another Mac" without a choice, a typed passphrase, or a
+/// join.
+fn clear_open_form(app: &mut DesktopApp) {
     app.files.forget();
     app.vault_list.name_input.clear();
     app.owner_ui.passphrase.zeroize();
@@ -2453,9 +2469,66 @@ pub(super) fn begin_open(app: &mut DesktopApp) {
     app.sync.open_next_download = None;
     app.relay_join_cancel();
     app.relay_fill_fields();
-    app.ui.start = Step::OpenSynced;
-    app.ui.focus_start_field = true;
-    app.ui.focus.focus_page_start();
+}
+
+impl DesktopApp {
+    /// "Open a Synced Vault…" of Settings > Vault: the screen of "Use a vault from another
+    /// Mac" as a sheet. The open vault stays open and unlocked; only a vault that opens
+    /// in its place locks it ([`DesktopApp::leave_unlocked_vault`]).
+    pub(crate) fn open_synced_sheet(&mut self, ctx: Option<&egui::Context>) {
+        let Some(id) = self.vault_list.current.clone() else {
+            return;
+        };
+        self.sync.relay.source = OpenSource::Folder;
+        self.sync_open_sheet(SyncSheet::OpenSynced { id }, ctx);
+        clear_open_form(self);
+        self.ui.focus_start_field = true;
+    }
+}
+
+/// The sheet of "Open a Synced Vault…". Its source "Apassy Connect" needs the account
+/// session of the start screen, so that choice says first that the open vault closes.
+fn open_synced_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &VaultEntry) -> bool {
+    let mut done = false;
+    let mut leave_for_connect = false;
+    let response = kit::sheet(ctx, "open-synced", 520.0, |ui| {
+        kit::sheet_title(
+            ui,
+            concat!("Use a vault from another ", crate::computer!()),
+            None,
+        );
+        kit::sheet_body(ui, |ui| {
+            if open_source(app, ui) == OpenSource::Connect {
+                kit::paragraph(
+                    ui,
+                    format!("This closes “{}”.", entry.name),
+                    Font::Callout,
+                    kit::palette().secondary,
+                );
+                ui.add_space(8.0);
+                leave_for_connect = kit::button(ui, "Continue", Style::Prominent).clicked();
+            } else {
+                open_source_screen(app, ui);
+            }
+        });
+        kit::sheet_buttons(
+            ui,
+            |_| {},
+            |ui| {
+                done = kit::button(ui, "Cancel", Style::Bordered).clicked();
+            },
+        );
+    });
+    if leave_for_connect {
+        app.leave_vault_for_connect(Some(ctx));
+        return false;
+    }
+    if done || response.escape {
+        clear_open_form(app);
+        forget_secret_field(ctx, VAULT_PASSPHRASE_FIELD);
+        cancel_sheet(app, ctx);
+    }
+    false
 }
 
 /// Second-Mac setup remains available from a locked vault.
@@ -2676,6 +2749,12 @@ pub(super) fn open_screen(app: &mut DesktopApp, ui: &mut egui::Ui) {
         .color(kit::palette().label),
     );
     ui.add_space(6.0);
+    open_source(app, ui);
+    open_source_screen(app, ui);
+}
+
+/// The segment of the three sources. Returns the chosen one.
+fn open_source(app: &mut DesktopApp, ui: &mut egui::Ui) -> OpenSource {
     let before = app.sync.relay.source;
     kit::segmented(
         ui,
@@ -2691,6 +2770,11 @@ pub(super) fn open_screen(app: &mut DesktopApp, ui: &mut egui::Ui) {
         app.ui.focus_start_field = true;
     }
     ui.add_space(8.0);
+    app.sync.relay.source
+}
+
+/// The screen of the chosen source.
+fn open_source_screen(app: &mut DesktopApp, ui: &mut egui::Ui) {
     if app.sync.relay.source == OpenSource::Relay {
         relay::open_screen(app, ui);
         return;
@@ -2928,8 +3012,9 @@ pub(super) fn open_screen(app: &mut DesktopApp, ui: &mut egui::Ui) {
             app.sync_open_vault(&file, Some(&ctx));
         }
     } else {
-        let mut details = app.ui.is_expanded("sync-open-details");
-        if kit::disclosure(ui, &mut details, "Details").changed() {
+        // Nothing found: the path field shows at once, under the message.
+        let mut details = found.is_empty() || app.ui.is_expanded("sync-open-details");
+        if !found.is_empty() && kit::disclosure(ui, &mut details, "Details").changed() {
             app.ui.set_expanded("sync-open-details", details);
         }
         if details {

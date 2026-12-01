@@ -80,7 +80,7 @@ use crate::desktop::owner_check::{OwnerRequest, Task, TaskPoll};
 use crate::node::{MoveDone, MoveStart};
 use crate::questions::{QuestionsClient, TeamDevice};
 use crate::relay::membership::{
-    FREE_RELAY_PATHS_END_VERSION, PathEnded, QuestionsAvailability, adopt_questions_team,
+    PathEnded, QuestionsAvailability, adopt_questions_team,
     disable_questions, enable_questions, finish_move_to_connect, join_questions_team,
     leave_hosted_team, new_questions_team, on_hosted_relay, questions_availability,
     questions_membership, questions_only, retiring_questions_membership, this_device,
@@ -117,15 +117,19 @@ pub(crate) const REMOVED_SYNC: &str = concat!(
 pub(crate) const CONNECT_MOVE_WAITS: &str = "Approvals now go through Apassy Connect.";
 
 /// The notice of ADR 0037 D14 (plan s7 unit N1): the free approvals through the hosted
-/// relay end with [`FREE_RELAY_PATHS_END_VERSION`]. Settings > Devices shows it under
-/// "Get approvals on your iPhone" while the questions of the vault go through the hosted
-/// relay, and the sheet of that link shows it before a new Connect team. A relay that the
-/// owner runs gets no notice.
+/// relay ended with [`crate::relay::membership::FREE_RELAY_PATHS_END_VERSION`], so they
+/// need Apassy Connect.
+/// Settings > Devices shows it under "Get approvals on your iPhone" while the questions
+/// of the vault go through the hosted relay, and the sheet of that link shows it before a
+/// new Connect team. A relay that the owner runs gets no notice.
 pub(crate) fn free_approvals_notice(relay_url: &str) -> Option<String> {
     on_hosted_relay(relay_url).then(|| {
-        format!(
-            concat!("Free approvals through apassy-relay.wyderka.cc end with Apassy {FREE_RELAY_PATHS_END_VERSION}. Keep them free over Tailscale with this ", crate::computer!(), " as the node, or use Apassy Connect (paid).")
-        , FREE_RELAY_PATHS_END_VERSION = FREE_RELAY_PATHS_END_VERSION)
+        concat!(
+            "Approvals through apassy-relay.wyderka.cc need Apassy Connect (paid). Or keep them free over Tailscale with this ",
+            crate::computer!(),
+            " as the node."
+        )
+        .to_owned()
     })
 }
 
@@ -1837,7 +1841,7 @@ pub(super) fn team_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &Vaul
             ui,
             "Get approvals on your iPhone",
             Some(
-                "Connect your iPhone to approve requests from this vault on any network. No account or subscription is needed. Your vault keeps syncing as it does now.",
+                "Connect your iPhone to approve requests from this vault on any network. Your vault keeps syncing as it does now.",
             ),
         );
         kit::section(

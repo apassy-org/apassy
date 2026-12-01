@@ -1234,15 +1234,17 @@ pub(crate) const OLDER_COPY_WORDS: &str = "The copy on the relay uses another pa
 /// The notice of ADR 0037 D14 for relay sync (plan s7 unit N1): under the relay row of
 /// Settings > Vault > Sync while the vault syncs through the hosted relay. A relay that
 /// the owner runs gets no notice. Relay sync is not the paid feature (plans section 5):
-/// the hosted store becomes part of Apassy Connect, and an own node stays free.
+/// the hosted store is part of Apassy Connect, and an own node stays free.
 pub(crate) fn relay_sync_notice(relay_url: &str) -> Option<String> {
-    crate::relay::membership::on_hosted_relay(relay_url).then(|| {
-        format!(
-            concat!("Relay sync on apassy-relay.wyderka.cc is free until Apassy {}. Then the hosted store is part of Apassy Connect; your own ", crate::computer!(), " or Linux node can be the sync home (free)."),
-            crate::relay::membership::FREE_RELAY_PATHS_END_VERSION
-        )
-    })
+    crate::relay::membership::on_hosted_relay(relay_url).then(|| HOSTED_STORE_WORDS.to_owned())
 }
+
+/// Where relay sync lives since the free paths ended (plans sections 3 and 5).
+const HOSTED_STORE_WORDS: &str = concat!(
+    "On apassy-relay.wyderka.cc, relay sync is part of Apassy Connect. Your own ",
+    crate::computer!(),
+    " or Linux node can be the sync home (free)."
+);
 
 /// Whether "New relay copy" asks for a team code (plan s7 unit S0): on the hosted relay
 /// (an empty address is the hosted one) only when the owner chose "Relay with a team
@@ -1257,17 +1259,15 @@ pub(crate) fn needs_team_code(url_input: &str, with_code: bool) -> bool {
 }
 
 /// The words of "New relay copy" without a team code (plans section 4.1): what Apassy
-/// does, and that the free relay sync ends with Apassy Connect, by version (N1).
+/// does, and where relay sync lives since the free paths ended (N1).
 pub(crate) fn codeless_copy_words() -> String {
     format!(
         concat!(
             "No team code needed. Apassy makes a key for this ",
             crate::computer!(),
-            ", keeps it in the vault, and uploads the encrypted copy. Relay sync is free until Apassy Connect starts with Apassy {}; then the hosted store is part of Apassy Connect, and your own ",
-            crate::computer!(),
-            " or Linux node can be the sync home (free)."
+            ", keeps it in the vault, and uploads the encrypted copy. {}"
         ),
-        crate::relay::membership::FREE_RELAY_PATHS_END_VERSION
+        HOSTED_STORE_WORDS
     )
 }
 
@@ -5201,6 +5201,7 @@ impl DesktopApp {
             self.relay_share_connect();
         }
         self.save_vault_list();
+        self.leave_unlocked_vault(ctx);
         let opened = self.owner_ui.session.open_file(&path);
         self.apply(opened, "The vault is open.")?;
         self.reset_vault_state(ctx);
@@ -6015,7 +6016,7 @@ pub(super) fn add_mac_sheet(
     let (title, intro, asks) = if iphone {
         (
             format!("Connect your iPhone to “{}”", entry.name),
-            "On your iPhone, open the same vault from iCloud Drive, open Requests, and choose Connect this iPhone. Scan this code, compare the safety words, and confirm here. Requests work on any network; answers use Face ID. No account or subscription is needed. This code works once, for 10 minutes. After reinstalling, use a new code and remove the old iPhone in Devices.",
+            "On your iPhone, open the same vault from iCloud Drive, open Requests, and choose Connect this iPhone. Scan this code, compare the safety words, and confirm here. Requests work on any network; answers use Face ID. This code works once, for 10 minutes. After reinstalling, use a new code and remove the old iPhone in Devices.",
             "asks for the questions of",
         )
     } else {

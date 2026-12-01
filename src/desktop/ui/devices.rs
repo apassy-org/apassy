@@ -145,7 +145,7 @@ pub(crate) const RELAY_QUESTIONS_ON: &str =
 pub(crate) const RELAY_QUESTIONS_OFF: &str =
     "Off. Answer on your other devices away from this network.";
 pub(crate) const RELAY_QUESTIONS_NEW_TEAM: &str =
-    "Approve on your iPhone on any network. No account needed.";
+    "Approve on your iPhone on any network.";
 pub(crate) const RELAY_QUESTIONS_JOIN: &str =
     "Off. Turning it on joins this vault's questions team.";
 pub(crate) const RELAY_QUESTIONS_REMOVED: &str = concat!(
@@ -1302,9 +1302,13 @@ fn relay_group(ui: &mut Ui, relay: &RelayView, action: &mut Option<Action>) {
             ended_row(g, relay, *ended, version, action);
         } else if let Some(version) = &relay.free_end {
             let line = free_end_line(version);
-            let help = free_end_help(version);
-            let help: Vec<&str> = help.iter().map(String::as_str).collect();
-            problem_line(g, &line, Tone::Warning, None, Some((RELAY_GROUP, &help)));
+            problem_line(
+                g,
+                &line,
+                Tone::Warning,
+                None,
+                Some((RELAY_GROUP, &free_end_help())),
+            );
         }
     });
 }
@@ -1372,22 +1376,21 @@ fn ended_row(
     }
 }
 
-/// The warning line of the end of the free approvals (ADR 0037 D14).
+/// The warning line of the end of the free approvals (ADR 0037 D14): they ended with
+/// Apassy `version`, so the hosted relay needs Apassy Connect.
 pub(crate) fn free_end_line(version: &str) -> String {
-    format!("Free approvals through Apassy relay end with Apassy {version}.")
+    format!("Free approvals through Apassy relay ended with Apassy {version}.")
 }
 
 /// Its help: the notice of plan s7 unit N1, a line each.
-fn free_end_help(version: &str) -> [String; 3] {
+fn free_end_help() -> [&'static str; 2] {
     [
-        format!("Free approvals through apassy-relay.wyderka.cc end with Apassy {version}."),
+        "Approvals through apassy-relay.wyderka.cc need Apassy Connect (paid).",
         concat!(
-            "Keep them free over Tailscale with this ",
+            "Or keep them free over Tailscale with this ",
             crate::computer!(),
             " as the node."
-        )
-        .to_owned(),
-        "Or use Apassy Connect (paid).".to_owned(),
+        ),
     ]
 }
 
