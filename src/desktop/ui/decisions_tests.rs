@@ -1158,6 +1158,160 @@ fn decisions_and_agents_draw_at_every_size_with_and_without_content() {
     waiter.join().expect("waiter").expect("an answer");
 }
 
+/// The size of the floating question window (`floating_prompt`).
+const QUESTION_WINDOW: Vec2 = Vec2::new(440.0, 320.0);
+
+/// What a frame paints, in order: the fills of rects, and the texts with their clip.
+enum Painted {
+    Fill(Rect, egui::Color32),
+    Text {
+        rect: Rect,
+        clip: Rect,
+        text: String,
+    },
+}
+
+fn painted(shapes: &[egui::epaint::ClippedShape]) -> Vec<Painted> {
+    fn walk(shape: &egui::Shape, clip: Rect, out: &mut Vec<Painted>) {
+        match shape {
+            egui::Shape::Rect(rect) => out.push(Painted::Fill(rect.rect, rect.fill)),
+            egui::Shape::Text(text) => out.push(Painted::Text {
+                rect: text.galley.rect.translate(text.pos.to_vec2()),
+                clip,
+                text: text.galley.text().to_owned(),
+            }),
+            egui::Shape::Vec(nested) => nested.iter().for_each(|inner| walk(inner, clip, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in shapes {
+        walk(&clipped.shape, clipped.clip_rect, &mut out);
+    }
+    out
+}
+
+/// The question window in `shapes`: a fill of the window color with the size of the
+/// window comes before the question, and each text of the question that shows stays
+/// inside the margin of the window. Returns the texts of the window.
+fn assert_question_window(shapes: &[egui::epaint::ClippedShape], at: &str) -> String {
+    let painted = painted(shapes);
+    let color = super::kit::palette().window;
+    let fill = painted.iter().position(|shape| {
+        matches!(shape, Painted::Fill(rect, fill)
+            if *fill == color && (rect.size() - QUESTION_WINDOW).length() < 1.0)
+    });
+    let Some(fill) = fill else {
+        panic!("{at}: no fill of the window color under the question window");
+    };
+    let Painted::Fill(window, _) = &painted[fill] else {
+        unreachable!()
+    };
+    let window = *window;
+    let margin = decisions::PROMPT_MARGIN;
+    let (left, right) = (
+        window.left() + margin.leftf() - 1.0,
+        window.right() - margin.rightf() + 1.0,
+    );
+    let mut texts = String::new();
+    for shape in &painted[fill + 1..] {
+        let Painted::Text { rect, clip, text } = shape else {
+            continue;
+        };
+        if text.is_empty() || !rect.intersects(*clip) || !rect.intersects(window) {
+            continue;
+        }
+        assert!(
+            rect.left() >= left && rect.right() <= right,
+            "{at}: {text:?} at {rect:?} is not inside the margin of the window {window:?}"
+        );
+        texts.push_str(text);
+        texts.push('\n');
+    }
+    assert!(
+        texts.contains(" left"),
+        "{at}: the countdown is not in the window: {texts}"
+    );
+    texts
+}
+
+/// The floating question window is a window of its own (an immediate viewport). eframe
+/// clears it to transparent black, and the window color of the app applies to the main
+/// window only: Apassy 0.5.22 showed the question on black, with the countdown cut at the
+/// right edge. The window paints the window color under the question and keeps a margin.
+/// The screenshot tour draws it inside the main window through the same frame.
+#[test]
+fn the_question_window_paints_its_background_and_keeps_a_margin() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let dir = TempDir::new().expect("temp dir");
+    let (mut app, item_id) = unlocked_app_with_item(&dir);
+    let queue = queue_of(&mut app, &dir);
+    // The header has the agent and a long project name on the left, and the countdown
+    // with "1 of 2" on the right.
+    let mut long = question(vec![item(item_id, "Payout key")], &[]);
+    long.project = Some(project("a-very-long-project-name-for-the-narrow-window"));
+    let (waiter, pending) = ask(&app, &queue, 1, run("Claude Code", long));
+    let mut second = question(vec![item(item_id, "Guarded key")], &[]);
+    second.project = Some(project("acme-billing"));
+    let (second_waiter, second_pending) = ask(&app, &queue, 2, run("Codex", second));
+
+    // A native window, as eframe shows it: a nested pass of the same context.
+    let windows = Rc::new(RefCell::new(Vec::<Vec<egui::epaint::ClippedShape>>::new()));
+    {
+        let windows = Rc::clone(&windows);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let input = RawInput {
+                viewport_id: viewport.ids.this,
+                viewports: std::iter::once((viewport.ids.this, egui::ViewportInfo::default()))
+                    .collect(),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, QUESTION_WINDOW)),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
+            windows
+                .borrow_mut()
+                .push(std::mem::take(&mut output.shapes));
+            output.drop_without_applying_deltas();
+        });
+    }
+    let main = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DEFAULT)),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    for _ in 0..3 {
+        ctx.run_ui(main.clone(), |ui| draw(&mut app, ui))
+            .drop_without_applying_deltas();
+    }
+    let native = windows
+        .borrow()
+        .last()
+        .cloned()
+        .expect("the window was shown");
+    let texts = assert_question_window(&native, "native window");
+    assert!(texts.contains("1 of 2"), "{texts}");
+
+    // The screenshot tour: the same window inside the main one.
+    app.tour_question_window(true);
+    let ctx = egui::Context::default();
+    let mut embedded = Vec::new();
+    for _ in 0..3 {
+        let mut output = ctx.run_ui(main.clone(), |ui| draw(&mut app, ui));
+        embedded = std::mem::take(&mut output.shapes);
+        output.drop_without_applying_deltas();
+    }
+    assert_question_window(&embedded, "tour window");
+    app.tour_question_window(false);
+
+    for (queue_id, waiter) in [(pending.id, waiter), (second_pending.id, second_waiter)] {
+        assert!(queue.deny(queue_id));
+        waiter.join().expect("waiter").expect("an answer");
+    }
+}
+
 // ---- Requests and Suggestions (ADR 0025 §5, §6). ----
 
 /// A synthetic key of a provider with a known prefix.
@@ -2225,6 +2379,135 @@ fn the_answers_of_the_bar_map_to_the_answer_kinds() {
     let mut no_project = pending.clone();
     no_project.question.project = None;
     assert!(decisions::remote_choice(&no_project, &Answer::InProject(ActionKind::Read)).is_none());
+}
+
+/// A notifier that lists each notification at once. It keeps the route of each one in
+/// `route-<id>`; after a click (the route in `clicked`) the next ask for clicks returns
+/// it. Each request line goes to `requests.log`: one line, one notifier process.
+const CLICKABLE_NOTIFIER: &str = r#"#!/bin/sh
+IFS= read -r line
+dir=$(dirname "$0")
+printf '%s\n' "$line" >> "$dir/requests.log"
+status='"authorization":"authorized","alert":"enabled","alert_style":"banner","notification_center":"enabled","lock_screen":"enabled","sound":"enabled"'
+case "$line" in
+*'"cmd":"notify_activations"'*)
+  if [ -f "$dir/clicked" ]; then
+    printf '{"ok":true,"routes":["%s"]}\n' "$(cat "$dir/clicked")"
+    rm -f "$dir/clicked"
+  else
+    printf '%s\n' '{"ok":true,"routes":[]}'
+  fi ;;
+*'"cmd":"notify"'*)
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([a-z0-9-]*\)".*/\1/p')
+  route=$(printf '%s\n' "$line" | sed -n 's/.*"route":"\([0-9a-f]*\)".*/\1/p')
+  if [ -n "$route" ]; then printf '%s' "$route" > "$dir/route-$id"; fi
+  printf '{"ok":true,"delivered":true,%s}\n' "$status" ;;
+*'"cmd":"notify_status"'*) printf '{"ok":true,%s}\n' "$status" ;;
+*) printf '%s\n' '{"ok":true}' ;;
+esac
+"#;
+
+/// A click on the notification of a question opens that question, not the one that was
+/// selected. The notifier keeps the route of the click and opens Apassy; Apassy asks for
+/// it when one of its windows takes the focus. Each ask starts the notifier, so it asks
+/// once at start and then only when a click can wait: with no notification on screen
+/// the notifier does not start (0.5.22 started it every second).
+#[test]
+fn a_click_on_a_question_notification_opens_it_and_the_notifier_rests() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    use crate::desktop::notify::NotificationCenter;
+    use crate::native::NativeHelper;
+
+    fn wait_for(what: &str, done: &dyn Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    let dir = TempDir::new().expect("temp dir");
+    let (mut app, item_id) = unlocked_app_with_item(&dir);
+    let queue = queue_of(&mut app, &dir);
+    let notifier = dir.path().join("notifier");
+    std::fs::write(&notifier, CLICKABLE_NOTIFIER).expect("fake notifier");
+    std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    app.owner.notifications = Some(NotificationCenter::start(
+        Arc::clone(&queue),
+        app.owner_ui.session.shared_vault(),
+        NativeHelper::with_paths(&notifier, &notifier),
+        || {},
+    ));
+    let asks = || {
+        std::fs::read_to_string(dir.path().join("requests.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(r#""cmd":"notify_activations""#))
+            .count()
+    };
+    wait_for("the ask at start", &|| asks() == 1);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(
+        asks(),
+        1,
+        "the notifier started with no notification on screen"
+    );
+
+    let ask_once = |agent_id, agent: &str| {
+        ask(
+            &app,
+            &queue,
+            agent_id,
+            run(agent, question(vec![item(item_id, "Guarded key")], &[])),
+        )
+    };
+    let (first_waiter, first) = ask_once(1, "Claude Code");
+    std::thread::sleep(Duration::from_millis(20));
+    let (second_waiter, second) = ask_once(2, "Codex");
+    let route = dir.path().join(format!("route-run-{}", second.id));
+    wait_for("the notification of the second question", &|| {
+        route.is_file()
+    });
+
+    app.place = Place::Decisions;
+    let ctx = egui::Context::default();
+    let frame = |app: &mut DesktopApp, focused: bool| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DEFAULT)),
+            focused,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            super::watch_activation(app, ui.ctx());
+            draw(app, ui);
+        })
+        .drop_without_applying_deltas();
+    };
+    for _ in 0..3 {
+        frame(&mut app, false);
+    }
+    assert_ne!(decisions::selected_key(&app), Some(Key::Run(second.id)));
+
+    // The click: the notifier keeps the route and opens Apassy, whose window takes the
+    // focus.
+    std::fs::copy(&route, dir.path().join("clicked")).expect("click");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while decisions::selected_key(&app) != Some(Key::Run(second.id)) {
+        assert!(
+            Instant::now() < deadline,
+            "the click did not open the question"
+        );
+        frame(&mut app, true);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(app.place, Place::Decisions);
+
+    for (id, waiter) in [(first.id, first_waiter), (second.id, second_waiter)] {
+        assert!(queue.deny(id));
+        waiter.join().expect("waiter").expect("an answer");
+    }
 }
 
 #[test]

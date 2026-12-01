@@ -5,7 +5,8 @@
 //! - The watcher wakes when a question starts to wait (the approval queue calls it) and
 //!   every [`POLL_INTERVAL`]. It finds new waiting questions and new blocked requests in
 //!   the activity log. Each new question gets one notification ([`OwnerEvent`],
-//!   ADR 0025 §3e).
+//!   ADR 0025 §3e). It asks the notifier for clicks on notifications only when a click
+//!   can wait (`ActivationPolls`): each ask starts a notifier process.
 //! - The sender posts each notification through the notifier
 //!   (`Contents/Helpers/ApassyNotify.app`, see `apassy::native`). A call can block up
 //!   to 40 s, so the sender never delays the watcher.
@@ -31,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::broker::SharedVault;
 use crate::broker::approvals::ApprovalQueue;
@@ -45,6 +46,13 @@ use crate::native::{
 
 /// How often the watcher reads the activity log.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(1000);
+/// How often the watcher asks the notifier for clicks while an Apassy notification is on
+/// screen and Apassy does not become active (`ActivationPolls`).
+pub const ACTIVATION_POLL: Duration = Duration::from_secs(5);
+/// How long a notification that nothing in Apassy settles counts as on screen: a blocked
+/// request, a credential request or a correction, "N questions expired", "Apassy is
+/// locked", a vault that does not sync, an update.
+const SHOWN_FOR: Duration = Duration::from_secs(5 * 60);
 /// How many new activity entries the watcher reads in one pass.
 const ACTIVITY_WINDOW: usize = 50;
 /// The notification ID of "N questions expired" without a route.
@@ -356,6 +364,68 @@ struct Shared {
     /// the life of the center, so a new notification replaces the last one.
     expired_route: Option<String>,
     locked_route: Option<String>,
+    /// When the watcher asks the notifier for clicks.
+    activation: Mutex<ActivationPolls>,
+}
+
+/// When the watcher asks the notifier for clicks on Apassy notifications. A click starts
+/// the notifier through LaunchServices: it keeps the route of the notification and opens
+/// Apassy, which then asks for the route (`native/ApassyNotify/Routing.swift`). Each ask
+/// starts a notifier process, which checks the code signature of Apassy, so the watcher
+/// asks only when a click can wait:
+///
+/// - once at start (a click can start Apassy), and when Apassy becomes active or gets a
+///   reopen ([`NotificationCenter::app_activated`]): the notifier opens Apassy after a
+///   click;
+/// - at most every [`ACTIVATION_POLL`] while a notification is on screen: one that macOS
+///   listed for a question that still waits, or for [`SHOWN_FOR`] one that nothing in
+///   Apassy settles. A click while Apassy is already in front changes no focus;
+/// - never when no notification is on screen.
+#[derive(Debug)]
+struct ActivationPolls {
+    /// Apassy became active or got a reopen since the last ask.
+    activated: bool,
+    last: Option<Instant>,
+    /// Until when a notification that nothing settles counts as on screen.
+    shown_until: Option<Instant>,
+}
+
+impl Default for ActivationPolls {
+    fn default() -> Self {
+        Self {
+            activated: true,
+            last: None,
+            shown_until: None,
+        }
+    }
+}
+
+impl ActivationPolls {
+    fn activated(&mut self) {
+        self.activated = true;
+    }
+
+    /// macOS listed a notification that nothing in Apassy settles.
+    fn posted(&mut self, now: Instant) {
+        let until = now + SHOWN_FOR;
+        self.shown_until = Some(self.shown_until.map_or(until, |shown| shown.max(until)));
+    }
+
+    /// Ask now? `question_shown`: macOS listed the notification of a question that still
+    /// waits.
+    fn due(&mut self, now: Instant, question_shown: bool) -> bool {
+        let shown = question_shown || self.shown_until.is_some_and(|until| now < until);
+        let due = self.activated
+            || (shown
+                && self
+                    .last
+                    .is_none_or(|last| now.saturating_duration_since(last) >= ACTIVATION_POLL));
+        if due {
+            self.activated = false;
+            self.last = Some(now);
+        }
+        due
+    }
 }
 
 /// Lists the open questions of the other computers of the account, or `None` when this
@@ -386,6 +456,20 @@ impl Shared {
 
     fn alerts(&self) -> std::sync::MutexGuard<'_, QuestionAlerts> {
         self.alerts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn activation(&self) -> std::sync::MutexGuard<'_, ActivationPolls> {
+        self.activation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// macOS listed the notification of a question of `questions`, which still wait.
+    fn question_shown(&self, questions: impl IntoIterator<Item = EventKey>) -> bool {
+        let view = self.view.lock().unwrap_or_else(PoisonError::into_inner);
+        questions
+            .into_iter()
+            .any(|key| view.deliveries.get(&key) == Some(&Delivery::Delivered))
     }
 
     /// Wait for a wake-up or the poll interval. Returns false after `stop`.
@@ -450,6 +534,7 @@ impl NotificationCenter {
             question_wait: AtomicU64::new(crate::broker::server::QUESTION_WAIT.as_secs()),
             expired_route,
             locked_route,
+            activation: Mutex::new(ActivationPolls::default()),
             routing: Mutex::new(routing),
             vault: Arc::clone(&vault),
             approvals: Arc::downgrade(&approvals),
@@ -589,6 +674,13 @@ impl NotificationCenter {
         self.shared
             .question_wait
             .store(wait.as_secs(), Ordering::SeqCst);
+    }
+
+    /// Apassy became active or got a reopen: a click on a notification opens it. The
+    /// watcher asks the notifier for the click now.
+    pub fn app_activated(&self) {
+        self.shared.activation().activated();
+        self.shared.wake();
     }
 
     /// The questions that ended with no answer since the owner last looked at Decisions:
@@ -989,7 +1081,15 @@ fn watch_loop(shared: &Shared, approvals: &ApprovalQueue, vault: &SharedVault, j
             },
         );
 
-        let _ = jobs.send(Job::PollActivations);
+        let question_shown = shared.question_shown(
+            pending
+                .iter()
+                .map(|(run, _)| EventKey::Run(run.id))
+                .chain(remote_keys.iter().copied()),
+        );
+        if shared.activation().due(Instant::now(), question_shown) {
+            let _ = jobs.send(Job::PollActivations);
+        }
         owner_marks = owner_items.map(|(path, items)| {
             announce_owner_items(shared, jobs, owner_marks.take(), path, &items)
         });
@@ -1235,6 +1335,10 @@ fn send_loop(shared: &Shared, helper: &NativeHelper, jobs: &Receiver<Job>) {
                     },
                 );
                 let denied = matches!(&result, Err(err) if err.code() == Some(HelperErrorCode::NotificationsDenied));
+                // A question's notification counts as on screen while the question waits.
+                if !matches!(key, EventKey::Run(_) | EventKey::Remote(_)) {
+                    posted(shared, &result);
+                }
                 let (delivery, mut channel) = delivery_of(result);
                 if denied {
                     // Show the real permission state: "not decided" keeps the "Allow
@@ -1251,10 +1355,12 @@ fn send_loop(shared: &Shared, helper: &NativeHelper, jobs: &Receiver<Job>) {
                 });
             }
             Job::UpdateReady { version, route } => {
-                let _ = Notification::new("update-ready", &version, NotificationEvent::UpdateReady)
-                    .and_then(|notification| {
-                        helper.notify_routed(&notification, Some(&route), None)
-                    });
+                let result =
+                    Notification::new("update-ready", &version, NotificationEvent::UpdateReady)
+                        .and_then(|notification| {
+                            helper.notify_routed(&notification, Some(&route), None)
+                        });
+                posted(shared, &result);
             }
             Job::SyncStuck { id, vault, reason } => {
                 let result = Notification::sync_stuck(&id, &vault, reason)
@@ -1348,9 +1454,18 @@ fn send_loop(shared: &Shared, helper: &NativeHelper, jobs: &Receiver<Job>) {
     }
 }
 
+/// A notification that nothing in Apassy settles is on screen when macOS listed it: the
+/// watcher asks for clicks on it for a while ([`ActivationPolls`]).
+fn posted(shared: &Shared, result: &Result<NotifyOutcome, NativeError>) {
+    if matches!(result, Ok(outcome) if outcome.delivered) {
+        shared.activation().posted(Instant::now());
+    }
+}
+
 /// Show what a notification that keeps no delivery says of the channel: a problem with
 /// the notifier, and the real permission state after a refusal, as for an inbox event.
 fn post_result(shared: &Shared, helper: &NativeHelper, result: Result<NotifyOutcome, NativeError>) {
+    posted(shared, &result);
     let denied =
         matches!(&result, Err(err) if err.code() == Some(HelperErrorCode::NotificationsDenied));
     let (_, mut channel) = delivery_of(result);
@@ -1480,6 +1595,46 @@ mod tests {
         assert!(routes.active.values().any(|(_, token)| token == &activity));
         routes.removals.remove(&a);
         assert!(routes.settled(&path, &live).is_empty());
+    }
+
+    /// The watcher asks the notifier for clicks once at start, at once when Apassy
+    /// becomes active, every 5 s while a notification is on screen, and never with no
+    /// notification. The old watcher asked every second: 600 notifier processes in 10
+    /// minutes.
+    #[test]
+    fn clicks_are_asked_for_only_when_one_can_wait() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut polls = ActivationPolls::default();
+        // At start: a click can start Apassy.
+        assert!(polls.due(at(0), false));
+        // Ten minutes without a notification: no ask.
+        assert!((1..=600).all(|second| !polls.due(at(second), false)));
+
+        // Apassy becomes active: one ask at once, then none.
+        polls.activated();
+        assert!(polls.due(at(601), false));
+        assert!(!polls.due(at(602), false));
+
+        // The notification of a waiting question is on screen: one ask each 5 s.
+        let asks: Vec<u64> = (602..=631)
+            .filter(|second| polls.due(at(*second), true))
+            .collect();
+        assert_eq!(asks, vec![606, 611, 616, 621, 626, 631]);
+        // Apassy becomes active again: an ask at once, between the 5-second asks.
+        polls.activated();
+        assert!(polls.due(at(632), true));
+        // The question settled: no ask.
+        assert!((633..=700).all(|second| !polls.due(at(second), false)));
+
+        // A notification that nothing settles (a blocked request): asks for 5 minutes.
+        polls.posted(at(800));
+        let asks = (800..=1400)
+            .filter(|second| polls.due(at(*second), false))
+            .count();
+        assert_eq!(asks, 60);
+        assert!(!polls.due(at(800) + SHOWN_FOR, false));
+        assert!((1101..=2000).all(|second| !polls.due(at(second), false)));
     }
 
     fn status(authorization: NotificationAuthorization) -> NotificationStatus {
