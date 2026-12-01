@@ -7,7 +7,6 @@ struct RequestsWaitingRow: View {
     let model: QuestionsModel
     let question: RemoteQuestion
     let now: Date
-    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var tapGuard = AnswerGuard()
     @State private var commentQuestion: RemoteQuestion?
 
@@ -70,42 +69,50 @@ struct RequestsWaitingRow: View {
                         Text("Execution: Not reported").font(.footnote).foregroundStyle(.secondary)
                     }
                 }
-                let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
-                layout {
+                RequestsCardButtons {
                     if model.needsConfirmation(for: question) {
-                        Button("Check Again", action: refresh).frame(minHeight: 44)
+                        Button(action: refresh) { Text("Check Again") }
+                            .decisionButton(.secondary)
                     }
-                    Button("Done", action: dismissReceipt).frame(minHeight: 44).disabled(isSending)
+                    Button(action: dismissReceipt) { Text("Done") }
+                        .decisionButton(.secondary)
+                        .disabled(isSending)
                 }
-                .buttonStyle(.bordered)
             } else {
                 if case .failed(let message) = delivery {
                     Text(message).font(.footnote).foregroundStyle(.secondary)
                 }
-                let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
-                layout {
-                    Button("Dismiss", role: .destructive, action: deny)
-                        .frame(maxWidth: .infinity, minHeight: 44).disabled(!actions.canDeny)
+                // Each button has a style of its own: in a list row, a button with the automatic
+                // style takes the tap of the whole row, so a tap meant to open the page answered.
+                RequestsCardButtons {
+                    Button(role: .destructive, action: deny) { Text("Dismiss") }
+                        .decisionButton(.deny)
+                        .disabled(!actions.canDeny)
                         .accessibilityLabel("Dismiss \(question.credentialTitle)")
                     if let card = question.card {
                         let bar = AnswerBar.make(for: card)
                         ForEach([bar.primary, bar.secondaryApproval].compactMap { $0 }) { choice in
-                            Button(choice.label) { send(choice) }
-                                .buttonStyle(.borderedProminent)
-                                .frame(maxWidth: .infinity, minHeight: 44)
+                            Button { send(choice) } label: { Text(choice.label) }
+                                .decisionButton(.primary)
                                 .disabled(!actions.canDeny)
+                                .accessibilityLabel("\(choice.label) \(question.credentialTitle)")
                         }
                     }
                 }
-                .buttonStyle(.bordered)
                 if let card = question.card, let note = AnswerBar.make(for: card).labelNote {
                     Text(note).font(.footnote).foregroundStyle(.secondary)
                 }
-                Button("Dismiss with comment", role: .destructive) {
+                Button(role: .destructive) {
                     guard tapGuard.accepts(now: .now), actions.canDeny else { return }
                     commentQuestion = question
+                } label: {
+                    Text("Dismiss with comment")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(.rect)
                 }
+                .buttonStyle(.borderless)
                 .disabled(!actions.canDeny)
+                .accessibilityLabel("Dismiss \(question.credentialTitle) with comment")
             }
         }
         .padding(.vertical, 4)
@@ -151,7 +158,6 @@ struct ConnectRequestRow: View {
     let question: RemoteQuestion
     let connect: ConnectRequestCard
     let now: Date
-    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var tapGuard = AnswerGuard()
 
     private var delivery: QuestionsModel.Delivery? { model.delivery(for: question) }
@@ -190,22 +196,19 @@ struct ConnectRequestRow: View {
                 } else if let status {
                     Label(status, systemImage: "clock").font(.subheadline.weight(.medium))
                 }
-                Button("Done") { model.dismissReceipt(for: question) }
-                    .buttonStyle(.bordered).frame(minHeight: 44).disabled(isSending)
+                Button { model.dismissReceipt(for: question) } label: { Text("Done") }
+                    .decisionButton(.secondary).disabled(isSending)
             } else {
                 if case .failed(let message) = delivery {
                     Text(message).font(.footnote).foregroundStyle(.secondary)
                 }
                 let enabled = model.canAnswerConnect(question, now: now)
-                let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
-                layout {
-                    Button("Deny", role: .destructive) { answer(allow: false) }
-                        .buttonStyle(.bordered)
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                RequestsCardButtons {
+                    Button(role: .destructive) { answer(allow: false) } label: { Text("Deny") }
+                        .decisionButton(.deny)
                         .accessibilityLabel("Deny \(connect.clientName)")
                     Button { answer(allow: true) } label: { Label("Allow", systemImage: "faceid") }
-                        .buttonStyle(.borderedProminent)
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .decisionButton(.primary)
                         .accessibilityLabel("Allow \(connect.clientName) with Face ID")
                 }
                 .disabled(!enabled)
@@ -220,5 +223,20 @@ struct ConnectRequestRow: View {
     private func answer(allow: Bool) {
         guard tapGuard.accepts(now: .now), model.canAnswerConnect(question, now: .now) else { return }
         Task { await model.answerConnect(allow: allow, for: question) }
+    }
+}
+
+/// The answer buttons of a request card: side by side over the width of the card, 50 points high
+/// as on the question page (`decisionButton`), and one under the other at the accessibility sizes.
+struct RequestsCardButtons<Content: View>: View {
+    @ViewBuilder let content: Content
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let layout =
+            typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+        layout { content }
+            .buttonBorderShape(.capsule)
     }
 }
