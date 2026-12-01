@@ -33,7 +33,8 @@ enum AgentsReach: Equatable {
 
     /// Another place that shows a part of the Mac's vault which does not reach this iPhone.
     enum Place: Equatable {
-        /// Decisions › Requests, while no Mac is paired on Wi-Fi (a paired Mac sends them).
+        /// Decisions › Requests, while no Mac is paired on Wi-Fi (a paired Mac sends them). The
+        /// credential requests of agents (ADR 0049) arrive through the relay once connected.
         case requests
         /// Decisions › Suggestions: they never leave the Mac yet.
         case suggestions
@@ -88,7 +89,14 @@ extension AgentsReach {
     func note(_ place: Place) -> String {
         switch place {
         case .requests:
-            "Requests from agents show in Apassy on your Mac. To see them here too, pair this iPhone with the Mac on Wi-Fi."
+            switch self {
+            case .connected:
+                "Credential requests from agents arrive here. Other requests show in Apassy on your Mac. To see them here too, pair this iPhone with the Mac on Wi-Fi."
+            case .notConnected:
+                "Requests from agents show in Apassy on your Mac. Connect this iPhone to get their credential requests here."
+            case .checking:
+                "Requests from agents show in Apassy on your Mac."
+            }
         case .suggestions:
             "Suggestions come from your Mac. They show in Apassy on the Mac."
         case .agentUse:
@@ -108,7 +116,7 @@ extension AgentsReach {
     /// The one action of `place` that helps now, if any.
     func action(_ place: Place) -> Action? {
         switch place {
-        case .requests: .pairOnWiFi
+        case .requests: self == .notConnected ? .connect : .pairOnWiFi
         case .suggestions, .rules: nil
         case .agentUse: action
         }

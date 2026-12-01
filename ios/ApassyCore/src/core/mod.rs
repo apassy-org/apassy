@@ -720,6 +720,14 @@ impl Core {
                 self.require_app_or_watch()?;
                 self.access_call(&op, request)
             }
+            // ADR 0049 credential requests: the app only, never the watch.
+            "credential_requests_list"
+            | "credential_request_prepare"
+            | "credential_request_answer"
+            | "credential_request_cancel_prepared" => {
+                self.require_app()?;
+                self.credential_call(&op, request)
+            }
             // 5.13 The Apple Watch: the long poll of its access requests, and its
             // connection.
             "questions_wait" if self.role == Role::Watch => self.questions_call(&op, request),

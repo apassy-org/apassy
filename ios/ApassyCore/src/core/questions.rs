@@ -41,6 +41,8 @@
 
 #[path = "access_requests.rs"]
 mod access_requests;
+#[path = "credential_requests.rs"]
+mod credential_requests;
 pub(super) mod envelope;
 mod push_gateway;
 #[path = "watch.rs"]
@@ -97,6 +99,11 @@ const SYNC_FIRST: &str = "Sync this vault to read this question.";
 #[derive(Default)]
 pub struct State {
     access_prepared: BTreeMap<(String, String), access_requests::PreparedAccess>,
+    /// The prepared credential answers, with their values: dropped with `access_prepared`.
+    credential_prepared: BTreeMap<(String, String), credential_requests::PreparedCredential>,
+    /// The answer POSTs of each credential card in this process: no secret, kept over a
+    /// lock (`credential_requests.rs`).
+    credential_sends: BTreeMap<(String, String), credential_requests::Sends>,
     /// By vault ID.
     pub(super) contexts: BTreeMap<String, Context>,
     /// A join of a notifications-only team that waits for the Mac.
@@ -1554,6 +1561,7 @@ impl Core {
         let mut state = guard(&self.questions);
         state.drops += 1;
         state.access_prepared.clear();
+        state.credential_prepared.clear();
         let leftovers = std::mem::take(&mut state.leftovers);
         let members = std::mem::take(&mut state.contexts)
             .into_values()
@@ -1579,7 +1587,11 @@ impl Core {
     /// Another vault is selected or opens: the contexts stay, a join that waits is given
     /// up (it is of the selected vault).
     pub(super) fn questions_switch(&self) -> Ended {
-        guard(&self.questions).access_prepared.clear();
+        {
+            let mut state = guard(&self.questions);
+            state.access_prepared.clear();
+            state.credential_prepared.clear();
+        }
         Ended {
             members: Vec::new(),
             waits: Vec::new(),

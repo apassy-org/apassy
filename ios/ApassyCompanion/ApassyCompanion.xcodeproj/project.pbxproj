@@ -39,12 +39,14 @@
 		2E5AEA8A752DC67F17E36543 /* ApassyVaultDemo in Frameworks */ = {isa = PBXBuildFile; productRef = 1FC69C2BABBAEC2B9A11FEBD /* ApassyVaultDemo */; };
 		2FE1582C73F5CA476E799D7A /* ConnectView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE6991945EF405353B3EFE44 /* ConnectView.swift */; };
 		30F9B448A66FE1F9D585A005 /* RequestActionsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 754D0A680B489E063530750F /* RequestActionsModel.swift */; };
+		3220D201981045BA170B731D /* CredentialRequestsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37EB87FADDA39C0188CE2A54 /* CredentialRequestsModel.swift */; };
 		32E26ABF44D434EC0B4A3556 /* ItemDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3D12AC62CA251B3BDB3D870 /* ItemDetailView.swift */; };
 		38B508EE5348F73A6274D175 /* AgentsPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11C8AB137A3B07A6A0CE37D9 /* AgentsPreview.swift */; };
 		3C9D4C120707FEF65A02F1B3 /* OwnerGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E4146357404F8C913371D3F /* OwnerGate.swift */; };
 		3CB47873C5153E7861A72035 /* ConnectingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C080380E74EB7E527297F3FA /* ConnectingView.swift */; };
 		3EB151FA4F3F4C95FDA98FE8 /* ApassyCompanionApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB347F790915A1B646346265 /* ApassyCompanionApp.swift */; };
 		413FFCF50643061BDB362BB2 /* PrivacyCover.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8ADC1C45326B2A085857E93A /* PrivacyCover.swift */; };
+		449BFB60C6B2EF4ED1F1DD90 /* CredentialRequestDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51FD5D9051317D523592AAF /* CredentialRequestDetailView.swift */; };
 		44AB85A258D5765B01C01414 /* CheckWordsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D91C4E0931D5513AC581E7FC /* CheckWordsView.swift */; };
 		44FC38267AC57E7A8B055608 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = C4D6C70F312773ED628831EA /* PrivacyInfo.xcprivacy */; };
 		49F591FEC1C53F9A716A42B6 /* KeychainWatchAnswerKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30A91F12973ACE22E4B10C2 /* KeychainWatchAnswerKeys.swift */; };
@@ -273,6 +275,7 @@
 		33EFF55AA7ADF95410EB9472 /* ApprovalsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalsView.swift; sourceTree = "<group>"; };
 		35FEB27DAC4943C23B689CEA /* ScanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanView.swift; sourceTree = "<group>"; };
 		3767CC017257A886D4694D81 /* LicensesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LicensesView.swift; sourceTree = "<group>"; };
+		37EB87FADDA39C0188CE2A54 /* CredentialRequestsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialRequestsModel.swift; sourceTree = "<group>"; };
 		38500713C126F8B4EEE9C6F5 /* VaultSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSettings.swift; sourceTree = "<group>"; };
 		389141C749F989D200366ED9 /* AppleWatchLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleWatchLink.swift; sourceTree = "<group>"; };
 		38F3E0A15FE766FA331F02FD /* GeneratorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneratorView.swift; sourceTree = "<group>"; };
@@ -373,6 +376,7 @@
 		E1233715B64E75B11C0EEA02 /* AuthenticationServices.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AuthenticationServices.framework; path = System/Library/Frameworks/AuthenticationServices.framework; sourceTree = SDKROOT; };
 		E147004528DE97B7F6F8E9BF /* MacConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacConnection.swift; sourceTree = "<group>"; };
 		E3FF0BBB706EEC7C8686EB15 /* AgentsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentsModel.swift; sourceTree = "<group>"; };
+		E51FD5D9051317D523592AAF /* CredentialRequestDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialRequestDetailView.swift; sourceTree = "<group>"; };
 		E7EFE968ECC302F284A22F7D /* WatchScenePhase+SwiftUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WatchScenePhase+SwiftUI.swift"; sourceTree = "<group>"; };
 		EB9768A15DB79989E3C94FB0 /* WatchSampleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchSampleView.swift; sourceTree = "<group>"; };
 		EEF0032D16E75A0003ECAA5C /* InboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxView.swift; sourceTree = "<group>"; };
@@ -515,6 +519,7 @@
 			isa = PBXGroup;
 			children = (
 				CDC9C6A196178BA0DE3C563C /* AccessRequestDetailView.swift */,
+				E51FD5D9051317D523592AAF /* CredentialRequestDetailView.swift */,
 				BB933AE905E8B9227A343AAB /* DecisionComponents.swift */,
 				CBD8CEAA508FFCEBC5F4F219 /* DecisionsPreview.swift */,
 				6AFC29EB97BB7769CEAF312E /* DecisionsView.swift */,
@@ -656,6 +661,7 @@
 				389141C749F989D200366ED9 /* AppleWatchLink.swift */,
 				684F437C25C8B450F56C714A /* AppModel.swift */,
 				F822347FA7AB2283110B8D02 /* CoverPolicy.swift */,
+				37EB87FADDA39C0188CE2A54 /* CredentialRequestsModel.swift */,
 				21DF2C3E82CF25DF1F22D21D /* Decisions.swift */,
 				11EB13920306DFE4830B5187 /* DeviceName.swift */,
 				E147004528DE97B7F6F8E9BF /* MacConnection.swift */,
@@ -1148,6 +1154,8 @@
 				142FD425EE8AE3FDADFDA131 /* CredentialExchangeModel.swift in Sources */,
 				2E32DF09D768D97DC6730172 /* CredentialExchangeView.swift in Sources */,
 				F5C0E088EB98729A9BEEB891 /* CredentialLooks.swift in Sources */,
+				449BFB60C6B2EF4ED1F1DD90 /* CredentialRequestDetailView.swift in Sources */,
+				3220D201981045BA170B731D /* CredentialRequestsModel.swift in Sources */,
 				A5D32BA8D947DE94DEE35D15 /* DecisionComponents.swift in Sources */,
 				CC5908220A21BE94A4D49AC1 /* Decisions.swift in Sources */,
 				57F528F0B67E737BA20801B9 /* DecisionsPreview.swift in Sources */,
