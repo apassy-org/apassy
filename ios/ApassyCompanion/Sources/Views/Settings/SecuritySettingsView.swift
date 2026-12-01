@@ -38,7 +38,7 @@ struct SecuritySettingsView: View {
                 Text(
                     root.isDemo
                         ? "The demo asks for Face ID each time. This setting is not available in the demo."
-                        : "After you confirm with Face ID, Apassy doesn't ask again in this app until the time is up or your iPhone locks. AutoFill always asks."
+                        : "After you confirm with Face ID, Apassy doesn't ask again in this app until the time is up or your iPhone locks. Production requests and AutoFill always ask."
                 )
             }
             if let vault = root.vault, vault.hasVault, vault.isUnlocked {

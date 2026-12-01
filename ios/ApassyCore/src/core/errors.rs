@@ -184,7 +184,10 @@ impl From<SyncError> for CoreError {
                 "link_invalid",
                 "The relay address in this link is not valid.",
             ),
-            SyncError::RelayEmpty => Self::invalid(
+            // Its own code: a join for approvals of a vault that a Mac keeps in iCloud Drive
+            // ends here, and the iPhone offers to open the vault from iCloud Drive instead.
+            SyncError::RelayEmpty => Self::new(
+                "relay_empty",
                 "The relay has no copy of this vault yet. Turn on relay sync for it on the Mac first.",
             ),
             SyncError::SafetyMismatch => Self::new(

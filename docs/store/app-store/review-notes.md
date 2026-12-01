@@ -37,7 +37,7 @@ The attached video shows the full flow: a coding agent on the Mac asks for a cre
 To try it with a Mac: install Apassy from https://apassy.wyderka.cc, make a vault, and open it on the iPhone through iCloud Drive or with "From your Mac · Apassy relay".
 
 PERMISSIONS
-- Face ID: unlocks the vault and checks each show, copy, fill, and Allow Once (each time by default; Settings > Security > Ask for Face ID can set a time).
+- Face ID: unlocks the vault and checks each show, copy, fill, and Allow Once (each time by default; Settings > Security > Ask for Face ID can set a time, and a production request always asks).
 - Camera: only to scan the code that the Mac shows. It saves no picture.
 - Local Network: only for the older Wi-Fi pairing with a Mac on the same network.
 - Notifications (time-sensitive): only after the owner turns them on. The alert says "A question is waiting" and has no other content. A coding agent waits for the answer, so the alert is time-sensitive.

@@ -12,12 +12,15 @@ final class RequestsUITests: XCTestCase {
         return app
     }
 
-    func testRoutineReadOffersOneTimeActionAndProductionRequiresReview() {
+    /// A production request and a routine read both answer on the card; production asks for Face ID
+    /// at each answer (IOS-07, `QuestionsModel.asksEveryTime`), which the Simulator cannot show.
+    func testProductionAndRoutineReadsAnswerOnTheCard() {
         let app = launch()
-        let review = app.buttons["Review Stripe live"]
-        XCTAssertTrue(review.waitForExistence(timeout: 10))
-        XCTAssertFalse(app.buttons["Allow Stripe live once"].exists)
-        let allow = app.buttons["Allow OpenAI API once"]
+        let production = app.buttons["Allow Stripe live"]
+        XCTAssertTrue(production.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Dismiss Stripe live"].exists)
+        XCTAssertFalse(app.buttons["Review Stripe live"].exists)
+        let allow = app.buttons["Allow OpenAI API"]
         for _ in 0..<4 where !allow.isHittable { app.swipeUp() }
         XCTAssertTrue(allow.isHittable)
         XCTAssertFalse(app.staticTexts["Suggestions"].exists)
@@ -26,7 +29,7 @@ final class RequestsUITests: XCTestCase {
         let sent = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Waiting for the Mac")).firstMatch
         XCTAssertTrue(sent.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Done"].exists)
-        XCTAssertFalse(app.buttons["Allow OpenAI API once"].exists)
+        XCTAssertFalse(app.buttons["Allow OpenAI API"].exists)
         attach(app, "native-sent-unconfirmed")
     }
 
@@ -114,25 +117,24 @@ final class RequestsUITests: XCTestCase {
         picker.buttons["Waiting"].tap()
         XCTAssertEqual(picker.frame.minY, initialPicker.minY, accuracy: 1)
         XCTAssertEqual(bar.frame.height, initialBar.height, accuracy: 1)
-        XCTAssertTrue(app.buttons["Review Stripe live"].exists)
+        XCTAssertTrue(app.buttons["Allow Stripe live"].exists)
     }
 
     func testAccessibilityTextKeepsActionsReachable() {
         let app = launch(["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
-        let review = app.buttons["Review Stripe live"]
+        let allow = app.buttons["Allow Stripe live"]
         // A full-screen fling can skip both stacked actions at accessibility sizes.
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.52))
-        for _ in 0..<14 where !review.isHittable {
+        for _ in 0..<14 where !allow.isHittable {
             start.press(forDuration: 0.1, thenDragTo: end)
         }
         attach(app, "native-accessibility-text")
-        XCTAssertTrue(review.isHittable)
-        XCTAssertGreaterThanOrEqual(review.frame.height, 44)
-        let deny = app.buttons["Deny Stripe live"]
+        XCTAssertTrue(allow.isHittable)
+        XCTAssertGreaterThanOrEqual(allow.frame.height, 44)
+        let deny = app.buttons["Dismiss Stripe live"]
         XCTAssertTrue(deny.isHittable)
         XCTAssertGreaterThanOrEqual(deny.frame.height, 44)
-        XCTAssertFalse(app.buttons["Allow Stripe live once"].exists)
     }
 
     private func accessDetail(_ app: XCUIApplication) {

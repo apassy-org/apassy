@@ -457,9 +457,26 @@ final class JoinModel {
         onCancel()
     }
 
+    /// The relay has no copy of the vault: the Mac keeps it in iCloud Drive (or on the Mac only).
+    /// A join for approvals then offers "Vault in iCloud Drive" (`root.approvalsFromICloud`).
+    private(set) var offersICloud = false
+
+    static let relayEmptyTitle = "Open the vault from iCloud Drive"
+    static let relayEmptyMessage =
+        "Your Mac keeps this vault out of the relay. Open it from iCloud Drive, then select Connect this iPhone in Requests."
+
+    /// Before "Vault in iCloud Drive" of a failed join: the join ends on the relay, so the device
+    /// key of this try leaves memory.
+    func endJoin() async {
+        stopPolling()
+        offersICloud = false
+        try? await service.joinCancel()
+    }
+
     /// After a failure: scan a new code.
     func startAgain() {
         stopPolling()
+        offersICloud = false
         scanNote = nil
         waitNote = nil
         node = nil
@@ -468,9 +485,14 @@ final class JoinModel {
 
     private func fail(_ error: any Error) {
         stopPolling()
-        let message = error.localizedDescription
+        var message = error.localizedDescription
         let title: String
+        offersICloud = false
         switch (error as? VaultError)?.code {
+        case .relayEmpty? where purpose == .approvals:
+            title = Self.relayEmptyTitle
+            message = Self.relayEmptyMessage
+            offersICloud = true
         case .linkInvalid?: title = "This code does not work"
         case .pinMismatch?: title = "The certificate does not match"
         case .joinRefused?: title = "The Mac did not add this iPhone"

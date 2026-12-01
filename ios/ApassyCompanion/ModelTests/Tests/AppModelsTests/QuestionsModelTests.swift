@@ -11,6 +11,7 @@ final class ScriptedSigner: AnswerSigner {
     private struct State {
         var key = Data([4] + [UInt8](repeating: 1, count: 64))
         var reasons: [String] = []
+        var everyTime: [Bool] = []
         var failure: CompanionKeyError?
         var beforeSignature: (@Sendable () async -> Void)?
         var renewals = 0
@@ -20,6 +21,8 @@ final class ScriptedSigner: AnswerSigner {
     private let state = Mutex(State())
 
     var reasons: [String] { state.withLock { $0.reasons } }
+    /// For each signature: whether Face ID had to ask now (a production request).
+    var everyTime: [Bool] { state.withLock { $0.everyTime } }
     var renewals: Int { state.withLock { $0.renewals } }
     var key: Data { state.withLock { $0.key } }
 
@@ -40,6 +43,11 @@ final class ScriptedSigner: AnswerSigner {
         let action = state.withLock { $0.beforeSignature }
         await action?()
         return result
+    }
+
+    func sign(_ message: Data, reason: String, everyTime: Bool) async throws -> Data {
+        state.withLock { $0.everyTime.append(everyTime) }
+        return try await sign(message, reason: reason)
     }
 
     func renew() throws -> Data {
@@ -355,6 +363,34 @@ struct QuestionsModelTests {
         #expect(fixture.model.delivery(for: question) == .sent(.approveAsDevelopment))
         #expect(fixture.model.deliveryText(for: fixture.model.questions[0])
             == QuestionsModel.sentText)
+    }
+
+    @Test("a production request asks for Face ID at each answer; a development one may use the window")
+    func productionAsksEveryTime() async throws {
+        let fixture = Fixture()
+        let question = await fixture.withQuestion()
+        let card = try #require(question.card)
+        #expect(QuestionsModel.asksEveryTime(card))
+        await fixture.model.send(AnswerBar.make(for: card).primary!, for: fixture.model.questions[0])
+        #expect(fixture.signer.everyTime == [true])
+
+        var development = card
+        development.question.production = false
+        development.question.items = card.question.items.map {
+            var item = $0; item.production = false; item.unconfirmed = false; return item
+        }
+        #expect(!QuestionsModel.asksEveryTime(development))
+        var unconfirmed = development
+        unconfirmed.question.items[0].unconfirmed = true
+        #expect(QuestionsModel.asksEveryTime(unconfirmed), "production only by default counts")
+
+        let other = Fixture()
+        var routine = PreviewVaultService.sampleQuestion()
+        routine.card = development
+        await other.service.setQuestions(enabled: true, questions: [routine])
+        await other.model.refresh()
+        await other.model.send(AnswerBar.make(for: development).primary!, for: other.model.questions[0])
+        #expect(other.signer.everyTime == [false])
     }
 
     @Test("Deny and the stricter answers go without Face ID")

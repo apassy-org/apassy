@@ -26,6 +26,8 @@ public struct VaultError: Error, Sendable, Equatable, LocalizedError {
         case damaged
         case staleCopy = "stale_copy"
         case forkedCopy = "forked_copy"
+        /// The relay has no copy of the vault (a Mac keeps it in iCloud Drive or on the Mac only).
+        case relayEmpty = "relay_empty"
         /// A vault store of Apassy Connect waits for another device of the account to sync.
         case waitsForDevice = "waits_for_device"
         case busy
