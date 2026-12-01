@@ -2035,7 +2035,7 @@ fn select_devices_frame(app: &mut DesktopApp, frame: DevicesFrame) {
                 .map(|index| WatchChoice {
                     index,
                     name: view.devices[index].name.clone(),
-                    revoke: true,
+                    revoke: false,
                 })
                 .into_iter()
                 .collect(),

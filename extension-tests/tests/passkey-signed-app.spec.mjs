@@ -5,15 +5,22 @@
 // so Helium gives the host the expected origin. That is the forgery that the
 // guard refuses (docs/contracts/browser-v1.md, section 9.4): the signed host
 // must answer `unsupported` to every passkey and code request, and the app must
-// never see one. A legacy `status` still reaches the app, so the host runs.
+// never see one.
+//
+// A release host reads no socket override: it uses the fixed browser.sock in the
+// data folder of the home that the user database names. When nothing is there,
+// the test plants a fake app of this user on that path: the guard refuses it as
+// the app before the host writes a byte, `status` too. When an Apassy app is
+// there, the test leaves it alone and only checks that the host answers.
 //
 // This test cannot accept anything: a browser that Playwright starts is never a
 // normal browser for the guard. The positive check is manual, in Helium started
 // from the Finder or the Dock, with the extension from the Chrome Web Store.
 //
 // Set APASSY_NATIVE_TEST_BUNDLE to an Apassy.app whose host and guard carry the
-// Developer ID signature of the Apassy team. A fake app on a temporary socket
-// answers `status`; no vault, no desktop app, and no real profile is used.
+// Developer ID signature of the Apassy team. The fake app answers `status`; no
+// vault and no real browser profile is used, and an existing socket is never
+// replaced or removed.
 
 import { test, expect, chromium } from "@playwright/test";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -100,10 +107,23 @@ test("the signed host refuses passkeys and codes from a browser started with tes
   }));
   const extension = path.resolve(HERE, "../../extension");
   const requests = [];
-  const app = await startApp(path.join(root, "b.sock"), requests);
+  // The fixed socket of a release build (src/browser/wire.rs, release_socket_path).
+  const data = path.join(os.userInfo().homedir, "Library/Application Support/Apassy");
+  const socket = path.join(data, "browser.sock");
+  const occupied = fs.existsSync(socket);
+  const madeData = !fs.existsSync(data);
+  let app;
+  let planted;
+  if (!occupied) {
+    fs.mkdirSync(data, { recursive: true, mode: 0o700 });
+    app = await startApp(socket, requests);
+    planted = fs.statSync(socket).ino;
+  }
   let context;
   try {
-    const env = { ...process.env, APASSY_BROWSER_SOCKET: path.join(root, "b.sock") };
+    const env = { ...process.env };
+    delete env.APASSY_BROWSER_SOCKET;
+    delete env.APASSY_BROWSER_FIXTURE_APP;
     delete env.APASSY_BROWSER_GUARD;
     context = await chromium.launchPersistentContext(profile, {
       executablePath: HELIUM, headless: true, env,
@@ -113,9 +133,16 @@ test("the signed host refuses passkeys and codes from a browser started with tes
     let worker = context.serviceWorkers().find((w) => w.url().startsWith(ORIGIN));
     if (!worker) worker = await context.waitForEvent("serviceworker");
 
-    // The host runs and reaches the app for a command without a caller check.
-    expect(await ask(worker, { v: 1, cmd: "status" })).toMatchObject({ ok: true, code: "ok" });
-    expect(requests).toEqual(["status"]);
+    // The host runs. A planted app of this user is not the signed Apassy app, so
+    // the guard refuses it before any byte of the request leaves the host.
+    const status = await ask(worker, { v: 1, cmd: "status" });
+    if (occupied) {
+      expect(["ok", "unsupported", "not_running"], JSON.stringify(status)).toContain(status.code);
+    } else {
+      expect(status).toMatchObject({ ok: false, code: "unsupported" });
+      expect(status.message).toContain("cannot verify the app");
+    }
+    expect(requests).toEqual([]);
 
     const client = JSON.stringify({
       type: "webauthn.get", challenge: b64url(new Uint8Array(32).fill(1)),
@@ -134,11 +161,20 @@ test("the signed host refuses passkeys and codes from a browser started with tes
       expect(answer, request.cmd).toMatchObject({ ok: false, code: "unsupported" });
       expect(answer.message, request.cmd).toContain("cannot verify");
     }
-    // The guard refused in the host: the app saw no guarded request.
-    expect(requests).toEqual(["status"]);
+    // The guard refused in the host: the app saw no request.
+    expect(requests).toEqual([]);
   } finally {
     await context?.close();
-    app.close();
+    if (app) {
+      await new Promise((resolve) => app.close(resolve));
+      // Remove only the socket that this test made; Apassy may have started since.
+      try {
+        if (fs.statSync(socket).ino === planted) fs.rmSync(socket);
+      } catch {}
+      if (madeData) {
+        try { fs.rmdirSync(data); } catch {}
+      }
+    }
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

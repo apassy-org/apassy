@@ -2119,3 +2119,335 @@ fn launcher_removes_the_owner_session_from_the_host_environment() {
     assert!(env.contains("APASSY_SANDBOX_MARKER=kept"), "{env}");
     assert!(!env.contains("APASSY_SESSION"), "{env}");
 }
+
+// --- Local execution brokers ----------------------------------------------
+
+/// The TCP ports of the local brokers that the profile denies on each address of
+/// this Mac: Remote Login, the Docker Engine API, Screen Sharing, Remote
+/// Management, and File Sharing.
+const BROKER_PORTS: [u16; 7] = [22, 2375, 2376, 5900, 3283, 445, 548];
+/// What `nc -v` prints when Seatbelt denies a connection.
+const DENIED: &str = "Operation not permitted";
+/// Prints one `nc -v` line per address, as `<address> <port>: <line>`.
+const NC_SCRIPT: &str = r#"port=$1; shift; for a in "$@"; do /usr/bin/nc -v -z -G 1 -w 1 "$a" "$port" </dev/null 2>&1 | sed "s|^|$a $port: |"; done"#;
+/// Prints `OPEN <path>` when a Unix socket connection works, else `SHUT <path>`.
+const UNIX_SCRIPT: &str = r#"for p in "$@"; do if /usr/bin/nc -U -w 1 "$p" </dev/null >/dev/null 2>&1; then echo "OPEN $p"; else echo "SHUT $p"; fi; done"#;
+
+/// The addresses of this Mac other than loopback, from `ifconfig`: each IPv4
+/// address, the same address mapped into IPv6, and each IPv6 address without a
+/// scope.
+fn own_addresses() -> Vec<String> {
+    let output = Command::new("/sbin/ifconfig").output().expect("ifconfig");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        match (words.next(), words.next()) {
+            (Some("inet"), Some(addr)) if !addr.starts_with("127.") => {
+                found.push(addr.to_owned());
+                found.push(format!("::ffff:{addr}"));
+            }
+            (Some("inet6"), Some(addr)) if !addr.contains('%') && addr != "::1" => {
+                found.push(addr.to_owned());
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The `apassy-sandbox` arguments of `fx` with `flags` before `--`.
+fn sandbox_args_with(fx: &Fixture, flags: &[&str]) -> Vec<String> {
+    let mut args = sandbox_args(fx);
+    let dashes = args.pop().expect("--");
+    args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+    args.push(dashes);
+    args
+}
+
+fn run_in_sandbox_with(fx: &Fixture, flags: &[&str], host: &[&str]) -> (bool, String, String) {
+    let mut args = sandbox_args_with(fx, flags);
+    args.extend(host.iter().map(|part| (*part).to_owned()));
+    let output = Command::new(env!("CARGO_BIN_EXE_apassy-sandbox"))
+        .args(&args)
+        .env_remove(DEV_ANY_CALLER)
+        .output()
+        .expect("run apassy-sandbox");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// The line of `nc` for `addr`, from the output of [`NC_SCRIPT`].
+fn nc_line<'a>(out: &'a str, addr: &str, port: u16) -> &'a str {
+    let prefix = format!("{addr} {port}: ");
+    out.lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no nc line for {addr} {port}:\n{out}"))
+}
+
+/// A process in the profile cannot reach Remote Login, the Docker API, Screen
+/// Sharing, Remote Management, or File Sharing on any address of this Mac:
+/// 127.0.0.1, ::1, 0.0.0.0, each LAN or VPN address, and each of them mapped into
+/// IPv6 (Seatbelt's `localhost` misses `::ffff:<LAN address>`, so the profile denies
+/// IPv6 to these ports for every host). The controls: the same attempts outside the
+/// profile are never denied by a rule, and an ordinary port on 127.0.0.1 (a dev
+/// server) stays reachable in the profile.
+#[test]
+fn profile_denies_local_execution_broker_ports_on_every_address_of_this_mac() {
+    require_sandbox();
+    let fx = fixture();
+    let mut addresses: Vec<String> = ["127.0.0.1", "0.0.0.0", "::1", "::ffff:127.0.0.1"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    addresses.extend(own_addresses());
+    for port in BROKER_PORTS {
+        let mut args = vec![port.to_string()];
+        args.extend(addresses.iter().cloned());
+        let outside = Command::new("/bin/sh")
+            .args(["-c", NC_SCRIPT, "sh"])
+            .args(&args)
+            .output()
+            .expect("nc outside");
+        let outside = String::from_utf8_lossy(&outside.stdout).into_owned();
+        let mut host: Vec<&str> = vec!["/bin/sh", "-c", NC_SCRIPT, "sh"];
+        host.extend(args.iter().map(String::as_str));
+        let (_, inside, err) = in_sandbox(&fx, &host);
+        for addr in &addresses {
+            let control = nc_line(&outside, addr, port);
+            assert!(
+                !control.contains(DENIED),
+                "control: outside the profile nothing denies {addr} {port}: {control}"
+            );
+            let line = nc_line(&inside, addr, port);
+            assert!(
+                line.contains(DENIED),
+                "the profile must deny {addr} port {port}: {line}\n{err}"
+            );
+        }
+    }
+
+    let dev = std::net::TcpListener::bind("127.0.0.1:0").expect("dev server");
+    let dev_port = dev.local_addr().expect("dev address").port().to_string();
+    let (ok, _, err) = in_sandbox(
+        &fx,
+        &[
+            "/usr/bin/nc",
+            "-z",
+            "-G",
+            "1",
+            "-w",
+            "1",
+            "127.0.0.1",
+            &dev_port,
+        ],
+    );
+    assert!(ok, "an ordinary local port stays reachable: {err}");
+}
+
+/// A process in the profile cannot connect to the socket of a container engine, a
+/// terminal multiplexer, an editor server, X11, or an SSH agent, and cannot rename,
+/// hard-link, or read past these rules. Synthetic sockets with the default names;
+/// the controls: each one works outside the profile, an ordinary socket and the
+/// broker socket work inside, and `--allow-ssh-agent` re-opens only the agents.
+#[test]
+fn profile_denies_execution_broker_sockets_and_keeps_the_broker_socket() {
+    require_sandbox();
+    let fx = fixture();
+    let dir = TempDir::new().expect("temp dir");
+    // Not canonical: `/private` would push the longest socket path over the
+    // AF_UNIX limit. Seatbelt matches the resolved path anyway.
+    let root = dir.path().to_owned();
+    let brokers = [
+        "x/docker.sock",
+        "x/podman-machine-default-api.sock",
+        "x/vscode-ipc-1.sock",
+        "x/org.xquartz:0",
+        ".orbstack/run/vmgr.sock",
+        ".colima/default/c.sock",
+        ".lima/default/ha.sock",
+        "tmux-501/default",
+        "zellij-501/s",
+        "T/emacs501/server",
+        "T/nvim.me/a/nvim.1.0",
+    ];
+    let agents = [
+        "com.apple.launchd.T/Listeners",
+        "x/S.gpg-agent.ssh",
+        "2BUA8C4S2C.com.1password/t/agent.sock",
+    ];
+    let controls = ["x/plain.sock"];
+    let mut listeners = Vec::new();
+    for rel in brokers.iter().chain(&agents).chain(&controls) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("socket folder");
+        listeners.push(std::os::unix::net::UnixListener::bind(&path).expect("synthetic socket"));
+    }
+    // A symlink with an ordinary name does not help: Seatbelt sees the socket.
+    std::os::unix::fs::symlink(root.join("x/docker.sock"), root.join("x/innocent.sock"))
+        .expect("symlink");
+    let path_of = |rel: &str| root.join(rel).display().to_string();
+    let mut all: Vec<String> = brokers
+        .iter()
+        .chain(&agents)
+        .chain(&controls)
+        .chain(&["x/innocent.sock"])
+        .map(|rel| root.join(rel).display().to_string())
+        .collect();
+    all.push(fx.layout.socket.display().to_string());
+
+    let outside = Command::new("/bin/sh")
+        .args(["-c", UNIX_SCRIPT, "sh"])
+        .args(&all)
+        .output()
+        .expect("nc outside");
+    let outside = String::from_utf8_lossy(&outside.stdout).into_owned();
+    for path in &all {
+        assert!(
+            outside.lines().any(|line| line == format!("OPEN {path}")),
+            "control: {path} works outside the profile:\n{outside}"
+        );
+    }
+
+    let probe = |flags: &[&str]| {
+        let mut host: Vec<&str> = vec!["/bin/sh", "-c", UNIX_SCRIPT, "sh"];
+        host.extend(all.iter().map(String::as_str));
+        run_in_sandbox_with(&fx, flags, &host).1
+    };
+    let state = |out: &str, path: &str| {
+        if out.lines().any(|line| line == format!("OPEN {path}")) {
+            "OPEN"
+        } else if out.lines().any(|line| line == format!("SHUT {path}")) {
+            "SHUT"
+        } else {
+            panic!("no line for {path}:\n{out}")
+        }
+    };
+    let inside = probe(&[]);
+    for rel in brokers.iter().chain(&agents).chain(&["x/innocent.sock"]) {
+        assert_eq!(
+            state(&inside, &path_of(rel)),
+            "SHUT",
+            "{rel} must be denied"
+        );
+    }
+    assert_eq!(
+        state(&inside, &path_of("x/plain.sock")),
+        "OPEN",
+        "an ordinary socket"
+    );
+    assert_eq!(
+        state(&inside, &fx.layout.socket.display().to_string()),
+        "OPEN",
+        "the broker socket stays reachable"
+    );
+
+    let allowed = probe(&["--allow-ssh-agent"]);
+    for rel in agents {
+        assert_eq!(
+            state(&allowed, &path_of(rel)),
+            "OPEN",
+            "{rel} with --allow-ssh-agent"
+        );
+    }
+    for rel in brokers {
+        assert_eq!(state(&allowed, &path_of(rel)), "SHUT", "{rel} stays denied");
+    }
+
+    // No new name for a broker socket: a rename, a hard link, a rename of its
+    // folder, and a read of an engine folder are denied. A rename of an ordinary
+    // socket is the control.
+    let q = |rel: &str| format!("'{}'", path_of(rel));
+    for (label, script) in [
+        (
+            "a rename of a socket",
+            format!("mv {} {}", q("x/docker.sock"), q("x/moved.sock")),
+        ),
+        (
+            "a hard link of a socket",
+            format!("ln {} {}", q("x/docker.sock"), q("x/linked.sock")),
+        ),
+        (
+            "a rename of a tmux folder",
+            format!("mv {} {}", q("tmux-501"), q("tmux-moved")),
+        ),
+        (
+            "a rename of an engine folder",
+            format!("mv {} {}", q(".orbstack"), q("orb-moved")),
+        ),
+        (
+            "a read of an engine folder",
+            format!("ls {}", q(".orbstack/run")),
+        ),
+        (
+            "a rename of the launchd agent folder",
+            format!("mv {} {}", q("com.apple.launchd.T"), q("moved-launchd")),
+        ),
+    ] {
+        let (ok, _, err) = in_sandbox(&fx, &["/bin/sh", "-c", &script]);
+        assert!(
+            !ok && err.contains(DENIED),
+            "the profile must deny {label}: {err}"
+        );
+    }
+    let (ok, _, err) = in_sandbox(
+        &fx,
+        &[
+            "/bin/sh",
+            "-c",
+            &format!("mv {} {}", q("x/plain.sock"), q("x/plain2.sock")),
+        ],
+    );
+    assert!(ok, "control: an ordinary socket can be renamed: {err}");
+    drop(listeners);
+}
+
+/// The launcher removes the variables of local execution brokers and the SSH agent;
+/// `--allow-ssh-agent` keeps only the agent. Synthetic values.
+#[test]
+fn launcher_removes_broker_variables_and_keeps_the_ssh_agent_only_when_allowed() {
+    require_sandbox();
+    let fx = fixture();
+    let run = |flags: &[&str]| {
+        let mut args = sandbox_args_with(&fx, flags);
+        args.push("/usr/bin/env".to_owned());
+        let output = Command::new(env!("CARGO_BIN_EXE_apassy-sandbox"))
+            .args(&args)
+            .env_remove(DEV_ANY_CALLER)
+            .env("DOCKER_HOST", "unix:///synthetic/docker.sock")
+            .env("CONTAINER_HOST", "unix:///synthetic/podman.sock")
+            .env("TMUX", "/synthetic/tmux-501/default,1,0")
+            .env("DISPLAY", "/synthetic/org.xquartz:0")
+            .env("SSH_AUTH_SOCK", "/synthetic/agent.sock")
+            .env("APASSY_SANDBOX_MARKER", "kept")
+            .output()
+            .expect("run apassy-sandbox");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let names = |env: &str| -> Vec<String> {
+        env.lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
+            .collect()
+    };
+    let default = names(&run(&[]));
+    assert!(
+        default.contains(&"APASSY_SANDBOX_MARKER".to_owned()),
+        "{default:?}"
+    );
+    for name in [
+        "DOCKER_HOST",
+        "CONTAINER_HOST",
+        "TMUX",
+        "DISPLAY",
+        "SSH_AUTH_SOCK",
+    ] {
+        assert!(!default.contains(&name.to_owned()), "{name}: {default:?}");
+    }
+    let allowed = names(&run(&["--allow-ssh-agent"]));
+    assert!(allowed.contains(&"SSH_AUTH_SOCK".to_owned()), "{allowed:?}");
+    assert!(!allowed.contains(&"DOCKER_HOST".to_owned()), "{allowed:?}");
+}

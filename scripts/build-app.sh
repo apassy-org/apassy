@@ -803,16 +803,30 @@ if bh_status | "$BH_EXE" "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/" 
 fi
 echo "ok: apassy-browser-host refuses another extension"
 # Keep stdin open until the answer arrives. EOF cancels requests by design.
+# bh_answer CMD [FAKE_SOCKET]: the answer of the signed host to {"v":1,"cmd":CMD}.
+# A release host reads no socket override and no fixture hook: with FAKE_SOCKET, a
+# fake app listens there, both variables name it, and a second line reports how many
+# connections and bytes it got (it must get none).
 bh_answer() {
-  python3 - "$BH_EXE" "$TMP/none.sock" "$1" <<'PY'
-import json, os, selectors, struct, subprocess, sys, time
-environment = dict(os.environ, APASSY_BROWSER_SOCKET=sys.argv[2])
+  python3 - "$BH_EXE" "$1" "${2:-}" <<'PY'
+import json, os, selectors, socket, struct, subprocess, sys, time
+environment = dict(os.environ)
+environment.pop('APASSY_BROWSER_SOCKET', None)
+environment.pop('APASSY_BROWSER_FIXTURE_APP', None)
+fake = None
+if sys.argv[3]:
+    fake = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    fake.bind(sys.argv[3])
+    fake.listen(8)
+    fake.setblocking(False)
+    environment['APASSY_BROWSER_SOCKET'] = sys.argv[3]
+    environment['APASSY_BROWSER_FIXTURE_APP'] = '1'
 process = subprocess.Popen([sys.argv[1], 'chrome-extension://bbnpgnjnfjlbgggmpnhejpmfjhmmhiih/'],
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            env=environment)
 selector = selectors.DefaultSelector()
 selector.register(process.stdout, selectors.EVENT_READ)
-deadline = time.monotonic() + 10
+deadline = time.monotonic() + 15
 def read_exact(count):
     data = bytearray()
     while len(data) < count:
@@ -824,7 +838,7 @@ def read_exact(count):
         data.extend(part)
     return bytes(data)
 try:
-    request = json.dumps({'v': 1, 'cmd': sys.argv[3]}).encode()
+    request = json.dumps({'v': 1, 'cmd': sys.argv[2]}).encode()
     process.stdin.write(struct.pack('<I', len(request)) + request)
     process.stdin.flush()
     length, = struct.unpack('<I', read_exact(4))
@@ -839,9 +853,50 @@ finally:
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
+if fake is not None:
+    connections = received = 0
+    while True:
+        try:
+            connection, _ = fake.accept()
+        except BlockingIOError:
+            break
+        connections += 1
+        connection.settimeout(2)
+        try:
+            while True:
+                part = connection.recv(65536)
+                if not part:
+                    break
+                received += len(part)
+        except OSError:
+            pass
+        connection.close()
+    fake.close()
+    print(f'fake-app connections={connections} bytes={received}')
 PY
 }
-check_output "apassy-browser-host without the app" "$(bh_answer status)" '"code":"not_running"'
+# A release host uses only the fixed socket in the data folder of the home that the
+# user database names (src/browser/wire.rs). On this Mac an installed Apassy may run
+# there: the host then reaches it, and the guard refuses it as the app of another
+# bundle before any byte is written. Without one, the host finds no app.
+BH_HOME="$(dscacheutil -q user -a uid "$(id -u)" | sed -n 's/^dir: //p' | head -n 1)"
+[ -n "$BH_HOME" ] || fail "no home folder for this user in the user database"
+BH_REAL_SOCKET="$BH_HOME/Library/Application Support/Apassy/browser.sock"
+BH_NO_APP='"code":"not_running"'
+if [ -S "$BH_REAL_SOCKET" ]; then
+  BH_NO_APP='"code":"not_running"|"code":"unsupported","message":"Apassy cannot verify the app on its browser socket'
+fi
+check_output "apassy-browser-host without this bundle's app" "$(bh_answer status)" "$BH_NO_APP"
+# The socket override and the fixture hook of debug builds, both on a fake app in a
+# folder of this user: the release host ignores them, and the fake app gets nothing.
+BH_FAKE_DIR="$(mktemp -d /tmp/apassy-bh.XXXXXX)"
+chmod 700 "$BH_FAKE_DIR"
+BH_FAKE="$(bh_answer status "$BH_FAKE_DIR/b.sock")"
+rm -rf "$BH_FAKE_DIR"
+check_output "apassy-browser-host ignores the socket override and the fixture hook" \
+  "$(sed -n 1p <<<"$BH_FAKE")" "$BH_NO_APP"
+check_output "the fake app of the override got nothing" \
+  "$(sed -n 2p <<<"$BH_FAKE")" '^fake-app connections=0 bytes=0$'
 check_output "apassy-browser-host refuses a shell passkey request" \
   "$(bh_answer passkey_get)" '"code":"unsupported"'
 
@@ -965,6 +1020,13 @@ check_output "keychain helper refuses a parent with another identifier" \
   "$(printf '%s\n' '{"cmd":"ping"}' | "$OTHER_APP/Contents/MacOS/apassy" "$OTHER_APP/Contents/Helpers/ApassyKeychain.app/Contents/MacOS/$KEYCHAIN_EXE")" "$REFUSED"
 check_output "notifier refuses a parent with another identifier" \
   "$(printf '%s\n' '{"cmd":"ping"}' | "$OTHER_APP/Contents/MacOS/apassy" "$OTHER_APP/Contents/Helpers/ApassyNotify.app/Contents/MacOS/$NOTIFY_EXE")" "$REFUSED"
+# The other direction (src/native/child_trust.rs): the app starts each helper suspended
+# (crates/apassy-spawn) and resumes it only when the running code is the helper that this
+# signed bundle sealed (cdhash in CodeResources, checked against the kernel's signature of
+# the running app). The real app must accept its own notifier through that whole path.
+APP_NOTIFY="$("$APP/Contents/MacOS/apassy" --notify-check status 2>&1)" \
+  || fail "the app refused its own notifier: $APP_NOTIFY"
+check_output "the app accepts the running notifier of its bundle" "$APP_NOTIFY" '^status authorization='
 
 if [ "$PROVIDER_MODE" = "included" ]; then
   # Each run ends before the bridge opens a socket: the parent is refused, or the copy has

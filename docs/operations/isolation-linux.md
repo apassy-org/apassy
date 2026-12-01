@@ -36,11 +36,47 @@ Namespaces (`namespace_args` in `bwrap.rs`):
 | `--new-session` | A new session: the command cannot push keys into the caller's terminal (TIOCSTI). |
 | `--as-pid-1` | The Apassy init program is PID 1. When it exits, the kernel stops every other process of the sandbox. |
 
-There is no seccomp filter and no Landlock rule (D7 explains why).
+There is no Landlock rule (D7 explains why). Since the hardening of 2026-12-01 there is
+one narrow seccomp filter (`seccomp.rs`), section 1a; it is not a system call allow list.
+
+### 1a. The system call filter
+
+A network namespace holds IP, Unix-abstract and netlink sockets, but not `AF_VSOCK`: in a
+virtual machine (a CI runner, a cloud host, WSL, a Hyper-V or KVM guest) a process in a
+new network namespace could still open a vsock socket and reach the hypervisor or a host
+service (CID 2) past the bridge (judge finding L5). So the init program, PID 1 of the
+sandbox, installs a filter on itself right after it reads its arguments: before the mount
+checks, before any listener or thread, and before the command (`bridge_main`,
+`seccomp::install`). The filter:
+
+- lets every other system call through (default `ALLOW`);
+- answers `EPERM` to `socket` and `socketpair` when the low 32 bits of the first argument
+  (the family, a C `int`) are `AF_VSOCK` (40), so a family with high bits set is refused too;
+- answers `EPERM` to `io_uring_setup`, `io_uring_enter`, and `io_uring_register`
+  (`IORING_OP_SOCKET` makes a socket without the `socket` call);
+- on x86_64 also covers the x32 numbers of those calls (bit 30 set), which report the
+  x86_64 architecture to seccomp;
+- kills the process for any other architecture entry (the arch check): on x86_64 the
+  i386 `int 0x80` entry, on aarch64 the AArch32 entry.
+
+It is installed with `PR_SET_NO_NEW_PRIVS` and `TSYNC` (all threads). The kernel keeps it
+for the life of the process and copies it to every child across `fork` and `execve`; no
+call removes it. A filter that a program of the sandbox adds later stacks on it, and the
+strictest answer wins, so an `ALLOW` filter on top cannot undo the `EPERM`. The filter is
+built in the init process from constants, not passed in through a descriptor (no
+`bwrap --seccomp FD`). Filters exist for x86_64, aarch64 and riscv64; on another
+architecture, and on a kernel without seccomp filters (`CONFIG_SECCOMP_FILTER`), the init
+program stops with exit 125 (`EXIT_SETUP`: "cannot install the system call filter (…);
+this kernel needs seccomp filters (CONFIG_SECCOMP_FILTER)"): there is no run without it.
+Tests: `the_init_program_filters_vsock_and_io_uring_and_keeps_stdin` and
+`a_sandbox_refuses_vsock_and_io_uring_and_keeps_unix_tcp_and_stdin`
+(`tests/isolation/linux_sandbox.rs`: native and x32 numbers, high family bits, a stacked
+`ALLOW` filter, and Unix sockets, loopback TCP, the bridge and stdin still working); they
+skip where bubblewrap cannot run.
 
 ## 2. The mount plan
 
-In this order (`arguments` in `bwrap.rs`). A later mount covers an earlier one.
+In this order (`plan` in `bwrap.rs`). A later mount covers an earlier one.
 
 | Step | Mounts | Effect |
 | --- | --- | --- |
@@ -53,11 +89,17 @@ In this order (`arguments` in `bwrap.rs`). A later mount covers an earlier one.
 | 7 | The sockets of `bind_socket`, read-only | A socket in a denied folder (the broker socket for X3). |
 | 8 | The init program at `/tmp/.apassy-sandbox/init` and each bridge socket at `/tmp/.apassy-sandbox/bridge-<n>.sock`, read-only | The init program can live in a hidden folder (the executor in `~/.local/share/apassy/bin`). |
 | 9 | `--remount-ro` of each folder mask, `--chdir <cwd>` | The masks cannot be written. |
+| 10 | The init program, PID 1, checks the mounts before the listeners and the command start (`--verify-mount`, `--verify-hidden`, `--verify-cwd`, `--verify-exe`, each with the `DEV:INO` that the host pinned) | A bind source, the working directory, or the init program that is another object than the one the host checked, or a denied path whose mask is missing, stops the sandbox with exit 125 ("apassy sandbox: … it changed while the sandbox started. Start it again."). |
+
+**Pins** (hardening of 2026-12-01). bubblewrap gets each bind source as a path and resolves it again when it mounts it, so a process that can change a folder on that path could put a link to a denied folder there in between. So before the plan, each host object (each `read_only` and `rw` path, a read-only home, each `bind_socket` path and bridge socket, each denied path that exists and `SYSTEM_SOCKETS`, `/etc/resolv.conf` with the host network, the init program, and the working directory) is opened once with `O_PATH | O_CLOEXEC` (`pin`, symlinks followed); every check uses the path that the descriptor names (`/proc/self/fd/N`), and that path must still have the same device and inode (else `SandboxError::Changed`: "PATH changed while the sandbox was checked; start it again"). The descriptors (`SandboxPins`) stay open while the `Sandbox`, each `SandboxCommand` made from it, and each `SandboxChild` live, so no other file can take a checked identity until bubblewrap has mounted the objects and the init program has checked them; a proxied run keeps the pins of each of its commands until the run ends. A hidden home, the hidden roots, and the NixOS links are not pinned. The descriptors are not passed to bubblewrap (`--bind-fd`): without `unsafe` the crate cannot clear `FD_CLOEXEC` in that child only. A check is skipped where nothing can be checked: a socket bound back over its own mask gets no `--verify-hidden`, a private-tmpfs working directory no `--verify-cwd`.
+
+**Denied paths that cannot be checked fail closed.** Only "not there" (`ENOENT`, or `ENOTDIR` for a component that is not a folder) means a denied path gets no mask. Any other error of the open or of the checks after it (`EACCES`, `ELOOP`, `ENAMETOOLONG`, `EMFILE`, a failed `stat`) stops the build with `SandboxError::Unreachable` ("PATH cannot be checked (REASON), so the sandbox does not start"), because the path may exist and would then stay visible without its mask.
 
 The builder refuses, before bubblewrap starts:
 
 - a relative path; an allowed path, a socket, the init program, or the working
-  directory that does not exist;
+  directory that does not exist or cannot be checked (`Missing`, `Unreachable`);
+- an object that changed between its open and its check (`Changed`);
 - an allowed path or a home that holds a hidden folder of step 2 (`/`, `/var`, `/home`,
   `/tmp`, …): a bind of it would show what step 2 hides;
 - an allowed path in `/proc`, `/dev`, or `/tmp/.apassy-sandbox`; a host `/proc` would
@@ -98,7 +140,17 @@ The command gets only the variables that the caller gives (`env`, `envs`). The
 builder drops `DBUS_SESSION_BUS_ADDRESS`, `DBUS_SYSTEM_BUS_ADDRESS`,
 `XDG_RUNTIME_DIR`, `SSH_AUTH_SOCK`, `SSH_AGENT_PID`, `GPG_AGENT_INFO`,
 `GNOME_KEYRING_CONTROL`, `GNOME_KEYRING_PID`, `DISPLAY`, `WAYLAND_DISPLAY`,
-`XAUTHORITY`, `KRB5CCNAME`, and `APASSY_SESSION`, and sets `TMPDIR=/tmp`.
+`XAUTHORITY`, `KRB5CCNAME`, and `APASSY_SESSION`, and the variables of local
+services that run a command for a client: `DOCKER_HOST`, `DOCKER_CONTEXT`,
+`CONTAINER_HOST`, `CONTAINER_CONNECTION`, `TMUX`, `TMUX_PANE`, `STY`, `ZELLIJ`,
+`ZELLIJ_SESSION_NAME`, `KITTY_LISTEN_ON`, `WEZTERM_UNIX_SOCKET`, `NVIM`,
+`NVIM_LISTEN_ADDRESS`, `VSCODE_IPC_HOOK`, `VSCODE_IPC_HOOK_CLI`, `EMACS_SOCKET_NAME`
+(`SESSION_VARIABLES`, 29 names), also when the caller sets them, and sets
+`TMPDIR=/tmp`. The SSH agent variables are always dropped on Linux: there is no
+`--allow-ssh-agent` here, and the agent sockets are in the hidden `/run/user` and
+private `/tmp`, with `~/.ssh` on the home deny list. The sockets of these services are
+in the hidden folders too; Linux has no rule of its own for their TCP ports, so with
+`NetPlan::Host` a TCP or abstract-socket service of the host stays reachable.
 
 The variables reach bubblewrap as its environment, never as `--setenv` arguments.
 Every user can read the arguments of a process (`/proc/<pid>/cmdline`); only its user
@@ -143,7 +195,7 @@ it: they send `CONNECT host:443` to the proxy, and the proxy resolves the host.
 
 - The init program is PID 1 of the sandbox (`--as-pid-1`). It exits with the exit
   code of the command (128 + the signal number when a signal stopped it; 125 for a
-  setup error, 126 when the command cannot start, 127 when it is not found). Then the
+  setup error, a failed mount check of step 10 included, 126 when the command cannot start, 127 when it is not found). Then the
   kernel stops every other process of the PID namespace: a `setsid` or double-forked
   grandchild does not outlive the run.
 - A caller that kills `bwrap` stops the sandbox: `--die-with-parent` sends SIGKILL from
@@ -226,14 +278,17 @@ let sandbox = Sandbox::for_run(&HostPaths::from_env()?, &project)?
     .init_program(path_of_a_program_that_calls_bridge_main)   // apassy-sandbox on Linux
     .envs(run_env)                                            // placeholders, proxy variables
     .build()?;                                                // checks the plan
-let mut command = sandbox.command(program, args);             // bwrap … -- program args
-// The caller sets stdin, stdout, stderr, and process_group, and waits.
+let mut command = sandbox.command(program, args);             // SandboxCommand: bwrap … -- program args
+// The caller can set stdin, stdout, and stderr. command.spawn() gives a
+// SandboxChild that holds the pins until it is dropped. Broker code that must
+// return a plain Command uses into_command_kept_by(&PinKeeper), so the run owns
+// the pins until it ends.
 let rule = probe().report();                                  // network.rule of the answer
 ```
 
 - `Sandbox::builder()` with `bwrap`, `init_program`, `net`, `home`, `deny`,
   `read_only`, `rw`, `bind_socket`, `cwd`, `env`, `envs`, then `build()`.
-- `Sandbox::{command, args, program, rule}`. `rule()` is `netns` for a bridged
+- `Sandbox::{command, args, program, rule, pins}`; `SandboxCommand::{stdin, stdout, stderr, spawn, status, as_command, pins, into_command_kept_by}`; `SandboxChild::pins`; `PinKeeper::{new, len, is_empty}`. `SandboxCommand` has no mutable access to the underlying `Command`, so a caller cannot bypass its pin-holding `spawn`. `rule()` is `netns` for a bridged
   sandbox and `none` for the host network.
 - `HostPaths::{from_env, under_home, config_dir, link_file, denied}`.
 - `bridge_main(args) -> i32` and `is_bridge_call(arg)`: a program whose first argument
@@ -359,7 +414,7 @@ acceptance of the s5 plan.
   example a Docker socket in another place, `--group docker`) stays reachable. Add it
   with `deny`.
 - **Paths that appear later.** A denied path that does not exist when the sandbox
-  starts gets no mask. The read-only system and the hidden folders keep the sandbox
+  starts gets no mask (a path that exists but cannot be checked stops the sandbox). The read-only system and the hidden folders keep the sandbox
   from making one, but a process outside can make one later in a visible place (a
   vault created outside the data folder after the start).
 - **Visible system files.** `/` is read-only, not hidden: world-readable files of
@@ -370,11 +425,15 @@ acceptance of the s5 plan.
 - **Orphaned processes** become children of the init program, which waits only for
   its command. Their zombies stay until the run ends (the standard library cannot
   wait for any child without `unsafe`). The run ends them all.
-- **No seccomp**, so the kernel's whole system call surface is open to the command,
-  inside its namespaces. A kernel bug in user namespaces is an escape. A run can also
-  open an `AF_VSOCK` socket: a network namespace does not cover vsock, so on a virtual
-  machine with a vsock device the run reaches the hypervisor host past its network rule
-  (judge finding L5). Follow-up: a seccomp filter for `socket(AF_VSOCK)`.
+- **Masks after the start.** The mount checks trust the init program itself, and a
+  mask that is detached after the start (another sandbox without that mask renames its
+  path from outside) is not detected.
+- **The seccomp filter is narrow** (section 1a): apart from `AF_VSOCK` sockets and
+  io_uring, the kernel's whole system call surface is open to the command, inside its
+  namespaces. A kernel bug in user namespaces is an escape. The filter refuses making a
+  vsock socket, not using one: an `AF_VSOCK` descriptor that the sandbox inherited
+  would still work (Apassy hands the command only its standard input, output and
+  error).
 - **The program that starts the sandbox is not inside it.** In a linked environment
   the agent runs outside and can change the executor or its environment. The remote
   holds only placeholders, so this costs no value (ADR 0037 §6).
@@ -388,9 +447,13 @@ acceptance of the s5 plan.
 
 The security-sensitive parts are marked `SECURITY (judge panel)` in the code:
 
-- `bwrap.rs`: the namespace options and the whole mount plan (`arguments`, `home`,
-  `allowed`, `denied`, `visible`): the order, the hidden roots, the refusals, and the
-  masks.
+- `bwrap.rs`: the namespace options and the whole mount plan (`plan`, `pin`,
+  `pin_if_there`, `home`, `allowed`, `denied`, `visible`): the order, the hidden roots,
+  the refusals, the pins, and the masks.
+- `seccomp.rs`: the system call filter (section 1a) and its installation before any
+  thread of the init program.
+- `bridge.rs`: the mount checks of the init program (`--verify-mount`,
+  `--verify-hidden`, `--verify-cwd`, `--verify-exe`).
 - `probe.rs`: `trusted` and the fixed bubblewrap paths (no `PATH`, no override).
 - `mod.rs`: `sandbox_env` (no values in arguments, dropped session variables) and the
   `Debug` output without values; `HostPaths::denied` with the vault list that fails

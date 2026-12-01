@@ -186,7 +186,8 @@ Plan: [implementation plan, stage 8](../design/implementation-plan-s8.md), track
   filter, so a run can open an `AF_VSOCK` socket. A network namespace does not cover vsock: on a
   virtual machine with a vsock device, a run can reach the hypervisor host past its network rule. The
   run still holds only placeholders. Follow-up: a seccomp filter for `socket(AF_VSOCK)` in the sandbox
-  of a run (s5 plan, X1).
+  of a run (s5 plan, X1). Done in the hardening of 2026-12-01: the init program installs a filter that
+  answers `EPERM` to `AF_VSOCK` sockets and to io_uring (`docs/operations/isolation-linux.md`, section 1a).
 
 ## Open decisions
 

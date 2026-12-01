@@ -60,6 +60,8 @@ When the running app has no Developer ID signature (an ad hoc build, or a build 
 
 ## 5. The install
 
+Before it starts the installer, the app checks the staged copy again (`pipeline::revalidate_staged`, hardening of 2026-12-01): the team is the team of the running app's own signature, never the team that `update.json` names; a staged update that names another team is not installed. `update/Apassy.app` must be a real folder with bundle ID `com.wydrox.apassy`, the staged version and build commit, a Developer ID signature of that team, and a passing signature check. A stage restored from `update.json` is kept only when its team is a valid team ID, and it is reused for a new check only when that team is the running app's team. A failed check forgets the stage, shows "The new version was not installed: …", and the next check downloads again. The installer gets the team from this check.
+
 The installer is a constant `/bin/sh` script (`src/desktop/update/install.rs`). The app passes the paths as arguments. The script:
 
 1. waits until the app has quit (at most 2 minutes),

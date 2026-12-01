@@ -1,4 +1,5 @@
-//! Caller checks of passkey and one-time code requests (contract section 9).
+//! Caller checks of browser requests (contract section 9), and the host's check of
+//! the app at the other end of the browser socket.
 //!
 //! The browser starts the host with the origin of the extension as its first argument,
 //! but any local process can start the host with that argument. So the origin argument
@@ -18,6 +19,16 @@
 //!   input. It checks that its parent is the signed Apassy app that contains it, that
 //!   the peer of the socket is the signed `apassy-browser-host` of the same app, and
 //!   that the parent of that host is a known signed browser.
+//! - [`check_server`] (host): before the host writes any request to the browser socket
+//!   or reads any answer, every command, login lists and `status` included. On macOS
+//!   the guard gets the host's connected stream as its standard input (mode
+//!   `socket-server`): its parent must be the signed `apassy-browser-host` of this app,
+//!   and the peer of that very connection (`LOCAL_PEERTOKEN`) the signed Apassy app
+//!   (`com.wydrox.apassy`, `Contents/MacOS/apassy` of the same Apassy.app and team) of
+//!   the same user. On Linux the kernel's peer credentials of the connection are
+//!   checked (`caller_linux.rs`, [`linux::check_server`]); a non-dumpable app whose
+//!   executable the kernel hides passes there only under the same-user limit of
+//!   ADR 0045.
 //!
 //! The crate forbids unsafe code, so Rust only duplicates the socket into the standard
 //! input of the guard (`UnixStream` to `OwnedFd` to `Stdio`), with safe std APIs.
@@ -75,21 +86,55 @@ const CODESIGN_TIMEOUT: Duration = Duration::from_secs(10);
 const GUARD_OK: &[u8] = b"ok\n";
 
 /// The check that the guard runs.
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Check {
     BrowserParent,
     SocketPeer,
+    SocketServer,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), test))]
 impl Check {
     fn arg(self) -> &'static str {
         match self {
             Self::BrowserParent => "browser-parent",
             Self::SocketPeer => "socket-peer",
+            Self::SocketServer => "socket-server",
         }
     }
+}
+
+/// What a request can carry between the host and the app, for the server check. Both
+/// platform checks treat every use the same today (every request is checked); the use
+/// is passed so that a check can be stricter for credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerUse {
+    /// `status`, `show`, `bypass_status` and `bypass_end`: no credential, no secret and
+    /// no site data in the request or its answer.
+    Status,
+    /// Every other request, an unknown command too: logins, suggestions, fills, saves,
+    /// updates, new logins, passkeys, codes, agent fills and bypass requests.
+    Credentials,
+}
+
+impl ServerUse {
+    /// The use of a request with the command `cmd` (`None`: no readable command).
+    pub fn of(cmd: Option<&str>) -> Self {
+        match cmd {
+            Some("status" | "show" | "bypass_status" | "bypass_end") => Self::Status,
+            _ => Self::Credentials,
+        }
+    }
+}
+
+/// What [`check_server`] saw of the app, for [`confirm_server`] after its answer. On
+/// macOS it holds nothing: the guard checked the peer of the connection. On Linux: the
+/// kernel's identity of the peer and a pidfd of it.
+#[derive(Debug, Default)]
+pub struct ServerSeen {
+    #[cfg(target_os = "linux")]
+    linux: Option<linux::ServerSeen>,
 }
 
 /// Host side: verify the installed host and its direct browser parent using the
@@ -192,6 +237,50 @@ pub fn check_browser_parent_for_app() -> Result<(), WireError> {
     }
 }
 
+/// Host side: authenticate the app at the other end of `stream`, the host's connected
+/// browser socket, before any byte of a request is written to it (module docs). It
+/// checks the connection itself, never a path. Every failure refuses.
+pub fn check_server(stream: &UnixStream, use_: ServerUse) -> Result<ServerSeen, WireError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::check_server(stream, use_).map(|seen| ServerSeen { linux: Some(seen) })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // The guard proves the app for every use.
+        let _ = use_;
+        let copy = stream.try_clone().map_err(|_| unverified_server())?;
+        run_server_guard(Stdio::from(OwnedFd::from(copy))).map(|()| ServerSeen::default())
+    }
+}
+
+/// Host side, after the answer of the app was read and before it is passed on: on
+/// Linux the app that [`check_server`] saw is still the same live process. On macOS
+/// nothing is checked again.
+pub fn confirm_server(stream: &UnixStream, seen: &ServerSeen) -> Result<(), WireError> {
+    #[cfg(target_os = "linux")]
+    {
+        match &seen.linux {
+            Some(seen) => linux::confirm_server(stream, seen),
+            None => Ok(()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (stream, seen);
+        Ok(())
+    }
+}
+
+/// The refusal when the host cannot authenticate the app on the browser socket. The
+/// browser does a passkey request itself on `unsupported`.
+pub fn unverified_server() -> WireError {
+    WireError::new(
+        "unsupported",
+        "Apassy cannot verify the app on its browser socket, so nothing was sent to it. Open Apassy again.",
+    )
+}
+
 /// Generic refusal: only the unsafe-switch category is disclosed separately.
 fn refused() -> WireError {
     WireError::new(
@@ -225,7 +314,7 @@ fn weakened(switch: &str) -> WireError {
 fn missing() -> WireError {
     WireError::new(
         "unsupported",
-        "Apassy cannot find its browser check. Passkeys and codes work only from Apassy.app.",
+        "Apassy cannot find its browser check. The browser extension works only with Apassy.app.",
     )
 }
 
@@ -244,6 +333,34 @@ fn run_guard(check: Check, stdin: Stdio) -> Result<(), WireError> {
         .spawn()
         .map_err(|_| refused())?;
     parse_answer(finish(child, GUARD_TIMEOUT))
+}
+
+/// The guard in mode `socket-server` with the host's connection as standard input.
+/// Only `ok` with status 0 passes: this mode never reports an unsafe browser.
+#[cfg(not(target_os = "linux"))]
+fn run_server_guard(stdin: Stdio) -> Result<(), WireError> {
+    let guard = locate()?;
+    if guard.verify {
+        verify_guard(&guard.path).map_err(|_| unverified_server())?;
+    }
+    let child = Command::new(&guard.path)
+        .arg(Check::SocketServer.arg())
+        .env_clear()
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| unverified_server())?;
+    parse_server_answer(finish(child, GUARD_TIMEOUT))
+}
+
+/// The answer of the guard in mode `socket-server`: exactly `ok` and status 0.
+#[cfg(any(not(target_os = "linux"), test))]
+fn parse_server_answer(answer: Option<(Option<i32>, Vec<u8>)>) -> Result<(), WireError> {
+    match answer {
+        Some((Some(0), output)) if output == GUARD_OK => Ok(()),
+        _ => Err(unverified_server()),
+    }
 }
 
 #[cfg(any(not(target_os = "linux"), test))]
@@ -485,5 +602,75 @@ mod tests {
         assert_eq!(check_browser_parent().unwrap_err().code, "unsupported");
         let (one, _two) = UnixStream::pair().unwrap();
         assert_eq!(check_peer(&one).unwrap_err().code, "unsupported");
+        // The host's check of the app: no guard (macOS), or the peer is this test
+        // program (Linux). Every use refuses.
+        for use_ in [ServerUse::Status, ServerUse::Credentials] {
+            let error = check_server(&one, use_).unwrap_err();
+            assert_eq!(error.code, "unsupported", "{use_:?}");
+            #[cfg(not(target_os = "linux"))]
+            assert_eq!(error, missing(), "the guard is missing");
+            #[cfg(target_os = "linux")]
+            assert_eq!(error, unverified_server());
+        }
+    }
+
+    #[test]
+    fn the_server_guard_passes_only_ok_and_never_an_unsafe_browser() {
+        assert_eq!(Check::SocketServer.arg(), "socket-server");
+        assert_eq!(Check::SocketPeer.arg(), "socket-peer");
+        assert_eq!(Check::BrowserParent.arg(), "browser-parent");
+        assert!(parse_server_answer(Some((Some(0), b"ok\n".to_vec()))).is_ok());
+        let identity = br#"unsafe-switch {"bundle_id":"net.imput.helium","team_id":"S4Q33XPHB4","profile_dir":"/tmp/owner","debugging":"9223","unsafe_switches":["remote-debugging-port"]}"#;
+        let mut unsafe_answer = identity.to_vec();
+        unsafe_answer.push(b'\n');
+        for answer in [
+            None,
+            Some((Some(1), vec![])),
+            Some((Some(0), vec![])),
+            Some((Some(0), b"ok".to_vec())),
+            Some((Some(0), b"ok\nok\n".to_vec())),
+            Some((Some(1), b"ok\n".to_vec())),
+            Some((None, b"ok\n".to_vec())),
+            Some((Some(2), unsafe_answer.clone())),
+            Some((Some(2), b"unsafe-switch\n".to_vec())),
+        ] {
+            assert_eq!(
+                parse_server_answer(answer).unwrap_err(),
+                unverified_server()
+            );
+        }
+    }
+
+    #[test]
+    fn only_four_commands_without_a_credential_have_the_status_use() {
+        for cmd in ["status", "show", "bypass_status", "bypass_end"] {
+            assert_eq!(ServerUse::of(Some(cmd)), ServerUse::Status, "{cmd}");
+        }
+        for cmd in [
+            "logins",
+            "suggestions",
+            "fill",
+            "create",
+            "update",
+            "save",
+            "passkey_get",
+            "passkey_create",
+            "fill_code",
+            "agent_wait",
+            "agent_poll",
+            "agent_blocked",
+            "bypass_request",
+            "Status",
+            "status ",
+            "",
+        ] {
+            assert_eq!(ServerUse::of(Some(cmd)), ServerUse::Credentials, "{cmd}");
+        }
+        assert_eq!(ServerUse::of(None), ServerUse::Credentials);
+        assert!(
+            unverified_server()
+                .message
+                .contains("cannot verify the app")
+        );
     }
 }

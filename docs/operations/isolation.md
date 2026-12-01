@@ -45,7 +45,39 @@ the denied data directory. A later rule in the profile re-opens only the socket
 node. So `apassy-mcp` still reaches the broker.
 
 `apassy-sandbox` removes `APASSY_SESSION`, the command-line session of the owner,
-from the environment of the host.
+from the environment of the host. Since the hardening of 2026-12-01 it also removes
+the variables of local execution brokers (`BROKER_ENV`: `DOCKER_HOST`,
+`DOCKER_CONTEXT`, `CONTAINER_HOST`, `CONTAINER_CONNECTION`, `TMUX`, `TMUX_PANE`,
+`STY`, `ZELLIJ`, `ZELLIJ_SESSION_NAME`, `KITTY_LISTEN_ON`, `WEZTERM_UNIX_SOCKET`,
+`NVIM`, `NVIM_LISTEN_ADDRESS`, `VSCODE_IPC_HOOK`, `VSCODE_IPC_HOOK_CLI`,
+`EMACS_SOCKET_NAME`, `DISPLAY`) and, unless `--allow-ssh-agent` is given,
+`SSH_AUTH_SOCK` and `SSH_AGENT_PID`. `--print` shows each removed name as `env -u NAME`.
+
+**No local execution broker** (hardening of 2026-12-01). A local service that runs a
+command, mounts a folder, or opens a shell for any caller that reaches it is a way
+out of the profile: what it starts is not confined. The profile denies, before the
+broker-socket re-allow (so the Apassy broker socket stays reachable):
+
+- TCP to the ports of Remote Login (22), the Docker Engine API (2375, 2376), Screen
+  Sharing (5900), Remote Management (3283), and File Sharing (445, 548): IPv4 to
+  `localhost:P`, which matched 127.0.0.1, 0.0.0.0, and every address of this Mac in
+  the measurement of 2026-12-01, and IPv6 to these ports on every host, because
+  `localhost` in IPv6 did not match an IPv4-mapped address. Other ports, also on
+  127.0.0.1, and IPv4 to remote hosts (`git` over SSH) stay open.
+- A connection to a socket in, and a read or write under, the folders of Docker
+  Desktop (`~/Library/Containers/com.docker.docker`, `~/.docker/run`), OrbStack,
+  Colima, Lima, and Rancher Desktop (`~/.orbstack`, `~/.colima`, `~/.lima`, `~/.rd`).
+- A connection to, and a write to (a rename, a hard link, a delete), the sockets of
+  other brokers matched by name: `docker.sock`, `docker.raw.sock`, `podman*.sock`,
+  `containerd.sock`, `buildkitd.sock`, tmux (`tmux-UID/`), GNU screen, Zellij,
+  WezTerm, iTerm2 (its Application Support folder), Emacs and Neovim server sockets,
+  VS Code IPC sockets (`vscode-ipc-*.sock`), and XQuartz displays.
+- Unless `APASSY_ALLOW_SSH_AGENT` is set (`--allow-ssh-agent`): a connection to, and
+  a write to, the known SSH agent sockets: the launchd agent
+  (`com.apple.launchd.*`), `ssh-agent` (`ssh-*` in `/private/tmp` and the per-user
+  temporary folder), gpg-agent (`S.gpg-agent.ssh`), 1Password
+  (`2BUA8C4S2C.com.1password/t/agent.sock`, and a rename of its folders), and
+  Secretive. A key file that the process can read still works without an agent.
 
 The profile also denies each measured route to start a program OUTSIDE the
 sandbox as the same user, because such a program is not confined and can read
@@ -107,6 +139,7 @@ paths.
 | `APASSY_APP` | the installed app bundle. Optional. Default: `/Applications/Apassy.app` |
 | `APASSY_APP_BUILD` | a second app bundle, for example `<repository>/target/Apassy.app`. Optional. |
 | `APASSY_CLOUD_DIR` | the Apassy folder in iCloud Drive (subtree deny). Optional. The launcher passes it by default. |
+| `APASSY_ALLOW_SSH_AGENT` | any value keeps the SSH agent sockets reachable (`--allow-ssh-agent`). Optional; absent by default. |
 | `APASSY_SYNC_FILE_1` to `APASSY_SYNC_FILE_16` | the synced vault files from the vault list outside the data directory and the iCloud Apassy folder: the file, `<file>.push.nosync`, and the SQLite companions. Optional. |
 
 ### Directory-rename defense
@@ -141,6 +174,7 @@ apassy-sandbox [OPTIONS] -- <host> [host args...]
 | `--app-build DIR` | `<target>/Apassy.app` when the launcher is `<target>/<profile>/apassy-sandbox` and the directory is named `target`, else none |
 | `--cloud-dir DIR` | `$HOME/Library/Mobile Documents/com~apple~CloudDocs/Apassy`. The folder may not exist yet; the profile denies it anyway. |
 | `--profile FILE` | `$APASSY_SANDBOX_PROFILE`, else a file near the program |
+| `--allow-ssh-agent` | off: `SSH_AUTH_SOCK` and `SSH_AGENT_PID` are removed and the SSH agent sockets are denied. With it, both stay and the profile gets `APASSY_ALLOW_SSH_AGENT=1`. |
 | `--print` | print the resolved command; do not run it |
 
 The launcher resolves symlinks in each path, because Seatbelt matches the
@@ -305,6 +339,11 @@ boundary holds even when the host approves every command.
 - "Remove from list" keeps the file. A removed vault outside the data
   directory, or a vault that a damaged list lost, is not denied to hosts that
   start later.
+- The execution-broker rules match only known ports and socket names. A broker on
+  another port, a socket with a name that no rule names (made outside the profile),
+  IPv4 to a broker port of another host that leads back to this Mac (a tunnel), and
+  a readable SSH key file are not denied. With `--allow-ssh-agent` the agent can sign
+  for every host that trusts its keys.
 - `ps` and `top` are setuid programs. They cannot start inside any
   `sandbox-exec` profile on this macOS, also with `(allow default)` only. A host
   feature that runs `ps` fails in the profile. The measured Claude Code run did

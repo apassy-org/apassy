@@ -52,6 +52,10 @@ final class CredentialExchangeModel {
     /// The vault of the import and the export; the duplicates screen opens on it.
     @ObservationIgnored let vault: VaultModel
     @ObservationIgnored private let system: System
+    /// The writes of an import into the vault. The end of its vault session (a lock, the
+    /// background, a removal) cancels it, and each call to the vault checks the session first, so
+    /// no call starts after the vault starts to close, even when it opens again at once.
+    @ObservationIgnored private var importWork: Task<CredentialExchangeImport.Report, Never>?
 
     init(vault: VaultModel, system: System) {
         self.vault = vault
@@ -75,13 +79,22 @@ final class CredentialExchangeModel {
 
     /// The import that waits, after the owner check: read the other app's data, save the logins,
     /// one-time passwords, passkeys, and other items, and say what happened in counts.
+    ///
+    /// The import belongs to the vault session that the owner confirmed it in. A lock, the
+    /// background, a removal, or another vault before the read ends it with nothing saved. After
+    /// the read, the end of the session cancels the writes (`VaultModel.whenSessionEnds`), and
+    /// each call to the vault checks the session just before it starts: no call starts after the
+    /// vault starts to close, also when the vault opens again in a new session. A write that was
+    /// in the core when the vault started to close may end; the owner hears what was saved.
     func importNow() async {
         guard let token, !isWorking else { return }
-        guard vault.isUnlocked else {
+        guard let session = vault.currentSession else {
             state = .failed("Unlock the vault first.")
             return
         }
-        guard await vault.gate.confirm(reason: "Import passwords, passkeys, and other items from another app") else { return }
+        guard await vault.gate.confirm(reason: "Import passwords, passkeys, and other items from another app"),
+            vault.isOpen(session), self.token == token
+        else { return }
         state = .working("Importing…")
         let data: ASExportedCredentialData
         do {
@@ -92,11 +105,45 @@ final class CredentialExchangeModel {
             return
         }
         self.token = nil
+        // The last check before the first write.
+        guard vault.isOpen(session) else {
+            state = .failed(Self.importClosed)
+            return
+        }
         let plan = CredentialExchangeImport.plan(data)
-        let report = await CredentialExchangeImport.run(plan, service: vault.service)
+        let vault = self.vault
+        let service = vault.service
+        // On the main actor, like the vault: the check of the session and the start of each call
+        // run with no await between them.
+        let work = Task { @MainActor in
+            await CredentialExchangeImport.run(plan, service: service, mayGoOn: { vault.isOpen(session) })
+        }
+        importWork = work
+        let binding = vault.whenSessionEnds(session) { work.cancel() }
+        let report = await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+        vault.endSessionWork(binding)
+        if importWork == work { importWork = nil }
+        guard !work.isCancelled, !report.stopped, vault.isOpen(session) else {
+            state = .failed(Self.importClosed + " " + report.summary)
+            return
+        }
         await vault.didImport()
         await checkDuplicates()
         state = .finished(report.summary)
+    }
+
+    static let importClosed = "The import stopped: the vault closed."
+
+    /// The app goes to the background: the writes of an import stop at once (the vault's own
+    /// `enterBackground` ends the session, too, which cancels them as well). An export waits in
+    /// the sheet of the system, which can send Apassy to the background: it is not cancelled, and
+    /// it checks the vault itself before it reads and before it hands over.
+    func enterBackground() {
+        importWork?.cancel()
     }
 
     /// Count the duplicate groups after an import: an import often brings items that the vault had.
@@ -130,8 +177,10 @@ final class CredentialExchangeModel {
     /// (`exportPaused`) and nothing is read. The same happens when another vault is open after the
     /// pick: the export belongs to the vault that the owner started it in.
     func export() async {
-        guard !isWorking, vault.isUnlocked, let vaultID = vault.vault?.id else { return }
-        guard await vault.gate.confirm(reason: "Export your logins and passkeys to another app") else { return }
+        guard !isWorking, let session = vault.currentSession else { return }
+        let vaultID = session.vaultID
+        guard await vault.gate.confirm(reason: "Export your logins and passkeys to another app"), vault.isOpen(session)
+        else { return }
         pending = nil
         duplicateGroups = 0
         state = .working("Waiting for the other app…")
@@ -143,9 +192,11 @@ final class CredentialExchangeModel {
         }
     }
 
-    /// Whether the vault that is open now is the one that the paused export belongs to.
+    /// Whether the vault that is open now, in the foreground, is the one that the paused export
+    /// belongs to. A time away during the pick of the other app counts as open when the vault is
+    /// open again on return: the owner check was made, and nothing was read yet.
     private func isExportVaultOpen(_ vaultID: String) -> Bool {
-        vault.isUnlocked && !vault.isSuspended && vault.vault?.id == vaultID
+        vault.currentSession?.vaultID == vaultID && !Task.isCancelled
     }
 
     /// Whether `resumeExport` can run now: the vault of the export is open again. Another vault
@@ -183,21 +234,29 @@ final class CredentialExchangeModel {
     /// Read the data out of the vault and give it to the other app at once. Only the vault that
     /// the export belongs to can give data: before the read and after it, another vault ends in a
     /// pause, and the data that was read goes nowhere.
+    ///
+    /// From the read on, the export belongs to one vault session: a lock, the background, or a
+    /// cancel during the read drops what was read, and the export waits.
     private func handOver(format: ASExportedCredentialData.FormatVersion, vaultID: String) async {
-        guard isExportVaultOpen(vaultID) else {
+        guard isExportVaultOpen(vaultID), let session = vault.currentSession else {
             pause(format, vaultID: vaultID)
             return
         }
         state = .working("Exporting…")
         do {
             let export = try await vault.service.credentialExport()
-            guard isExportVaultOpen(vaultID) else {
+            guard vault.isOpen(session) else {
                 pause(format, vaultID: vaultID)
                 return
             }
             let data = CredentialExchangeExport.data(export, vaultID: vaultID, formatVersion: format)
             let count = data.accounts.reduce(0) { $0 + $1.items.count }
             let withheld = CredentialExchangeExport.withheldPasskeys(export)
+            // The last check before the keys leave the vault.
+            guard vault.isOpen(session) else {
+                pause(format, vaultID: vaultID)
+                return
+            }
             try await system.exportCredentials(data)
             pending = nil
             var message = "Exported \(count) \(count == 1 ? "login" : "logins")."

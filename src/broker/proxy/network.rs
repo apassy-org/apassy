@@ -210,6 +210,11 @@ impl LinuxNet {
     /// `PATH`. The caller sets the standard streams and the process group, and
     /// starts and waits for it from one thread: `--die-with-parent` follows the
     /// thread that started bubblewrap.
+    ///
+    /// SECURITY (bind sources, TOCTOU): this value keeps the pins of the sandbox
+    /// (`crate::isolation::linux::SandboxPins`) until it is dropped, as it keeps the
+    /// bridge, so keep it until the child has ended. bubblewrap mounts the checked
+    /// objects after it starts.
     pub(crate) fn command(
         &self,
         program: &str,
@@ -259,7 +264,7 @@ mod linux {
     use std::process::Command;
 
     use crate::isolation::linux::{
-        Availability, HostPaths, HostRelay, INTERNAL_DIR, NetPlan, Sandbox,
+        Availability, HostPaths, HostRelay, INTERNAL_DIR, NetPlan, PinKeeper, Sandbox,
     };
     use crate::isolation::run_paths;
 
@@ -279,6 +284,10 @@ mod linux {
         trust_dir: PathBuf,
         /// The host end of the bridge. Dropping it closes the bridge.
         relay: HostRelay,
+        /// The pins of each sandbox that [`Plan::command`] made. The caller gets a
+        /// plain `Command`, so the run keeps them: bubblewrap mounts the checked
+        /// objects after it starts, and the run ends after the child.
+        pub(super) pins: PinKeeper,
     }
 
     impl std::fmt::Debug for Plan {
@@ -288,6 +297,7 @@ mod linux {
                 .field("init", &self.init)
                 .field("port", &self.port)
                 .field("relay", &self.relay)
+                .field("pins", &self.pins.len())
                 .finish()
         }
     }
@@ -363,6 +373,7 @@ mod linux {
                     port,
                     trust_dir: trust_dir.to_owned(),
                     relay,
+                    pins: PinKeeper::new(),
                 },
             }),
             None,
@@ -394,7 +405,9 @@ mod linux {
                 .envs(env)
                 .build()
                 .map_err(refused)?;
-            Ok(sandbox.command(program, args))
+            Ok(sandbox
+                .command(program, args)
+                .into_command_kept_by(&self.pins))
         }
     }
 
@@ -681,6 +694,40 @@ mod tests {
             );
             let shown = format!("{linux:?}");
             assert!(shown.contains("4100"), "{shown}");
+        }
+
+        /// SECURITY (bind sources, TOCTOU): the caller gets a plain `Command` and the
+        /// `Sandbox` of the run is gone when it returns, yet bubblewrap mounts the
+        /// checked objects only after it starts. The run (`LinuxNet`) keeps the pins
+        /// of each command until it is dropped; a command that drops them before the
+        /// spawn fails here.
+        #[test]
+        fn the_run_keeps_the_pins_of_its_command_until_it_ends() {
+            use crate::isolation::linux::test_dir::held;
+            let dir = TestDir::outside_tmp("x2-pins");
+            let init = dir.file("bin/apassy-sandbox", "");
+            let trust = dir.mkdir("trust");
+            let project = dir.mkdir("project");
+            let ready = Availability::Ready {
+                program: PathBuf::from("/usr/bin/bwrap"),
+                version: MIN_VERSION,
+            };
+            let (linux, _) = plan(&ready, Ok(init.clone()), 4101, &trust).expect("plan");
+            let linux = linux.expect("sandbox");
+            assert!(!held(&project) && !held(&trust) && !held(&init));
+            let command = linux
+                .command("true", &[], &project, "/usr/bin:/bin", Vec::new())
+                .expect("command");
+            for path in [&project, &trust, &init] {
+                assert!(held(path), "{} is not pinned at the spawn", path.display());
+            }
+            drop(command);
+            assert!(held(&project), "the pins last until the run ends");
+            assert_eq!(linux.inner.pins.len(), 1);
+            drop(linux);
+            for path in [&project, &trust, &init] {
+                assert!(!held(path), "{} is still pinned", path.display());
+            }
         }
 
         #[test]

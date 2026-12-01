@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 
 use self::stream::{BodyLen, BodyReader, Pair, Pattern, Replacer, Scanner};
 use self::swap::{Refusal, SwapSecret, swap_request};
-use self::upstream::{ServiceStream, Upstream, UpstreamRequest, read_response_head, send_request};
+use self::upstream::{ServiceStream, Upstream, UpstreamRequest, send_request};
 use crate::api::{RELAY_HEADER, paths};
 use crate::config::UpstreamOptions;
 use crate::error::{RelayError, RelayResult, codes};
@@ -73,7 +73,19 @@ const DROPPED_RESPONSE_HEADERS: [&str; 7] = [
 /// Response headers that a relay of public links never passes on: `Service-Worker-Allowed`
 /// would let a page of an upstream widen the scope of a service worker on the relay's
 /// origin, where the viewer of public links lives (connect-share-v1 section 5).
-const STRIPPED_RESPONSE_HEADERS: [&str; 1] = ["service-worker-allowed"];
+/// `Set-Cookie` and `Set-Cookie2`: every upstream host of every session shares the
+/// relay's one origin, so a cookie that one host sets would go to the relay and, through
+/// it, to every other host. The proxy carries no cookies (`swap::isolated_header`).
+const STRIPPED_RESPONSE_HEADERS: [&str; 3] =
+    ["service-worker-allowed", "set-cookie", "set-cookie2"];
+
+/// True for a response header that goes on to the client.
+fn passed_response_header(name: &str) -> bool {
+    !DROPPED_RESPONSE_HEADERS
+        .iter()
+        .chain(STRIPPED_RESPONSE_HEADERS.iter())
+        .any(|dropped| name.eq_ignore_ascii_case(dropped))
+}
 
 /// Added to every proxied response: an upstream page runs in a sandbox, an opaque origin,
 /// so it never runs script, sets a cookie, or registers a worker as the relay's origin.
@@ -332,7 +344,9 @@ impl Proxy {
         };
         send_request(&mut conn, &sent)
             .map_err(|_| failed(upstream_failed("The request could not be sent upstream.")))?;
-        let head = read_response_head(&mut conn, &method)
+        let head = self
+            .upstream
+            .read_response_head(&mut conn, &method)
             .map_err(|error| failed(upstream_failed(error.0)))?;
         if head.status == 101 {
             return Err(failed(RelayError::new(
@@ -340,11 +354,13 @@ impl Proxy {
                 "The upstream host tried to switch protocols.",
             )));
         }
-        if head.encoded {
-            return Err(failed(RelayError::new(
-                codes::ENCODED_RESPONSE,
-                "The upstream response is compressed, so the relay cannot search it.",
-            )));
+        if head.unreadable() {
+            let message = if head.encoded {
+                "The upstream response is compressed, so the relay cannot search it."
+            } else {
+                "The upstream response has a transfer coding other than chunked, so the relay cannot search it."
+            };
+            return Err(failed(RelayError::new(codes::ENCODED_RESPONSE, message)));
         }
 
         // The response: values back to placeholders in the headers and the body. The
@@ -383,11 +399,7 @@ impl Proxy {
         let header_replacer = Replacer::new(pairs()).with_patterns(patterns());
         let mut out_headers = Vec::with_capacity(head.headers.len());
         for (name, value) in &head.headers {
-            if DROPPED_RESPONSE_HEADERS
-                .iter()
-                .chain(STRIPPED_RESPONSE_HEADERS.iter())
-                .any(|dropped| name.eq_ignore_ascii_case(dropped))
-            {
+            if !passed_response_header(name) {
                 continue;
             }
             let mut value = Zeroizing::new(value.to_vec());
@@ -630,6 +642,32 @@ mod tests {
         assert!(!clean_target("/a\u{7f}"));
         assert!(!clean_target("/\u{e9}"));
         assert!(!clean_target("/a\r\nX: y"));
+    }
+
+    /// Two upstream hosts share the relay's origin: a cookie that one sets never reaches
+    /// the client, so the browser cannot send it back for the other.
+    #[test]
+    fn no_upstream_sets_a_cookie_on_the_relay_origin() {
+        for name in [
+            "Set-Cookie",
+            "set-cookie",
+            "SET-COOKIE2",
+            "Service-Worker-Allowed",
+        ] {
+            assert!(!passed_response_header(name), "{name}");
+        }
+        for name in DROPPED_RESPONSE_HEADERS {
+            assert!(!passed_response_header(name), "{name}");
+        }
+        for name in [
+            "Content-Type",
+            "Cache-Control",
+            "Content-Security-Policy",
+            "X-Set-Cookie-Note",
+            "Link",
+        ] {
+            assert!(passed_response_header(name), "{name}");
+        }
     }
 
     #[test]

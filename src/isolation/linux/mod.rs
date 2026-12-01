@@ -13,6 +13,8 @@
 //!     .init_program(init)
 //!     .env("PATH", "/usr/bin:/bin")
 //!     .build()?;
+//! // The command holds the descriptors of the checked objects; its `status` waits
+//! // for its child, so they stay open until bubblewrap and the program have ended.
 //! let status = sandbox.command("curl", ["-sS", "https://api.example.com/"]).status()?;
 //! # let _ = status; Ok(()) }
 //! ```
@@ -22,14 +24,19 @@
 //! - [`Sandbox::builder`] and [`Sandbox::for_run`] make the bubblewrap command.
 //! - [`bridge_main`] is the init and bridge inside the sandbox; [`HostRelay`] is
 //!   the host end of a bridge.
+//! - The init process puts a seccomp filter on the sandbox before anything of it
+//!   runs (`seccomp.rs`): no `AF_VSOCK` socket, which no network namespace holds, and
+//!   no io_uring.
 //!
-//! Only `std`, `serde`, `serde_json`, and `rustix` (the real user id), and no
-//! `unsafe`. The facts, the profile,
-//! and the limits are in `docs/operations/isolation-linux.md`.
+//! Only `std`, `serde`, `serde_json`, `rustix` (the real user id, and the
+//! `O_PATH` descriptors that pin the objects of a plan), `seccompiler` (the filter
+//! and its installation), and `libc` (its constants), and no `unsafe` in this crate.
+//! The facts, the profile, and the limits are in `docs/operations/isolation-linux.md`.
 
 mod bridge;
 mod bwrap;
 mod probe;
+mod seccomp;
 
 pub use bridge::{
     BRIDGE_ARG, EXIT_CANNOT_RUN, EXIT_NOT_FOUND, EXIT_SETUP, HostRelay, bridge_main, is_bridge_call,
@@ -42,14 +49,21 @@ pub use probe::{
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::fs::File;
+use std::io;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Variables that point at services of the user's session outside the sandbox: the
-/// session and system bus, the SSH and GPG agents, the keyring, the display, and
-/// the owner's command-line session (ADR 0017). A sandbox never gets them, also
-/// when the caller sets them.
-pub const SESSION_VARIABLES: [&str; 13] = [
+/// session and system bus, the SSH and GPG agents, the keyring, the display, the
+/// owner's command-line session (ADR 0017), and the local services that run a
+/// command for a client (Docker and Podman, tmux, screen, Zellij, kitty, WezTerm,
+/// Neovim, VS Code, Emacs). A sandbox never gets them, also when the caller sets
+/// them. Their sockets are in the hidden folders anyway; with [`NetPlan::Host`] a
+/// TCP or abstract-socket service of the host stays reachable.
+pub const SESSION_VARIABLES: [&str; 29] = [
     "DBUS_SESSION_BUS_ADDRESS",
     "DBUS_SYSTEM_BUS_ADDRESS",
     "XDG_RUNTIME_DIR",
@@ -63,6 +77,22 @@ pub const SESSION_VARIABLES: [&str; 13] = [
     "XAUTHORITY",
     "KRB5CCNAME",
     "APASSY_SESSION",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "CONTAINER_HOST",
+    "CONTAINER_CONNECTION",
+    "TMUX",
+    "TMUX_PANE",
+    "STY",
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+    "KITTY_LISTEN_ON",
+    "WEZTERM_UNIX_SOCKET",
+    "NVIM",
+    "NVIM_LISTEN_ADDRESS",
+    "VSCODE_IPC_HOOK",
+    "VSCODE_IPC_HOOK_CLI",
+    "EMACS_SOCKET_NAME",
 ];
 
 /// The temporary folder of every sandbox: its private `/tmp`.
@@ -127,6 +157,17 @@ pub enum SandboxError {
     BadPort(u16),
     /// The working directory would not exist in the sandbox.
     CwdHidden(PathBuf),
+    /// A path no longer leads to the object that was opened for it: it moved or was
+    /// deleted while the sandbox was checked.
+    Changed(PathBuf),
+    /// A path that exists, or may exist, cannot be checked (no permission, a symlink
+    /// loop, a name too long, no free descriptor, a failed `stat`). The sandbox does
+    /// not start: a denied path that is not checked would get no mask. `reason` is
+    /// the error of the system, with no value of the environment.
+    Unreachable {
+        path: PathBuf,
+        reason: String,
+    },
     /// An environment variable name or value that a process cannot have.
     BadEnv(String),
     /// The vault list cannot be read, so a vault file may be unknown.
@@ -173,6 +214,16 @@ impl fmt::Display for SandboxError {
             SandboxError::CwdHidden(path) => write!(
                 f,
                 "the working directory {} is not visible in the sandbox",
+                path.display()
+            ),
+            SandboxError::Changed(path) => write!(
+                f,
+                "{} changed while the sandbox was checked; start it again",
+                path.display()
+            ),
+            SandboxError::Unreachable { path, reason } => write!(
+                f,
+                "{} cannot be checked ({reason}), so the sandbox does not start",
                 path.display()
             ),
             SandboxError::BadEnv(name) => write!(f, "bad environment variable {name}"),
@@ -334,7 +385,7 @@ impl Builder {
         let init = self.init.ok_or(SandboxError::NoInitProgram)?;
         let net = self.net.unwrap_or(NetPlan::Bridged(Vec::new()));
         let cwd = self.cwd.unwrap_or_else(|| PathBuf::from("/"));
-        let args = bwrap::arguments(&bwrap::Spec {
+        let planned = bwrap::plan(&bwrap::Spec {
             init: &init,
             net: &net,
             home: self
@@ -350,7 +401,8 @@ impl Builder {
         let env = sandbox_env(self.env)?;
         Ok(Sandbox {
             bwrap,
-            args,
+            args: planned.args,
+            pins: SandboxPins(Arc::new(planned.pins)),
             env,
             rule: match net {
                 NetPlan::Bridged(_) => RULE_NETNS,
@@ -385,12 +437,204 @@ fn sandbox_env(vars: Vec<(OsString, OsString)>) -> Result<Vec<(OsString, OsStrin
 }
 
 /// A checked bubblewrap command line. Its `Debug` shows the variable names only.
+///
+/// It holds an `O_PATH` descriptor (close-on-exec) for each host object that the
+/// init program checks ([`SandboxPins`]), so their identities stay theirs while it
+/// lives. Each [`SandboxCommand`] and [`SandboxChild`] made from it holds them too.
 #[derive(Clone)]
 pub struct Sandbox {
     bwrap: PathBuf,
     args: Vec<OsString>,
+    pins: SandboxPins,
     env: Vec<(OsString, OsString)>,
     rule: &'static str,
+}
+
+/// The `O_PATH` descriptors (close-on-exec, so no child inherits them) of the host
+/// objects that the init program of a sandbox checks.
+///
+/// SECURITY (bind sources, TOCTOU): bubblewrap mounts the objects after it starts,
+/// and the init program checks them after that. While a descriptor is open no other
+/// file can take the identity (device and inode) of its object, so the check can
+/// only pass for the object that the plan checked. Keep this value until the
+/// bubblewrap child has ended; a [`SandboxCommand`] and a [`SandboxChild`] do.
+#[derive(Clone)]
+#[must_use = "the pins must stay open until the bubblewrap child has ended"]
+pub struct SandboxPins(Arc<Vec<File>>);
+
+impl SandboxPins {
+    /// The number of pinned objects.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// No pinned object (never for a built sandbox: the init program is one).
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SandboxPins {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SandboxPins({})", self.0.len())
+    }
+}
+
+/// The bubblewrap [`Command`] of a sandbox with the [`SandboxPins`] of its plan.
+///
+/// SECURITY (bind sources, TOCTOU): it gives no `&mut Command` (no `DerefMut`), so
+/// `sandbox.command(..).stdin(..).spawn()` is always [`SandboxCommand::spawn`],
+/// whose [`SandboxChild`] keeps the pins, and never `Command::spawn` on a
+/// temporary whose pins end before bubblewrap mounts. The builder methods are the
+/// ones that its callers need; the environment stays the checked one of the plan.
+/// [`SandboxCommand::status`] keeps the pins while it waits.
+///
+/// ```compile_fail
+/// # use apassy::isolation::linux::SandboxCommand;
+/// // No way to the plain command, whose `spawn` would leave the pins behind.
+/// fn escape(command: &mut SandboxCommand) -> &mut std::process::Command {
+///     command
+/// }
+/// ```
+#[must_use = "the command does nothing until it is spawned"]
+pub struct SandboxCommand {
+    command: Command,
+    pins: SandboxPins,
+}
+
+impl SandboxCommand {
+    /// The standard input of bubblewrap and so of the program (`Command::stdin`).
+    pub fn stdin(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
+        self.command.stdin(cfg);
+        self
+    }
+
+    /// The standard output (`Command::stdout`).
+    pub fn stdout(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
+        self.command.stdout(cfg);
+        self
+    }
+
+    /// The standard error (`Command::stderr`).
+    pub fn stderr(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
+        self.command.stderr(cfg);
+        self
+    }
+
+    /// Start bubblewrap. The child keeps the pins until it is dropped. This is the
+    /// only way that a `SandboxCommand` starts a process.
+    pub fn spawn(&mut self) -> io::Result<SandboxChild> {
+        let child = self.command.spawn()?;
+        Ok(SandboxChild {
+            child,
+            pins: self.pins.clone(),
+        })
+    }
+
+    /// Start bubblewrap and wait for it ([`SandboxCommand::spawn`], then
+    /// `Child::wait`): the pins stay open until it has ended.
+    pub fn status(&mut self) -> io::Result<ExitStatus> {
+        self.spawn()?.wait()
+    }
+
+    /// The command, to read its program, arguments, and environment. A `&Command`
+    /// cannot start a process (`spawn`, `status`, and `output` take `&mut`, and a
+    /// `Command` is not `Clone`).
+    pub fn as_command(&self) -> &Command {
+        &self.command
+    }
+
+    /// The pins that this command holds.
+    pub fn pins(&self) -> &SandboxPins {
+        &self.pins
+    }
+
+    /// The plain [`Command`], for a caller that must hand one on; its pins go to
+    /// `keeper`, and never to the caller as a value that it could drop. Keep
+    /// `keeper` until the child has ended.
+    pub fn into_command_kept_by(self, keeper: &PinKeeper) -> Command {
+        keeper
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.pins);
+        self.command
+    }
+}
+
+/// The owner of the [`SandboxPins`] of the commands that left as a plain
+/// [`Command`] ([`SandboxCommand::into_command_kept_by`]): it holds them until it is
+/// dropped, so it lives as long as the run that starts and waits for them.
+#[derive(Default)]
+pub struct PinKeeper(Mutex<Vec<SandboxPins>>);
+
+impl PinKeeper {
+    /// An empty keeper.
+    pub fn new() -> PinKeeper {
+        PinKeeper::default()
+    }
+
+    /// The number of commands whose pins it holds.
+    pub fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// No pins held yet.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl fmt::Debug for PinKeeper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PinKeeper({})", self.len())
+    }
+}
+
+impl fmt::Debug for SandboxCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxCommand")
+            .field("program", &self.command.get_program())
+            .field("pins", &self.pins)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A started bubblewrap child with the [`SandboxPins`] of its plan, held until this
+/// value is dropped (after `wait`). It derefs to the [`Child`].
+#[must_use = "the pins end when the child is dropped: wait for it first"]
+pub struct SandboxChild {
+    child: Child,
+    pins: SandboxPins,
+}
+
+impl SandboxChild {
+    /// The pins that this child holds.
+    pub fn pins(&self) -> &SandboxPins {
+        &self.pins
+    }
+}
+
+impl Deref for SandboxChild {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl DerefMut for SandboxChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl fmt::Debug for SandboxChild {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxChild")
+            .field("id", &self.child.id())
+            .field("pins", &self.pins)
+            .finish()
+    }
 }
 
 impl fmt::Debug for Sandbox {
@@ -398,6 +642,7 @@ impl fmt::Debug for Sandbox {
         f.debug_struct("Sandbox")
             .field("bwrap", &self.bwrap)
             .field("args", &self.args)
+            .field("pins", &self.pins.len())
             .field("env", &EnvNames(&self.env))
             .field("rule", &self.rule)
             .finish()
@@ -446,10 +691,11 @@ impl Sandbox {
         self.rule
     }
 
-    /// The bubblewrap command that runs `program` with `args` in the sandbox. The
-    /// command has the sandbox environment and nothing else; the caller sets the
-    /// standard streams. `program` is looked up with the sandbox `PATH`.
-    pub fn command<I, S>(&self, program: impl AsRef<OsStr>, args: I) -> Command
+    /// The bubblewrap command that runs `program` with `args` in the sandbox, with
+    /// the pins of the plan. The command has the sandbox environment and nothing
+    /// else; the caller sets the standard streams. `program` is looked up with the
+    /// sandbox `PATH`.
+    pub fn command<I, S>(&self, program: impl AsRef<OsStr>, args: I) -> SandboxCommand
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -459,7 +705,15 @@ impl Sandbox {
         for (name, value) in &self.env {
             command.env(name, value);
         }
-        command
+        SandboxCommand {
+            command,
+            pins: self.pins.clone(),
+        }
+    }
+
+    /// The pins of the plan.
+    pub fn pins(&self) -> &SandboxPins {
+        &self.pins
     }
 }
 
@@ -738,11 +992,23 @@ pub(crate) mod test_dir {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+
+    /// Does this process hold a descriptor of the object at `path` (an `O_PATH` pin
+    /// included)?
+    pub(crate) fn held(path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let want = fs::metadata(path).expect("stat");
+        fs::read_dir("/proc/self/fd")
+            .expect("/proc/self/fd")
+            .filter_map(Result::ok)
+            .filter_map(|entry| fs::metadata(entry.path()).ok())
+            .any(|meta| meta.dev() == want.dev() && meta.ino() == want.ino())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_dir::TestDir;
+    use super::test_dir::{TestDir, held};
     use super::*;
     use std::fs;
 
@@ -776,6 +1042,7 @@ mod tests {
             assert!(!arg.starts_with("--setenv"), "{arg}");
         }
         let command = sandbox.command("curl", ["https://api.example.com/"]);
+        let command = command.as_command();
         let envs: Vec<(String, Option<String>)> = command
             .get_envs()
             .map(|(name, value)| {
@@ -807,6 +1074,8 @@ mod tests {
         let sandbox = base(&dir)
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
             .env("SSH_AUTH_SOCK", "/run/user/1000/ssh")
+            .env("DOCKER_HOST", "unix:///run/user/1000/docker.sock")
+            .env("TMUX", "/tmp/tmux-1000/default,1,0")
             .env("XDG_RUNTIME_DIR", "/run/user/1000")
             .env("APASSY_SESSION", "owner-session")
             .env("TMPDIR", "/run/user/1000/tmp")
@@ -815,6 +1084,7 @@ mod tests {
             .build()
             .expect("sandbox");
         let command = sandbox.command("true", Vec::<&str>::new());
+        let command = command.as_command();
         let names: Vec<String> = command
             .get_envs()
             .map(|(name, _)| name.to_string_lossy().into_owned())
@@ -957,6 +1227,129 @@ mod tests {
         assert!(matches!(err, SandboxError::VaultList(_)), "{err:?}");
         let err = Sandbox::for_run(&paths, dir.path()).expect_err("for_run fails closed");
         assert!(err.to_string().contains("does not start"), "{err}");
+    }
+
+    /// SECURITY (bind sources, TOCTOU): bubblewrap mounts the checked objects after
+    /// it starts, so their pins outlive the `Sandbox`: the command keeps them, and
+    /// the child keeps them until it is dropped. A regression that hands out a bare
+    /// `Command` (or drops the pins with the `Sandbox`) fails here.
+    #[test]
+    fn the_pins_outlive_the_sandbox_until_the_child_is_dropped() {
+        let dir = TestDir::new("pins-lifetime");
+        let project = dir.mkdir("project");
+        let init = dir.file("init", "");
+        // `/bin/sh` stands in for bubblewrap: it starts, refuses the options, ends.
+        let sandbox = Sandbox::builder()
+            .bwrap("/bin/sh")
+            .init_program(&init)
+            .rw([&project])
+            .cwd(&project)
+            .build()
+            .expect("sandbox");
+        assert!(
+            held(&project) && held(&init),
+            "the sandbox pins its objects"
+        );
+        for file in sandbox.pins.0.iter() {
+            let flags = rustix::io::fcntl_getfd(file).expect("flags");
+            assert!(
+                flags.contains(rustix::io::FdFlags::CLOEXEC),
+                "no child inherits a pin"
+            );
+        }
+        let mut command = sandbox.command("true", Vec::<&str>::new());
+        drop(sandbox);
+        assert!(held(&project) && held(&init), "the command keeps the pins");
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = command.spawn().expect("spawn");
+        drop(command);
+        assert!(held(&project) && held(&init), "the child keeps the pins");
+        assert!(!child.pins().is_empty());
+        child.wait().expect("wait");
+        drop(child);
+        assert!(
+            !held(&project) && !held(&init),
+            "the pins end with the child"
+        );
+
+        // A caller that needs a plain `Command` hands the pins to a keeper; it never
+        // holds them as a value of its own.
+        let sandbox = Sandbox::builder()
+            .bwrap("/bin/sh")
+            .init_program(&init)
+            .rw([&project])
+            .cwd(&project)
+            .build()
+            .expect("sandbox");
+        let keeper = PinKeeper::new();
+        let plain: Command = sandbox
+            .command("true", Vec::<&str>::new())
+            .into_command_kept_by(&keeper);
+        drop(sandbox);
+        drop(plain);
+        assert!(held(&project), "the keeper keeps the pins");
+        assert_eq!(keeper.len(), 1);
+        drop(keeper);
+        assert!(!held(&project), "the pins end with their keeper");
+    }
+
+    /// SECURITY (bind sources, TOCTOU): the builder chain on the temporary command
+    /// is `SandboxCommand`'s own, so its `spawn` gives a `SandboxChild` (the type is
+    /// checked here) that keeps the pins after the temporary and the `Sandbox` are
+    /// gone. With a `DerefMut` to `Command`, `stdin(..)` returned `&mut Command` and
+    /// the chain ended in `Command::spawn`: the pins closed with the temporary,
+    /// before bubblewrap mounted. `status` keeps them while it waits.
+    #[test]
+    fn the_builder_chain_on_a_temporary_command_keeps_the_pins() {
+        let dir = TestDir::new("pins-chain");
+        let project = dir.mkdir("project");
+        let init = dir.file("init", "");
+        let sandbox = Sandbox::builder()
+            .bwrap("/bin/sh")
+            .init_program(&init)
+            .rw([&project])
+            .cwd(&project)
+            .build()
+            .expect("sandbox");
+        let mut child: SandboxChild = sandbox
+            .command("true", Vec::<&str>::new())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        drop(sandbox);
+        assert!(
+            held(&project) && held(&init),
+            "the child of the chain keeps the pins"
+        );
+        child.wait().expect("wait");
+        drop(child);
+        assert!(
+            !held(&project) && !held(&init),
+            "the pins end with the child"
+        );
+
+        let sandbox = Sandbox::builder()
+            .bwrap("/bin/sh")
+            .init_program(&init)
+            .rw([&project])
+            .cwd(&project)
+            .build()
+            .expect("sandbox");
+        // `/bin/sh` started and ended; its exit code does not matter here.
+        let _: ExitStatus = sandbox
+            .command("true", Vec::<&str>::new())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("status");
+        drop(sandbox);
+        assert!(!held(&project), "nothing keeps the pins after the run");
     }
 
     #[test]

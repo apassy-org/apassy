@@ -57,7 +57,7 @@ function createOptions(extra = {}) {
 
 // A background whose tab 5 shows ORIGIN.
 function setup(options = {}) {
-  const bg = loadBackground(options);
+  const bg = loadBackground({ passkeys: true, ...options });
   bg.tabs.set(5, `${ORIGIN}/login`);
   bg.documents.set("DOC-1", ORIGIN);
   return bg;
@@ -191,7 +191,7 @@ test("a port with another name is closed at once", async () => {
 });
 
 test("http://localhost works for a local test site, with the RP ID localhost", async () => {
-  const bg = loadBackground();
+  const bg = loadBackground({ passkeys: true });
   bg.tabs.set(5, "http://localhost:4173/login");
   bg.documents.set("DOC-1", "http://localhost:4173");
   await request(bg, { op: "get", options: getOptions({ rpId: "localhost" }) }, senderFor("http://localhost:4173"));
@@ -235,7 +235,7 @@ for (const [rpId, served] of Object.entries(RP_IDS)) {
 }
 
 test("an IP address origin is never served", async () => {
-  const bg = loadBackground();
+  const bg = loadBackground({ passkeys: true });
   bg.tabs.set(5, "https://10.0.0.1/login");
   const port = await request(bg, { op: "get", options: getOptions({ rpId: undefined }) }, senderFor("https://10.0.0.1"));
   assert.deepEqual(port.received, [{ kind: "fallback" }]);
@@ -763,6 +763,485 @@ test("turning off ends an open passkey request", async () => {
   await flush();
   assert.deepEqual(port.received, [{ kind: "error", name: "NotAllowedError" }]);
   assert.equal(bg.natives[0].disconnected, true);
+});
+
+// --- the stored switch ------------------------------------------------------------------
+
+test("switch migration: no stored switch with both scripts and the grant turns into on, once", async () => {
+  const bg = setup();
+  bg.storage.delete("passkeySwitch");
+  const port = await request(bg, { op: "get", options: getOptions() });
+  assert.equal(bg.natives.length, 1);
+  assert.equal(bg.natives[0].sent[0].cmd, "passkey_get");
+  assert.equal(port.received.length, 0);
+  assert.deepEqual(bg.storage.get("passkeySwitch"), { on: true, generation: 1 });
+  // Later reads keep the stored switch and write nothing new.
+  const writes = bg.log.filter((e) => e.op === "storage.set").length;
+  assert.equal((await bg.handle({ type: "passkeys_state" })).on, true);
+  assert.equal(bg.log.filter((e) => e.op === "storage.set").length, writes);
+});
+
+test("switch migration: no stored switch and no registered scripts stores off and refuses", async () => {
+  const bg = setup();
+  bg.storage.delete("passkeySwitch");
+  bg.registered.clear();
+  const port = await request(bg, { op: "get", options: getOptions() });
+  assert.deepEqual(port.received, [{ kind: "fallback" }]);
+  assert.equal(bg.natives.length, 0);
+  assert.deepEqual(bg.storage.get("passkeySwitch"), { on: false, generation: 1 });
+  // A later registration alone (no turn on) does not bring it back.
+  bg.registered.set("x", {});
+  assert.equal((await bg.handle({ type: "passkeys_state" })).on, false);
+});
+
+test("a stored switch that is not valid refuses and is never migrated over", async () => {
+  for (const bad of [{ on: "yes", generation: 1 }, { on: true, generation: -3 }, { on: true }, "on", 1]) {
+    const bg = setup();
+    bg.storage.set("passkeySwitch", bad);
+    const port = await request(bg, { op: "get", options: getOptions() });
+    assert.deepEqual(port.received, [{ kind: "fallback" }], JSON.stringify(bad));
+    assert.equal(bg.natives.length, 0);
+    assert.deepEqual(bg.storage.get("passkeySwitch"), bad);
+  }
+});
+
+test("a switch that cannot be read fails closed: no request reaches the app, state is off", async () => {
+  const bg = setup();
+  bg.storageFaults.read = true;
+  const port = await request(bg, { op: "get", options: getOptions() });
+  assert.deepEqual(port.received, [{ kind: "fallback" }]);
+  assert.equal(bg.natives.length, 0);
+  assert.equal((await bg.handle({ type: "passkeys_state" })).on, false);
+  assert.equal(await bg.internals.passkeyRequestAllowed({ generation: 1, peer: { origin: ORIGIN } }), false);
+  // Read fine again: the stored switch (on, generation 1) is used as before.
+  bg.storageFaults.read = false;
+  assert.equal(await bg.internals.passkeyRequestAllowed({ generation: 1, peer: { origin: ORIGIN } }), true);
+});
+
+test("a read failure while the app answers status ends the request without the operation", async () => {
+  const bg = setup();
+  let held;
+  bg.setHost((wire, record) => { if (wire.cmd === "status") held = record; });
+  const port = bg.connect(senderFor(ORIGIN));
+  port.postMessage({ op: "get", trustedGesture: true, options: getOptions() });
+  await flush();
+  assert.deepEqual(bg.natives[0].sent.map((w) => w.cmd), ["status"]);
+  bg.storageFaults.read = true;
+  held.port.postMessage({ ok: true, data: { type: "status", version: "0.5.8" } });
+  await flush();
+  assert.deepEqual(bg.natives[0].sent.map((w) => w.cmd), ["status"]);
+  assert.deepEqual(port.received, [{ kind: "fallback" }]);
+});
+
+test("a stale port after off and on again: its generation is refused, nothing reaches the app", async () => {
+  const bg = setup();
+  const { passkeyRequestAllowed, readPasskeySwitch } = bg.internals;
+  // A bridge opens its port while passkeys are on (generation 1) and waits.
+  const stale = bg.connect(senderFor(ORIGIN));
+  await flush();
+  assert.equal((await bg.handle({ type: "passkeys", on: false })).on, false);
+  assert.equal((await bg.handle({ type: "passkeys", on: true })).on, true);
+  const now = await readPasskeySwitch();
+  assert.deepEqual({ ...now }, { on: true, generation: 3 });
+  // Turning off ended the open port at once.
+  await waitFor(() => stale.closed);
+  assert.deepEqual(stale.received, [{ kind: "error", name: "NotAllowedError" }]);
+  assert.equal(bg.natives.length, 0);
+  // A session that still carried generation 1 is refused at every check; the
+  // current generation passes.
+  assert.equal(await passkeyRequestAllowed({ generation: 1, peer: { origin: ORIGIN } }), false);
+  assert.equal(await passkeyRequestAllowed({ generation: 2, peer: { origin: ORIGIN } }), false);
+  assert.equal(await passkeyRequestAllowed({ generation: 3, peer: { origin: ORIGIN } }), true);
+  // A new port gets the new generation and works.
+  await request(bg, { op: "get", options: getOptions() });
+  assert.equal(bg.natives.length, 1);
+  assert.equal(bg.natives[0].sent[0].cmd, "passkey_get");
+});
+
+test("a generation change while the app answers status keeps the operation from the app", async () => {
+  const bg = setup();
+  let held;
+  bg.setHost((wire, record) => { if (wire.cmd === "status") held = record; });
+  const port = bg.connect(senderFor(ORIGIN));
+  port.postMessage({ op: "get", trustedGesture: true, options: getOptions() });
+  await flush();
+  // Off and on behind the back of the session (as a second worker or a lost
+  // event would): only the stored generation changes.
+  bg.storage.set("passkeySwitch", { on: true, generation: 7 });
+  held.port.postMessage({ ok: true, data: { type: "status", version: "0.5.8" } });
+  await flush();
+  assert.deepEqual(bg.natives[0].sent.map((w) => w.cmd), ["status"]);
+  assert.deepEqual(port.received, [{ kind: "fallback" }]);
+});
+
+// Runs `during()` at the n-th call of chrome.<api>.<name>, and answers that call
+// only when `during()` has settled. An error of `during()` is kept in `failure`
+// (the extension would only see a refused check).
+function holdCall(bg, api, name, n, during) {
+  const real = bg.chrome[api][name];
+  const state = { calls: 0, failure: null };
+  bg.chrome[api][name] = async (...args) => {
+    state.calls += 1;
+    if (state.calls === n) {
+      try { await during(); } catch (error) { state.failure = error; }
+    }
+    return real(...args);
+  };
+  return state;
+}
+
+// A turn off or a new generation while a request checks its scripts or origin
+// grant. A plain get checks twice before the app (2 script reads, 4 grant reads):
+// each of those awaits gets the change once.
+const CHANGES = {
+  // The off is stored; unregistering the scripts is held, so the turn off has
+  // not ended the open requests yet.
+  "off stored": (bg) => {
+    const unregister = bg.chrome.scripting.unregisterContentScripts;
+    const held = [];
+    bg.chrome.scripting.unregisterContentScripts = (details) =>
+      new Promise((resolve) => held.push(() => resolve(unregister(details))));
+    let off;
+    return {
+      during: async () => {
+        off = bg.handle({ type: "passkeys", on: false });
+        await waitFor(() => bg.storage.get("passkeySwitch").on === false);
+      },
+      after: async () => {
+        await waitFor(() => held.length > 0);
+        held.forEach((release) => release());
+        assert.equal((await off).on, false);
+        assert.deepEqual(bg.storage.get("passkeySwitch"), { on: false, generation: 2 });
+        assert.equal(bg.registered.size, 0);
+      },
+    };
+  },
+  // The turn off began, but its write is not stored yet: the stored switch still
+  // says on.
+  "off being stored": (bg) => {
+    const set = bg.chrome.storage.local.set;
+    const held = [];
+    let off;
+    let seen;
+    return {
+      during: async () => {
+        bg.chrome.storage.local.set = (items) => new Promise((resolve) => held.push(() => resolve(set(items))));
+        off = bg.handle({ type: "passkeys", on: false });
+        await waitFor(() => held.length > 0);
+        seen = structuredClone(bg.storage.get("passkeySwitch"));
+      },
+      after: async () => {
+        assert.deepEqual(seen, { on: true, generation: 1 });
+        held.forEach((release) => release());
+        assert.equal((await off).on, false);
+        assert.deepEqual(bg.storage.get("passkeySwitch"), { on: false, generation: 2 });
+      },
+    };
+  },
+  // Off and on behind the back of this worker: only the stored generation changes.
+  "new generation": (bg) => ({
+    during: async () => { bg.storage.set("passkeySwitch", { on: true, generation: 9 }); },
+    after: async () => {},
+  }),
+};
+
+for (const [change, make] of Object.entries(CHANGES)) {
+  for (const [api, name, count] of [["scripting", "getRegisteredContentScripts", 2], ["permissions", "contains", 4]]) {
+    for (let n = 1; n <= count; n += 1) {
+      test(`${change} during ${name} #${n} of a request: no native port, a fallback`, async () => {
+        const bg = setup();
+        const { during, after } = make(bg);
+        const hold = holdCall(bg, api, name, n, during);
+        const port = bg.connect(senderFor(ORIGIN));
+        port.postMessage({ op: "get", options: getOptions() });
+        await waitFor(() => port.received.length > 0);
+        assert.equal(hold.failure, null);
+        assert.ok(hold.calls >= n, `${name} was called ${hold.calls} times`);
+        assert.deepEqual(port.received, [{ kind: "fallback" }]);
+        assert.equal(bg.natives.length, 0);
+        await after();
+        await flush();
+        assert.equal(bg.natives.length, 0);
+        assert.deepEqual(port.received, [{ kind: "fallback" }]);
+      });
+    }
+  }
+}
+
+test("without a change during the checks, the same request reaches the app", async () => {
+  const bg = setup();
+  const grants = holdCall(bg, "permissions", "contains", 0, async () => {});
+  const scripts = holdCall(bg, "scripting", "getRegisteredContentScripts", 0, async () => {});
+  await request(bg, { op: "get", options: getOptions() });
+  assert.equal(grants.calls, 4);
+  assert.equal(scripts.calls, 2);
+  assert.equal(bg.natives.length, 1);
+  assert.deepEqual(bg.natives[0].sent.map((w) => w.cmd), ["passkey_get"]);
+});
+
+test("turning off stores the switch off before it unregisters the scripts; on registers first", async () => {
+  const bg = loadBackground({ permissions: ["https://*/*"] });
+  assert.equal((await bg.handle({ type: "passkeys", on: true })).on, true);
+  const onLog = bg.log.map((e) => e.op === "storage.set" ? `set:${e.value.on}:${e.value.generation}` : e.op);
+  assert.ok(onLog.lastIndexOf("register") < onLog.indexOf("set:true:1"), onLog.join(","));
+  bg.log.length = 0;
+  assert.equal((await bg.handle({ type: "passkeys", on: false })).on, false);
+  const offLog = bg.log.map((e) => e.op === "storage.set" ? `set:${e.value.on}:${e.value.generation}` : e.op);
+  assert.deepEqual(offLog, ["set:false:2", "unregister"]);
+  assert.deepEqual(bg.storage.get("passkeySwitch"), { on: false, generation: 2 });
+});
+
+test("a failed switch write: turning on fails and unregisters, turning off still unregisters", async () => {
+  const bg = loadBackground({ permissions: ["https://*/*"] });
+  bg.storageFaults.write = true;
+  const on = await bg.handle({ type: "passkeys", on: true });
+  assert.equal(on.ok, false);
+  assert.equal(on.on, false);
+  assert.equal(bg.registered.size, 0);
+  bg.storageFaults.write = false;
+  assert.equal((await bg.handle({ type: "passkeys", on: true })).on, true);
+  bg.storageFaults.write = true;
+  assert.equal((await bg.handle({ type: "passkeys", on: false })).on, false);
+  assert.equal(bg.registered.size, 0);
+  // The switch still says on (the write failed), but without the scripts no
+  // request reaches the app.
+  bg.tabs.set(5, `${ORIGIN}/login`);
+  bg.documents.set("DOC-1", ORIGIN);
+  const port = await request(bg, { op: "get", options: getOptions() });
+  assert.deepEqual(port.received, [{ kind: "fallback" }]);
+  assert.equal(bg.natives.length, 0);
+});
+
+// --- turning off when its protections fail ---------------------------------------
+
+// unregisterContentScripts rejects (the browser could not remove the scripts).
+function failUnregister(bg) {
+  bg.chrome.scripting.unregisterContentScripts = async () => { throw new Error("unregister failed"); };
+}
+
+test("turning off: switch write and unregister both fail, so on stays true, and the open request still ends", async () => {
+  const bg = setup();
+  const port = await request(bg, { op: "get", options: getOptions() });
+  assert.equal(bg.natives.length, 1);
+  bg.storageFaults.write = true;
+  failUnregister(bg);
+  const off = await bg.handle({ type: "passkeys", on: false });
+  assert.equal(off.ok, false);
+  assert.equal(off.on, true);
+  assert.equal(off.code, "fill_failed");
+  assert.equal(bg.registered.size, 2);
+  assert.deepEqual(bg.storage.get("passkeySwitch"), { on: true, generation: 1 });
+  await flush();
+  assert.deepEqual(port.received, [{ kind: "error", name: "NotAllowedError" }]);
+  assert.equal(bg.natives[0].disconnected, true);
+});
+
+test("turning off: a failed write and a failed script read never count as absent scripts", async () => {
+  const bg = setup();
+  bg.storageFaults.write = true;
+  // The read fails: unregistering finds nothing to remove, and absence is unknown.
+  bg.chrome.scripting.getRegisteredContentScripts = async () => { throw new Error("read failed"); };
+  const off = await bg.handle({ type: "passkeys", on: false });
+  assert.equal(off.ok, false);
+  assert.equal(off.on, true);
+  assert.equal(bg.registered.size, 2);
+});
+
+test("turning off: only the switch write fails, the scripts go, so it is off", async () => {
+  const bg = setup();
+  const port = await request(bg, { op: "get", options: getOptions() });
+  bg.storageFaults.write = true;
+  const off = await bg.handle({ type: "passkeys", on: false });
+  assert.equal(off.ok, true);
+  assert.equal(off.on, false);
+  assert.equal(bg.registered.size, 0);
+  assert.deepEqual(bg.storage.get("passkeySwitch"), { on: true, generation: 1 });
+  await flush();
+  assert.deepEqual(port.received, [{ kind: "error", name: "NotAllowedError" }]);
+});
+
+test("turning off: only unregistering fails, the off is stored, so it is off and requests fall back", async () => {
+  const bg = setup();
+  const port = await request(bg, { op: "get", options: getOptions() });
+  failUnregister(bg);
+  const off = await bg.handle({ type: "passkeys", on: false });
+  assert.equal(off.ok, true);
+  assert.equal(off.on, false);
+  assert.equal(bg.registered.size, 2);
+  assert.deepEqual(bg.storage.get("passkeySwitch"), { on: false, generation: 2 });
+  await flush();
+  assert.deepEqual(port.received, [{ kind: "error", name: "NotAllowedError" }]);
+  const later = await request(bg, { op: "get", options: getOptions() });
+  assert.deepEqual(later.received, [{ kind: "fallback" }]);
+  assert.equal(bg.natives.length, 1);
+  assert.equal((await bg.handle({ type: "passkeys_state" })).on, false);
+});
+
+// --- held unsafe-browser passkey requests and the switch ---------------------------
+
+// A passkey get that the app refused as unsafe_browser: it is held on its own
+// native port. The app answers nothing else by itself; the test answers on
+// `app().port`.
+async function heldPasskeyGet(bg) {
+  let app;
+  bg.setHost((wire, record) => {
+    app = record;
+    if (wire.cmd === "passkey_get" && !Object.hasOwn(wire, "bypass_nonce")) {
+      record.port.postMessage(fail("unsafe_browser", "Owner permission required"));
+    }
+  });
+  const port = await request(bg, { op: "get", options: getOptions() });
+  await flush();
+  assert.deepEqual(bg.natives[0].sent.map((w) => w.cmd), ["passkey_get"]);
+  assert.equal(port.received.length, 0);
+  return { port, app: () => app };
+}
+
+const WAITING = ok({ type: "bypass", remaining: null });
+const APPROVED = ok({ type: "bypass", remaining: 1 });
+
+// Where the change comes: before the next post of the held request.
+const HELD_STEPS = {
+  // The owner clicks Allow once after the change: no approval request goes.
+  "the approval request": async (bg, { change }) => {
+    await change();
+    const reply = await bg.handle({ type: "bypass_request", scope: "once" });
+    assert.equal(reply.ok, false);
+  },
+  // The app approves after the change: the retry of the full request does not go.
+  "the approved retry": async (bg, { app, change }) => {
+    assert.equal((await bg.handle({ type: "bypass_request", scope: "once" })).ok, true);
+    await flush();
+    await change();
+    app().port.postMessage(APPROVED);
+    await flush();
+  },
+  // The app has not approved yet; the change comes before the status poll.
+  "the status poll": async (bg, { app, change }) => {
+    assert.equal((await bg.handle({ type: "bypass_request", scope: "once" })).ok, true);
+    await flush();
+    app().port.postMessage(WAITING);
+    await flush();
+    await change();
+    await bg.clock.advance(500);
+  },
+  // The status poll went; the app approves in its answer after the change: the
+  // retry of the full request does not go.
+  "the retry after a status poll": async (bg, { app, change }) => {
+    assert.equal((await bg.handle({ type: "bypass_request", scope: "once" })).ok, true);
+    await flush();
+    app().port.postMessage(WAITING);
+    await flush();
+    await bg.clock.advance(500);
+    assert.deepEqual(bg.natives[0].sent.map((w) => w.cmd), ["passkey_get", "bypass_request", "bypass_status"]);
+    await change();
+    app().port.postMessage(APPROVED);
+    await flush();
+  },
+};
+
+const HELD_CHANGES = {
+  // The turn off began; its write is held, so it has not ended the requests yet.
+  "turn off": (bg) => {
+    const set = bg.chrome.storage.local.set;
+    const held = [];
+    let off;
+    return {
+      change: async () => {
+        bg.chrome.storage.local.set = (items) => new Promise((resolve) => held.push(() => resolve(set(items))));
+        off = bg.handle({ type: "passkeys", on: false });
+        await waitFor(() => held.length > 0);
+      },
+      after: async () => {
+        held.forEach((release) => release());
+        assert.equal((await off).on, false);
+        assert.deepEqual(bg.storage.get("passkeySwitch"), { on: false, generation: 2 });
+      },
+    };
+  },
+  // Off and on behind the back of this worker: only the stored generation changes.
+  "generation change": (bg) => ({
+    change: async () => { bg.storage.set("passkeySwitch", { on: true, generation: 9 }); },
+    after: async () => {},
+  }),
+};
+
+for (const [step, run] of Object.entries(HELD_STEPS)) {
+  for (const [name, make] of Object.entries(HELD_CHANGES)) {
+    test(`held passkey request: a ${name} before ${step} ends it with a fallback, nothing more reaches the app`, async () => {
+      const bg = setup();
+      const { port, app } = await heldPasskeyGet(bg);
+      const { change, after } = make(bg);
+      let sentAtChange;
+      await run(bg, {
+        app,
+        change: async () => {
+          await change();
+          sentAtChange = bg.natives[0].sent.length;
+        },
+      });
+      await flush();
+      const sent = () => bg.natives[0].sent;
+      assert.equal(sent().length, sentAtChange, sent().map((w) => w.cmd).join(","));
+      assert.equal(sent().filter((w) => w.cmd === "passkey_get").length, 1);
+      assert.deepEqual(port.received, [{ kind: "fallback" }]);
+      assert.equal(bg.natives[0].disconnected, true);
+      assert.equal(bg.natives.length, 1);
+      await after();
+      // A later answer of the app or the end of the poll timer sends nothing.
+      try { app().port.postMessage(APPROVED); } catch (_) { /* closed */ }
+      await bg.clock.advance(1000);
+      assert.equal(sent().length, sentAtChange);
+      assert.equal(bg.natives.length, 1);
+      assert.deepEqual(port.received, [{ kind: "fallback" }]);
+    });
+  }
+}
+
+test("held passkey request without a change: status poll, approval, and the retry reaches the app", async () => {
+  const bg = setup();
+  const { port, app } = await heldPasskeyGet(bg);
+  assert.equal((await bg.handle({ type: "bypass_request", scope: "once" })).ok, true);
+  await flush();
+  app().port.postMessage(WAITING);
+  await flush();
+  await bg.clock.advance(500);
+  assert.deepEqual(bg.natives[0].sent.map((w) => w.cmd), ["passkey_get", "bypass_request", "bypass_status"]);
+  app().port.postMessage(APPROVED);
+  await flush();
+  const sent = bg.natives[0].sent;
+  assert.deepEqual(sent.map((w) => w.cmd), ["passkey_get", "bypass_request", "bypass_status", "passkey_get"]);
+  assert.deepEqual(sent[3], { ...sent[0], bypass_nonce: sent[1].bypass_nonce });
+  app().port.postMessage(getAnswer(sent[3]));
+  await waitFor(() => port.received.length > 0);
+  assert.equal(port.received[0].kind, "result");
+});
+
+test("a held code fill retries as before, whatever the passkey switch says", async () => {
+  const bg = setup();
+  bg.storage.set("passkeySwitch", { on: false, generation: 4 });
+  const seen = [];
+  bg.setHost((wire, record) => {
+    seen.push(wire);
+    if (wire.cmd === "bypass_request") record.port.postMessage(APPROVED);
+    else if (seen.length < 4) record.port.postMessage(fail("unsafe_browser", "Owner permission required"));
+    else record.port.postMessage(fail("cancelled"));
+  });
+  const result = bg.context.askNative({ cmd: "fill_code", url: ORIGIN + "/login", item: 9 });
+  await flush();
+  assert.equal((await bg.handle({ type: "bypass_request", scope: "once" })).ok, true);
+  await flush();
+  await result;
+  assert.deepEqual(seen.map((w) => w.cmd), ["fill_code", "fill_code", "bypass_request", "fill_code"]);
+  assert.deepEqual(seen[1], seen[3]);
+});
+
+test("an origin whose host permission is gone is refused even with the switch on", async () => {
+  const bg = setup();
+  bg.granted.delete("https://*/*");
+  const port = await request(bg, { op: "get", options: getOptions() });
+  assert.deepEqual(port.received, [{ kind: "fallback" }]);
+  assert.equal(bg.natives.length, 0);
 });
 
 test("the manifest asks for the passkey site access only as optional", async () => {

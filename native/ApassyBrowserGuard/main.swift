@@ -1,5 +1,5 @@
-// apassy-browser-guard: the caller check of browser passkey and one-time code
-// requests (docs/contracts/browser-v1.md, section 9).
+// apassy-browser-guard: the caller check of browser requests, and the browser
+// host's check of the app on browser.sock (docs/contracts/browser-v1.md, section 9).
 //
 // The crate forbids unsafe Rust, so the audit token and code signing checks run
 // here. The guard is Apassy.app/Contents/MacOS/apassy-browser-guard. It answers
@@ -29,6 +29,19 @@
 //                      apassy-browser-host of the same Apassy.app.
 //                   3. The parent of that host is a known browser, started
 //                      without a switch of `unsafeSwitches`.
+//
+//   socket-server   The signed apassy-browser-host starts the guard with its
+//                   connection to browser.sock as standard input, before it
+//                   writes any request (login lists and status too) or reads
+//                   any answer.
+//                   1. The parent of the guard is apassy-browser-host of the
+//                      same Apassy.app, signed by the team of the guard, of
+//                      this user.
+//                   2. The peer of that connection (LOCAL_PEERTOKEN) is the
+//                      Apassy app of the same Apassy.app: signed
+//                      `com.wydrox.apassy` by the team of the guard, main
+//                      executable Contents/MacOS/apassy, of this user.
+//                   3. Both are read again after the checks.
 //
 // Each process is named by its audit token, not by a process ID from a request.
 // A token holds the pid version, so a reused pid has another token. After the
@@ -139,6 +152,61 @@ func checkSocketPeer(app: String, team: String) throws {
         throw Refused(reason: "the parent changed")
     }
     if let identity = browser.identity { throw Refused(reason: "unsafe browser", unsafeSwitch: true, identity: identity) }
+}
+
+/// The parent of the guard is apassy-browser-host of this app, and the peer of
+/// standard input, the host's connection to browser.sock, is the Apassy app of
+/// this app, both of this user.
+func checkSocketServer(app: String, team: String) throws {
+    let parent = getppid()
+    guard parent > 1, let hostToken = auditToken(of: parent), pid(of: hostToken) == parent else {
+        throw Refused(reason: "no parent")
+    }
+    try sameUser(hostToken)
+    let host = try checkHost(hostToken, app: app, team: team)
+    let server = try checkServer(STDIN_FILENO, app: app, team: team, host: parent)
+    guard getppid() == parent, let hostAgain = auditToken(of: parent), same(hostAgain, host.token) else {
+        throw Refused(reason: "the parent changed")
+    }
+    try confirmServer(STDIN_FILENO, server)
+}
+
+/// The peer of the socket `fd` is the Apassy app of `app`, signed by `team`, of
+/// this user. The token comes from the connection itself, never from a pid of a
+/// request or a path.
+func checkServer(_ fd: Int32, app: String, team: String, host: pid_t) throws -> Checked {
+    let token = try peerToken(fd)
+    try sameUser(token)
+    let server = pid(of: token)
+    guard server > 1, server != getpid(), server != host else {
+        throw Refused(reason: "the server is not another process")
+    }
+    let code = try guest(token)
+    try check(code, requirement: ownTeamRequirement(appIdentifier, team: team))
+    guard let executable = mainExecutable(code), executable == realPath(app + appExecutableInApp) else {
+        throw Refused(reason: "the server is not this Apassy app")
+    }
+    let checked = Checked(pid: server, token: token)
+    try confirmServer(fd, checked)
+    return checked
+}
+
+/// The connection still names the same process, and that process has the same
+/// token: one that exited or ran another image fails.
+func confirmServer(_ fd: Int32, _ server: Checked) throws {
+    guard let peerAgain = try? peerToken(fd), same(peerAgain, server.token),
+          let again = auditToken(of: server.pid), same(again, server.token)
+    else {
+        throw Refused(reason: "the server changed during the check")
+    }
+}
+
+/// The effective and real user of the process of `token` are those of the guard
+/// (`audit_token_to_euid` is the second value, `audit_token_to_ruid` the fourth).
+func sameUser(_ token: audit_token_t) throws {
+    guard getuid() == geteuid(), uid_t(token.val.1) == geteuid(), uid_t(token.val.3) == getuid() else {
+        throw Refused(reason: "another user")
+    }
 }
 
 /// The process of `token` is apassy-browser-host of this app.
@@ -599,6 +667,19 @@ func runSelfTest(_ arguments: [String]) -> Int32? {
             guard matched else {
                 throw Refused(reason: "the code is not a known signed browser")
             }
+        case "selftest-server":
+            // The server check of the peer of standard input, against the team and
+            // the app of the argument "TEAM:APP" instead of those of the guard's own
+            // signature. Its parent is not checked.
+            guard let colon = arguments[2].firstIndex(of: ":") else {
+                throw Refused(reason: "no team and app")
+            }
+            let team = String(arguments[2][..<colon])
+            let app = String(arguments[2][arguments[2].index(after: colon)...])
+            guard !team.isEmpty, let app = realPath(app) else {
+                throw Refused(reason: "no team and app")
+            }
+            _ = try checkServer(STDIN_FILENO, app: app, team: team, host: getppid())
         case "selftest-browser":
             // The browser check of a real process: signature and arguments.
             guard let target = pid_t(arguments[2]), target > 1 else {
@@ -629,7 +710,7 @@ func runGuard() -> Int32 {
     }
     #endif
     guard arguments.count == 2 else {
-        FileHandle.standardError.write(Data("apassy-browser-guard: usage: apassy-browser-guard browser-parent|socket-peer\n".utf8))
+        FileHandle.standardError.write(Data("apassy-browser-guard: usage: apassy-browser-guard browser-parent|socket-peer|socket-server\n".utf8))
         return 1
     }
     do {
@@ -639,6 +720,8 @@ func runGuard() -> Int32 {
             try checkBrowserParent(app: own.app, team: own.team)
         case "socket-peer":
             try checkSocketPeer(app: own.app, team: own.team)
+        case "socket-server":
+            try checkSocketServer(app: own.app, team: own.team)
         default:
             throw Refused(reason: "unknown check")
         }

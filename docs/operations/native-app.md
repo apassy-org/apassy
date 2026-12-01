@@ -366,8 +366,31 @@ When LaunchServices starts the notifier (launchd is the parent), for example aft
 ### Limits of the caller check
 
 - The check trusts each program that is signed by the team with the identifier `com.wydrox.apassy`, at the path of the app that contains the helper. A process that can sign with the owner's certificate and write that path passes the check. The agent profile denies a write to the protected bundles.
-- The check uses the parent process at the time of each request. A program that starts the helper and then replaces itself with the real `Apassy.app/Contents/MacOS/apassy` (exec) before the check can pass it with its own request in the pipe. This needs a start of the Apassy program. The agent profile denies it. A program outside the profile is not in the scope of this check (ADR 0010, Limits).
+- The check uses the parent process at the time of each request. A program that starts the helper and then replaces itself with the real `Apassy.app/Contents/MacOS/apassy` (exec) before the check can pass it with its own request in the pipe. (The other direction, the app's check of the helper, is in "The app checks the helper".) This needs a start of the Apassy program. The agent profile denies it. A program outside the profile is not in the scope of this check (ADR 0010, Limits).
 - A copy of the whole bundle in another place is a new "app that contains the helper". The agent profile denies a read of the protected bundles, so a process in the profile cannot make such a copy. A copy that the owner makes is not protected by the profile.
+
+## The app checks the helper
+
+Code: `src/native/child_trust.rs` and `crates/apassy-spawn` (hardening of 2026-12-01). The caller check above is the helper checking the app. This is the other direction: a program that replaced a helper in a writable copy of Apassy.app must not get the unlock key of a `keychain_store` request, and its `{"ok":true}` must not count as a passed Touch ID check. For each helper process (`apassy-helper`, also its long-running start for the owner lifecycle, the keychain helper, and the notifier), before the first request byte:
+
+1. **Anchor of the running app.** `SecCodeCopySelf` and `SecCodeCheckValidity` check the running app against `anchor apple generic and identifier "com.wydrox.apassy" and certificate leaf[subject.OU] = "<team>"`. The team text from `/usr/bin/codesign` is only a candidate that this check of the running code confirms; the bundle path is `SecCodeCopyPath` of the running app. An unbundled, unsigned, or ad hoc running program has no anchor, so a release build starts no helper.
+2. **File hygiene before the start.** The expected path inside this bundle, no symlink in the path, a regular executable Mach-O file, no set-id bits, not writable by group or others, owned by root or by the owner of the bundle. These checks only filter; step 3 catches a file that changes after them.
+3. **Suspended start** (`apassy_spawn::Process::spawn`): `posix_spawn` with `POSIX_SPAWN_START_SUSPENDED` and `POSIX_SPAWN_CLOEXEC_DEFAULT`. The kernel loads the image and stops it before its first user instruction (dyld included); the child holds only its stdin and stdout pipes and stderr on `/dev/null`, with default signal actions, an empty mask, argv of the program path alone, and the environment the client gives. A kqueue (`EVFILT_PROC`: exec, fork, signal, exit) watches it from right after the start, and its audit token is saved.
+4. **Checks of the stopped process:**
+   - the kernel's code object of that image (`SecCodeCopyGuestWithAttributes` with the audit token of the start) passes `anchor apple generic and identifier "<helper id>" and certificate leaf[subject.OU] = "<team>"` at the expected path (`SecCodeCopyPath`);
+   - its kernel code directory hash (`csops_audittoken`, `CS_OPS_CDHASH`) equals the cdhash that the running app sealed for that helper: `files2[<helper>].cdhash` of `Contents/_CodeSignature/CodeResources`, read again for each start, whose SHA-256 must equal special slot 3 of the running app's code directory; that code directory comes from the kernel (`CS_OPS_BLOB`) and must match the kernel's cdhash of the running app. So an older or another helper of the same team fails, and a changed file on disk can only make the check fail;
+   - the process is still pristine (`Process::check_pristine`): stopped, no kqueue event, the same audit token, and no system call counted by the kernel (Mach and BSD counters of `proc_pidinfo`). A process cannot fork, exec, or write without a system call, so this also covers the moment between `posix_spawn` and the watch.
+5. **Resume.** Only then the client sends `SIGCONT`. On any failure it kills and reaps the stopped child and answers `NativeError::Untrusted` ("the native helper failed its identity check: …"); no request byte is written, and no answer of that process is read.
+
+The checks run in the app with the system Security framework and the kernel; no file path names the verifier. `crates/apassy-spawn` is the only crate of the workspace with `unsafe` (each block has a `SAFETY` note); the main crate keeps `#![forbid(unsafe_code)]`. `scripts/build-app.sh` checks that the real signed app accepts its own notifier through this whole path (`apassy --notify-check status`).
+
+Debug and test builds start a helper from `APASSY_NATIVE_HELPER`, `APASSY_NATIVE_KEYCHAIN_HELPER`, `APASSY_NATIVE_NOTIFIER`, or `NativeHelper::with_paths` without this check (`Trust::Unchecked`). A release build has no unchecked start: such a path outside the signed bundle fails the check.
+
+### Limits of the helper check
+
+- **One cdhash per helper.** The app compares the kernel's cdhash of the running image with the single cdhash that `CodeResources` seals for that helper. A universal (fat) helper whose running slice has another cdhash than the sealed one fails closed: the helper does not start. Release builds are thin arm64 (`scripts/build-app.sh` builds for arm64 only), which this check assumes.
+- **Private kernel interfaces.** `csops`, `csops_audittoken`, `task_name_for_pid` and the task counters have no SDK header; their values are those of xnu that `codesign` and the Security framework use. A macOS release that changes them makes the check fail closed, not pass. The check is exercised by unit tests on ad hoc sealed fixture bundles and by the notifier check of `scripts/build-app.sh`; a full CI run and a Developer ID notarized runtime check of every helper role are not recorded here.
+- **Same team, same bundle.** The check trusts what the running app sealed. A process that can sign with the owner's team and replace the whole bundle (app and seal) is outside it, as for the caller check.
 
 ## Rust client
 
@@ -382,7 +405,7 @@ When LaunchServices starts the notifier (launchd is the parent), for example aft
 - Errors: `NativeError::Helper { code: HelperErrorCode, message }` for a helper error. `HelperErrorCode::CallerNotAllowed` is `caller_not_allowed`. Other variants: `InvalidArgument` (the client did not start the helper), `HelperMissing`, `Io`, `Timeout`, `Protocol`. The test `swift_and_rust_error_codes_match` compares the Swift and the Rust lists.
 - `KeychainSecret` holds the secret bytes. `Debug` prints `KeychainSecret([redacted])`. It has no `Clone`. Drop overwrites the bytes.
 - The client overwrites its request and response buffers after use. This is best effort. Copies in the helper, the allocator, swap, and crash dumps stay possible.
-- The crate keeps `#![forbid(unsafe_code)]`. The client uses std and serde_json only. Base64 is a small std implementation.
+- The crate keeps `#![forbid(unsafe_code)]`. The client uses std, serde_json, and for the helper check (above) `security-framework`, `core-foundation`, `sha2`, and `apassy-spawn`. Base64 is a small std implementation.
 
 A call blocks the thread. The desktop must call the client from a worker thread, not from the UI thread.
 

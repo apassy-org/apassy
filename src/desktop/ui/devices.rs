@@ -74,6 +74,8 @@ pub(crate) const RELAY_QUESTIONS_ENDED: &str =
     concat!("Stopped. Questions wait on this ", crate::computer!(), ".");
 /// The hint row of a list with only this Mac (frame 7).
 pub(crate) const ONLY_THIS_MAC: &str = "Add an iPhone to approve runs with Face ID.";
+/// The role of a removed device whose revocation on the relay is not confirmed yet.
+pub(crate) const REVOKING: &str = "Revoking on the relay";
 /// The group of the Wi-Fi iPhones (ADR 0028 stage 3).
 pub(crate) const WIFI_GROUP: &str = "Wi-Fi Pairing";
 /// The switch of the Wi-Fi listener.
@@ -1494,6 +1496,130 @@ pub(crate) struct WatchChoice {
     pub(crate) revoke: bool,
 }
 
+impl DeviceEntry {
+    /// A removed device whose revocation on the relay waits ([`REVOKING`]).
+    pub(crate) fn revoking(&self) -> bool {
+        self.roles.iter().any(|role| role == REVOKING)
+    }
+}
+
+/// The watches that the revoke sheet of the row `index` offers: for an iPhone, the
+/// watches of its route in the same state. A live iPhone offers its live watches, none
+/// chosen: the vault does not record which iPhone a watch belongs to, so a watch of
+/// another iPhone of the route is never revoked unless the owner chooses it. The row of a
+/// removed iPhone whose relay revocation waits (Try Again) offers only watches that wait
+/// too, each chosen (they are removed already; only their relay revocation goes again),
+/// never a live watch, which that retry must not revoke.
+pub(crate) fn watch_choices(devices: &[DeviceEntry], index: usize) -> Vec<WatchChoice> {
+    let Some(device) = devices.get(index) else {
+        return Vec::new();
+    };
+    if device.kind != Kind::Iphone {
+        return Vec::new();
+    }
+    devices
+        .iter()
+        .enumerate()
+        .filter(|(_, other)| {
+            other.kind == Kind::Watch
+                && other.route == device.route
+                && other.revoking() == device.revoking()
+        })
+        .map(|(index, other)| WatchChoice {
+            index,
+            name: other.name.clone(),
+            revoke: device.revoking(),
+        })
+        .collect()
+}
+
+/// A watch that a revoke sheet offers, as its row was when the sheet opened: the choice
+/// it answers (index and name) and the watch itself (its target: team, number, UUID)
+/// with whether its relay revocation waited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WatchBinding {
+    pub(crate) index: usize,
+    pub(crate) name: String,
+    pub(crate) target: Target,
+    pub(crate) pending: bool,
+}
+
+/// The watches of the revoke sheet of `device`, bound when the sheet opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RevokeBinding {
+    pub(crate) device: Target,
+    pub(crate) watches: Vec<WatchBinding>,
+}
+
+/// Bind the choices `watches` of the revoke sheet of `device` to the rows `devices`
+/// that the sheet opened with.
+pub(crate) fn bind_watches(
+    devices: &[DeviceEntry],
+    device: &DeviceEntry,
+    watches: &[WatchChoice],
+) -> RevokeBinding {
+    RevokeBinding {
+        device: device.target.clone(),
+        watches: watches
+            .iter()
+            .filter_map(|watch| {
+                let row = devices.get(watch.index)?;
+                (row.kind == Kind::Watch && row.name == watch.name).then(|| WatchBinding {
+                    index: watch.index,
+                    name: watch.name.clone(),
+                    target: row.target.clone(),
+                    pending: row.revoking(),
+                })
+            })
+            .collect(),
+    }
+}
+
+/// A chosen watch is gone, or is no longer the watch that the sheet showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WatchesChanged;
+
+/// The words when a chosen watch changed while the revoke sheet was open.
+pub(crate) const WATCHES_CHANGED: &str =
+    "The devices changed while the sheet was open. Nothing changed.";
+
+/// The watches chosen in the revoke sheet of `device`, from the rows `devices` now. Each
+/// choice resolves through `binding`, by its target and its state, to exactly one watch
+/// row: never by index or name, which another watch can take while the sheet is open (a
+/// list change, two watches of one name). A chosen watch that is gone, that changed
+/// state (live or waiting), or that has no binding of this sheet refuses the whole
+/// revoke, so a choice never revokes another device.
+pub(crate) fn chosen_watches(
+    devices: &[DeviceEntry],
+    device: &DeviceEntry,
+    watches: &[WatchChoice],
+    binding: Option<&RevokeBinding>,
+) -> Result<Vec<DeviceEntry>, WatchesChanged> {
+    let mut chosen = Vec::new();
+    for watch in watches.iter().filter(|watch| watch.revoke) {
+        let bound = binding
+            .filter(|binding| binding.device == device.target)
+            .and_then(|binding| {
+                binding
+                    .watches
+                    .iter()
+                    .find(|bound| bound.index == watch.index && bound.name == watch.name)
+            })
+            .ok_or(WatchesChanged)?;
+        let mut rows = devices.iter().filter(|row| {
+            row.kind == Kind::Watch && row.target == bound.target && row.revoking() == bound.pending
+        });
+        let (Some(row), None) = (rows.next(), rows.next()) else {
+            return Err(WatchesChanged);
+        };
+        if chosen.contains(row) {
+            return Err(WatchesChanged);
+        }
+        chosen.push(row.clone());
+    }
+    Ok(chosen)
+}
+
 /// A sheet of the section, over the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DevicesSheet {
@@ -2223,6 +2349,9 @@ pub(crate) struct State {
     /// The names of devices whose last revoke failed.
     #[cfg(feature = "vault")]
     pub(crate) failed: std::collections::BTreeSet<String>,
+    /// The watches of the open revoke sheet, bound to their rows when it opened.
+    #[cfg(feature = "vault")]
+    pub(crate) revoke_binding: Option<RevokeBinding>,
     /// The demo build: the mockup frame that the section shows.
     #[cfg(not(feature = "vault"))]
     pub(crate) demo: super::demo::DevicesFrame,
@@ -2251,7 +2380,7 @@ mod live {
     use super::super::sync::SyncSheet;
     use super::{
         Action, Address, Choice, DeviceEntry, DevicesSheet, DevicesView, Kind, NodeProblem,
-        NodeState, Questions, Route, Target, WatchChoice,
+        NodeState, Questions, Route, Target,
     };
     use crate::broker::approvals::{OwnerAction, OwnerProof};
     use crate::desktop::DesktopApp;
@@ -2418,7 +2547,8 @@ mod live {
 
         /// After the owner check of a revoke (`OwnerRequest::RevokeNodeDevice`): a device
         /// of the node team on its own thread, a device of another relay with today's
-        /// removal, or this Mac leaves a Linux node.
+        /// removal and a relay revocation that is kept until the relay confirms it
+        /// (`DesktopApp::questions_revoke_devices`), or this Mac leaves a Linux node.
         pub(crate) fn devices_revoke(&mut self, request: &RevokeRequest, proof: OwnerProof) {
             let Some(epoch) = self.owner_ui.session.epoch() else {
                 return self.set_err("Unlock the vault first.");
@@ -2439,13 +2569,19 @@ mod live {
                 };
             }
             if !request.node {
-                for (_, uuid) in &request.devices {
-                    if !uuid.is_empty() {
-                        self.questions_remove_device(uuid);
-                    }
-                }
+                // One revoke for the iPhone and its watches: "revoked" only after the
+                // relay confirmed each device; until then each waits in the list.
+                let uuids: Vec<String> = request
+                    .devices
+                    .iter()
+                    .filter(|(_, uuid)| !uuid.is_empty())
+                    .map(|(_, uuid)| uuid.clone())
+                    .collect();
                 self.ui.devices.cache.stale = true;
-                return self.set_ok(format!("{name} revoked"));
+                if !self.questions_revoke_devices(&name, &uuids) {
+                    self.ui.devices.failed.insert(name);
+                }
+                return;
             }
             let Some(node) = self.cloud_node() else {
                 return self.set_err("This build has no node. Nothing was revoked.");
@@ -2625,7 +2761,7 @@ mod live {
             devices.push(this_mac_row(false));
         }
         for device in &mut devices {
-            device.failed = app.ui.devices.failed.contains(&device.name);
+            device.failed |= app.ui.devices.failed.contains(&device.name);
         }
         let notes = notes(app);
         DevicesView {
@@ -2873,6 +3009,35 @@ mod live {
                 failed: false,
             });
         }
+        // Removed devices whose revocation on another relay is not confirmed yet: they
+        // can no longer answer, but the relay may still route to them. Try Again sends
+        // the revocation again.
+        if !on_node && let Some(membership) = &membership {
+            for (pending, failed) in app.questions_unconfirmed_revocations() {
+                let kind = match pending.kind {
+                    TrustedDeviceKind::Mac => Kind::Mac,
+                    TrustedDeviceKind::Iphone => Kind::Iphone,
+                    TrustedDeviceKind::Watch => Kind::Watch,
+                };
+                rows.push(DeviceEntry {
+                    name: pending.name,
+                    kind,
+                    roles: vec![super::REVOKING.to_owned()],
+                    route: Some(if membership.pin.is_some() {
+                        node_route
+                    } else {
+                        Route::Relay
+                    }),
+                    last_contact: None,
+                    target: Target::Hosted {
+                        team_id: pending.team_id,
+                        id: Some(pending.relay_device_id),
+                        uuid: pending.uuid,
+                    },
+                    failed,
+                });
+            }
+        }
         // Devices of the node team that the vault has no row for.
         if on_node && let Some(tailnet) = tailnet {
             let known: Vec<u64> = rows
@@ -3011,22 +3176,9 @@ mod live {
                 let Some(device) = view.devices.get(index) else {
                     return;
                 };
-                let watches = if device.kind == Kind::Iphone {
-                    view.devices
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, other)| {
-                            other.kind == Kind::Watch && other.route == device.route
-                        })
-                        .map(|(index, other)| WatchChoice {
-                            index,
-                            name: other.name.clone(),
-                            revoke: true,
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let watches = super::watch_choices(&view.devices, index);
+                app.ui.devices.revoke_binding =
+                    Some(super::bind_watches(&view.devices, device, &watches));
                 let vault = device
                     .roles
                     .iter()
@@ -3142,16 +3294,26 @@ mod live {
                 match choice {
                     Some(Choice::Confirm) => {
                         app.ui.devices.sheet = None;
+                        let binding = app.ui.devices.revoke_binding.take();
                         let view = view(app);
-                        let chosen: Vec<DeviceEntry> = watches
-                            .iter()
-                            .filter(|watch| watch.revoke)
-                            .filter_map(|watch| view.devices.get(watch.index).cloned())
-                            .collect();
-                        ask_revoke(app, ctx, &device, &chosen);
+                        match super::chosen_watches(
+                            &view.devices,
+                            &device,
+                            &watches,
+                            binding.as_ref(),
+                        ) {
+                            Ok(chosen) => ask_revoke(app, ctx, &device, &chosen),
+                            Err(super::WatchesChanged) => app.set_err(super::WATCHES_CHANGED),
+                        }
                     }
-                    Some(_) => app.ui.devices.sheet = None,
-                    None if escape && !checking => app.ui.devices.sheet = None,
+                    Some(_) => {
+                        app.ui.devices.sheet = None;
+                        app.ui.devices.revoke_binding = None;
+                    }
+                    None if escape && !checking => {
+                        app.ui.devices.sheet = None;
+                        app.ui.devices.revoke_binding = None;
+                    }
                     None => {
                         app.ui.devices.sheet = Some(DevicesSheet::Revoke {
                             device,
@@ -3228,3 +3390,217 @@ mod live {
 
 #[cfg(feature = "vault")]
 pub(crate) use live::RevokeRequest;
+
+#[cfg(test)]
+mod revoke_choice_tests {
+    use super::*;
+
+    fn entry(name: &str, kind: Kind, pending: bool, id: u64) -> DeviceEntry {
+        DeviceEntry {
+            name: name.to_owned(),
+            kind,
+            roles: vec![if pending {
+                REVOKING.to_owned()
+            } else {
+                "Approves runs".to_owned()
+            }],
+            route: Some(Route::Relay),
+            last_contact: None,
+            target: Target::Hosted {
+                team_id: "t_7k2m5q4x3c".to_owned(),
+                id: Some(id),
+                uuid: format!("{name}-uuid"),
+            },
+            failed: pending,
+        }
+    }
+
+    /// Try Again on the row of a removed iPhone whose relay revocation waits never
+    /// offers a live watch: only watches whose revocation waits too, chosen. A live iPhone
+    /// offers the live watches of its route, none chosen: no stored link says which
+    /// iPhone a watch belongs to.
+    #[test]
+    fn try_again_of_a_pending_iphone_never_chooses_a_live_watch() {
+        let devices = vec![
+            entry("Old iPhone", Kind::Iphone, true, 7),
+            entry("Live Watch", Kind::Watch, false, 8),
+            entry("New iPhone", Kind::Iphone, false, 9),
+            entry("Old Watch", Kind::Watch, true, 10),
+            entry("Other Watch", Kind::Watch, false, 11),
+        ];
+        let choices = |index| {
+            watch_choices(&devices, index)
+                .into_iter()
+                .map(|choice| (choice.name, choice.revoke))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(choices(0), [("Old Watch".to_owned(), true)]);
+        // A live iPhone offers its live watches, never a removed one, and chooses none.
+        assert_eq!(
+            choices(2),
+            [
+                ("Live Watch".to_owned(), false),
+                ("Other Watch".to_owned(), false)
+            ]
+        );
+        assert!(choices(1).is_empty(), "a watch row offers no watches");
+        assert!(choices(9).is_empty());
+        // The default revokes no watch of a live iPhone.
+        let watches = watch_choices(&devices, 2);
+        let binding = bind_watches(&devices, &devices[2], &watches);
+        assert_eq!(
+            chosen_watches(&devices, &devices[2], &watches, Some(&binding)),
+            Ok(Vec::new())
+        );
+    }
+
+    /// A watch of another route is never offered.
+    #[test]
+    fn a_live_iphone_offers_only_watches_of_its_route() {
+        let mut other = entry("Node Watch", Kind::Watch, false, 12);
+        other.route = Some(Route::Mac);
+        let devices = vec![entry("iPhone", Kind::Iphone, false, 9), other];
+        assert!(watch_choices(&devices, 0).is_empty());
+    }
+
+    fn names(rows: &[DeviceEntry]) -> Vec<String> {
+        rows.iter()
+            .map(|row| match &row.target {
+                Target::Hosted { uuid, .. } => uuid.clone(),
+                _ => row.name.clone(),
+            })
+            .collect()
+    }
+
+    /// A watch row like `entry`, with its own UUID: two watches can share a name.
+    fn watch(name: &str, uuid: &str, pending: bool, id: u64) -> DeviceEntry {
+        let mut row = entry(name, Kind::Watch, pending, id);
+        row.target = Target::Hosted {
+            team_id: "t_7k2m5q4x3c".to_owned(),
+            id: Some(id),
+            uuid: uuid.to_owned(),
+        };
+        row
+    }
+
+    /// The choice of the sheet resolves to the watch that the sheet showed: a list that
+    /// changed while the sheet was open never revokes the device now at that index.
+    #[test]
+    fn a_chosen_watch_never_resolves_to_another_device() {
+        let before = vec![
+            entry("iPhone", Kind::Iphone, false, 9),
+            entry("Watch", Kind::Watch, false, 8),
+        ];
+        let mut watches = watch_choices(&before, 0);
+        let binding = bind_watches(&before, &before[0], &watches);
+        watches[0].revoke = true;
+        assert_eq!(
+            names(&chosen_watches(&before, &before[0], &watches, Some(&binding)).expect("same")),
+            ["Watch-uuid"]
+        );
+        // A row came in before the watch: index 1 is now a Mac. The watch is still that
+        // watch, by its target.
+        let after = vec![
+            entry("iPhone", Kind::Iphone, false, 9),
+            entry("Studio", Kind::Mac, false, 3),
+            entry("Watch", Kind::Watch, false, 8),
+        ];
+        assert_eq!(
+            names(&chosen_watches(&after, &after[0], &watches, Some(&binding)).expect("same")),
+            ["Watch-uuid"]
+        );
+        // No binding (a sheet that this list never opened): refused.
+        assert_eq!(
+            chosen_watches(&after, &after[0], &watches, None),
+            Err(WatchesChanged)
+        );
+        // The binding of another iPhone's sheet: refused.
+        let other = entry("Other iPhone", Kind::Iphone, false, 5);
+        assert_eq!(
+            chosen_watches(&after, &other, &watches, Some(&binding)),
+            Err(WatchesChanged)
+        );
+    }
+
+    /// Two watches with the same default name: the chosen one goes, the other never,
+    /// when the list changes while the sheet is open (reordered, the chosen one gone,
+    /// or its state changed); a choice that no longer names its watch refuses.
+    #[test]
+    fn duplicate_watch_names_never_revoke_the_other_watch() {
+        let phone = entry("iPhone", Kind::Iphone, false, 9);
+        let before = vec![
+            phone.clone(),
+            watch("Apple Watch", "watch-a", false, 20),
+            watch("Apple Watch", "watch-b", false, 21),
+        ];
+        let mut watches = watch_choices(&before, 0);
+        assert_eq!(watches.len(), 2);
+        let binding = bind_watches(&before, &phone, &watches);
+        // The owner ticks the first "Apple Watch": watch-a.
+        watches[0].revoke = true;
+        let chosen = |devices: &[DeviceEntry]| {
+            chosen_watches(devices, &phone, &watches, Some(&binding)).map(|rows| names(&rows))
+        };
+        assert_eq!(chosen(&before), Ok(vec!["watch-a".to_owned()]));
+        // The list swaps the two: index 1 is now watch-b, with the same name. Still a.
+        let swapped = vec![phone.clone(), before[2].clone(), before[1].clone()];
+        assert_eq!(chosen(&swapped), Ok(vec!["watch-a".to_owned()]));
+        // watch-a went (another Mac removed it): watch-b is at index 1 with its name, and
+        // is never revoked: the revoke is refused.
+        let gone = vec![phone.clone(), before[2].clone()];
+        assert_eq!(chosen(&gone), Err(WatchesChanged));
+        // A new watch of the same name took index 1, watch-a moved on: still a, never
+        // the new one.
+        let added = vec![
+            phone.clone(),
+            watch("Apple Watch", "watch-c", false, 22),
+            before[1].clone(),
+            before[2].clone(),
+        ];
+        assert_eq!(chosen(&added), Ok(vec!["watch-a".to_owned()]));
+        // watch-a changed state (its revocation waits now): refused, not revoked as live.
+        let pending = vec![
+            phone.clone(),
+            watch("Apple Watch", "watch-a", true, 20),
+            before[2].clone(),
+        ];
+        assert_eq!(chosen(&pending), Err(WatchesChanged));
+        // A choice whose index and name the binding never had: refused.
+        let mut stray = watches.clone();
+        stray[0].index = 5;
+        assert_eq!(
+            chosen_watches(&before, &phone, &stray, Some(&binding)),
+            Err(WatchesChanged)
+        );
+    }
+
+    /// Try Again of a removed iPhone binds only watches that wait: when such a watch is
+    /// live again by the time the owner confirms, it is never revoked.
+    #[test]
+    fn a_pending_retry_never_revokes_a_watch_that_is_live_now() {
+        let phone = entry("Old iPhone", Kind::Iphone, true, 7);
+        let before = vec![
+            phone.clone(),
+            watch("Apple Watch", "watch-a", true, 20),
+            watch("Apple Watch", "watch-b", false, 21),
+        ];
+        let watches = watch_choices(&before, 0);
+        assert_eq!(watches.len(), 1, "only the waiting watch");
+        assert!(watches[0].revoke);
+        let binding = bind_watches(&before, &phone, &watches);
+        assert_eq!(
+            chosen_watches(&before, &phone, &watches, Some(&binding)).map(|rows| names(&rows)),
+            Ok(vec!["watch-a".to_owned()])
+        );
+        // watch-a is live again and watch-b took its index with the same name.
+        let after = vec![
+            phone.clone(),
+            watch("Apple Watch", "watch-b", false, 21),
+            watch("Apple Watch", "watch-a", false, 20),
+        ];
+        assert_eq!(
+            chosen_watches(&after, &phone, &watches, Some(&binding)),
+            Err(WatchesChanged)
+        );
+    }
+}

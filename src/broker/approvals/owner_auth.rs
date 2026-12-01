@@ -421,7 +421,10 @@ pub enum OwnerAction {
         settings_sha256: String,
     },
     /// Open a command-line session (ADR 0017). The session can read and change the vault
-    /// like the views, but every action in this list still needs its own check.
+    /// like the views, but every action in this list still needs its own check. A session
+    /// is a bearer token for up to 12 hours, so it always needs a fresh check on this
+    /// computer: the global owner window never covers it
+    /// ([`OwnerAction::needs_fresh_local_check`]).
     OpenCliSession,
     /// Bind the environment variables of several items with one check (ADR 0017, D1).
     /// The proof names each item and its variable, in the order of the dialog.
@@ -1446,6 +1449,7 @@ impl OwnerAction {
                 | Self::ClaimConnectStore { .. }
                 | Self::TakeCopyWithoutHistory { .. }
                 | Self::RememberAnswer { .. }
+                | Self::OpenCliSession
         )
     }
 
@@ -2850,7 +2854,6 @@ mod evaluation_tests {
                 version: "synthetic".into(),
             },
             OwnerAction::RollbackModel { activation_id: 1 },
-            OwnerAction::OpenCliSession,
             OwnerAction::BindVariables {
                 variables: vec![(1, "KEY".into())],
             },
@@ -2885,6 +2888,18 @@ mod evaluation_tests {
             days: 90,
         };
         assert!(!LocalWindowSource::LocalOwner.permits(&remote));
+        // A command-line session is a bearer token: always a fresh local check.
+        assert!(OwnerAction::OpenCliSession.needs_fresh_local_check());
+        for source in [
+            LocalWindowSource::LocalOwner,
+            LocalWindowSource::BrowserDebuggingClick,
+            LocalWindowSource::BrowserGesture,
+            LocalWindowSource::AutoFill,
+            LocalWindowSource::AllowOnceClick,
+            LocalWindowSource::DevelopmentClick,
+        ] {
+            assert!(!source.permits(&OwnerAction::OpenCliSession));
+        }
     }
 
     /// A member's own leave reads as a leave in the Touch ID prompt and the activity log;

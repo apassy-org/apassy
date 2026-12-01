@@ -7,9 +7,23 @@
 //! them needs its own check. Only the answer of a passed fill or create has a secret
 //! value. The password of a save waits in the ticket of the dialog.
 //!
-//! `passkey_get`, `passkey_create`, and `fill_code` come only from a peer that
-//! [`crate::browser::caller::check_peer`] accepts. Before any dialog the app checks the
-//! client data that the extension built ([`crate::browser::webauthn::client_data`]: type,
+//! Every command but `status` and `show` comes only from a peer that
+//! [`crate::browser::caller::peer_identity_seen`] accepts: the signed Apassy host that a
+//! known browser started (macOS), or the root-owned host with its direct browser
+//! parent (Linux, ADR 0045). A direct client of `browser.sock` gets `unsupported` and
+//! the UI thread never sees its request: it cannot list logins, ask for a fill, or
+//! write a login ([`needs_peer`]). On Linux the check runs again before the answer
+//! leaves ([`crate::browser::caller::check_same_peer`]).
+//!
+//! A verified unsafe browser instance (remote debugging or a test extension: another
+//! program can drive it) gets passkeys and codes only with an owner bypass grant
+//! ([`crate::browser::bypass`]), and password commands
+//! ([`crate::browser::bypass::password_operation`]) only after a fresh owner check of
+//! the exact request: its `trusted_gesture` is ignored, so the owner window never
+//! covers them.
+//!
+//! For `passkey_get`, `passkey_create`, and `fill_code`, before any dialog the app checks
+//! the client data that the extension built ([`crate::browser::webauthn::client_data`]: type,
 //! challenge, origin, relying party), and hashes the exact bytes itself. A request that
 //! Apassy cannot serve answers `none_open`, `vault_locked`, `no_match`, or `unsupported`
 //! before any dialog, so the browser can use its own passkeys. After the dialog opens,
@@ -141,6 +155,17 @@ pub(crate) struct BrowserRequest {
     pub(crate) command: Command,
     pub(crate) trusted_gesture: bool,
     pub(crate) gone: PeerGone,
+    /// Set by [`BrowserWire::check_peer`] after the platform check of the peer passed.
+    /// A request of [`needs_peer`] without it is refused before any vault access.
+    pub(crate) peer_checked: std::sync::atomic::AtomicBool,
+}
+
+/// True for every command that reads the vault, can return a secret, or changes a
+/// login or the bypass state: all but `status` and `show`. Each needs the checked peer
+/// of [`BrowserWire::check_peer`]. `logins` and `suggestions` are included, so a
+/// direct client of the socket cannot list the item IDs that a fill takes.
+pub(crate) fn needs_peer(command: &Command) -> bool {
+    !matches!(command, Command::Status | Command::Show)
 }
 
 /// True for a command that needs a checked peer and ends when the peer hangs up: a
@@ -195,6 +220,7 @@ impl LineWire for BrowserWire {
                 },
                 command,
                 gone: PeerGone::default(),
+                peer_checked: std::sync::atomic::AtomicBool::new(false),
             })
             .map_err(Response::from)
     }
@@ -203,19 +229,20 @@ impl LineWire for BrowserWire {
         Response::error(code, message)
     }
 
-    /// A passkey or a code comes only from the signed Apassy host that the signed
-    /// browser started. The check fails closed.
+    /// Every command of [`needs_peer`] (and any request with the gesture marker) comes
+    /// only from the signed Apassy host that a known browser started. The check fails
+    /// closed: a direct client of the socket gets `unsupported`.
     fn check_peer(stream: &UnixStream, request: &BrowserRequest) -> Result<PeerSeen, Response> {
-        if guarded(&request.command)
-            || request.trusted_gesture
-            || matches!(
-                request.command,
-                Command::BypassStatus | Command::BypassRequest(_) | Command::BypassEnd
-            )
-        {
+        if needs_peer(&request.command) || request.trusted_gesture {
             let (identity, seen) =
                 crate::browser::caller::peer_identity_seen(stream).map_err(Response::from)?;
-            *request.identity.lock().unwrap() = identity;
+            *request
+                .identity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = identity;
+            request
+                .peer_checked
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             return Ok(seen);
         }
         Ok(PeerSeen::default())
@@ -495,12 +522,24 @@ impl DesktopApp {
                 gone,
                 trusted_gesture,
                 identity,
+                peer_checked,
             } = request;
+            // Defense in depth: the socket thread ran the peer check, but a request that
+            // needs one and did not pass it never reaches the vault.
+            if needs_peer(&command) && !peer_checked.into_inner() {
+                let _ = reply.send(Response::error(
+                    "unsupported",
+                    "Apassy cannot verify this browser, so the browser handles this request itself.",
+                ));
+                continue;
+            }
             self.browser.next_binding = binding.clone();
             self.browser
                 .refused
                 .retain(|(_, _, at)| at.elapsed() < Duration::from_secs(300));
-            let identity = identity.into_inner().unwrap();
+            let identity = identity
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(identity) = identity.as_ref() {
                 self.browser.unsafe_instance = Some(identity.clone());
                 self.browser.next_debugging_deadline =
@@ -599,7 +638,12 @@ impl DesktopApp {
         if let Some(end) = self.browser.next_debugging_deadline.take() {
             ticket.deadline = ticket.deadline.min(end);
         }
-        ticket.trusted_gesture = trusted_gesture;
+        // Another program can drive a verified unsafe instance, and with it the
+        // extension's gesture: its password commands always need a fresh owner check
+        // of the exact request, never the owner window.
+        let unsafe_password =
+            identity.is_some() && crate::browser::bypass::password_operation(&request);
+        ticket.trusted_gesture = trusted_gesture && !unsafe_password;
         match request {
             Command::AgentWait { instance } => {
                 if self.browser.agent_epochs.len() >= 16

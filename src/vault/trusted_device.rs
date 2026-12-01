@@ -515,6 +515,89 @@ pub(super) fn key_removed(conn: &Connection, key: &[u8]) -> VaultResult<bool> {
     Ok(found.is_some())
 }
 
+/// Mark the live device `uuid` removed, inside the caller's transaction: its row stays
+/// with `deleted_at` and a new version, so the removal reaches the other devices and wins
+/// over any edit. Returns whether a live device was removed. The caller commits, so a
+/// removal and the changes that must go with it (a new question key) are one commit.
+pub(super) fn tombstone_device(conn: &Connection, uuid: &str) -> VaultResult<bool> {
+    let previous: Option<i64> = conn
+        .query_row(
+            "SELECT updated_at FROM trusted_device WHERE uuid = ?1 AND deleted_at IS NULL",
+            [uuid],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some(previous) = previous else {
+        return Ok(false);
+    };
+    let (at, by) = next_version(conn, Some(previous))?;
+    conn.execute(
+        "UPDATE trusted_device SET deleted_at = ?1, updated_at = ?2, updated_by = ?3
+         WHERE uuid = ?4 AND deleted_at IS NULL",
+        rusqlite::params![to_sql_time(now_unix())?, at, by, uuid],
+    )
+    .map_err(storage)?;
+    Ok(true)
+}
+
+/// The removed devices, by removal time and UUID. Each keeps the relay device numbers it
+/// had at its removal until a relay confirms the revocation of that device
+/// ([`clear_removed_relay_id`]): a number left in a removed row is a relay revocation
+/// that is still to be confirmed (`crate::vault::questions`).
+pub(super) fn removed_devices(conn: &Connection) -> VaultResult<Vec<TrustedDevice>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {DEVICE_COLUMNS} FROM trusted_device WHERE deleted_at IS NOT NULL
+             ORDER BY deleted_at, uuid"
+        ))
+        .map_err(storage)?;
+    let rows = stmt.query_map([], device_from_row).map_err(storage)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(storage)?.into_device()?);
+    }
+    Ok(out)
+}
+
+/// The relay confirmed that the device number `relay_device_id` of the removed device
+/// `uuid` in the team `team_id` is revoked: take the number out of the removed row, as a
+/// new version of the row, so the confirmation syncs (a later removed copy wins over an
+/// earlier one; a removed row never comes back). Returns whether the row had that number.
+/// A live device, an unknown UUID, or another number changes nothing.
+pub(super) fn clear_removed_relay_id(
+    conn: &Connection,
+    uuid: &str,
+    team_id: &str,
+    relay_device_id: u64,
+) -> VaultResult<bool> {
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT updated_at, relay_devices FROM trusted_device
+             WHERE uuid = ?1 AND deleted_at IS NOT NULL",
+            [uuid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some((previous, text)) = row else {
+        return Ok(false);
+    };
+    let mut map = parse_relay_devices(&text)?;
+    if map.get(team_id) != Some(&relay_device_id) {
+        return Ok(false);
+    }
+    map.remove(team_id);
+    let (at, by) = next_version(conn, Some(previous))?;
+    conn.execute(
+        "UPDATE trusted_device SET relay_devices = ?1, updated_at = ?2, updated_by = ?3
+         WHERE uuid = ?4 AND deleted_at IS NOT NULL",
+        rusqlite::params![relay_devices_json(&map)?, at, by, uuid],
+    )
+    .map_err(storage)?;
+    Ok(true)
+}
+
 fn require_item(conn: &Connection, item: i64) -> VaultResult<()> {
     let found: Option<i64> = conn
         .query_row("SELECT id FROM item WHERE id = ?1", [item], |row| {
@@ -730,24 +813,9 @@ impl Vault {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let previous: Option<i64> = tx
-            .query_row(
-                "SELECT updated_at FROM trusted_device WHERE uuid = ?1 AND deleted_at IS NULL",
-                [uuid],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(storage)?;
-        let Some(previous) = previous else {
+        if !tombstone_device(&tx, uuid)? {
             return Ok(false);
-        };
-        let (at, by) = next_version(&tx, Some(previous))?;
-        tx.execute(
-            "UPDATE trusted_device SET deleted_at = ?1, updated_at = ?2, updated_by = ?3
-             WHERE uuid = ?4",
-            rusqlite::params![to_sql_time(now_unix())?, at, by, uuid],
-        )
-        .map_err(storage)?;
+        }
         tx.commit().map_err(storage)?;
         Ok(true)
     }

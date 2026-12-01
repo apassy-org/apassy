@@ -352,11 +352,14 @@ final class RootModel {
         switch phase {
         case .background:
             if case .iCloud(let model) = screen { model.enterBackground() }
+            exchange?.enterBackground()
             vault.enterBackground()
         case .active:
             if case .iCloud(let model) = screen { model.enterForeground() }
             vault.enterForeground()
-        case .inactive: break
+        case .inactive:
+            // The Face ID prompt and the camera dialog of the app keep what they show.
+            vault.enterInactive(appPrompt: PrivacyCover.shared.hasSystemPrompt)
         }
     }
 
@@ -492,10 +495,15 @@ struct ConnectRequest: Equatable {
 /// AutoFill identity store, APNs, and the pasteboard (`AppWorld`).
 @MainActor
 final class LiveAppWorld: AppWorld {
-    private let publisher: IdentityPublisher
+    /// One wanted state of the AutoFill identities, written in order (`AutoFillIdentityPublisher`).
+    private let publisher: AutoFillIdentityPublisher
 
     init() {
-        publisher = IdentityPublisher()
+        publisher = AutoFillIdentityPublisher(
+            store: AutoFillIdentityPublisher.Store(
+                replace: { identities, vaultID in try await CredentialIdentitySync.replace(with: identities, vaultID: vaultID) },
+                removeAll: { try await CredentialIdentitySync.removeAll() },
+                isBusy: { CredentialIdentitySync.isBusy($0) }))
     }
 
     func copy(_ value: String, secret: Bool, clearAfter: ClearAfter) {
@@ -521,48 +529,11 @@ final class LiveAppWorld: AppWorld {
         publisher.replace(identities, vaultID: vaultID)
     }
 
-    func removeAllIdentities() async { publisher.removeAll() }
+    func removeAllIdentities() async { await publisher.removeAll() }
 
     func pushPermission() -> any PushPermission { PushRegistrar.shared }
 
     func endFaceIDWindow() { FaceIDWindow.app.end() }
-}
-
-/// Gives iOS the logins, passkeys, and one-time passwords for AutoFill without holding up the vault: the identity store
-/// of iOS can take long to answer (in the Simulator it sometimes never does), and the list is only
-/// a hint. The latest request wins: a request that a newer one overtook while it waited is
-/// skipped, a call that does not end holds up the next one for 10 s at most, and a removal never
-/// waits, so usernames leave iOS when the vault leaves this iPhone.
-@MainActor
-private final class IdentityPublisher {
-    private var generation = 0
-    /// The request whose call to iOS runs now.
-    private var running: Int?
-
-    func replace(_ identities: IdentitySet, vaultID: String) {
-        submit(waits: true) { await CredentialIdentitySync.replace(with: identities, vaultID: vaultID) }
-    }
-
-    func removeAll() {
-        submit(waits: false) { await CredentialIdentitySync.removeAll() }
-    }
-
-    private func submit(waits: Bool, _ work: @escaping @Sendable () async -> Void) {
-        generation += 1
-        let mine = generation
-        Task { [weak self] in
-            guard let self else { return }
-            var waited = 0
-            while waits, running != nil, waited < 100 {
-                try? await Task.sleep(for: .milliseconds(100))
-                waited += 1
-            }
-            guard mine == generation else { return }
-            running = mine
-            await work()
-            if running == mine { running = nil }
-        }
-    }
 }
 
 /// One export of the credential exchange: the sheet of the system, then the hand-off with the same

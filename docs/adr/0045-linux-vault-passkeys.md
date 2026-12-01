@@ -35,6 +35,18 @@ browsers, stale processes, mismatched users and writable browser binaries.
 This is defense in depth, not an equivalent to macOS signing. Preserve origin,
 RP ID, challenge, approval and user-verification checks in the shared flow.
 
+The other direction (hardening of 2026-12-01): before the host writes any request
+or reads any answer, it checks the listening app on the connected socket
+(`relay::check_server`, `caller_linux.rs`): from `SO_PEERCRED` and procfs, the same
+user and group in all four IDs (never root), a live process named `apassy` without a
+tracer and with a stable start time, and `/usr/bin/apassy` (trusted like the host
+binary, the running file) when the kernel shows the executable; plus a socket of this
+user in a real `0700` directory of this user. The packaged app is not dumpable, so the
+kernel hides its executable; that case passes on the other properties. This is the
+explicit same-user limit of this ADR: a malicious non-dumpable process of the same
+user that names itself `apassy` and listens on the socket is not excluded. The app is
+checked again after its answer.
+
 When the kernel hides the host's executable (a non-dumpable peer), the app still
 verifies, on the kernel's data only: the peer's user (`SO_PEERCRED` and all four user
 IDs of `/proc/PID/status`), its PID and start time, that the kernel itself hid the link

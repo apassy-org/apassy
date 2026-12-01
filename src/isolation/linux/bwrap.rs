@@ -21,17 +21,54 @@
 //! 7. The sockets that a sandbox may use inside a denied folder (the broker socket),
 //!    read-only.
 //! 8. The init program and the bridge sockets, read-only, in [`INTERNAL_DIR`].
+//! 9. The init program, PID 1, checks the mounts before the program starts (see
+//!    below).
 //!
 //! Every path is resolved on the host first. A denied path that does not exist when
 //! the sandbox starts gets no mask; the read-only system and the hidden folders keep
-//! the sandbox from making it.
+//! the sandbox from making it. Only "not there" means that (`ENOENT`, or `ENOTDIR`
+//! for a component that is not a folder): a path that cannot be checked for any
+//! other reason (`EACCES`, `ELOOP`, `ENAMETOOLONG`, `EMFILE`, a failed `stat`)
+//! stops the sandbox with [`SandboxError::Unreachable`], because it may exist and
+//! would then stay visible without its mask. (A folder that the user cannot enter
+//! now can be one that the user may open again from inside.)
+//!
+//! SECURITY (bind sources, TOCTOU): bubblewrap gets each bind source as a path and
+//! resolves it again when it mounts it, after this file has checked it. A process
+//! that can change a folder on that path (another sandbox with the same project, or
+//! the run of an earlier sandbox) could put a symlink to a denied folder there in
+//! between. So each host object of the plan (each bind source, the read-only home,
+//! each socket, each denied path that exists, the init program, and the working
+//! directory) is opened once with `O_PATH` ([`pin`]); every check uses the path that
+//! the descriptor names (`/proc/self/fd/N`), never the path as given; and the
+//! descriptors stay open while the [`super::Sandbox`], each
+//! [`super::SandboxCommand`] made from it, and each [`super::SandboxChild`] live
+//! ([`super::SandboxPins`]), so no other file can take their identity (device and
+//! inode) until bubblewrap has mounted the objects and the init program has checked
+//! them. (Without them a reused
+//! identity could only belong to a file made after the check, never to a file that
+//! the plan denies.) The init program gets each identity
+//! (`--verify-mount`, `--verify-hidden`, `--verify-cwd`, `--verify-exe`) and stops
+//! the sandbox with `EXIT_SETUP` when a mounted object is another one, a mask is
+//! missing, or the working directory moved. The descriptors are not passed to
+//! bubblewrap (`--bind-fd`): the crate has no `unsafe`, so it cannot clear
+//! `FD_CLOEXEC` in the child only, and a descriptor that every child of the
+//! process inherits would leak the host folders into other sandboxes. Limits: the
+//! check trusts the init program itself, and a mask that another sandbox without
+//! that mask removes (a rename of its path from outside detaches it) is not
+//! detected after the start.
 
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
-use super::bridge::BRIDGE_ARG;
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
+
+use super::bridge::{BRIDGE_ARG, Identity, VERIFY_CWD, VERIFY_EXE, VERIFY_HIDDEN, VERIFY_MOUNT};
 use super::{Bridge, HomePolicy, NetPlan, SandboxError};
 
 /// The folder of the init program and of the bridge sockets inside the sandbox. It
@@ -52,6 +89,145 @@ pub const SYSTEM_SOCKETS: [&str; 3] = [
 /// Paths that a sandbox can never get through a bind: a host `/proc` would show the
 /// environment of every process of the user (F11), and a host `/dev` its devices.
 const NEVER_ALLOWED: [&str; 2] = ["/proc", "/dev"];
+
+/// A host object of the plan, held open with `O_PATH`: the path that the
+/// descriptor names, its identity, and its metadata.
+pub(super) struct Pinned {
+    file: File,
+    real: PathBuf,
+    id: Identity,
+    meta: fs::Metadata,
+}
+
+/// Open `path` with `O_PATH` (no read, no write, symlinks followed) and name the
+/// object that the descriptor holds. The name must still lead to the same object, so
+/// an object that moved or was deleted since the open is refused.
+///
+/// SECURITY: [`SandboxError::Missing`] only when the open says that the path is not
+/// there (`ENOENT`, `ENOTDIR`). Every other error of the open, and every error after
+/// it (the object is there), is [`SandboxError::Unreachable`]: [`pin_if_there`]
+/// never turns it into a denied path without a mask.
+pub(super) fn pin(path: &Path) -> Result<Pinned, SandboxError> {
+    absolute(path)?;
+    let fd = injected(path, Step::Open)
+        .and_then(|()| rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()))
+        .map_err(|err| open_error(path, err))?;
+    let file = File::from(fd);
+    let meta = injected(path, Step::Metadata)
+        .map_err(io::Error::from)
+        .and_then(|()| file.metadata())
+        .map_err(|err| cannot_check(path, &err))?;
+    let id = Identity::of(&meta);
+    let real = injected(path, Step::ReadLink)
+        .map_err(io::Error::from)
+        .and_then(|()| fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())))
+        .map_err(|err| cannot_check(path, &err))?;
+    let same = fs::symlink_metadata(&real).is_ok_and(|now| Identity::of(&now) == id);
+    if !real.is_absolute() || !same {
+        return Err(SandboxError::Changed(path.to_owned()));
+    }
+    Ok(Pinned {
+        file,
+        real,
+        id,
+        meta,
+    })
+}
+
+/// Is this the error of a path that is not there: no such file, or a component
+/// that is not a folder?
+fn not_there(err: Errno) -> bool {
+    err == Errno::NOENT || err == Errno::NOTDIR
+}
+
+/// [`not_there`] for an error of `std`.
+fn io_not_there(err: &io::Error) -> bool {
+    Errno::from_io_error(err).is_some_and(not_there)
+}
+
+/// The error of the open of `path`: missing only when it is not there.
+fn open_error(path: &Path, err: Errno) -> SandboxError {
+    if not_there(err) {
+        SandboxError::Missing(path.to_owned())
+    } else {
+        cannot_check(path, &io::Error::from(err))
+    }
+}
+
+/// A path that may exist and cannot be checked: the sandbox does not start.
+fn cannot_check(path: &Path, err: &io::Error) -> SandboxError {
+    SandboxError::Unreachable {
+        path: path.to_owned(),
+        reason: err.to_string(),
+    }
+}
+
+/// The steps of [`pin`] that can fail, for the test hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Open,
+    Metadata,
+    ReadLink,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The test hook of [`pin`]: this path fails at this step with this error, on
+    /// this thread only. Errors that a test cannot make safely (`EMFILE`, `EIO`, a
+    /// failed `fstat`) go through it.
+    static INJECTED: std::cell::RefCell<Option<(PathBuf, Step, Errno)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The error that the test hook gives for `path` at `step`; never outside tests.
+fn injected(path: &Path, step: Step) -> Result<(), Errno> {
+    #[cfg(test)]
+    {
+        let hit = INJECTED.with(|hook| {
+            hook.borrow()
+                .as_ref()
+                .filter(|(at, when, _)| at == path && *when == step)
+                .map(|(_, _, err)| *err)
+        });
+        if let Some(err) = hit {
+            return Err(err);
+        }
+    }
+    let _ = (path, step);
+    Ok(())
+}
+
+/// [`pin`], with `None` for a path that is not there (`ENOENT`, `ENOTDIR`). Every
+/// other error stops the sandbox.
+fn pin_if_there(path: &Path) -> Result<Option<Pinned>, SandboxError> {
+    match pin(path) {
+        Ok(pinned) => Ok(Some(pinned)),
+        Err(SandboxError::Missing(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// The checks that the init program makes, as its arguments.
+#[derive(Default)]
+struct Checks(Vec<OsString>);
+
+impl Checks {
+    fn push(&mut self, flag: &str, id: Identity, path: Option<&Path>) {
+        self.0.push(flag.into());
+        self.0.push(id.to_string().into());
+        if let Some(path) = path {
+            self.0.push(path.as_os_str().to_owned());
+        }
+    }
+}
+
+/// The checked bubblewrap arguments and the descriptors that pin their objects.
+pub(super) struct Planned {
+    pub args: Vec<OsString>,
+    /// Held as long as the sandbox: no other file can take an identity that the
+    /// init program checks.
+    pub pins: Vec<File>,
+}
 
 /// The namespace options of every sandbox. `isolated_net` adds a network namespace
 /// with only `lo`.
@@ -160,15 +336,17 @@ impl Mount {
 }
 
 /// The bubblewrap arguments, up to and including the `--` after which the caller
-/// puts the program and its arguments.
-pub(super) fn arguments(spec: &Spec<'_>) -> Result<Vec<OsString>, SandboxError> {
-    let init = existing(spec.init)?;
-    if !init.is_file() {
-        return Err(SandboxError::NotAFile(init));
+/// puts the program and its arguments, with the descriptors of their objects.
+pub(super) fn plan(spec: &Spec<'_>) -> Result<Planned, SandboxError> {
+    let mut pins = Vec::new();
+    let mut checks = Checks::default();
+    let init = pin(spec.init)?;
+    if !init.meta.is_file() {
+        return Err(SandboxError::NotAFile(init.real));
     }
     let hidden = hidden_roots()?;
     let home = match spec.home {
-        Some((dir, policy)) => home(dir, policy, &hidden)?.map(|dir| (dir, policy)),
+        Some((dir, policy)) => home(dir, policy, &hidden)?,
         None => None,
     };
     let read_only = allowed(spec.read_only, &hidden)?;
@@ -178,11 +356,12 @@ pub(super) fn arguments(spec: &Spec<'_>) -> Result<Vec<OsString>, SandboxError> 
         sockets.push(socket(path)?);
     }
     let denied = denied(spec.deny)?;
-    for path in read_only.iter().chain(&rw) {
-        if let Some(deny) = denied.iter().find(|deny| path.starts_with(deny)) {
+    for pinned in read_only.iter().chain(&rw) {
+        let path = &pinned.real;
+        if let Some(deny) = denied.iter().find(|deny| path.starts_with(&deny.real)) {
             return Err(SandboxError::InsideDenied {
                 path: path.clone(),
-                denied: deny.clone(),
+                denied: deny.real.clone(),
             });
         }
     }
@@ -190,80 +369,105 @@ pub(super) fn arguments(spec: &Spec<'_>) -> Result<Vec<OsString>, SandboxError> 
         NetPlan::Bridged(bridges) => (true, checked_bridges(bridges)?),
         NetPlan::Host => (false, Vec::new()),
     };
-    let cwd = existing(spec.cwd)?;
+    let cwd = pin(spec.cwd)?;
 
     let mut mounts = vec![Mount::Root, Mount::Dev, Mount::Proc];
     for root in &hidden {
         mounts.push(Mount::Tmpfs(root.clone()));
     }
-    if hidden.iter().any(|root| root == Path::new("/run")) {
-        give_back_from_run(&mut mounts, isolated);
+    if hidden.iter().any(|root| root == Path::new("/run"))
+        && let Some(resolv) = give_back_from_run(&mut mounts, isolated)?
+    {
+        checks.push(VERIFY_MOUNT, resolv.id, Some(&resolv.real));
+        pins.push(resolv.file);
     }
-    if let Some((dir, policy)) = &home {
-        mounts.push(match policy {
-            HomePolicy::Hidden => Mount::Tmpfs(dir.clone()),
-            HomePolicy::ReadOnly => Mount::Bind {
-                path: dir.clone(),
+    match home {
+        Some(HomeDir::Private(dir)) => mounts.push(Mount::Tmpfs(dir)),
+        Some(HomeDir::Shown(pinned)) => {
+            mounts.push(Mount::Bind {
+                path: pinned.real.clone(),
                 writable: false,
-            },
-        });
+            });
+            checks.push(VERIFY_MOUNT, pinned.id, Some(&pinned.real));
+            pins.push(pinned.file);
+        }
+        None => {}
     }
-    let mut binds: Vec<Mount> = read_only
-        .into_iter()
-        .map(|path| Mount::Bind {
-            path,
-            writable: false,
-        })
-        .chain(rw.into_iter().map(|path| Mount::Bind {
-            path,
-            writable: true,
-        }))
-        .collect();
+    let mut binds: Vec<Mount> = Vec::new();
+    for (list, writable) in [(read_only, false), (rw, true)] {
+        for pinned in list {
+            binds.push(Mount::Bind {
+                path: pinned.real.clone(),
+                writable,
+            });
+            checks.push(VERIFY_MOUNT, pinned.id, Some(&pinned.real));
+            pins.push(pinned.file);
+        }
+    }
     // An ancestor first, so a deeper bind is not covered by it.
     binds.sort_by_key(|mount| depth(mount.dest()));
     mounts.extend(binds);
 
     let mut masked_dirs = Vec::new();
-    for path in denied {
+    for pinned in denied {
+        let path = pinned.real.clone();
         if !visible(&mounts, &path) {
             continue;
         }
-        if path.is_dir() {
+        if pinned.meta.is_dir() {
             mounts.push(Mount::Tmpfs(path.clone()));
-            masked_dirs.push(path);
+            masked_dirs.push(path.clone());
         } else {
-            mounts.push(Mount::Null(path));
+            mounts.push(Mount::Null(path.clone()));
         }
+        // A socket that the plan binds again over its own mask is shown on purpose.
+        if !sockets.iter().any(|socket| socket.real == path) {
+            checks.push(VERIFY_HIDDEN, pinned.id, Some(&path));
+        }
+        pins.push(pinned.file);
     }
-    for path in sockets {
+    for pinned in sockets {
         mounts.push(Mount::Bind {
-            path,
+            path: pinned.real.clone(),
             writable: false,
         });
+        checks.push(VERIFY_MOUNT, pinned.id, Some(&pinned.real));
+        pins.push(pinned.file);
     }
     let internal = Path::new(INTERNAL_DIR);
     let init_inside = internal.join("init");
     mounts.push(Mount::Internal {
-        source: init,
+        source: init.real.clone(),
         dest: init_inside.clone(),
     });
+    checks.push(VERIFY_EXE, init.id, None);
+    pins.push(init.file);
     let mut listen = Vec::new();
-    for (index, bridge) in bridges.into_iter().enumerate() {
+    for (index, (inside, pinned)) in bridges.into_iter().enumerate() {
         let dest = internal.join(format!("bridge-{index}.sock"));
-        let mut listen_spec = OsString::from(format!("{}=", bridge.inside));
+        let mut listen_spec = OsString::from(format!("{inside}="));
         listen_spec.push(dest.as_os_str());
         listen.push(listen_spec);
+        checks.push(VERIFY_MOUNT, pinned.id, Some(&dest));
         mounts.push(Mount::Internal {
-            source: bridge.outside,
+            source: pinned.real.clone(),
             dest,
         });
+        pins.push(pinned.file);
     }
 
-    let cwd_ok = visible(&mounts, &cwd)
-        || matches!(covering(&mounts, &cwd), Some(Mount::Tmpfs(dir)) if *dir == cwd);
+    let shows_host = visible(&mounts, &cwd.real);
+    let cwd_ok = shows_host
+        || matches!(covering(&mounts, &cwd.real), Some(Mount::Tmpfs(dir)) if *dir == cwd.real);
     if !cwd_ok {
-        return Err(SandboxError::CwdHidden(cwd));
+        return Err(SandboxError::CwdHidden(cwd.real));
     }
+    // A working directory in a private tmpfs (the hidden home itself) is not a host
+    // folder, so there is no identity to check.
+    if shows_host {
+        checks.push(VERIFY_CWD, cwd.id, None);
+    }
+    pins.push(cwd.file);
 
     let mut args: Vec<OsString> = namespace_args(isolated)
         .into_iter()
@@ -279,29 +483,42 @@ pub(super) fn arguments(spec: &Spec<'_>) -> Result<Vec<OsString>, SandboxError> 
         args.push(dir.into_os_string());
     }
     args.push("--chdir".into());
-    args.push(cwd.into_os_string());
+    args.push(cwd.real.into_os_string());
     args.push(init_inside.into_os_string());
     args.push(BRIDGE_ARG.into());
+    args.extend(checks.0);
     for spec in listen {
         args.push("--listen".into());
         args.push(spec);
     }
     args.push("--".into());
-    Ok(args)
+    Ok(Planned { args, pins })
+}
+
+/// The arguments of [`plan`] only.
+#[cfg(test)]
+pub(super) fn arguments(spec: &Spec<'_>) -> Result<Vec<OsString>, SandboxError> {
+    plan(spec).map(|planned| planned.args)
 }
 
 /// The resolved hidden roots that exist. `/tmp` must exist: the sandbox keeps its
-/// own files there.
+/// own files there. A root that cannot be resolved for another reason than "not
+/// there" stops the sandbox: it would stay visible.
 fn hidden_roots() -> Result<Vec<PathBuf>, SandboxError> {
     let mut roots: Vec<PathBuf> = Vec::new();
     for root in HIDDEN_ROOTS {
-        let Ok(real) = fs::canonicalize(root) else {
-            if root == "/tmp" {
+        let real = match fs::canonicalize(root) {
+            Ok(real) => real,
+            Err(err) if io_not_there(&err) && root != "/tmp" => continue,
+            Err(err) if io_not_there(&err) => {
                 return Err(SandboxError::Missing(PathBuf::from(root)));
             }
-            continue;
+            Err(err) => return Err(cannot_check(Path::new(root), &err)),
         };
-        if !real.is_dir() || real == Path::new("/") || roots.contains(&real) {
+        let is_dir = fs::metadata(&real)
+            .map_err(|err| cannot_check(&real, &err))?
+            .is_dir();
+        if !is_dir || real == Path::new("/") || roots.contains(&real) {
             continue;
         }
         roots.push(real);
@@ -310,24 +527,31 @@ fn hidden_roots() -> Result<Vec<PathBuf>, SandboxError> {
 }
 
 /// What programs need from the hidden `/run`: the NixOS system profile (its
-/// programs), and with the host network the DNS file of `/etc/resolv.conf`.
-fn give_back_from_run(mounts: &mut Vec<Mount>, isolated: bool) {
+/// programs), and with the host network the DNS file of `/etc/resolv.conf`, pinned.
+fn give_back_from_run(
+    mounts: &mut Vec<Mount>,
+    isolated: bool,
+) -> Result<Option<Pinned>, SandboxError> {
     for name in ["current-system", "booted-system"] {
         let link = Path::new("/run").join(name);
         if let Ok(target) = fs::read_link(&link) {
             mounts.push(Mount::Symlink { target, link });
         }
     }
-    if !isolated
-        && let Ok(target) = fs::canonicalize("/etc/resolv.conf")
-        && target.starts_with("/run")
-        && target.is_file()
-    {
-        mounts.push(Mount::Bind {
-            path: target,
-            writable: false,
-        });
+    if isolated {
+        return Ok(None);
     }
+    let Some(resolv) = pin_if_there(Path::new("/etc/resolv.conf"))? else {
+        return Ok(None);
+    };
+    if !resolv.real.starts_with("/run") || !resolv.meta.is_file() {
+        return Ok(None);
+    }
+    mounts.push(Mount::Bind {
+        path: resolv.real.clone(),
+        writable: false,
+    });
+    Ok(Some(resolv))
 }
 
 fn absolute(path: &Path) -> Result<(), SandboxError> {
@@ -338,10 +562,11 @@ fn absolute(path: &Path) -> Result<(), SandboxError> {
     }
 }
 
-/// The resolved path. It must exist.
-fn existing(path: &Path) -> Result<PathBuf, SandboxError> {
-    absolute(path)?;
-    fs::canonicalize(path).map_err(|_| SandboxError::Missing(path.to_owned()))
+/// The home folder: its resolved path for a private tmpfs
+/// ([`HomePolicy::Hidden`]), pinned for a read-only bind ([`HomePolicy::ReadOnly`]).
+enum HomeDir {
+    Private(PathBuf),
+    Shown(Pinned),
 }
 
 /// The home folder, resolved. `None` when it does not exist. A home that holds a
@@ -351,10 +576,25 @@ fn home(
     dir: &Path,
     policy: HomePolicy,
     hidden: &[PathBuf],
-) -> Result<Option<PathBuf>, SandboxError> {
+) -> Result<Option<HomeDir>, SandboxError> {
     absolute(dir)?;
-    let Ok(real) = fs::canonicalize(dir) else {
-        return Ok(None);
+    // A private home is only a mount point in the hidden `/home` tmpfs: its path is
+    // enough. A read-only home shows the host folder, so it is pinned.
+    let found = match policy {
+        HomePolicy::Hidden => match fs::canonicalize(dir) {
+            Ok(real) => HomeDir::Private(real),
+            Err(err) if io_not_there(&err) => return Ok(None),
+            // A home that may exist and is not hidden would stay visible.
+            Err(err) => return Err(cannot_check(dir, &err)),
+        },
+        HomePolicy::ReadOnly => match pin_if_there(dir)? {
+            Some(pinned) => HomeDir::Shown(pinned),
+            None => return Ok(None),
+        },
+    };
+    let real = match &found {
+        HomeDir::Private(real) => real.clone(),
+        HomeDir::Shown(pinned) => pinned.real.clone(),
     };
     let holds = |root: &PathBuf| match policy {
         HomePolicy::Hidden => root.starts_with(&real) && *root != real,
@@ -368,73 +608,73 @@ fn home(
             return Err(SandboxError::NeverAllowed(real));
         }
     }
-    Ok(Some(real))
+    Ok(Some(found))
 }
 
-/// The resolved allowed paths. Each must exist, must not hold a hidden root, and
+/// The pinned allowed paths. Each must exist, must not hold a hidden root, and
 /// must not be in `/proc`, `/dev`, or [`INTERNAL_DIR`].
-fn allowed(paths: &[PathBuf], hidden: &[PathBuf]) -> Result<Vec<PathBuf>, SandboxError> {
-    let mut out: Vec<PathBuf> = Vec::new();
+fn allowed(paths: &[PathBuf], hidden: &[PathBuf]) -> Result<Vec<Pinned>, SandboxError> {
+    let mut out: Vec<Pinned> = Vec::new();
     for path in paths {
-        let real = existing(path)?;
-        if real == Path::new("/") || hidden.iter().any(|root| root.starts_with(&real)) {
-            return Err(SandboxError::AboveHidden(real));
+        let pinned = pin(path)?;
+        let real = &pinned.real;
+        if real == Path::new("/") || hidden.iter().any(|root| root.starts_with(real)) {
+            return Err(SandboxError::AboveHidden(pinned.real));
         }
         if NEVER_ALLOWED.iter().any(|never| real.starts_with(never))
             || real.starts_with(INTERNAL_DIR)
         {
-            return Err(SandboxError::NeverAllowed(real));
+            return Err(SandboxError::NeverAllowed(pinned.real));
         }
-        if !out.contains(&real) {
-            out.push(real);
+        if !out.iter().any(|seen| seen.real == pinned.real) {
+            out.push(pinned);
         }
     }
     Ok(out)
 }
 
-/// A socket that the sandbox may use, resolved.
-fn socket(path: &Path) -> Result<PathBuf, SandboxError> {
-    let real = existing(path)?;
-    let is_socket = fs::metadata(&real).is_ok_and(|meta| meta.file_type().is_socket());
-    if !is_socket {
-        return Err(SandboxError::NotASocket(real));
+/// A socket that the sandbox may use, pinned.
+fn socket(path: &Path) -> Result<Pinned, SandboxError> {
+    let pinned = pin(path)?;
+    if !pinned.meta.file_type().is_socket() {
+        return Err(SandboxError::NotASocket(pinned.real));
     }
+    let real = &pinned.real;
     if NEVER_ALLOWED.iter().any(|never| real.starts_with(never)) || real.starts_with(INTERNAL_DIR) {
-        return Err(SandboxError::NeverAllowed(real));
+        return Err(SandboxError::NeverAllowed(pinned.real));
     }
-    Ok(real)
+    Ok(pinned)
 }
 
-/// The resolved denied paths that exist, with [`SYSTEM_SOCKETS`], ancestors first.
-/// A path that cannot be resolved does not exist for the sandbox either.
-fn denied(paths: &[PathBuf]) -> Result<Vec<PathBuf>, SandboxError> {
-    let mut out: Vec<PathBuf> = Vec::new();
+/// The pinned denied paths that exist, with [`SYSTEM_SOCKETS`], ancestors first.
+/// A path that is not there (`ENOENT`, `ENOTDIR`) is skipped; a path that cannot be
+/// checked for another reason stops the sandbox ([`pin`]).
+fn denied(paths: &[PathBuf]) -> Result<Vec<Pinned>, SandboxError> {
+    let mut out: Vec<Pinned> = Vec::new();
     for path in paths {
         absolute(path)?;
     }
     let system = SYSTEM_SOCKETS.iter().map(PathBuf::from);
     for path in paths.iter().cloned().chain(system) {
-        if let Ok(real) = fs::canonicalize(&path)
-            && real != Path::new("/")
-            && !out.contains(&real)
+        if let Some(pinned) = pin_if_there(&path)?
+            && pinned.real != Path::new("/")
+            && !out.iter().any(|seen| seen.real == pinned.real)
         {
-            out.push(real);
+            out.push(pinned);
         }
     }
-    out.sort_by_key(|path| depth(path));
+    out.sort_by_key(|pinned| depth(&pinned.real));
     Ok(out)
 }
 
-fn checked_bridges(bridges: &[Bridge]) -> Result<Vec<Bridge>, SandboxError> {
-    let mut out: Vec<Bridge> = Vec::new();
+/// The bridges with their pinned sockets.
+fn checked_bridges(bridges: &[Bridge]) -> Result<Vec<(u16, Pinned)>, SandboxError> {
+    let mut out: Vec<(u16, Pinned)> = Vec::new();
     for bridge in bridges {
-        if bridge.inside == 0 || out.iter().any(|seen| seen.inside == bridge.inside) {
+        if bridge.inside == 0 || out.iter().any(|(seen, _)| *seen == bridge.inside) {
             return Err(SandboxError::BadPort(bridge.inside));
         }
-        out.push(Bridge {
-            inside: bridge.inside,
-            outside: socket(&bridge.outside)?,
-        });
+        out.push((bridge.inside, socket(&bridge.outside)?));
     }
     Ok(out)
 }
@@ -529,9 +769,14 @@ mod tests {
         assert!(find(&args, &["--proc", "/proc"]).is_some());
         assert!(find(&args, &["--tmpfs", "/tmp"]).is_some());
         assert!(find(&args, &["--tmpfs", "/run"]).is_some());
-        // The init program and its marker end the arguments, then `--`.
-        let tail = &args[args.len() - 3..];
-        assert_eq!(tail, &["/tmp/.apassy-sandbox/init", BRIDGE_ARG, "--"]);
+        // The init program and its marker, its checks, then `--` ends the arguments.
+        let init = find(&args, &["/tmp/.apassy-sandbox/init", BRIDGE_ARG]).expect("init");
+        assert!(
+            args[init + 2..args.len() - 1]
+                .iter()
+                .all(|arg| !arg.starts_with("--") || arg.starts_with("--verify-"))
+        );
+        assert_eq!(args.last().map(String::as_str), Some("--"));
 
         let host = NetPlan::Host;
         let args = strings(
@@ -913,6 +1158,242 @@ mod tests {
             ))
             .expect("visible working directory");
         }
+    }
+
+    fn identity(path: &Path) -> String {
+        Identity::of(&fs::metadata(path).expect("stat")).to_string()
+    }
+
+    /// SECURITY (bind sources): each host object of the plan has a check for the
+    /// init program, with the identity of the object that was checked, between the
+    /// init marker and the bridges.
+    #[test]
+    fn each_host_object_of_the_plan_gets_a_check_for_the_init_program() {
+        let dir = TestDir::new("bwrap-checks");
+        let home = dir.mkdir("home");
+        let project = dir.mkdir("home/project");
+        let docs = dir.mkdir("docs");
+        let ssh = dir.mkdir("home/.ssh");
+        let token = dir.file("home/token.txt", "x");
+        let socket_path = dir.path().join("b.sock");
+        let _listener = UnixListener::bind(&socket_path).expect("socket");
+        let lists = [
+            vec![ssh.clone(), token.clone()],
+            vec![docs.clone()],
+            vec![project.clone()],
+            vec![socket_path.clone()],
+        ];
+        let net = NetPlan::Bridged(vec![Bridge {
+            inside: 8443,
+            outside: socket_path.clone(),
+        }]);
+        let planned = plan(&spec(
+            Path::new("/bin/sh"),
+            &net,
+            &project,
+            Some((&home, HomePolicy::ReadOnly)),
+            &lists,
+        ))
+        .expect("plan");
+        let args = strings(&planned.args);
+        let marker = find(&args, &["/tmp/.apassy-sandbox/init", BRIDGE_ARG]).expect("init");
+        let listen = find(&args, &["--listen"]).expect("listen");
+        let at = |seq: &[&str]| {
+            let found = find(&args, seq).unwrap_or_else(|| panic!("missing {seq:?} in {args:?}"));
+            assert!(
+                marker < found && found < listen,
+                "{seq:?} is not an init check"
+            );
+        };
+        for path in [&home, &project, &docs, &socket_path] {
+            at(&[VERIFY_MOUNT, &identity(path), &canonical(path)]);
+        }
+        at(&[
+            VERIFY_MOUNT,
+            &identity(&socket_path),
+            "/tmp/.apassy-sandbox/bridge-0.sock",
+        ]);
+        for path in [&ssh, &token] {
+            at(&[VERIFY_HIDDEN, &identity(path), &canonical(path)]);
+        }
+        at(&[VERIFY_CWD, &identity(&project)]);
+        at(&[VERIFY_EXE, &identity(Path::new("/bin/sh"))]);
+        // The plan holds a descriptor for each object it checks.
+        assert!(planned.pins.len() >= 9, "{}", planned.pins.len());
+    }
+
+    /// SECURITY (bind sources): the checks use the object that the descriptor
+    /// holds, and a later swap of the path is another identity.
+    #[test]
+    fn a_pin_names_the_object_that_it_holds() {
+        let dir = TestDir::new("bwrap-pin");
+        let target = dir.mkdir("real");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let pinned = pin(&link).expect("pin");
+        assert_eq!(pinned.real, fs::canonicalize(&target).expect("canonical"));
+        assert_eq!(pinned.id.to_string(), identity(&target));
+        assert!(pinned.meta.is_dir());
+
+        let other = dir.mkdir("other");
+        fs::remove_file(&link).expect("unlink");
+        std::os::unix::fs::symlink(&other, &link).expect("swap");
+        assert_ne!(pinned.id.to_string(), identity(&link));
+
+        assert!(matches!(
+            pin(Path::new("relative")),
+            Err(SandboxError::NotAbsolute(_))
+        ));
+        assert!(matches!(
+            pin(&dir.path().join("missing")),
+            Err(SandboxError::Missing(_))
+        ));
+    }
+
+    /// Sets the test hook of [`pin`] for one path and clears it when dropped, also
+    /// when the test fails.
+    struct Inject;
+
+    impl Inject {
+        fn at(path: &Path, step: Step, err: Errno) -> Inject {
+            INJECTED.with(|hook| *hook.borrow_mut() = Some((path.to_owned(), step, err)));
+            Inject
+        }
+    }
+
+    impl Drop for Inject {
+        fn drop(&mut self) {
+            INJECTED.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+
+    /// SECURITY: only "not there" (`ENOENT`, `ENOTDIR`) is a missing path. A denied
+    /// path that may exist and cannot be checked (a symlink loop, a name too long,
+    /// no permission) stops the plan: before, it was skipped and got no mask.
+    #[test]
+    fn a_denied_path_that_cannot_be_checked_stops_the_plan() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = TestDir::new("bwrap-unreachable");
+        let project = dir.mkdir("project");
+        let file = dir.file("file", "x");
+        let net = NetPlan::Host;
+        let plan_with = |deny: &Path| {
+            let lists = [vec![deny.to_owned()], vec![], vec![project.clone()], vec![]];
+            plan(&spec(Path::new("/bin/sh"), &net, &project, None, &lists)).map(|p| p.args)
+        };
+        // Not there: no mask needed, the plan goes on.
+        for missing in [dir.path().join("missing"), file.join("child")] {
+            assert!(
+                matches!(pin(&missing), Err(SandboxError::Missing(_))),
+                "{}",
+                missing.display()
+            );
+            plan_with(&missing).expect("a path that is not there needs no mask");
+        }
+        // A symlink loop (ELOOP) and a name longer than NAME_MAX (ENAMETOOLONG).
+        let a = dir.path().join("loop-a");
+        let b = dir.path().join("loop-b");
+        symlink(&b, &a).expect("symlink");
+        symlink(&a, &b).expect("symlink");
+        let long = dir.path().join("x".repeat(300));
+        for (path, what) in [(&a, "ELOOP"), (&long, "ENAMETOOLONG")] {
+            let err = pin(path).err().expect(what);
+            assert!(
+                matches!(&err, SandboxError::Unreachable { path: at, .. } if at == path),
+                "{what}: {err:?}"
+            );
+            let err = plan_with(path).expect_err(what);
+            assert!(
+                matches!(err, SandboxError::Unreachable { .. }),
+                "{what}: {err:?}"
+            );
+        }
+        // No permission (EACCES): a folder of the user that it may open again.
+        // Root passes every permission check, so the case needs another user.
+        if !rustix::process::geteuid().is_root() {
+            let locked = dir.mkdir("project/locked");
+            let secret = dir.file("project/locked/secret", "x");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock");
+            let result = plan_with(&secret);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock");
+            let err = result.expect_err("EACCES");
+            assert!(
+                matches!(err, SandboxError::Unreachable { .. }),
+                "EACCES: {err:?}"
+            );
+        }
+    }
+
+    /// SECURITY: every failure of a pin of a denied path but "not there" stops the
+    /// plan, at each step: the open (`EMFILE`, `ENFILE`, `ENOMEM`, `EACCES`,
+    /// `ELOOP`), the `fstat`, and the name of the descriptor, where even `ENOENT`
+    /// is not "not there" (the object is open). The test hook makes the errors that
+    /// a test cannot make safely, such as a full descriptor table.
+    #[test]
+    fn each_failure_of_a_pin_but_not_there_fails_closed() {
+        let dir = TestDir::new("bwrap-injected");
+        let project = dir.mkdir("project");
+        let secret = dir.mkdir("project/.secret");
+        let secret_s = canonical(&secret);
+        let net = NetPlan::Host;
+        let lists = [vec![secret.clone()], vec![], vec![project.clone()], vec![]];
+        let run = || plan(&spec(Path::new("/bin/sh"), &net, &project, None, &lists));
+        // Control: without the hook the denied folder gets its mask.
+        let args = strings(&run().expect("plan").args);
+        assert!(find(&args, &["--tmpfs", &secret_s]).is_some(), "{args:?}");
+
+        for (step, err) in [
+            (Step::Open, Errno::MFILE),
+            (Step::Open, Errno::NFILE),
+            (Step::Open, Errno::NOMEM),
+            (Step::Open, Errno::ACCESS),
+            (Step::Open, Errno::LOOP),
+            (Step::Open, Errno::NAMETOOLONG),
+            (Step::Metadata, Errno::IO),
+            (Step::Metadata, Errno::NOENT),
+            (Step::ReadLink, Errno::NOENT),
+            (Step::ReadLink, Errno::ACCESS),
+        ] {
+            let _hook = Inject::at(&secret, step, err);
+            match run() {
+                Err(SandboxError::Unreachable { path, reason }) => {
+                    assert_eq!(path, secret, "{step:?} {err:?}");
+                    assert!(!reason.is_empty());
+                }
+                Err(other) => panic!("{step:?} {err:?}: {other:?}"),
+                Ok(_) => panic!("{step:?} {err:?}: the plan went on without the mask"),
+            }
+        }
+        // Not there at the open: the path is skipped, with no mask.
+        for err in [Errno::NOENT, Errno::NOTDIR] {
+            let _hook = Inject::at(&secret, Step::Open, err);
+            let args = strings(&run().expect("not there").args);
+            assert!(find(&args, &["--tmpfs", &secret_s]).is_none(), "{err:?}");
+        }
+        // An allowed path that cannot be checked is not reported as missing either.
+        let _hook = Inject::at(&project, Step::Open, Errno::MFILE);
+        assert!(matches!(run(), Err(SandboxError::Unreachable { .. })));
+    }
+
+    /// An allowed symlink into a denied folder is the denied folder: refused.
+    #[test]
+    fn an_allowed_symlink_into_a_denied_folder_is_refused() {
+        let dir = TestDir::new("bwrap-link-in");
+        let data = dir.mkdir("data");
+        let inner = dir.mkdir("data/inner");
+        let link = dir.path().join("project");
+        std::os::unix::fs::symlink(&inner, &link).expect("symlink");
+        let lists = [vec![data.clone()], vec![], vec![link.clone()], vec![]];
+        let net = NetPlan::Host;
+        let err = arguments(&spec(
+            Path::new("/bin/sh"),
+            &net,
+            Path::new("/"),
+            None,
+            &lists,
+        ))
+        .expect_err("a symlink into a denied folder");
+        assert!(matches!(err, SandboxError::InsideDenied { .. }), "{err:?}");
     }
 
     #[test]

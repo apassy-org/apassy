@@ -2,11 +2,15 @@
 //!
 //! The same socket, the same wire and the same peer checks as the desktop window
 //! (`src/desktop/browser.rs`): `browser.sock` in the data directory with mode `0600` in
-//! a `0700` directory ([`crate::owner::socket`]); a passkey, a one-time code or an
-//! agent wait comes only from a peer that [`crate::browser::caller::peer_identity`]
-//! accepts (on Linux: kernel peer credentials of the same user, the root-owned host
-//! executable and its direct browser parent). On Linux every connection must also come
-//! from the same user, by kernel peer credentials, before its request is read further.
+//! a `0700` directory ([`crate::owner::socket`]); every command but `status` and `show`
+//! ([`needs_peer`], the rule of the window) comes only from a peer that
+//! [`PeerCheck::check`] accepts: in the program [`SystemPeers`], that is
+//! [`crate::browser::caller::peer_identity_seen`] (on Linux: kernel peer credentials of
+//! the same user, the root-owned host executable and its direct browser parent). So a
+//! direct client of the socket cannot list logins or suggestions, ask for a fill, a
+//! code or a passkey, write a login, or reach the agent and bypass commands. On Linux
+//! every connection must also come from the same user, by kernel peer credentials,
+//! before its request is read further.
 //!
 //! The difference to the window: there is no owner window to reuse, so every request
 //! that changes or gives out a secret waits for a typed answer and the vault passphrase
@@ -74,7 +78,15 @@ pub(crate) struct HeadlessRequest {
 /// The browser wire on the socket of the service, with the peer check `P`.
 pub(crate) struct HeadlessWire<P>(PhantomData<P>);
 
-/// The commands that need a checked peer, as in the window.
+/// True for every command that needs the checked peer of [`PeerCheck::check`]: all but
+/// `status` and `show`, as `needs_peer` of the window (`src/desktop/browser.rs`). Logins
+/// and suggestions are included, so a direct client cannot list the item IDs that a fill
+/// takes; the agent and bypass commands too, although this service refuses them later.
+pub(crate) fn needs_peer(command: &Command) -> bool {
+    !matches!(command, Command::Status | Command::Show)
+}
+
+/// The commands that end when the peer hangs up, as in the window.
 fn guarded(command: &Command) -> bool {
     matches!(
         command,
@@ -131,7 +143,7 @@ impl<P: PeerCheck> LineWire for HeadlessWire<P> {
 
     fn check_peer(stream: &UnixStream, request: &HeadlessRequest) -> Result<PeerSeen, Response> {
         same_user(stream).map_err(Response::from)?;
-        if guarded(&request.command) {
+        if needs_peer(&request.command) {
             return P::check(stream).map_err(Response::from);
         }
         Ok(PeerSeen::default())
@@ -1156,5 +1168,206 @@ pub(crate) fn complete(
                 Err(err) => refused(card, err.code, err.message),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::owner::socket;
+
+    /// Every request line of the wire, with the commands it parses to: the policy covers
+    /// each command of [`Command`].
+    fn lines() -> Vec<(&'static str, String)> {
+        let get = webauthn_client("webauthn.get");
+        let create = webauthn_client("webauthn.create");
+        let instance = "0123456789abcdef0123456789abcdef";
+        let rid = "3b241101-e2bb-4255-8caf-4136c566a962";
+        vec![
+            ("status", r#"{"v":1,"cmd":"status"}"#.to_owned()),
+            ("show", r#"{"v":1,"cmd":"show"}"#.to_owned()),
+            ("logins", r#"{"v":1,"cmd":"logins","url":"https://example.com/login"}"#.to_owned()),
+            (
+                "suggestions",
+                r#"{"v":1,"cmd":"suggestions","url":"https://example.com/login","username":"a"}"#
+                    .to_owned(),
+            ),
+            ("fill", r#"{"v":1,"cmd":"fill","url":"https://example.com/login","item":1}"#.to_owned()),
+            (
+                "save",
+                r#"{"v":1,"cmd":"save","url":"https://example.com/login","title":"Synthetic","username":"a","password":"raw-client-canary-0123"}"#
+                    .to_owned(),
+            ),
+            (
+                "update",
+                r#"{"v":1,"cmd":"update","url":"https://example.com/login","item":1,"username":"a","password":"raw-client-canary-0123"}"#
+                    .to_owned(),
+            ),
+            (
+                "create",
+                r#"{"v":1,"cmd":"create","url":"https://example.com/login","title":"Synthetic","username":"a"}"#
+                    .to_owned(),
+            ),
+            (
+                "fill_code",
+                r#"{"v":1,"cmd":"fill_code","url":"https://example.com/2fa","item":1}"#.to_owned(),
+            ),
+            ("passkey_get", format!(
+                r#"{{"v":1,"cmd":"passkey_get","rid":"{rid}","origin":"https://example.com","rp_id":"example.com","client_data_json":"{get}","allowed":[]}}"#
+            )),
+            ("passkey_create", format!(
+                r#"{{"v":1,"cmd":"passkey_create","rid":"{rid}","origin":"https://example.com","rp_id":"example.com","client_data_json":"{create}","user_handle":"AQIDBA==","user_name":"owner@example.com","user_display_name":"Owner","algorithms":[-7],"excluded":[],"title":"Synthetic RP"}}"#
+            )),
+            ("agent_wait", format!(r#"{{"v":1,"cmd":"agent_wait","instance":"{instance}"}}"#)),
+            ("agent_poll", format!(
+                r#"{{"v":1,"cmd":"agent_poll","instance":"{instance}","url":"https://example.com/login"}}"#
+            )),
+            ("agent_blocked", format!(
+                r#"{{"v":1,"cmd":"agent_blocked","instance":"{instance}","url":"https://example.com/login"}}"#
+            )),
+            ("bypass_status", r#"{"v":1,"cmd":"bypass_status"}"#.to_owned()),
+            ("bypass_request", format!(
+                r#"{{"v":1,"cmd":"bypass_request","scope":"once","bypass_nonce":"{rid}","host_connection":"123-456"}}"#
+            )),
+            ("bypass_end", r#"{"v":1,"cmd":"bypass_end"}"#.to_owned()),
+        ]
+    }
+
+    /// Client data of the extension (standard base64 of the JSON), with a base64url
+    /// challenge of 32 bytes.
+    fn webauthn_client(kind: &str) -> String {
+        let json = format!(
+            r#"{{"type":"{kind}","challenge":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","origin":"https://example.com","crossOrigin":false}}"#
+        );
+        webauthn::encode_bytes(json.as_bytes())
+    }
+
+    /// The parsed command of each line, so that a line that no longer parses fails here
+    /// and not as a false pass of the policy below.
+    fn command(line: &str) -> Option<Command> {
+        <HeadlessWire<RefusePeers> as LineWire>::parse(line.as_bytes())
+            .ok()
+            .map(|request| request.command)
+    }
+
+    #[test]
+    fn only_status_and_show_skip_the_checked_peer() {
+        for (name, line) in lines() {
+            let command = command(&line).unwrap_or_else(|| panic!("{name} does not parse: {line}"));
+            assert_eq!(
+                needs_peer(&command),
+                !matches!(name, "status" | "show"),
+                "{name}"
+            );
+            #[cfg(feature = "desktop")]
+            assert_eq!(
+                needs_peer(&command),
+                crate::desktop::browser::needs_peer(&command),
+                "{name}: the window and the service differ"
+            );
+        }
+    }
+
+    static REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+    /// A peer check that refuses and counts.
+    struct RefusePeers;
+
+    impl PeerCheck for RefusePeers {
+        fn check(_stream: &UnixStream) -> Result<PeerSeen, WireError> {
+            REFUSED.fetch_add(1, Ordering::SeqCst);
+            Err(WireError::new("unsupported", "refused by the test"))
+        }
+    }
+
+    /// One line from a raw client of the socket, and the answer line.
+    fn ask(socket: &std::path::Path, line: &str) -> serde_json::Value {
+        let mut stream = UnixStream::connect(socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(line.as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        let mut answer = Vec::new();
+        BufReader::new(stream)
+            .read_until(b'\n', &mut answer)
+            .unwrap();
+        serde_json::from_slice(&answer).unwrap()
+    }
+
+    /// A raw client of `browser.sock` (any program of this user, no browser host) gets
+    /// `unsupported` from the socket thread for every command but `status` and `show`,
+    /// and the service never sees those requests; `status` and `show` reach it.
+    #[test]
+    fn a_raw_client_gets_only_status_and_show_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s").join("browser.sock");
+        let (handle, inbox) =
+            socket::start_line::<HeadlessWire<RefusePeers>>(&path, || {}).unwrap();
+        for (name, line) in lines() {
+            let command = command(&line).unwrap_or_else(|| panic!("{name} does not parse"));
+            if !needs_peer(&command) {
+                continue;
+            }
+            let before = REFUSED.load(Ordering::SeqCst);
+            let answer = ask(&path, &line);
+            assert_eq!(answer["ok"], false, "{name}: {answer}");
+            assert_eq!(answer["code"], "unsupported", "{name}: {answer}");
+            assert!(
+                !answer.to_string().contains("raw-client-canary"),
+                "{name}: {answer}"
+            );
+            assert!(
+                REFUSED.load(Ordering::SeqCst) > before,
+                "{name}: no peer check"
+            );
+            assert!(inbox.try_recv().is_err(), "{name} reached the service");
+        }
+        for line in [r#"{"v":1,"cmd":"status"}"#, r#"{"v":1,"cmd":"show"}"#] {
+            let before = REFUSED.load(Ordering::SeqCst);
+            let mut stream = UnixStream::connect(&path).unwrap();
+            stream.write_all(line.as_bytes()).unwrap();
+            stream.write_all(b"\n").unwrap();
+            let envelope = inbox
+                .recv_timeout(Duration::from_secs(10))
+                .expect("status and show reach the service");
+            assert!(matches!(
+                envelope.request.command,
+                Command::Status | Command::Show
+            ));
+            assert_eq!(REFUSED.load(Ordering::SeqCst), before, "{line}");
+            let _ = envelope.reply.send(Response::ok("synthetic", Data::None));
+            let mut answer = Vec::new();
+            BufReader::new(stream)
+                .read_until(b'\n', &mut answer)
+                .unwrap();
+            assert!(answer.starts_with(b"{\"ok\":true"), "{line}");
+        }
+        drop(handle);
+    }
+
+    /// The same with the checks of the platform: this test program is not the browser
+    /// host that a known browser started, so every command but `status` and `show` is
+    /// refused before the service sees it.
+    #[test]
+    fn a_raw_client_is_refused_by_the_platform_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s").join("browser.sock");
+        let (handle, inbox) =
+            socket::start_line::<HeadlessWire<SystemPeers>>(&path, || {}).unwrap();
+        for (name, line) in lines() {
+            let command = command(&line).unwrap_or_else(|| panic!("{name} does not parse"));
+            if !needs_peer(&command) {
+                continue;
+            }
+            let answer = ask(&path, &line);
+            assert_eq!(answer["code"], "unsupported", "{name}: {answer}");
+            assert!(inbox.try_recv().is_err(), "{name} reached the service");
+        }
+        drop(handle);
     }
 }

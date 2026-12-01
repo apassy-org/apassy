@@ -914,11 +914,33 @@ fn the_host_refuses_a_passkey_request_from_an_unverified_caller() {
 
 // ------------------------------------------------------------------ cancellation
 
+/// The real host program of this debug build with the fake app of a test on `socket`:
+/// the socket override and, with `hook`, the explicit fixture hook. A release build
+/// reads neither, so these tests run in debug builds only.
+fn fixture_host(socket: &Path, hook: bool) -> std::process::Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_apassy-browser-host"));
+    command
+        .arg(EXTENSION_ORIGIN)
+        .env(wire::SOCKET_ENV, socket)
+        .env_remove(relay::FIXTURE_APP_ENV)
+        .env_remove(caller::GUARD_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if hook {
+        command.env(relay::FIXTURE_APP_ENV, "1");
+    }
+    command.spawn().unwrap()
+}
+
 /// The browser closes the native port while the app shows the owner dialog. The host
 /// shuts the connection down at once: the app sees the hang-up in well under the 230 s
 /// of an unanswered request, and the host answers nothing.
 #[test]
 fn the_end_of_the_input_reaches_the_app_without_waiting() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
     let dir = TempDir::new("eof");
     let socket = dir.path().join("b.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -939,23 +961,16 @@ fn the_end_of_the_input_reaches_the_app_without_waiting() {
         let hang_up = matches!(stream.read(&mut byte), Ok(0));
         (hang_up, started.elapsed())
     });
-    let (mut browser, host_input) = UnixStream::pair().unwrap();
-    // Metadata uses the same host exchange/watch without bypassing signed
-    // caller checks for secret commands in this unsigned test process.
+    // A login list needs no caller check, but the app check of every request: the
+    // fake app passes it only through the fixture hook of this debug host.
+    let started = Instant::now();
+    let mut host = fixture_host(&socket, true);
+    let mut browser = host.stdin.take().unwrap();
     write_frame(
         &mut browser,
         br#"{"v":1,"cmd":"logins","url":"https://example.com/"}"#,
     )
     .unwrap();
-    let host = {
-        let socket = socket.clone();
-        thread::spawn(move || {
-            let mut out = Vec::new();
-            let started = Instant::now();
-            let status = relay::serve(args(), host_input, &mut out, &socket);
-            (status, out, started.elapsed())
-        })
-    };
     let line = line_seen.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(line.starts_with(br#"{"v":1,"cmd":"logins""#));
     thread::sleep(Duration::from_millis(200));
@@ -963,15 +978,20 @@ fn the_end_of_the_input_reaches_the_app_without_waiting() {
     let (hang_up, waited) = app.join().unwrap();
     assert!(hang_up, "the app did not see the hang-up");
     assert!(waited < Duration::from_secs(5), "the app waited {waited:?}");
-    let (status, out, ran) = host.join().unwrap();
-    assert_eq!(status, 0);
+    let mut out = Vec::new();
+    host.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    assert!(host.wait().unwrap().success());
     assert!(out.is_empty(), "an answer for a closed port");
+    let ran = started.elapsed();
     assert!(ran < Duration::from_secs(10), "the host ran {ran:?}");
 }
 
 /// Without a cancellation the host still answers in order.
 #[test]
 fn serve_answers_each_message_in_order() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
     let dir = TempDir::new("order");
     let socket = dir.path().join("b.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -988,12 +1008,9 @@ fn serve_answers_each_message_in_order() {
             stream.write_all(answer.as_bytes()).unwrap();
         }
     });
-    let (mut browser, host_input) = UnixStream::pair().unwrap();
-    let (host_output, mut answers) = UnixStream::pair().unwrap();
-    let host = {
-        let socket = socket.clone();
-        thread::spawn(move || relay::serve(args(), host_input, host_output, &socket))
-    };
+    let mut host = fixture_host(&socket, true);
+    let mut browser = host.stdin.take().unwrap();
+    let mut answers = host.stdout.take().unwrap();
     write_frame(&mut browser, br#"{"v":1,"cmd":"status"}"#).unwrap();
     write_frame(&mut browser, br#"{"v":1,"cmd":"show"}"#).unwrap();
     for index in ["0", "1"] {
@@ -1003,7 +1020,55 @@ fn serve_answers_each_message_in_order() {
     }
     app.join().unwrap();
     drop(browser);
-    assert_eq!(host.join().unwrap(), 0);
+    assert!(host.wait().unwrap().success());
+}
+
+/// Without the explicit fixture hook, or with the hook on a socket in an open folder,
+/// the debug host sends no byte of any request to a fake app of the same user, also
+/// with the socket override: the app check is the program check.
+#[test]
+fn the_debug_host_sends_nothing_to_a_fake_app_without_the_fixture_hook() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("nohook");
+    let open = dir.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (socket, hook) in [
+        (dir.path().join("b.sock"), false),
+        (open.join("b.sock"), true),
+    ] {
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut host = fixture_host(&socket, hook);
+        let mut browser = host.stdin.take().unwrap();
+        let mut answers = host.stdout.take().unwrap();
+        for packet in [
+            &br#"{"v":1,"cmd":"status"}"#[..],
+            br#"{"v":1,"cmd":"logins","url":"https://example.com/"}"#,
+            br#"{"v":1,"cmd":"suggestions","url":"https://example.com/","username":"synthetic"}"#,
+            br#"{"v":1,"cmd":"save","url":"https://example.com/","title":"Synthetic","username":"synthetic","password":"nohook-canary-0123456789"}"#,
+        ] {
+            write_frame(&mut browser, packet).unwrap();
+            let answer = read_frame(&mut answers).unwrap().unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+            assert_eq!(answer["code"], "unsupported", "{hook} {answer}");
+        }
+        drop(browser);
+        assert!(host.wait().unwrap().success());
+        // Each connection that reached the backlog was shut down without a byte.
+        listener.set_nonblocking(true).unwrap();
+        while let Ok((mut stream, _)) = listener.accept() {
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut seen = Vec::new();
+            let _ = stream.read_to_end(&mut seen);
+            assert!(seen.is_empty(), "the fake app got {seen:?}");
+        }
+    }
 }
 
 // ------------------------------------------------------------------ the Swift guard
@@ -1216,6 +1281,14 @@ fn the_swift_guard_refuses_a_wrong_parent_and_an_unsigned_self() {
         run_guard(guard, "socket-peer", Stdio::null()),
         (1, Vec::new())
     );
+    // The host's check of the app: the parent is not the host and the guard has no team.
+    let (one, _two) = UnixStream::pair().unwrap();
+    let server = Stdio::from(std::os::fd::OwnedFd::from(one));
+    assert_eq!(run_guard(guard, "socket-server", server), (1, Vec::new()));
+    assert_eq!(
+        run_guard(guard, "socket-server", Stdio::null()),
+        (1, Vec::new())
+    );
     assert_ne!(run_guard(guard, "anything", Stdio::null()).0, 0);
     // An ad hoc signature with the identifier of the guard, in the place of the guard
     // in a bundle, has no team, so it refuses too.
@@ -1241,6 +1314,148 @@ fn the_swift_guard_refuses_a_wrong_parent_and_an_unsigned_self() {
         run_guard(&copy, "browser-parent", Stdio::null()),
         (1, Vec::new())
     );
+    let (one, _two) = UnixStream::pair().unwrap();
+    let server = Stdio::from(std::os::fd::OwnedFd::from(one));
+    assert_eq!(run_guard(&copy, "socket-server", server), (1, Vec::new()));
+}
+
+/// A listener on `socket` in another process: `program`, a copy of nc, with `-lU`.
+/// It accepts one connection and keeps it while its input stays open.
+fn nc_listener(program: &Path, socket: &Path) -> std::process::Child {
+    let child = Command::new(program)
+        .arg("-lU")
+        .arg(socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "nc did not listen on {socket:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    child
+}
+
+/// The server check of the self-test guard on the peer of `stream`, for "TEAM:APP".
+fn server_verdict(guard: &Path, stream: UnixStream, team_app: &str) -> (i32, String) {
+    let output = Command::new(guard)
+        .args(["selftest-server", team_app])
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(stream)))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+/// The guard's check of the app on the host's connection (mode `socket-server`), run
+/// through its self-test mode against an expected team and app: an app signed by Apple
+/// with another identifier, an ad hoc (no team) program with the identifier of Apassy at
+/// the place of the app, the same in another app, and a socket of the guard's own parent
+/// are all refused. The positive case needs the Apassy Developer ID and is not here.
+#[test]
+fn the_guard_server_check_refuses_every_app_that_is_not_signed_apassy() {
+    if !cfg!(target_os = "macos") || !Path::new("/usr/bin/nc").exists() {
+        return;
+    }
+    let Some(guard) = selftest_guard() else {
+        return;
+    };
+    let dir = TempDir::new("server");
+    let fake = |name: &str| {
+        let macos = dir.path().join(name).join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let program = macos.join("apassy");
+        std::fs::copy("/usr/bin/nc", &program).unwrap();
+        let signed = Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                "com.wydrox.apassy",
+            ])
+            .arg(&program)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(signed.success());
+        program
+    };
+    let app = dir.path().join("Apassy.app");
+    let in_app = fake("Apassy.app");
+    let elsewhere = fake("Other.app");
+    let team_app = |team: &str| format!("{team}:{}", app.display());
+    for (index, (program, team)) in [
+        (PathBuf::from("/usr/bin/nc"), caller::APASSY_TEAM),
+        (in_app.clone(), caller::APASSY_TEAM),
+        (in_app.clone(), "ABCDE12345"),
+        (elsewhere.clone(), caller::APASSY_TEAM),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let socket = dir.path().join(format!("s{index}.sock"));
+        let mut listener = nc_listener(&program, &socket);
+        let stream = UnixStream::connect(&socket).unwrap();
+        let (status, verdict) = server_verdict(guard, stream, &team_app(team));
+        assert_eq!(status, 1, "{program:?} {team}: {verdict}");
+        assert_eq!(
+            verdict, "refused: the code does not satisfy the requirement\n",
+            "{program:?} {team}"
+        );
+        let _ = listener.kill();
+        let _ = listener.wait();
+    }
+    // A socket of this test program, the parent of the guard: never the app.
+    let socket = dir.path().join("own.sock");
+    let _own = UnixListener::bind(&socket).unwrap();
+    let stream = UnixStream::connect(&socket).unwrap();
+    let (status, verdict) = server_verdict(guard, stream, &team_app(caller::APASSY_TEAM));
+    assert_eq!(status, 1, "{verdict}");
+    assert_eq!(verdict, "refused: the server is not another process\n");
+    // A standard input that is not a socket.
+    let output = Command::new(guard)
+        .args(["selftest-server", &team_app(caller::APASSY_TEAM)])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "refused: standard input is not a socket\n"
+    );
+}
+
+/// The app ended after the connection: the guard cannot name it, and refuses.
+#[test]
+fn the_guard_server_check_refuses_an_app_that_ended() {
+    if !cfg!(target_os = "macos") || !Path::new("/usr/bin/nc").exists() {
+        return;
+    }
+    let Some(guard) = selftest_guard() else {
+        return;
+    };
+    let dir = TempDir::new("ended");
+    let socket = dir.path().join("s.sock");
+    let mut listener = nc_listener(Path::new("/usr/bin/nc"), &socket);
+    let stream = UnixStream::connect(&socket).unwrap();
+    // nc accepts the connection, then ends.
+    thread::sleep(Duration::from_millis(200));
+    listener.kill().unwrap();
+    listener.wait().unwrap();
+    let (status, verdict) = server_verdict(
+        guard,
+        stream,
+        &format!("{}:{}", caller::APASSY_TEAM, dir.path().display()),
+    );
+    assert_eq!(status, 1, "{verdict}");
+    assert!(verdict.starts_with("refused"), "{verdict}");
+    assert!(!verdict.contains("allowed"), "{verdict}");
 }
 
 /// The real host program with the real guard (debug override): a passkey request from
@@ -1317,6 +1532,10 @@ fn check_peer_child() {
     assert!(error.message.contains("cannot verify"), "{}", error.message);
     let error = caller::check_browser_parent().unwrap_err();
     assert!(error.message.contains("cannot verify"), "{}", error.message);
+    for use_ in [caller::ServerUse::Status, caller::ServerUse::Credentials] {
+        let error = caller::check_server(&one, use_).unwrap_err();
+        assert_eq!(error, caller::unverified_server(), "{use_:?}");
+    }
     println!("peer-check: refused by the guard");
 }
 
@@ -1804,6 +2023,10 @@ impl TempDir {
         let path = PathBuf::from("/tmp").join(format!("apk-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
+        // The host checks that the socket of the app is in a folder only this user
+        // can enter, as the app makes it.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         Self(path)
     }
 

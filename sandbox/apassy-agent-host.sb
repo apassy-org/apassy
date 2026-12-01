@@ -221,6 +221,113 @@
 (if (param "APASSY_APP_BUILD")
   (apassy-protect-app (param "APASSY_APP_BUILD")))
 
+;; --- No local execution broker -----------------------------------------
+
+;; A local service that runs a command, mounts a folder, or opens a shell for
+;; any caller that can reach it is a way out of the profile: what it starts is
+;; not confined, so it can read the vault. Remote Login (`ssh localhost` with a
+;; key of the owner), Docker or OrbStack (`docker run -v $HOME:/h`), and a
+;; terminal multiplexer server (`tmux new-window`) are examples. The rules
+;; below deny the routes that Seatbelt can match, with synthetic sockets and
+;; listeners in tests/isolation/product_profile.rs. They come before the broker
+;; socket re-allow, so the Apassy broker socket stays reachable.
+
+;; TCP ports of local brokers: Remote Login (22), the Docker Engine API (2375,
+;; 2376), Screen Sharing (5900), Remote Management (3283), and File Sharing
+;; (445, 548: a share of this Mac mounted again is a path that the file rules
+;; do not name). Measured on 2026-12-01: `tcp4 "localhost:P"` matches
+;; 127.0.0.1, 0.0.0.0, and every address of this Mac (the LAN and Tailscale
+;; addresses too), and `localhost` in IPv6 matches ::1 and the IPv6 addresses
+;; of this Mac, but NOT an IPv4-mapped address (`::ffff:<LAN address>`), so
+;; IPv6 to these ports is denied for every host. Ordinary development keeps
+;; IPv4 to remote hosts (`git` over SSH to a server) and every other port,
+;; also on 127.0.0.1 (dev servers, tests). `tcp4` and `tcp6` are separate rules
+;; on purpose: a `tcp "localhost:22"` rule followed by a `tcp6 "*:22"` rule lost
+;; its IPv4 part in the measurement.
+(define (apassy-deny-local-port port)
+  (deny network-outbound (remote tcp4 (string-append "localhost:" port)))
+  (deny network-outbound (remote tcp6 (string-append "*:" port))))
+(for-each apassy-deny-local-port '("22" "2375" "2376" "5900" "3283" "445" "548"))
+
+;; The folders of the container engines: Docker Desktop, OrbStack, Colima,
+;; Lima, and Rancher Desktop. Each holds the engine sockets and the SSH keys of
+;; its virtual machine, which mounts the home folder of the owner. The profile
+;; denies a connection to a socket there, and a read and a write under the
+;; folder, so the folder cannot be renamed either.
+(define apassy-engine-folders
+  (list
+    #"/Library/Containers/com\.docker\.docker(/|$)"
+    #"/\.docker/run(/|$)"
+    #"/\.orbstack(/|$)"
+    #"/\.colima(/|$)"
+    #"/\.lima(/|$)"
+    #"/\.rd(/|$)"))
+(for-each
+  (lambda (pattern)
+    (deny network-outbound (remote unix-socket (path-regex pattern)))
+    (deny file-read* file-write* (regex pattern)))
+  apassy-engine-folders)
+
+;; The sockets of other local brokers, matched by name. Seatbelt matches the
+;; resolved path of a socket, so a symlink with another name does not help.
+;; Each pattern names the socket or its private folder, and the profile also
+;; denies a write there (a rename, a hard link, a delete), so a process cannot
+;; give the socket a name that no rule matches. Measured on 2026-12-01: `ln`
+;; and `mv` of a matched socket fail, and a hard link made outside the
+;; profile is denied too.
+;; - Docker, Podman, containerd, and BuildKit sockets in other places;
+;; - terminal multiplexers and editors that run a command for a client: tmux,
+;;   GNU screen, Zellij, WezTerm, iTerm2 (its folder also holds its AutoLaunch
+;;   scripts), Emacs, Neovim, and VS Code and its forks (the `code` CLI);
+;; - X11 (XQuartz): a client can type into any window.
+(define apassy-broker-sockets
+  (list
+    #"/docker\.sock$"
+    #"/docker\.raw\.sock$"
+    #"/podman[^/]*\.sock$"
+    #"/containerd\.sock$"
+    #"/buildkitd\.sock$"
+    #"/tmux-[0-9]+(/|$)"
+    #"/\.screen(/|$)"
+    #"/u?screens/S-[^/]+(/|$)"
+    #"/zellij-[0-9]+(/|$)"
+    #"/\.local/share/wezterm(/|$)"
+    #"/Library/Application Support/iTerm2(/|$)"
+    #"/(T|tmp)/emacs[0-9]+(/|$)"
+    #"/(T|tmp)/nvim\.[^/]+(/|$)"
+    #"/vscode-ipc-[^/]*\.sock$"
+    #"/org\.(macosforge\.)?xquartz:[0-9]+$"))
+(for-each
+  (lambda (pattern)
+    (deny network-outbound (remote unix-socket (path-regex pattern)))
+    (deny file-write* (regex pattern)))
+  apassy-broker-sockets)
+
+;; SSH agents. An agent signs with the keys of the owner, so a process that
+;; reaches it can log in to each host that trusts them, also back to this Mac
+;; through a host or a tunnel that the port rules above cannot see. The
+;; launcher removes SSH_AUTH_SOCK; these rules close the known sockets: the
+;; agent of launchd, `ssh-agent`, gpg-agent, 1Password, and Secretive.
+;; `apassy-sandbox --allow-ssh-agent` passes APASSY_ALLOW_SSH_AGENT and keeps
+;; them. A key file that the process can read still works without an agent.
+(define apassy-ssh-agent-sockets
+  (list
+    #"/com\.apple\.launchd\.[^/]+(/|$)"
+    #"^/private/(tmp|var/folders/[^/]+/[^/]+/T)/ssh-[^/]+(/|$)"
+    #"/S\.gpg-agent\.ssh$"
+    #"/2BUA8C4S2C\.com\.1password/t/agent\.sock$"
+    #"/com\.maxgoedjen\.Secretive\.SecretAgent(/|$)"))
+(if (not (param "APASSY_ALLOW_SSH_AGENT"))
+  (begin
+    (for-each
+      (lambda (pattern)
+        (deny network-outbound (remote unix-socket (path-regex pattern)))
+        (deny file-write* (regex pattern)))
+      apassy-ssh-agent-sockets)
+    ;; No rename of the folders of the 1Password agent socket. The other
+    ;; files there stay usable for the `op` command line.
+    (deny file-write* (regex #"/2BUA8C4S2C\.com\.1password(/t)?$"))))
+
 ;; --- Re-allow the broker socket -----------------------------------------
 
 ;; The socket lives inside the denied data directory. A later rule wins in

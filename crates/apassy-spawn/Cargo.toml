@@ -1,0 +1,23 @@
+[package]
+name = "apassy-spawn"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+license = "Apache-2.0"
+description = "Start a macOS helper suspended, so the app can check the running code before it runs"
+
+# The only crate of the workspace with `unsafe`: the system calls of a suspended start
+# and of the checks before the resume (README.md). The crate is empty on other systems.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { version = "=0.2.189", default-features = false }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = "warn"
+undocumented_unsafe_blocks = "deny"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = { version = "=0.2.189", default-features = false }

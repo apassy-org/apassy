@@ -20,6 +20,10 @@ final class PrivacyCover {
     private var phase = AppPhase.active
     private var systemPromptDepth = 0
 
+    /// A prompt of the app is up (its Face ID prompt, the camera permission dialog): the inactive
+    /// moment that it causes keeps the screen and the revealed values (`VaultModel.enterInactive`).
+    var hasSystemPrompt: Bool { systemPromptDepth > 0 }
+
     func setPhase(_ phase: AppPhase) {
         self.phase = phase
         update()

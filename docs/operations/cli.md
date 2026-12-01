@@ -92,7 +92,7 @@ Apassy and the installer do not change shell files. Write the script again after
 
 ```sh
 apassy unlock                 # brings the window to the front; unlock it there
-eval "$(apassy login)"        # confirm with Touch ID or the passphrase in the window
+eval "$(apassy login)"        # confirm with Touch ID or the passphrase in the window (always asked, also inside an open owner window)
 apassy status
 apassy logout                 # or: eval "$(apassy logout)"
 ```

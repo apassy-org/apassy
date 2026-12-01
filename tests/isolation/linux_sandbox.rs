@@ -37,7 +37,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use apassy::isolation::linux::{
-    self as linux, Availability, HomePolicy, HostPaths, HostRelay, NetPlan, Sandbox,
+    self as linux, Availability, HomePolicy, HostPaths, HostRelay, NetPlan, Sandbox, SandboxChild,
 };
 
 const REQUIRE: &str = "APASSY_REQUIRE_BWRAP";
@@ -228,7 +228,8 @@ impl Output {
     }
 }
 
-fn finish(mut child: Child, limit: Duration) -> Output {
+/// `child` keeps the pins of its sandbox until it is dropped here, after the wait.
+fn finish(mut child: SandboxChild, limit: Duration) -> Output {
     let mut out = child.stdout.take().expect("stdout");
     let mut err = child.stderr.take().expect("stderr");
     let stdout = thread::spawn(move || {
@@ -398,6 +399,96 @@ fn run_profile_hides_the_vault_ssh_and_files_outside_the_project() {
     );
     assert!(!out.stdout.contains(CANARY) && !out.stderr.contains(CANARY));
     let _ = fs::remove_file(&host_tmp);
+}
+
+/// SECURITY (bind sources, TOCTOU): the sandbox is checked and built, then the
+/// project path is swapped for a symlink to a folder with a canary, before
+/// bubblewrap mounts it (what another process with write access to the parent can
+/// do). bubblewrap resolves the path again and would mount the canary folder; the
+/// init program sees that the mounted folder is not the pinned project and stops
+/// the sandbox before the program runs. The control: the same sandbox runs before
+/// the swap.
+#[test]
+fn a_bind_source_swapped_after_the_check_never_reaches_the_program() {
+    if !ready("a_bind_source_swapped_after_the_check_never_reaches_the_program") {
+        return;
+    }
+    let layout = layout("swap");
+    let elsewhere = layout
+        .elsewhere_note
+        .parent()
+        .expect("elsewhere folder")
+        .to_owned();
+    let sandbox = run_sandbox(&layout, NetPlan::Bridged(Vec::new()));
+    let script = format!("{READ_SCRIPT}\necho RAN");
+    let note = "readme.txt";
+    let control = sh(&sandbox, &script, &[note]);
+    assert_eq!(control.code, Some(0), "control: {}", control.stderr);
+    control.expect_line("RAN");
+    control.expect_line(&format!("NO_CANARY {note}"));
+
+    let moved = layout.project.with_file_name("project-moved");
+    fs::rename(&layout.project, &moved).expect("move the project");
+    std::os::unix::fs::symlink(&elsewhere, &layout.project).expect("swap in a symlink");
+    // Control: the swapped path now shows the canary on the host.
+    assert!(
+        fs::read_to_string(layout.project.join(note))
+            .expect("control read")
+            .contains(CANARY)
+    );
+    let out = sh(&sandbox, &script, &[note]);
+    assert_eq!(
+        out.code,
+        Some(linux::EXIT_SETUP),
+        "stdout:\n{}\nstderr:\n{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(!out.has("RAN"), "the program ran: {}", out.stdout);
+    assert!(!out.stdout.contains(CANARY) && !out.stderr.contains(CANARY));
+    assert!(
+        out.stderr.contains("changed while the sandbox started"),
+        "{}",
+        out.stderr
+    );
+
+    // With the pinned folder back at its path, the same sandbox runs again: the
+    // check is on the object, not on the path.
+    fs::remove_file(&layout.project).expect("remove the symlink");
+    fs::rename(&moved, &layout.project).expect("restore the project");
+    let again = sh(&sandbox, &script, &[note]);
+    assert_eq!(
+        again.code,
+        Some(0),
+        "the restored project runs again: {}",
+        again.stderr
+    );
+}
+
+/// SECURITY (bind sources, TOCTOU): a caller may drop the `Sandbox` as soon as it
+/// has the command, and the command as soon as bubblewrap has started; the pins
+/// live on in the child, so the run still starts with its checked objects.
+#[test]
+fn the_child_keeps_the_pins_when_the_sandbox_and_the_command_are_gone() {
+    if !ready("the_child_keeps_the_pins_when_the_sandbox_and_the_command_are_gone") {
+        return;
+    }
+    let layout = layout("pins");
+    let sandbox = run_sandbox(&layout, NetPlan::Bridged(Vec::new()));
+    let pins = sandbox.pins().len();
+    let mut command = sandbox.command("sh", ["-c", "echo RAN"]);
+    drop(sandbox);
+    assert_eq!(command.pins().len(), pins);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = command.spawn().expect("start bubblewrap");
+    drop(command);
+    assert_eq!(child.pins().len(), pins);
+    let out = finish(child, LIMIT);
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    out.expect_line("RAN");
 }
 
 /// With the real home read-only (the agent-host plan), the deny list still hides
@@ -906,4 +997,446 @@ fn the_probe_reports_the_network_rule_of_this_computer() {
     let inner = scratch.0.clone();
     drop(scratch);
     assert!(!inner.exists());
+}
+
+// SECURITY (system calls): the seccomp filter of the init program
+// (src/isolation/linux/seccomp.rs). A network namespace does not hold AF_VSOCK, so
+// in a virtual machine a sandboxed process could reach the hypervisor or the host
+// (CID 2) past the bridge; io_uring makes sockets without `socket`.
+
+/// Prints one `NAME VALUE` line per probe. VALUE is the errno of the call, 0 when it
+/// worked; `SECCOMP` and `FILTERS` are the fields of `/proc/self/status` (`-1`: not
+/// there). The system call numbers come from the test, so the same script tests
+/// x86_64 (with the x32 numbers) and aarch64. With `stack` it then adds a filter that
+/// allows everything and probes again. `ctypes` passes each argument as a `long`,
+/// so a family with high bits reaches the kernel as it is.
+const SYSCALL_PROBE: &str = r#"
+import ctypes, os, socket, sys
+socket_nr, socketpair_nr, setup_nr, enter_nr, register_nr, x32 = (int(a) for a in sys.argv[1:7])
+stack = sys.argv[7:] == ["stack"]
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+libc.prctl.restype = ctypes.c_int
+L = ctypes.c_long
+VSOCK, UNIX, INET, STREAM = 40, 1, 2, 1
+
+def call(nr, *args):
+    ctypes.set_errno(0)
+    r = libc.syscall(L(nr), *args)
+    return r, (0 if r >= 0 else ctypes.get_errno())
+
+def sock(name, nr, family):
+    r, e = call(nr, L(family), L(STREAM), L(0))
+    if r >= 0:
+        os.close(r)
+    print(name, e)
+
+def pair(name, nr, family):
+    fds = (ctypes.c_int * 2)(-1, -1)
+    r, e = call(nr, L(family), L(STREAM), L(0), fds)
+    if r >= 0:
+        os.close(fds[0]); os.close(fds[1])
+    print(name, e)
+
+def uring(prefix, bit):
+    params = ctypes.create_string_buffer(120)
+    r, e = call(setup_nr | bit, L(1), params)
+    if r >= 0:
+        os.close(r)
+    print(prefix + "IO_URING_SETUP", e)
+    r, e = call(enter_nr | bit, L(-1), L(0), L(0), L(0), None, L(0))
+    print(prefix + "IO_URING_ENTER", e)
+    r, e = call(register_nr | bit, L(-1), L(0), None, L(0))
+    print(prefix + "IO_URING_REGISTER", e)
+
+def status():
+    fields = {"Seccomp": "-1", "Seccomp_filters": "-1"}
+    for line in open("/proc/self/status"):
+        key, _, value = line.partition(":")
+        if key in fields:
+            fields[key] = value.strip()
+    return fields
+
+def probe(prefix):
+    sock(prefix + "SOCKET_VSOCK", socket_nr, VSOCK)
+    sock(prefix + "SOCKET_VSOCK_HIGH", socket_nr, (1 << 32) | VSOCK)
+    pair(prefix + "SOCKETPAIR_VSOCK", socketpair_nr, VSOCK)
+    pair(prefix + "SOCKETPAIR_VSOCK_HIGH", socketpair_nr, (0xffffffff << 32) | VSOCK)
+    sock(prefix + "SOCKET_UNIX", socket_nr, UNIX)
+    sock(prefix + "SOCKET_INET", socket_nr, INET)
+    pair(prefix + "SOCKETPAIR_UNIX", socketpair_nr, UNIX)
+    uring(prefix, 0)
+    if x32:
+        sock(prefix + "X32_SOCKET_VSOCK", socket_nr | x32, VSOCK)
+        sock(prefix + "X32_SOCKET_VSOCK_HIGH", socket_nr | x32, (1 << 32) | VSOCK)
+        pair(prefix + "X32_SOCKETPAIR_VSOCK", socketpair_nr | x32, VSOCK)
+        uring(prefix + "X32_", x32)
+    fields = status()
+    print(prefix + "SECCOMP", fields["Seccomp"])
+    print(prefix + "FILTERS", fields["Seccomp_filters"])
+
+probe("")
+# Python's own socket module, the way a program would ask.
+try:
+    socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM).close()
+    print("PY_VSOCK", 0)
+except OSError as e:
+    print("PY_VSOCK", e.errno)
+a, b = socket.socketpair(socket.AF_UNIX)
+a.sendall(b"unix-ping"); print("UNIX_PAIR", "ok" if b.recv(64) == b"unix-ping" else "bad")
+a.close(); b.close()
+path = "/tmp/apassy-seccomp-%d.sock" % os.getpid()
+srv = socket.socket(socket.AF_UNIX); srv.bind(path); srv.listen(1)
+cli = socket.socket(socket.AF_UNIX); cli.connect(path); peer, _ = srv.accept()
+cli.sendall(b"unix-path"); print("UNIX_PATH", "ok" if peer.recv(64) == b"unix-path" else "bad")
+for s in (cli, peer, srv): s.close()
+os.unlink(path)
+srv = socket.socket(socket.AF_INET); srv.bind(("127.0.0.1", 0)); srv.listen(1)
+cli = socket.create_connection(srv.getsockname(), timeout=10); peer, _ = srv.accept()
+cli.sendall(b"tcp-ping"); print("TCP_LOOPBACK", "ok" if peer.recv(64) == b"tcp-ping" else "bad")
+for s in (cli, peer, srv): s.close()
+
+if stack:
+    class Ins(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte), ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint)]
+    class Prog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(Ins))]
+    allow = (Ins * 1)(Ins(0x06, 0, 0, 0x7fff0000))
+    prog = Prog(1, ctypes.cast(allow, ctypes.POINTER(Ins)))
+    U = ctypes.c_ulong
+    ctypes.set_errno(0)
+    libc.prctl(ctypes.c_int(38), U(1), U(0), U(0), U(0))  # PR_SET_NO_NEW_PRIVS
+    ctypes.set_errno(0)
+    r = libc.prctl(ctypes.c_int(22), U(2), U(ctypes.addressof(prog)), U(0), U(0))  # PR_SET_SECCOMP, FILTER
+    print("STACK_ADDED", 0 if r == 0 else ctypes.get_errno())
+    probe("STACKED_")
+"#;
+
+/// The probes that the filter must answer with `EPERM` on this architecture.
+fn refused_probes(prefix: &str) -> Vec<String> {
+    let mut names = vec![
+        "SOCKET_VSOCK",
+        "SOCKET_VSOCK_HIGH",
+        "SOCKETPAIR_VSOCK",
+        "SOCKETPAIR_VSOCK_HIGH",
+        "IO_URING_SETUP",
+        "IO_URING_ENTER",
+        "IO_URING_REGISTER",
+    ];
+    if cfg!(target_arch = "x86_64") {
+        names.extend([
+            "X32_SOCKET_VSOCK",
+            "X32_SOCKET_VSOCK_HIGH",
+            "X32_SOCKETPAIR_VSOCK",
+            "X32_IO_URING_SETUP",
+            "X32_IO_URING_ENTER",
+            "X32_IO_URING_REGISTER",
+        ]);
+    }
+    names
+        .into_iter()
+        .map(|name| format!("{prefix}{name}"))
+        .collect()
+}
+
+/// The probes that must still work.
+const ALLOWED_PROBES: [&str; 3] = ["SOCKET_UNIX", "SOCKET_INET", "SOCKETPAIR_UNIX"];
+
+/// The arguments of [`SYSCALL_PROBE`]: this build's system call numbers.
+// `libc::c_long` is `i32` on 32-bit targets.
+#[allow(clippy::useless_conversion)]
+fn probe_args(stack: bool) -> Vec<String> {
+    let x32: i64 = if cfg!(target_arch = "x86_64") {
+        0x4000_0000
+    } else {
+        0
+    };
+    let mut args: Vec<String> = [
+        i64::from(libc::SYS_socket),
+        i64::from(libc::SYS_socketpair),
+        i64::from(libc::SYS_io_uring_setup),
+        i64::from(libc::SYS_io_uring_enter),
+        i64::from(libc::SYS_io_uring_register),
+        x32,
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    if stack {
+        args.push("stack".to_owned());
+    }
+    args
+}
+
+/// The `NAME VALUE` lines of a probe run.
+fn probe_values(out: &str) -> std::collections::HashMap<String, String> {
+    out.lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(name, value)| (name.to_owned(), value.trim().to_owned()))
+        .collect()
+}
+
+const EPERM: &str = "1";
+
+/// Each refused probe is `EPERM` in the sandbox. The control is the same probe in
+/// this test process, outside: when the host already answers `EPERM` (a container
+/// profile, `kernel.io_uring_disabled=2`), that probe cannot show the filter, so the
+/// test says so, and fails with `APASSY_REQUIRE_BWRAP=1`.
+#[track_caller]
+fn assert_refused(
+    inside: &std::collections::HashMap<String, String>,
+    control: &std::collections::HashMap<String, String>,
+    prefix: &str,
+) {
+    let mut unproven = Vec::new();
+    for name in refused_probes(prefix) {
+        let got = inside.get(&name).map(String::as_str);
+        assert_eq!(got, Some(EPERM), "{name} in the sandbox: {inside:?}");
+        let plain = name.strip_prefix("STACKED_").unwrap_or(&name);
+        let outside = control.get(plain).map(String::as_str);
+        assert!(outside.is_some(), "control has no {plain}: {control:?}");
+        if outside == Some(EPERM) {
+            unproven.push(plain.to_owned());
+        }
+    }
+    if !unproven.is_empty() {
+        assert!(
+            !required(),
+            "{REQUIRE}=1, but the host itself answers EPERM to {unproven:?}, so these probes cannot show the filter"
+        );
+        eprintln!(
+            "note: the host itself answers EPERM to {unproven:?}; those probes prove nothing here"
+        );
+    }
+    for name in ALLOWED_PROBES {
+        let name = format!("{prefix}{name}");
+        assert_eq!(
+            inside.get(&name).map(String::as_str),
+            Some("0"),
+            "{name}: {inside:?}"
+        );
+    }
+    assert_ne!(inside.get("PY_VSOCK").map(String::as_str), Some("0"));
+}
+
+/// The control: the probe in this process's own state, outside any sandbox.
+fn probe_control(test: &str) -> Option<std::collections::HashMap<String, String>> {
+    if !tools(test, &["python3"]) {
+        return None;
+    }
+    let control = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(SYSCALL_PROBE)
+        .args(probe_args(false))
+        .stdin(Stdio::null())
+        .output()
+        .expect("control python");
+    let stdout = String::from_utf8_lossy(&control.stdout).into_owned();
+    assert!(
+        control.status.success(),
+        "control probe: {stdout}\n{}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+    let values = probe_values(&stdout);
+    // Controls: the ways out that the filter closes are not closed by this host
+    // (else see assert_refused), and the allowed ones work here too.
+    for name in ALLOWED_PROBES {
+        assert_eq!(
+            values.get(name).map(String::as_str),
+            Some("0"),
+            "{name}: {stdout}"
+        );
+    }
+    eprintln!("syscall probe outside the sandbox:\n{stdout}");
+    Some(values)
+}
+
+/// The filter count of `inside` is one more than outside: the sandbox added exactly
+/// one filter (kernels before 5.9 have no `Seccomp_filters` field).
+#[track_caller]
+fn assert_one_more_filter(
+    inside: &std::collections::HashMap<String, String>,
+    control: &std::collections::HashMap<String, String>,
+    prefix: &str,
+    more: u32,
+) {
+    assert_eq!(
+        inside.get(&format!("{prefix}SECCOMP")).map(String::as_str),
+        Some("2"),
+        "seccomp filter mode: {inside:?}"
+    );
+    let count = |values: &std::collections::HashMap<String, String>, name: &str| {
+        values
+            .get(name)
+            .and_then(|value| value.parse::<i64>().ok())
+            .expect("filter count")
+    };
+    let outside = count(control, "FILTERS");
+    if outside >= 0 {
+        assert_eq!(
+            count(inside, &format!("{prefix}FILTERS")),
+            outside + i64::from(more),
+            "{inside:?}"
+        );
+    }
+}
+
+/// The init program filters itself and its program also without bubblewrap: the
+/// same `__netns-bridge` entry, run on the host, so this kernel's answers are tested
+/// wherever the tests run on Linux. Standard input reaches the program.
+#[test]
+fn the_init_program_filters_vsock_and_io_uring_and_keeps_stdin() {
+    let test = "the_init_program_filters_vsock_and_io_uring_and_keeps_stdin";
+    let Some(control) = probe_control(test) else {
+        return;
+    };
+    let mut child = Command::new(init_program())
+        .arg(linux::BRIDGE_ARG)
+        .arg("--")
+        .arg("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(format!(
+            "import sys\nprint('STDIN', sys.stdin.readline().strip())\n{SYSCALL_PROBE}"
+        ))
+        .args(probe_args(true))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the init program");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"stdin-reaches-the-program\n")
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("wait");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("syscall probe in the init program:\n{stdout}");
+    let inside = probe_values(&stdout);
+    assert_eq!(
+        inside.get("STDIN").map(String::as_str),
+        Some("stdin-reaches-the-program")
+    );
+    assert_refused(&inside, &control, "");
+    assert_one_more_filter(&inside, &control, "", 1);
+    for name in ["UNIX_PAIR", "UNIX_PATH", "TCP_LOOPBACK"] {
+        assert_eq!(
+            inside.get(name).map(String::as_str),
+            Some("ok"),
+            "{name}: {stdout}"
+        );
+    }
+    // A filter that allows everything, added later, does not lift the refusal.
+    assert_eq!(
+        inside.get("STACK_ADDED").map(String::as_str),
+        Some("0"),
+        "{stdout}"
+    );
+    assert_refused(&inside, &control, "STACKED_");
+    assert_one_more_filter(&inside, &control, "STACKED_", 2);
+}
+
+/// In bubblewrap: the program of the run has the filter (`Seccomp: 2`), cannot make
+/// an AF_VSOCK socket or pair (also with high bits in the family, also with the x32
+/// numbers) or an io_uring, and a filter it adds cannot lift that. Unix sockets, TCP
+/// on the namespace's loopback, the bridge to the proxy, and standard input still work.
+#[test]
+fn a_sandbox_refuses_vsock_and_io_uring_and_keeps_unix_tcp_and_stdin() {
+    let test = "a_sandbox_refuses_vsock_and_io_uring_and_keeps_unix_tcp_and_stdin";
+    if !ready(test) || !tools(test, &["curl"]) {
+        return;
+    }
+    let Some(control) = probe_control(test) else {
+        return;
+    };
+    let layout = layout("seccomp");
+    let (proxy, seen) = proxy_stand_in();
+    let relay = HostRelay::start(proxy).expect("host relay");
+    let sandbox = run_sandbox(&layout, NetPlan::Bridged(vec![relay.bridge(proxy.port())]));
+
+    let mut args = vec!["-I".to_owned(), "-c".to_owned(), SYSCALL_PROBE.to_owned()];
+    args.extend(probe_args(true));
+    let out = run(&sandbox, "python3", &args);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        out.stdout,
+        out.stderr
+    );
+    eprintln!("syscall probe in the sandbox:\n{}", out.stdout);
+    let inside = probe_values(&out.stdout);
+    assert_refused(&inside, &control, "");
+    assert_one_more_filter(&inside, &control, "", 1);
+    for name in ["UNIX_PAIR", "UNIX_PATH", "TCP_LOOPBACK"] {
+        assert_eq!(
+            inside.get(name).map(String::as_str),
+            Some("ok"),
+            "{name}: {}",
+            out.stdout
+        );
+    }
+    assert_eq!(
+        inside.get("STACK_ADDED").map(String::as_str),
+        Some("0"),
+        "{}",
+        out.stdout
+    );
+    assert_refused(&inside, &control, "STACKED_");
+    assert_one_more_filter(&inside, &control, "STACKED_", 2);
+
+    // The bridge threads of the init program run under the filter too.
+    let proxy_url = format!("http://127.0.0.1:{}", proxy.port());
+    let curl = run(
+        &sandbox,
+        "curl",
+        [
+            "-sS",
+            "--max-time",
+            "20",
+            "-x",
+            proxy_url.as_str(),
+            "http://api.e2e.apassy.test/seccomp",
+        ],
+    );
+    assert_eq!(curl.code, Some(0), "stderr:\n{}", curl.stderr);
+    assert_eq!(curl.stdout, "via-proxy");
+    assert_eq!(
+        seen.lock().expect("log").as_slice(),
+        ["GET http://api.e2e.apassy.test/seccomp HTTP/1.1"]
+    );
+
+    // Standard input reaches the program through bubblewrap and the init program.
+    let mut command = sandbox.command(
+        "sh",
+        [
+            "-c",
+            "read line; echo \"STDIN $line\"; grep -E '^(Seccomp|NoNewPrivs):' /proc/self/status",
+        ],
+    );
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("start bubblewrap");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"through-the-sandbox\n")
+        .expect("write stdin");
+    let out = finish(child, LIMIT);
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    out.expect_line("STDIN through-the-sandbox");
+    out.expect_line("Seccomp:\t2");
+    out.expect_line("NoNewPrivs:\t1");
 }

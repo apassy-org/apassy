@@ -37,6 +37,11 @@ pub(crate) use self::manifest::{BuildIdentity, image_file};
 pub(crate) use self::pipeline::{CHANGELOG_URL, DOWNLOAD_PAGE_URL, Phase};
 pub(crate) use self::store::{InstallReport, Staged, StagedKind};
 
+/// Why `install_job` cannot start yet: the background thread has not read the team
+/// of the running app. Nothing is dropped; the owner tries again.
+const TEAM_UNKNOWN: &str =
+    "Apassy is still checking the signature of this copy. Try again in a moment.";
+
 /// Updates exist only for the published macOS app.
 pub(crate) const SUPPORTED: bool = cfg!(target_os = "macos");
 
@@ -82,6 +87,17 @@ struct State {
     file: UpdateFile,
     request: Option<Request>,
     stop: bool,
+    /// The team of the running app's own signature, as the background thread last
+    /// read it: `None` while unknown (not read yet, or `codesign` failed or timed
+    /// out), `Some(None)` when `codesign` proved there is no Developer ID team. Only a
+    /// proven team is kept for good; anything else is read again at the next check.
+    /// The window's thread reads it here and never runs `codesign` for it.
+    running_team: Option<Option<String>>,
+    /// The stage that passed the full check in this process: downloaded and checked,
+    /// or restored and checked again by the background thread. An automatic restart
+    /// and the install at quit wait for it. A later check of the stage that cannot
+    /// run now, or that fails, drops it.
+    checked: Option<Staged>,
 }
 
 struct Shared {
@@ -216,6 +232,8 @@ impl Updater {
                     file: UpdateFile::default(),
                     request: None,
                     stop: false,
+                    running_team: None,
+                    checked: None,
                 }),
                 wake: Condvar::new(),
             }),
@@ -281,8 +299,12 @@ impl Updater {
             }
             if ok { Ok(message) } else { Err(message) }
         });
+        // A restored stage keeps only its shape here. The background thread checks it
+        // in full; `install_job` checks its team against the running app's.
         let keep = file.staged.as_ref().is_some_and(|staged| {
-            staged_is_newer(staged, &self.build) && pipeline::staged_present(&paths.dir, staged)
+            staged_is_newer(staged, &self.build)
+                && system::is_team_id(&staged.team)
+                && pipeline::staged_present(&paths.dir, staged)
         });
         if !keep {
             file.staged = None;
@@ -321,7 +343,11 @@ impl Updater {
         let build = self.build.clone();
         let spawned = std::thread::Builder::new()
             .name("apassy-update".to_owned())
-            .spawn(move || worker(&shared, &paths, &build, sys.as_ref(), &urls, &repaint));
+            .spawn(move || {
+                recheck_restored(&shared, &paths, sys.as_ref());
+                repaint();
+                worker(&shared, &paths, &build, sys.as_ref(), &urls, &repaint);
+            });
         self.running = spawned.is_ok();
     }
 
@@ -436,7 +462,10 @@ impl Updater {
             .staged
             .clone()
             .ok_or("No new version is ready.")?;
-        if staged.kind != StagedKind::App || !pipeline::staged_present(&paths.dir, &staged) {
+        if staged.kind != StagedKind::App
+            || !pipeline::staged_present(&paths.dir, &staged)
+            || !staged_is_newer(&staged, &self.build)
+        {
             return Err("The new version is not ready to install. Check again.".to_owned());
         }
         let installed = match self.sys.location() {
@@ -452,14 +481,45 @@ impl Updater {
             }
             Location::NotBundle => return Err(pipeline::NOT_A_BUNDLE.to_owned()),
         };
+        // Cheap checks only: this runs on the window's thread, and at quit. The
+        // installer requires the team of the running app's own signature, which the
+        // background thread read; `update.json` never chooses it, and its
+        // `staged.team` only has to agree. The installer checks the staged bundle with
+        // `codesign --verify` against that team before it moves anything.
+        let team = match self.shared.lock().running_team.clone() {
+            Some(Some(team)) => team,
+            Some(None) => return Err(pipeline::NO_TEAM.to_owned()),
+            None => return Err(TEAM_UNKNOWN.to_owned()),
+        };
+        if let Err(err) = pipeline::check_staged_team(&staged, &team) {
+            forget_staged(&self.shared, self.paths.as_ref(), &staged, &err);
+            return Err(err);
+        }
         Ok(install::Job {
             pid: std::process::id(),
             staged: pipeline::staged_app(&paths.dir),
             installed,
-            team: staged.team,
+            team,
             log: install::log_path(&paths.dir),
             relaunch,
         })
+    }
+
+    /// The team of the running app is known: an install can start without a tool.
+    fn running_team_known(&self) -> bool {
+        self.shared.lock().running_team.is_some()
+    }
+
+    /// `staged` passed the full check in this process.
+    fn checked(&self, staged: &Staged) -> bool {
+        self.shared.lock().checked.as_ref() == Some(staged)
+    }
+
+    /// An install can start from `staged` without the owner: it passed the full check
+    /// in this process, no later check failed, and the running app's team is known.
+    /// A manual restart needs only the team: the installer checks the signature again.
+    fn automatic_install_ready(&self, staged: &Staged) -> bool {
+        self.checked(staged) && self.running_team_known()
     }
 
     /// Stop the thread, and start the installer. The app must quit next. A check
@@ -486,8 +546,14 @@ impl Updater {
         };
         // A check that runs now does not stop the install of the staged app. A
         // download of a newer version removed it, so nothing installs then.
+        // Without the running app's team, or a passed check of the stage in this
+        // process (none yet, or a later one that could not run), the install does not
+        // start, and nothing is proven wrong: no failure is written, so the next start
+        // checks the stage again and offers it.
         let ready = staged.is_some_and(|staged| {
-            staged.kind == StagedKind::App && pipeline::staged_present(&paths.dir, &staged)
+            staged.kind == StagedKind::App
+                && pipeline::staged_present(&paths.dir, &staged)
+                && self.automatic_install_ready(&staged)
         });
         if self.installer_started || !auto_install || !ready {
             return;
@@ -506,6 +572,24 @@ impl Updater {
     /// An updater with a fake system, for tests.
     #[cfg(test)]
     fn with_system(sys: Arc<dyn UpdateSystem>, build: BuildIdentity, data_dir: &Path) -> Self {
+        let mut updater = Self::idle();
+        updater.sys = sys;
+        updater.build = build;
+        let _ = updater.load(data_dir);
+        // What the background thread does first.
+        if let Some(paths) = updater.paths.clone() {
+            recheck_restored(&updater.shared, &paths, updater.sys.as_ref());
+        }
+        updater
+    }
+
+    /// As [`Updater::with_system`], before the background thread did anything.
+    #[cfg(test)]
+    fn unstarted_with_system(
+        sys: Arc<dyn UpdateSystem>,
+        build: BuildIdentity,
+        data_dir: &Path,
+    ) -> Self {
         let mut updater = Self::idle();
         updater.sys = sys;
         updater.build = build;
@@ -532,6 +616,81 @@ impl Updater {
         state.file.last_result = Some(last_result.to_owned());
         state.file.last_install = last_install;
     }
+}
+
+/// Read the team of the running app on the background thread. A proven team cannot
+/// change while the app runs, so it is read once. A `codesign` that fails or times
+/// out leaves the team unknown, and "no team" is not kept either: the next check, or
+/// install, reads it again without an app restart.
+fn learn_running_team(shared: &Shared, sys: &dyn UpdateSystem) {
+    if matches!(shared.lock().running_team, Some(Some(_))) {
+        return;
+    }
+    let team = sys.running_team().ok();
+    let mut state = shared.lock();
+    if !matches!(state.running_team, Some(Some(_))) {
+        state.running_team = team;
+    }
+}
+
+/// The first work of the background thread: read the running app's team, and check a
+/// stage restored from `update.json` in full. A proven mismatch drops it and its files,
+/// so the next check downloads a new copy; a check that cannot run keeps it without a
+/// checked mark, and the next check runs it again.
+fn recheck_restored(shared: &Shared, paths: &Paths, sys: &dyn UpdateSystem) {
+    learn_running_team(shared, sys);
+    let Some(staged) = shared.lock().file.staged.clone() else {
+        return;
+    };
+    if staged.kind != StagedKind::App {
+        return;
+    }
+    match pipeline::revalidate_staged(sys, &paths.dir, &staged) {
+        Ok(_) => {
+            let mut state = shared.lock();
+            if state.file.staged.as_ref() == Some(&staged) {
+                state.checked = Some(staged);
+            }
+        }
+        Err(pipeline::StagedCheck::Mismatch(err)) => {
+            if forget_staged(shared, Some(paths), &staged, &err) {
+                pipeline::clean(&paths.dir);
+            }
+        }
+        Err(pipeline::StagedCheck::Unavailable(_)) => uncheck_staged(shared, &staged),
+    }
+}
+
+/// Drop the checked mark of `staged`: a check of it could not run now. The stage
+/// stays for a manual install and for the next check; nothing installs it
+/// automatically until a check passes again.
+fn uncheck_staged(shared: &Shared, staged: &Staged) {
+    let mut state = shared.lock();
+    if state.checked.as_ref() == Some(staged) {
+        state.checked = None;
+    }
+}
+
+/// Drop a staged version that is proven not to match, so that no restart offers it
+/// again. The next check downloads and checks a new copy; the update folder is cleaned
+/// then, or at the next start. True when `staged` was the saved stage.
+fn forget_staged(shared: &Shared, paths: Option<&Paths>, staged: &Staged, err: &str) -> bool {
+    let mut state = shared.lock();
+    if state.checked.as_ref() == Some(staged) {
+        state.checked = None;
+    }
+    if state.file.staged.as_ref() != Some(staged) {
+        return false;
+    }
+    state.file.staged = None;
+    state.file.last_result = Some(format!("The new version was not installed: {err}"));
+    if matches!(&state.phase, Phase::Ready(ready) if ready == staged) {
+        state.phase = Phase::Error(err.to_owned());
+    }
+    if let Some(paths) = paths {
+        let _ = state.file.save(&paths.file);
+    }
+    true
 }
 
 /// The loop of the background thread.
@@ -585,6 +744,7 @@ fn run_once(
     request: Request,
     repaint: &(dyn Fn() + Send + Sync),
 ) {
+    learn_running_team(shared, sys);
     let (download, staged) = {
         let state = shared.lock();
         (
@@ -592,6 +752,15 @@ fn run_once(
             state.file.staged.clone(),
         )
     };
+    // A stage that the check proves stale is dropped from `update.json` and loses its
+    // checked mark at once, before a download, a result, or a quit: neither the
+    // install at quit nor a restart can build a job from it.
+    let forget = |stale: &Staged, err: &str| {
+        forget_staged(shared, Some(paths), stale, err);
+    };
+    // A check of the stage that cannot run now drops its checked mark at once, too: no
+    // automatic restart or install at quit starts from it until a check passes again.
+    let uncheck = |kept: &Staged| uncheck_staged(shared, kept);
     let check = Check {
         sys,
         build,
@@ -599,6 +768,8 @@ fn run_once(
         urls,
         download,
         staged: staged.as_ref(),
+        forget_staged: &forget,
+        unchecked_staged: &uncheck,
     };
     let result = pipeline::run(&check, &mut |phase| {
         let mut state = shared.lock();
@@ -618,6 +789,7 @@ fn run_once(
         Ok(Outcome::UpToDate) => {
             // The server no longer offers a staged version: do not install it.
             state.file.staged = None;
+            state.checked = None;
             pipeline::clean(&paths.dir);
             state.phase = Phase::Idle;
             state.file.last_result = Some(format!("Apassy {} is up to date.", build.version));
@@ -640,6 +812,7 @@ fn run_once(
             }
             state.file.last_result = Some(format!("Apassy {} is ready.", staged.version));
             state.file.staged = Some(staged.clone());
+            state.checked = Some(staged.clone());
             state.phase = Phase::Ready(staged);
         }
         Err(err) => {
@@ -649,6 +822,11 @@ fn run_once(
                 .clone()
                 .filter(|staged| pipeline::staged_present(&paths.dir, staged));
             state.file.last_result = Some(format!("The last check failed: {err}"));
+            // The checked mark survives only for the stage that stays, and only when
+            // no check of it failed in this run (`unchecked_staged` dropped it then).
+            if state.checked.is_some() && state.checked != kept {
+                state.checked = None;
+            }
             state.file.staged = kept.clone();
             state.phase = match kept {
                 Some(staged) => Phase::Ready(staged),
@@ -704,9 +882,12 @@ impl DesktopApp {
             || !self.owner_ui.passphrase.is_empty()
             || ctx.memory(|m| m.top_modal_layer()).is_some()
             || egui::Popup::is_any_open(ctx);
+        // An automatic restart waits for the full check of the stage in this process,
+        // which runs off this thread; a manual restart only needs the running team.
+        let checked = staged.is_some_and(|staged| self.updates.automatic_install_ready(staged));
         if !self.updates.attempted_while_locked
             && should_restart(
-                staged.is_some(),
+                checked,
                 view.auto_install,
                 locked,
                 agent_busy,
@@ -845,6 +1026,7 @@ mod tests {
     }
     use super::manifest::tests::{COMMIT, manifest_json};
     use super::pipeline::tests::{Fake, TEAM, running};
+    use super::system::ToolError;
     use super::*;
 
     fn run(updater: &Updater, fake: &Fake, request: Request) -> Vec<Phase> {
@@ -1112,6 +1294,728 @@ mod tests {
         idle.install_at_quit();
         assert!(idle.install_job(true).is_err());
         assert!(!idle.installer_started);
+    }
+
+    /// Stage a checked version in a new data folder, and give `update.json`.
+    fn staged_once(temp: &tempfile::TempDir) -> PathBuf {
+        let (updater, fake) = make_updater(temp, Fake::new(temp.path()));
+        run(&updater, &fake, Request::Check);
+        assert!(matches!(updater.view().phase, Phase::Ready(_)));
+        temp.path().join("data").join("update.json")
+    }
+
+    fn forge_team(file_path: &Path, team: &str) {
+        let mut file = UpdateFile::load(file_path);
+        file.staged.as_mut().expect("staged").team = team.to_owned();
+        file.save(file_path).expect("save");
+    }
+
+    /// `update.json` cannot choose the team that the installer trusts: a forged
+    /// `staged.team` is refused and dropped, even when the staged app is signed by
+    /// that forged team, and no signature check runs against that team.
+    #[test]
+    fn a_forged_staged_team_is_refused_at_install() {
+        let forged_team = "ZZZZZ99999";
+        let attacker = || {
+            let temp_dir = tempfile::TempDir::new().expect("temp dir");
+            let file_path = staged_once(&temp_dir);
+            forge_team(&file_path, forged_team);
+            // The staged bundle is signed by the forged team; the running app is TEAM.
+            let mut attacker = Fake::new(temp_dir.path());
+            attacker.app_team = Some(forged_team.to_owned());
+            (temp_dir, file_path, Arc::new(attacker))
+        };
+
+        // The background thread drops it at the start, before the owner can pick it.
+        let (temp, file_path, fake) = attacker();
+        let started = Updater::with_system(fake.clone(), running(), &temp.path().join("data"));
+        let Phase::Error(err) = started.view().phase else {
+            panic!("dropped at the start: {:?}", started.view().phase);
+        };
+        assert!(err.contains(forged_team) && err.contains(TEAM), "{err}");
+        assert!(UpdateFile::load(&file_path).staged.is_none(), "dropped");
+        assert!(!fake.calls().contains(&"verify".to_owned()));
+        assert!(
+            started.install_job(true).is_err(),
+            "nothing left to install"
+        );
+
+        // The window's thread, before that check: only the cached team decides.
+        let (temp, file_path, fake) = attacker();
+        let restored =
+            Updater::unstarted_with_system(fake.clone(), running(), &temp.path().join("data"));
+        assert!(
+            matches!(&restored.view().phase, Phase::Ready(staged) if staged.team == forged_team),
+            "the forged stage is restored as data only"
+        );
+        learn_running_team(&restored.shared, fake.as_ref());
+        let err = restored.install_job(true).expect_err("forged team");
+        assert!(err.contains(forged_team) && err.contains(TEAM), "{err}");
+        assert_eq!(fake.calls(), ["running_team"], "no tool but the team read");
+        assert!(matches!(restored.view().phase, Phase::Error(_)));
+        assert!(UpdateFile::load(&file_path).staged.is_none(), "dropped");
+        assert!(
+            restored.install_job(true).is_err(),
+            "nothing left to install"
+        );
+
+        // A stage whose team is not a team ID is dropped at the start.
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let file_path = staged_once(&temp);
+        forge_team(&file_path, "\"; touch /tmp/x");
+        let fake = Arc::new(Fake::new(temp.path()));
+        let restored = Updater::unstarted_with_system(fake, running(), &temp.path().join("data"));
+        assert_eq!(restored.view().phase, Phase::Idle);
+    }
+
+    /// `install_job` runs on the window's thread and at quit: it runs no tool. Before
+    /// the background thread read the running app's team, it refuses for now and drops
+    /// nothing; a quit then installs nothing and writes no failure.
+    #[test]
+    fn install_runs_no_tool_and_waits_for_the_running_team() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let data = temp.path().join("data");
+        let file_path = staged_once(&temp);
+        let fake = Arc::new(Fake::new(temp.path()));
+        let mut restored = Updater::unstarted_with_system(fake.clone(), running(), &data);
+        let err = restored.install_job(true).expect_err("team unknown");
+        assert_eq!(err, TEAM_UNKNOWN);
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        assert!(UpdateFile::load(&file_path).staged.is_some(), "kept");
+        assert!(matches!(restored.view().phase, Phase::Ready(_)));
+        restored.install_at_quit();
+        assert!(!restored.installer_started);
+        assert!(!data.join("update").join("install.log").exists());
+        assert!(UpdateFile::load(&file_path).staged.is_some(), "kept");
+
+        // Once the thread read it, the job carries that team, still without a tool.
+        learn_running_team(&restored.shared, fake.as_ref());
+        let before = fake.calls().len();
+        let job = restored.install_job(true).expect("job");
+        assert_eq!(job.team, TEAM);
+        assert_eq!(fake.calls().len(), before, "{:?}", fake.calls());
+
+        // A copy without a Developer ID team: refused, and the stage stays.
+        let mut unsigned = Fake::new(temp.path());
+        unsigned.running_team = None;
+        let unsigned = Arc::new(unsigned);
+        let restored = Updater::unstarted_with_system(unsigned.clone(), running(), &data);
+        learn_running_team(&restored.shared, unsigned.as_ref());
+        assert_eq!(
+            restored.install_job(true).expect_err("no team"),
+            pipeline::NO_TEAM
+        );
+        assert!(UpdateFile::load(&file_path).staged.is_some(), "kept");
+    }
+
+    /// The background thread checks a restored stage in full. Another bundle ID,
+    /// version, build, or signing team, no team, or a signature that `codesign`
+    /// refuses is a proven mismatch: the stage and its files are dropped.
+    #[test]
+    fn a_staged_app_that_changed_since_the_check_is_dropped() {
+        type Change = fn(&mut Fake);
+        let cases: [(Change, &str); 6] = [
+            (|f| f.app_id = "com.example.other".to_owned(), "bundle ID"),
+            (|f| f.app_version = "0.3.2".to_owned(), "version 0.3.2"),
+            (
+                |f| f.app_commit = Some(super::manifest::tests::OTHER_COMMIT.to_owned()),
+                "build 0123456",
+            ),
+            (
+                |f| f.app_team = Some("ZZZZZ99999".to_owned()),
+                "team ZZZZZ99999",
+            ),
+            (|f| f.signature_ok = false, "not valid"),
+            (|f| f.app_team = None, "no Developer ID"),
+        ];
+        for (change, expected) in cases {
+            let temp = tempfile::TempDir::new().expect("temp dir");
+            let data = temp.path().join("data");
+            let file_path = staged_once(&temp);
+            let mut later = Fake::new(temp.path());
+            change(&mut later);
+            let later = Updater::with_system(Arc::new(later), running(), &data);
+            let Phase::Error(err) = later.view().phase else {
+                panic!("{expected}: {:?}", later.view().phase);
+            };
+            assert!(err.contains(expected), "{expected}: {err}");
+            assert!(UpdateFile::load(&file_path).staged.is_none(), "{expected}");
+            assert!(later.install_job(false).is_err(), "{expected}");
+            assert!(
+                !data.join("update").join("Apassy.app").exists(),
+                "{expected}: the broken stage is removed"
+            );
+        }
+    }
+
+    /// A fake whose Apassy runs from a folder it cannot replace: an install job from it
+    /// fails before the installer starts and writes that failure to `install.log`. A
+    /// log proves that the automatic install at quit went past its checks; no log
+    /// proves that it stopped before them. No real installer runs.
+    fn unreplaceable(temp: &tempfile::TempDir) -> Fake {
+        let mut fake = Fake::new(temp.path());
+        fake.location = Location::Bundle {
+            bundle: PathBuf::from("/Applications/Apassy.app"),
+            writable: false,
+        };
+        fake
+    }
+
+    /// The install at quit, and whether it tried an install.
+    fn quit_tried_install(updater: &mut Updater, data: &Path) -> bool {
+        let log = data.join("update").join("install.log");
+        let _ = std::fs::remove_file(&log);
+        updater.install_at_quit();
+        assert!(!updater.installer_started, "no real installer in tests");
+        let tried = log.exists();
+        if tried {
+            assert!(
+                matches!(install::read_result(&log), Some(Err(reason)) if reason.contains("cannot replace")),
+                "the job reached the location check"
+            );
+            std::fs::remove_file(&log).expect("remove");
+        }
+        tried
+    }
+
+    /// A staged app whose signature `codesign` refuses, or in which it finds no team,
+    /// stays broken: the start drops it and its files, nothing installs at quit, and
+    /// the next check downloads and checks a fresh copy, which then installs. The same
+    /// holds when a check in this process finds the checked stage broken.
+    #[test]
+    fn a_broken_staged_signature_is_dropped_and_downloaded_again() {
+        type Change = fn(&mut Fake);
+        let broken: [(Change, &str); 3] = [
+            (
+                |f| {
+                    f.verify_answers
+                        .lock()
+                        .expect("answers")
+                        .push_back(Err(ToolError::Invalid(
+                            "The signature of the new version is not valid (exit 1)".to_owned(),
+                        )));
+                },
+                "not valid",
+            ),
+            (
+                |f| {
+                    f.signing_team_answers
+                        .lock()
+                        .expect("answers")
+                        .push_back(Ok(None));
+                },
+                "no Developer ID",
+            ),
+            // `plutil` refuses a corrupt Info.plist that is present.
+            (
+                |f| {
+                    f.bundle_info_answers
+                        .lock()
+                        .expect("answers")
+                        .push_back(Err(ToolError::Invalid(
+                            "The Info.plist of the app is not valid or has no CFBundleIdentifier (exit 1)"
+                                .to_owned(),
+                        )));
+                },
+                "Info.plist",
+            ),
+        ];
+        for (change, expected) in broken {
+            // At the start.
+            let temp = tempfile::TempDir::new().expect("temp dir");
+            let data = temp.path().join("data");
+            let file_path = staged_once(&temp);
+            let mut at_start = unreplaceable(&temp);
+            change(&mut at_start);
+            let mut restored = Updater::with_system(Arc::new(at_start), running(), &data);
+            let Phase::Error(err) = restored.view().phase else {
+                panic!("{expected}: {:?}", restored.view().phase);
+            };
+            assert!(err.contains(expected), "{expected}: {err}");
+            assert!(UpdateFile::load(&file_path).staged.is_none(), "{expected}");
+            assert!(
+                !data.join("update").join("Apassy.app").exists(),
+                "{expected}"
+            );
+            assert!(restored.install_job(true).is_err(), "{expected}");
+            assert!(!quit_tried_install(&mut restored, &data), "{expected}");
+            let fresh = Fake::new(temp.path());
+            let phases = run(&restored, &fresh, Request::Check);
+            assert_eq!(
+                kinds(&phases),
+                ["checking", "downloading", "verifying", "ready"],
+                "{expected}: a fresh download"
+            );
+            let Phase::Ready(staged) = restored.view().phase else {
+                panic!("{expected}: ready");
+            };
+            assert!(restored.automatic_install_ready(&staged), "{expected}");
+            assert!(UpdateFile::load(&file_path).staged.is_some(), "{expected}");
+            assert!(quit_tried_install(&mut restored, &data), "{expected}");
+
+            // In this process, after the stage passed: the next check finds it broken.
+            let temp = tempfile::TempDir::new().expect("temp dir");
+            let data = temp.path().join("data");
+            let file_path = staged_once(&temp);
+            let mut restored =
+                Updater::with_system(Arc::new(unreplaceable(&temp)), running(), &data);
+            let Phase::Ready(staged) = restored.view().phase else {
+                panic!("{expected}: ready at the start");
+            };
+            assert!(restored.automatic_install_ready(&staged), "{expected}");
+            let mut later = Fake::new(temp.path());
+            change(&mut later);
+            let phases = run(&restored, &later, Request::Check);
+            assert_eq!(
+                kinds(&phases),
+                ["checking", "downloading", "verifying", "ready"],
+                "{expected}: forgotten and downloaded again"
+            );
+            assert_eq!(later.downloads().len(), 1, "{expected}");
+            assert!(later.calls().contains(&"download".to_owned()));
+            assert!(restored.automatic_install_ready(&staged), "{expected}");
+            assert!(UpdateFile::load(&file_path).staged.is_some(), "{expected}");
+            assert!(quit_tried_install(&mut restored, &data), "{expected}");
+        }
+    }
+
+    /// A corrupt Info.plist that is present in the staged app, read by the real
+    /// `plutil`: the start drops the stage and its files before `codesign`, nothing
+    /// installs at quit, and the next check downloads and checks a fresh copy, which
+    /// then installs. macOS only, where `plutil` exists.
+    #[test]
+    fn a_corrupt_staged_info_plist_is_dropped_and_downloaded_again() {
+        if !Path::new("/usr/bin/plutil").exists() {
+            return;
+        }
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let data = temp.path().join("data");
+        let file_path = staged_once(&temp);
+        let app = data.join("update").join("Apassy.app");
+        std::fs::write(
+            app.join("Contents").join("Info.plist"),
+            b"<?xml version=\"1.0\"?><plist><dict><key>CFBundleIdentifier",
+        )
+        .expect("corrupt");
+        let mut at_start = unreplaceable(&temp);
+        at_start.real_plist = true;
+        let at_start = Arc::new(at_start);
+        let mut restored = Updater::with_system(at_start.clone(), running(), &data);
+        let Phase::Error(err) = restored.view().phase else {
+            panic!("dropped: {:?}", restored.view().phase);
+        };
+        assert!(err.contains("Info.plist"), "{err}");
+        assert!(
+            !at_start.calls().contains(&"verify".to_owned()),
+            "before codesign"
+        );
+        assert!(
+            UpdateFile::load(&file_path).staged.is_none(),
+            "dropped on disk"
+        );
+        assert!(!app.exists(), "the broken stage is removed");
+        assert!(restored.install_job(true).is_err());
+        assert!(!quit_tried_install(&mut restored, &data));
+
+        let fresh = Fake::new(temp.path());
+        let phases = run(&restored, &fresh, Request::Check);
+        assert_eq!(
+            kinds(&phases),
+            ["checking", "downloading", "verifying", "ready"],
+            "a fresh download"
+        );
+        let Phase::Ready(staged) = restored.view().phase else {
+            panic!("ready");
+        };
+        assert!(restored.automatic_install_ready(&staged));
+        assert!(UpdateFile::load(&file_path).staged.is_some());
+        assert!(quit_tried_install(&mut restored, &data));
+    }
+
+    /// A recheck in this process that cannot run (`codesign` or `plutil` gave no
+    /// answer) keeps the stage and downloads nothing, but drops its checked mark: no
+    /// automatic restart and no install at quit start from it. The next check that
+    /// passes gives the mark back.
+    #[test]
+    fn a_failed_recheck_blocks_automatic_install_until_a_check_passes() {
+        type Change = fn(&mut Fake);
+        let transient: [Change; 4] =
+            [
+                |f| {
+                    f.verify_answers.lock().expect("answers").push_back(Err(
+                        ToolError::Unavailable("codesign did not finish in time".to_owned()),
+                    ));
+                },
+                |f| {
+                    f.signing_team_answers
+                        .lock()
+                        .expect("answers")
+                        .push_back(Err("codesign did not start".to_owned()));
+                },
+                |f| f.tool_error = Some("plutil did not finish in time".to_owned()),
+                // `plutil` was killed while it read the staged Info.plist.
+                |f| {
+                    f.bundle_info_answers
+                        .lock()
+                        .expect("answers")
+                        .push_back(Err(ToolError::Unavailable(
+                            "plutil gave no answer (killed)".to_owned(),
+                        )));
+                },
+            ];
+        for (index, change) in transient.into_iter().enumerate() {
+            let temp = tempfile::TempDir::new().expect("temp dir");
+            let data = temp.path().join("data");
+            let file_path = staged_once(&temp);
+            let mut restored =
+                Updater::with_system(Arc::new(unreplaceable(&temp)), running(), &data);
+            let Phase::Ready(staged) = restored.view().phase else {
+                panic!("{index}: ready at the start");
+            };
+            assert!(restored.automatic_install_ready(&staged), "{index}");
+
+            let mut later = Fake::new(temp.path());
+            change(&mut later);
+            let phases = run(&restored, &later, Request::Check);
+            assert_eq!(kinds(&phases), ["checking", "ready"], "{index}");
+            assert!(!later.calls().contains(&"download".to_owned()), "{index}");
+            assert_eq!(
+                restored.view().phase,
+                Phase::Ready(staged.clone()),
+                "{index}"
+            );
+            assert!(
+                restored
+                    .view()
+                    .last_result
+                    .is_some_and(|text| text.starts_with("The last check failed")),
+                "{index}"
+            );
+            assert_eq!(
+                UpdateFile::load(&file_path).staged.as_ref(),
+                Some(&staged),
+                "{index}: kept"
+            );
+            assert!(!restored.checked(&staged), "{index}: no checked mark");
+            assert!(
+                !restored.automatic_install_ready(&staged),
+                "{index}: no restart"
+            );
+            assert!(
+                !quit_tried_install(&mut restored, &data),
+                "{index}: no install at quit"
+            );
+            assert!(data.join("update").join("Apassy.app").exists(), "{index}");
+
+            // The next check passes: the mark is back, without a download.
+            let fixed = Fake::new(temp.path());
+            run(&restored, &fixed, Request::Check);
+            assert!(!fixed.calls().contains(&"download".to_owned()), "{index}");
+            assert!(restored.automatic_install_ready(&staged), "{index}");
+            assert!(quit_tried_install(&mut restored, &data), "{index}");
+        }
+
+        // A recheck at the start that cannot run leaves no mark either.
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let data = temp.path().join("data");
+        staged_once(&temp);
+        let mut at_start = unreplaceable(&temp);
+        at_start.tool_error = Some("codesign did not finish in time".to_owned());
+        let mut restored = Updater::with_system(Arc::new(at_start), running(), &data);
+        let Phase::Ready(staged) = restored.view().phase else {
+            panic!("kept at the start");
+        };
+        assert!(!restored.automatic_install_ready(&staged));
+        assert!(!quit_tried_install(&mut restored, &data));
+    }
+
+    /// A check that cannot run (a tool that does not start or times out, an unknown or
+    /// missing team of this copy) proves nothing: the stage stays. A manual install
+    /// can start, as the installer checks the signature again; an automatic restart
+    /// waits for a full check.
+    #[test]
+    fn a_staged_app_that_cannot_be_checked_now_stays() {
+        type Change = fn(&mut Fake);
+        let cases: [(Change, Option<&str>); 5] = [
+            (
+                |f| f.tool_error = Some("codesign timed out".to_owned()),
+                None,
+            ),
+            // `codesign --verify` times out at the start and at the next check.
+            (
+                |f| {
+                    let mut answers = f.verify_answers.lock().expect("answers");
+                    for _ in 0..2 {
+                        answers.push_back(Err(ToolError::Unavailable(
+                            "codesign did not finish in time".to_owned(),
+                        )));
+                    }
+                },
+                None,
+            ),
+            // `codesign -d` does not start, twice.
+            (
+                |f| {
+                    let mut answers = f.signing_team_answers.lock().expect("answers");
+                    for _ in 0..2 {
+                        answers.push_back(Err("codesign did not start".to_owned()));
+                    }
+                },
+                None,
+            ),
+            (
+                |f| f.running_team_error = Some("codesign timed out".to_owned()),
+                Some(TEAM_UNKNOWN),
+            ),
+            (|f| f.running_team = None, Some(pipeline::NO_TEAM)),
+        ];
+        for (index, (change, refused)) in cases.into_iter().enumerate() {
+            let temp = tempfile::TempDir::new().expect("temp dir");
+            let data = temp.path().join("data");
+            let file_path = staged_once(&temp);
+            let mut later = Fake::new(temp.path());
+            change(&mut later);
+            let later = Arc::new(later);
+            let restored = Updater::with_system(later.clone(), running(), &data);
+            let Phase::Ready(staged) = restored.view().phase else {
+                panic!("{index}: kept: {:?}", restored.view().phase);
+            };
+            assert!(UpdateFile::load(&file_path).staged.is_some(), "{index}");
+            assert!(!restored.checked(&staged), "{index}: not checked");
+            match refused {
+                None => assert_eq!(restored.install_job(true).expect("job").team, TEAM),
+                Some(message) => {
+                    assert_eq!(restored.install_job(true).expect_err("refused"), message);
+                }
+            }
+            assert!(
+                UpdateFile::load(&file_path).staged.is_some(),
+                "{index}: kept"
+            );
+            // The next check keeps it too, and downloads nothing.
+            let phases = run(&restored, &later, Request::Check);
+            assert!(
+                matches!(restored.view().phase, Phase::Ready(_)),
+                "{index}: {phases:?}"
+            );
+            assert!(!later.calls().contains(&"download".to_owned()), "{index}");
+            assert!(UpdateFile::load(&file_path).staged.is_some(), "{index}");
+        }
+        // When the tools work again, the next check passes it, and it is checked.
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let data = temp.path().join("data");
+        staged_once(&temp);
+        let mut broken = Fake::new(temp.path());
+        broken.tool_error = Some("codesign timed out".to_owned());
+        let restored = Updater::with_system(Arc::new(broken), running(), &data);
+        let Phase::Ready(staged) = restored.view().phase else {
+            panic!("kept");
+        };
+        assert!(!restored.checked(&staged));
+        let fixed = Fake::new(temp.path());
+        run(&restored, &fixed, Request::Check);
+        assert!(restored.checked(&staged));
+        assert!(!fixed.calls().contains(&"download".to_owned()));
+    }
+
+    /// A restored stage that passes the full check is checked; one downloaded and
+    /// checked in this process is too.
+    #[test]
+    fn a_checked_stage_is_marked_for_an_automatic_restart() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (updater, fake) = make_updater(&temp, Fake::new(temp.path()));
+        run(&updater, &fake, Request::Check);
+        let Phase::Ready(staged) = updater.view().phase else {
+            panic!("ready");
+        };
+        assert!(updater.checked(&staged) && updater.running_team_known());
+        let fresh = Arc::new(Fake::new(temp.path()));
+        let restored = Updater::with_system(fresh, running(), &temp.path().join("data"));
+        assert!(restored.checked(&staged) && restored.running_team_known());
+        let unstarted = Updater::unstarted_with_system(
+            Arc::new(Fake::new(temp.path())),
+            running(),
+            &temp.path().join("data"),
+        );
+        assert!(!unstarted.checked(&staged) && !unstarted.running_team_known());
+    }
+
+    /// A check that proves the checked stage stale (here: the staged bundle now says
+    /// another version, build, or team) forgets it and its checked mark on disk before
+    /// anything else: a quit during the replacement download, a check that only
+    /// reports the version, and a failed download leave nothing that an install at
+    /// quit, a manual or automatic restart, or the next start could use.
+    #[test]
+    fn a_stale_stage_found_by_a_check_is_forgotten_at_once() {
+        type Change = fn(&mut Fake);
+        let stale: [Change; 3] = [
+            |f| f.app_version = "0.3.2".to_owned(),
+            |f| f.app_commit = Some(super::manifest::tests::OTHER_COMMIT.to_owned()),
+            |f| f.app_team = Some("ZZZZZ99999".to_owned()),
+        ];
+        #[derive(Debug, Clone, Copy)]
+        enum Then {
+            QuitDuringDownload,
+            OnlyReport,
+            DownloadFails,
+        }
+        for change in stale {
+            for then in [
+                Then::QuitDuringDownload,
+                Then::OnlyReport,
+                Then::DownloadFails,
+            ] {
+                let temp = tempfile::TempDir::new().expect("temp dir");
+                let data = temp.path().join("data");
+                let file_path = data.join("update.json");
+                let app = data.join("update").join("Apassy.app");
+                let log = data.join("update").join("install.log");
+                let (mut updater, fake) = make_updater(&temp, Fake::new(temp.path()));
+                run(&updater, &fake, Request::Check);
+                let Phase::Ready(staged) = updater.view().phase else {
+                    panic!("{then:?}: ready");
+                };
+                assert!(updater.checked(&staged) && updater.running_team_known());
+                let mut later = Fake::new(temp.path());
+                change(&mut later);
+                let later = Arc::new(later);
+                match then {
+                    Then::QuitDuringDownload => updater.shared.lock().stop = true,
+                    Then::OnlyReport => updater.set_auto_install(false),
+                    Then::DownloadFails => {}
+                }
+                run(&updater, &later, Request::Check);
+                let calls = later.calls();
+                match then {
+                    Then::QuitDuringDownload => {
+                        assert!(!calls.contains(&"download".to_owned()), "{calls:?}");
+                        // The update folder is not cleaned yet: only the forget guards.
+                        assert!(app.exists(), "{then:?}");
+                    }
+                    Then::OnlyReport => {
+                        assert!(!calls.contains(&"download".to_owned()), "{calls:?}");
+                        assert!(
+                            matches!(updater.view().phase, Phase::Available { blocked: None, .. }),
+                            "{then:?}: {:?}",
+                            updater.view().phase
+                        );
+                        assert!(app.exists(), "{then:?}");
+                    }
+                    Then::DownloadFails => {
+                        assert!(calls.contains(&"download".to_owned()), "{calls:?}");
+                        assert!(
+                            matches!(updater.view().phase, Phase::Error(_)),
+                            "{then:?}: {:?}",
+                            updater.view().phase
+                        );
+                    }
+                }
+                assert!(
+                    UpdateFile::load(&file_path).staged.is_none(),
+                    "{then:?}: dropped on disk"
+                );
+                assert!(updater.shared.lock().file.staged.is_none(), "{then:?}");
+                assert!(!updater.checked(&staged), "{then:?}: no checked mark");
+                assert!(updater.install_job(true).is_err(), "{then:?}: no restart");
+                assert!(updater.install_job(false).is_err(), "{then:?}: no restart");
+                updater.shared.lock().stop = false;
+                updater.set_auto_install(true);
+                updater.install_at_quit();
+                assert!(!updater.installer_started, "{then:?}: no install at quit");
+                assert!(!log.exists(), "{then:?}: nothing to report");
+                // The next start has nothing staged, and cleans the update folder.
+                let next = Updater::with_system(Arc::new(Fake::new(temp.path())), running(), &data);
+                assert_eq!(next.view().phase, Phase::Idle, "{then:?}");
+                assert!(!next.checked(&staged), "{then:?}");
+                assert!(next.install_job(true).is_err(), "{then:?}");
+                assert!(!app.exists(), "{then:?}: cleaned at the start");
+            }
+        }
+    }
+
+    /// A `codesign` of the running app that fails once is not kept as "no team": the
+    /// next check reads the team again, and an install then starts, without an app
+    /// restart. A proven "no team" is read again too; a proven team is read once.
+    #[test]
+    fn a_failed_read_of_the_running_team_is_tried_again() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let data = temp.path().join("data");
+        let file_path = staged_once(&temp);
+        let fake = Fake::new(temp.path());
+        fake.running_team_answers
+            .lock()
+            .expect("answers")
+            .push_back(Err(
+                "Apassy cannot read the signature of this copy (synthetic exit 1).".to_owned(),
+            ));
+        let fake = Arc::new(fake);
+        let mut restored = Updater::unstarted_with_system(fake.clone(), running(), &data);
+        learn_running_team(&restored.shared, fake.as_ref());
+        assert!(!restored.running_team_known(), "a failure proves nothing");
+        assert_eq!(
+            restored.install_job(true).expect_err("unknown"),
+            TEAM_UNKNOWN
+        );
+        restored.install_at_quit();
+        assert!(!restored.installer_started);
+        assert!(!data.join("update").join("install.log").exists());
+        assert!(UpdateFile::load(&file_path).staged.is_some(), "kept");
+
+        // The next check reads it again, passes the stage, and an install can start.
+        run(&restored, &fake, Request::Check);
+        let Phase::Ready(staged) = restored.view().phase else {
+            panic!("ready: {:?}", restored.view().phase);
+        };
+        assert!(restored.running_team_known() && restored.checked(&staged));
+        assert_eq!(restored.install_job(true).expect("job").team, TEAM);
+        assert!(!fake.calls().contains(&"download".to_owned()));
+        // A proven team is not read again.
+        let reads = |fake: &Fake| fake.calls().iter().filter(|c| *c == "running_team").count();
+        let before = reads(fake.as_ref());
+        learn_running_team(&restored.shared, fake.as_ref());
+        assert_eq!(reads(fake.as_ref()), before);
+
+        // "No team" from `codesign` is not kept for good either.
+        let fake = Fake::new(temp.path());
+        fake.running_team_answers
+            .lock()
+            .expect("answers")
+            .push_back(Ok(None));
+        let fake = Arc::new(fake);
+        let restored = Updater::unstarted_with_system(fake.clone(), running(), &data);
+        learn_running_team(&restored.shared, fake.as_ref());
+        assert_eq!(
+            restored.install_job(true).expect_err("no team"),
+            pipeline::NO_TEAM
+        );
+        learn_running_team(&restored.shared, fake.as_ref());
+        assert_eq!(restored.install_job(true).expect("job").team, TEAM);
+        assert!(UpdateFile::load(&file_path).staged.is_some(), "kept");
+    }
+
+    /// A forged team in the saved stage makes the next check download and check a new
+    /// copy, which then installs with the running app's team.
+    #[test]
+    fn a_forged_staged_team_gets_a_fresh_download() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let data = temp.path().join("data");
+        let file_path = staged_once(&temp);
+        forge_team(&file_path, "ZZZZZ99999");
+        let fresh = Arc::new(Fake::new(temp.path()));
+        // Before the start check, so that the check itself meets the forged stage.
+        let restored = Updater::unstarted_with_system(fresh.clone(), running(), &data);
+        assert!(matches!(restored.view().phase, Phase::Ready(_)));
+        let phases = run(&restored, &fresh, Request::Check);
+        assert_eq!(
+            kinds(&phases),
+            ["checking", "downloading", "verifying", "ready"]
+        );
+        let Phase::Ready(staged) = restored.view().phase else {
+            panic!("ready");
+        };
+        assert_eq!(staged.team, TEAM);
+        assert!(restored.checked(&staged));
+        assert_eq!(restored.install_job(true).expect("job").team, TEAM);
     }
 
     #[test]

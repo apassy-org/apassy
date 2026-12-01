@@ -18,7 +18,8 @@ pub const HOST_NAME: &str = "com.wydrox.apassy";
 pub const EXTENSION_ID: &str = "bbnpgnjnfjlbgggmpnhejpmfjhmmhiih";
 /// The origin of the extension. The browser gives it to the host as the first argument.
 pub const EXTENSION_ORIGIN: &str = "chrome-extension://bbnpgnjnfjlbgggmpnhejpmfjhmmhiih/";
-/// Environment variable that overrides the browser socket path.
+/// Environment variable that overrides the browser socket path. Debug and test builds
+/// only ([`default_socket_path`]); a release build ignores it.
 pub const SOCKET_ENV: &str = "APASSY_BROWSER_SOCKET";
 /// Largest request, in both hops.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -40,13 +41,205 @@ pub const MAX_NEW_PASSWORD: u32 = 64;
 /// The length of a new password when the request names none.
 pub const DEFAULT_NEW_PASSWORD: u32 = 20;
 
-/// The socket path: `APASSY_BROWSER_SOCKET`, or `browser.sock` in the data directory
-/// ([`crate::paths::data_dir`]).
+/// The socket path that both ends use, the app and `apassy-browser-host`.
+///
+/// - Debug and test builds: [`SOCKET_ENV`] ([`socket_override`]), or `browser.sock` in
+///   the data directory ([`crate::paths::data_dir`], with its debug override and, on
+///   Linux, `XDG_DATA_HOME`). These are the hooks of the tests.
+/// - Release builds read no environment for it: [`release_socket_path`], from the home
+///   folder that the user database names for this user (not `HOME`) and the fixed
+///   Apassy data path. When that home cannot be found, the path is one where no socket
+///   can be: the app cannot start the socket and the host cannot reach one, so nothing
+///   is sent to a socket that another program chose.
 pub fn default_socket_path() -> PathBuf {
-    if let Some(path) = std::env::var_os(SOCKET_ENV).filter(|value| !value.is_empty()) {
-        return PathBuf::from(path);
+    #[cfg(any(debug_assertions, test))]
+    {
+        if let Some(path) = socket_override() {
+            return path;
+        }
+        crate::paths::data_dir().join("browser.sock")
     }
-    crate::paths::data_dir().join("browser.sock")
+    #[cfg(not(any(debug_assertions, test)))]
+    {
+        release_socket_path().unwrap_or_else(|_| PathBuf::from(NO_SOCKET))
+    }
+}
+
+/// A path where no socket can be: `/dev/null` is not a folder.
+#[cfg_attr(any(debug_assertions, test), allow(dead_code))]
+const NO_SOCKET: &str = "/dev/null/apassy/browser.sock";
+
+/// Debug and test builds: the socket that [`SOCKET_ENV`] names, when it is set.
+#[cfg(any(debug_assertions, test))]
+pub fn socket_override() -> Option<PathBuf> {
+    std::env::var_os(SOCKET_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The socket of a release build: `browser.sock` in the fixed Apassy data folder of
+/// [`real_home`] (macOS `~/Library/Application Support/Apassy`, other systems
+/// `~/.local/share/apassy`). Neither `HOME`, `XDG_DATA_HOME` nor [`SOCKET_ENV`] changes it.
+pub fn release_socket_path() -> std::io::Result<PathBuf> {
+    Ok(socket_in_home(&real_home()?))
+}
+
+/// `browser.sock` in the fixed Apassy data folder of `home`.
+fn socket_in_home(home: &std::path::Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let data = home
+        .join("Library")
+        .join("Application Support")
+        .join("Apassy");
+    #[cfg(not(target_os = "macos"))]
+    let data = home.join(".local").join("share").join("apassy");
+    data.join("browser.sock")
+}
+
+/// The home folder of this user from the user database, never from the environment.
+/// The real and the effective user must be the same. Linux and other systems: the entry
+/// of the user in `/etc/passwd`, or else `getent passwd` (directory services such as
+/// LDAP). macOS: `dscacheutil`, which asks the same directory services as
+/// `getpwuid`. Each program runs from its fixed system path with an empty environment.
+pub fn real_home() -> std::io::Result<PathBuf> {
+    let uid = rustix::process::getuid().as_raw();
+    if rustix::process::geteuid().as_raw() != uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the real and the effective user differ",
+        ));
+    }
+    let home = lookup_home(uid)?;
+    checked_home(&home)
+}
+
+#[cfg(target_os = "macos")]
+fn lookup_home(uid: u32) -> std::io::Result<PathBuf> {
+    let output = run_lookup(
+        "/usr/bin/dscacheutil",
+        &["-q", "user", "-a", "uid", &uid.to_string()],
+    )?;
+    home_from_dscacheutil(&output, uid)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn lookup_home(uid: u32) -> std::io::Result<PathBuf> {
+    use std::io::Read;
+    let mut passwd = Vec::new();
+    if let Ok(file) = std::fs::File::open("/etc/passwd") {
+        file.take(PASSWD_LIMIT + 1).read_to_end(&mut passwd)?;
+        if passwd.len() as u64 <= PASSWD_LIMIT
+            && let Some(home) = home_from_passwd(&passwd, uid)
+        {
+            return Ok(home);
+        }
+    }
+    for getent in ["/usr/bin/getent", "/bin/getent"] {
+        if std::path::Path::new(getent).is_file() {
+            let output = run_lookup(getent, &["passwd", &uid.to_string()])?;
+            return home_from_passwd(&output, uid).ok_or_else(no_home);
+        }
+    }
+    Err(no_home())
+}
+
+/// The largest `/etc/passwd` or lookup answer that is read.
+const PASSWD_LIMIT: u64 = 4 << 20;
+
+fn no_home() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::NotFound, "no home folder for this user")
+}
+
+/// Run a lookup program with an empty environment and no input; its standard output,
+/// at most [`PASSWD_LIMIT`] bytes, after it exited with status 0 within 10 seconds.
+fn run_lookup(program: &str, args: &[&str]) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = child.stdout.take().ok_or_else(no_home)?;
+    // A thread reads, so a full pipe cannot stall the child while this one waits.
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let read = (&mut stdout)
+            .take(PASSWD_LIMIT + 1)
+            .read_to_end(&mut output);
+        read.map(|_| output)
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(no_home());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let output = reader.join().map_err(|_| no_home())??;
+    if !status.success() || output.len() as u64 > PASSWD_LIMIT {
+        return Err(no_home());
+    }
+    Ok(output)
+}
+
+/// The home folder of `uid` in lines of the `passwd` format
+/// (`name:password:uid:gid:gecos:home:shell`), from the first line of that user.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn home_from_passwd(text: &[u8], uid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    text.split(|byte| *byte == b'\n').find_map(|line| {
+        let fields: Vec<&[u8]> = line.split(|byte| *byte == b':').collect();
+        (fields.len() == 7 && fields[2] == uid.to_string().as_bytes())
+            .then(|| PathBuf::from(std::ffi::OsStr::from_bytes(fields[5])))
+    })
+}
+
+/// The home folder in the answer of `dscacheutil -q user -a uid UID`: one entry, whose
+/// `uid:` is `uid`, with one `dir:`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn home_from_dscacheutil(text: &[u8], uid: u32) -> std::io::Result<PathBuf> {
+    let text = std::str::from_utf8(text).map_err(|_| no_home())?;
+    let mut dirs = Vec::new();
+    let mut uids = Vec::new();
+    for line in text.lines() {
+        if let Some(dir) = line.strip_prefix("dir: ") {
+            dirs.push(dir);
+        } else if let Some(value) = line.strip_prefix("uid: ") {
+            uids.push(value);
+        }
+    }
+    match (dirs.as_slice(), uids.as_slice()) {
+        ([dir], [value]) if *value == uid.to_string() => Ok(PathBuf::from(dir)),
+        _ => Err(no_home()),
+    }
+}
+
+/// A home folder that a socket path can be built on: absolute, only plain names (no
+/// `.` or `..`), and not too long.
+fn checked_home(home: &std::path::Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // The bytes, not `Path::components`: components drop an inner `.` and a doubled
+    // or trailing `/`, so they would accept `/home/./x`.
+    let bytes = home.as_os_str().as_bytes();
+    let plain = bytes.first() == Some(&b'/')
+        && bytes.len() <= 1024
+        && bytes[1..]
+            .split(|byte| *byte == b'/')
+            .all(|part| !part.is_empty() && part != b"." && part != b"..");
+    if plain {
+        Ok(home.to_path_buf())
+    } else {
+        Err(no_home())
+    }
 }
 
 /// One request, as the extension sends it.
@@ -1270,6 +1463,110 @@ pub struct LoginRow {
     /// The login has a one-time code (`fill_code`). Never the code or the seed.
     #[serde(default)]
     pub has_totp: bool,
+}
+
+#[cfg(test)]
+mod socket_path_tests {
+    use super::*;
+
+    #[test]
+    fn the_home_comes_from_the_user_database_entry_of_this_user() {
+        let passwd = b"root:x:0:0:root:/root:/bin/sh\nowner:x:1000:1000:Owner,,,:/home/owner:/bin/bash\nother:x:10000:10000::/home/other:/bin/sh\ndup:x:1000:1000::/home/dup:/bin/sh\n";
+        assert_eq!(
+            home_from_passwd(passwd, 1000),
+            Some(PathBuf::from("/home/owner"))
+        );
+        assert_eq!(
+            home_from_passwd(passwd, 10000),
+            Some(PathBuf::from("/home/other"))
+        );
+        assert_eq!(
+            home_from_passwd(passwd, 100),
+            None,
+            "a uid that is only a prefix"
+        );
+        assert_eq!(home_from_passwd(b"short:x:1000:1000:/home/x\n", 1000), None);
+        let ds = b"name: owner\npassword: ********\nuid: 501\ngid: 20\ndir: /Users/owner\nshell: /bin/zsh\ngecos: Owner\n\n";
+        assert_eq!(
+            home_from_dscacheutil(ds, 501).unwrap(),
+            PathBuf::from("/Users/owner")
+        );
+        assert!(home_from_dscacheutil(ds, 502).is_err(), "another user");
+        let two = [&ds[..], &ds[..]].concat();
+        assert!(home_from_dscacheutil(&two, 501).is_err(), "two entries");
+        assert!(home_from_dscacheutil(b"", 501).is_err());
+        for bad in [
+            "relative/home",
+            "/home/../etc",
+            "/home/./x",
+            "",
+            "/",
+            "/home//x",
+            "/home/x/",
+            "/home/..",
+        ] {
+            assert!(checked_home(std::path::Path::new(bad)).is_err(), "{bad}");
+        }
+        assert!(checked_home(std::path::Path::new("/home/owner")).is_ok());
+    }
+
+    /// The release path ignores the environment: `HOME`, `XDG_DATA_HOME` and the socket
+    /// override do not change it. This test program runs with the environment of the
+    /// test, so the database home must match the folder that the release path is in.
+    #[test]
+    fn the_release_socket_path_ignores_the_environment() {
+        let home = real_home().expect("this user has a home in the user database");
+        let path = release_socket_path().unwrap();
+        assert_eq!(path, socket_in_home(&home));
+        assert!(path.starts_with(&home));
+        assert!(path.ends_with("browser.sock"));
+        #[cfg(target_os = "macos")]
+        assert!(path.ends_with("Library/Application Support/Apassy/browser.sock"));
+        #[cfg(not(target_os = "macos"))]
+        assert!(path.ends_with(".local/share/apassy/browser.sock"));
+        // A child program with a hostile environment computes the same path: run this
+        // test binary again with the child filter below.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "browser::wire::socket_path_tests::release_path_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("APASSY_RELEASE_PATH_CHILD", "1")
+            .env("HOME", "/tmp/attacker-home")
+            .env("XDG_DATA_HOME", "/tmp/attacker-data")
+            .env(SOCKET_ENV, "/tmp/attacker.sock")
+            .env("APASSY_DEBUG_DATA_DIR", "/tmp/attacker-debug")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        // libtest prints the name of the test before the output on the same line.
+        let line = text
+            .lines()
+            .find_map(|line| line.split_once("release-path=").map(|(_, path)| path))
+            .unwrap_or_else(|| panic!("no path in {text}"));
+        assert_eq!(PathBuf::from(line), path);
+    }
+
+    #[test]
+    fn release_path_child() {
+        if std::env::var_os("APASSY_RELEASE_PATH_CHILD").is_none() {
+            return;
+        }
+        // The overrides of a debug build are set here; the release path ignores them.
+        assert_eq!(socket_override(), Some(PathBuf::from("/tmp/attacker.sock")));
+        println!("release-path={}", release_socket_path().unwrap().display());
+    }
+
+    #[test]
+    fn a_test_build_keeps_the_socket_override() {
+        // Test builds read the hook; the value of this process is whatever the runner
+        // set, so only the shape is checked here.
+        let path = default_socket_path();
+        assert!(path.ends_with("browser.sock") || socket_override().is_some());
+    }
 }
 
 #[cfg(test)]
