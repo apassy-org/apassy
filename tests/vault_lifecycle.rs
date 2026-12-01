@@ -1771,8 +1771,10 @@ fn later_page_corruption_and_unknown_schema_restore() {
         *byte ^= 0xa5;
     }
     fs::write(&path, &db_bytes).expect("write later-page corruption");
+    // The key opens the header, so a later page that fails a check is a damaged file,
+    // not a wrong passphrase (verify_vault_schema, the review of FLOW-13).
     let mut corrupted = expect_ok(Vault::open(&path));
-    expect_err(corrupted.unlock(PASS), VaultErrorKind::WrongKeyOrCorrupt);
+    expect_err(corrupted.unlock(PASS), VaultErrorKind::Damaged);
     assert!(corrupted.is_locked());
     drop(corrupted);
 
@@ -1789,7 +1791,7 @@ fn later_page_corruption_and_unknown_schema_restore() {
     let dest = dir.path().join("from-corrupt.db");
     expect_err(
         Vault::restore(&backup, &dest, PASS),
-        VaultErrorKind::WrongKeyOrCorrupt,
+        VaultErrorKind::Damaged,
     );
     assert!(
         !dest.exists(),
