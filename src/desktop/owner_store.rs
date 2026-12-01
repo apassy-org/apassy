@@ -2453,7 +2453,7 @@ fn unlock_err(error: VaultError, path: &Path) -> ModelError {
 
 /// An encrypted vault file is a whole number of 4096-byte pages, and at least one.
 fn looks_damaged(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0 || meta.len() % 4096 != 0)
+    std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0 || !meta.len().is_multiple_of(4096))
 }
 
 /// Owner-facing text for a vault failure. `VaultError` text stays terse for logs and callers.

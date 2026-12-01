@@ -2127,17 +2127,27 @@ mod tests {
         let path = dir.path().join("damaged-page.db");
         drop(Vault::create(&path, PASS).unwrap());
         let mut bytes = std::fs::read(&path).unwrap();
-        assert!(bytes.len() >= 3 * 4096 && bytes.len() % 4096 == 0, "{}", bytes.len());
+        assert!(
+            bytes.len() >= 3 * 4096 && bytes.len().is_multiple_of(4096),
+            "{}",
+            bytes.len()
+        );
         let at = bytes.len() - 2048;
         bytes[at] ^= 0x5a;
         std::fs::write(&path, &bytes).unwrap();
 
         let mut vault = Vault::open(&path).unwrap();
         assert_eq!(
-            vault.unlock("synthetic-wrong-passphrase").unwrap_err().kind(),
+            vault
+                .unlock("synthetic-wrong-passphrase")
+                .unwrap_err()
+                .kind(),
             VaultErrorKind::WrongKeyOrCorrupt
         );
-        assert_eq!(vault.unlock(PASS).unwrap_err().kind(), VaultErrorKind::Damaged);
+        assert_eq!(
+            vault.unlock(PASS).unwrap_err().kind(),
+            VaultErrorKind::Damaged
+        );
         assert!(vault.is_locked());
         drop(vault);
 

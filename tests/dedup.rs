@@ -282,7 +282,11 @@ fn logins_without_a_host_group_with_each_other_and_one_site() {
         &mut vault,
         login("Admin", "admin", "SYNTH-DUP-a4", &["prod.example.com"]),
     );
-    assert_eq!(ids(&vault), [vec![b, c]], "two sites: only the copies without one");
+    assert_eq!(
+        ids(&vault),
+        [vec![b, c]],
+        "two sites: only the copies without one"
+    );
 }
 
 #[test]
