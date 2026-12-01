@@ -2690,7 +2690,8 @@ impl AccessFacts {
         } else if !self.declared {
             "Each run waits for you until you set the environment."
         } else if self.production && !self.read_only {
-            "Each use waits for you, because it is a production credential with write access."
+            // ADR 0048: the first use in a project asks for the production allowance.
+            "You allow production once; then the bouncer decides each use more strictly."
         } else {
             "The bouncer decides each use and asks you when it is not sure."
         }

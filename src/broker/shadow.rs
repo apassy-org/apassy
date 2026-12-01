@@ -24,8 +24,8 @@ use std::fmt;
 use super::SharedVault;
 use super::approvals::{OwnerAction, OwnerProof};
 use super::bouncer::{
-    BouncerClient, BouncerVerdict, DecisionContext, Learned, ShadowPin, Thresholds, decide_learned,
-    decide_routed,
+    Bar, BouncerClient, BouncerVerdict, DecisionContext, Learned, ShadowPin, Thresholds,
+    decide_learned, decide_routed,
 };
 use super::decide::lock;
 use super::learning;
@@ -121,6 +121,9 @@ pub struct ShadowInput {
     pub routed: bool,
     /// At least one declaration has default environment or risk.
     pub default_source: bool,
+    /// ADR 0048: the production allowance of the run, when it uses production with write
+    /// or admin scope ([`Bar::production`]). The candidate decides with the same bar.
+    pub production: Option<super::action_kind::ActionKind>,
 }
 
 /// The candidate outcome with the policy of the broker at the model step. A remembered
@@ -139,7 +142,15 @@ pub fn candidate_answer(verdict: &BouncerVerdict, input: &ShadowInput) -> Shadow
         pattern: None,
     };
     let decision = if input.routed {
-        decide_routed(verdict, &context, &learned, input.default_source)
+        decide_routed(
+            verdict,
+            &context,
+            &learned,
+            Bar {
+                default_source: input.default_source,
+                production: input.production,
+            },
+        )
     } else {
         decide_learned(verdict, &context, &learned)
     };
@@ -371,6 +382,7 @@ mod tests {
             thresholds: Thresholds::default(),
             routed: false,
             default_source: false,
+            production: None,
         }
     }
 
@@ -416,6 +428,55 @@ mod tests {
             ..input()
         };
         assert_eq!(candidate_answer(&scored(1.0), &flagged), ShadowAnswer::Ask);
+    }
+
+    /// ADR 0048: the candidate judges a production write with the bar of the broker.
+    #[test]
+    fn candidate_answer_uses_the_production_bar() {
+        use crate::broker::action_kind::ActionKind;
+        let verdict = |task_match: f64| BouncerVerdict::Scored {
+            facts: [
+                ("task_match", task_match),
+                ("writes", 0.8),
+                ("leak", 0.02),
+                ("destroy", 0.02),
+            ]
+            .into_iter()
+            .map(|(name, probability)| Fact {
+                name: name.to_owned(),
+                probability,
+            })
+            .collect(),
+            model: None,
+        };
+        let production = ShadowInput {
+            declarations: vec![Some(Declaration {
+                project: "demo".to_owned(),
+                environment: Environment::Production,
+                risk: RiskLevel::Medium,
+                scope: Scope::ReadWrite,
+                reversibility: Reversibility::Reversible,
+            })],
+            routed: true,
+            production: Some(ActionKind::Change),
+            ..input()
+        };
+        assert_eq!(
+            candidate_answer(&verdict(0.95), &production),
+            ShadowAnswer::Run
+        );
+        assert_eq!(
+            candidate_answer(&verdict(0.85), &production),
+            ShadowAnswer::Ask
+        );
+        let unallowed = ShadowInput {
+            production: None,
+            ..production.clone()
+        };
+        assert_eq!(
+            candidate_answer(&verdict(0.95), &unallowed),
+            ShadowAnswer::Ask
+        );
     }
 
     const PASS: &str = "shadow-unit-pass";

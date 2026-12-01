@@ -43,10 +43,21 @@ pub enum ReasonKind {
     ModelAllowed,
     RememberedAnswer,
     RememberedPattern,
+    /// ADR 0048: production with write or admin scope, without the owner's production
+    /// allowance for this project and kind of action (or one that does not cover the run).
+    ProductionAllowance,
+    /// ADR 0048: a delete with a production credential of write or admin scope.
+    ProductionDelete,
+    /// ADR 0048: the production bar of the task match was not met.
+    ProductionTaskMatch,
+    /// ADR 0048: another answer of the production bar was not certain enough.
+    ProductionUnsure,
+    /// ADR 0048: the bouncer allowed a production run with write or admin scope.
+    ProductionAllowed,
 }
 impl ReasonKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 29] = [
         Self::Other,
         Self::MissingTask,
         Self::LowTaskMatch,
@@ -71,6 +82,11 @@ impl ReasonKind {
         Self::ModelAllowed,
         Self::RememberedAnswer,
         Self::RememberedPattern,
+        Self::ProductionAllowance,
+        Self::ProductionDelete,
+        Self::ProductionTaskMatch,
+        Self::ProductionUnsure,
+        Self::ProductionAllowed,
     ];
 
     /// The kind of its `{:?}` name, for example `ForeignProject` (ADR 0046).
@@ -107,6 +123,11 @@ impl ReasonKind {
             Self::ModelAllowed => "The bouncer brain judged this run safe.",
             Self::RememberedAnswer => "Your rule covers this run.",
             Self::RememberedPattern => "You approved this command before.",
+            Self::ProductionAllowance => "Production: allow it once, then the bouncer decides.",
+            Self::ProductionDelete => "A production delete always asks you.",
+            Self::ProductionTaskMatch => "Production needs a closer fit to your task.",
+            Self::ProductionUnsure => "Production needs a surer answer from the bouncer.",
+            Self::ProductionAllowed => "Allowed by the bouncer · production.",
             Self::Other => "This request needs your approval.",
         }
     }
