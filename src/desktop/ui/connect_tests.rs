@@ -3957,9 +3957,9 @@ fn section_descriptions(ctx: &egui::Context, view: &ConnectView) -> Vec<(String,
     found
 }
 
-/// The facts that moved from a second line to the hover text stay readable: a device row
-/// describes its kind, the day it was added, and its key; a member row its role and since
-/// when, or Pending.
+/// The facts that moved from a second line to the hover text stay readable: a member row
+/// describes its role and since when, or Pending. The devices of the account are rows of
+/// Settings › Devices (their facts: `settings_tests`), not of this section.
 #[test]
 fn account_rows_describe_their_facts() {
     let mut account = menu_account(false, true);
@@ -3985,8 +3985,11 @@ fn account_rows_describe_their_facts() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let found = section_descriptions(&ctx, &view);
+    assert!(
+        !found.iter().any(|(name, _)| name == "Laptop"),
+        "no device rows here: {found:?}"
+    );
     for (label, description) in [
-        ("Laptop", "Mac · Added 21 Sep 2026 · Key 3f0a 91c2 7be4"),
         ("Ola", "Member · Since 21 Sep 2026"),
         ("Jan", "Admin · Pending"),
     ] {
