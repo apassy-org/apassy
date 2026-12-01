@@ -372,6 +372,35 @@ impl OwnerSession {
             .ok_or_else(|| fail("storage", "Nothing was saved."))
     }
 
+    /// Save the values that the owner typed for the fields of an open request (ADR 0049):
+    /// one item in `folder` (a folder UUID; `None`: the top level) with the origin of the
+    /// request and a variable for each field, and the request settled with it, in one
+    /// transaction. No owner check: a new item moves no authority.
+    pub fn save_credential_request_fields(
+        &mut self,
+        request_id: u64,
+        fields: &[crate::vault::request_fields::RequestField],
+        values: &[crate::vault::SecretValue],
+        folder: Option<&str>,
+    ) -> ModelResult<crate::vault::request_fields::SavedRequest> {
+        let mut vault = self.unlocked()?;
+        match vault.save_fields_for_request(request_id, fields, values, folder) {
+            Err(err) if err.kind() == VaultErrorKind::Conflict => Err(fail(
+                "conflict",
+                "The request no longer waits. Nothing was saved.",
+            )),
+            Err(err) if err.kind() == VaultErrorKind::NotFound => Err(fail(
+                "not_found",
+                "The folder is gone. Select another folder.",
+            )),
+            Err(err) if err.kind() == VaultErrorKind::InvalidInput => Err(fail(
+                "invalid_input",
+                "Fill every field. A one-time password link is added in New Credential.",
+            )),
+            other => other.map_err(map_err),
+        }
+    }
+
     /// "Not Now": dismiss an open credential request. The agent gets no credential, so
     /// no owner check.
     pub fn dismiss_credential_request(&mut self, request_id: u64) -> ModelResult<()> {

@@ -3230,3 +3230,568 @@ fn mcp_cancellation_settles_the_iphone_relay_question() {
     );
     assert!(!world.a.data.join("cancelled.txt").exists());
 }
+
+// ---- Credential requests (ADR 0049, contract relay-credential-request-v1). ----
+
+mod credential_requests {
+    use super::*;
+    use apassy::agent::wire::RequestFieldSpec;
+    use apassy::questions::credential_request::{
+        self as credential, AnswerValue, SecretText, VerifiedCard,
+    };
+    use apassy::vault::agent_items::{CredentialRequestState, NewCredentialRequest};
+    use apassy::vault::request_fields::{RequestField, normalize_fields};
+
+    const CLIENT_ID: &str = "synthetic-relay-client-id-1";
+    const CLIENT_SECRET: &str = "FAKE-relay-client-secret-canary-55";
+    const OPERATION: &str = "answer credential request";
+    const WATCH_UUID: &str = "3b8e0d52-9f4c-4a7b-8e3d-2c1f6a5b4d3e";
+    const REMOVED_UUID: &str = "4c9f1e63-af5d-4b8c-9f4e-3d2a7b6c5e4f";
+    const OTHER_UUID: &str = "5daf2f74-b06e-4c9d-a05f-4e3b8c7d6f50";
+
+    fn fields() -> Vec<RequestField> {
+        normalize_fields(&[
+            RequestFieldSpec {
+                name: "Client ID".into(),
+                env_name: Some("SYNTH_CLIENT_ID".into()),
+                secret: false,
+                kind: None,
+            },
+            RequestFieldSpec {
+                name: "Client secret".into(),
+                env_name: None,
+                secret: true,
+                kind: None,
+            },
+        ])
+        .expect("fields")
+    }
+
+    fn values(secret: &str) -> Vec<AnswerValue> {
+        vec![
+            AnswerValue {
+                name: "Client ID".into(),
+                value: SecretText::new(CLIENT_ID.into()),
+            },
+            AnswerValue {
+                name: "Client secret".into(),
+                value: SecretText::new(secret.into()),
+            },
+        ]
+    }
+
+    /// An answer of `by`, signed with `sign`.
+    fn signed(
+        card: &VerifiedCard,
+        by: &str,
+        kind: credential::Choice,
+        values: Vec<AnswerValue>,
+        time: u64,
+        sign: impl Fn(&[u8]) -> Vec<u8>,
+    ) -> credential::Answer {
+        let mut answer =
+            credential::Answer::prepare(card, by, kind, values, time).expect("prepare");
+        answer.signature = encode_b64u(&sign(&answer.message(card).expect("message")));
+        answer
+    }
+
+    fn sign_with_answer_key(message: &[u8]) -> Vec<u8> {
+        answer_key().sign(message).expect("sign")
+    }
+
+    impl World {
+        /// An agent's credential request on Mac A, with its fields, while the agent's
+        /// call waits (the broker remembers both).
+        fn credential_request(&self, name: &str) -> u64 {
+            self.with_a(|vault| {
+                let id = vault
+                    .open_credential_request(&NewCredentialRequest {
+                        agent_id: self.agent,
+                        agent_name: "claude-code".into(),
+                        project_key: String::new(),
+                        project_label: "shop".into(),
+                        name: name.into(),
+                        purpose: "Sign in with the synthetic provider.".into(),
+                        where_to_get: "https://console.example.test/keys".into(),
+                        folder: None,
+                    })
+                    .expect("request");
+                vault.remember_request_fields(id, &fields(), now() + 300);
+                id
+            })
+        }
+
+        fn vault_id(&self) -> String {
+            self.with_a(|vault| vault.sync_identity().unwrap().vault_id)
+        }
+
+        /// A device of `kind` that joined the team, registered in vault A with
+        /// `answer_public` as its answer key.
+        fn device_named(
+            &self,
+            uuid: &str,
+            name: &str,
+            kind: TrustedDeviceKind,
+            answer_public: &[u8],
+        ) -> Answerer {
+            let key = DeviceKey::generate().expect("key");
+            let public = key.public_key().to_vec();
+            let joined = {
+                let guard = self.shared_a.lock().unwrap();
+                let vault = guard.as_ref().unwrap();
+                let code = self.a.sync.create_link(vault).expect("link");
+                let pending =
+                    PendingJoin::request_with_key(&code.link, "", name, key).expect("join");
+                let links = self
+                    .a
+                    .sync
+                    .pending_links(vault, Some(&code))
+                    .expect("links");
+                self.a.sync.confirm_link(vault, &links[0]).expect("confirm");
+                pending.poll().expect("poll").expect("confirmed")
+            };
+            let device_id = joined.device_id();
+            self.with_a(|vault| {
+                vault
+                    .register_trusted_device(uuid, name, kind, &public, Some(answer_public))
+                    .expect("register");
+                vault
+                    .set_trusted_device_relay_id(uuid, &self.team, device_id)
+                    .expect("relay id");
+            });
+            let (keys, devices) = self.with_a(|vault| {
+                (
+                    vec![vault.question_key().unwrap().unwrap()],
+                    vault.trusted_devices().unwrap(),
+                )
+            });
+            Answerer {
+                client: QuestionsClient::from_member(joined.member()),
+                keys,
+                devices,
+                uuid: uuid.to_owned(),
+                team: self.team.clone(),
+            }
+        }
+
+        /// The Activity lines of the credential answers, newest first.
+        fn credential_lines(&self) -> Vec<String> {
+            self.with_a(|vault| {
+                vault
+                    .recent_activity(200)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| row.operation == OPERATION)
+                    .map(|row| row.reason)
+                    .collect()
+            })
+        }
+
+        fn wait_credential_lines(&self, count: usize) -> Vec<String> {
+            let start = Instant::now();
+            loop {
+                let lines = self.credential_lines();
+                if lines.len() >= count {
+                    return lines;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "{count} lines, got {lines:?}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn request_state(&self, id: u64) -> CredentialRequestState {
+            self.with_a(|vault| vault.credential_request(id).unwrap().state)
+        }
+    }
+
+    impl Answerer {
+        /// The next open credential card not in `seen`, checked as an iPhone checks it.
+        fn next_credential(&self, vault_id: &str, seen: &[String]) -> VerifiedCard {
+            let start = Instant::now();
+            loop {
+                let list = self.client.list(0, Duration::from_secs(2)).expect("list");
+                for record in list
+                    .questions
+                    .iter()
+                    .filter(|record| record.state == "open" && !seen.contains(&record.qid))
+                {
+                    let aad = card_aad(
+                        &self.team,
+                        &record.qid,
+                        &record.key_id,
+                        &record.to,
+                        record.expires_at,
+                    );
+                    let Some(plain) = record.card().open(&self.keys[0], &aad) else {
+                        continue;
+                    };
+                    assert!(credential::is_credential_card(&plain));
+                    // A credential card never opens as a run card.
+                    assert!(
+                        open_question(record, &self.team, &self.keys, &self.devices, now())
+                            .is_err()
+                    );
+                    let asker = self
+                        .devices
+                        .iter()
+                        .find(|device| {
+                            device.kind == TrustedDeviceKind::Mac
+                                && device.relay_devices.get(&self.team)
+                                    == Some(&record.from_device_id)
+                        })
+                        .expect("the asking Mac");
+                    let context = credential::Context {
+                        vault_id,
+                        team_id: &self.team,
+                        qid: &record.qid,
+                        key_id: &record.key_id,
+                        asker: &asker.uuid,
+                        relay_device_id: record.from_device_id,
+                        expires_at: record.expires_at,
+                    };
+                    return credential::verify_card(&plain, &asker.sign_key, &context, now())
+                        .expect("the card verifies");
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "no credential card came"
+                );
+            }
+        }
+
+        fn post_credential(
+            &self,
+            card: &VerifiedCard,
+            answer: &credential::Answer,
+        ) -> Result<apassy::questions::AnswerReceipt, QuestionsError> {
+            let key = &self.keys[0];
+            let device_id = self.client.device_id().expect("device id");
+            let sealed = Sealed::new(
+                key,
+                &answer_aad(&self.team, &card.card.qid, &key.key_id(), device_id),
+                &serde_json::to_vec(answer).expect("answer"),
+            )
+            .expect("seal");
+            self.client.post_answer(&card.card.qid, &sealed)
+        }
+    }
+
+    /// The asking Mac publishes the card of a waiting request (fields, no value); a wrong
+    /// key, another card's digest, changed values, an Apple Watch, a removed device, a
+    /// sender that is not the stamped device, and a signature from the future are each
+    /// refused with an Activity line; a valid iPhone answer saves the item as a paste on
+    /// the Mac would, the Mac settles the card, and the old answer never counts for a new
+    /// card. No value shows anywhere.
+    #[test]
+    fn only_a_valid_iphone_answer_saves_a_credential_request() {
+        let world = world(true);
+        let vault_id = world.vault_id();
+        let phone = world.iphone();
+        let watch = world.device_named(
+            WATCH_UUID,
+            "Test Watch",
+            TrustedDeviceKind::Watch,
+            &decode_b64u(ANSWER_PUBLIC).unwrap(),
+        );
+        let removed_key = DeviceKey::generate().unwrap();
+        let removed = world.device_named(
+            REMOVED_UUID,
+            "Old iPhone",
+            TrustedDeviceKind::Iphone,
+            removed_key.public_key(),
+        );
+        let other = world.device_named(
+            OTHER_UUID,
+            "Other iPhone",
+            TrustedDeviceKind::Iphone,
+            &decode_b64u(ANSWER_PUBLIC).unwrap(),
+        );
+        let request = world.credential_request("Synthetic OAuth client");
+        let card = phone.next_credential(&vault_id, &[]);
+        assert_eq!(
+            card.card.request_fields().unwrap(),
+            fields(),
+            "the list survives"
+        );
+        assert_eq!(card.card.request_id, request.to_string());
+        assert_eq!(card.card.agent.name, "claude-code");
+        assert_eq!(card.card.project, "shop");
+        assert!(!String::from_utf8_lossy(&card.body).contains(CLIENT_SECRET));
+        let save = credential::Choice::Save;
+
+        // 1. A save signed with the relay key instead of the Face ID answer key.
+        let wrong_key = signed(&card, PHONE_UUID, save, values(CLIENT_SECRET), now(), |m| {
+            phone.sign(m)
+        });
+        phone
+            .post_credential(&card, &wrong_key)
+            .expect("relay takes it");
+        // 2. The digest of another card.
+        let mut other_digest =
+            credential::Answer::prepare(&card, PHONE_UUID, save, values(CLIENT_SECRET), now())
+                .unwrap();
+        other_digest.digest = "0".repeat(64);
+        other_digest.signature =
+            encode_b64u(&sign_with_answer_key(&other_digest.message(&card).unwrap()));
+        phone
+            .post_credential(&card, &other_digest)
+            .expect("relay takes it");
+        // 3. A value changed after the signature.
+        let mut changed = signed(&card, PHONE_UUID, save, values(CLIENT_SECRET), now(), |m| {
+            sign_with_answer_key(m)
+        });
+        changed.values[1].value = SecretText::new("FAKE-changed-after-signing".into());
+        phone
+            .post_credential(&card, &changed)
+            .expect("relay takes it");
+        // 4. An Apple Watch: it cannot paste, and the Mac refuses its row.
+        let from_watch = signed(&card, WATCH_UUID, save, values(CLIENT_SECRET), now(), |m| {
+            sign_with_answer_key(m)
+        });
+        watch
+            .post_credential(&card, &from_watch)
+            .expect("relay takes it");
+        // 5. A removed iPhone.
+        world.with_a(|vault| assert!(vault.remove_trusted_device(REMOVED_UUID).unwrap()));
+        let from_removed = signed(
+            &card,
+            REMOVED_UUID,
+            save,
+            values(CLIENT_SECRET),
+            now(),
+            |m| removed_key.sign(m).unwrap(),
+        );
+        removed
+            .post_credential(&card, &from_removed)
+            .expect("relay takes it");
+        // 6. The answer of the iPhone, posted by another device.
+        let relayed = signed(&card, PHONE_UUID, save, values(CLIENT_SECRET), now(), |m| {
+            sign_with_answer_key(m)
+        });
+        other
+            .post_credential(&card, &relayed)
+            .expect("relay takes it");
+        // 7. A signature from the future.
+        let early = signed(
+            &card,
+            OTHER_UUID,
+            save,
+            values(CLIENT_SECRET),
+            now() + 60,
+            |m| sign_with_answer_key(m),
+        );
+        other
+            .post_credential(&card, &early)
+            .expect("relay takes it");
+        let lines = world.wait_credential_lines(7);
+        assert!(
+            lines.iter().all(|line| line.contains("did not count")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("Apple Watch")),
+            "{lines:?}"
+        );
+        assert_eq!(world.request_state(request), CredentialRequestState::Open);
+
+        // 8. The valid answer: every value is saved as one item with its variables.
+        let good = signed(&card, OTHER_UUID, save, values(CLIENT_SECRET), now(), |m| {
+            sign_with_answer_key(m)
+        });
+        other.post_credential(&card, &good).expect("relay takes it");
+        let start = Instant::now();
+        while world.request_state(request) == CredentialRequestState::Open {
+            assert!(start.elapsed() < Duration::from_secs(20), "not saved");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let item = world.with_a(|vault| {
+            let saved = vault.credential_request(request).unwrap();
+            assert_eq!(saved.state, CredentialRequestState::Saved);
+            let item = saved.item_id.expect("item");
+            let envs: Vec<String> = vault
+                .field_envs(item)
+                .unwrap()
+                .into_iter()
+                .map(|field| field.env_name)
+                .collect();
+            assert_eq!(
+                envs,
+                ["SYNTHETIC_OAUTH_CLIENT_CLIENT_SECRET", "SYNTH_CLIENT_ID"]
+            );
+            let binding = vault.process_binding(item).unwrap().expect("bound");
+            assert_eq!(
+                vault.reveal(item, &binding.field).unwrap().expose(),
+                CLIENT_SECRET
+            );
+            item
+        });
+        assert!(
+            world
+                .credential_lines()
+                .first()
+                .is_some_and(|line| line.contains("was saved on"))
+        );
+        // The signed settle names the device that answered.
+        let start = Instant::now();
+        let receipt = loop {
+            let list = phone.client.list(0, Duration::from_secs(1)).expect("list");
+            if let Some(record) = list
+                .questions
+                .iter()
+                .find(|record| record.qid == card.card.qid && record.state == "settled")
+            {
+                let settle = record.settle.as_ref().expect("settle").sealed();
+                let plain = settle
+                    .open(
+                        &phone.keys[0],
+                        &settle_aad(&world.team, &card.card.qid, &settle.key_id),
+                    )
+                    .expect("opens");
+                let mac = phone
+                    .devices
+                    .iter()
+                    .find(|device| device.uuid == card.card.asker.device)
+                    .unwrap();
+                break credential::verify_receipt(&plain, &mac.sign_key, &card).expect("signed");
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "no settle");
+        };
+        assert_eq!(receipt.outcome, credential::Outcome::Saved);
+        assert_eq!(receipt.answered_by, OTHER_UUID);
+        assert_eq!(receipt.device_kind, credential::DeviceKind::Iphone);
+
+        // 9. A replay of the good answer for a new card of a new request never counts.
+        let second = world.credential_request("Synthetic second client");
+        let next = phone.next_credential(&vault_id, std::slice::from_ref(&card.card.qid));
+        assert_eq!(next.card.request_id, second.to_string());
+        let lines = world.credential_lines().len();
+        phone.post_credential(&next, &good).expect("relay takes it");
+        world.wait_credential_lines(lines + 1);
+        assert_eq!(world.request_state(second), CredentialRequestState::Open);
+
+        // No value in the activity, the decision log, the history, the requests, the
+        // view, or a question.
+        world.with_a(|vault| {
+            let text = format!(
+                "{:?}{:?}{:?}{:?}{:?}",
+                vault.recent_activity(500).unwrap(),
+                vault.decision_log().unwrap(),
+                vault
+                    .item_events(item, apassy::vault::MAX_ITEM_EVENTS)
+                    .unwrap(),
+                vault.credential_requests(false).unwrap(),
+                world.queue.pending(),
+            );
+            for value in [CLIENT_SECRET, "FAKE-changed-after-signing"] {
+                assert!(!text.contains(value), "a value leaks");
+            }
+        });
+        assert!(!format!("{:?}", world.worker.view()).contains(CLIENT_SECRET));
+    }
+
+    /// A credential request of Mac B shows on Mac A with its fields; Mac A answers with
+    /// its relay key only after the owner check, and B opens the values from the answer.
+    #[test]
+    fn another_mac_answers_a_credential_request_after_its_owner_check() {
+        let world = world(true);
+        let vault_id = world.vault_id();
+        let b = world.mac_b();
+        let key = &b.keys[0];
+        let created_at = now();
+        let qid = apassy::questions::envelope::new_qid().unwrap();
+        let card = credential::Card {
+            vault_id: vault_id.clone(),
+            team_id: world.team.clone(),
+            qid: qid.clone(),
+            key_id: key.key_id(),
+            to: "member".into(),
+            request_id: "7".into(),
+            asker: credential::Asker {
+                device: b.uuid.clone(),
+                relay_device_id: b.client.device_id().unwrap(),
+                name: "Synthetic Mac mini".into(),
+            },
+            vault_name: "vault".into(),
+            agent: credential::Agent {
+                id: "3".into(),
+                name: "codex".into(),
+            },
+            name: "Synthetic OAuth client".into(),
+            purpose: "Sign in with the synthetic provider.".into(),
+            where_to_get: "https://console.example.test/keys".into(),
+            where_domain: None,
+            project: "shop".into(),
+            fields: fields().iter().map(credential::CardField::of).collect(),
+            created_at,
+            expires_at: created_at + credential::LIFETIME,
+        };
+        let body = serde_json::to_vec(&card).unwrap();
+        let signature = b
+            .client
+            .sign(&credential::body_signature_message("card", &body).unwrap())
+            .unwrap();
+        let wrapper = credential::SignedBody::new("card", &body, &signature).unwrap();
+        let sealed = Sealed::new(
+            key,
+            &card_aad(&world.team, &qid, &key.key_id(), "member", card.expires_at),
+            &serde_json::to_vec(&wrapper).unwrap(),
+        )
+        .unwrap();
+        b.client
+            .post_question(&qid, "member", card.expires_at, &sealed)
+            .expect("B posts its card");
+        let view = wait_for_receiver_view(&world, |view| !view.remote_credentials.is_empty());
+        let shown = &view.remote_credentials[0];
+        assert_eq!(shown.card.card.fields, card.fields, "the list survives");
+        assert!(view.remote.is_empty(), "never a run question");
+        let answering = world
+            .worker
+            .credential_answering(shown.id)
+            .expect("answering");
+        // A save needs the owner check of this Mac.
+        assert_eq!(
+            answering
+                .send(credential::Choice::Save, values(CLIENT_SECRET), None)
+                .unwrap_err(),
+            AnswerError::NeedsOwnerCheck
+        );
+        let proof = OwnerGate::new(Arc::clone(&world.shared_a), None)
+            .authorize(answering.owner_action(), OwnerCheck::passphrase(PASS))
+            .expect("owner check on A");
+        answering
+            .send(credential::Choice::Save, values(CLIENT_SECRET), Some(proof))
+            .expect("sent");
+        // B opens the values and checks the signature with A's relay key.
+        let answers = b
+            .client
+            .answers(&qid, 0, Duration::from_secs(2))
+            .expect("answers");
+        let record = answers.answers.first().expect("an answer");
+        let plain = record
+            .sealed()
+            .open(
+                key,
+                &answer_aad(&world.team, &qid, &key.key_id(), record.device_id),
+            )
+            .expect("opens");
+        let answer = credential::Answer::parse(&plain).expect("parses");
+        let mac_a = b
+            .devices
+            .iter()
+            .find(|device| device.relay_devices.get(&world.team) == Some(&record.device_id))
+            .expect("A's row");
+        let verified = VerifiedCard {
+            card: card.clone(),
+            body,
+            digest: wrapper.digest.clone(),
+        };
+        answer
+            .verify(&verified, &mac_a.sign_key, now())
+            .expect("A signed it");
+        assert_eq!(answer.values[1].value.expose(), CLIENT_SECRET);
+        assert!(!format!("{answer:?}").contains(CLIENT_SECRET));
+    }
+}

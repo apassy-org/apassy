@@ -11,7 +11,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use apassy::agent::client::{self, SendOptions};
-use apassy::agent::wire::{Action, AgentSecret, Extract, GenerateSpec, WireResponse};
+use apassy::agent::wire::{
+    Action, AgentSecret, Extract, GenerateSpec, RequestFieldKind, RequestFieldSpec, WireResponse,
+};
 use apassy::broker::action_kind::ActionKind;
 use apassy::broker::agent_items::{KNOWN_COMMANDS, KNOWN_DIRS};
 use apassy::broker::approvals::{AnswerKind, OwnerAction, OwnerCheck, OwnerGate, PendingRun};
@@ -1144,10 +1146,36 @@ fn placeholder_hosts_are_only_for_api_keys_and_only_narrow() {
 
 // ---- Ask the owner ----
 
+fn field(name: &str, env_name: Option<&str>, secret: bool) -> RequestFieldSpec {
+    RequestFieldSpec {
+        name: name.to_owned(),
+        env_name: env_name.map(str::to_owned),
+        secret,
+        kind: None,
+    }
+}
+
 fn ask_action(fx: &Fixture, name: &str, purpose: &str, where_to_get: &str) -> Action {
+    ask_fields(
+        fx,
+        name,
+        purpose,
+        where_to_get,
+        vec![field("Key", None, true)],
+    )
+}
+
+fn ask_fields(
+    fx: &Fixture,
+    name: &str,
+    purpose: &str,
+    where_to_get: &str,
+    fields: Vec<RequestFieldSpec>,
+) -> Action {
     Action::AskOwnerForCredential {
         name: name.to_owned(),
         purpose: purpose.to_owned(),
+        fields: Some(fields),
         where_to_get: Some(where_to_get.to_owned()),
         cwd: Some(fx.project.display().to_string()),
         folder: None,
@@ -1425,4 +1453,287 @@ fn a_restricted_agent_gets_its_own_new_item_on_its_list() {
         assert!(view.visible(item));
         assert!(!view.visible(fx.owner_item));
     });
+}
+
+// ---- ADR 0049: the fields of a request ----
+
+/// A call without `fields` is refused with one line that says what to send; so is a
+/// list that is not valid. Nothing is stored.
+#[test]
+fn ask_owner_needs_the_fields_it_expects() {
+    let fx = fixture(Duration::from_millis(200));
+    let mut missing = ask_action(&fx, "Synthetic Resend key", "Send mail.", "");
+    if let Action::AskOwnerForCredential { fields, .. } = &mut missing {
+        *fields = None;
+    }
+    let refused = send(&fx, missing);
+    assert_eq!(code(&refused), "invalid_request");
+    assert!(message(&refused).contains("fields"), "{refused:?}");
+    assert!(!message(&refused).contains('\n'));
+    for (fields, why) in [
+        (Vec::new(), "1 to 8"),
+        (vec![field("Key", None, true); 9], "1 to 8"),
+        (vec![field("", None, true)], "name of 1 to 31"),
+        (
+            vec![field(
+                "A label that is much longer than allowed",
+                None,
+                true,
+            )],
+            "name of 1 to 31",
+        ),
+        (
+            vec![
+                field("Client ID", None, false),
+                field("client id", None, true),
+            ],
+            "Two fields",
+        ),
+        (vec![field("Client ID", None, false)], "must be secret"),
+        (vec![field("Key", Some("APASSY_KEY"), true)], "not valid"),
+        (vec![field("Key", Some("lower_case"), true)], "not valid"),
+        (
+            vec![
+                field("A", Some("SAME_NAME"), true),
+                field("B", Some("SAME_NAME"), true),
+            ],
+            "Two fields",
+        ),
+        (
+            vec![RequestFieldSpec {
+                kind: Some(RequestFieldKind::Secret),
+                ..field("Key", None, false)
+            }],
+            "secret to true",
+        ),
+    ] {
+        let response = send(
+            &fx,
+            ask_fields(&fx, "Synthetic key", "Purpose.", "", fields),
+        );
+        assert_eq!(code(&response), "invalid_request", "{response:?}");
+        assert!(message(&response).contains(why), "{why}: {response:?}");
+    }
+    with_vault(&fx, |vault| {
+        assert!(vault.credential_requests(false).unwrap().is_empty());
+    });
+}
+
+/// One field: the value goes through the detection, as a pasted key; the answer names
+/// the field with its variable.
+#[test]
+fn one_field_saves_one_key_with_its_variable() {
+    let fx = fixture(WAIT);
+    let waiter = spawn_send(
+        &fx,
+        ask_fields(
+            &fx,
+            "Synthetic mail key",
+            "Send the sign-up mail.",
+            "https://resend.com/api-keys",
+            vec![field("API key", Some("MAIL_API_KEY"), true)],
+        ),
+    );
+    let request = open_requests(&fx)[0].clone();
+    let pasted = "FAKE-one-field-canary-4410";
+    let saved = with_vault(&fx, |vault| {
+        let fields = vault.request_fields(request.id).expect("the list is known");
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].name, "API key");
+        vault
+            .save_fields_for_request(
+                request.id,
+                &fields,
+                &[SecretValue::new(format!("  {pasted}\n"))],
+                None,
+            )
+            .unwrap()
+    });
+    assert_eq!(saved.fields[0].env_name, "MAIL_API_KEY");
+    let answer = waiter.join().expect("waiter");
+    let result = result(&answer);
+    assert_eq!(result["item_id"].as_u64(), Some(saved.item.id));
+    assert_eq!(result["env_name"], "MAIL_API_KEY");
+    assert_eq!(result["fields"][0]["name"], "API key");
+    assert_eq!(result["fields"][0]["env_name"], "MAIL_API_KEY");
+    assert_eq!(reveal(&fx, saved.item.id), pasted, "trimmed");
+    assert_nowhere(&fx, &[&answer], pasted);
+}
+
+/// Several fields: one item with every field, each with its variable; the agent's name
+/// when it is free, else a name of the item and the field. The catalog and the answer
+/// list each variable; a run of the item gets all of them (`run_extra_bindings`).
+#[test]
+fn several_fields_save_one_item_with_a_variable_for_each() {
+    let fx = fixture(WAIT);
+    let waiter = spawn_send(
+        &fx,
+        ask_fields(
+            &fx,
+            "Synthetic OAuth client",
+            "Sign in with the synthetic provider.",
+            "https://console.example.test/credentials",
+            vec![
+                field("Client ID", Some("SYNTH_CLIENT_ID"), false),
+                field("Client secret", Some("SYNTH_CLIENT_SECRET"), true),
+                // Taken by the owner's item: the vault makes another name.
+                field("Webhook secret", Some("OWNER_KEY"), true),
+            ],
+        ),
+    );
+    let request = open_requests(&fx)[0].clone();
+    let values = [
+        "synthetic-client-id-0001",
+        "FAKE-client-secret-canary-7781",
+        "FAKE-webhook-secret-canary-7782",
+    ];
+    let saved = with_vault(&fx, |vault| {
+        let fields = vault.request_fields(request.id).expect("the list is known");
+        let secrets: Vec<SecretValue> = values
+            .iter()
+            .map(|value| SecretValue::new((*value).to_owned()))
+            .collect();
+        // Every field must be filled.
+        assert_eq!(
+            vault
+                .save_fields_for_request(
+                    request.id,
+                    &fields,
+                    &[
+                        secrets[0].clone(),
+                        SecretValue::new(" ".to_owned()),
+                        secrets[2].clone()
+                    ],
+                    None,
+                )
+                .unwrap_err()
+                .kind(),
+            VaultErrorKind::InvalidInput
+        );
+        vault
+            .save_fields_for_request(request.id, &fields, &secrets, None)
+            .unwrap()
+    });
+    let names: Vec<&str> = saved.fields.iter().map(|f| f.env_name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "SYNTH_CLIENT_ID",
+            "SYNTH_CLIENT_SECRET",
+            "SYNTHETIC_OAUTH_CLIENT_WEBHOOK_SECRET"
+        ]
+    );
+    let answer = waiter.join().expect("waiter");
+    let result = result(&answer);
+    assert_eq!(result["item_id"].as_u64(), Some(saved.item.id));
+    let listed: Vec<(String, String)> = result["fields"]
+        .as_array()
+        .expect("fields")
+        .iter()
+        .map(|f| {
+            (
+                f["name"].as_str().unwrap().to_owned(),
+                f["env_name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("Client secret".to_owned(), "SYNTH_CLIENT_SECRET".to_owned()),
+            ("Client ID".to_owned(), "SYNTH_CLIENT_ID".to_owned()),
+            (
+                "Webhook secret".to_owned(),
+                "SYNTHETIC_OAUTH_CLIENT_WEBHOOK_SECRET".to_owned()
+            ),
+        ],
+        "the bound field first"
+    );
+    with_vault(&fx, |vault| {
+        let details = vault.details(saved.item.id).unwrap();
+        assert_eq!(details.fields.len(), 3);
+        assert_eq!(details.summary.kind, CredentialKind::Custom);
+        let binding = vault
+            .process_binding(saved.item.id)
+            .unwrap()
+            .expect("bound");
+        assert_eq!(binding.env_name, "SYNTH_CLIENT_SECRET");
+        let mut extra: Vec<(String, String)> = vault
+            .run_extra_bindings(saved.item.id)
+            .unwrap()
+            .into_iter()
+            .map(|b| {
+                (
+                    b.env_name,
+                    vault
+                        .reveal(saved.item.id, &b.field)
+                        .unwrap()
+                        .expose()
+                        .to_owned(),
+                )
+            })
+            .collect();
+        extra.sort();
+        assert_eq!(
+            extra,
+            [
+                (
+                    "SYNTHETIC_OAUTH_CLIENT_WEBHOOK_SECRET".to_owned(),
+                    values[2].to_owned()
+                ),
+                ("SYNTH_CLIENT_ID".to_owned(), values[0].to_owned()),
+            ]
+        );
+        assert_eq!(
+            vault
+                .reveal(saved.item.id, &binding.field)
+                .unwrap()
+                .expose(),
+            values[1]
+        );
+    });
+    // A variable of a field is taken for the other items too.
+    let taken = send(
+        &fx,
+        Action::DescribeCredential {
+            item_id: item_of(&save_as(
+                &fx,
+                &fx.token,
+                Some("Own synthetic"),
+                "FAKE-own-canary-2",
+            )),
+            name: None,
+            notes: None,
+            env_name: Some("SYNTH_CLIENT_ID".to_owned()),
+            placeholder_hosts: None,
+        },
+    );
+    assert_eq!(code(&taken), "invalid_request", "{taken:?}");
+    let listed = send(&fx, Action::ListAccess);
+    let catalog = result(&listed)["catalog"].clone();
+    let entry = catalog
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["item_id"].as_u64() == Some(saved.item.id))
+        .expect("in the catalog")
+        .clone();
+    let mut in_catalog: Vec<String> = entry["fields"]
+        .as_array()
+        .expect("fields in the catalog")
+        .iter()
+        .map(|f| f["env_name"].as_str().unwrap().to_owned())
+        .collect();
+    in_catalog.sort();
+    assert_eq!(
+        in_catalog,
+        [
+            "SYNTHETIC_OAUTH_CLIENT_WEBHOOK_SECRET",
+            "SYNTH_CLIENT_ID",
+            "SYNTH_CLIENT_SECRET"
+        ]
+    );
+    for value in &values[1..] {
+        assert_nowhere(&fx, &[&answer, &listed], value);
+    }
 }

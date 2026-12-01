@@ -220,6 +220,21 @@ pub fn detect(text: &str) -> Vec<Detected> {
     }
 }
 
+/// One value as one credential, never split into `.env` lines or an AWS pair: a field of
+/// a credential request (ADR 0049). `None`: an empty text, a text over
+/// [`MAX_INPUT_BYTES`], or an `otpauth://` link that is not a valid TOTP setting.
+pub fn detect_one(text: &str) -> Option<Detected> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_INPUT_BYTES {
+        return None;
+    }
+    match providers::builtin() {
+        Ok(catalog) => one_value(catalog, text, None, None),
+        Err(_) => one_value(&Catalog::default(), text, None, None),
+    }
+    .map(service_account_source)
+}
+
 /// [`detect`] with a given catalog.
 pub fn detect_with(catalog: &Catalog, text: &str) -> Vec<Detected> {
     let text = text.trim();

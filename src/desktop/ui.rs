@@ -56,6 +56,9 @@ mod decisions_activity;
 mod decisions_activity_tests;
 /// History, the connect card, and the cloud run card of Decisions (both builds).
 mod decisions_bouncer;
+/// The forms of credential requests with fields, of this Mac and of another Mac (ADR 0049).
+#[cfg(feature = "vault")]
+mod decisions_credential;
 /// The detail of a past decision of this computer: "Why", "Next time", "Details".
 #[cfg(feature = "vault")]
 mod decisions_past;

@@ -540,6 +540,103 @@ fn a_static_aws_source_gives_both_variables_and_way_c_on_is_lease_failed() {
     assert!(!format!("{response:?}").contains(key_id));
 }
 
+/// ADR 0049: an item that the owner saved for a credential request with several fields
+/// gives a run every field under its own variable.
+#[test]
+fn a_credential_request_with_several_fields_gives_a_run_every_field() {
+    let fx = fixture(ExecMode::Bouncer, Duration::from_secs(5));
+    let values = [
+        "synthetic-run-client-id-42",
+        "FAKE-run-client-secret-canary-91",
+        "FAKE-run-signing-secret-canary-93",
+    ];
+    let item = with_vault(&fx, |vault| {
+        let request = vault
+            .open_credential_request(&apassy::vault::agent_items::NewCredentialRequest {
+                agent_id: fx.agent_id,
+                agent_name: "Run agent".to_owned(),
+                project_key: String::new(),
+                project_label: String::new(),
+                name: "Synthetic OAuth app".to_owned(),
+                purpose: "Sign in with the synthetic provider.".to_owned(),
+                where_to_get: String::new(),
+                folder: None,
+            })
+            .expect("request");
+        let spec =
+            |name: &str, env_name: &str, secret: bool| apassy::agent::wire::RequestFieldSpec {
+                name: name.to_owned(),
+                env_name: Some(env_name.to_owned()),
+                secret,
+                kind: None,
+            };
+        let fields = apassy::vault::request_fields::normalize_fields(&[
+            spec("Client ID", "RUN_CLIENT_ID", false),
+            spec("Client secret", "RUN_CLIENT_SECRET", true),
+            spec("Signing secret", "RUN_SIGNING_SECRET", true),
+        ])
+        .expect("fields");
+        let secrets: Vec<SecretValue> = values
+            .iter()
+            .map(|value| SecretValue::new((*value).to_owned()))
+            .collect();
+        let saved = vault
+            .save_fields_for_request(request, &fields, &secrets, None)
+            .expect("save");
+        vault
+            .set_exec_grant(
+                fx.agent_id,
+                saved.item.id,
+                &fx.project.display().to_string(),
+                ExecMode::Bouncer,
+            )
+            .expect("exec grant");
+        saved.item.id
+    });
+    let approver = {
+        let approvals = Arc::clone(fx.broker.approvals());
+        let vault = Arc::clone(&fx.vault);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Some(run) = approvals.pending().into_iter().next() {
+                    let mut asked = run.env_names.clone();
+                    asked.sort();
+                    assert_eq!(
+                        asked,
+                        ["RUN_CLIENT_ID", "RUN_CLIENT_SECRET", "RUN_SIGNING_SECRET"]
+                    );
+                    let _ = approvals.approve(owner_check(&vault, run));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+    let response = send_run(
+        &fx.socket,
+        &fx.token,
+        item,
+        &fx.project,
+        "echo id=${#RUN_CLIENT_ID} secret=${#RUN_CLIENT_SECRET} signing=${#RUN_SIGNING_SECRET}",
+    );
+    assert!(response.ok, "{response:?}");
+    let result = response.result.clone().expect("result");
+    let stdout = result["stdout"].as_str().unwrap_or_default();
+    assert!(stdout.contains("id=26 secret=32 signing=33"), "{stdout}");
+    let mut names: Vec<String> =
+        serde_json::from_value(result["secrets_in_environment"].clone()).unwrap();
+    names.sort();
+    assert_eq!(
+        names,
+        ["RUN_CLIENT_ID", "RUN_CLIENT_SECRET", "RUN_SIGNING_SECRET"]
+    );
+    for value in &values[1..] {
+        assert!(!format!("{response:?}").contains(value));
+    }
+    let _ = approver.join();
+}
+
 #[test]
 fn a_placeholder_variable_gets_a_placeholder_and_the_run_proxy() {
     let fx = fixture(ExecMode::Bouncer, Duration::from_secs(5));

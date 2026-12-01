@@ -117,6 +117,9 @@ pub(super) enum Key {
     Suggestion(u64),
     /// A question of another Mac of the vault, by its number in the questions waiter.
     Remote(u64),
+    /// A credential request of another Mac of the vault, by its number in the questions
+    /// waiter (ADR 0049).
+    RemoteCredential(u64),
     /// A connect request of a remote agent, by the stamp of its id ([`connect_key`]).
     Connect(u64),
 }
@@ -189,6 +192,8 @@ pub(crate) struct State {
     form: Option<(u64, Option<String>)>,
     /// The paste of the selected request.
     paste: Paste,
+    /// The values of the fields of the selected request (ADR 0049).
+    pub(super) fields: super::decisions_credential::Form,
     /// The answers to questions of other Macs that go to the relay now.
     sending: Sending,
     /// An immutable offer snapshot with only the owner's classification edits.
@@ -245,6 +250,8 @@ pub(super) struct Open {
     /// The questions of other Macs, after the questions of this Mac.
     pub(super) remote: Vec<RemoteWaiting>,
     pub(super) requests: Vec<CredentialRequest>,
+    /// The credential requests of other Macs, after the requests of this Mac (ADR 0049).
+    pub(super) remote_credentials: Vec<crate::questions::RemoteCredential>,
     pub(super) suggestions: Vec<(Correction, OwnerSummary)>,
 }
 
@@ -262,6 +269,11 @@ impl Open {
             .chain(self.access.iter().map(|r| Key::Access(r.id)))
             .chain(self.legacy_access.iter().map(|r| Key::LegacyAccess(r.id)))
             .chain(self.requests.iter().map(|request| Key::Request(request.id)))
+            .chain(
+                self.remote_credentials
+                    .iter()
+                    .map(|request| Key::RemoteCredential(request.id)),
+            )
             .chain(
                 self.suggestions
                     .iter()
@@ -879,6 +891,7 @@ pub(super) fn open(app: &DesktopApp, pending: &[PendingRun]) -> Open {
         waiting: waiting(app, pending),
         remote: remote_waiting(app),
         requests: session.open_credential_requests().unwrap_or_default(),
+        remote_credentials: super::decisions_credential::remote_requests(app),
         suggestions: session.open_suggestions().unwrap_or_default(),
     }
 }
@@ -1032,6 +1045,7 @@ pub(super) fn route_notification(
         return;
     }
     app.ui.decisions.paste.erase();
+    app.ui.decisions.fields.erase();
     app.ui.decisions.forget_evaluation();
     app.ui.decisions.disconnect = None;
     app.ui.decisions.form = None;
@@ -1062,8 +1076,10 @@ pub(super) fn route_notification(
         NotificationDestination::Event {
             key: EventKey::Remote(key),
             ..
-        } => match remote_by_key(app, key) {
-            Some(id) => Some(Key::Remote(id)),
+        } => match remote_by_key(app, key).map(Key::Remote).or_else(|| {
+            super::decisions_credential::remote_by_key(app, key).map(Key::RemoteCredential)
+        }) {
+            Some(key) => Some(key),
             None => {
                 app.set_note("This request is no longer waiting. Review current requests or Logs.");
                 None
@@ -1122,6 +1138,12 @@ fn sync_selection(state: &mut State, open: &Open) {
         state.paste.erase();
         state.form = request.map(|request| (request.id, request.folder.clone()));
     }
+    // The values of the fields belong to one request too (ADR 0049).
+    state.fields.keep_only(match state.selected {
+        Some(Key::Request(id)) => Some(super::decisions_credential::Owner::Local(id)),
+        Some(Key::RemoteCredential(id)) => Some(super::decisions_credential::Owner::Remote(id)),
+        _ => None,
+    });
 }
 
 /// Erase the paste of a request and the undo history of its field.
@@ -1241,6 +1263,17 @@ fn list_rows(open: Open, this_mac: &str) -> Vec<Group<ListRow>> {
             production: false,
             left: None,
         })
+        .chain(open.remote_credentials.into_iter().map(|request| ListRow {
+            key: Key::RemoteCredential(request.id),
+            mark: Mark::Agent(request.card.card.agent.name.clone()),
+            remote: false,
+            subtitle: super::decisions_credential::remote_subtitle(&request),
+            title: request.card.card.name.clone(),
+            production: false,
+            left: Some(clock(Duration::from_secs(
+                request.expires_at().saturating_sub(now),
+            ))),
+        }))
         .collect();
     let suggestions: Vec<ListRow> = open
         .suggestions
@@ -1513,6 +1546,15 @@ pub(super) fn detail_column(app: &mut DesktopApp, ui: &mut egui::Ui, pending: &[
         Some(Key::Request(id)) => {
             if let Some(request) = open.requests.into_iter().find(|r| r.id == id) {
                 return request_detail(app, ui, pending, &request);
+            }
+        }
+        Some(Key::RemoteCredential(id)) => {
+            if let Some(remote) = open.remote_credentials.into_iter().find(|r| r.id == id) {
+                let answer = super::decisions_credential::remote_detail(app, ui, pending, &remote);
+                if let Some(answer) = answer {
+                    super::decisions_credential::apply_remote(app, ui.ctx(), &remote, answer);
+                }
+                return;
             }
         }
         Some(Key::Suggestion(id)) => {
@@ -1979,7 +2021,12 @@ fn notifications_footer(app: &mut DesktopApp, ui: &mut egui::Ui, rect: Rect, sum
 
 /// The header of a detail as in the mockup: the mark at 56 points, the title at 20
 /// points bold, and the line under it.
-fn detail_header(ui: &mut egui::Ui, mark: &Mark, title: &str, line: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn detail_header(
+    ui: &mut egui::Ui,
+    mark: &Mark,
+    title: &str,
+    line: impl FnOnce(&mut egui::Ui),
+) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 14.0;
         match mark {
@@ -2023,7 +2070,7 @@ fn group_label(ui: &mut egui::Ui, label: &str) {
 }
 
 /// The body of a detail: the reading column of the mockup, 584 points wide.
-fn decision_body(
+pub(super) fn decision_body(
     ui: &mut egui::Ui,
     salt: impl std::hash::Hash + std::fmt::Debug,
     add: impl FnOnce(&mut egui::Ui),
@@ -2114,7 +2161,7 @@ fn bar_button(ui: &mut egui::Ui, label: &str, kind: Bar) -> egui::Response {
 }
 
 /// A bar at the bottom of a detail: a hairline on top, the light fill of the mockup.
-fn bottom_bar(
+pub(super) fn bottom_bar(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
     add: impl FnOnce(&mut egui::Ui),
@@ -2817,6 +2864,20 @@ impl DesktopApp {
             }));
     }
 
+    /// Send an answer to a credential request of another Mac on a thread of its own
+    /// (ADR 0049); [`Self::poll_remote_answers`] shows how the relay took it.
+    pub(super) fn spawn_credential_answer(
+        &mut self,
+        send: impl FnOnce() -> Result<AnswerReceipt, AnswerError> + Send + 'static,
+    ) {
+        let sending = &mut self.ui.decisions.sending;
+        sending
+            .tasks
+            .push(Task::spawn(sending.repaint.clone(), move || {
+                (crate::questions::SENT_CREDENTIAL.to_owned(), send())
+            }));
+    }
+
     /// Each frame: the answers of the relay to the answers of this Mac.
     pub(crate) fn poll_remote_answers(&mut self, ctx: &egui::Context) {
         let sending = &mut self.ui.decisions.sending;
@@ -2838,6 +2899,9 @@ impl DesktopApp {
         }
         for result in done {
             match result {
+                Some((label, Ok(_))) if label == crate::questions::SENT_CREDENTIAL => {
+                    self.set_ok(crate::questions::SENT_CREDENTIAL);
+                }
                 Some((_, Ok(_))) => self.set_ok(crate::questions::worker::SENT),
                 Some((_, Err(error))) => self.set_err(error.message()),
                 None => self.set_err("The answer did not go to the relay. Try again."),
@@ -2952,6 +3016,36 @@ fn request_detail(
     {
         folder = None;
     }
+    // ADR 0049: the fields that the agent named. Without them (an open request after a
+    // restart, before the agent asks again), one paste field as before.
+    let fields = app
+        .owner_ui
+        .session
+        .with_vault(|vault| vault.request_fields(request.id))
+        .flatten();
+    if let Some(fields) = fields {
+        let answer = super::decisions_credential::local_detail(
+            app,
+            ui,
+            pending,
+            request,
+            &fields,
+            &tree,
+            &mut folder,
+        );
+        app.ui.decisions.form = Some((request.id, folder.clone()));
+        if let Some(answer) = answer {
+            super::decisions_credential::apply_local(
+                app,
+                ui.ctx(),
+                request,
+                &fields,
+                answer,
+                folder.as_deref(),
+            );
+        }
+        return;
+    }
     let detected = detect::detect(&app.ui.decisions.paste.0);
     let ready = detected.len() == 1;
     let mut answer = None;
@@ -3008,7 +3102,7 @@ fn request_detail(
     }
 }
 
-fn request_header(ui: &mut egui::Ui, request: &CredentialRequest) {
+pub(super) fn request_header(ui: &mut egui::Ui, request: &CredentialRequest) {
     detail_header(
         ui,
         &Mark::Agent(request.agent_name.clone()),
@@ -3023,7 +3117,7 @@ fn request_header(ui: &mut egui::Ui, request: &CredentialRequest) {
 
 /// "Saves to": the folder as a plain value, as in the mockup, and "Change" with a menu
 /// of the folders.
-fn saves_to(ui: &mut egui::Ui, id: u64, tree: &FolderTree, folder: &mut Option<String>) {
+pub(super) fn saves_to(ui: &mut egui::Ui, id: u64, tree: &FolderTree, folder: &mut Option<String>) {
     let label = tree.path_label(folder.as_deref());
     egui::Sides::new().shrink_left().show(
         ui,
@@ -3057,7 +3151,7 @@ fn saves_to(ui: &mut egui::Ui, id: u64, tree: &FolderTree, folder: &mut Option<S
 /// medium weight. When the text does not start with its real domain (user info such as
 /// `stripe.com@`, or no domain), the domain in bold comes first and the whole text under
 /// it. Not a link: the text came from an agent, and a link can hide where it goes.
-fn get_it_at(ui: &mut egui::Ui, where_to_get: &str) {
+pub(super) fn get_it_at(ui: &mut egui::Ui, where_to_get: &str) {
     let domains = where_domains(where_to_get);
     let plain = where_to_get
         .strip_prefix("https://")
@@ -3198,7 +3292,7 @@ fn detected_row(ui: &mut egui::Ui, found: &Detected, name: &str) {
 }
 
 /// The bar of a request: Not Now and Save.
-fn request_bar(ui: &mut egui::Ui, ready: bool, answer: &mut Option<RequestAnswer>) {
+pub(super) fn request_bar(ui: &mut egui::Ui, ready: bool, answer: &mut Option<RequestAnswer>) {
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let save = ui

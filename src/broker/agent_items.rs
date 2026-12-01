@@ -82,7 +82,7 @@ use super::decide::{BrokerContext, authenticate, lock, locked_response};
 use super::exec;
 use super::project::{Project, project_of};
 use super::shell_risk;
-use crate::agent::wire::{Extract, GenerateSpec, WireResponse, codes};
+use crate::agent::wire::{Extract, GenerateSpec, RequestFieldSpec, WireResponse, codes};
 use crate::contracts::CredentialKind;
 use crate::vault::agent_items::{
     CredentialRequestState, ItemDescription, MAX_AGENT_ITEMS_PER_HOUR, MAX_AGENT_REQUESTS_PER_HOUR,
@@ -392,6 +392,8 @@ pub(super) struct CaptureRequest<'a> {
 pub(super) struct AskRequest<'a> {
     pub name: &'a str,
     pub purpose: &'a str,
+    /// The fields that the agent expects (ADR 0049). `None`: refused.
+    pub fields: Option<&'a [RequestFieldSpec]>,
     pub where_to_get: Option<&'a str>,
     pub cwd: Option<&'a str>,
     pub folder: Option<&'a str>,
@@ -1513,6 +1515,35 @@ fn item_answer(vault: &Vault, item_id: u64, created: bool, note: &str) -> Value 
     })
 }
 
+/// The answer for an item that the owner saved for a credential request (ADR 0049): the
+/// item, and the label and the variable of each field. No value.
+fn request_answer(
+    vault: &Vault,
+    item_id: u64,
+    asked: &[crate::vault::request_fields::RequestField],
+) -> Value {
+    let mut answer = item_answer(vault, item_id, true, NOTE_CREATED);
+    let mut fields: Vec<Value> = vault
+        .field_envs(item_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|field| json!({"name": field.label, "env_name": field.env_name, "secret": field.secret}))
+        .collect();
+    // One field: the item has its one variable; the label is the agent's.
+    if fields.is_empty()
+        && let [one] = asked
+        && let Some(env_name) = answer.get("env_name").and_then(Value::as_str)
+    {
+        fields.push(json!({"name": one.name, "env_name": env_name, "secret": one.secret}));
+    }
+    if !fields.is_empty() {
+        answer["fields"] = Value::Array(fields);
+        answer["note"] = json!(NOTE_FIELDS);
+    }
+    answer
+}
+
+const NOTE_FIELDS: &str = "Apassy saved the credential. You never get a value. Use the item_id in apassy_run_with_secrets: your command gets each field under its env_name. The bouncer decides each use.";
 const NOTE_CREATED: &str = "Apassy saved the credential. You never get the value. Use the item_id in apassy_run_with_secrets and the env_name in your command; the bouncer decides each use.";
 const NOTE_EXISTS: &str = "A credential that this agent added before has this value. Apassy created nothing and returns that credential.";
 const NOTE_SAVED: &str = "Apassy saved the credential. The value is in your transcript already: next time prefer apassy_capture_credential or apassy_generate_credential. Use the item_id in apassy_run_with_secrets and the env_name in your command.";
@@ -1867,6 +1898,18 @@ pub(super) fn ask_owner(
             "State the name in 1 to 128 bytes, the purpose in 1 to 500 bytes, and where_to_get in at most 500 bytes.",
         );
     };
+    // ADR 0049: the agent states the fields that it expects.
+    let Some(spec) = request.fields else {
+        return invalid(
+            "List the fields you need in fields, such as [{\"name\":\"API key\",\"secret\":true}]: 1 to 8, each with name, secret, and an optional env_name.",
+        );
+    };
+    let fields = match crate::vault::request_fields::normalize_fields(spec) {
+        Ok(fields) => fields,
+        Err(text) => return invalid(&text),
+    };
+    let waiting_until =
+        crate::broker::learning::now().saturating_add(ctx.approval_timeout.as_secs());
     let (request_id, created) = {
         let mut guard = lock(&ctx.vault);
         let vault = match resume(&mut guard, &caller, token, operation) {
@@ -1881,11 +1924,14 @@ pub(super) fn ask_owner(
         // with other words for the purpose waits for the same answer.
         let same = mine.iter().rev().find(|known| known.same_as(&wanted));
         match same.map(|known| (known.state, known.item_id, known.decided_at, known.id)) {
-            Some((CredentialRequestState::Open, _, _, id)) => (id, false),
+            Some((CredentialRequestState::Open, _, _, id)) => {
+                vault.remember_request_fields(id, &fields, waiting_until);
+                (id, false)
+            }
             Some((CredentialRequestState::Saved, Some(item_id), ..))
                 if vault.details(item_id).is_ok() =>
             {
-                return WireResponse::success(item_answer(vault, item_id, true, NOTE_CREATED));
+                return WireResponse::success(request_answer(vault, item_id, &fields));
             }
             Some((CredentialRequestState::Dismissed, _, Some(at), _))
                 if at.saturating_add(DISMISSED_REPEAT_SECONDS) > now =>
@@ -1930,6 +1976,7 @@ pub(super) fn ask_owner(
                 }
                 match vault.open_credential_request(&wanted) {
                     Ok(id) => {
+                        vault.remember_request_fields(id, &fields, waiting_until);
                         let _ = vault.record_activity(&NewActivity {
                             agent_id: Some(caller.agent.id),
                             agent_name: caller.agent.name.clone(),
@@ -1977,7 +2024,7 @@ pub(super) fn ask_owner(
                     && let Some(item_id) = known.item_id
                 {
                     super::operations::observed_effect();
-                    return WireResponse::success(item_answer(vault, item_id, true, NOTE_CREATED));
+                    return WireResponse::success(request_answer(vault, item_id, &fields));
                 }
                 let _ = vault.settle_credential_request(
                     request_id,
@@ -2001,12 +2048,7 @@ pub(super) fn ask_owner(
                         if vault.details(item_id).is_ok() =>
                     {
                         super::operations::observed_effect();
-                        return WireResponse::success(item_answer(
-                            vault,
-                            item_id,
-                            true,
-                            NOTE_CREATED,
-                        ));
+                        return WireResponse::success(request_answer(vault, item_id, &fields));
                     }
                     (CredentialRequestState::Open, _) => {}
                     _ => return dismissed(),

@@ -1044,6 +1044,12 @@ fn per_agent_active_limit_leaves_capacity_for_another_agent() {
             action: Box::new(Action::AskOwnerForCredential {
                 name: "Synthetic shared owner request".into(),
                 purpose: "Test admission".into(),
+                fields: Some(vec![crate::agent::wire::RequestFieldSpec {
+                    name: "Token".into(),
+                    env_name: None,
+                    secret: true,
+                    kind: None,
+                }]),
                 where_to_get: None,
                 cwd: Some(fx.dir.path().display().to_string()),
                 folder: None,

@@ -40,6 +40,7 @@ pub mod providers;
 mod public_link;
 pub mod questions;
 mod relay_device;
+pub mod request_fields;
 mod run_bindings;
 mod schema18;
 mod schema19;
@@ -81,7 +82,7 @@ use crate::contracts::CredentialKind;
 pub(crate) use access::is_setup_key_field;
 pub use access::{
     AccessRequest, CatalogEntry, MAX_CATALOG_ITEMS, MAX_OPEN_REQUESTS, MAX_REQUEST_REASON_BYTES,
-    RequestState, custom_detail_label,
+    RequestState, custom_detail_label, custom_detail_name,
 };
 pub use add::{ItemOrigin, OriginTool};
 pub use agents::{
@@ -256,6 +257,8 @@ pub struct Vault {
     epoch: [u8; 32],
     delivery: std::sync::Arc<std::sync::RwLock<bool>>,
     access_once: access_once::Runtime,
+    /// The field lists of the open credential requests (ADR 0049), in memory.
+    request_memory: request_fields::RequestMemory,
     session_cleanup: Vec<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(feature = "desktop")]
     access_expiry: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -342,6 +345,7 @@ impl Vault {
             epoch,
             delivery: Default::default(),
             access_once: Default::default(),
+            request_memory: Default::default(),
             session_cleanup: Vec::new(),
             #[cfg(feature = "desktop")]
             access_expiry: None,
@@ -358,6 +362,7 @@ impl Vault {
             epoch: fresh_epoch()?,
             delivery: Default::default(),
             access_once: Default::default(),
+            request_memory: Default::default(),
             session_cleanup: Vec::new(),
             #[cfg(feature = "desktop")]
             access_expiry: None,
@@ -657,6 +662,7 @@ impl Vault {
             epoch: fresh_epoch()?,
             delivery: Default::default(),
             access_once: Default::default(),
+            request_memory: Default::default(),
             session_cleanup: Vec::new(),
             #[cfg(feature = "desktop")]
             access_expiry: None,

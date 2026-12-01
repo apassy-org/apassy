@@ -23,7 +23,7 @@ This contract lets each Mac publish a sealed **feed** of its agents through the 
 
 In scope for v1: the agents of one Mac, as the Agents page of the Mac shows them (ADR 0025 §3f, ADR 0026 §2), the weekly counts of Decisions, and the action `remove_exception`.
 
-Reserved for a later version: the open requests, the suggestions, the agent use and the rules on a credential page, and the actions `grant_request`, `disconnect_agent`, and `dismiss_suggestion` of plan section D. Each gets its own fields and its own kinds in a new `v`; nothing in v1 carries them.
+Reserved for a later version: the open requests (credential requests travel as their own question cards since [relay-credential-request-v1](relay-credential-request-v1.md); access requests in [relay-access-request-v1](relay-access-request-v1.md)), the suggestions, the agent use and the rules on a credential page, and the actions `grant_request`, `disconnect_agent`, and `dismiss_suggestion` of plan section D. Each gets its own fields and its own kinds in a new `v`; nothing in v1 carries them.
 
 ## 2. Parts
 
