@@ -468,6 +468,13 @@ pub(crate) fn view(app: &DesktopApp) -> DevicesView {
         device.failed = app.ui.devices.failed.contains(&device.name);
     }
     let mut notes = notes(app);
+    // The code of Apassy Connect that the guide asked for a Mac, and did not get.
+    if app.ui.devices.adding == Some(AddKind::Mac)
+        && app.ui.connect.sheet.is_none()
+        && let Some(error) = app.ui.connect.live.last_error()
+    {
+        notes.push((error.to_owned(), super::Tone::Critical));
+    }
     if let Some(account) = &account {
         if !account.verified {
             notes.push((
@@ -991,7 +998,10 @@ fn act(app: &mut DesktopApp, ctx: &egui::Context, view: &DevicesView, action: Ac
         // On is a new channel that can approve runs: the owner check first, for the
         // sync team of the vault, or the sheet of a new team. Off needs no check and
         // takes the purpose `questions` away; sync never changes.
-        Action::SetQuestions(true) => app.questions_turn_on(Some(ctx)),
+        Action::SetQuestions(true) => {
+            app.ui.devices.adding = None;
+            app.questions_turn_on(Some(ctx));
+        }
         Action::SetQuestions(false) => app.questions_turn_off(),
         Action::ShowAgents(on) => set_feed_shown(app, on),
         Action::Advanced(open) => app.ui.devices.advanced = open,

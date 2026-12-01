@@ -437,6 +437,11 @@ impl Live {
         })
     }
 
+    /// The error of the last step of the account, as the section shows it.
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     /// The account id of the account file of this device.
     pub(crate) fn account_id(&self) -> Option<String> {
         self.file().map(|file| file.account_id.clone())
