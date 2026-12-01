@@ -1,3 +1,4 @@
+import ApassyCompanionKit
 import Foundation
 
 // Apassy Connect on this iPhone (contract ios-core-v1 section 5.14, plan s7 unit I1): the iPhone
@@ -266,24 +267,9 @@ public struct ConnectStatus: Codable, Sendable, Equatable {
 }
 
 /// Whether `text` is the code of "Add a device…" of Apassy Connect on the Mac:
-/// `apassy_alk_<account id>_<64 hex>_<32 hex>`: the account id, the secret, and the fingerprint of the
-/// keys (connect-account-v1 section 2), 123 characters in all. Returns the trimmed code, or
-/// nil. The core checks it again.
+/// `apassy_alk_<account id>_<64 hex>_<32 hex>` (connect-account-v1 section 2). Returns the trimmed
+/// code, or nil. The form is the one of `ApassyCode`, the classifier of every scanned code; the
+/// core checks it again.
 public func connectLinkCode(_ text: String) -> String? {
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard trimmed.hasPrefix("apassy_alk_") else { return nil }
-    let rest = trimmed.dropFirst("apassy_alk_".count)
-    let base32 = Set("abcdefghijklmnopqrstuvwxyz234567")
-    let hex = Set("0123456789abcdef")
-    let account = rest.prefix(14)
-    guard account.count == 14, account.hasPrefix("acc_"), account.dropFirst(4).allSatisfy(base32.contains),
-        rest.dropFirst(14).first == "_"
-    else { return nil }
-    let tail = rest.dropFirst(15)
-    guard tail.count == 64 + 1 + 32 else { return nil }
-    let secret = tail.prefix(64)
-    let fingerprint = tail.dropFirst(65)
-    guard secret.allSatisfy(hex.contains), tail.dropFirst(64).first == "_", fingerprint.allSatisfy(hex.contains)
-    else { return nil }
-    return trimmed
+    ApassyCode.connectCode(text)
 }

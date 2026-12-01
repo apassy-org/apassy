@@ -16,6 +16,8 @@ final class AppModel {
 
     private(set) var phase: Phase = .starting
     private let store: any PairingStore
+    /// The flow that takes the Mac's code instead of a Wi-Fi pairing (`RootModel.connectInstead`).
+    @ObservationIgnored var connectInstead: @MainActor (String?) -> Void = { _ in }
 
     init(store: any PairingStore = KeychainPairingStore()) {
         self.store = store
@@ -50,6 +52,7 @@ final class AppModel {
                 makeClient: { link, keys in
                     CompanionClient(link: link, deviceID: DeviceID.random(), keys: PromptTrackingKeys(inner: keys))
                 },
+                onConnectInstead: { [weak self] code in self?.connectInstead(code) },
                 onPaired: { [weak self] record, keys in
                     guard let self else { return }
                     phase = .paired(makeSession(record: record, keys: keys))

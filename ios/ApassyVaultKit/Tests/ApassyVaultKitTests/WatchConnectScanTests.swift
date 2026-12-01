@@ -36,8 +36,10 @@ import Testing
         let cases = [
             ("https://100.64.0.7:8444/pair#apassy_tcd_\(String(repeating: "cd", count: 32))&pin=\(pin)", "sets up a node"),
             ("https://relay.example.test/link#\(code)", "only syncs a vault"),
-            ("https://example.test/not-apassy", "not an Apassy Connect code"),
-            ("", "not an Apassy Connect code"),
+            ("https://example.test/not-apassy", "This is not an Apassy code."),
+            ("", "This is not an Apassy code."),
+            ("apassy_alk_acc_k7m2q4x3ca_\(String(repeating: "cd", count: 32))_\(String(repeating: "ab", count: 16))",
+             "can't add an Apple Watch"),
         ]
         for (link, expected) in cases {
             let scan = WatchConnectScan()
@@ -48,7 +50,8 @@ import Testing
                 continue
             }
             #expect(message.contains(expected))
-            #expect(message.contains("Settings › Devices"))
+            #expect(message.contains("Settings › Devices › Add a Device…"))
+            #expect(!message.contains("Add an iPhone or a Mac"))
             #expect(scan.outgoing == nil)
         }
     }

@@ -987,16 +987,40 @@ struct QuestionsModelTests {
         pairing.model.finish()
     }
 
+    @Test("Connect this iPhone takes each kind of the Mac's codes: a Connect code goes to the join of Connect")
+    func everyKindOfCode() async {
+        let connect = "apassy_alk_acc_k7m2q4x3ca_\(String(repeating: "cd", count: 32))_\(String(repeating: "ab", count: 16))"
+        let fixture = Fixture()
+        await fixture.model.refresh()
+        #expect(QuestionsModel.isConnectionCode(connect))
+        await fixture.model.startAttach(link: "  \(connect)\n")
+        #expect(fixture.model.attach == .connect(connect))
+        #expect(fixture.model.handsOn)
+        #expect(await fixture.service.attachedAnswerKey() == nil)
+        fixture.model.dismissAttach()
+        #expect(fixture.model.attach == nil)
+
+        // A node pairing code keeps its note; a cut Connect code gets the core's reason.
+        let node = "https://100.64.0.7:8444/pair#apassy_tcd_\(String(repeating: "cd", count: 32))"
+        for (text, reason) in [(node, ApassyCode.nodePairingText), ("apassy_alk_", ApassyCode.connectInvalidText)] {
+            #expect(!QuestionsModel.isConnectionCode(text))
+            await fixture.model.startAttach(link: text)
+            #expect(fixture.model.attach == .failed(reason))
+        }
+        #expect(await fixture.service.attachedAnswerKey() == nil)
+    }
+
     @Test("a device link connects the vault after the Mac confirms")
     func attach() async {
         let fixture = Fixture()
         await fixture.model.refresh()
         #expect(fixture.model.phase == .off)
         await fixture.model.startAttach(link: "not a link")
-        guard case .failed = fixture.model.attach else {
+        guard case .failed(let message) = fixture.model.attach else {
             Issue.record("a text that is not a link started")
             return
         }
+        #expect(message == ApassyCode.notApassyText)
         await fixture.model.startAttach(
             link: "https://apassy-relay.example/link#apassy_lnk_t_7k2m5q4x3c_00", pollInterval: .milliseconds(10))
         guard case .waiting(let info) = fixture.model.attach else {

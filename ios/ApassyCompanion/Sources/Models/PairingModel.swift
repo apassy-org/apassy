@@ -37,6 +37,9 @@ final class PairingModel {
     private let makeKeys: () throws -> any CompanionKeys
     private let makeClient: (PairingLink, any CompanionKeys) -> CompanionClient
     private let onPaired: @MainActor (PairingRecord, any CompanionKeys) -> Void
+    /// The flow that takes the Mac's code instead (`RootModel.connectInstead`): "Connect this
+    /// iPhone" of the welcome (nil), or a device link or Connect code scanned here (its text).
+    private let onConnectInstead: @MainActor (String?) -> Void
     private var task: Task<Void, Never>?
     private var finished: (record: PairingRecord, keys: any CompanionKeys)?
     /// A QR from the vault scanner, held only until the owner confirms the companion flow.
@@ -53,6 +56,7 @@ final class PairingModel {
         makeClient: @escaping (PairingLink, any CompanionKeys) -> CompanionClient = { link, keys in
             CompanionClient(link: link, deviceID: DeviceID.random(), keys: keys)
         },
+        onConnectInstead: @escaping @MainActor (String?) -> Void = { _ in },
         onPaired: @escaping @MainActor (PairingRecord, any CompanionKeys) -> Void
     ) {
         self.store = store
@@ -62,6 +66,7 @@ final class PairingModel {
         self.makeKeys = makeKeys
         self.makeClient = makeClient
         self.onPaired = onPaired
+        self.onConnectInstead = onConnectInstead
     }
 
     /// The name as it goes to the Mac: no `White_Space` scalar at the start or the end.
@@ -99,16 +104,19 @@ final class PairingModel {
         case .welcome, .scan, .denied, .expired, .failed: break
         default: return "Finish or cancel the current companion pairing before scanning another code."
         }
-        do {
-            _ = try PairingLink.parse(payload)
-        } catch {
-            return error.localizedDescription
-        }
+        let code = ApassyCode.classify(payload)
+        guard case .wifiPairing = code else { return code.problem ?? ApassyCode.notApassyText }
         scannedCode = payload
         scanNote = nil
-        notice = "This code pairs the iPhone companion to approve agent runs on your Mac. Select Continue to pair."
+        notice = "This code pairs this iPhone with your Mac on Wi-Fi. Select Continue."
         step = .welcome
         return nil
+    }
+
+    /// "Connect this iPhone" of the welcome: the Mac makes no new Wi-Fi codes (ADR 0028), so the
+    /// flow that takes the code of "Add a Device…" opens instead.
+    func connectInstead() {
+        onConnectInstead(nil)
     }
 
     func backToWelcome() {
@@ -126,14 +134,22 @@ final class PairingModel {
         step = .scan
     }
 
-    /// A code came from the scanner. A code that is not a usable pairing link only sets a note.
+    /// A code came from the scanner (`ApassyCode`, the one classifier of every scanner). A Wi-Fi
+    /// link pairs; a device link or a Connect code goes to the flow that takes it; any other text
+    /// only sets a note.
     func handleScan(_ payload: String) {
         guard case .scan = step else { return }
+        let code = ApassyCode.classify(payload)
         let link: PairingLink
-        do {
-            link = try PairingLink.parse(payload)
-        } catch {
-            scanNote = error.localizedDescription
+        switch code {
+        case .wifiPairing(let parsed):
+            link = parsed
+        case .deviceLink, .connect:
+            scanNote = nil
+            onConnectInstead(payload.trimmingCharacters(in: .whitespacesAndNewlines))
+            return
+        case .nodePairing, .unusable, .notApassy:
+            scanNote = code.problem
             return
         }
         scanNote = nil
@@ -266,7 +282,7 @@ final class PairingModel {
             step = .failed(
                 title: "The pairing could not be saved",
                 message:
-                    "The Mac paired with this iPhone, but the keychain refused to save it. \(error.localizedDescription) Remove this iPhone in Settings > iPhone companion in Apassy on your Mac, then pair again."
+                    "The Mac paired with this iPhone, but the keychain refused to save it. \(error.localizedDescription) Remove this iPhone in Apassy › Settings › Devices on your Mac."
             )
             return
         }

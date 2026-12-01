@@ -43,10 +43,13 @@ struct AgentsView: View {
         .sheet(
             isPresented: $showsConnect,
             onDismiss: {
-                let opensCompanion = questions?.attach == .companion
-                let opensRequests = questions?.attach == .attached
-                questions?.dismissAttach()
-                if opensCompanion { root?.openPreparedCompanion() }
+                let opensRequests: Bool
+                if let root {
+                    opensRequests = root.connectSheetDismissed()
+                } else {
+                    opensRequests = questions?.attach == .attached
+                    questions?.dismissAttach()
+                }
                 if opensRequests {
                     ui?.tab = .decisions
                     close?()
@@ -119,7 +122,7 @@ struct AgentsView: View {
                     close?()
                 }
                 .buttonStyle(.bordered)
-            case .pairOnWiFi, nil:
+            case nil:
                 EmptyView()
             }
         }
