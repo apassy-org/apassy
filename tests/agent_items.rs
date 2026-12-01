@@ -1551,11 +1551,11 @@ fn one_field_saves_one_key_with_its_variable() {
     });
     assert_eq!(saved.fields[0].env_name, "MAIL_API_KEY");
     let answer = waiter.join().expect("waiter");
-    let result = result(&answer);
-    assert_eq!(result["item_id"].as_u64(), Some(saved.item.id));
-    assert_eq!(result["env_name"], "MAIL_API_KEY");
-    assert_eq!(result["fields"][0]["name"], "API key");
-    assert_eq!(result["fields"][0]["env_name"], "MAIL_API_KEY");
+    let answered = result(&answer);
+    assert_eq!(answered["item_id"].as_u64(), Some(saved.item.id));
+    assert_eq!(answered["env_name"], "MAIL_API_KEY");
+    assert_eq!(answered["fields"][0]["name"], "API key");
+    assert_eq!(answered["fields"][0]["env_name"], "MAIL_API_KEY");
     assert_eq!(reveal(&fx, saved.item.id), pasted, "trimmed");
     assert_nowhere(&fx, &[&answer], pasted);
 }
@@ -1624,9 +1624,9 @@ fn several_fields_save_one_item_with_a_variable_for_each() {
         ]
     );
     let answer = waiter.join().expect("waiter");
-    let result = result(&answer);
-    assert_eq!(result["item_id"].as_u64(), Some(saved.item.id));
-    let listed: Vec<(String, String)> = result["fields"]
+    let answered = result(&answer);
+    assert_eq!(answered["item_id"].as_u64(), Some(saved.item.id));
+    let listed: Vec<(String, String)> = answered["fields"]
         .as_array()
         .expect("fields")
         .iter()
