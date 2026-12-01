@@ -2250,7 +2250,7 @@ pub(super) use live::{NodeCache, section, status_line};
 #[cfg(feature = "vault")]
 pub(crate) use live::RevokeRequest;
 #[cfg(all(test, feature = "vault"))]
-pub(crate) use live::route_facts;
+pub(crate) use live::{route_facts, start as guide_pick_for_test};
 
 /// The vault build: the view from the vault, the node cache, the account of Apassy
 /// Connect, and the owner check.

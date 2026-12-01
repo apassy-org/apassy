@@ -1973,8 +1973,8 @@ fn devices_of_a_vault_without_a_team_show_this_mac_and_the_add_button() {
 
 /// "Add a Device…" opens the guide at "What are you adding?". Without a team, Apassy
 /// Connect, or the direct connection, the one way left is "Set Up Apassy Connect…",
-/// which opens Settings › Connect. With the vault's team on the owner's server, an Apple
-/// Watch gets the code of that team, and the step says where the iPhone scans it.
+/// which opens Settings › Connect. With the vault's team on the owner's server, the route
+/// is that team (its code sheet: `sync_tests`, through the same guide).
 #[test]
 fn the_add_button_opens_the_guide_and_picks_the_route() {
     let dir = TempDir::new().expect("temp dir");
@@ -2033,34 +2033,11 @@ fn the_add_button_opens_the_guide_and_picks_the_route() {
         devices::AddRoute::Team,
         "{facts:?}"
     );
-    app.ui.devices.sheet = Some(DevicesSheet::Guide(GuideStep::Choose));
-    let mut texts = Vec::new();
-    for _ in 0..3 {
-        texts = frame(&ctx, &mut app, TALL, Vec::new());
-    }
-    let at = center_of(&texts, "Apple Watch", TALL.x).expect("the Apple Watch row");
-    click(&ctx, &mut app, TALL, at);
-    assert_eq!(app.ui.devices.adding, Some(AddKind::Watch));
-    assert!(
-        matches!(
-            &app.ui.sheet,
-            Some(super::Sheet::Vault(super::super::vaults::VaultSheet::Sync(
-                super::super::sync::SyncSheet::AddIphone { .. }
-            )))
-        ),
-        "the code of the vault's team: {:?}, a sheet {}, {}",
-        app.ui.devices.sheet,
-        app.ui.sheet.is_some(),
-        app.status_text
+    assert_eq!(
+        devices::add_route(AddKind::Mac, facts),
+        devices::AddRoute::Team,
+        "{facts:?}"
     );
-    let mut texts = Vec::new();
-    for _ in 0..3 {
-        texts = frame(&ctx, &mut app, TALL, Vec::new());
-    }
-    let text = joined(&texts);
-    for expected in ["Step 2 of 3", devices::SCAN_TITLE, devices::SCAN_WATCH] {
-        assert!(text.contains(expected), "{expected}: {text}");
-    }
 }
 
 /// With a sync team, the devices of the vault show with how they connect, and "Remove

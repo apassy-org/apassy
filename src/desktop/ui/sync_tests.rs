@@ -3416,7 +3416,13 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
     a.questions_settle_for_test();
     let membership = questions_of(&a).expect("on");
 
-    a.questions_add_iphone(None);
+    // "Add a Device…" › iPhone: the guide picks the vault's team on this server.
+    super::devices::guide_pick_for_test(
+        &mut a,
+        &egui::Context::default(),
+        super::devices::AddKind::Iphone,
+    );
+    assert_eq!(a.ui.devices.adding, Some(super::devices::AddKind::Iphone));
     assert!(
         matches!(
             &a.ui.sheet,

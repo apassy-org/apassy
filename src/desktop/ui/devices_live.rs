@@ -1015,7 +1015,7 @@ fn act(app: &mut DesktopApp, ctx: &egui::Context, view: &DevicesView, action: Ac
 
 /// Step 1 chose `kind`: the route, then its flow. A route that waits for the Apassy
 /// Connect route of the node keeps the guide open until it runs.
-fn start(app: &mut DesktopApp, ctx: &egui::Context, kind: AddKind) {
+pub(crate) fn start(app: &mut DesktopApp, ctx: &egui::Context, kind: AddKind) {
     let facts = route_facts(app);
     let route = super::add_route(kind, facts);
     app.ui.devices.adding = Some(kind);
