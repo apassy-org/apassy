@@ -297,6 +297,7 @@ pub(super) fn load(
                 }
                 (LogKind::Run, crate::vault::ActivityDecision::Deny) => LogOutcome::NotAllowed,
                 (LogKind::Run, _) => LogOutcome::Failed,
+                (LogKind::Request, _) if token_expired(&row.reason) => LogOutcome::TokenExpired,
                 (LogKind::Request, _) => LogOutcome::DeniedByBouncer,
                 (LogKind::Connect, _) => LogOutcome::AllowedByYou,
                 _ => LogOutcome::ByYou,
@@ -365,9 +366,16 @@ fn activity_only_refusal(row: &crate::desktop::owner_store::AgentActivityRow) ->
         row.reason.as_str(),
         "The token is not valid or the agent is revoked."
             | "The cloud agent is revoked or not in this vault."
-            | "The token of the remote agent expired. Connect the agent again: give it the MCP address of Bouncer > Agents."
-    ) || (row.reason.starts_with("The agent token expired on ")
-        && row.reason.ends_with(". Rotate the token in Agents."))
+    ) || token_expired(&row.reason)
+}
+
+/// The broker refused an expired token (`src/broker/decide.rs`, `src/broker/run.rs`):
+/// of an agent of this Mac, or of a remote agent. Keep the messages exact.
+pub(super) fn token_expired(reason: &str) -> bool {
+    reason
+        == "The token of the remote agent expired. Connect the agent again: give it the MCP address of Bouncer > Agents."
+        || (reason.starts_with("The agent token expired on ")
+            && reason.ends_with(". Rotate the token in Agents."))
 }
 
 /// The agents and the runs of one other Mac from its feed.

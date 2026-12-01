@@ -191,6 +191,7 @@ pub(super) fn banners(
             approval_banner(app, ui, pending);
         }
     });
+    ui.scope(|ui| token_banner(app, ui));
     ui.scope(|ui| super::updates::banner(app, ui));
     ui.scope(|ui| super::sync::banner(app, ui));
 }
@@ -357,10 +358,70 @@ fn watch_approvals(app: &mut DesktopApp, ctx: &egui::Context) -> Pending {
 /// rotates it; a revoked agent needs nothing.
 #[cfg(feature = "vault")]
 pub(super) fn expired_tokens(agents: &[crate::vault::AgentSummary], now: u64) -> usize {
+    expired_agents(agents, now).count()
+}
+
+#[cfg(feature = "vault")]
+pub(super) fn expired_agents(
+    agents: &[crate::vault::AgentSummary],
+    now: u64,
+) -> impl Iterator<Item = &crate::vault::AgentSummary> {
     agents
         .iter()
-        .filter(|agent| !agent.revoked && agent.token_expired_at(now))
-        .count()
+        .filter(move |agent| !agent.revoked && agent.token_expired_at(now))
+}
+
+/// The title and the button of the token banner, for the names of the agents whose
+/// token expired: one agent reconnects at once, several open Agents.
+#[cfg(feature = "vault")]
+pub(super) fn token_banner_words(names: &[&str]) -> Option<(String, &'static str)> {
+    let clip = super::bouncer::clip;
+    match names {
+        [] => None,
+        [name] => Some((format!("Token expired: {}", clip(name)), "Reconnect…")),
+        names => {
+            let shown: Vec<String> = names.iter().take(2).copied().map(clip).collect();
+            let list = match names.len() - shown.len() {
+                0 => shown.join(", "),
+                more => format!("{} and {more} more", shown.join(", ")),
+            };
+            Some((format!("Tokens expired: {list}"), "Show Agents"))
+        }
+    }
+}
+
+/// An agent whose token expired is refused on every request, so say it on top of each
+/// detail. The page of that agent shows its own notice instead.
+#[cfg(feature = "vault")]
+fn token_banner(app: &mut DesktopApp, ui: &mut egui::Ui) {
+    let agents = app.owner_ui.session.agents().unwrap_or_default();
+    let open = match (&app.place, &app.ui.agent_page.open) {
+        (Place::Agents, Some(super::bouncer::AgentRef::Local(id))) => Some(*id),
+        _ => None,
+    };
+    let expired: Vec<&crate::vault::AgentSummary> = expired_agents(&agents, kit::now())
+        .filter(|agent| Some(agent.id) != open)
+        .collect();
+    let names: Vec<&str> = expired.iter().map(|agent| agent.name.as_str()).collect();
+    let Some((title, button)) = token_banner_words(&names) else {
+        return;
+    };
+    let clicked = kit::notice(ui, Tone::Warning, &title, None, |ui| {
+        kit::small_button(ui, button, Style::Prominent).clicked()
+    });
+    if !clicked {
+        return;
+    }
+    match expired.as_slice() {
+        [agent] => {
+            let ctx = ui.ctx().clone();
+            super::agent_onboarding::reconnect(app, &ctx, &agent.name);
+        }
+        _ => {
+            app.ui.agent_page.open = None;
+            super::sidebar::navigate(app, Place::Agents);
+        }
+    }
 }
 
 /// A question that waits for the owner, on top of each detail but Decisions. "Review"
@@ -533,5 +594,28 @@ mod tests {
         assert_eq!(super::expired_tokens(&agents, 99), 0);
         assert_eq!(super::expired_tokens(&agents, 100), 1);
         assert_eq!(super::expired_tokens(&agents, 600), 2);
+    }
+
+    #[test]
+    fn the_token_banner_names_the_agents_in_few_words() {
+        use super::token_banner_words as words;
+        assert_eq!(words(&[]), None);
+        assert_eq!(
+            words(&["T3 Code"]),
+            Some(("Token expired: T3 Code".to_owned(), "Reconnect…"))
+        );
+        assert_eq!(
+            words(&["T3 Code", "Codex"]),
+            Some(("Tokens expired: T3 Code, Codex".to_owned(), "Show Agents"))
+        );
+        assert_eq!(
+            words(&["A", "B", "C", "D"]),
+            Some(("Tokens expired: A, B and 2 more".to_owned(), "Show Agents"))
+        );
+        // A name is shown as every name is: no control character, cut when long.
+        let long = format!("Agent\u{7}{}", "x".repeat(200));
+        let (title, _) = words(&[long.as_str()]).unwrap();
+        assert!(!title.contains('\u{7}'));
+        assert!(title.chars().count() < 120, "{title}");
     }
 }
