@@ -355,9 +355,10 @@ impl Process {
         }) {
             // A ptrace request applies only after the tracer has consumed the stop.
             // The attack can reach its exec stop before our process watch exists, so
-            // reap that non-terminal status first. `reap` keeps the process unreaped
-            // for a stop and records it if it exited in the meantime.
-            if self.reap(libc::WUNTRACED)?.is_some() {
+            // consume that non-terminal status first. macOS can briefly answer
+            // `ECHILD` while it transfers the trace stop to the parent; keep waiting
+            // for the actual event instead of returning from `Drop` without reaping.
+            if self.consume_trace_stop()?.is_some() {
                 return Ok(());
             }
             // SAFETY: this process is the tracee's parent and tracer, `self.pid` is an
@@ -374,6 +375,45 @@ impl Process {
         match self.signal(libc::SIGKILL) {
             Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(()),
             other => other,
+        }
+    }
+
+    /// Wait for and consume the trace stop that makes `PT_KILL` legal. Returns an
+    /// exit status if the process ended before the stop became waitable.
+    fn consume_trace_stop(&mut self) -> io::Result<Option<ExitStatus>> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut raw = 0;
+            // SAFETY: `raw` is a valid place for the status; `self.pid` is the
+            // tracee created by this process.
+            let result =
+                unsafe { libc::waitpid(self.pid, &mut raw, libc::WNOHANG | libc::WUNTRACED) };
+            if result == self.pid {
+                if libc::WIFSTOPPED(raw) {
+                    return Ok(None);
+                }
+                if !libc::WIFCONTINUED(raw) {
+                    let status = ExitStatus::from_raw(raw);
+                    self.status = Some(status);
+                    self.suspended = false;
+                    self.watch = None;
+                    return Ok(Some(status));
+                }
+            } else if result == -1 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted
+                    && err.raw_os_error() != Some(libc::ECHILD)
+                {
+                    return Err(err);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the traced helper stop did not become waitable",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
