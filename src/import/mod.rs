@@ -108,24 +108,13 @@ pub enum Category {
     /// A personal or financial category, such as a credit card or a passport. It
     /// becomes a custom secret in which every value is hidden but a few plain ones
     /// (the card type, the issuing country or state, the document type, the bank
-    /// name, the expiry). It is not selected first.
+    /// name, the expiry).
     Personal,
     /// A 1Password document: a file. Apassy does not store files, so it does not
     /// import it.
     Document,
     /// A row of the CSV export. The CSV export has no category.
     CsvRow,
-}
-
-impl Category {
-    /// Selected by default in the preview. Apassy is for the credentials that agents
-    /// use: API credentials, SSH keys, databases, and servers.
-    pub fn selected_by_default(self) -> bool {
-        matches!(
-            self,
-            Self::ApiCredential | Self::SshKey | Self::Database | Self::Server
-        )
-    }
 }
 
 /// An item as it goes into the vault. Debug redacts the notes and the values.
@@ -252,12 +241,11 @@ impl ImportItem {
         matches!(self.outcome, Outcome::Ready(_))
     }
 
-    /// The first selection of the item in the preview.
+    /// The first selection of the item in the preview: each item that can be imported,
+    /// but not one that is in the vault already or archived in the export. A person who
+    /// moves from another password manager brings all of it.
     pub fn selected_by_default(&self) -> bool {
-        self.can_import()
-            && !self.duplicate
-            && !self.archived
-            && self.category.selected_by_default()
+        self.can_import() && !self.duplicate && !self.archived
     }
 
     /// The draft, for the import. The item keeps only its labels.

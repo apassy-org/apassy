@@ -70,8 +70,8 @@ impl ImportState {
         self.report.is_some()
     }
 
-    /// Read the export file at the typed path. Items that are already in the vault are
-    /// marked and not selected.
+    /// Read the export file at the typed path. Each item that can be imported is
+    /// selected; items that are already in the vault are marked and not selected.
     pub(crate) fn read(&mut self, session: &OwnerSession) {
         self.forget();
         let path = expand_home(self.path.trim());
@@ -341,7 +341,7 @@ fn preview_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
             return;
         };
         let subtitle = format!(
-            "{} in the {}. Apassy can import {}. Apassy is for the credentials that agents use, so API credentials, SSH keys, databases, and servers are selected. Logins, passwords, notes, cards, and identities are not. Agents get no access.",
+            "{} in the {}. Apassy can import {}. Agents get no access to imported items.",
             count(preview.items.len(), "item", "items"),
             preview.format.label(),
             preview.importable(),
@@ -504,9 +504,11 @@ fn report_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
                 kit::section(
                     ui,
                     Some("The export file"),
-                    Some(
-                        "On an SSD, a deletion is not a secure wipe: the data can stay on the disk until the disk reuses the space. FileVault keeps it encrypted. If the file is also in the Trash or in a backup, delete it there too.",
-                    ),
+                    Some(if cfg!(target_os = "linux") {
+                        "On an SSD, a deletion is not a secure wipe: the data can stay on the disk until the disk reuses the space. Disk encryption keeps it encrypted. If the file is also in the trash or in a backup, delete it there too."
+                    } else {
+                        "On an SSD, a deletion is not a secure wipe: the data can stay on the disk until the disk reuses the space. FileVault keeps it encrypted. If the file is also in the Trash or in a backup, delete it there too."
+                    }),
                     |s| {
                         s.labeled(
                             "File",
@@ -832,11 +834,14 @@ mod tests {
             "Engineering · Login → Login",
             "Engineering · SSH Key → SSH key",
             "Engineering · Credit Card → Custom",
-            "Import 3 credentials",
+            "Agents get no access to imported items.",
+            "Import 5 credentials",
         ] {
             assert!(text.contains(shown), "missing {shown}: {text}");
         }
-        assert_eq!(app.import.selected, [true, false, true, true, false]);
+        // Each item that can be imported starts selected, logins too.
+        assert_eq!(app.import.selected, [true, true, true, true, true]);
+        assert!(!text.contains("Apassy is for the credentials"), "{text}");
         assert!(!text.contains("Already in the vault"));
 
         // Select all takes each item that can be imported (the card too), and none

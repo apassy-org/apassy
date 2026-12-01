@@ -300,7 +300,7 @@ fn every_category_maps_to_its_kind() {
         login.draft().unwrap().notes(),
         "Recovery codes are in the safe."
     );
-    assert!(!login.selected_by_default());
+    assert!(login.selected_by_default());
 
     let db = find(&preview, "Prod DB");
     assert_eq!(db.kind(), Some(CredentialKind::Database));
@@ -364,7 +364,7 @@ fn every_category_maps_to_its_kind() {
     assert_eq!(password.kind(), Some(CredentialKind::Custom));
     assert_eq!(value(password, "secret"), ("SYNTH-OP-wifi", true));
     assert!(password.warnings.is_empty());
-    assert!(!password.selected_by_default());
+    assert!(password.selected_by_default());
 
     let note = find(&preview, "Recovery");
     assert_eq!(note.kind(), Some(CredentialKind::Custom));
@@ -373,7 +373,7 @@ fn every_category_maps_to_its_kind() {
         ("SYNTH-OP-note-body line 1\nline 2", true)
     );
     assert_eq!(note.draft().unwrap().notes(), "");
-    assert!(!note.selected_by_default());
+    assert!(note.selected_by_default());
 
     // A credit card is a custom secret: the card number is the secret, not selected.
     let card = find(&preview, "Visa");
@@ -382,7 +382,7 @@ fn every_category_maps_to_its_kind() {
     assert_eq!(value(card, "secret"), ("SYNTH-OP-4111", true));
     assert_eq!(card.draft().unwrap().tags(), ["work", "card", "1password"]);
     assert!(card.warnings.iter().any(|w| w.contains("Credit Card")));
-    assert!(!card.selected_by_default());
+    assert!(card.selected_by_default());
 
     // A document is a file.
     let scan = find(&preview, "Scan");
@@ -402,7 +402,7 @@ fn every_category_maps_to_its_kind() {
             .iter()
             .any(|w| w.contains("Software License"))
     );
-    assert!(!license.selected_by_default());
+    assert!(license.selected_by_default());
 
     let no_user = find(&preview, "No user");
     assert_eq!(no_user.kind(), Some(CredentialKind::Custom));
@@ -688,7 +688,7 @@ fn personal_categories_import_as_hidden_custom_secrets() {
         assert_eq!(item.category_label, label, "{title}");
         assert_eq!(item.kind(), Some(CredentialKind::Custom), "{title}");
         assert_eq!(value(item, "secret"), (main, true), "{title}");
-        assert!(!item.selected_by_default(), "{title}");
+        assert!(item.selected_by_default(), "{title}");
         let draft = item.draft().unwrap();
         assert_eq!(draft.tags(), ["work", tag, "1password"], "{title}");
         assert!(item.warnings.iter().any(|w| w.contains(label)), "{title}");
@@ -1003,17 +1003,23 @@ fn matching_names_do_not_change_account_selection() {
         .filter(|(_, on)| **on)
         .map(|(item, _)| item.title.as_str())
         .collect();
-    // A database item that becomes a custom secret keeps the database default.
-    assert_eq!(
-        selected,
-        [
-            "Stripe test key",
-            "Prod DB",
-            "Cache",
-            "Build box",
-            "Deploy key"
-        ]
-    );
+    // Each item that can be imported starts selected, but not an archived one.
+    let expected: Vec<&str> = preview
+        .items
+        .iter()
+        .filter(|item| item.can_import() && !item.archived && !item.duplicate)
+        .map(|item| item.title.as_str())
+        .collect();
+    assert_eq!(selected, expected);
+    for title in [
+        "Stripe test key",
+        "Prod DB",
+        "Cache",
+        "Build box",
+        "Deploy key",
+    ] {
+        assert!(selected.contains(&title), "{title}");
+    }
 }
 
 #[test]
@@ -1084,7 +1090,7 @@ fn csv_rows_map_with_quoting_line_breaks_and_unknown_columns() {
     assert_eq!(detail(mail, "Recovery Code"), ("SYNTH-OP-recovery", true));
     assert_eq!(mail.draft().unwrap().notes(), "line 1\nline 2");
     assert_eq!(mail.draft().unwrap().tags(), ["home", "mail", "1password"]);
-    assert!(!mail.selected_by_default());
+    assert!(mail.selected_by_default());
 
     let api = &preview.items[1];
     assert_eq!(api.kind(), Some(CredentialKind::Custom));
