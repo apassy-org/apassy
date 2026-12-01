@@ -225,6 +225,30 @@ struct JoinModelTests {
             })
     }
 
+    @Test("a relay with no copy of the vault offers iCloud Drive to a join for approvals")
+    func relayEmptyOffersICloud() async throws {
+        let fixture = Fixture(purpose: .approvals)
+        await fixture.service.failNextJoin(VaultError(.relayEmpty, "The relay has no copy of this vault yet."))
+        fixture.model.handleCode(link)
+        await fixture.model.start()
+        #expect(fixture.model.step == .failed(title: JoinModel.relayEmptyTitle, message: JoinModel.relayEmptyMessage))
+        #expect(fixture.model.offersICloud)
+        await fixture.model.endJoin()
+        #expect(!fixture.model.offersICloud)
+        #expect(try await fixture.service.info().join == nil)
+
+        // A join for the vault keeps the core's message and offers only a new code.
+        let vault = Fixture()
+        await vault.service.failNextJoin(VaultError(.relayEmpty, "The relay has no copy of this vault yet."))
+        vault.model.handleCode(link)
+        await vault.model.start()
+        #expect(!vault.model.offersICloud)
+        guard case .failed(_, let message) = vault.model.step else { Issue.record("no failure"); return }
+        #expect(message == "The relay has no copy of this vault yet.")
+        vault.model.startAgain()
+        #expect(vault.model.step == .scan)
+    }
+
     @Test("a wrong passphrase keeps the step with a message")
     func wrongPassphrase() async {
         let fixture = Fixture()

@@ -367,14 +367,28 @@ struct JoinFlowView: View {
 
     private func failed(_ title: String, _ message: String) -> some View {
         PairingScreen {
-            PairingHero(symbol: "exclamationmark.triangle.fill", tint: .orange, title: title, message: message)
+            PairingHero(
+                symbol: model.offersICloud ? "icloud" : "exclamationmark.triangle.fill",
+                tint: model.offersICloud ? .accentColor : .orange, title: title, message: message)
         } actions: {
+            if model.offersICloud {
+                Button {
+                    Task {
+                        await model.endJoin()
+                        root?.approvalsFromICloud()
+                    }
+                } label: {
+                    Label("Vault in iCloud Drive", systemImage: "icloud").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.glassProminent)
+                .accessibilityIdentifier("join.icloud")
+            }
             Button {
                 model.startAgain()
             } label: {
                 Text("Scan a new code").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.glassProminent)
+            .buttonStyle(model.offersICloud ? AnyPrimitiveButtonStyle(.glass) : AnyPrimitiveButtonStyle(.glassProminent))
             cancelButton
         }
     }

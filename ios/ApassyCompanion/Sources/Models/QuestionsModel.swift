@@ -684,7 +684,15 @@ final class QuestionsModel {
         guard isCurrentUnanswered(question), scopedDeliveries[question.requestIdentity] != .sending,
             let card = question.card, let offered = Self.offeredChoice(choice.answer, card: card) else { return }
         await deliver(choice.answer, for: question,
-            reason: Self.faceIDReason(agent: card.run.agent, answer: offered.label))
+            reason: Self.faceIDReason(agent: card.run.agent, answer: offered.label),
+            everyTime: Self.asksEveryTime(card))
+    }
+
+    /// A production request asks for Face ID at each answer that gives authority, whatever the
+    /// time of Settings › Security › Ask for Face ID (IOS-07). An item that is production only by
+    /// default counts: "Allow as dev" makes the bouncer less careful with it.
+    static func asksEveryTime(_ card: QuestionCard) -> Bool {
+        card.question.production || card.question.items.contains { $0.production || $0.unconfirmed }
     }
 
     /// The warning line of a connect request: the owner allows only the request whose code the
@@ -738,7 +746,9 @@ final class QuestionsModel {
 
     /// Prepare, sign (Face ID for an answer that gives authority, with `reason`), and post
     /// `answer` for `question`; the caller checked that the question offers it.
-    private func deliver(_ answer: RemoteAnswer, for question: RemoteQuestion, reason: String) async {
+    private func deliver(
+        _ answer: RemoteAnswer, for question: RemoteQuestion, reason: String, everyTime: Bool = false
+    ) async {
         let generation = openGeneration
         if case .sent = scopedDeliveries[question.requestIdentity] { return }
         scopedDeliveries[question.requestIdentity] = .sending
@@ -764,7 +774,8 @@ final class QuestionsModel {
                 guard let signer = signers.signer(team: row.teamID, registered: row.answerKey) else {
                     throw VaultError(.notRegistered, Self.noKeyText)
                 }
-                signature = try await signer.sign(Data(prepared.answerString.utf8), reason: reason)
+                signature = try await signer.sign(
+                    Data(prepared.answerString.utf8), reason: reason, everyTime: everyTime)
             }
             guard generation == openGeneration else { return }
             if prepared.needsFaceID { await refresh() }

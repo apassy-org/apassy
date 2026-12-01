@@ -10,11 +10,18 @@ protocol AnswerSigner: Sendable {
     func publicKey() throws -> Data
     /// A signature (DER). The owner sees `reason` in the Face ID prompt.
     func sign(_ message: Data, reason: String) async throws -> Data
+    /// The same, and with `everyTime` Face ID asks now, whatever Settings › Security › Ask for
+    /// Face ID allows: the answers to a production request (IOS-07).
+    func sign(_ message: Data, reason: String, everyTime: Bool) async throws -> Data
     /// A new key, after a new Face ID enrollment made the old one unusable.
     func renew() throws -> Data
 }
 
 extension AnswerSigner {
+    func sign(_ message: Data, reason: String, everyTime: Bool) async throws -> Data {
+        try await sign(message, reason: reason)
+    }
+
     var canSignAccess: Bool { false }
     func signAccess(_ message: Data, reason: String, authentication: ApprovalAuthentication) async throws -> Data {
         throw CompanionKeyError.biometryUnavailable
@@ -138,9 +145,16 @@ private struct KeyAnswerSigner: AnswerSigner {
     func publicKey() throws -> Data { try keys().approvalPublicKey }
 
     func sign(_ message: Data, reason: String) async throws -> Data {
+        try await sign(message, reason: reason, everyTime: false)
+    }
+
+    func sign(_ message: Data, reason: String, everyTime: Bool) async throws -> Data {
         let keys = try keys()
         if keys.isSecureEnclave {
-            return try await keys.signAccessApproval(message, reason: reason, authentication: ApprovalAuthentication(window: .app))
+            // Without the window, the signature has a context of its own that was never
+            // evaluated, so the key asks for Face ID now, as AutoFill does.
+            return try await keys.signAccessApproval(
+                message, reason: reason, authentication: ApprovalAuthentication(window: everyTime ? nil : .app))
         }
         return try await keys.signApproval(message, reason: reason)
     }

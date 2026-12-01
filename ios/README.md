@@ -443,7 +443,9 @@ Approval signatures, vault unlock, reveal and copy explicitly use one evaluated
 `LAContext`. Key access controls remain unchanged (`biometryCurrentSet`, and
 `privateKeyUsage` for the approval key). The system can still refuse an operation
 or demand authentication. AutoFill receives no window and keeps fresh authentication
-per fill. The context is invalidated on expiry, protected-data unavailability,
+per fill. An answer that gives authority to a production request (a production item, or
+one that is production only by default) gets no window either: Face ID asks at each such
+answer (IOS-07, 2026-12-01). Dismiss needs no Face ID. The context is invalidated on expiry, protected-data unavailability,
 termination, setting change, enrollment change, and vault lock. Backgrounding alone
 does not end it; an actual vault lock, including Lock after Immediately, does.
 
