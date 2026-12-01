@@ -6,6 +6,10 @@
   name "Apassy". The signing identifier must be the same as the bundle ID:
   usernotificationsd refuses a client with another identifier.
   LSUIElement: no Dock icon and no menu.
+  NSUserNotificationAlertStyle "alert": the first style of the notifications
+  is "Alerts", which stay until they are closed, so a question is hard to miss
+  (ALERT-01). macOS uses it only when it first sees the bundle; the owner can
+  change it in System Settings > Notifications > Apassy.
 -->
 <plist version="1.0">
 <dict>
@@ -33,5 +37,7 @@
 	<string>15.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSUserNotificationAlertStyle</key>
+	<string>alert</string>
 </dict>
 </plist>
