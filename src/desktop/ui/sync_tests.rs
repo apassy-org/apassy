@@ -595,6 +595,8 @@ fn open_a_synced_vault_from_settings_keeps_the_open_vault_until_another_opens() 
 #[test]
 fn no_synced_file_found_shows_the_path_field_at_once() {
     let folders = folders();
+    fs::create_dir_all(&folders.icloud).expect("icloud folder");
+    fs::create_dir_all(&folders.dropbox).expect("dropbox folder");
     let mut b = folders.mac("mac-b");
     super::sync::begin_open(&mut b);
     let text = frames(&mut b);

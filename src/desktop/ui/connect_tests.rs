@@ -1000,20 +1000,26 @@ fn a_join_request_reaches_the_organizer_within_seconds() {
     });
     settle(&ctx, &mut app);
 
+    // The reads of the account itself (not of its lists or its group).
+    let reads = |connect: &FakeConnect| {
+        connect
+            .log()
+            .iter()
+            .filter(|line| line.as_str() == "GET /v1/account")
+            .count()
+    };
     // Settings closed, nothing pending: no read within `WATCH_EVERY`.
     app.place = crate::desktop::Place::CREDENTIALS;
     live::refreshed_ago_for_test(&mut app, live::WATCH_EVERY + Duration::from_secs(1));
-    let asked = connect.count("GET /v1/account");
+    let asked = reads(&connect);
     for _ in 0..5 {
         pass(&ctx, &mut app, live::step);
     }
     settle(&ctx, &mut app);
-    assert_eq!(connect.count("GET /v1/account"), asked, "no fast polling");
+    assert_eq!(reads(&connect), asked, "no fast polling");
     // Settings › Connect shows: it reads the account again.
     super::open_settings(&mut app, super::SettingsSection::Connect);
-    until(&ctx, &mut app, "a read for the page", |_| {
-        connect.count("GET /v1/account") > asked
-    });
+    until(&ctx, &mut app, "a read for the page", |_| reads(&connect) > asked);
     settle(&ctx, &mut app);
 
     act(&ctx, &mut app, Action::Invite);
