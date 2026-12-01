@@ -7,13 +7,14 @@ import SwiftUI
 /// companion), and Add Apple Watch (ADR 0039) when a watch with Apassy is paired.
 ///
 /// Each route uses the words of `docs/design/devices-settings-mockup.html`: "via your Mac" for a
-/// node on the tailnet (a pinned relay), "via Apassy relay", and "Wi-Fi".
+/// node on the tailnet (a pinned relay), "via Apassy Connect" or "via your own server", and "Wi-Fi".
 struct DevicesSettingsView: View {
     /// Closes the Settings sheet (`dismiss` here would only go back to the root).
     let close: DismissAction
     @Environment(RootModel.self) private var root
     @Environment(VaultUI.self) private var ui: VaultUI?
     @State private var connect: ConnectStatus?
+    @State private var showsConnect = false
 
     var body: some View {
         Form {
@@ -24,6 +25,14 @@ struct DevicesSettingsView: View {
                 MacReachRow(connect: connect)
                 QuestionsStateRow()
                 MacPairingRow()
+                // The Mac makes no new Wi-Fi pairing codes (ADR 0028): the one way to connect
+                // takes the code of "Add a Device…" on the Mac.
+                if !root.companionIsPaired, root.questions?.canConnect == true {
+                    Button("Connect this iPhone", systemImage: "qrcode.viewfinder") {
+                        if root.isDemo { root.showNotAvailableInDemo() } else { showsConnect = true }
+                    }
+                    .accessibilityIdentifier("devices.connect")
+                }
                 if root.isDemo {
                     // The demo pairs nothing: no watch, no relay.
                     Button("Add Apple Watch", systemImage: "applewatch") { root.showNotAvailableInDemo() }
@@ -42,7 +51,7 @@ struct DevicesSettingsView: View {
                 Text(
                     root.isDemo
                         ? "In the demo, the questions come from “\(DemoVault.macName)”, a Mac of sample data. Pairing, the relay, and the Apple Watch are not available in the demo."
-                        : "Questions via your Mac reach this iPhone on any network while Tailscale is on. Questions via Apassy relay reach it on any network. Runs from the Mac on Wi-Fi show while this iPhone and the Mac are on the same network. All show in Requests."
+                        : DevicesFooter.text(wifiPaired: root.companionIsPaired)
                 )
             }
             if !root.isDemo, ConnectDevicesText.shows(connect) {
@@ -51,6 +60,17 @@ struct DevicesSettingsView: View {
         }
         .navigationTitle("Devices")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(
+            isPresented: $showsConnect,
+            onDismiss: {
+                if root.connectSheetDismissed() {
+                    ui?.tab = .decisions
+                    close()
+                }
+            }
+        ) {
+            if let questions = root.questions { ConnectQuestionsView(model: questions) }
+        }
         .task { if !root.isDemo { AppleWatchLink.shared.activate() } }
         .task {
             // The Connect route shows only when the core reports its dial (plan s7 unit I2).
@@ -187,7 +207,7 @@ struct QuestionsStateRow: View {
         }
         // ADR 0037 D14: the free approvals through the hosted relay end. Text only (3.1). A team
         // on a node is not on the hosted relay.
-        if routes.contains(where: { $0.route == .viaApassyRelay }) {
+        if routes.contains(where: { $0.route == .viaServer(hosted: true) }) {
             Text(FreeRelayNotice.questions)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -400,16 +420,20 @@ private struct SyncSettingsSections: View {
                     "This vault syncs through the relay inside Apassy on your Mac, over Tailscale. It keeps only an encrypted copy. Turn on Tailscale on this iPhone to sync."
                 )
             } else if vault.vault?.isRelay == true {
-                Text("This vault syncs through the Apassy relay. The relay keeps only an encrypted copy.")
+                Text("This vault syncs through \(Self.serviceName(vault.vault)). It keeps only an encrypted copy.")
             }
         }
     }
 
     /// The value of "Sync service": "iCloud Drive", or the route word of a relay vault.
     static func serviceText(_ entry: VaultEntry?) -> String {
-        guard let entry else { return "Apassy relay" }
-        if entry.isICloud { return "iCloud Drive" }
-        return DeviceRoute.of(entry)?.text ?? "Apassy relay"
+        if entry?.isICloud == true { return "iCloud Drive" }
+        return entry.flatMap { DeviceRoute.of($0) }?.text ?? "Not synced"
+    }
+
+    /// The server of a relay vault in a sentence: "Apassy Connect" or "your own server".
+    static func serviceName(_ entry: VaultEntry?) -> String {
+        FreeRelayNotice.isHosted(entry?.relayURL) ? "Apassy Connect" : "your own server"
     }
 
     @ViewBuilder

@@ -545,7 +545,7 @@ extension PreviewVaultService {
 
     public func joinAttach(link: String, deviceName: String, answerKey: Data) async throws -> AttachInfo {
         guard link.contains("apassy_lnk_") else {
-            throw VaultError(.linkInvalid, "This is not a device link of the Apassy relay.")
+            throw VaultError(.linkInvalid, "This code does not work.")
         }
         guard !questionsState.enabled || questionsState.removed else {
             throw VaultError(.invalidInput, "This vault gets questions through the relay already.")

@@ -375,7 +375,7 @@ public actor PreviewVaultService: VaultService {
 
     public func joinStart(link: String, deviceName: String, answerKey: Data?) async throws -> JoinInfo {
         guard link.contains("apassy_lnk_") else {
-            throw VaultError(.linkInvalid, "This is not a device link of the Apassy relay.")
+            throw VaultError(.linkInvalid, "This code does not work.")
         }
         if let error = nextJoinError {
             nextJoinError = nil

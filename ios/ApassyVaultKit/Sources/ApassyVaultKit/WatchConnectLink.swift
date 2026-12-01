@@ -10,23 +10,35 @@ public enum WatchConnectLink {
     /// The name when the watch has no usable name of its own.
     public static let fallbackName = "Apple Watch"
 
-    /// Whether `text` is a Connect code that can connect a watch.
+    /// Whether `text` is a Connect code that can connect a watch: a device link with a handoff
+    /// (`ApassyCode`, the classifier of every scanned code).
     public static func isConnectLink(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.contains("&handoff=") && team(of: trimmed) != nil
+        guard case .deviceLink(let link) = ApassyCode.classify(text) else { return false }
+        return link.hasHandoff && link.team != nil
     }
 
     /// The questions team of a device link (`t_` and ten base32 letters), or nil.
     public static func team(of text: String) -> String? {
-        guard let start = text.range(of: "apassy_lnk_") else { return nil }
-        let code = text[start.upperBound...].prefix { $0 != "&" && !$0.isWhitespace }
-        let team = code.prefix(12)
-        let base32 = Set("abcdefghijklmnopqrstuvwxyz234567")
-        let hex = Set("0123456789abcdef")
-        guard team.count == 12, team.hasPrefix("t_"), team.dropFirst(2).allSatisfy(base32.contains),
-            code.dropFirst(12).first == "_", code.count > 13, code.dropFirst(13).allSatisfy(hex.contains)
-        else { return nil }
-        return String(team)
+        ApassyCode.linkTeam(text)
+    }
+
+    /// Why `code` cannot connect a watch, or nil when it can (the device link of the Mac's
+    /// "Add a Device…", with its handoff).
+    public static func problem(_ code: ApassyCode) -> String? {
+        switch code {
+        case .deviceLink(let link) where link.team == nil:
+            return "This code does not work. \(ApassyCode.macPlace)"
+        case .deviceLink(let link) where !link.hasHandoff:
+            return "This code only syncs a vault. Update Apassy on your Mac, then scan a new code of Settings › Devices › Add a Device…"
+        case .deviceLink:
+            return nil
+        case .nodePairing:
+            return "This code sets up a node, not an Apple Watch. \(ApassyCode.macPlace)"
+        case .wifiPairing, .connect:
+            return "This code can't add an Apple Watch. \(ApassyCode.macPlace)"
+        case .unusable, .notApassy:
+            return code.problem
+        }
     }
 
     /// The name that the watch sends with the link: the name of the device as the Mac accepts it

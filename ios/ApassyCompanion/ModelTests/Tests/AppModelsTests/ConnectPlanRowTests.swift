@@ -261,7 +261,7 @@ struct ConnectPlanRowTests {
         #expect(
             MacReach.routes(vaults: [hosted], questionRoutes: [.viaYourMac(name: nil)], wifiPaired: false, connect: nil)
                 == [.tailscale])
-        #expect(MacReach.routes(vaults: [hosted], questionRoutes: [.viaApassyRelay], wifiPaired: false, connect: nil) == [])
+        #expect(MacReach.routes(vaults: [hosted], questionRoutes: [.viaServer(hosted: true)], wifiPaired: false, connect: nil) == [])
         #expect(MacReach.routes(vaults: [], questionRoutes: [], wifiPaired: true, connect: nil) == [.wifi])
         // An account alone is no route: Apassy Connect shows only when the core dials through it (I2).
         #expect(MacReach.routes(vaults: [], questionRoutes: [], wifiPaired: false, connect: onAccount) == [])

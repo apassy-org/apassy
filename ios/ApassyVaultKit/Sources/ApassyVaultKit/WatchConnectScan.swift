@@ -1,3 +1,4 @@
+import ApassyCompanionKit
 import Foundation
 import Observation
 
@@ -32,13 +33,12 @@ public final class WatchConnectScan {
 
     public func receive(_ code: String, isReachable: Bool) {
         guard step == .scanning else { return }
+        // The one classifier of every scanned code: the watch takes the device link of the Mac's
+        // "Add a Device…" with its handoff; each other kind says why it cannot.
+        let classified = ApassyCode.classify(code)
         let link = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        if link.contains("/pair#apassy_tcd_") {
-            step = .failed("This code sets up a node, not an Apple Watch. On your Mac, open Apassy › Settings › Devices › Add an iPhone or a Mac…")
-        } else if WatchConnectLink.team(of: link) != nil, !link.contains("&handoff=") {
-            step = .failed("This code only syncs a vault. Update Apassy on your Mac, then make a new code in Settings › Devices › Add an iPhone or a Mac…")
-        } else if !WatchConnectLink.isConnectLink(link) {
-            step = .failed("This is not an Apassy Connect code. On your Mac, open Apassy › Settings › Devices › Add an iPhone or a Mac…")
+        if let problem = WatchConnectLink.problem(classified) {
+            step = .failed(problem)
         } else if !isReachable {
             step = .failed("The code wasn't sent. Open Apassy on your Apple Watch, keep it near this iPhone, then scan again.")
         } else {

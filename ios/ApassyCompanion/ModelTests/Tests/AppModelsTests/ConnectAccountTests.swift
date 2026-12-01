@@ -276,7 +276,7 @@ struct ConnectAccountTests {
 
         let live = await Questions(ended: false)
         #expect(!live.questions.relayEnded)
-        #expect(live.questions.questionRoutes.map(\.route) == [.viaApassyRelay])
+        #expect(live.questions.questionRoutes.map(\.route) == [.viaServer(hosted: true)])
     }
 
     @Test("the Devices row shows the calm state in the place of the route, with no control")

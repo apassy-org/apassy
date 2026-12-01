@@ -384,7 +384,17 @@ pub fn advice(reason: &str) -> &'static str {
             "The credential is set to Always ask. Change it in the credential, Agent Access."
         }
         "Production" => {
-            "A production credential with write or admin scope: you approve each run, and a remembered answer does not change that. Declare it read-only if it is, or answer \"Allow as dev\" if it is not production."
+            "A production credential that asks at each run: the bouncer brain runs on another host, or the credential is production only by default (answer \"Allow as dev\" or \"Allow as prod\"). Before version 10 of the policy, every production run with write or admin scope asked."
+        }
+        "ProductionAllowance" => {
+            "Answer \"Allow production\": later runs of this kind in the project go to the bouncer, which judges each one with the production bar (ADR 0048)."
+        }
+        "ProductionDelete" => "A delete with a production credential asks at each run.",
+        "ProductionTaskMatch" => {
+            "Production needs 90% task match. Give the agent a clearer task, or approve the run."
+        }
+        "ProductionUnsure" => {
+            "Production needs each answer of the brain 90% certain (leak, destroy, rule, and a read for an allowance for reads)."
         }
         "ForeignHost" => {
             "The command goes to a host that the credential does not know. Add the host to the credential (Agent Access > Hosts and risk), or remember your answer for the project."
@@ -639,5 +649,14 @@ mod tests {
         assert_eq!(utc_text(951_782_400), "2000-02-29T00:00:00Z");
         assert!(advice("LowTaskMatch").contains("Remember for this project"));
         assert_eq!(advice("ModelAllowed"), "");
+        assert_eq!(advice("ProductionAllowed"), "");
+        assert!(advice("ProductionAllowance").contains("Allow production"));
+        for asked in [
+            "ProductionDelete",
+            "ProductionTaskMatch",
+            "ProductionUnsure",
+        ] {
+            assert!(!advice(asked).is_empty(), "{asked}");
+        }
     }
 }

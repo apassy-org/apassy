@@ -74,18 +74,17 @@ struct MacPlacesTests {
         }
     }
 
-    @Test("requests without a Mac on Wi-Fi: credential requests arrive once connected, the rest with pairing on Wi-Fi")
+    @Test("requests: Connect this iPhone when not connected, never a Wi-Fi pairing")
     func requests() {
-        for reach in [AgentsReach.connected(mac: nil), .connected(mac: "Mac mini")] {
-            #expect(reach.note(.requests).hasPrefix("Credential requests from agents arrive here."))
-            #expect(reach.action(.requests) == .pairOnWiFi)
-        }
         #expect(AgentsReach.notConnected.note(.requests).hasPrefix("Requests from agents show in Apassy on your Mac."))
-        #expect(AgentsReach.notConnected.note(.requests).hasSuffix("Connect this iPhone to get their credential requests here."))
+        #expect(AgentsReach.notConnected.note(.requests).hasSuffix("Connect this iPhone to see them here too."))
         #expect(AgentsReach.notConnected.action(.requests) == .connect)
-        #expect(AgentsReach.checking.note(.requests) == "Requests from agents show in Apassy on your Mac.")
-        #expect(AgentsReach.checking.action(.requests) == .pairOnWiFi)
-        #expect(AgentsReach.Action.pairOnWiFi.title == "Pair with the Mac on Wi-Fi")
+        #expect(AgentsReach.checking.action(.requests) == nil)
+        #expect(AgentsReach.connected(mac: nil).action(.requests) == .openDecisions)
+        for reach in Self.all {
+            #expect(!reach.note(.requests).contains("Wi-Fi"))
+            #expect(reach.action(.requests).map(\.title) != "Pair with the Mac on Wi-Fi")
+        }
     }
 
     @Test("agent use of a credential: Open Decisions when connected, Connect this iPhone when not")

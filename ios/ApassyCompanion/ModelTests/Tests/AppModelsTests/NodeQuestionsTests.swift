@@ -48,7 +48,7 @@ struct NodeQuestionsTests {
         }
     }
 
-    @Test("a team on a node is via your Mac, with the name of its vault entry; a hosted team is via Apassy relay")
+    @Test("a team on a node is via your Mac, with the name of its vault entry; a hosted team is via Apassy Connect")
     func routes() async {
         let fixture = await Fixture()
         await fixture.service.addQuestionsVault(
@@ -59,7 +59,7 @@ struct NodeQuestionsTests {
         await fixture.questions.refresh()
         let routes = fixture.questions.questionRoutes
         #expect(routes.map(\.vault.vaultID) == [previewVaultID, Self.work.id])
-        #expect(routes.first { $0.vault.vaultID == previewVaultID }?.route == .viaApassyRelay)
+        #expect(routes.first { $0.vault.vaultID == previewVaultID }?.route == .viaServer(hosted: true))
         // The core names the origin only; the name comes from the entry of that origin.
         let work = routes.first { $0.vault.vaultID == Self.work.id }
         #expect(work?.vault.status.node == NodeInfo(origin: Self.origin))

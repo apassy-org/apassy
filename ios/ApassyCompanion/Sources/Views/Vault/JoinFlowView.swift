@@ -50,8 +50,7 @@ struct JoinFlowView: View {
                 } else {
                     PairingHero(
                         symbol: "macbook.and.iphone", title: "Join from your Mac",
-                        message:
-                            "On your Mac, open Apassy > Settings > Vault > Sync, and select “Add a device…”. The Mac shows a QR code.")
+                        message: JoinModel.approvalsInstructions)
                 }
                 if let note = model.scanNote {
                     CalloutView(symbol: "exclamationmark.triangle.fill", text: note)
