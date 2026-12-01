@@ -268,43 +268,42 @@ fn step(known: &mut BTreeMap<EventKey, Seen>, now: u64, open: &[OpenQuestion]) -
     }
     let mut alerts = Vec::new();
     for question in open {
-        match known.get_mut(&question.key) {
-            Some(seen) => {
-                seen.listed = true;
-                seen.ends_at = question.ends_at;
-                seen.answered_here |= question.answered_here;
-                if !seen.reminded
-                    && !seen.answered_here
-                    && question.ends_at > now
-                    && question.ends_at.saturating_sub(now) <= REMINDER_BEFORE
-                    && now >= seen.first.saturating_add(REMINDER_GAP)
-                {
-                    seen.reminded = true;
-                    alerts.push(Alert::Reminder {
-                        key: question.key,
-                        agent: question.agent.clone(),
-                    });
-                }
+        if let Some(seen) = known.get_mut(&question.key) {
+            seen.listed = true;
+            seen.ends_at = question.ends_at;
+            seen.answered_here |= question.answered_here;
+            if !seen.reminded
+                && !seen.answered_here
+                && question.ends_at > now
+                && question.ends_at.saturating_sub(now) <= REMINDER_BEFORE
+                && now >= seen.first.saturating_add(REMINDER_GAP)
+            {
+                seen.reminded = true;
+                alerts.push(Alert::Reminder {
+                    key: question.key,
+                    agent: question.agent.clone(),
+                });
             }
-            None if known.len() < MAX_TRACKED => {
-                known.insert(
-                    question.key,
-                    Seen {
-                        first: now,
-                        ends_at: question.ends_at,
-                        reminded: false,
-                        answered_here: question.answered_here,
-                        listed: true,
-                    },
-                );
-                if !question.answered_here {
-                    alerts.push(Alert::Waiting {
-                        key: question.key,
-                        agent: question.agent.clone(),
-                    });
-                }
-            }
-            None => {}
+            continue;
+        }
+        if known.len() >= MAX_TRACKED {
+            continue;
+        }
+        known.insert(
+            question.key,
+            Seen {
+                first: now,
+                ends_at: question.ends_at,
+                reminded: false,
+                answered_here: question.answered_here,
+                listed: true,
+            },
+        );
+        if !question.answered_here {
+            alerts.push(Alert::Waiting {
+                key: question.key,
+                agent: question.agent.clone(),
+            });
         }
     }
     alerts

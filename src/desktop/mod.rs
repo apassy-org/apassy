@@ -38,9 +38,6 @@ mod native_menu;
 pub(crate) mod node;
 #[cfg(feature = "vault")]
 pub mod notify;
-/// When a question notifies, reminds, and counts as missed (ALERT-01).
-#[cfg(feature = "vault")]
-pub mod question_alerts;
 /// Tests of the guarded show and copy of one-time codes.
 #[cfg(all(test, feature = "vault"))]
 mod otp_guard_tests;
@@ -50,6 +47,9 @@ pub mod owner_check;
 pub(crate) mod owner_cli;
 #[cfg(feature = "vault")]
 mod owner_frequency;
+/// When a question notifies, reminds, and counts as missed (ALERT-01).
+#[cfg(feature = "vault")]
+pub mod question_alerts;
 /// Shared with the headless owner service: [`crate::owner::owner_store`].
 #[cfg(feature = "vault")]
 pub use crate::owner::owner_store;
