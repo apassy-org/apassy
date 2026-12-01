@@ -3789,7 +3789,7 @@ pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending
             egui::ViewportId::from_hash_of(("browser-owner-question", identity)),
             egui::ViewportBuilder::default()
                 .with_title("Apassy")
-                .with_inner_size([440.0, 320.0])
+                .with_inner_size(PROMPT_SIZE)
                 .with_always_on_top()
                 .with_active(false),
             |ui, class| {
@@ -3823,7 +3823,7 @@ pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending
         egui::ViewportId::from_hash_of(("owner-question", key)),
         egui::ViewportBuilder::default()
             .with_title("Apassy")
-            .with_inner_size([440.0, 320.0])
+            .with_inner_size(PROMPT_SIZE)
             .with_position(position)
             .with_resizable(false)
             .with_always_on_top()
@@ -3863,6 +3863,8 @@ pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending
     }
 }
 
+/// The size of the floating question windows. They do not resize.
+pub(super) const PROMPT_SIZE: Vec2 = Vec2::new(440.0, 320.0);
 /// The margin of the floating question windows: the content keeps clear of the edges.
 pub(super) const PROMPT_MARGIN: Margin = Margin::symmetric(16, 12);
 
@@ -3872,6 +3874,10 @@ pub(super) const PROMPT_MARGIN: Margin = Margin::symmetric(16, 12);
 /// draws on black. The screenshot tour draws the window embedded, inside the main one,
 /// through the same frame, so a tour screenshot shows what the real window shows.
 fn prompt_frame<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    // The tour's egui window sizes itself to its content: give the frame the size of
+    // the real window, so both lay out the question the same way.
+    ui.set_min_size(PROMPT_SIZE);
+    ui.set_max_size(PROMPT_SIZE);
     egui::CentralPanel::default()
         .frame(
             Frame::NONE

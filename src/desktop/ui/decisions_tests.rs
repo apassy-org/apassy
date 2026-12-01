@@ -1159,7 +1159,7 @@ fn decisions_and_agents_draw_at_every_size_with_and_without_content() {
 }
 
 /// The size of the floating question window (`floating_prompt`).
-const QUESTION_WINDOW: Vec2 = Vec2::new(440.0, 320.0);
+const QUESTION_WINDOW: Vec2 = decisions::PROMPT_SIZE;
 
 /// What a frame paints, in order: the fills of rects, and the texts with their clip.
 enum Painted {
@@ -1220,7 +1220,16 @@ fn assert_question_window(shapes: &[egui::epaint::ClippedShape], at: &str, nativ
             })
     });
     let Some(fill) = fill else {
-        panic!("{at}: no fill of the window color under the question window");
+        let fills: Vec<Rect> = painted
+            .iter()
+            .filter_map(|shape| match shape {
+                Painted::Fill(rect, fill) if *fill == color => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        panic!(
+            "{at}: no fill of the window color under the question window; countdown at {timer:?}, fills of the window color {fills:?}"
+        );
     };
     let Painted::Fill(window, _) = &painted[fill] else {
         unreachable!()
