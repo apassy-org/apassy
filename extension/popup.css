@@ -328,6 +328,10 @@ aside section + section {
 #access-prompt {
   border-top: 1px solid var(--edge);
 }
+#passkey-notice {
+  margin: 0;
+  padding: 0 16px 12px;
+}
 [hidden] {
   display: none !important;
 }

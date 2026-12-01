@@ -771,6 +771,13 @@ send({ type: "passkeys_state" }).then((reply) => {
   passkeysRow.hidden = false;
 });
 
+// Why the last passkey went to the browser, for a few minutes after it.
+send({ type: "passkey_notice" }).then((reply) => {
+  const notice = document.getElementById("passkey-notice");
+  notice.textContent = (reply && reply.ok && reply.message) || "";
+  notice.hidden = !notice.textContent;
+});
+
 send({ type: "state" }).then(renderState);
 
 const suggestionsRow = document.getElementById("suggestions-row");
