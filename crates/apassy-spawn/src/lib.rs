@@ -352,6 +352,13 @@ impl Process {
         if bsd_info(self.pid).is_ok_and(|info| {
             info.pbi_status == libc::SSTOP && info.pbi_flags & PROC_FLAG_TRACED != 0
         }) {
+            // A ptrace request applies only after the tracer has consumed the stop.
+            // The attack can reach its exec stop before our process watch exists, so
+            // reap that non-terminal status first. `reap` keeps the process unreaped
+            // for a stop and records it if it exited in the meantime.
+            if self.reap(libc::WNOHANG | libc::WUNTRACED)?.is_some() {
+                return Ok(());
+            }
             // SAFETY: this process is the tracee's parent and tracer, `self.pid` is an
             // unreaped child, and `PT_KILL` ignores the address and data arguments.
             if unsafe { libc::ptrace(libc::PT_KILL, self.pid, std::ptr::null_mut(), 0) } == 0 {
