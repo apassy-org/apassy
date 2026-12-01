@@ -914,8 +914,12 @@ fn watch_loop(shared: &Shared, approvals: &ApprovalQueue, vault: &SharedVault, j
     loop {
         let now = unix_now();
         let pending = approvals.pending_with_age();
+        // Before the vault state: a refusal after this read counts in the next pass, never
+        // as history of an open vault.
+        let locked_total = approvals.locked_requests_total();
         // Before the vault mutex: the source takes the lock of the questions waiter.
         let remote = shared.remote_questions();
+        let remote_keys = remote_keys(shared, remote.as_deref(), now);
         let (rows, owner_items, unlocked) = {
             let guard = vault.lock().unwrap_or_else(PoisonError::into_inner);
             match guard.as_ref() {
@@ -955,7 +959,7 @@ fn watch_loop(shared: &Shared, approvals: &ApprovalQueue, vault: &SharedVault, j
             let live: BTreeSet<_> = pending
                 .iter()
                 .map(|(run, _)| EventKey::Run(run.id))
-                .chain(remote.iter().flatten().map(|question| question.key))
+                .chain(remote_keys.iter().copied())
                 .chain(items.requests.iter().map(|(id, _)| EventKey::Request(*id)))
                 .chain(items.corrections.iter().map(|id| EventKey::Correction(*id)))
                 .collect();
@@ -978,7 +982,11 @@ fn watch_loop(shared: &Shared, approvals: &ApprovalQueue, vault: &SharedVault, j
             &pending,
             remote.as_deref(),
             path,
-            unlocked,
+            if unlocked {
+                Locking::Open(locked_total)
+            } else {
+                Locking::Locked(locked_total)
+            },
         );
 
         let _ = jobs.send(Job::PollActivations);
@@ -1016,6 +1024,23 @@ fn watch_loop(shared: &Shared, approvals: &ApprovalQueue, vault: &SharedVault, j
     }
 }
 
+/// The questions of the other computers whose notifications stay: those of the list, or
+/// without a list (an unlock before the first list, a relay error) those of the last list
+/// that have not ended. No list is not evidence that a question ended.
+fn remote_keys(shared: &Shared, remote: Option<&[OpenQuestion]>, now: u64) -> Vec<EventKey> {
+    match remote {
+        Some(questions) => questions.iter().map(|question| question.key).collect(),
+        None => shared.alerts().remote_open(now),
+    }
+}
+
+/// The vault in one pass of the watcher, with the total of requests that found it locked
+/// ([`ApprovalQueue::locked_requests_total`]), read before the vault.
+enum Locking {
+    Open(u64),
+    Locked(u64),
+}
+
 /// The questions of one pass of the watcher (ALERT-01): each new question of this
 /// computer and of the other computers gets "Approval waiting", a question near its end
 /// gets its reminder, the questions that ended with no answer get "N questions expired"
@@ -1030,7 +1055,7 @@ fn announce_questions(
     pending: &[(crate::broker::approvals::PendingRun, Duration)],
     remote: Option<&[OpenQuestion]>,
     path: Option<&PathBuf>,
-    unlocked: bool,
+    locking: Locking,
 ) {
     let wait = Duration::from_secs(shared.question_wait.load(Ordering::SeqCst));
     let local: Vec<OpenQuestion> = pending
@@ -1042,18 +1067,18 @@ fn announce_questions(
             answered_here: false,
         })
         .collect();
-    let locked_total = approvals.locked_requests_total();
     let (alerts, locked, clear_locked) = {
         let mut book = shared.alerts();
         let mut alerts = book.local(now, &local);
         alerts.extend(book.remote(now, remote));
         book.timed_out(now, approvals.timed_out_total());
         alerts.extend(book.summary(now));
-        if unlocked {
-            book.locked_history(locked_total);
-            (alerts, false, book.unlocked())
-        } else {
-            (alerts, book.locked(now, locked_total), false)
+        match locking {
+            Locking::Open(total) => {
+                book.locked_history(total);
+                (alerts, false, book.unlocked())
+            }
+            Locking::Locked(total) => (alerts, book.locked(now, total), false),
         }
     };
     for alert in alerts {
@@ -1162,6 +1187,7 @@ fn waiting_key(path: &std::path::Path, key: EventKey, run_epoch: &str) -> String
 fn current_waiting_keys(shared: &Shared) -> Option<Vec<String>> {
     // Before the vault mutex: the source takes the lock of the questions waiter.
     let remote = shared.remote_questions();
+    let remote = remote_keys(shared, remote.as_deref(), unix_now());
     let guard = shared.vault.lock().unwrap_or_else(PoisonError::into_inner);
     let open = guard.as_ref().filter(|open| !open.is_locked())?;
     let requests = open.credential_requests(true).ok()?;
@@ -1171,7 +1197,7 @@ fn current_waiting_keys(shared: &Shared) -> Option<Vec<String>> {
         .pending()
         .iter()
         .map(|run| EventKey::Run(run.id))
-        .chain(remote.iter().flatten().map(|question| question.key))
+        .chain(remote)
         .chain(requests.iter().map(|item| EventKey::Request(item.id)))
         .chain(corrections.iter().map(|item| EventKey::Correction(item.id)))
         .map(|key| waiting_key(open.path(), key, &shared.run_epoch))

@@ -55,7 +55,9 @@ When the bookkeeping of `src/desktop/question_alerts.rs` posts:
 
 - Each question once per computer: a question of this computer by its run, a question of another computer by the SHA-256 of its `qid`. A lock and an unlock list the questions of the other computers again; a question that was announced is not announced again.
 - The reminder when 60 seconds or less are left, and the question was announced at least 60 seconds earlier. Not for a question that this computer answered.
-- A question of another computer that leaves the list within 5 seconds of its end, with no answer from this computer, is missed. One that leaves earlier was answered elsewhere. A lock is not an end.
+- A question of another computer that leaves the list within 5 seconds of its end, with no answer from this computer, is missed. One that leaves earlier was answered elsewhere, and its notification goes. A lock is not an end, and neither is the time after an unlock before the relay answers the first list: the notifications of the last list stay until their questions end.
+- The broker counts a refusal for a locked vault once per request, where the socket server answers (`src/broker/server.rs`), so a tracked request (a run) counts too.
+- "Also on" names the iPhones and the other Macs of the team of the question; an Apple Watch answers access requests only, so it is not named.
 - An expiry while the owner looks at Decisions (the main window has the focus and shows Decisions) is not missed. Opening Decisions clears the count and removes a shown "N questions expired".
 
 The watcher finds an owner-caused denial by the start of its reason text (`src/desktop/inbox.rs`, `ENDED_WITHOUT_APPROVAL`). If a later change of `src/broker/run.rs` changes such a text, the result is one extra "Request blocked" notification. It is never a lost notification.

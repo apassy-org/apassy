@@ -287,6 +287,9 @@ pub struct QuestionsView {
     /// The open questions of the other devices of the vault, opened and checked, the
     /// soonest end first.
     pub remote: Vec<RemoteQuestion>,
+    /// The relay answered a list of the questions of the other devices in this vault
+    /// session: until then, an empty `remote` says nothing about what waits.
+    pub remote_listed: bool,
     /// The owner removed this Mac from the questions ([`REMOVED`]).
     pub removed: bool,
     /// The relay answered `404` to the questions routes ([`UNSUPPORTED`]); the loops
@@ -346,6 +349,8 @@ struct Remote {
     next_id: u64,
     /// The open questions, by `qid`.
     open: BTreeMap<String, RemoteQuestion>,
+    /// The relay answered a list in this session ([`QuestionsView::remote_listed`]).
+    listed: bool,
     /// Only sealed cards are retained until the vault data needed to verify them arrives.
     pending: BTreeMap<String, PendingRemote>,
     receive_problem: Option<String>,
@@ -758,7 +763,8 @@ impl QuestionsWorker {
 
     /// A function that lists the open questions of the other devices for the notification
     /// center of the app (ALERT-01): `None` while this Mac has no questions session (the
-    /// vault is locked, or the questions are off). It reads the view only.
+    /// vault is locked, or the questions are off) or the relay has not answered a list in
+    /// it yet. It reads the view only.
     pub fn remote_source(
         &self,
     ) -> impl Fn() -> Option<Vec<RemoteQuestion>> + Send + Sync + 'static {
@@ -766,7 +772,7 @@ impl QuestionsWorker {
         move || {
             let shared = shared.upgrade()?;
             let view = lock(&shared.view);
-            view.on.then(|| view.remote.clone())
+            (view.on && view.remote_listed).then(|| view.remote.clone())
         }
     }
 
@@ -2219,8 +2225,12 @@ impl Shared {
         let mut list: Vec<RemoteQuestion> = remote.open.values().cloned().collect();
         list.sort_by_key(|question| (question.expires_at(), question.id));
         let mut view = lock(&self.view);
-        let changed = view.remote != list || view.receive_problem != remote.receive_problem;
+        let listed = remote.listed && remote.session.is_some();
+        let changed = view.remote != list
+            || view.receive_problem != remote.receive_problem
+            || view.remote_listed != listed;
         view.remote = list;
+        view.remote_listed = listed;
         view.receive_problem = remote.receive_problem.clone();
         drop(view);
         drop(remote);
@@ -2341,6 +2351,9 @@ impl Shared {
             let mut remote = lock(&self.remote);
             if remote.session.as_ref() != Some(&session) || remote.generation != generation {
                 return;
+            }
+            if fetched.is_ok() {
+                remote.listed = true;
             }
             let invalid = match &fetched {
                 Ok(list) => remote.receive_list(list, since, &active.team_id, &keys, &devices, now),

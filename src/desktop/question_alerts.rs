@@ -34,8 +34,9 @@ pub const LOCKED_EVERY: u64 = 5 * 60;
 /// A question of another computer that leaves the list this close to its end (or later)
 /// ran out of time. One that leaves earlier was answered or ended elsewhere.
 const EXPIRY_SLACK: u64 = 5;
-/// While the owner looked at Decisions this recently, a question that ends was seen.
-const LOOKING_FOR: u64 = 3;
+/// While the owner looked at Decisions this recently, a question that ends was seen. The
+/// window repaints each second while a question waits, and the watcher looks each second.
+const LOOKING_FOR: u64 = 5;
 /// The most missed questions one notification counts (the notifier's limit).
 const MAX_COUNT: u32 = crate::native::MAX_EXPIRED_COUNT;
 /// The most questions of each kind the bookkeeping keeps (the relay lists at most 100).
@@ -134,11 +135,8 @@ impl QuestionAlerts {
     /// with no answer from this computer, counts as missed.
     pub fn remote(&mut self, now: u64, open: Option<&[OpenQuestion]>) -> Vec<Alert> {
         let Some(open) = open else {
-            // No list is not an end: keep what was announced, so the next listing does
-            // not announce it again, and count nothing.
-            for seen in self.remote.values_mut() {
-                seen.listed = false;
-            }
+            // No list is not an end: keep what was announced as the last list left it,
+            // so the next listing does not announce it again, and count nothing.
             self.remote.retain(|_, seen| seen.ends_at > now);
             return Vec::new();
         };
@@ -208,6 +206,16 @@ impl QuestionAlerts {
         self.missed = 0;
         self.told = 0;
         shown
+    }
+
+    /// The questions of the other computers that the last list had and that have not
+    /// ended yet. While no list comes (an unlock, a relay error), their notifications stay.
+    pub fn remote_open(&self, now: u64) -> Vec<EventKey> {
+        self.remote
+            .iter()
+            .filter(|(_, seen)| seen.listed && seen.ends_at > now)
+            .map(|(key, _)| *key)
+            .collect()
     }
 
     /// The questions that ended with no answer since the owner last looked at Decisions.
@@ -373,6 +381,22 @@ mod tests {
         // The key is the qid's, not the window's number.
         assert_eq!(remote_key("qid-a"), remote_key("qid-a"));
         assert_ne!(remote_key("qid-a"), remote_key("qid-b"));
+    }
+
+    /// Item 1: without a list (an unlock before the first list, a relay error) the
+    /// notifications of the last list stay until their questions end; a question that
+    /// left the list early does not stay.
+    #[test]
+    fn without_a_list_the_last_listed_questions_stay() {
+        let mut alerts = QuestionAlerts::default();
+        let a = remote("qid-a", 1300);
+        let b = remote("qid-b", 1300);
+        alerts.remote(1000, Some(&[a.clone(), b.clone()]));
+        alerts.remote(1010, Some(std::slice::from_ref(&a)));
+        assert!(alerts.remote(1020, None).is_empty());
+        assert_eq!(alerts.remote_open(1020), vec![a.key]);
+        assert!(alerts.remote_open(1300).is_empty(), "it ended");
+        assert_eq!(alerts.missed(), 0);
     }
 
     /// Item 1: the questions of this computer: one notification each, while they wait.

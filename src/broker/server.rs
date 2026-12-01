@@ -355,6 +355,16 @@ fn serve_connection(
                 "The request is not valid wire version 0 JSON.",
             ),
         };
+        // FLOW-07: a request that finds the vault locked is refused at once, as before.
+        // The queue counts it here, once per request, so the desktop app can tell the
+        // owner. Each path of a request ends here, also a tracked operation.
+        if response
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == "vault_locked")
+        {
+            ctx.approvals.note_locked_request();
+        }
         line.zeroize();
         write_response(&mut writer, &response)?;
     }

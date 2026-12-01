@@ -374,6 +374,27 @@ fn a_question_of_another_computer_notifies_once_and_opens_that_question() {
     );
     fake.respond("notify_activations", r#"{"ok":true,"routes":[]}"#);
 
+    // No list for a while (an unlock before the first list, a relay error): the
+    // notification of the waiting question stays.
+    *open.lock().expect("source") = None;
+    std::thread::sleep(Duration::from_millis(2500));
+    let removed = |token: &str| {
+        fake.requests_for("notify_remove").iter().any(|request| {
+            request["ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == token))
+        })
+    };
+    assert!(!removed(&token), "no list is not an end");
+    *open.lock().expect("source") = Some(vec![OpenQuestion {
+        key,
+        agent: AGENT.to_owned(),
+        ends_at: now + 240,
+        answered_here: false,
+    }]);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!removed(&token), "still waiting");
+
     // The iPhone answered it: it leaves the list early, its notification goes, it is not
     // a missed question, and its old click opens no question.
     *open.lock().expect("source") = Some(Vec::new());

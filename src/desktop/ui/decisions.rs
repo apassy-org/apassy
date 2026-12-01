@@ -1716,7 +1716,9 @@ fn also_on(app: &mut DesktopApp, key: Key, team_id: &str, asker: Option<&str>) -
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|device| {
-                    Some(&device.uuid) != me.as_ref() && Some(device.uuid.as_str()) != asker
+                    Some(&device.uuid) != me.as_ref()
+                        && Some(device.uuid.as_str()) != asker
+                        && answers_questions(device, team_id)
                 })
                 .map(|device| device_label(&device.name, device.kind))
                 .collect()
@@ -1725,6 +1727,20 @@ fn also_on(app: &mut DesktopApp, key: Key, team_id: &str, asker: Option<&str>) -
     let line = also_on_line(&names);
     app.ui.decisions.also_on = Some((key, line.clone()));
     line
+}
+
+/// Whether `device` can answer a run question of the team `team_id`: an iPhone of the
+/// team (or an older row without device numbers), or a Mac with a device number in the
+/// team. An Apple Watch answers access requests only (ADR 0039).
+fn answers_questions(device: &crate::vault::TrustedDevice, team_id: &str) -> bool {
+    use crate::vault::TrustedDeviceKind;
+    match device.kind {
+        TrustedDeviceKind::Iphone => {
+            device.relay_devices.contains_key(team_id) || device.relay_devices.is_empty()
+        }
+        TrustedDeviceKind::Mac => device.relay_devices.contains_key(team_id),
+        TrustedDeviceKind::Watch => false,
+    }
 }
 
 /// The name of a device for "Also on": its name, or its kind without one.
@@ -3706,7 +3722,8 @@ mod answered_tests {
 #[derive(Debug, Clone)]
 enum Prompt {
     Local(Waiting),
-    Remote(RemoteWaiting),
+    /// Boxed: the card of another computer is much larger than a question of this one.
+    Remote(Box<RemoteWaiting>),
 }
 
 impl Prompt {
@@ -3749,7 +3766,12 @@ fn prompt_queue(waiting: &[Waiting], remote: &[RemoteWaiting]) -> Option<(Prompt
     let other = remote
         .iter()
         .filter(|r| !r.left.is_zero() && r.question.sent.is_none())
-        .map(|r| ((r.left, 1u8, r.question.id), Prompt::Remote(r.clone())));
+        .map(|r| {
+            (
+                (r.left, 1u8, r.question.id),
+                Prompt::Remote(Box::new(r.clone())),
+            )
+        });
     let all: Vec<_> = local.chain(other).collect();
     let count = all.len();
     all.into_iter()
