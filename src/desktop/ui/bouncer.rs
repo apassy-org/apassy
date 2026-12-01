@@ -701,6 +701,8 @@ pub(crate) enum LogOutcome {
     /// An old access request has a denial but no reliable actor.
     Denied,
     DeniedByBouncer,
+    /// The broker refused the agent token: it expired. "Reconnect…" gives a new one.
+    TokenExpired,
     NoAnswer,
     TimedOut,
     Invalidated,
@@ -723,6 +725,7 @@ impl LogOutcome {
             Self::DeniedOn(device) => format!("Denied on {device}"),
             Self::Denied => "Denied".to_owned(),
             Self::DeniedByBouncer => "Refused by policy".to_owned(),
+            Self::TokenExpired => "Token expired".to_owned(),
             Self::NoAnswer => "No answer".to_owned(),
             Self::TimedOut => "Timed out".to_owned(),
             Self::Invalidated => "Request invalidated".to_owned(),
@@ -737,7 +740,11 @@ impl LogOutcome {
     pub(crate) fn denied(&self) -> bool {
         matches!(
             self,
-            Self::DeniedByYou | Self::DeniedOn(_) | Self::DeniedByBouncer | Self::Denied
+            Self::DeniedByYou
+                | Self::DeniedOn(_)
+                | Self::DeniedByBouncer
+                | Self::Denied
+                | Self::TokenExpired
         )
     }
 

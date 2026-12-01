@@ -1312,6 +1312,66 @@ fn logs_and_history_show_activity_only_refusals_without_duplicate_run_rows() {
 }
 
 #[test]
+fn an_expired_agent_token_reads_token_expired_not_refused_by_policy() {
+    use crate::desktop::ui::bouncer::{ActivityScope, LogKind, LogOutcome, LogSource};
+    use crate::desktop::ui::bouncer_load;
+    use crate::desktop::ui::decisions_bouncer::{State, history_events};
+    use crate::vault::{ActivityDecision, NewActivity};
+
+    let fx = fixture();
+    fx.app.owner_ui.session.with_vault(|vault| {
+        for (operation, reason) in [
+            ("user request from a host hook", "The agent token expired on 2026-11-12 08:00:00 UTC. Rotate the token in Agents."),
+            ("run deploy", "The token of the remote agent expired. Connect the agent again: give it the MCP address of Bouncer > Agents."),
+            ("run deploy", "The token is not valid or the agent is revoked."),
+        ] {
+            vault.record_activity(&NewActivity {
+                agent_id: Some(fx.agent), agent_name: "T3 Code".to_owned(), item_id: None,
+                operation: operation.to_owned(), decision: ActivityDecision::Deny, reason: reason.to_owned(),
+            }).expect("synthetic activity");
+        }
+    }).expect("open");
+    let data = bouncer_load::load(&fx.app, &[], None, 1);
+    let refusals: Vec<_> = data
+        .events
+        .iter()
+        .filter(|event| matches!(event.source, LogSource::Activity(_)))
+        .collect();
+    assert_eq!(refusals.len(), 3);
+    assert!(refusals.iter().all(|event| event.kind == LogKind::Request));
+    let expired = refusals
+        .iter()
+        .filter(|event| event.outcome == LogOutcome::TokenExpired)
+        .count();
+    assert_eq!(expired, 2, "this Mac's token and a remote agent's token");
+    assert_eq!(
+        refusals
+            .iter()
+            .filter(|event| event.outcome == LogOutcome::DeniedByBouncer)
+            .count(),
+        1,
+        "an unknown token stays a refusal"
+    );
+    let history = history_events(&data, &ActivityScope::default(), &State::default());
+    let hook = history
+        .iter()
+        .find(|event| event.command.starts_with("user request from a host hook"))
+        .expect("the hook refusal is in History");
+    let detail = painted(|ui| {
+        crate::desktop::ui::decisions_bouncer::history_detail(
+            ui,
+            hook,
+            crate::broker::learning::now(),
+            false,
+            |_| {},
+            |_| {},
+        )
+    });
+    assert!(detail.contains("Token expired"), "{detail}");
+    assert!(!detail.contains("Refused by policy"), "{detail}");
+}
+
+#[test]
 fn stored_legacy_access_denial_appears_once_without_activity_or_decision_rows() {
     use crate::desktop::ui::bouncer::{
         ActivityScope, LogFilter, LogKind, LogKindFilter, LogSource,

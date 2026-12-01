@@ -156,6 +156,31 @@ pub(super) enum Action {
     },
     LoadMore,
     ClearFilters,
+    /// "Reconnect…" of a row whose agent token expired: the full name of the agent.
+    Reconnect(String),
+}
+
+/// The agents of this Mac whose token expired now, by the name that their rows show,
+/// with their full name: their "Token expired" rows offer "Reconnect…".
+pub(super) type Expired = std::collections::BTreeMap<String, String>;
+
+/// The full name of the agent that "Reconnect…" of `event` reconnects, if any.
+pub(super) fn reconnects<'a>(event: &LogEvent, expired: &'a Expired) -> Option<&'a str> {
+    if event.outcome != LogOutcome::TokenExpired
+        || event.env != DeviceScope::ThisMac
+        || event.remote_agent
+    {
+        return None;
+    }
+    expired.get(event.agent.as_deref()?).map(String::as_str)
+}
+
+#[cfg(feature = "vault")]
+fn expired_agents(app: &DesktopApp, now: u64) -> Expired {
+    let agents = app.owner_ui.session.agents().unwrap_or_default();
+    super::shell::expired_agents(&agents, now)
+        .map(|agent| (bouncer::clip(&agent.name), agent.name.clone()))
+        .collect()
 }
 
 pub(super) fn wide_pane(app: &mut DesktopApp, ui: &mut Ui, pending: &Pending) {
@@ -189,6 +214,10 @@ pub(super) fn wide_pane(app: &mut DesktopApp, ui: &mut Ui, pending: &Pending) {
     super::shell::banners(app, ui, pending);
     #[cfg(not(feature = "vault"))]
     let _ = pending;
+    #[cfg(feature = "vault")]
+    let expired = expired_agents(app, now);
+    #[cfg(not(feature = "vault"))]
+    let expired = Expired::new();
     let state = &mut app.ui;
     let view = LogsView::of(
         &state.bouncer.data,
@@ -206,10 +235,18 @@ pub(super) fn wide_pane(app: &mut DesktopApp, ui: &mut Ui, pending: &Pending) {
     }
     let mut action = None;
     columns::wide_body(ui, "bouncer-logs", |ui| {
-        action = draw(ui, &view, &state.logs, &state.bouncer.data, now, offset);
+        action = draw(
+            ui,
+            &view,
+            &state.logs,
+            &state.bouncer.data,
+            &expired,
+            now,
+            offset,
+        );
     });
     if let Some(action) = action {
-        apply(app, action);
+        apply(app, ui.ctx(), action);
     }
 }
 
@@ -219,7 +256,7 @@ fn now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-fn apply(app: &mut DesktopApp, action: Action) {
+fn apply(app: &mut DesktopApp, ctx: &egui::Context, action: Action) {
     match action {
         Action::Toggle { key, relay_run } => {
             let logs = &mut app.ui.logs;
@@ -240,6 +277,12 @@ fn apply(app: &mut DesktopApp, action: Action) {
             app.ui.logs.filter = LogFilter::default();
             app.ui.logs.clear_selection();
             app.ui.activity_scope = ActivityScope::default();
+        }
+        #[cfg(feature = "vault")]
+        Action::Reconnect(name) => super::agent_onboarding::reconnect(app, ctx, &name),
+        #[cfg(not(feature = "vault"))]
+        Action::Reconnect(_) => {
+            let _ = ctx;
         }
     }
 }
@@ -382,6 +425,7 @@ pub(super) fn draw(
     view: &LogsView<'_>,
     state: &State,
     data: &BouncerData,
+    expired: &Expired,
     now: u64,
     offset: i64,
 ) -> Option<Action> {
@@ -444,7 +488,10 @@ pub(super) fn draw(
                         .as_ref()
                         .map(|(_, rows)| rows.as_slice())
                         .unwrap_or_default();
-                    expansion(ui, event, requests, offset);
+                    let reconnect = reconnects(event, expired);
+                    if expansion(ui, event, requests, reconnect.is_some(), offset) {
+                        action = reconnect.map(|name| Action::Reconnect(name.to_owned()));
+                    }
                 }
             }
         });
@@ -503,8 +550,15 @@ fn cells(event: &LogEvent, several: bool, open: bool, offset: i64) -> Vec<Cell> 
     cells
 }
 
-/// The open row: its command, then the proxied requests of a cloud run.
-fn expansion(ui: &mut Ui, event: &LogEvent, requests: &[ProxyRow], offset: i64) {
+/// The open row: its command, "Reconnect…" for an expired token, then the proxied
+/// requests of a cloud run. Returns true when the owner pressed "Reconnect…".
+fn expansion(
+    ui: &mut Ui,
+    event: &LogEvent,
+    requests: &[ProxyRow],
+    reconnect: bool,
+    offset: i64,
+) -> bool {
     egui::Frame::NONE
         .inner_margin(egui::Margin {
             left: 24,
@@ -538,8 +592,10 @@ fn expansion(ui: &mut Ui, event: &LogEvent, requests: &[ProxyRow], offset: i64) 
                         );
                     });
             }
+            let pressed =
+                reconnect && kit::small_button(ui, "Reconnect…", kit::Style::Prominent).clicked();
             if event.relay_run.is_none() {
-                return;
+                return pressed;
             }
             let span = match (requests.first(), requests.last()) {
                 (Some(first), Some(last)) if last.at > first.at => {
@@ -584,7 +640,9 @@ fn expansion(ui: &mut Ui, event: &LogEvent, requests: &[ProxyRow], offset: i64) 
                     });
                 }
             });
-        });
+            pressed
+        })
+        .inner
 }
 
 /// Open a row with the proxied requests that the relay audit gave, as a click does.
@@ -592,4 +650,97 @@ fn expansion(ui: &mut Ui, event: &LogEvent, requests: &[ProxyRow], offset: i64) 
 pub(super) fn open_row_for_test(app: &mut DesktopApp, key: u64, requests: Vec<ProxyRow>) {
     app.ui.logs.selected = Some(key);
     app.ui.logs.expanded = Some((key, requests));
+}
+
+#[cfg(all(test, feature = "vault"))]
+mod tests {
+    use eframe::egui::{Pos2, RawInput, Rect};
+
+    use super::*;
+    use crate::desktop::ui::bouncer::{LogKind, LogSource};
+
+    const EXPIRED: &str = "user request from a host hook\nThe agent token expired on 2026-11-12 08:00:00 UTC. Rotate the token in Agents.";
+
+    fn row(outcome: LogOutcome, env: DeviceScope, remote_agent: bool) -> LogEvent {
+        LogEvent {
+            source: LogSource::Activity(7),
+            at: 1_790_000_000,
+            env,
+            env_name: "Studio".to_owned(),
+            agent: Some("T3 Code".to_owned()),
+            remote_agent,
+            kind: LogKind::Request,
+            credential: None,
+            production: false,
+            project: String::new(),
+            outcome,
+            relay_run: None,
+            command: EXPIRED.to_owned(),
+        }
+    }
+
+    /// The words of Logs with `event` open.
+    fn painted(event: &LogEvent, expired: &Expired) -> String {
+        let data = BouncerData {
+            events: vec![event.clone()],
+            ..BouncerData::default()
+        };
+        let view = LogsView::of(
+            &data,
+            &ActivityScope::default(),
+            &LogFilter::default(),
+            event.at,
+            0,
+        );
+        let state = State {
+            selected: Some(event.key()),
+            expanded: Some((event.key(), Vec::new())),
+            ..State::default()
+        };
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 700.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                draw(ui, &view, &state, &data, expired, event.at, 0);
+            });
+            text.clear();
+            for clipped in &output.shapes {
+                crate::desktop::ui::owner_tests::collect(&clipped.shape, &mut text);
+            }
+            output.drop_without_applying_deltas();
+        }
+        text
+    }
+
+    #[test]
+    fn an_expired_token_reads_as_such_and_its_row_offers_reconnect() {
+        let expired: Expired = [("T3 Code".to_owned(), "T3 Code".to_owned())].into();
+        let event = row(LogOutcome::TokenExpired, DeviceScope::ThisMac, false);
+        assert_eq!(event.outcome.text(), "Token expired");
+        assert!(event.outcome.denied(), "the Denied filter keeps it");
+        assert_eq!(reconnects(&event, &expired), Some("T3 Code"));
+        let text = painted(&event, &expired);
+        assert!(text.contains("Token expired"), "{text}");
+        assert!(text.contains("Reconnect…"), "{text}");
+        assert!(!text.contains("Refused by policy"), "{text}");
+        // Reconnected already: the row stays, the button goes.
+        assert_eq!(reconnects(&event, &Expired::new()), None);
+        assert!(!painted(&event, &Expired::new()).contains("Reconnect…"));
+        // Never for another outcome, another Mac, or a remote agent.
+        for other in [
+            row(LogOutcome::DeniedByBouncer, DeviceScope::ThisMac, false),
+            row(
+                LogOutcome::TokenExpired,
+                DeviceScope::Other("mac-2".to_owned()),
+                false,
+            ),
+            row(LogOutcome::TokenExpired, DeviceScope::ThisMac, true),
+        ] {
+            assert_eq!(reconnects(&other, &expired), None, "{other:?}");
+        }
+    }
 }

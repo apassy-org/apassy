@@ -357,6 +357,72 @@ for (const code of FALLBACK_CODES) {
   });
 }
 
+// The owner learns why Apassy did not take the request: once per reason on the
+// toolbar button, and in the popup for a few minutes.
+const PASSKEY_NOTICES = {
+  not_running: "Apassy wasn't open, so the browser handled this passkey.",
+  none_open: "No vault was open, so the browser handled this passkey.",
+  vault_locked: "Apassy was locked, so the browser handled this passkey.",
+  bad_version: "Apassy needs an update, so the browser handled this passkey.",
+};
+for (const [code, notice] of Object.entries(PASSKEY_NOTICES)) {
+  test(`app answer ${code}: a fallback, and the reason once on the toolbar and in the popup`, async () => {
+    const bg = setup();
+    const port = await request(bg, { op: "get", options: getOptions() });
+    bg.natives[0].port.postMessage(fail(code));
+    await waitFor(() => bg.badge.text === "!");
+    assert.deepEqual(port.received, [{ kind: "fallback" }]);
+    assert.deepEqual(bg.badge, { text: "!", title: `Apassy: ${notice}` });
+    assert.deepEqual(await bg.handle({ type: "passkey_notice" }), { ok: true, code: "ok", message: notice });
+    assert.ok(notice.split(" ").length <= 10, notice);
+    await bg.clock.advance(10_000);
+    assert.equal(bg.badge.text, "");
+    // The same reason again: the browser still gets it, the toolbar stays quiet.
+    const again = await request(bg, { op: "create", options: createOptions() });
+    bg.natives[1].port.postMessage(fail(code));
+    await waitFor(() => again.received.length > 0);
+    await flush();
+    assert.deepEqual(again.received, [{ kind: "fallback" }]);
+    assert.equal(bg.badge.text, "");
+    assert.equal((await bg.handle({ type: "passkey_notice" })).message, notice);
+  });
+}
+
+for (const code of ["no_match", "bad_request"]) {
+  test(`app answer ${code}: a quiet fallback`, async () => {
+    const bg = setup();
+    const port = await request(bg, { op: "get", options: getOptions() });
+    bg.natives[0].port.postMessage(fail(code));
+    await waitFor(() => port.received.length > 0);
+    await flush();
+    assert.deepEqual(port.received, [{ kind: "fallback" }]);
+    assert.equal(bg.badge.text, "");
+    assert.equal((await bg.handle({ type: "passkey_notice" })).message, "");
+  });
+}
+
+test("no native host: the toolbar says Apassy isn't connected", async () => {
+  const bg = setup();
+  bg.setNative("missing");
+  const port = await request(bg, { op: "get", options: getOptions() });
+  await waitFor(() => bg.badge.text === "!");
+  assert.deepEqual(port.received, [{ kind: "fallback" }]);
+  assert.equal(bg.badge.title, "Apassy: Apassy isn't connected, so the browser handled this passkey.");
+});
+
+test("a page cannot read the passkey notice", async () => {
+  const bg = setup();
+  const port = await request(bg, { op: "get", options: getOptions() });
+  bg.natives[0].port.postMessage(fail("vault_locked"));
+  await waitFor(() => bg.badge.text === "!");
+  const sendResponse = [];
+  const handled = bg.chrome.runtime.onMessage.fire({ type: "passkey_notice" }, senderFor(ORIGIN), (reply) => sendResponse.push(reply));
+  await flush();
+  assert.deepEqual(port.received, [{ kind: "fallback" }]);
+  assert.equal(sendResponse.some((reply) => reply && reply.message), false);
+  assert.equal(handled.includes(true), false);
+});
+
 for (const code of ["cancelled", "owner_check_failed", "refused", "busy", "timeout", "stopped", "something_new"]) {
   test(`app answer ${code}: NotAllowedError, never a fallback`, async () => {
     const bg = setup();

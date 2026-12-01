@@ -828,6 +828,8 @@ async function handleMessage(message) {
     }
     case "passkeys_state":
       return passkeyState();
+    case "passkey_notice":
+      return lastPasskeyNotice();
     case "passkeys": {
       if (typeof message.on !== "boolean") return bad();
       return message.on ? turnOnPasskeys() : turnOffPasskeys();
@@ -890,9 +892,77 @@ const PASSKEY_NOT_DELIVERED = "The passkey is in Apassy, but the page did not ge
 // How long a "turn on" waits for the permission prompt of the popup.
 const PASSKEY_INTENT_MS = 2 * 60 * 1000;
 
+// Why a request went back to the browser, for the owner. Not for no_match: a
+// site without an Apassy passkey uses the passkeys of the browser, as it should.
+// Not for a request that Apassy cannot serve (bad_request, an option it lacks).
+const PASSKEY_NOTICES = {
+  host_missing: "Apassy isn't connected, so the browser handled this passkey.",
+  not_running: "Apassy wasn't open, so the browser handled this passkey.",
+  none_open: "No vault was open, so the browser handled this passkey.",
+  vault_locked: "Apassy was locked, so the browser handled this passkey.",
+  bad_version: "Apassy needs an update, so the browser handled this passkey.",
+};
+// The popup shows the last notice for this long.
+const PASSKEY_NOTICE_MS = 5 * 60 * 1000;
+const PASSKEY_NOTICE_KEY = "passkeyNotices";
+
 const FALLBACK = Object.freeze({ kind: "fallback" });
 const NOT_ALLOWED = Object.freeze({ kind: "error", name: "NotAllowedError" });
 const INVALID_STATE = Object.freeze({ kind: "error", name: "InvalidStateError" });
+
+// --- telling the owner about a fallback ---
+
+// Session storage outlives a restart of this worker, not of the browser. The
+// notices are reasons only: no site, no request.
+let passkeyNoticeMemory = {};
+
+async function readPasskeyNotices() {
+  try {
+    if (chrome.storage?.session) {
+      const stored = (await chrome.storage.session.get(PASSKEY_NOTICE_KEY))[PASSKEY_NOTICE_KEY];
+      return isRecord(stored) ? stored : {};
+    }
+  } catch (_) { /* memory below */ }
+  return passkeyNoticeMemory;
+}
+
+async function writePasskeyNotices(notices) {
+  try {
+    if (chrome.storage?.session) {
+      await chrome.storage.session.set({ [PASSKEY_NOTICE_KEY]: notices });
+      return;
+    }
+  } catch (_) { /* memory below */ }
+  passkeyNoticeMemory = notices;
+}
+
+// The toolbar button tells it once per reason in a browser session; the popup
+// shows the last one.
+async function noticePasskeyFallback(reason, text) {
+  if (!reason || !text) return;
+  const notices = await readPasskeyNotices();
+  const shown = Array.isArray(notices.shown) ? notices.shown : [];
+  const first = !shown.includes(reason);
+  await writePasskeyNotices({
+    shown: first ? [...shown, reason].slice(-16) : shown,
+    last: { text, at: Date.now() },
+  });
+  if (first && !(await popupIsOpen())) await showFailure(text);
+}
+
+// The notice of an app answer that sent the request to the browser, or "".
+function passkeyNoticeOf(answer) {
+  if (!answer || answer.ok !== false) return "";
+  if (answer.code === "unsupported") return answer.message ? messageOf(answer) : "";
+  return PASSKEY_NOTICES[answer.code] || "";
+}
+
+async function lastPasskeyNotice() {
+  const last = (await readPasskeyNotices()).last;
+  const fresh = isRecord(last) && typeof last.text === "string" && Number.isFinite(last.at) &&
+    Date.now() - last.at < PASSKEY_NOTICE_MS;
+  return { ok: true, code: "ok", message: fresh ? last.text : "" };
+}
 
 // --- turning passkeys on and off ---
 
@@ -1594,6 +1664,7 @@ async function startPasskey(session, message) {
     native = chrome.runtime.connectNative(HOST);
   } catch (_) {
     endPasskey(session, FALLBACK);
+    await noticePasskeyFallback("host_missing", PASSKEY_NOTICES.host_missing);
     return;
   }
   session.native = native;
@@ -1628,7 +1699,10 @@ async function startPasskey(session, message) {
     session.native = null;
     // No host: nothing reached the app. Any other end may come after the
     // owner check.
-    endPasskey(session, /not found|forbidden/i.test(text) ? FALLBACK : NOT_ALLOWED);
+    const missing = /not found|forbidden/i.test(text);
+    const told = missing && session.open;
+    endPasskey(session, missing ? FALLBACK : NOT_ALLOWED);
+    if (told) noticePasskeyFallback("host_missing", PASSKEY_NOTICES.host_missing).catch(() => {});
   });
   // The deadline of the page (30 to 180 s). Ending closes the native port.
   session.timers.push(setTimeout(() => endPasskey(session, NOT_ALLOWED), request.timeout));
@@ -1640,11 +1714,13 @@ async function deliverPasskey(session, answer) {
   if (!expect) return;
   const reply = await checkPasskeyAnswer(expect, answer);
   if (reply.kind !== "result") {
-    if (answer && answer.ok === false && ["unsupported", "unsafe_browser"].includes(answer.code) && answer.message &&
-        !session.done && session.open && await tabStillOn(session.peer)) {
-      await showFailure(messageOf(answer));
-    }
+    const notice = reply.kind === "fallback" ? passkeyNoticeOf(answer) : "";
+    const unsafe = answer && answer.ok === false && answer.code === "unsafe_browser" && answer.message;
+    const shown = (notice || unsafe) && !session.done && session.open && await tabStillOn(session.peer);
+    if (shown && unsafe) await showFailure(messageOf(answer));
     endPasskey(session, reply);
+    // A notice comes after the answer, so the browser starts its own sheet at once.
+    if (shown && notice) await noticePasskeyFallback(answer.code === "unsupported" ? `unsupported:${notice}` : answer.code, notice);
     return;
   }
   const delivered = !session.done && session.open && (await tabStillOn(session.peer)) &&
