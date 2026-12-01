@@ -64,6 +64,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{ChildStdin, ChildStdout, ExitStatus};
+use std::time::{Duration, Instant};
 
 /// Length of a code directory hash (`CS_CDHASH_LEN`).
 pub const CDHASH_LEN: usize = 20;
@@ -362,17 +363,38 @@ impl Process {
             // SAFETY: this process is the tracee's parent and tracer, `self.pid` is an
             // unreaped child, and `PT_KILL` ignores the address and data arguments.
             if unsafe { libc::ptrace(libc::PT_KILL, self.pid, std::ptr::null_mut(), 0) } == 0 {
-                return Ok(());
+                return self.reap_traced_exit();
             }
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(());
+                return self.reap_traced_exit();
             }
             return Err(err);
         }
         match self.signal(libc::SIGKILL) {
             Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(()),
             other => other,
+        }
+    }
+
+    /// macOS can briefly answer `ECHILD` after `PT_KILL`, before it posts the terminal
+    /// wait status. Poll through that gap so a rejected tracee cannot become a zombie.
+    fn reap_traced_exit(&mut self) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.reap(libc::WNOHANG | libc::WUNTRACED) {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => {}
+                Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {}
+                Err(err) => return Err(err),
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the traced helper did not exit after PT_KILL",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
