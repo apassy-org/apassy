@@ -19,6 +19,14 @@ import Observation
 @MainActor
 @Observable
 final class JoinModel {
+    /// Why the owner came: to add a vault ("From your Mac"), or to approve agent runs ("Approve
+    /// agent runs" on the first screen). Approvals reach an iPhone through a vault on it, so both
+    /// join the same way; they differ in the instructions and the last step.
+    enum Purpose: Equatable {
+        case vault
+        case approvals
+    }
+
     enum Step: Equatable {
         /// What to do on the Mac.
         case instructions
@@ -55,6 +63,7 @@ final class JoinModel {
     /// The node of the link once the core read it (`JoinInfo.node`); nil for a hosted relay.
     private(set) var node: NodeInfo?
     let biometry: Biometry
+    let purpose: Purpose
 
     @ObservationIgnored private let service: any VaultService
     @ObservationIgnored private let passphraseStore: any PassphraseStore
@@ -78,7 +87,7 @@ final class JoinModel {
 
     init(
         service: any VaultService, passphraseStore: any PassphraseStore, settings: VaultSettings, biometry: Biometry,
-        deviceName: String, pollInterval: Duration = .seconds(2), connectPollInterval: Duration = .seconds(5),
+        deviceName: String, purpose: Purpose = .vault, pollInterval: Duration = .seconds(2), connectPollInterval: Duration = .seconds(5),
         now: @escaping @MainActor () -> Date = { Date() },
         isAway: @escaping @MainActor () -> Bool = { false },
         answerKey: (@Sendable (_ team: String?) throws -> Data)? = nil,
@@ -92,6 +101,7 @@ final class JoinModel {
         self.settings = settings
         self.biometry = biometry
         self.deviceName = deviceName
+        self.purpose = purpose
         self.pollInterval = pollInterval
         self.connectPollInterval = connectPollInterval
         self.now = now
@@ -155,6 +165,17 @@ final class JoinModel {
         node = nil
         step = .name(link: link)
     }
+
+    /// Where the Mac makes the code of approvals now: Settings > Devices, "Add an iPhone or a Mac…"
+    /// (`src/desktop/ui/devices.rs`, `ADD_DEVICE`). A Mac without approvals yet asks "Get approvals
+    /// on your iPhone" first, then shows the code.
+    static let approvalsInstructions =
+        "On your Mac, open Apassy > Settings > Devices, and select “Add an iPhone or a Mac…”. The Mac shows a QR code."
+
+    /// Approvals come through a vault on this iPhone. A vault that syncs through iCloud Drive comes
+    /// from Files first; Requests then connects it with the same code.
+    static let approvalsICloudNote =
+        "Vault in iCloud Drive? Open it from iCloud first, then select Connect this iPhone in Requests."
 
     /// The prefix of the code of "Add a device…" of Apassy Connect (connect-account-v1 section 2).
     static let connectCodePrefix = "apassy_alk_"

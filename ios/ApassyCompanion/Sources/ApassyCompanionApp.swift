@@ -44,8 +44,11 @@ struct RootView: View {
                 } actions: {
                     Button("Try again") { Task { await root.start() } }
                         .buttonStyle(.borderedProminent)
-                    Button("Only approve agent runs") { root.approveOnly() }
-                        .buttonStyle(.bordered)
+                    // Without the core no vault opens; a Mac paired on Wi-Fi still sends its runs.
+                    if root.companionIsPaired {
+                        Button("Approve agent runs") { root.showCompanion() }
+                            .buttonStyle(.bordered)
+                    }
                 }
             case .welcome:
                 AppWelcomeView()

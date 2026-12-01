@@ -93,7 +93,7 @@ The unlocked app has three tabs: **Vault**, **Requests**, and **Search**. Vault 
 
 | Part | What it does |
 | --- | --- |
-| Welcome and join | **iCloud** opens the personal vault file from iCloud Drive with its passphrase. **From your Mac · Apassy relay** uses the relay QR code from "Add a device…" on the Mac. Both offer Face ID unlock. "Only approve agent runs" goes to companion pairing. |
+| Welcome and join | **iCloud** opens the personal vault file from iCloud Drive with its passphrase. **From your Mac · Apassy relay** uses the relay QR code from "Add a device…" on the Mac. Both offer Face ID unlock. **Approve agent runs** joins the same way with the code of Settings > Devices > "Add an iPhone or a Mac…" on the Mac (approvals reach an iPhone through a vault on it), or opens a vault from iCloud Drive first; then it asks for notifications and opens Requests. |
 | Lock | With the passphrase stored behind Face ID, Face ID asks first over the cover of the app (the icon, as in the app switcher), so a launch or a return shows no form before the vault opens. The passphrase field, with the keyboard up and "Unlock with Face ID", shows only when Face ID did not open the vault or is off. Each return to the app tries Face ID first again. A new Face ID enrollment deletes the stored passphrase, and the screen asks for it. "Lock after": immediately (the default), 1, 5, 15 minutes, or 1 hour. |
 | Vault tab | The nonarchived credential list, grouped by folder, with category/tag filters and sort. A sync problem and Watchtower issues remain above it; healthy sync and an empty Watchtower do not precede the list. Folders and tools in the toolbar opens folders, All credentials, Favorites, Archive, Watchtower, and Password generator. The gear opens Settings; New Credential adds a credential. An empty vault offers New Credential directly. |
 | All credentials | Every credential that is not archived, grouped by folder as on the Mac (A to Z inside), with filters by kind and tag and a sort. |
@@ -332,9 +332,11 @@ The Secure Enclave and Face ID exist only on a device, so an approval can only b
 
 ### Pair the iPhone
 
+The Mac no longer makes new Wi-Fi pairing codes (ADR 0028): add an iPhone with Settings > Devices > "Add an iPhone or a Mac…" instead. These steps stay for a Mac of an earlier version.
+
 1. On the Mac, unlock Apassy and open Settings > Devices > iPhone. Turn on "Allow the iPhone app on this network". The iPhone and the Mac must be on the same Wi-Fi network or connected through Tailscale. For Tailscale, connect the Mac before you make the QR code. Existing pairings need a new pairing to store this address.
 2. Select "Pair…". The Mac shows a QR code. It never puts the link on the pasteboard.
-3. On the iPhone, open Apassy and go to Requests > "⋯" > Mac on Wi-Fi (an iPhone with no vault starts at the pairing flow with "Only approve agent runs"). Check the name of the iPhone, then select "Scan the code" and point the camera at the QR code. Approve the Face ID prompt: the approval key signs once, to prove that this iPhone holds it.
+3. On the iPhone, open Apassy and scan the code in Requests > "Connect this iPhone" (a companion QR opens the Wi-Fi pairing). Check the name of the iPhone, then select "Scan the code" and point the camera at the QR code. Approve the Face ID prompt: the approval key signs once, to prove that this iPhone holds it.
 4. The iPhone shows a 6-digit code such as `348 942`. Type it in Apassy on the Mac and select Pair. The Mac then asks for Touch ID or your passphrase.
 5. The iPhone says "Paired". Select Continue. Runs that wait show in the Inbox and in Waiting on the Requests tab.
 

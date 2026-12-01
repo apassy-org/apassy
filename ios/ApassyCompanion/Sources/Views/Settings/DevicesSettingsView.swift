@@ -25,8 +25,7 @@ struct DevicesSettingsView: View {
                 QuestionsStateRow()
                 MacPairingRow()
                 if root.isDemo {
-                    // The demo pairs nothing: no Mac, no watch, no relay.
-                    Button("Pair with a Mac", systemImage: "qrcode.viewfinder") { root.showNotAvailableInDemo() }
+                    // The demo pairs nothing: no watch, no relay.
                     Button("Add Apple Watch", systemImage: "applewatch") { root.showNotAvailableInDemo() }
                 } else {
                     AppleWatchRow()
@@ -291,7 +290,8 @@ struct MacPairingRow: View {
                     .frame(minHeight: 44)
             }
         default:
-            LabeledContent("Mac on Wi-Fi", value: "Not paired")
+            // The Mac makes no new Wi-Fi pairing codes (ADR 0028): nothing to show or start here.
+            EmptyView()
         }
     }
 }
