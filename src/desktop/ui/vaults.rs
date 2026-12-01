@@ -201,7 +201,11 @@ impl DesktopApp {
     /// unlock screen of the vault that the owner left.
     pub(crate) fn leave_vault_for(&mut self, step: Step, ctx: Option<&egui::Context>) {
         self.leave_vault(ctx);
+        self.vault_list.name_input.clear();
         self.ui.start = step;
+        // The first field of the page takes the focus, as after a choice on the start
+        // screen: typed text goes into it.
+        self.ui.focus_start_field = step != Step::Home;
     }
 
     /// Leave the open vault for "Use a vault from another Mac" › "Apassy Connect": the
