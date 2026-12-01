@@ -1336,7 +1336,7 @@ fn command_line_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
         if broken {
             super::agent_onboarding::repair_host(app, ui.ctx(), host);
         } else {
-            super::agent_onboarding::reconnect(app, ui.ctx(), host.name());
+            super::agent_onboarding::open_for(app, host);
         }
     }
     if install {

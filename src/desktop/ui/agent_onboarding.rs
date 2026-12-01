@@ -110,9 +110,20 @@ pub(super) fn open(app: &mut DesktopApp) {
     app.ui.sheet = Some(Sheet::RegisterAgent);
 }
 
+/// "Connect…" of a host in Settings › Tools: the sheet with that host chosen. The owner
+/// check comes only with its "Connect" button, and Settings stays (FLOW-16).
+pub(super) fn open_for(app: &mut DesktopApp, host: Host) {
+    app.ui.agent_onboarding.host = match host {
+        Host::Claude => ConnectHost::Claude,
+        Host::Codex => ConnectHost::Codex,
+    };
+    open(app);
+}
+
 /// Connect `host` as the agent `name`: the connected agent of that name, or a new one.
 /// One owner check gives the token; a new agent also sees the credential names without
-/// values. Nothing changes before the check passes.
+/// values. Nothing changes before the check passes. Agents shows next, except over
+/// Settings: there a cancelled check leaves the owner where they were.
 pub(super) fn connect(
     app: &mut DesktopApp,
     ctx: Option<&egui::Context>,
@@ -153,7 +164,9 @@ pub(super) fn connect(
     }
     app.owner_ui.new_agent_name.clear();
     app.owner_ui.selected_agent = Some(agent.id);
-    app.place = Place::Agents;
+    if app.place != Place::Settings {
+        app.place = Place::Agents;
+    }
     let request = OwnerRequest::ConnectAgent {
         agent_id: agent.id,
         agent_name: agent.name.clone(),
@@ -412,6 +425,29 @@ mod tests {
     use super::super::owner_tests::{PASS, WRONG, unlocked_app_with_item};
     use super::*;
     use crate::broker::approvals::OwnerCheck;
+
+    /// FLOW-16: "Connect…" of Settings › Tools opens the sheet that says what happens;
+    /// the owner check comes only with "Connect", and a cancelled check stays in
+    /// Settings › Tools.
+    #[test]
+    fn tools_connect_asks_only_at_connect_and_a_cancel_stays_in_settings() {
+        use super::super::settings_view::SettingsSection;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut app, _) = unlocked_app_with_item(&dir);
+        super::super::open_settings(&mut app, SettingsSection::Tools);
+        open_for(&mut app, Host::Codex);
+        assert_eq!(app.ui.sheet, Some(Sheet::RegisterAgent));
+        assert_eq!(app.ui.agent_onboarding.host, ConnectHost::Codex);
+        assert!(app.owner.check.is_none(), "no check before Connect");
+        assert!(app.owner_ui.session.agents().unwrap().is_empty());
+
+        connect(&mut app, None, ConnectHost::Codex, "");
+        assert!(app.owner.check.is_some());
+        app.close_owner_check(None);
+        assert_eq!(app.place, Place::Settings);
+        assert_eq!(app.ui.settings_section, SettingsSection::Tools);
+        assert!(app.owner_ui.fresh_token.is_none());
+    }
 
     #[test]
     fn audit_hosts_have_names_setup_targets_and_a_guess_from_the_agent_name() {

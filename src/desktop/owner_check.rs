@@ -607,6 +607,13 @@ pub enum OwnerRequest {
         name: String,
         delete_login: bool,
     },
+    /// "Delete" of a credential at `revision`, for good (FLOW-19). `name` is for the
+    /// dialog.
+    DeleteItem {
+        item_id: u64,
+        revision: u64,
+        name: String,
+    },
     /// "Allow Once": approve one waiting question, exactly as the owner saw it.
     ApproveRun(PendingRun),
     /// Approve one run and add one approval to its pattern (ADR 0010). Only the command
@@ -1301,6 +1308,12 @@ impl OwnerRequest {
                 item_id: *item_id,
                 revision: *revision,
             },
+            Self::DeleteItem {
+                item_id, revision, ..
+            } => OwnerAction::DeleteItem {
+                item_id: *item_id,
+                revision: *revision,
+            },
             Self::FillCode {
                 item_id,
                 field,
@@ -1787,6 +1800,9 @@ impl OwnerRequest {
                 new.label()
             ),
             Self::Reveal { .. } => "Show the secret values of this item for 30 seconds.".to_owned(),
+            Self::DeleteItem { name, .. } => {
+                format!("Delete \"{name}\" and its agent settings. You cannot undo this.")
+            }
             Self::CliCode { copy, .. } => format!("{} the current one-time code for the command line.", if *copy { "Copy" } else { "Show" }),
             Self::ShowCode { field, .. } => format!(
                 "Show the code of \"{}\" for 30 seconds. The other secret values stay hidden.",
@@ -2176,7 +2192,7 @@ impl OwnerRequest {
                 team_id: None,
             } => format!(
                 concat!(
-                    "Connect this vault to the Apassy relay at {relay_url} for iPhone approvals. No account or subscription is needed. Your other devices of this vault can then answer the questions, and ",
+                    "Connect this vault to the Apassy relay at {relay_url} for iPhone approvals. Your other devices of this vault can then answer the questions, and ",
                     crate::allow_there!(),
                     ". The relay sees no command and no credential."
                 ),
@@ -2928,12 +2944,16 @@ impl DesktopApp {
         }
         if let (Some(approvals), Some(helper)) = (self.approvals(), helper) {
             let repaint = ctx.clone();
-            self.owner.notifications = Some(NotificationCenter::start(
+            let center = NotificationCenter::start(
                 approvals,
                 self.owner_ui.session.shared_vault(),
                 helper,
                 move || repaint.request_repaint(),
-            ));
+            );
+            if let BrokerState::Running(handle) = &self.broker {
+                center.set_question_wait(handle.approval_timeout());
+            }
+            self.owner.notifications = Some(center);
         }
         if let Some(approvals) = self.approvals() {
             let worker = crate::questions::QuestionsWorker::start(
@@ -2946,6 +2966,16 @@ impl DesktopApp {
             worker.set_on_change(move || repaint.request_repaint());
             if let Some(center) = &self.owner.notifications {
                 center.set_question_hook(worker.waker());
+                // ALERT-01: the questions of the other computers notify here too.
+                let remote = worker.remote_source();
+                center.set_remote_source(move || {
+                    remote().map(|questions| {
+                        questions
+                            .iter()
+                            .map(crate::desktop::question_alerts::open_remote)
+                            .collect()
+                    })
+                });
             }
             self.owner.questions = Some(worker);
         }
@@ -3214,6 +3244,9 @@ impl DesktopApp {
                 name,
                 delete_login,
             } => self.complete_remove_passkey(item_id, revision, &name, delete_login, proof),
+            OwnerRequest::DeleteItem {
+                item_id, revision, ..
+            } => self.complete_delete(item_id, revision, proof),
             OwnerRequest::SystemFillLogin {
                 rid,
                 item_id,
@@ -3751,6 +3784,22 @@ impl DesktopApp {
             self.set_ok(format!(
                 "The passkey is removed from \"{name}\". The login keeps its password."
             ));
+        }
+    }
+
+    /// "Delete" after its owner check (FLOW-19): the credential goes at the revision that
+    /// the owner saw. The proof is used up, also on a failure.
+    fn complete_delete(&mut self, item_id: u64, revision: u64, proof: OwnerProof) {
+        let result = self
+            .owner_ui
+            .session
+            .delete_checked(item_id, revision, proof);
+        self.pending_delete = false;
+        if self.apply(result, "The credential is deleted.").is_some()
+            && self.selected_item_id.as_deref() == Some(item_id.to_string().as_str())
+        {
+            self.selected_item_id = None;
+            self.show_credentials();
         }
     }
 

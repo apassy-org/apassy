@@ -2,10 +2,17 @@
 //
 // Preview rule (ADR 0010, goal N2): the caller sends the event type and the
 // agent name only. A sync notification (`sync_stuck`) has the vault name in
-// the same field and a reason code from a fixed list. The notifier builds the
+// the same field and a reason code from a fixed list. A `questions_expired`
+// notification has a number (`count`) and no name. The notifier builds the
 // title and the body from fixed templates. It refuses a request with any other
 // field, so a caller cannot put a command, a user request, or a value into a
 // notification.
+//
+// Interruption level: a question uses the default level (active) with the
+// default sound. The time-sensitive level needs the entitlement
+// `com.apple.developer.usernotifications.time-sensitive`, which needs a
+// provisioning profile for `com.wydrox.apassy.notify`. The notifier has none
+// yet (docs/operations/notifications.md, "Time-sensitive notifications").
 //
 // Measured on macOS 27 (docs/operations/native-app.md, "Notification
 // research"):
@@ -43,6 +50,9 @@ let explicitAuthorizationWait: DispatchTimeInterval = .seconds(120)
 let notifierBundleID = "com.wydrox.apassy.notify"
 /// Largest agent name, in characters. The Rust client has the same limit.
 let maxAgentNameCharacters = 40
+/// Largest count of a `questions_expired` notification. The Rust client has
+/// the same limit (`MAX_EXPIRED_COUNT`).
+let maxExpiredCount = 999
 
 /// The event types of goal item N1, and the notice of a vault that does not
 /// sync. The raw value is the wire name.
@@ -52,6 +62,9 @@ enum NotificationEvent: String {
     case requestBlocked = "request_blocked"
     case suggestion = "suggestion"
     case syncStuck = "sync_stuck"
+    case approvalReminder = "approval_reminder"
+    case questionsExpired = "questions_expired"
+    case vaultLocked = "vault_locked"
 }
 
 /// Why a vault does not sync. The raw value is the wire name. The Rust client
@@ -79,12 +92,13 @@ enum SyncStuckReason: String {
     }
 }
 
-/// A checked request: the event, the agent (or vault) name, and the reason of a
-/// sync notification.
+/// A checked request: the event, the agent (or vault) name, the reason of a
+/// sync notification, and the count of a `questions_expired` notification.
 struct NotificationInput {
     let event: NotificationEvent
     let agent: String
     let reason: SyncStuckReason?
+    let count: Int?
 }
 
 /// The only texts that the notifier shows (goal item N2).
@@ -102,21 +116,30 @@ func preview(_ input: NotificationInput) -> (title: String, body: String) {
     case .syncStuck:
         let reason = input.reason ?? .error
         return ("Sync stopped", "\"\(agent)\" has not synced for \(reason.minutes) minutes: \(reason.text). Open Settings > Vault > Sync.")
+    case .approvalReminder:
+        return ("Approval waiting", "Agent \"\(agent)\" still waits for your decision. About 1 minute is left. Open Apassy to review.")
+    case .questionsExpired:
+        let count = input.count ?? 1
+        let title = count == 1 ? "1 question expired" : "\(count) questions expired"
+        return (title, "No answer came in time. Open Decisions in Apassy.")
+    case .vaultLocked:
+        return ("Apassy is locked", "An agent needs the vault. Unlock Apassy.")
     }
 }
 
 /// The fields that a `notify` or `preview` request can have. Only a
-/// `sync_stuck` request has `reason`.
-let notifyFields: Set<String> = ["cmd", "id", "event", "agent", "reason", "route", "waiting_key"]
+/// `sync_stuck` request has `reason`, and only a `questions_expired` request
+/// has `count`.
+let notifyFields: Set<String> = ["cmd", "id", "event", "agent", "reason", "count", "route", "waiting_key"]
 
 /// The event, the agent name, and the reason of a request, checked.
 func notificationInput(_ request: Request) throws -> NotificationInput {
     let extra = Set(request.fields.keys).subtracting(notifyFields)
     guard extra.isEmpty else {
-        throw HelperError(.invalidRequest, "The notifier builds the text itself. A request has only id, event, agent, and the reason of a sync notification.")
+        throw HelperError(.invalidRequest, "The notifier builds the text itself. A request has only id, event, agent, the reason of a sync notification, and the count of expired questions.")
     }
     guard let event = NotificationEvent(rawValue: try request.string("event")) else {
-        throw HelperError(.invalidRequest, "The field \"event\" must be approval_waiting, request_blocked, or sync_stuck.")
+        throw HelperError(.invalidRequest, "The field \"event\" must be a known event, such as approval_waiting, request_blocked, or sync_stuck.")
     }
     let agent = try request.text("agent", min: 1, max: maxAgentNameCharacters)
     guard !agent.trimmingCharacters(in: .whitespaces).isEmpty else {
@@ -131,7 +154,21 @@ func notificationInput(_ request: Request) throws -> NotificationInput {
     } else if request.fields["reason"] != nil {
         throw HelperError(.invalidRequest, "Only a sync_stuck request has a \"reason\".")
     }
-    return NotificationInput(event: event, agent: agent, reason: reason)
+    var count: Int?
+    if event == .questionsExpired {
+        // JSONSerialization gives an NSNumber. A Bool or a fraction is not a count.
+        guard let number = request.fields["count"] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let value = Int(exactly: number.doubleValue),
+              (1...maxExpiredCount).contains(value)
+        else {
+            throw HelperError(.invalidRequest, "A questions_expired request needs a \"count\" from 1 to \(maxExpiredCount).")
+        }
+        count = value
+    } else if request.fields["count"] != nil {
+        throw HelperError(.invalidRequest, "Only a questions_expired request has a \"count\".")
+    }
+    return NotificationInput(event: event, agent: agent, reason: reason, count: count)
 }
 
 /// Outside the notifier bundle, the notification commands return
@@ -323,6 +360,8 @@ func handleNotify(_ request: Request) throws -> Fields {
     content.title = text.title
     content.body = text.body
     content.threadIdentifier = "apassy-events"
+    // A question and its reminder use the default (active) level with the
+    // default sound; see the note at the top of this file for time-sensitive.
     if input.event == .suggestion {
         content.interruptionLevel = .passive
     } else {
@@ -331,7 +370,7 @@ func handleNotify(_ request: Request) throws -> Fields {
     if let route { content.userInfo["route"] = route }
     if request.fields["waiting_key"] != nil {
         let key = try request.string("waiting_key")
-        guard validRouteToken(key), input.event == .approvalWaiting || input.event == .suggestion else {
+        guard validRouteToken(key), input.event == .approvalWaiting || input.event == .approvalReminder || input.event == .suggestion else {
             throw HelperError(.invalidRequest, "Invalid waiting notification key.")
         }
         content.userInfo["waiting_key"] = key

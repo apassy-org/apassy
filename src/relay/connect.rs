@@ -41,7 +41,7 @@ impl From<crate::vault::VaultError> for ConnectError {
 impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Offline => "Connect could not reach the relay. Check your internet connection and try again. Your connection key is saved; retrying uses the same key.",
+            Self::Offline => "The relay could not be reached. Check your internet connection and try again.",
             Self::KeyUsed => "The relay has already used this connection key, but could not recover the connection. This relay may not support recovery yet, or the connection was removed. Your key is saved. Try again after the relay is updated, or contact relay support. Apassy will not create another connection with a new key.",
             Self::DailyCapacity => "Connect has reached the relay's daily creation limit (normally 50 connections per 24 hours), or new connections are temporarily off. Try again in an hour. Your saved key will be reused.",
             Self::TotalCapacity => "Connect has no room for a new connection (normally 100 connections in total). Try again later or contact relay support. Your saved key will be reused.",

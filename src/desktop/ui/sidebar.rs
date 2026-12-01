@@ -507,11 +507,28 @@ fn shared_section(app: &mut DesktopApp, ui: &mut egui::Ui, rail: bool) {
 }
 
 /// What blocks an agent: the waiting questions, the open credential requests, and the
-/// connect requests of remote agents.
+/// connect requests of remote agents. While nothing waits, an orange count of the
+/// questions that expired with no answer since the owner last looked at Decisions
+/// (ALERT-01).
 fn decisions_badge(app: &DesktopApp, pending: &Pending) -> Badge {
     #[cfg(feature = "vault")]
     let count = super::decisions::badge_count(app, pending)
         + super::bouncer_load::pending_connects(app).len();
+    #[cfg(feature = "vault")]
+    if count == 0 {
+        let missed = super::decisions::missed_count(app);
+        if missed > 0 {
+            return Badge {
+                count: missed,
+                tone: Tone::Warning,
+                what: if missed == 1 {
+                    "question expired"
+                } else {
+                    "questions expired"
+                },
+            };
+        }
+    }
     #[cfg(not(feature = "vault"))]
     let count = {
         let _ = pending;
@@ -636,14 +653,38 @@ fn bouncer_section(app: &mut DesktopApp, ui: &mut egui::Ui, pending: &Pending, r
 /// The Settings button: selected while Settings shows. A click shows Settings.
 fn settings_button(app: &mut DesktopApp, ui: &mut egui::Ui) {
     let selected = app.place == Place::Settings;
-    if kit::plain_icon_toggle(
-        ui,
-        Icon::Gearshape,
-        concat!("Settings  ", crate::shortcut!(",")),
-        selected,
-    )
-    .clicked()
-    {
+    // People who wait for this account to confirm their join (FLOW-23): a count on
+    // the gear, and Settings › Connect opens.
+    #[cfg(feature = "vault")]
+    let requests = super::connect::live::join_requests(app);
+    #[cfg(not(feature = "vault"))]
+    let requests = 0;
+    let label = if requests > 0 {
+        format!(
+            concat!("Settings, {}  ", crate::shortcut!(",")),
+            super::connect::join_requests_line(requests)
+        )
+    } else {
+        concat!("Settings  ", crate::shortcut!(",")).to_owned()
+    };
+    let response = kit::plain_icon_toggle(ui, Icon::Gearshape, &label, selected);
+    if requests > 0 {
+        kit::corner_badge(
+            ui,
+            response.rect,
+            Badge {
+                count: requests,
+                tone: Tone::Critical,
+                what: "want to join",
+            },
+        );
+    }
+    if response.clicked() {
+        #[cfg(feature = "vault")]
+        if requests > 0 {
+            super::settings_view::open(app, super::settings_view::SettingsSection::Connect);
+            return;
+        }
         super::settings_view::show(app);
     }
 }

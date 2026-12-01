@@ -983,6 +983,89 @@ fn join_a_group_with_the_pasted_link() {
     );
 }
 
+/// FLOW-23: the organizer's window shows a join request within seconds, not after
+/// `REFRESH_EVERY`: while Settings › Connect shows, and for a while after an invite. With
+/// Settings closed and nothing pending, the account is not read more often. Settings
+/// counts the requests.
+#[test]
+fn a_join_request_reaches_the_organizer_within_seconds() {
+    let dir = TempDir::new().expect("temp dir");
+    let connect = FakeConnect::start();
+    let mut app = connect_app(&dir, &connect);
+    let ctx = egui::Context::default();
+    create_account(&ctx, &mut app, "Rafal");
+    buy(&ctx, &mut app, &connect, "family", 4);
+    until(&ctx, &mut app, "the family", |app| {
+        shown(app).is_some_and(|account| account.group.is_some())
+    });
+    settle(&ctx, &mut app);
+
+    // The reads of the account itself (not of its lists or its group).
+    let reads = |connect: &FakeConnect| {
+        connect
+            .log()
+            .iter()
+            .filter(|line| line.as_str() == "GET /v1/account")
+            .count()
+    };
+    // Settings closed, nothing pending: no read within `WATCH_EVERY`.
+    app.place = crate::desktop::Place::CREDENTIALS;
+    live::refreshed_ago_for_test(&mut app, live::WATCH_EVERY + Duration::from_secs(1));
+    let asked = reads(&connect);
+    for _ in 0..5 {
+        pass(&ctx, &mut app, live::step);
+    }
+    settle(&ctx, &mut app);
+    assert_eq!(reads(&connect), asked, "no fast polling");
+    // Settings › Connect shows: it reads the account again.
+    super::open_settings(&mut app, super::SettingsSection::Connect);
+    until(&ctx, &mut app, "a read for the page", |_| {
+        reads(&connect) > asked
+    });
+    settle(&ctx, &mut app);
+
+    act(&ctx, &mut app, Action::Invite);
+    until(&ctx, &mut app, "the invite link", |app| {
+        matches!(
+            app.ui.connect.sheet,
+            Some(Sheet::Invite { link: Some(_), .. })
+        )
+    });
+    let Some(Sheet::Invite {
+        link: Some((url, _)),
+        ..
+    }) = &app.ui.connect.sheet
+    else {
+        unreachable!();
+    };
+    let url = url.clone();
+    choose(&ctx, &mut app, SheetChoice::Done);
+    settle(&ctx, &mut app);
+    assert_eq!(live::join_requests(&app), 0);
+
+    // Ola asks to join while the organizer's Settings are closed.
+    app.place = crate::desktop::Place::CREDENTIALS;
+    let ola_store = MemoryKeyStore::new();
+    let (mut ola, _) = ConnectAccount::create(
+        ConnectClient::new(&connect.url).expect("client"),
+        &ola_store,
+        &dir.path().join("ola/connect/account.json"),
+        "Ola",
+        "MacBook Air",
+    )
+    .expect("Ola's account");
+    ola.join_group(&url).expect("join");
+    live::refreshed_ago_for_test(&mut app, live::WATCH_EVERY + Duration::from_secs(1));
+    until(&ctx, &mut app, "the request without a sign-in", |app| {
+        live::join_requests(app) == 1
+    });
+    assert_eq!(
+        live::view(&app).status_line(),
+        super::connect::join_requests_line(1)
+    );
+    assert_eq!(super::connect::join_requests_line(2), "2 want to join");
+}
+
 // ---- The plan row. ----
 
 /// The texts of the galleys of `shape` that egui cut with "…" (`Label::truncate`).

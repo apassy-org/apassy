@@ -280,11 +280,238 @@ fn waiting_approval_notifies_within_five_seconds() {
     let response = response.join().expect("waiter");
     assert_eq!(code(&response), "approval_timeout");
     assert!(!fx.project.join("ran").exists());
+
+    // ALERT-01: the run timed out with no answer, so one "1 question expired" follows.
+    // Its request has the count only: no agent, command, or request text.
+    let (expired, took) = notify_request(&fake, "questions-expired", Instant::now());
+    assert!(took < LIMIT, "the expiry notification took {took:?}");
+    let mut fields: Vec<&String> = expired.as_object().expect("object").keys().collect();
+    fields.sort();
     assert_eq!(
-        fake.requests_for("notify").len(),
-        1,
-        "one notification per run"
+        fields,
+        ["agent", "cmd", "count", "event", "id", "route"],
+        "{expired}"
     );
+    assert_eq!(expired["event"], "questions_expired");
+    assert_eq!(expired["count"], 1);
+    assert_eq!(expired["agent"], "Apassy");
+    assert_eq!(center.missed(), 1);
+    no_canary(&fake.raw_requests());
+    let waiting: Vec<_> = fake
+        .requests_for("notify")
+        .into_iter()
+        .filter(|request| request["event"] == "approval_waiting")
+        .collect();
+    assert_eq!(waiting.len(), 1, "one notification per run: {waiting:?}");
+
+    // Opening Decisions clears the count and the shown summary.
+    center.decisions_seen();
+    assert_eq!(center.missed(), 0);
+    let route = expired["route"].as_str().expect("route");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fake.requests_for("notify_remove").iter().any(|request| {
+        request["ids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == route))
+    }) {
+        assert!(Instant::now() < deadline, "the summary was not removed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// ALERT-01 item 1: a question of another computer of the account notifies on this one
+/// with the same "Approval waiting", once, with the agent name only; a click opens that
+/// question; when it ends, its notification goes.
+#[test]
+fn a_question_of_another_computer_notifies_once_and_opens_that_question() {
+    use apassy::desktop::question_alerts::{OpenQuestion, remote_key};
+    use std::sync::Mutex;
+
+    let fx = fixture(Duration::from_secs(10));
+    let fake = FakeNative::new("remote-question");
+    fake.respond(
+        "notify",
+        &format!(r#"{{"ok":true,"delivered":true,{ALLOWED_STATUS}}}"#),
+    );
+    fake.respond(
+        "notify_status",
+        &format!(r#"{{"ok":true,{ALLOWED_STATUS}}}"#),
+    );
+    let center = start_center(&fx, &fake);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let key = EventKey::Remote(remote_key("oKGio6SlpqeoqaqrrK2urw"));
+    let open = Arc::new(Mutex::new(Some(vec![OpenQuestion {
+        key,
+        agent: AGENT.to_owned(),
+        ends_at: now + 240,
+        answered_here: false,
+    }])));
+    {
+        let open = Arc::clone(&open);
+        center.set_remote_source(move || open.lock().expect("source").clone());
+    }
+    let (request, took) = notify_request(&fake, &key.notification_id(), Instant::now());
+    assert!(took < LIMIT, "the notification took {took:?}");
+    assert_preview_fields(&request, "approval_waiting");
+    assert_eq!(wait_for_delivery(&center, key), Delivery::Delivered);
+
+    // A click opens exactly that question while it waits.
+    let token = request["route"].as_str().expect("route").to_owned();
+    fake.respond(
+        "notify_activations",
+        &format!(r#"{{"ok":true,"routes":["{token}"]}}"#),
+    );
+    assert_eq!(
+        activation(&center),
+        NotificationDestination::Event {
+            key,
+            vault_path: fx.session.vault_path().expect("path"),
+            session_epoch: fx.session.epoch().expect("epoch")
+        }
+    );
+    fake.respond("notify_activations", r#"{"ok":true,"routes":[]}"#);
+
+    // No list for a while (an unlock before the first list, a relay error): the
+    // notification of the waiting question stays.
+    *open.lock().expect("source") = None;
+    std::thread::sleep(Duration::from_millis(2500));
+    let removed = |token: &str| {
+        fake.requests_for("notify_remove").iter().any(|request| {
+            request["ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == token))
+        })
+    };
+    assert!(!removed(&token), "no list is not an end");
+    *open.lock().expect("source") = Some(vec![OpenQuestion {
+        key,
+        agent: AGENT.to_owned(),
+        ends_at: now + 240,
+        answered_here: false,
+    }]);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!removed(&token), "still waiting");
+
+    // The iPhone answered it: it leaves the list early, its notification goes, it is not
+    // a missed question, and its old click opens no question.
+    *open.lock().expect("source") = Some(Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fake.requests_for("notify_remove").iter().any(|request| {
+        request["ids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == token.as_str()))
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "the settled alert was not removed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(center.missed(), 0);
+    fake.respond(
+        "notify_activations",
+        &format!(r#"{{"ok":true,"routes":["{token}"]}}"#),
+    );
+    assert_eq!(activation(&center), NotificationDestination::Requests);
+    fake.respond("notify_activations", r#"{"ok":true,"routes":[]}"#);
+
+    // No list (the questions of this computer stopped) and a new listing of the same
+    // question: no second notification. Each question notifies once per computer.
+    *open.lock().expect("source") = None;
+    std::thread::sleep(Duration::from_millis(1500));
+    *open.lock().expect("source") = Some(vec![OpenQuestion {
+        key,
+        agent: AGENT.to_owned(),
+        ends_at: now + 240,
+        answered_here: false,
+    }]);
+    std::thread::sleep(Duration::from_millis(1500));
+    let notices: Vec<_> = fake
+        .requests_for("notify")
+        .into_iter()
+        .filter(|request| request["id"] == key.notification_id())
+        .collect();
+    assert_eq!(notices.len(), 1, "once per question: {notices:?}");
+    no_canary(&fake.raw_requests());
+}
+
+/// FLOW-07: a request that finds the vault locked is refused at once, as before, and
+/// the owner gets one "Apassy is locked" that names no agent and no request. More
+/// refusals within five minutes add none; the unlock removes it.
+#[test]
+fn a_request_while_the_vault_is_locked_notifies_the_owner() {
+    let mut fx = fixture(Duration::from_secs(10));
+    let fake = FakeNative::new("locked-request");
+    fake.respond(
+        "notify",
+        &format!(r#"{{"ok":true,"delivered":true,{ALLOWED_STATUS}}}"#),
+    );
+    fake.respond(
+        "notify_status",
+        &format!(r#"{{"ok":true,{ALLOWED_STATUS}}}"#),
+    );
+    let center = start_center(&fx, &fake);
+    fx.session
+        .lock_ending_runs(None, ENDED_BY_QUIT)
+        .expect("lock");
+    let since = Instant::now();
+    let response = send_run(&fx, fx.project.clone()).join().expect("request");
+    assert_eq!(code(&response), "vault_locked");
+    let (request, took) = notify_request(&fake, "vault-locked", since);
+    assert!(took < LIMIT, "the notification took {took:?}");
+    let mut fields: Vec<&String> = request.as_object().expect("object").keys().collect();
+    fields.sort();
+    assert_eq!(
+        fields,
+        ["agent", "cmd", "event", "id", "route"],
+        "{request}"
+    );
+    assert_eq!(request["event"], "vault_locked");
+    assert_eq!(request["agent"], "Apassy");
+    let preview = apassy::native::Notification::new(
+        "vault-locked",
+        "Apassy",
+        apassy::native::NotificationEvent::VaultLocked,
+    )
+    .expect("preview");
+    assert_eq!(preview.title(), "Apassy is locked");
+    assert_eq!(preview.body(), "An agent needs the vault. Unlock Apassy.");
+
+    // A second refusal soon after: no second notification.
+    let again = send_run(&fx, fx.project.clone()).join().expect("request");
+    assert_eq!(code(&again), "vault_locked");
+    std::thread::sleep(Duration::from_millis(1500));
+    let locked: Vec<_> = fake
+        .requests_for("notify")
+        .into_iter()
+        .filter(|request| request["event"] == "vault_locked")
+        .collect();
+    assert_eq!(locked.len(), 1, "{locked:?}");
+
+    // The unlock removes it, and the click only brings the app forward.
+    let route = request["route"].as_str().expect("route").to_owned();
+    fx.session.unlock(PASS).expect("unlock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fake.requests_for("notify_remove").iter().any(|request| {
+        request["ids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == route.as_str()))
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "the locked notice was not removed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fake.respond(
+        "notify_activations",
+        &format!(r#"{{"ok":true,"routes":["{route}"]}}"#),
+    );
+    assert_eq!(activation(&center), NotificationDestination::Unlock);
+    no_canary(&fake.raw_requests());
 }
 
 /// The notice of a vault that does not sync (docs/operations/sync.md, section 7): the

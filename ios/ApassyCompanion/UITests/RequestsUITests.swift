@@ -148,7 +148,8 @@ final class RequestsUITests: XCTestCase {
     func testAccessDenyIsSeparateFromExecutionAndHistoryIsReadOnly() {
         let app=launch(["-ApassyPreviewDecisions","access"])
         accessDetail(app)
-        XCTAssertTrue(app.staticTexts["Mac-verified fields"].exists)
+        XCTAssertTrue(app.staticTexts["The agent says"].exists)
+        XCTAssertTrue(app.buttons["access.deny"].isHittable, "the answer shows without a scroll")
         attach(app,"iphone-access-card")
         for _ in 0..<5 where !app.staticTexts["api.example.test:8443"].isHittable {app.swipeUp()}
         XCTAssertTrue(app.staticTexts["api.example.test:8443"].exists)

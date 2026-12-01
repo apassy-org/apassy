@@ -716,6 +716,29 @@ impl Account {
             .as_ref()
             .is_none_or(|group| group.role == "owner")
     }
+
+    /// The members that wait for this account to confirm them (FLOW-23).
+    pub(crate) fn join_requests(&self) -> usize {
+        self.group
+            .as_ref()
+            .filter(|group| group.manages())
+            .map_or(0, |group| {
+                group
+                    .members
+                    .iter()
+                    .filter(|member| member.state == "pending")
+                    .count()
+            })
+    }
+}
+
+/// The status line of Settings › Connect while people wait to be confirmed (FLOW-23).
+pub(crate) fn join_requests_line(count: usize) -> String {
+    if count == 1 {
+        "1 wants to join".to_owned()
+    } else {
+        format!("{count} want to join")
+    }
 }
 
 /// What the section shows.
@@ -789,6 +812,10 @@ impl ConnectView {
                 _ => SIGNED_OUT.to_owned(),
             };
         };
+        let requests = account.join_requests();
+        if requests > 0 {
+            return join_requests_line(requests);
+        }
         let plan = &account.plan;
         let name = plan
             .plan

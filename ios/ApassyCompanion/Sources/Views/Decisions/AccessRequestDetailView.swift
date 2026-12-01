@@ -1,11 +1,17 @@
 import ApassyVaultKit
 import SwiftUI
 
+/// An access request, on the layout of the question page (`QuestionDetailView`): who asks for which
+/// credential, the facts that the answer needs, what the agent says, and Deny / Allow once in the
+/// fixed bar at the bottom. The rules of "Allow once", the full folder, and the exact identities
+/// are behind a closed "Details".
 struct AccessRequestDetailView: View {
   let model: AccessRequestsModel
   let identity: String
   var history = false
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.dynamicTypeSize) private var typeSize
+  @State private var showsDetails = false
   private var request: RelayAccessRequest? {
     (history ? model.history : model.requests).first { $0.id == identity }
   }
@@ -19,65 +25,72 @@ struct AccessRequestDetailView: View {
     }
     .navigationTitle(history ? "Access consent history" : "Access request")
     .navigationBarTitleDisplayMode(.inline)
+    // The bar takes the place of the tab bar, as on the question page.
+    .toolbarVisibility(.hidden, for: .tabBar)
     .onDisappear { model.cancel(clear: false) }
     .onChange(of: scenePhase) { _, phase in
       if phase == .background { model.cancel(clear: true) }
     }
   }
+
   private func detail(_ r: RelayAccessRequest, at date: Date) -> some View {
     let c = r.card
+    let open = !history && r.receipt == nil
+    let expired = r.receipt == nil && date.timeIntervalSince1970 >= Double(c.expires_at)
     return List {
       Section {
-        Text(verbatim: "\(escaped(c.agent.name)) asks for \(escaped(c.item.name))")
-          .font(.headline)
-        Text("\(escaped(c.vault_name)) · Asked on \(escaped(c.asker.name))")
-        if c.agent.host == nil { Text("Agent host: unknown") }
-        if let host = c.agent.host {
-          Text(
-            "\(c.agent.host_source == "agent_claimed" ? "Agent-reported host (not verified)" : "Connection label (not executable attestation)"): \(escaped(host))"
-          )
-        }
+        DecisionHeader(
+          agent: escaped(c.agent.name),
+          sentence: "\(escaped(c.agent.name)) wants to use \(escaped(c.item.name))",
+          detail: c.project.map { escaped($0.label) },
+          deadline: open && !expired ? Date(timeIntervalSince1970: TimeInterval(c.expires_at)) : nil)
       }
-      Section("Mac-verified fields") {
-        fact("Environment", c.item.environment)
-        if c.item.delivery == "real_value" {
-          Text(
-            "Real value reaches the process. Reviewed destinations do not confine its networking.")
-        } else {
-          Text("Placeholder restricted to these exact hosts and ports before expiry.")
-        }
-        fact("Project", c.project?.label ?? "Incomplete")
-        fact("Project identity", c.project?.key ?? "Incomplete")
-        fact("Full folder", c.cwd)
-        Text("Requested scope; checked against Mac policy").font(.subheadline)
-        fact("Action", c.action ?? "Incomplete")
+      .listRowBackground(Color.clear)
+      .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+      status(r, at: date, expired: expired)
+      Section {
+        LabeledContent("Vault", value: escaped(c.vault_name))
+        LabeledContent("Asked on", value: escaped(c.asker.name))
+        LabeledContent("Environment", value: escaped(c.item.environment))
+        LabeledContent("Action", value: escaped(c.action ?? "Incomplete"))
+        if c.project == nil { LabeledContent("Project", value: "Incomplete") }
+      }
+      Section {
         ForEach(c.hosts, id: \.self) { host in
           Text(verbatim: host).font(.body.monospaced()).textSelection(.enabled)
+        }
+      } header: {
+        Text("Hosts")
+      } footer: {
+        if c.item.delivery == "real_value" {
+          Label("The real value reaches the process. These hosts do not limit it.", systemImage: "exclamationmark.triangle")
+            .foregroundStyle(.orange)
+        } else {
+          Text("A placeholder that works only on these hosts, until it expires.")
         }
       }
       Section("The agent says") { Text(verbatim: escaped(c.reason)) }
       Section {
-        LabeledContent(
-          "Request deadline",
-          value: Date(timeIntervalSince1970: TimeInterval(c.expires_at)).formatted(
-            date: .omitted, time: .standard))
-        if r.receipt == nil || r.receipt?.outcome == "allowed_once" {
-          Text("Allow once permits one scoped use attempt. The bouncer still checks the command and may ask you.")
-          Text(
-            "One attempt can make multiple network calls. Allow once saves no durable grant, remembered answer, production allowance or evaluation permission."
-          )
-          .font(.footnote).foregroundStyle(.secondary)
+        DisclosureGroup("Details", isExpanded: $showsDetails) {
+          details(r)
         }
-        if let reason = model.unavailable { Text(reason) }
-        if let reason = c.local_review_reason {
-          Text("Review access on \(escaped(c.asker.name)): \(escaped(reason))")
-        }
-        if !history, !model.canAllow(r), c.valid_answers.contains(.allow_once) {
-          Text("Allow once needs Face ID and the registered answer key. Deny or review on the Mac.")
-        }
-        if r.receipt == nil && date.timeIntervalSince1970 >= Double(c.expires_at) {
-          Text("Access expired")
-        }
+      }
+    }
+    .contentMargins(.bottom, 24, for: .scrollContent)
+    .safeAreaInset(edge: .bottom) {
+      if open { actions(r, at: date) }
+    }
+  }
+
+  /// What happened, or why an answer cannot be given here: right under the header.
+  @ViewBuilder
+  private func status(_ r: RelayAccessRequest, at date: Date, expired: Bool) -> some View {
+    let c = r.card
+    let lines = !history && r.receipt == nil && !model.canAllow(r) && c.valid_answers.contains(.allow_once)
+    if r.receipt != nil || expired || model.unavailable != nil || c.local_review_reason != nil || lines
+      || model.statusText(r, at: date) != nil || history
+    {
+      Section {
         if let receipt = r.receipt {
           if let device = AccessRequestPresentation.answerDevice(receipt) {
             Text("Answered on \(escaped(device))").font(.headline)
@@ -85,9 +98,8 @@ struct AccessRequestDetailView: View {
           switch receipt.outcome {
           case "allowed_once":
             Text(
-              "Consent recorded for one attempt before \(Date(timeIntervalSince1970: TimeInterval(receipt.expires_at)).formatted(date: .omitted, time: .shortened))"
+              "Allowed for one attempt before \(Date(timeIntervalSince1970: TimeInterval(receipt.expires_at)).formatted(date: .omitted, time: .shortened)). It may be used already: check on \(escaped(c.asker.name))."
             )
-            Text("The attempt may already have been used. Check on \(escaped(c.asker.name)) for remaining availability.")
           case "denied": Text("Denied")
           case "granted_on_mac":
             Text("Durable access granted on the Mac")
@@ -99,36 +111,87 @@ struct AccessRequestDetailView: View {
           if AccessRequestPresentation.showsExpiredAccess(receipt, at: date) { Text("Access expired") }
         } else if let message = model.statusText(r, at: date) {
           Text(message).accessibilityIdentifier("access.answer.status")
-        } else if history || r.state != "open" || date.timeIntervalSince1970 >= Double(c.expires_at)
-        {
+        } else if expired {
+          Text("Access expired")
+        } else if history || r.state != "open" {
           Text("Not confirmed. Check on \(escaped(c.asker.name)).")
         }
-      }
-      if !history, r.receipt == nil {
-        Section {
-          if model.busy == r.id {
-            Button("Cancel Face ID") { model.cancel(clear: false) }.frame(minHeight: 44)
-          }
-          if c.valid_answers.contains(.allow_once), model.canAllow(r) {
-            Button("Allow once") { Task { await model.answer(r, choice: .allow_once) } }
-              .frame(minHeight: 44).disabled(!model.actionable(r, at: date) || model.busy != nil)
-              .accessibilityIdentifier("access.allow-once")
-          }
-          Button("Deny", role: .destructive) { Task { await model.answer(r, choice: .deny) } }
-            .frame(minHeight: 44).disabled(!model.actionable(r, at: date) && model.busy != r.id)
-            .accessibilityIdentifier("access.deny")
+        if let reason = model.unavailable { Text(reason) }
+        if let reason = c.local_review_reason {
+          Text("Review access on \(escaped(c.asker.name)): \(escaped(reason))")
         }
-      }
-      Section("Exact identities") {
-        fact("Agent id", c.agent.id)
-        fact("Mac id", c.asker.device)
-        fact("Vault id", c.vault_id)
-        fact("Credential id", "\(c.item.local_id) / \(c.item.uuid)")
-        fact("Revision", c.item.revision)
-        fact("Request id", c.request_id)
+        if lines {
+          Text("Allow once needs Face ID and this iPhone's answer key. Deny here, or review on the Mac.")
+            .font(.footnote).foregroundStyle(.secondary)
+        }
       }
     }
   }
+
+  /// The fixed bar of the question page: Deny and Allow once, 50 points high.
+  private func actions(_ r: RelayAccessRequest, at date: Date) -> some View {
+    let c = r.card
+    let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+    return DecisionBar {
+      if model.busy == r.id {
+        Button { model.cancel(clear: false) } label: { Text("Cancel Face ID") }
+          .decisionButton(.secondary)
+      }
+      layout {
+        Button(role: .destructive) { Task { await model.answer(r, choice: .deny) } } label: {
+          Text("Deny")
+        }
+        .decisionButton(.deny)
+        .disabled(!model.actionable(r, at: date) && model.busy != r.id)
+        .accessibilityIdentifier("access.deny")
+        if c.valid_answers.contains(.allow_once), model.canAllow(r) {
+          Button { Task { await model.answer(r, choice: .allow_once) } } label: {
+            Label("Allow once", systemImage: "faceid")
+          }
+          .decisionButton(.primary)
+          .disabled(!model.actionable(r, at: date) || model.busy != nil)
+          .accessibilityIdentifier("access.allow-once")
+        }
+      }
+      if c.valid_answers.contains(.allow_once), model.canAllow(r) {
+        Text("One use, nothing remembered. The bouncer still checks the command.")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+  }
+
+  /// Behind "Details": the rules of the answer, the agent host, the folder, and the exact identities.
+  @ViewBuilder
+  private func details(_ r: RelayAccessRequest) -> some View {
+    let c = r.card
+    if r.receipt == nil || r.receipt?.outcome == "allowed_once" {
+      Text(
+        "Allow once permits one scoped use attempt, which can make several network calls. It saves no durable grant, remembered answer, production allowance or evaluation permission."
+      )
+      .font(.footnote).foregroundStyle(.secondary)
+    }
+    if let host = c.agent.host {
+      fact(
+        c.agent.host_source == "agent_claimed"
+          ? "Agent-reported host (not verified)" : "Connection label (not executable attestation)", host)
+    } else {
+      fact("Agent host", "unknown")
+    }
+    LabeledContent(
+      "Request deadline",
+      value: Date(timeIntervalSince1970: TimeInterval(c.expires_at)).formatted(date: .omitted, time: .standard))
+    fact("Project identity", c.project?.key ?? "Incomplete")
+    fact("Full folder", c.cwd)
+    fact("Agent id", c.agent.id)
+    fact("Mac id", c.asker.device)
+    fact("Vault id", c.vault_id)
+    fact("Credential id", "\(c.item.local_id) / \(c.item.uuid)")
+    fact("Revision", c.item.revision)
+    fact("Request id", c.request_id)
+  }
+
   private func fact(_ name: String, _ value: String) -> some View {
     VStack(alignment: .leading, spacing: 4) {
       Text(name).font(.caption).foregroundStyle(.secondary)
