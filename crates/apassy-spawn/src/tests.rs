@@ -151,7 +151,10 @@ fn the_attack_before_the_watch_is_refused(flags: &[&str], traced: bool) {
     };
     assert!(count >= 1);
     drop(child);
-    assert!(!alive(pid), "the refused child is still there");
+    // `PT_KILL` makes the tracee terminate asynchronously. Its pid can remain visible
+    // briefly while macOS finishes the traced-exit bookkeeping, so test bounded
+    // disappearance instead of requiring it in the same scheduler turn.
+    assert!(wait_for(|| !alive(pid)), "the refused child is still there");
     assert!(wait_for(|| !alive(holders[0])), "the holder kept the pipes");
     assert_eq!(side_file(&exe, ".leak"), "", "a request byte leaked");
 }
