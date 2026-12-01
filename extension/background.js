@@ -1072,7 +1072,7 @@ function writePasskeySwitch(on, ifMissing = false) {
 async function passkeyRequestAllowed(session) {
   session.switchEpoch = null;
   if ((await registeredPasskeyScripts()).length !== PASSKEY_SCRIPTS.length) return false;
-  // passkeyOrigin allows https origins and http://localhost only: each has its
+  // passkeyOrigin allows secure origins and the local development origin: each has its
   // own optional host permission.
   const origin = session.peer && session.peer.origin;
   if (typeof origin !== "string") return false;

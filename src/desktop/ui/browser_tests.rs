@@ -422,7 +422,7 @@ fn the_host_reaches_the_app_through_the_socket() {
     use std::ffi::OsString;
     use std::io::Cursor;
 
-    use crate::browser::relay::{read_frame, run, write_frame};
+    use crate::browser::relay::{read_frame, run_fixture, write_frame};
 
     let dir = TempDir::new().unwrap();
     let (mut app, _) = unlocked_app_with_item(&dir);
@@ -442,7 +442,7 @@ fn the_host_reaches_the_app_through_the_socket() {
     let host_socket = socket.clone();
     let host = std::thread::spawn(move || {
         let mut out = Vec::new();
-        let status = run(
+        let status = run_fixture(
             [
                 OsString::from("apassy-browser-host"),
                 OsString::from(EXTENSION_ORIGIN),

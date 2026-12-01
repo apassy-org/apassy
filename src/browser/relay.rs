@@ -172,6 +172,25 @@ pub fn run(
     )
 }
 
+/// Unit-test host path: keep the real browser-parent check, but accept the fake app
+/// that owns the test socket after the socket and peer checks pass.
+#[cfg(all(test, feature = "vault"))]
+pub(crate) fn run_fixture(
+    args: impl IntoIterator<Item = OsString>,
+    mut input: impl Read,
+    mut output: impl Write,
+    socket: &Path,
+) -> i32 {
+    run_with(
+        args,
+        &mut input,
+        &mut output,
+        socket,
+        &super::caller::check_browser_parent_for_app,
+        &check_fixture_server,
+    )
+}
+
 fn run_with(
     args: impl IntoIterator<Item = OsString>,
     mut input: impl Read,

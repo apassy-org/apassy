@@ -190,7 +190,7 @@ impl Upstream {
             &addresses,
             self.options.connect_timeout,
             Instant::now,
-            |addr, timeout| TcpStream::connect_timeout(addr, timeout),
+            TcpStream::connect_timeout,
         )
         .ok_or(UpstreamError(UNREACHABLE))?;
         let _ = tcp.set_nodelay(true);

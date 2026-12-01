@@ -801,7 +801,7 @@ enum Trust {
     #[cfg(debug_assertions)]
     Unchecked,
     /// Unit tests only: check against a fixture bundle.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     Anchored(Anchor),
 }
 
@@ -829,7 +829,7 @@ impl NativeHelper {
     }
 
     /// Unit tests only: check each helper against the fixture bundle of `anchor`.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     fn with_anchor(mut self, anchor: Anchor) -> Self {
         self.trust = Trust::Anchored(anchor);
         self
@@ -1740,7 +1740,7 @@ fn prepare(program: &Path, role: Role, trust: &Trust) -> Result<Option<Anchor>, 
         Trust::RunningApp => Anchor::of_running_app().map_err(NativeError::Untrusted)?,
         #[cfg(debug_assertions)]
         Trust::Unchecked => return Ok(None),
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         Trust::Anchored(anchor) => anchor.clone(),
     };
     anchor

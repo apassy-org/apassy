@@ -513,7 +513,7 @@ mod plist {
                         .ok_or_else(|| "invalid <data> in the sealed resources".to_owned())
                 }
                 Tag::Open(name @ ("string" | "integer" | "real" | "date")) => {
-                    self.text_until(name)?;
+                    unescape(self.text_until(name)?)?;
                     Ok(Node::Other)
                 }
                 _ => Err("unexpected element in the sealed resources".to_owned()),

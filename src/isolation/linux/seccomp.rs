@@ -209,7 +209,7 @@ mod tests {
                     assert_eq!(offset % 4, 0, "an unaligned load");
                     let index = ((offset - ARGS_OFFSET) / 8) as usize;
                     let arg = self.args[index];
-                    if (offset - ARGS_OFFSET) % 8 == 0 {
+                    if (offset - ARGS_OFFSET).is_multiple_of(8) {
                         arg as u32
                     } else {
                         (arg >> 32) as u32
