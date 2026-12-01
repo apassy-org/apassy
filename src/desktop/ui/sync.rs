@@ -236,6 +236,10 @@ pub(crate) enum SyncSheet {
     /// "Open a Synced Vault…": "Use a vault from another Mac" over Settings. The open
     /// vault `id` stays open until another vault opens in its place.
     OpenSynced { id: String },
+    /// "Join" and "Open…" of a shared vault in Settings › Connect: the download of its
+    /// copy and the passphrase over Settings. The open vault `id` stays open until the
+    /// copy opens in its place.
+    OpenStore { id: String },
 }
 
 impl SyncSheet {
@@ -254,7 +258,8 @@ impl SyncSheet {
         | Self::QuestionsTeam { id }
         | Self::AddIphone { id }
         | Self::RemoveQuestionsDevice { id, .. }
-        | Self::OpenSynced { id }) = self;
+        | Self::OpenSynced { id }
+        | Self::OpenStore { id }) = self;
         id
     }
 }
@@ -2111,7 +2116,8 @@ pub(super) fn sheet(app: &mut DesktopApp, ctx: &egui::Context, sheet: &SyncSheet
     | SyncSheet::QuestionsTeam { id }
     | SyncSheet::AddIphone { id }
     | SyncSheet::RemoveQuestionsDevice { id, .. }
-    | SyncSheet::OpenSynced { id }) = sheet;
+    | SyncSheet::OpenSynced { id }
+    | SyncSheet::OpenStore { id }) = sheet;
     let Some(entry) = app.vault_list.registry.get(id).cloned() else {
         close_sheet(app, ctx);
         return false;
@@ -2136,6 +2142,7 @@ pub(super) fn sheet(app: &mut DesktopApp, ctx: &egui::Context, sheet: &SyncSheet
         }
         SyncSheet::Devices { .. } => relay::devices_sheet(app, ctx, &entry),
         SyncSheet::OpenSynced { .. } => open_synced_sheet(app, ctx, &entry),
+        SyncSheet::OpenStore { .. } => relay::store_open_sheet(app, ctx),
     };
     if escape {
         app.relay_sheet_closed();

@@ -84,7 +84,9 @@ pub(crate) const ACCEPTED_LEAD: &str = "Their shared vaults show in Settings ›
 /// The end of the line of a shared vault that this device left.
 pub(crate) const LEFT_HERE: &str = "you left; the vault stays here";
 pub(crate) const UNPINNED: &str = "Some members of vaults that you joined could not be verified here. Their devices sign nothing here.";
-pub(crate) const DOWNLOAD: &str = "Download Copy…";
+/// The main button of a shared vault that this account joined and this computer does not
+/// have yet: the download of its copy and its passphrase (FLOW-06).
+pub(crate) const DOWNLOAD: &str = "Open…";
 pub(crate) const VAULT_OFFERED: &str = "A vault";
 pub(crate) const CLAIM: &str = "Confirm…";
 /// The buttons of a person's row; their spoken names carry the person ([`stop`],
@@ -547,13 +549,13 @@ pub(crate) fn draw(ui: &mut Ui, view: &ShareView) -> Option<ShareAction> {
                     g.row(|ui| {
                         let join = format!("Join {}", store.title);
                         let leave = format!("Leave {}", store.title);
-                        let download = format!("Download the copy of {}", store.title);
+                        let download = format!("Open {}", store.title);
                         // The rightmost button first.
                         let buttons: Vec<(&str, &str, Style)> = match &store.joined {
                             _ if store.left => Vec::new(),
                             None => vec![(JOIN, join.as_str(), Style::Bordered)],
                             Some(_) if store.download => vec![
-                                (DOWNLOAD, download.as_str(), Style::Bordered),
+                                (DOWNLOAD, download.as_str(), Style::Prominent),
                                 (LEAVE, leave.as_str(), Style::Bordered),
                             ],
                             Some(_) => vec![(LEAVE, leave.as_str(), Style::Bordered)],
@@ -1736,7 +1738,7 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, outcome: Outcome) {
             match result {
                 // The download with the passphrase of the copy, as "Use a Vault from
                 // Another Mac" › Apassy Connect does it.
-                Ok(Joined::Download(store)) => app.relay_connect_use(store, Some(ctx)),
+                Ok(Joined::Download(store)) => app.open_store_in_sheet(store, Some(ctx)),
                 Ok(Joined::Again(team)) => {
                     let ids: Vec<String> = app
                         .vault_list

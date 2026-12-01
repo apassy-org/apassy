@@ -5639,6 +5639,91 @@ fn join_progress(ui: &mut egui::Ui, view: &JoinView) {
     }
 }
 
+impl DesktopApp {
+    /// The copy of the shared vault `store` downloads for this computer, and a sheet over
+    /// Settings shows its progress and asks for its passphrase (FLOW-06). The open vault
+    /// stays open until the copy opens in its place.
+    pub(crate) fn open_store_in_sheet(
+        &mut self,
+        store: crate::connect::VaultStoreView,
+        ctx: Option<&egui::Context>,
+    ) {
+        self.relay_connect_use(store, ctx);
+        if let Some(id) = self.vault_list.current.clone() {
+            self.ui.focus_start_field = true;
+            self.ui.sheet = Some(Sheet::Vault(VaultSheet::Sync(SyncSheet::OpenStore { id })));
+        }
+    }
+}
+
+/// The sheet of [`DesktopApp::open_store_in_sheet`]: "Downloading “Family”…", then the
+/// passphrase of the copy and "Open". A failure stays in the sheet until "Close".
+pub(super) fn store_open_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
+    app.relay_join_step(Some(ctx));
+    let view = app.sync.relay.join_view(None);
+    let error = app.sync.relay.join_error.clone();
+    if view.is_none() && error.is_none() {
+        // The copy opened in place of the vault, or the join ended elsewhere.
+        close_sheet(app, ctx);
+        return false;
+    }
+    let team = match &view {
+        Some(
+            JoinView::Downloading { team }
+            | JoinView::Ready { team }
+            | JoinView::Opening { team }
+            | JoinView::Passphrase { team },
+        ) => team.clone(),
+        _ => String::new(),
+    };
+    let mut submit = false;
+    let mut cancel = false;
+    let response = kit::sheet(ctx, "open-store", 460.0, |ui| {
+        let title = if team.is_empty() {
+            "Open Shared Vault".to_owned()
+        } else {
+            format!("Open “{team}”")
+        };
+        kit::sheet_title(ui, &title, None);
+        match &view {
+            Some(JoinView::Downloading { team }) => {
+                ui.horizontal(|ui| {
+                    kit::spinner(ui, 12.0);
+                    ui.label(rows_note(&format!("Downloading “{team}”…")));
+                });
+            }
+            Some(JoinView::Ready { .. }) => submit = ready_fields(app, ui),
+            Some(other) => join_progress(ui, other),
+            None => {}
+        }
+        if let Some(error) = &error {
+            kit::tone_note(ui, error.as_str(), Tone::Critical);
+        }
+        kit::sheet_buttons(
+            ui,
+            |_| {},
+            |ui| {
+                if matches!(view, Some(JoinView::Ready { .. })) {
+                    submit |= kit::button(ui, "Open", Style::Prominent).clicked();
+                }
+                let close = if view.is_none() { "Close" } else { "Cancel" };
+                if !matches!(view, Some(JoinView::Opening { .. })) {
+                    cancel = kit::button(ui, close, Style::Bordered).clicked();
+                }
+            },
+        );
+    });
+    if submit {
+        app.relay_open_vault(Some(ctx));
+    } else if cancel || response.escape {
+        app.relay_join_cancel();
+        app.owner_ui.passphrase.zeroize();
+        forget_secret_field(ctx, VAULT_PASSPHRASE_FIELD);
+        close_sheet(app, ctx);
+    }
+    false
+}
+
 /// The progress of the relay call `job` of the vault `id`, when it runs. Returns
 /// whether it runs.
 fn progress(app: &DesktopApp, ui: &mut egui::Ui, id: &str, job: Job) -> bool {

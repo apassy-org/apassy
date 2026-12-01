@@ -2018,6 +2018,83 @@ fn join_b(folders: &Folders, a: &mut DesktopApp, id: &str) -> (DesktopApp, Strin
     (b, id_b)
 }
 
+/// FLOW-15: a link from another computer, pasted in "Open a Synced Vault…" of an open,
+/// unlocked vault, keeps that vault open until the joined copy opens in its place.
+#[test]
+fn a_relay_join_over_settings_locks_the_open_vault_only_when_the_copy_opens() {
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, id) = relay_mac_a(&folders, &relay);
+    let link = new_link(&mut a, &id);
+    let mut b = folders.mac("mac-b");
+    create(&mut b, "Work", OTHER_PASS, None);
+    let work = current_id(&b);
+    b.open_synced_sheet(None);
+    b.sync.relay.source = super::sync::OpenSource::Relay;
+    let _ = send_link(&mut b, &link);
+    confirm_waiting_mac(&mut a);
+    b.relay_join_poll_now_for_test();
+    assert!(!b.owner_ui.session.is_locked(), "the join locks nothing");
+    assert_eq!(current_id(&b), work);
+    b.owner_ui.passphrase.push_str(PASS);
+    b.relay_open_vault(None);
+    b.relay_settle_for_test();
+    assert!(!b.owner_ui.session.is_locked(), "{}", b.status_text);
+    assert_ne!(current_id(&b), work);
+    assert_eq!(names(&b), vec!["Alpha"]);
+    assert_eq!(b.ui.sheet, None);
+}
+
+/// FLOW-06: "Join" and "Open…" of a shared vault in Settings › Connect show the download
+/// in a sheet over Settings, with its result; the open vault stays open.
+#[test]
+fn opening_a_shared_vault_shows_its_progress_over_settings() {
+    let folders = folders();
+    let mut app = folders.mac("mac-a");
+    create(&mut app, "Personal", PASS, None);
+    super::open_settings(&mut app, super::SettingsSection::Connect);
+    let store = crate::connect::VaultStoreView {
+        team_id: "t_familyaaaa".to_owned(),
+        vault_id: "0f3c2a10-5b7e-4d9a-8c21-6f0e4b1d9a77".to_owned(),
+        name: "Family".to_owned(),
+        account_id: String::new(),
+        created_at: 1_790_000_000,
+        shared: true,
+        devices: Vec::new(),
+        void: Vec::new(),
+    };
+    // No account on this computer: the sheet shows why nothing downloads.
+    app.open_store_in_sheet(store, None);
+    let ctx = egui::Context::default();
+    let text = frames_in(&ctx, &mut app, Vec::new());
+    assert!(
+        matches!(
+            &app.ui.sheet,
+            Some(Sheet::Vault(VaultSheet::Sync(SyncSheet::OpenStore { .. })))
+        ),
+        "{:?}",
+        app.ui.sheet
+    );
+    assert!(text.contains("Open Shared Vault"), "{text}");
+    assert!(
+        text.contains(super::sync::relay::CONNECT_SIGN_IN),
+        "{text}"
+    );
+    assert!(text.contains("Close"), "{text}");
+    assert!(!app.owner_ui.session.is_locked());
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frames_in(&ctx, &mut app, vec![escape]);
+    assert_eq!(app.ui.sheet, None);
+    assert!(!app.owner_ui.session.is_locked());
+    assert_eq!(app.place, crate::desktop::Place::Settings);
+}
+
 #[test]
 fn a_mac_that_turned_relay_sync_off_joins_again_with_a_link_and_merges() {
     let folders = folders();
