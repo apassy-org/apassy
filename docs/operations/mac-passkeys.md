@@ -130,7 +130,7 @@ So the extension replaces the whole list from `credential_identities` in two cas
 The app cannot start a refresh, so a new passkey shows up in the system suggestions after the next run of the provider.
 The app routes `credential_identities`, so the store is filled at those two moments. If the store is empty or old, the owner still picks Apassy in the passkey sheet. The store writes only if AutoFill is turned on for Apassy in System Settings.
 
-`ASSettingsHelper` must be called from the containing app, which is Rust. The Settings view can open System Settings > General > AutoFill & Passwords instead. Check the URL on a device.
+`ASSettingsHelper` must be called from the containing app, which is Rust. So Settings > Tools > Passkeys reads the election of this app's copy with `pluginkit -m -A -D -vvv -i com.wydrox.apassy.autofill` (`+` is on), off the UI thread, again each time Settings opens or the window gets the focus back. While it is not on, its button opens System Settings > General > AutoFill & Passwords (`x-apple.systempreferences:com.apple.Passwords-Settings.extension`, which allows the URL scheme on macOS 27.2), or System Settings itself when that fails. An app without the extension shows no row.
 
 ## Build
 

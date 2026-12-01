@@ -15,6 +15,9 @@ mod agents;
 mod agents_page;
 #[cfg(all(test, feature = "vault"))]
 mod agents_remote_tests;
+/// Settings > Tools > Passkeys (macOS): the state of the AutoFill provider.
+#[cfg(feature = "vault")]
+mod autofill_provider;
 /// The Bouncer section: what Overview and Logs show, and their cache
 /// (implementation-plan-bouncer-section).
 pub(crate) mod bouncer;
@@ -353,6 +356,9 @@ pub(crate) struct UiState {
     pub(crate) devices: devices::State,
     /// Settings > Connect: its sheet, the account and its worker, and the demo frame.
     pub(crate) connect: connect::State,
+    /// Settings > Tools > Passkeys (macOS): the kept state of the AutoFill provider.
+    #[cfg(feature = "vault")]
+    pub(crate) autofill: autofill_provider::State,
     /// The shared vaults in the sidebar (ADR 0026 §6). Nothing fills it until the vault
     /// keeps shared vaults; the tests draw synthetic ones.
     pub(crate) shared_vaults: Vec<sidebar::SharedVaultRow>,

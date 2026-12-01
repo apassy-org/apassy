@@ -119,6 +119,8 @@ pub(crate) fn open(app: &mut DesktopApp, section: SettingsSection) {
 pub(super) fn show(app: &mut DesktopApp) {
     app.place = Place::Settings;
     app.ui.sidebar_float = false;
+    #[cfg(feature = "vault")]
+    app.ui.autofill.invalidate();
 }
 
 /// The status line of a section in the list.

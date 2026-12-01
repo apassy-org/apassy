@@ -60,6 +60,9 @@ pub(super) fn draw(app: &mut DesktopApp, ui: &mut egui::Ui, section: SettingsSec
         SettingsSection::Tools => {
             command_line_section(app, ui);
             super::browser_settings::section(app, ui);
+            if cfg!(target_os = "macos") {
+                super::autofill_provider::section(app, ui);
+            }
         }
         SettingsSection::Keyboard => shortcuts_section(ui),
         SettingsSection::Updates => super::updates::section(app, ui),
