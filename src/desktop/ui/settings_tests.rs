@@ -125,7 +125,7 @@ fn cases() -> [(
     SettingsSection,
     &'static [&'static str],
     &'static [&'static str],
-); 6] {
+); 7] {
     [
         (
             SettingsSection::Vault,

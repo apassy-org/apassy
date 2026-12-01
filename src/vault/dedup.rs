@@ -183,6 +183,9 @@ struct Item {
     place: String,
 }
 
+/// The logins of one title and username: the indexes without a host, and the others.
+type NameMatches = (Vec<usize>, Vec<usize>);
+
 /// What agents have of an item.
 #[derive(Default)]
 struct AgentUse {
@@ -1174,8 +1177,7 @@ impl Vault {
         let mut by_login: BTreeMap<(String, String, String), usize> = BTreeMap::new();
         let mut by_secret: BTreeMap<(String, &'static str, [u8; 32]), usize> = BTreeMap::new();
         // Logins by title and username: the items without a host, and the others.
-        let mut by_name: BTreeMap<(String, String, String), (Vec<usize>, Vec<usize>)> =
-            BTreeMap::new();
+        let mut by_name: BTreeMap<(String, String, String), NameMatches> = BTreeMap::new();
         for (index, item) in items.iter().enumerate() {
             if item.kind == CredentialKind::Login {
                 let mut hosts: BTreeSet<String> = item
