@@ -1325,8 +1325,14 @@ fn the_question_window_paints_its_background_and_keeps_a_margin() {
     app.tour_question_window(true);
     let ctx = egui::Context::default();
     let mut embedded = Vec::new();
-    for _ in 0..3 {
-        let mut output = ctx.run_ui(main.clone(), |ui| draw(&mut app, ui));
+    // An egui window fades in: a second between the frames ends the fade, so its colors
+    // are the palette's.
+    for second in 0..3 {
+        let input = RawInput {
+            time: Some(f64::from(second)),
+            ..main.clone()
+        };
+        let mut output = ctx.run_ui(input, |ui| draw(&mut app, ui));
         embedded = std::mem::take(&mut output.shapes);
         output.drop_without_applying_deltas();
     }
