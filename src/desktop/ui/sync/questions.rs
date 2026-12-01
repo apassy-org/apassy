@@ -133,6 +133,23 @@ pub(crate) fn free_approvals_notice(relay_url: &str) -> Option<String> {
     })
 }
 
+impl DesktopApp {
+    /// A failure of the questions team, said once (FLOW-25): in "Get approvals on your
+    /// iPhone" while that sheet is open, else in the message of the window.
+    pub(crate) fn questions_failed(&mut self, text: String) {
+        let in_sheet = matches!(
+            &self.ui.sheet,
+            Some(super::super::Sheet::Vault(super::super::vaults::VaultSheet::Sync(
+                SyncSheet::QuestionsTeam { .. }
+            )))
+        );
+        self.sync.relay.questions.error = Some(text.clone());
+        if !in_sheet {
+            self.set_err(text);
+        }
+    }
+}
+
 /// A join of the questions team that waits for the owner check. Debug shows no link.
 struct JoinRequest {
     vault: String,
@@ -1243,8 +1260,7 @@ impl DesktopApp {
         } = joining;
         let fail = |app: &mut Self, text: String| {
             app.sync.relay.questions.join_words = None;
-            app.sync.relay.questions.error = Some(text.clone());
-            app.set_err(text);
+            app.questions_failed(text);
         };
         let phase = match phase {
             JoinPhase::Requesting(task) => match task.poll() {
@@ -1375,8 +1391,7 @@ impl DesktopApp {
                     ),
                     call_error(error)
                 );
-                self.sync.relay.questions.error = Some(text.clone());
-                self.set_err(text);
+                self.questions_failed(text);
             }
         }
     }
@@ -1431,10 +1446,7 @@ impl DesktopApp {
                 crate::relay::connect::prepare_connect(open, &url, &name, &device)
             }) {
                 Some(Ok(pending)) => Some(pending),
-                Some(Err(error)) => {
-                    self.sync.relay.questions.error = Some(error.to_string());
-                    return self.set_err(error.to_string());
-                }
+                Some(Err(error)) => return self.questions_failed(error.to_string()),
                 None => return self.set_err("Unlock the vault first. Nothing changed."),
             }
         } else {
@@ -1599,8 +1611,7 @@ impl DesktopApp {
                     [PathEnded::FreeEnded, PathEnded::Retired]
                         .into_iter()
                         .find(|why| crate::questions::worker::ended_text(*why) == text);
-                self.sync.relay.questions.error = Some(text.clone());
-                self.set_err(text);
+                self.questions_failed(text);
             }
         }
     }
@@ -1907,8 +1918,7 @@ pub(super) fn team_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &Vaul
         );
         let code = Zeroizing::new(String::new());
         if let Err(text) = app.questions_ask_new_team(entry, &url, code, &device, Some(ctx)) {
-            app.sync.relay.questions.error = Some(text.clone());
-            app.set_err(text);
+            app.questions_failed(text);
         }
     }
     if cancel {
@@ -2008,8 +2018,7 @@ fn join_sheet(
         let device = app.sync.relay.device_input.clone();
         let link = Zeroizing::new(std::mem::take(&mut app.sync.relay.link_input));
         if let Err(text) = app.questions_ask_join(entry, team_id, link, &device, Some(ctx)) {
-            app.sync.relay.questions.error = Some(text.clone());
-            app.set_err(text);
+            app.questions_failed(text);
         }
     }
     if cancel {

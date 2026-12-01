@@ -4347,6 +4347,31 @@ fn the_hosted_relay_sheets_promise_no_free_relay() {
     }
 }
 
+/// FLOW-25: an unreachable relay is said once, in the sheet that asked, in words that
+/// fit it; the window message says it only when the sheet is closed.
+#[test]
+fn an_unreachable_relay_is_said_once() {
+    let folders = folders();
+    let mut app = folders.mac("mac-a");
+    create(&mut app, "Personal", PASS, None);
+    let id = current_id(&app);
+    let offline = crate::relay::connect::ConnectError::Offline.to_string();
+    assert_eq!(
+        offline,
+        "The relay could not be reached. Check your internet connection and try again."
+    );
+    super::open_settings(&mut app, super::SettingsSection::Devices);
+    app.sync_open_sheet(SyncSheet::QuestionsTeam { id }, None);
+    let before = app.status_text.clone();
+    app.questions_failed(offline.clone());
+    assert_eq!(app.status_text, before, "no second report");
+    let text = frames(&mut app);
+    assert_eq!(text.matches(offline.as_str()).count(), 1, "{text}");
+    app.ui.sheet = None;
+    app.questions_failed(offline.clone());
+    assert_eq!(app.status_text, offline);
+}
+
 #[test]
 fn the_relay_sync_notice_shows_only_for_the_hosted_relay() {
     use super::sync::relay::relay_sync_notice;
