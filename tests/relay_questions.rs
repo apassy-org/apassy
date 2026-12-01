@@ -3668,7 +3668,8 @@ mod credential_requests {
         let next = phone.next_credential(&vault_id, std::slice::from_ref(&card.card.qid));
         assert_eq!(next.card.request_id, second.to_string());
         let lines = world.credential_lines().len();
-        phone.post_credential(&next, &good).expect("relay takes it");
+        // The same device posts it again: the card digest and the qid in it differ.
+        other.post_credential(&next, &good).expect("relay takes it");
         world.wait_credential_lines(lines + 1);
         assert_eq!(world.request_state(second), CredentialRequestState::Open);
 

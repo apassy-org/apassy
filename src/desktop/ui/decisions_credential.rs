@@ -465,3 +465,33 @@ impl DesktopApp {
         self.spawn_credential_answer(move || answering.send(choice, values, proof));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Save needs a value in every field; another request, or none, erases the values.
+    #[test]
+    fn the_form_needs_every_field_and_keeps_values_for_one_request() {
+        let mut form = Form::default();
+        let one = Owner::Local(1);
+        let values = form.values_for(one, 2);
+        values[0].push_str("synthetic-id");
+        assert!(!form.filled(one, 2), "the second field is empty");
+        form.values_for(one, 2)[1].push_str("  ");
+        assert!(!form.filled(one, 2), "whitespace is no value");
+        form.values_for(one, 2)[1].push_str("FAKE-form-canary-1");
+        assert!(form.filled(one, 2));
+        assert!(!form.filled(Owner::Remote(1), 2), "another owner");
+        assert!(!format!("{form:?}").contains("FAKE-form-canary-1"));
+        form.keep_only(Some(one));
+        assert!(form.filled(one, 2), "the same request keeps its values");
+        form.keep_only(Some(Owner::Remote(1)));
+        assert!(!form.filled(one, 2));
+        assert!(form.values.is_empty(), "erased");
+        let values = form.values_for(Owner::Remote(2), 1);
+        values[0].push_str("FAKE-form-canary-2");
+        form.keep_only(None);
+        assert!(form.values.is_empty() && form.owner.is_none());
+    }
+}

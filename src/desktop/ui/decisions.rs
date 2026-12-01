@@ -29,7 +29,10 @@
 //! saved. The owner pastes the key in a masked field and sees what Apassy found, as in
 //! New Credential. Save adds the item with the origin of the request and needs no owner
 //! check: a new item moves no authority. Not Now dismisses the request. The paste is
-//! erased after each answer, on another selection, and on lock, and no value shows.
+//! erased after each answer, on another selection, and on lock, and no value shows. A
+//! request whose agent named its fields (ADR 0049) has one input for each field instead,
+//! and a request of another Mac of the vault waits here too
+//! ([`super::decisions_credential`]).
 //!
 //! The detail of a suggestion has its question, the facts of the use log, and Ignore and
 //! the two choices. An answer that leaves the credential at an environment other than
