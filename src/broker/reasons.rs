@@ -227,6 +227,11 @@ fn short_of(reason: ReasonKind) -> &'static str {
         ReasonKind::CloudAgent => "Remote agent",
         ReasonKind::BrowserFill => "Browser fill",
         ReasonKind::Connector => "Connector",
+        ReasonKind::ProductionAllowance => "Production not allowed yet",
+        ReasonKind::ProductionDelete => "Production delete",
+        ReasonKind::ProductionTaskMatch => "Production: closer fit needed",
+        ReasonKind::ProductionUnsure => "Production: bouncer not sure",
+        ReasonKind::ProductionAllowed => "Judged safe · production",
         ReasonKind::Other => "",
     }
 }
@@ -308,6 +313,11 @@ pub fn every_time(reason: ReasonKind, flags: &[String]) -> Option<&'static str> 
         ReasonKind::MissingTask => Some("Apassy asks until the agent sends your task."),
         ReasonKind::NotProject => Some("Apassy remembers nothing outside a project folder."),
         ReasonKind::Production => Some("This production credential asks every time."),
+        ReasonKind::ProductionDelete => Some("A production delete asks every time."),
+        // ADR 0048: no remembered answer lowers the production bar.
+        ReasonKind::ProductionTaskMatch | ReasonKind::ProductionUnsure => {
+            Some("The bouncer judges each production run this strictly.")
+        }
         ReasonKind::CloudAgent => Some("A cloud agent asks every time."),
         _ => None,
     }
@@ -485,6 +495,40 @@ mod tests {
         assert_eq!(
             every_time(ReasonKind::MissingTask, &[]),
             Some("Apassy asks until the agent sends your task.")
+        );
+    }
+
+    /// ADR 0048: a production run that the bouncer allowed says so, and a question names
+    /// the production bar in one short line.
+    #[test]
+    fn production_reasons_name_the_bouncer_and_the_bar() {
+        let allowed = words(ReasonKind::ProductionAllowed, &[], "");
+        assert_eq!(allowed.line, "Allowed by the bouncer · production.");
+        assert_eq!(allowed.short, "Judged safe · production");
+        assert_eq!(
+            words(ReasonKind::ProductionTaskMatch, &[], "").line,
+            "Production needs a closer fit to your task."
+        );
+        // The first use offers the allowance: an answer changes the next run.
+        assert_eq!(every_time(ReasonKind::ProductionAllowance, &[]), None);
+        // No answer changes a delete or the production bar.
+        for kind in [
+            ReasonKind::ProductionDelete,
+            ReasonKind::ProductionTaskMatch,
+            ReasonKind::ProductionUnsure,
+        ] {
+            assert!(every_time(kind, &[]).is_some(), "{kind:?}");
+        }
+        assert_eq!(
+            kind_of(
+                &DecisionWhy {
+                    reason: "ProductionAllowed".to_owned(),
+                    ..DecisionWhy::default()
+                },
+                "model",
+                &[]
+            ),
+            ReasonKind::ProductionAllowed
         );
     }
 

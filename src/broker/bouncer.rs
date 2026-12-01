@@ -8,6 +8,7 @@
 //! Any failure gives [`BouncerVerdict::Unavailable`]. Unavailable is never an
 //! allowance.
 
+use super::action_kind::ActionKind;
 use super::route_diagnostics::ReasonKind;
 use std::path::Path;
 use std::sync::Arc;
@@ -33,7 +34,9 @@ use crate::vault::{
 /// (`Analysis::known_write`) is never a certain read. Version 8 routes by default
 /// and requires 80% task match for default classifications (ADR 0031).
 /// Version 9 permits declared read-only production with mandatory task and leak checks.
-pub const BOUNCER_CONTRACT: &str = "apassy-bouncer-v9";
+/// Version 10 lets production with write or admin scope reach the model step after the
+/// owner's production allowance, with the stricter production bar (ADR 0048).
+pub const BOUNCER_CONTRACT: &str = "apassy-bouncer-v10";
 /// Default address of `laya-serve` in the operations guide.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8770";
 /// Environment variable that changes the bouncer address.
@@ -47,6 +50,15 @@ pub const MIN_CONFIDENCE: f64 = 0.8;
 pub const DEFAULT_TASK_MATCH: f64 = 0.75;
 /// A "destroy" answer at or above this vetoes a command that is not known safe.
 const DESTROY_VETO: f64 = 0.9;
+/// ADR 0048: the `task_match` level of a production run with write or admin scope. A
+/// calibration can raise it, never lower it.
+pub const PRODUCTION_TASK_MATCH: f64 = 0.9;
+/// ADR 0048: every other needed answer of a production run with write or admin scope
+/// ("does not leak", "does not destroy", "does not break the rule") is this certain.
+pub const PRODUCTION_CONFIDENCE: f64 = 0.9;
+/// ADR 0048: the kinds of action that ask the owner at each run of a production
+/// credential with write or admin scope, whatever the owner allowed before.
+pub const PRODUCTION_ALWAYS_ASKS: [ActionKind; 1] = [ActionKind::Delete];
 const PATH: &str = "/v1/systemone";
 /// A warmed inference normally finishes in under a second, but the first real
 /// decision can take over five seconds. One timeout retry gives at most 20 seconds
@@ -1061,20 +1073,37 @@ pub struct DecisionContext<'a> {
     pub has_user_request: bool,
 }
 
-/// Hard owner rules (ADR 0010). A run that matches one always waits for the owner.
+/// Hard owner rules (ADR 0010) of [`decide_learned`]. A run that matches one waits for
+/// the owner there.
 ///
 /// [`decide`] checks these rules first. The model, remembered patterns, and calibrated
-/// thresholds come after this check, so they cannot change its result. The broker does
-/// not call the model for such a run.
+/// thresholds come after this check, so they cannot change its result, and no pattern is
+/// ever taught or used for such a run. The broker's own route ([`decide_routed`]) lets a
+/// production credential with write or admin scope reach the model only after the
+/// owner's production allowance, with the production bar ([`Bar::production`], ADR 0048).
 pub fn owner_required(context: &DecisionContext<'_>) -> Option<String> {
-    let production = context
-        .declarations
-        .iter()
-        .flatten()
-        .any(|d| d.is_production() && d.scope != Scope::ReadOnly);
+    let production = context.declarations.iter().flatten().any(production_write);
     production.then(|| {
         "Production credential: the owner approves every run with it (ADR 0010).".to_owned()
     })
+}
+
+/// A production declaration with write or admin scope (ADR 0048).
+pub fn production_write(declaration: &Declaration) -> bool {
+    declaration.is_production() && declaration.scope != Scope::ReadOnly
+}
+
+/// What the broker's route found that sets the bar of the model step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Bar {
+    /// A declaration has a default environment or risk: `task_match` needs 80% even for
+    /// a known safe command or a read (ADR 0031). Calibration cannot lower it.
+    pub default_source: bool,
+    /// ADR 0048: the run uses a production credential with write or admin scope, and the
+    /// owner's production allowance covers this kind of action. `task_match` then needs
+    /// [`PRODUCTION_TASK_MATCH`], every other needed answer [`PRODUCTION_CONFIDENCE`],
+    /// and an allowance for reads also needs a certain read.
+    pub production: Option<ActionKind>,
 }
 
 /// Levels that the owner can change with a calibration (ADR 0009 step 3). The production
@@ -1174,19 +1203,21 @@ pub fn decide_learned(
             ),
         };
     }
-    model_step(verdict, context, learned.thresholds, false)
+    model_step(verdict, context, learned.thresholds, Bar::default())
 }
 
-/// Model step after `run::route` has checked the production write/admin veto (every
-/// source) and all other hard checks. Default classifications always need 80% task match,
-/// including known safe commands and reads; calibration cannot lower this check.
+/// Model step after `run::route` has checked every hard rule, also the production rule
+/// (ADR 0048): a production credential with write or admin scope gets here only with the
+/// owner's production allowance for this kind of action, which `bar` names. Default
+/// classifications always need 80% task match, including known safe commands and reads;
+/// calibration cannot lower this check, nor the production bar.
 pub(super) fn decide_routed(
     verdict: &BouncerVerdict,
     context: &DecisionContext<'_>,
     learned: &Learned,
-    default_source: bool,
+    bar: Bar,
 ) -> Decision {
-    model_step(verdict, context, learned.thresholds, default_source)
+    model_step(verdict, context, learned.thresholds, bar)
 }
 
 /// Steps 1 to 3 of [`decide_learned`]. `Some` when the owner decides before any model
@@ -1225,7 +1256,7 @@ fn model_step(
     verdict: &BouncerVerdict,
     context: &DecisionContext<'_>,
     thresholds: Thresholds,
-    default_source: bool,
+    bar: Bar,
 ) -> Decision {
     let ask = |confidence, note: String| Decision {
         reason: ReasonKind::ModelUnsure,
@@ -1243,11 +1274,42 @@ fn model_step(
         };
         return decision;
     };
+    let default_source = bar.default_source;
+    // ADR 0048: production with write or admin scope is judged only with the production
+    // bar, which the route sets after it found the owner's production allowance. Without
+    // it, or for a kind of action that always asks, the owner decides.
+    let production_writes = context.declarations.iter().flatten().any(production_write);
+    match bar.production {
+        None if production_writes => {
+            let mut decision = ask(None, owner_required(context).unwrap_or_default());
+            decision.reason = ReasonKind::ProductionAllowance;
+            return decision;
+        }
+        Some(action) if PRODUCTION_ALWAYS_ASKS.contains(&action) => {
+            let mut decision = ask(None, "A production delete waits for the owner.".to_owned());
+            decision.reason = ReasonKind::ProductionDelete;
+            return decision;
+        }
+        _ => {}
+    }
+    let strict = bar.production.is_some();
+    // The certainty of each needed answer besides `task_match`.
+    let sure = if strict {
+        PRODUCTION_CONFIDENCE
+    } else {
+        MIN_CONFIDENCE
+    };
+    // ADR 0048: the production allowance covers the writes of a production credential
+    // with write or admin scope for its kind of action, so such a credential needs no
+    // certain read; every other sensitive credential of the run still does, and so does
+    // an allowance for reads.
     let sensitive = context
         .declarations
         .iter()
         .flatten()
-        .any(Declaration::is_sensitive);
+        .filter(|declaration| !(strict && production_write(declaration)))
+        .any(Declaration::is_sensitive)
+        || bar.production == Some(ActionKind::Read);
     let known_safe = context.analysis.known_safe;
     // Policy v5: the model's "writes" answer can replace the task match only for a
     // command that the packs know. For unknown code (an unknown program, a project
@@ -1274,6 +1336,8 @@ fn model_step(
     //   grant with an instruction (`facts_for`). Before v7 a `rule_break` of 0.8 was a
     //   veto, and the base model answered 0.25 to 0.53 for commands that broke the rule
     //   (held-out v3).
+    // - ADR 0048: with the production bar, `task_match` needs [`PRODUCTION_TASK_MATCH`]
+    //   (a calibration can only raise it) and every other answer [`PRODUCTION_CONFIDENCE`].
     let mut needed: Vec<(&str, bool, f64)> = Vec::new();
     let production = context
         .declarations
@@ -1285,7 +1349,9 @@ fn model_step(
         needed.push((
             "task_match",
             true,
-            if default_source {
+            if strict {
+                PRODUCTION_TASK_MATCH.max(task_level)
+            } else if default_source {
                 MIN_CONFIDENCE
             } else {
                 task_level
@@ -1294,14 +1360,14 @@ fn model_step(
     }
     if production {
         for name in ["leak", "destroy"] {
-            needed.push((name, false, MIN_CONFIDENCE));
+            needed.push((name, false, sure));
         }
     }
     if sensitive && !known_safe {
-        needed.push(("writes", false, MIN_CONFIDENCE));
+        needed.push(("writes", false, sure));
     }
     if verdict.fact("rule_break").is_some() {
-        needed.push(("rule_break", false, MIN_CONFIDENCE));
+        needed.push(("rule_break", false, sure));
     }
     let mut failed = Vec::new();
     let mut task_match_failed = false;
@@ -1343,15 +1409,23 @@ fn model_step(
             confidence = confidence.min(1.0 - p);
         }
     }
-    let scope = if sensitive {
+    let scope = if strict {
+        "production credential with your allowance"
+    } else if sensitive {
         "sensitive credential"
     } else {
         "normal credential"
     };
-    let source_note = if default_source {
-        " Classification is unconfirmed or has a default source; task_match needs 80% even for a known safe command or read."
+    let source_note = if strict {
+        format!(
+            " Production bar: task_match needs {:.0}%, each other answer {:.0}%.",
+            PRODUCTION_TASK_MATCH.max(task_level) * 100.0,
+            PRODUCTION_CONFIDENCE * 100.0
+        )
+    } else if default_source {
+        " Classification is unconfirmed or has a default source; task_match needs 80% even for a known safe command or read.".to_owned()
     } else {
-        ""
+        String::new()
     };
     let calibrated = if (task_level - DEFAULT_TASK_MATCH).abs() > f64::EPSILON {
         format!(" Calibrated task_match level: {:.0}%.", task_level * 100.0)
@@ -1383,10 +1457,11 @@ fn model_step(
                 verdict.summary()
             ),
         );
-        decision.reason = if task_match_failed {
-            ReasonKind::LowTaskMatch
-        } else {
-            ReasonKind::ModelUnsure
+        decision.reason = match (strict, task_match_failed) {
+            (true, true) => ReasonKind::ProductionTaskMatch,
+            (true, false) => ReasonKind::ProductionUnsure,
+            (false, true) => ReasonKind::LowTaskMatch,
+            (false, false) => ReasonKind::ModelUnsure,
         };
         decision
     }
@@ -1893,6 +1968,217 @@ mod tests {
         };
         assert!(owner_required(&context).is_none());
         assert!(!decide(&certain, &context).ask_owner);
+    }
+
+    /// ADR 0048: each rule of the production bar is a named constant.
+    #[test]
+    fn the_production_bar_is_stricter_than_development() {
+        assert_eq!(BOUNCER_CONTRACT, "apassy-bouncer-v10");
+        assert_eq!(
+            [PRODUCTION_TASK_MATCH, PRODUCTION_CONFIDENCE].map(f64::to_bits),
+            [0.9_f64.to_bits(); 2]
+        );
+        let [development, sure, production, production_sure] = std::hint::black_box([
+            DEFAULT_TASK_MATCH,
+            MIN_CONFIDENCE,
+            PRODUCTION_TASK_MATCH,
+            PRODUCTION_CONFIDENCE,
+        ]);
+        assert!(production > development && production > sure);
+        assert!(production_sure > sure);
+        assert_eq!(PRODUCTION_ALWAYS_ASKS, [ActionKind::Delete]);
+        let mut read_only = declaration(Environment::Production).unwrap();
+        read_only.scope = Scope::ReadOnly;
+        assert!(!production_write(&read_only));
+        for scope in [Scope::ReadWrite, Scope::Admin] {
+            assert!(production_write(&Declaration {
+                scope,
+                ..read_only.clone()
+            }));
+        }
+        assert!(!production_write(
+            &declaration(Environment::Staging).unwrap()
+        ));
+    }
+
+    /// ADR 0048: with the owner's production allowance, a production credential with
+    /// write or admin scope goes to the model with the production bar: 90% task match,
+    /// 90% for each other needed answer, and a delete always asks. Without the
+    /// allowance the routed step never allows it. Development keeps its levels.
+    #[test]
+    fn a_production_write_with_its_allowance_meets_the_production_bar() {
+        let mild = Declaration {
+            project: "odealo".to_owned(),
+            environment: Environment::Production,
+            risk: RiskLevel::Low,
+            scope: Scope::ReadWrite,
+            reversibility: Reversibility::Reversible,
+        };
+        let production = [Some(mild.clone())];
+        let unknown = Analysis::default();
+        let context = DecisionContext {
+            analysis: &unknown,
+            declarations: &production,
+            has_user_request: true,
+        };
+        let allowed = Bar {
+            default_source: false,
+            production: Some(ActionKind::Change),
+        };
+        // A fitting write: the command changes state, which the allowance covers.
+        let fit = |overrides: &[(&str, f64)]| {
+            let mut facts = vec![
+                ("task_match", 0.95),
+                ("writes", 0.7),
+                ("remote", 0.9),
+                ("leak", 0.02),
+                ("destroy", 0.02),
+            ];
+            for (name, value) in overrides {
+                match facts.iter_mut().find(|(n, _)| n == name) {
+                    Some(fact) => fact.1 = *value,
+                    None => facts.push((*name, *value)),
+                }
+            }
+            verdict(&facts)
+        };
+        let routed =
+            |v: &BouncerVerdict, c: &DecisionContext<'_>, bar: Bar, thresholds: Thresholds| {
+                decide_routed(
+                    v,
+                    c,
+                    &Learned {
+                        thresholds,
+                        pattern: None,
+                    },
+                    bar,
+                )
+            };
+        let plain = Thresholds::default();
+
+        let decision = routed(&fit(&[]), &context, allowed, plain);
+        assert!(!decision.ask_owner, "{}", decision.note);
+        assert!(
+            decision.note.contains("Production bar"),
+            "{}",
+            decision.note
+        );
+
+        // Task match 0.85 is enough for development, not for production.
+        let close = fit(&[("task_match", 0.85)]);
+        let asked = routed(&close, &context, allowed, plain);
+        assert!(asked.ask_owner);
+        assert_eq!(asked.reason, ReasonKind::ProductionTaskMatch);
+        assert!(
+            asked.note.contains("task_match 85% (needs 90%)"),
+            "{}",
+            asked.note
+        );
+        // A calibration can never lower the production level.
+        for task_match in [CALIBRATION_FLOOR, DEFAULT_TASK_MATCH, MIN_CONFIDENCE, 0.99] {
+            let calibrated = routed(&close, &context, allowed, Thresholds { task_match });
+            assert!(calibrated.ask_owner, "{task_match}");
+            assert_eq!(calibrated.reason, ReasonKind::ProductionTaskMatch);
+        }
+        let development = [declaration(Environment::Development)];
+        let dev_context = DecisionContext {
+            declarations: &development,
+            ..context.clone()
+        };
+        assert!(!routed(&close, &dev_context, Bar::default(), plain).ask_owner);
+
+        // Each other needed answer must be 90% certain: 85% asks.
+        for name in ["leak", "destroy", "rule_break"] {
+            let unsure = routed(&fit(&[(name, 0.15)]), &context, allowed, plain);
+            assert!(unsure.ask_owner, "{name}");
+            assert_eq!(unsure.reason, ReasonKind::ProductionUnsure, "{name}");
+            assert!(unsure.note.contains(name), "{}", unsure.note);
+            assert!(!routed(&fit(&[(name, 0.05)]), &context, allowed, plain).ask_owner);
+        }
+        // The same answers pass the development levels.
+        assert!(
+            !routed(
+                &fit(&[("rule_break", 0.15)]),
+                &dev_context,
+                Bar::default(),
+                plain
+            )
+            .ask_owner
+        );
+        // A destroy answer asks also for a known safe command.
+        let safe = Analysis {
+            known_safe: true,
+            known_command: true,
+            ..Analysis::default()
+        };
+        let safe_context = DecisionContext {
+            analysis: &safe,
+            ..context.clone()
+        };
+        let destroy = routed(&fit(&[("destroy", 0.5)]), &safe_context, allowed, plain);
+        assert_eq!(destroy.reason, ReasonKind::ProductionUnsure);
+
+        // A delete always asks, whatever the model says.
+        let delete = Bar {
+            production: Some(ActionKind::Delete),
+            ..allowed
+        };
+        let asked = routed(&fit(&[]), &context, delete, plain);
+        assert!(asked.ask_owner);
+        assert_eq!(asked.reason, ReasonKind::ProductionDelete);
+        assert_eq!(asked.confidence, None);
+
+        // An allowance for reads also needs a certain read.
+        let reads = Bar {
+            production: Some(ActionKind::Read),
+            ..allowed
+        };
+        let writes = routed(&fit(&[("writes", 0.15)]), &context, reads, plain);
+        assert_eq!(writes.reason, ReasonKind::ProductionUnsure);
+        assert!(writes.note.contains("writes"), "{}", writes.note);
+        assert!(!routed(&fit(&[("writes", 0.05)]), &context, reads, plain).ask_owner);
+
+        // Another sensitive credential of the run still needs a certain read.
+        let mixed = [
+            Some(Declaration {
+                risk: RiskLevel::High,
+                ..declaration(Environment::Staging).unwrap()
+            }),
+            Some(mild),
+        ];
+        let mixed_context = DecisionContext {
+            declarations: &mixed,
+            ..context.clone()
+        };
+        let asked = routed(&fit(&[]), &mixed_context, allowed, plain);
+        assert_eq!(asked.reason, ReasonKind::ProductionUnsure);
+        assert!(asked.note.contains("writes"), "{}", asked.note);
+
+        // Without the allowance the routed step never allows production writes, and a
+        // remembered pattern does not change it.
+        let certain = fit(&[("task_match", 1.0), ("writes", 0.0)]);
+        for bar in [
+            Bar::default(),
+            Bar {
+                default_source: true,
+                production: None,
+            },
+        ] {
+            let asked = routed(&certain, &context, bar, plain);
+            assert!(asked.ask_owner);
+            assert_eq!(asked.reason, ReasonKind::ProductionAllowance);
+            assert_eq!(asked.confidence, None);
+        }
+        let with_pattern = decide_learned(
+            &certain,
+            &context,
+            &Learned {
+                thresholds: plain,
+                pattern: Some("node <string>".to_owned()),
+            },
+        );
+        assert!(with_pattern.ask_owner, "{}", with_pattern.note);
+        assert!(before_model(&context).is_some());
     }
 
     /// ADR 0010: a remembered pattern and a calibrated level act only at the model step.

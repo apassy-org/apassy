@@ -31,6 +31,9 @@ The following still ask or refuse before inference, with their existing reasons:
   production allowance or a remembered answer no longer waives it. Production with
   declared read-only scope goes to the bouncer brain (section "Owner task and
   floating questions").
+  Amended 2026-12-01 by [ADR 0048](0048-production-goes-to-the-bouncer.md): the
+  owner's production allowance now sends a confirmed production run of that kind to
+  the bouncer brain, with a stricter bar; a delete still asks at each run.
 - A bouncer brain that is off, unavailable or has not passed inference readiness.
 - Root, HOME or a parent of HOME instead of a project.
 - Missing user request or declaration, including with a fitting execution answer.
@@ -182,7 +185,7 @@ production rule asks in any case, and no project answer when every item of the r
 such a production item: the answer was ignored or not saved, so the owner ticked
 Remember and got the same question. An allowance still counts for production with
 declared read-only scope and a local brain. Production with write or admin scope still
-asks at each run.
+asks at each run (until 2026-12-01; ADR 0048 makes its allowance count).
 Classification is carried by the exact guarded owner answer; the broker saves
 it after its unchanged-authorization check and before execution. This prevents
 an unrelated mutation from being accepted as part of the classification.

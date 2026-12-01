@@ -176,8 +176,9 @@ impl Default for QuestionInfo {
 pub struct QuestionItem {
     pub item_id: u64,
     pub name: String,
-    /// Production from a real signal (the owner, a value signal, or usage): each run
-    /// waits unless the owner allowed production for the project and the kind of action.
+    /// Production from a real signal (the owner, a value signal, or usage): a run with
+    /// write or admin scope waits until the owner allowed production for the project and
+    /// the kind of action; then the bouncer judges it with the production bar (ADR 0048).
     pub production: bool,
     /// Production only by default, without a signal. The first use in a project with a
     /// kind of action asks, and the owner can correct the environment

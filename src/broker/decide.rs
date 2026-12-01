@@ -506,7 +506,7 @@ fn list_access(vault: &SharedVault, token: &str) -> WireResponse {
             "approval": if always_ask {
                 "the owner approves each run"
             } else if production {
-                "production credential: the owner approves each run, unless the owner allowed production for the project and the kind of action"
+                "production credential: with write or admin scope, the owner allows production once per project and kind of action, then the bouncer decides each run with a stricter bar; a delete always asks the owner"
             } else {
                 "the bouncer decides each run; when it is not sure, it asks the owner in Decisions"
             },

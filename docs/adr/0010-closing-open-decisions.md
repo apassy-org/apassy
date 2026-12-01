@@ -25,7 +25,7 @@ The goal closes each open item in ADRs 0001 to 0009. [goal.md](../goal.md) lists
 
 - The owner accepts the risks in ADR 0006 ("What this mode does not protect") for all environments.
 - This acceptance starts when the goal items for isolation, storage, and owner authentication are done. Until then, the real-secret gate stays BLOCKED.
-- A production credential with read-write or admin scope always waits for the owner. As of 2026-11-02, declared read-only production credentials may run when the model confirms task match and all other checks pass (no leak, destruction, rule break, always-ask setting, one-time code, or project-rule violation). Remembered answers and patterns cannot bypass this model check. This changes step 5 of the decision order in ADR 0008.
+- A production credential with read-write or admin scope always waits for the owner. As of 2026-11-02, declared read-only production credentials may run when the model confirms task match and all other checks pass (no leak, destruction, rule break, always-ask setting, one-time code, or project-rule violation). Remembered answers and patterns cannot bypass this model check. This changes step 5 of the decision order in ADR 0008. Amended 2026-12-01 by [ADR 0048](0048-production-goes-to-the-bouncer.md): after the owner allows production for the project and the kind of action, the bouncer decides read-write and admin production runs with a stricter bar.
 
 ### Vault storage and unlock (ADR 0002, ADR 0003)
 
