@@ -731,6 +731,28 @@ fn more_button(window: &Window) -> Pos2 {
     Pos2::new(window.size.x - 12.0 - 17.0, kit::LIGHTS_Y)
 }
 
+/// FLOW-19: "Delete" for good asks for the owner check, as "Show" does; the credential
+/// stays until the check passes.
+#[test]
+fn delete_for_good_needs_the_owner_check() {
+    use crate::broker::approvals::OwnerCheck;
+    let dir = TempDir::new().expect("temp dir");
+    let (mut app, id) = open_item(&dir);
+    let mut window = Window::new();
+    window.idle(&mut app);
+    window.click_at(&mut app, more_button(&window));
+    window.click(&mut app, "Delete…");
+    assert!(app.pending_delete, "the alert is open");
+    window.click(&mut app, "Delete");
+    assert!(!app.pending_delete);
+    assert!(app.owner.check.is_some(), "the owner check is open");
+    assert!(app.owner_ui.session.details(id).is_ok_and(|d| !d.hidden));
+    app.confirm_owner_now(OwnerCheck::passphrase(super::owner_tests::PASS))
+        .expect("owner check");
+    assert!(!app.owner_ui.session.details(id).is_ok_and(|d| !d.hidden));
+    assert_eq!(app.selected_item_id, None);
+}
+
 /// A destructive alert starts on Cancel. Return or Space cancels, never deletes. Opened
 /// with the pointer, it shows no focus ring, and Return or Space still presses Cancel:
 /// the key never reaches Delete, the first control of the alert.

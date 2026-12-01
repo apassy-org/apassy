@@ -238,6 +238,12 @@ pub enum OwnerAction {
         item_id: u64,
         revision: u64,
     },
+    /// Delete one credential for good at one revision, as "Show" asks first (FLOW-19). An
+    /// archive needs no check: it only takes authority away.
+    DeleteItem {
+        item_id: u64,
+        revision: u64,
+    },
     /// Make one passkey, for one registration request exactly as the owner saw it: the
     /// account, the algorithms, the excluded credentials, and where it goes. `origin` and
     /// `rid` as in [`OwnerAction::SignPasskey`].
@@ -888,6 +894,7 @@ impl OwnerAction {
             Self::SignPasskey { .. } => "Sign in with a passkey",
             Self::CreatePasskey { .. } => "Create a passkey",
             Self::RemovePasskey { .. } => "Remove a passkey",
+            Self::DeleteItem { .. } => "Delete a credential",
             Self::AllowAccessOnce { .. } | Self::ApproveRun(_) => "Allow once",
             Self::QuestionDevelopment { .. } => "Allow Development",
             Self::ClassifyRemoteRun { environment, .. } => match environment {
@@ -1004,6 +1011,7 @@ impl OwnerAction {
                 short_site(origin)
             ),
             Self::RemovePasskey { .. } => "remove a passkey".to_owned(),
+            Self::DeleteItem { .. } => "delete a credential for good".to_owned(),
             Self::FillSystemLogin { login, .. } => {
                 format!("fill \"{}\" with macOS AutoFill", short_device_name(login))
             }
@@ -2787,6 +2795,10 @@ mod evaluation_tests {
                 revision: 1,
             },
             OwnerAction::RemovePasskey {
+                item_id: 1,
+                revision: 1,
+            },
+            OwnerAction::DeleteItem {
                 item_id: 1,
                 revision: 1,
             },
