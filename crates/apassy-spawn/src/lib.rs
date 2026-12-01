@@ -356,7 +356,7 @@ impl Process {
             // The attack can reach its exec stop before our process watch exists, so
             // reap that non-terminal status first. `reap` keeps the process unreaped
             // for a stop and records it if it exited in the meantime.
-            if self.reap(libc::WNOHANG | libc::WUNTRACED)?.is_some() {
+            if self.reap(libc::WUNTRACED)?.is_some() {
                 return Ok(());
             }
             // SAFETY: this process is the tracee's parent and tracer, `self.pid` is an
