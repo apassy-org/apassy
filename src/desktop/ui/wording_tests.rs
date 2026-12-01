@@ -755,7 +755,7 @@ fn mac_views_keep_their_mac_words() {
     };
     assert!(screen("locked").text.contains("vault-F9.db"));
     assert!(
-        screen("Settings > Updates")
+        screen("Settings > Keyboard")
             .text
             .lines()
             .any(|label| label == "⌃⌘S"),
