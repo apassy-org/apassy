@@ -150,11 +150,21 @@ fn the_attack_before_the_watch_is_refused(flags: &[&str], traced: bool) {
         )
     };
     assert!(count >= 1);
+    let token = child.token;
     drop(child);
-    // `PT_KILL` makes the tracee terminate asynchronously. Its pid can remain visible
-    // briefly while macOS finishes the traced-exit bookkeeping, so test bounded
-    // disappearance instead of requiring it in the same scheduler turn.
-    assert!(wait_for(|| !alive(pid)), "the refused child is still there");
+    // The numeric pid can be reused immediately on a busy runner. Prove that the task
+    // with the tracee's audit token is gone and that `Process::drop` left no child to
+    // reap, instead of asking whether any process now has the same number.
+    assert!(
+        wait_for(|| !matches!(audit_token(pid), Ok(current) if current == token)),
+        "the refused task is still there"
+    );
+    let mut raw = 0;
+    // SAFETY: `raw` is writable and `WNOHANG` does not block.
+    let waited = unsafe { libc::waitpid(pid, &mut raw, libc::WNOHANG) };
+    let wait_error = std::io::Error::last_os_error();
+    assert_eq!(waited, -1, "the refused child was not reaped: {raw:#x}");
+    assert_eq!(wait_error.raw_os_error(), Some(libc::ECHILD));
     assert!(wait_for(|| !alive(holders[0])), "the holder kept the pipes");
     assert_eq!(side_file(&exe, ".leak"), "", "a request byte leaked");
 }
