@@ -1532,13 +1532,13 @@ pub(crate) const PASTE_TITLE: &str = concat!("Paste on the Other ", crate::compu
 pub(crate) const PASTE_TEAM: &str = concat!(
     "On the other ",
     crate::computer!(),
-    ", open this vault, choose Settings › Devices › Add a Device…, and paste this link."
+    ", open this vault, then paste this link in Add a Device…."
 );
 /// The code of the Apassy Connect account.
 pub(crate) const PASTE_ACCOUNT: &str = concat!(
     "On the other ",
     crate::computer!(),
-    ": Apassy › Settings › Connect › Add This ",
+    ": Settings › Connect › Add This ",
     crate::computer_cap!(),
     "…, then paste this code."
 );

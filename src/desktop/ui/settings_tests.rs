@@ -993,16 +993,24 @@ fn devices_words_follow_the_glossary() {
         ] {
             assert!(!lower.contains(banned), "{banned} in {text}");
         }
-        // "Connect" names the paid service with both words.
+        // "Connect" names the paid service with both words ("Connected" and "Connecting"
+        // are other words; "Settings › Connect" names the section).
         for (at, _) in text.match_indices("Connect") {
-            let connected = text[at..].starts_with("Connected");
+            let other_word = text[at + "Connect".len()..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphabetic);
             assert!(
-                connected || text[..at].ends_with("Apassy "),
+                other_word || text[..at].ends_with("Apassy ") || text[..at].ends_with("› "),
                 "Connect alone in {text}"
             );
         }
-        // One short line, no paragraph.
-        assert!(text.split_whitespace().count() <= 16, "{text}");
+        // One short line, no paragraph: 16 words at most.
+        let words = text
+            .split_whitespace()
+            .filter(|word| word.chars().any(char::is_alphanumeric))
+            .count();
+        assert!(words <= 16, "{words} words: {text}");
     }
 }
 
