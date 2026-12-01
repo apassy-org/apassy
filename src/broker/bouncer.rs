@@ -209,6 +209,24 @@ pub enum Health {
     NotBouncer,
 }
 
+/// Why a readiness question did not succeed ([`BouncerClient::readiness`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotReady {
+    /// The server refused the key of this client: status 401.
+    Refused,
+    /// Any other failure, in words.
+    Failed(String),
+}
+
+impl std::fmt::Display for NotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused => f.write_str("status 401"),
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// `APASSY_BOUNCER_URL`, if it is set and not empty.
 pub fn env_url() -> Option<String> {
     std::env::var(URL_ENV)
@@ -610,8 +628,14 @@ impl BouncerClient {
     /// Ask one neutral question, so the server loads the model, and read the model
     /// version from the answer. The question has no request data.
     pub fn warm_up(&self, timeout: Duration) -> Result<Option<String>, String> {
+        self.readiness(timeout)
+            .map_err(|failure| failure.to_string())
+    }
+
+    /// [`BouncerClient::warm_up`] that tells a refused key (status 401) apart.
+    pub fn readiness(&self, timeout: Duration) -> Result<Option<String>, NotReady> {
         const READY: (&str, &str) = ("ready", "Is this a readiness check?");
-        let heads = self.heads_for_wire()?;
+        let heads = self.heads_for_wire().map_err(NotReady::Failed)?;
         let mut body = json!({
             "state": "Apassy checks that the decision model answers.",
             "questions": { READY.0: { "type": "noul", "instructions": READY.1 } },
@@ -619,27 +643,32 @@ impl BouncerClient {
         if let Some(heads) = heads {
             body["heads"] = json!(heads);
         }
-        let bytes = serde_json::to_vec(&body).map_err(|err| err.to_string())?;
+        let bytes = serde_json::to_vec(&body).map_err(|err| NotReady::Failed(err.to_string()))?;
         let response = self
             .send_once(&bytes, timeout)
             .map_err(|failure| match failure {
-                SendFailure::Http(failure) => {
-                    format!("readiness request to {} failed ({failure:?})", self.url)
-                }
-                SendFailure::NoCredential => {
-                    format!("readiness request to {} has no credential", self.url)
-                }
+                SendFailure::Http(failure) => NotReady::Failed(format!(
+                    "readiness request to {} failed ({failure:?})",
+                    self.url
+                )),
+                SendFailure::NoCredential => NotReady::Failed(format!(
+                    "readiness request to {} has no credential",
+                    self.url
+                )),
             })?;
         self.note_status(response.status);
+        if response.status == 401 {
+            return Err(NotReady::Refused);
+        }
         if response.status != 200 {
-            return Err(format!("status {}", response.status));
+            return Err(NotReady::Failed(format!("status {}", response.status)));
         }
         let Ok(value) = serde_json::from_slice::<Value>(&response.body) else {
-            return Err("the answer is not JSON".to_owned());
+            return Err(NotReady::Failed("the answer is not JSON".to_owned()));
         };
         match self.check_pins(answers_in(&value, &[READY]), &value) {
             BouncerVerdict::Scored { model, .. } => Ok(model),
-            BouncerVerdict::Unavailable(reason) => Err(reason),
+            BouncerVerdict::Unavailable(reason) => Err(NotReady::Failed(reason)),
         }
     }
 
