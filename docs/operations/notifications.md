@@ -8,6 +8,12 @@ This document does not open the real-secret gate.
 ## What the owner sees
 
 - A question that waits for the owner, a credential request of an agent, and a suggestion each cause one macOS notification "Approval waiting". A suggestion uses the name "Apassy", because no agent asked for it.
+- A question of another computer of the account (relay questions, [relay-questions-v1](../contracts/relay-questions-v1.md) section 13) causes the same "Approval waiting" on this computer, once per question, while this computer has its vault unlocked and the questions on. A click opens that question in Decisions. The small question window shows it too, with "from MAC" (ALERT-01, 2026-12-01).
+- About one minute before a question ends, one reminder replaces its notification: "Agent "NAME" still waits for your decision. About 1 minute is left." A question that arrived with less than two minutes left gets none.
+- Questions that end with no answer count as missed until the owner looks at Decisions: an orange count on Decisions in the sidebar while nothing waits, and one "N questions expired" notification, at most one every 10 minutes and only when the count grew. A click opens Decisions.
+- A request of an agent that finds the vault locked is refused at once, as before, and causes one "Apassy is locked" notification: "An agent needs the vault. Unlock Apassy." While agents keep asking, at most one every 5 minutes. The unlock removes it (FLOW-07). The text names no agent: without the vault the broker cannot check the agent token, so it does not know the agent.
+- The card of a question that went through the relay says where else it went: "Also on: iPhone, MacBook" (FLOW-20), from the trusted devices of the vault.
+- Each question notification has the default sound. It is not time-sensitive yet: see [Time-sensitive notifications](#time-sensitive-notifications).
 - A request that the broker blocks causes a macOS notification "Request blocked".
 - The preview has the agent name and the event type only. It never has the command, the user request, the purpose, the credential name, or a value (N2).
 - The owner decides in Decisions. A notification is not an approval (N4).
@@ -37,9 +43,20 @@ The helper calls run on worker threads only. The UI thread never calls the helpe
 | The owner denied a run, the owner did not decide in time, or a lock ended the run | Activity entry with decision `deny` | None. The owner already knows. |
 | A run that the bouncer allowed | Activity entry with decision `allow` | None |
 | The open vault has not synced for 5 minutes (10 while iCloud downloads) | The sync worker ([sync.md](sync.md), section 7.3) | "Sync stopped", one for each streak of failures. It is not an inbox event. |
+| A question of another computer of the account waits | The questions waiter (`QuestionsWorker::remote_source`) | "Approval waiting", once per question on this computer |
+| A question has about one minute left | The approval queue, the questions waiter | The reminder, once per question. It replaces the first notification. |
+| Questions ended with no answer: a timeout of this computer, or a question of another computer that left the list at its end | The approval queue (`timed_out_total`), the questions waiter | "N questions expired", at most one every 10 minutes. It is not an inbox event. |
+| A request found the vault locked | The approval queue (`locked_requests_total`), counted by the broker | "Apassy is locked", at most one every 5 minutes while the vault stays locked |
 
 The watcher reads the activity log only when the vault is unlocked. At the first read after an unlock, it takes the existing entries as history. They cause no notification.
-The broker cannot write the log while the vault is locked. So a request that arrives when the vault is locked causes no notification. The agent gets `vault_locked`.
+The broker cannot write the log while the vault is locked, so a request that arrives when the vault is locked has no log entry. The agent gets `vault_locked` at once, as before. The broker counts the refusal in the approval queue, and the watcher posts "Apassy is locked" from the count (`src/desktop/question_alerts.rs`).
+
+When the bookkeeping of `src/desktop/question_alerts.rs` posts:
+
+- Each question once per computer: a question of this computer by its run, a question of another computer by the SHA-256 of its `qid`. A lock and an unlock list the questions of the other computers again; a question that was announced is not announced again.
+- The reminder when 60 seconds or less are left, and the question was announced at least 60 seconds earlier. Not for a question that this computer answered.
+- A question of another computer that leaves the list within 5 seconds of its end, with no answer from this computer, is missed. One that leaves earlier was answered elsewhere. A lock is not an end.
+- An expiry while the owner looks at Decisions (the main window has the focus and shows Decisions) is not missed. Opening Decisions clears the count and removes a shown "N questions expired".
 
 The watcher finds an owner-caused denial by the start of its reason text (`src/desktop/inbox.rs`, `ENDED_WITHOUT_APPROVAL`). If a later change of `src/broker/run.rs` changes such a text, the result is one extra "Request blocked" notification. It is never a lost notification.
 
@@ -50,10 +67,27 @@ The watcher finds an owner-caused denial by the start of its reason text (`src/d
 | Approval waiting | Approval waiting | Agent "NAME" waits for your decision. Open Apassy to review. |
 | Request blocked | Request blocked | Apassy blocked a request from agent "NAME". |
 | Sync stopped | Sync stopped | "VAULT" has not synced for MINUTES minutes: REASON. Open Settings > Vault > Sync. |
+| Reminder | Approval waiting | Agent "NAME" still waits for your decision. About 1 minute is left. Open Apassy to review. |
+| Questions expired | N questions expired (1 question expired) | No answer came in time. Open Decisions in Apassy. |
+| Vault locked | Apassy is locked | An agent needs the vault. Unlock Apassy. |
 
 NAME is the agent name from the vault, with control characters removed, at most 40 characters. VAULT is the vault name with the same limits. REASON comes from a fixed list ([native-app.md](native-app.md#notification-preview-rule-n2)).
-The notification identifier is `run-<id>`, `activity-<id>`, or `sync-<list ID>`. It has no text from the request.
-The notifier builds this text itself from the event type, NAME, and the reason code of a sync notification. It refuses a request with a `title`, a `body`, or any other field.
+The notification identifier is `run-<id>`, `remote-<key>`, `activity-<id>`, `questions-expired`, `vault-locked`, or `sync-<list ID>`. It has no text from the request.
+The notifier builds this text itself from the event type, NAME, the reason code of a sync notification, and the count N (1 to 999) of "Questions expired". It refuses a request with a `title`, a `body`, or any other field; only `questions_expired` takes `count`, and only `sync_stuck` takes `reason`. "Questions expired" and "Vault locked" send the fixed name "Apassy".
+
+### Time-sensitive notifications
+
+Status on 2026-12-01: not on. A question uses the default interruption level (active) with the default sound, so a Focus can still silence it.
+
+The time-sensitive level needs the entitlement `com.apple.developer.usernotifications.time-sensitive` in the signature of `ApassyNotify.app`. That entitlement needs a provisioning profile, and the notifier has none: `scripts/build-app.sh` signs it with the empty `packaging/Apassy.entitlements`. A restricted entitlement without its profile stops the program (AMFI), so the signing does not change until the profile exists. Owner steps, in the team of the Developer ID certificate:
+
+1. developer.apple.com > Certificates, Identifiers & Profiles > Identifiers > "+" > App IDs > App, platform macOS, bundle ID `com.wydrox.apassy.notify` (explicit). Under Capabilities, select "Time Sensitive Notifications". Register.
+2. Profiles > "+" > Distribution > "Developer ID". Select the App ID `com.wydrox.apassy.notify` and the Developer ID Application certificate. Name it "Apassy Notify Developer ID" and download the `.provisionprofile` file. If the portal does not offer the capability for a Developer ID profile, stop and tell the developer: time-sensitive then needs another way.
+3. Add it as a secret: `base64 -i Apassy_Notify_Developer_ID.provisionprofile | gh secret set MACOS_NOTIFY_PROFILE --repo apassy-org/apassy`.
+
+Then a code change, not done yet: the build embeds the profile as `ApassyNotify.app/Contents/embedded.provisionprofile`, signs the notifier with an entitlements file that has the time-sensitive key, checks both as it checks the keychain profile, and the notifier sets `interruptionLevel = .timeSensitive` for "Approval waiting", the reminder, and "Apassy is locked". The owner then allows time-sensitive notifications for Apassy in System Settings > Notifications > Apassy, and in each Focus.
+
+Until then, the owner can make questions hard to miss in System Settings > Notifications > Apassy: the style "Alerts" (it stays until it is closed), "Play sound for notifications" on, and Apassy allowed in each Focus. The notifier's `Info.plist` asks for the "Alerts" style (`NSUserNotificationAlertStyle`), which macOS uses only when it first sees the bundle: an existing install keeps its style.
 
 ### Inbox storage (N3)
 
@@ -108,6 +142,9 @@ Tests, all with synthetic values:
 | `src/broker/approvals.rs` `approve_refuses_without_a_matching_fresh_proof` | N4, A4 | A proof for another action, an old proof, a changed run, and another run ID are refused. "Approve and remember" uses the same path. |
 | `src/desktop/ui/owner_tests.rs` `allow_once_needs_the_owner_check` | N4, A4 | In Decisions: the question says "A notification is not an approval". "Allow Once" with a wrong passphrase approves nothing. The correct passphrase approves. |
 | `src/desktop/inbox.rs` unit tests | N1, N3 | The classification of log entries, and the notification identifiers. |
+| `src/desktop/question_alerts.rs` unit tests | ALERT-01, FLOW-07, N2 | Each question once per computer, also after a lock and an unlock; one reminder 60 s before the end and none for a late question or an answered one; "N questions expired" at most every 10 minutes, cleared by Decisions; a question of another computer missed only when it runs out; "Apassy is locked" with its throttle; a card with secret canaries gives notification texts with the agent name only. |
+| `tests/notifications.rs` `waiting_approval_notifies_within_five_seconds` (extended), `a_question_of_another_computer_notifies_once_and_opens_that_question`, `a_request_while_the_vault_is_locked_notifies_the_owner` | ALERT-01, FLOW-07, N2, N4 | With the fake notifier: the timeout gives "1 question expired" with the count only, and Decisions removes it; a question of another computer notifies once, its click opens it, and its notification goes when it is answered elsewhere; a request while locked is still refused and gives one "Apassy is locked" with no agent, removed at the unlock. |
+| `src/desktop/ui/decisions_tests.rs` `a_question_of_another_mac_opens_from_its_notification_and_from_the_small_window`, `the_card_names_the_other_places_of_a_question` | ALERT-01, FLOW-20 | A question of another Mac comes forward as the small window does, its notification opens exactly it; "Also on: …". |
 
 Measured time from the event to the `notify` request, three runs of the two N1 tests:
 
