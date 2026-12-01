@@ -417,16 +417,35 @@ impl Process {
         }
     }
 
-    /// macOS can briefly answer `ECHILD` after `PT_KILL`, before it posts the terminal
-    /// wait status. Poll through that gap so a rejected tracee cannot become a zombie.
+    /// Drain the tracee's wait statuses after `PT_KILL`. macOS can briefly answer
+    /// `ECHILD` before it posts the terminal status, and can expose that status once to
+    /// the tracer and once to the parent. The process is reaped only after a terminal
+    /// status has been followed by `ECHILD`.
     fn reap_traced_exit(&mut self) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut terminal = None;
         loop {
-            match self.reap(libc::WNOHANG | libc::WUNTRACED) {
-                Ok(Some(_)) => return Ok(()),
-                Ok(None) => {}
-                Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {}
-                Err(err) => return Err(err),
+            let mut raw = 0;
+            // SAFETY: `raw` is a valid place for the status; `self.pid` is the
+            // tracee created by this process.
+            let result =
+                unsafe { libc::waitpid(self.pid, &mut raw, libc::WNOHANG | libc::WUNTRACED) };
+            if result == self.pid {
+                if !libc::WIFSTOPPED(raw) && !libc::WIFCONTINUED(raw) {
+                    terminal = Some(ExitStatus::from_raw(raw));
+                }
+            } else if result == -1 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ECHILD) {
+                    if let Some(status) = terminal {
+                        self.status = Some(status);
+                        self.suspended = false;
+                        self.watch = None;
+                        return Ok(());
+                    }
+                } else if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
