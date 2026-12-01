@@ -213,7 +213,7 @@ fn add_server(socket: &Path) -> std::thread::JoinHandle<serde_json::Value> {
         let request: serde_json::Value = serde_json::from_str(&line).unwrap();
         let rows = [
             (2, "Anthropic API key", "ANTHROPIC_API_KEY", "production"),
-            (3, "Dev Api Token", "DEV_API_TOKEN", "development"),
+            (3, "Dev API Token", "DEV_API_TOKEN", "development"),
         ];
         let items = rows
             .iter()
@@ -282,7 +282,7 @@ fn add_reads_the_paste_from_stdin_and_prints_one_line_for_each_credential() {
             assert_eq!(
                 stdout,
                 "Anthropic API key · ANTHROPIC_API_KEY · production\n\
-                 Dev Api Token · DEV_API_TOKEN · development\n"
+                 Dev API Token · DEV_API_TOKEN · development\n"
             );
         }
     }

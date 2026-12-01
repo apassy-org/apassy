@@ -936,11 +936,23 @@ fn valid_env_name(name: &str) -> Option<String> {
     checked_env_name(name).ok().map(str::to_owned)
 }
 
+/// Short forms that a title keeps in capitals: "SMTP Password", not "Smtp Password".
+const SHORT_FORMS: &[&str] = &[
+    "API", "AWS", "CI", "DNS", "FTP", "GCP", "HTTP", "HTTPS", "ID", "IMAP", "JWT", "KMS", "OTP",
+    "S3", "SFTP", "SMTP", "SQL", "SSH", "SSL", "TLS", "URI", "URL", "VPN",
+];
+
 /// "Database Password" from `DATABASE_PASSWORD`, `database-password`, or `database password`.
 fn title_case(text: &str) -> String {
     text.split(|c: char| c == '_' || c == '-' || c.is_whitespace())
         .filter(|word| !word.is_empty())
         .map(|word| {
+            if let Some(short) = SHORT_FORMS
+                .iter()
+                .find(|short| short.eq_ignore_ascii_case(word))
+            {
+                return (*short).to_owned();
+            }
             let mut chars = word.chars();
             chars.next().map_or_else(String::new, |first| {
                 first
@@ -1007,7 +1019,11 @@ mod tests {
     #[test]
     fn title_case_and_clip() {
         assert_eq!(title_case("DATABASE_PASSWORD"), "Database Password");
-        assert_eq!(title_case("api-key"), "Api Key");
+        assert_eq!(title_case("api-key"), "API Key");
+        assert_eq!(title_case("ACME_API_TOKEN"), "Acme API Token");
+        assert_eq!(title_case("SMTP_PASSWORD"), "SMTP Password");
+        assert_eq!(title_case("client_id"), "Client ID");
+        assert_eq!(title_case("RAPID_KEY"), "Rapid Key");
         assert_eq!(title_case("__X__"), "X");
         assert_eq!(clip_title("a\u{7}b".to_owned()), "ab");
         assert_eq!(clip_title("  ".to_owned()), FALLBACK_TITLE);

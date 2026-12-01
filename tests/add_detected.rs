@@ -104,7 +104,7 @@ fn a_dotenv_file_with_four_lines_is_four_items() {
     let titles: Vec<&str> = added.iter().map(|item| item.title.as_str()).collect();
     assert_eq!(
         titles,
-        ["GitHub token", "Database Password", "Dev Api Token", "Path"]
+        ["GitHub token", "Database Password", "Dev API Token", "Path"]
     );
     assert_eq!(vault.search("").unwrap().len(), 4);
     let variables: Vec<Option<String>> = added

@@ -213,6 +213,52 @@ fn logins_group_by_host_and_username_across_url_forms() {
     assert_no_value(&groups);
 }
 
+/// Two logins with the same title and username, one without a website: an import left
+/// a copy without its site. Two sites with one title stay apart without such a copy.
+#[test]
+fn logins_group_by_title_and_username_when_one_has_no_host() {
+    let dir = TempDir::new().unwrap();
+    let mut vault = vault(&dir, "names.db");
+    let a = add(
+        &mut vault,
+        login(
+            "Netflix",
+            "family@example.com",
+            "SYNTH-DUP-n1",
+            &["netflix.com"],
+        ),
+    );
+    let b = add(
+        &mut vault,
+        login(" netflix ", "Family@example.com", "SYNTH-DUP-n2", &[]),
+    );
+    // Another username, and one title on two sites.
+    add(
+        &mut vault,
+        login("Netflix", "kids@example.com", "SYNTH-DUP-n3", &[]),
+    );
+    add(
+        &mut vault,
+        login(
+            "Mail",
+            "me@example.com",
+            "SYNTH-DUP-m1",
+            &["mail.one.example"],
+        ),
+    );
+    add(
+        &mut vault,
+        login(
+            "Mail",
+            "me@example.com",
+            "SYNTH-DUP-m2",
+            &["mail.two.example"],
+        ),
+    );
+    assert_eq!(ids(&vault), [vec![a, b]]);
+    assert_no_value(&vault.duplicate_groups().unwrap());
+}
+
 #[test]
 fn logins_never_group_by_a_shared_password_or_without_a_username() {
     let dir = TempDir::new().unwrap();
