@@ -197,6 +197,14 @@ impl DesktopApp {
         self.reset_vault_state(ctx);
     }
 
+    /// Lock the open vault when it is unlocked, before another vault opens in its place:
+    /// "Open a Synced Vault…" keeps it open and unlocked until then.
+    pub(crate) fn leave_unlocked_vault(&mut self, ctx: Option<&egui::Context>) {
+        if self.owner_ui.session.has_file() && !self.owner_ui.session.is_locked() {
+            self.leave_vault(ctx);
+        }
+    }
+
     /// Leave the open vault for the Create or the Open screen. "Back" there shows the
     /// unlock screen of the vault that the owner left.
     pub(crate) fn leave_vault_for(&mut self, step: Step, ctx: Option<&egui::Context>) {

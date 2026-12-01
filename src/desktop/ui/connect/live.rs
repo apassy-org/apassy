@@ -66,6 +66,13 @@ fn slot<T>() -> Slot<T> {
 /// The account is asked again this long after the last answer, so the plan state and
 /// the device list of the sync stay fresh while Settings is closed.
 pub(crate) const REFRESH_EVERY: Duration = Duration::from_secs(30 * 60);
+/// While Settings › Connect shows, and for [`WATCH_FOR`] after an invite or a join of a
+/// family or team, the account is asked this often: a join request and its confirmation
+/// show within seconds (FLOW-23). Otherwise [`REFRESH_EVERY`].
+pub(crate) const WATCH_EVERY: Duration = Duration::from_secs(15);
+/// How long an invite of this account, or a join of this account that waits for the
+/// organizer, keeps [`WATCH_EVERY`] while Settings › Connect is closed.
+pub(crate) const WATCH_FOR: Duration = Duration::from_secs(30 * 60);
 /// A refresh that could not reach Connect is tried again after this long.
 pub(crate) const RETRY_UNREACHABLE: Duration = Duration::from_secs(60);
 /// A sync of a vault store that was refused asks for the account again after at least
@@ -260,6 +267,9 @@ pub(crate) struct Live {
     resume_tried: bool,
     /// When the account was last asked; `None`: ask at the next frame.
     refreshed_at: Option<Instant>,
+    /// Until when an invite or a join of the family or team is watched ([`WATCH_EVERY`]).
+    /// A watch that ended stays here, so a join that still waits does not start it again.
+    watch_until: Option<Instant>,
     /// The last refresh could not reach Connect, and when.
     unreachable: Option<(ConnectError, Instant)>,
     /// The start screen showed the Connect path at the last frame ([`start_path`]).
@@ -343,6 +353,7 @@ impl Live {
         self.link = slot();
         self.pending.clear();
         self.refreshed_at = None;
+        self.watch_until = None;
         self.unreachable = None;
         self.error = None;
         self.signers = None;
@@ -1251,9 +1262,12 @@ pub(crate) fn start_account(app: &DesktopApp) -> StartAccount {
     }
 }
 
-/// Ask Connect for the account after the session opened, every [`REFRESH_EVERY`], and
-/// after [`RETRY_UNREACHABLE`] when it could not be reached.
+/// Ask Connect for the account after the session opened, every [`REFRESH_EVERY`] (every
+/// [`WATCH_EVERY`] while [`watching`]), and after [`RETRY_UNREACHABLE`] when it could not
+/// be reached.
 fn keep_fresh(app: &mut DesktopApp, ctx: &egui::Context) {
+    let watch = watching(app);
+    let every = if watch { WATCH_EVERY } else { REFRESH_EVERY };
     let live = &app.ui.connect.live;
     if !live.session.is_open() || live.busy() {
         return;
@@ -1261,10 +1275,45 @@ fn keep_fresh(app: &mut DesktopApp, ctx: &egui::Context) {
     let due = match (&live.unreachable, live.refreshed_at) {
         (Some((_, at)), _) => at.elapsed() >= RETRY_UNREACHABLE,
         (None, None) => true,
-        (None, Some(at)) => at.elapsed() >= REFRESH_EVERY,
+        (None, Some(at)) => at.elapsed() >= every,
     };
     if due {
         refresh(app, ctx);
+    } else if watch
+        && live.unreachable.is_none()
+        && let Some(at) = live.refreshed_at
+    {
+        // An idle window draws no frame by itself: wake it for the next read.
+        ctx.request_repaint_after(WATCH_EVERY.saturating_sub(at.elapsed()));
+    }
+}
+
+/// Whether join requests are watched now ([`WATCH_EVERY`]): Settings › Connect shows, or
+/// an invite or a join of this account is younger than [`WATCH_FOR`].
+fn watching(app: &DesktopApp) -> bool {
+    use super::super::settings_view::SettingsSection;
+    let page = app.place == crate::desktop::Place::Settings
+        && app.ui.settings_section == SettingsSection::Connect;
+    page || app
+        .ui
+        .connect
+        .live
+        .watch_until
+        .is_some_and(|until| Instant::now() < until)
+}
+
+/// Tests: the last read of the account was `ago`.
+#[cfg(test)]
+pub(crate) fn refreshed_ago_for_test(app: &mut DesktopApp, ago: Duration) {
+    app.ui.connect.live.refreshed_at = Instant::now().checked_sub(ago);
+}
+
+/// The join requests that wait for this account to confirm them: the pending members of
+/// the family or team that it manages. Settings shows their count (FLOW-23).
+pub(crate) fn join_requests(app: &DesktopApp) -> usize {
+    match view(app).shown {
+        Shown::Account(account) => account.join_requests(),
+        _ => 0,
     }
 }
 
@@ -1474,6 +1523,15 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, outcome: Outcome) {
             if let Some(listed) = live.session.signers_after(&mut live.signers_seen) {
                 live.signers = Some(listed);
             }
+            // This account waits for the organizer: watch for the confirmation, once.
+            let waits = snapshot
+                .view
+                .group
+                .as_ref()
+                .is_some_and(|group| group.state == "pending");
+            if waits && live.watch_until.is_none() {
+                live.watch_until = Some(Instant::now() + WATCH_FOR);
+            }
             live.snapshot = Some(snapshot);
             live.unreachable = None;
             if let Some(plans) = plans {
@@ -1597,11 +1655,13 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, outcome: Outcome) {
             }
         }
         Outcome::Invited(Ok((url, expires_at))) => {
+            live.watch_until = Some(Instant::now() + WATCH_FOR);
             if let Some(Sheet::Invite { link, .. }) = &mut app.ui.connect.sheet {
                 *link = Some((url, expires_at));
             }
         }
         Outcome::JoinedGroup(Ok(owner_name)) => {
+            live.watch_until = Some(Instant::now() + WATCH_FOR);
             app.ui.connect.sheet = Some(Sheet::JoinSent { owner_name });
             refresh(app, ctx);
         }

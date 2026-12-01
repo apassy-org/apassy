@@ -3499,13 +3499,17 @@ pub(super) fn draw_delete_alert(app: &mut DesktopApp, ctx: &egui::Context) {
         app.pending_delete = false;
     }
     if delete {
+        // A delete for good asks who it is, as "Show" does (FLOW-19).
         let revision = app.owner_ui.edit_revision;
-        let result = app.owner_ui.session.delete(id, revision);
         app.pending_delete = false;
-        if app.apply(result, "The credential is deleted.").is_some() {
-            app.selected_item_id = None;
-            app.show_credentials();
-        }
+        app.ask_owner(
+            OwnerRequest::DeleteItem {
+                item_id: id,
+                revision,
+                name,
+            },
+            Some(ctx),
+        );
     }
 }
 

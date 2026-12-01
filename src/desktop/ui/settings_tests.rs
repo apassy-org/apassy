@@ -983,7 +983,9 @@ fn devices_relay_group_restores_the_relay_and_the_other_macs() {
         // One add button and one blue button, as before.
         assert_eq!(text.matches(ADD_DEVICE).count(), 1, "{text}");
     }
-    for words in ["End-to-end encrypted.", "Off.", "No account needed."] {
+    // FLOW-05: no line promises that the hosted relay needs no account.
+    assert!(!devices::RELAY_QUESTIONS_NEW_TEAM.contains("account"));
+    for words in ["End-to-end encrypted.", "Off.", "on any network."] {
         assert!(
             [
                 devices::RELAY_QUESTIONS_ON,

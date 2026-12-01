@@ -513,6 +513,98 @@ fn open_a_synced_vault_adds_it_with_sync_on() {
     assert!(b.sync_unlisted().is_empty(), "the vault is in the list now");
 }
 
+/// FLOW-15: "Open a Synced Vault…" of Settings is a sheet over Settings. The open vault
+/// stays open and unlocked; Escape returns to it, and only the vault that opens in its
+/// place locks it.
+#[test]
+fn open_a_synced_vault_from_settings_keeps_the_open_vault_until_another_opens() {
+    let folders = folders();
+    let mut a = folders.mac("mac-a");
+    create(&mut a, "Team", PASS, Some(&folders.dropbox));
+    add_item(&mut a, "Shared", "SYNTH-shared");
+    lock(&mut a);
+
+    let mut b = folders.mac("mac-b");
+    create(&mut b, "Personal", OTHER_PASS, None);
+    let personal = current_id(&b);
+    super::open_settings(&mut b, super::SettingsSection::Vault);
+    let text = frames(&mut b);
+    assert!(text.contains("Open a Synced Vault…"), "{text}");
+
+    b.open_synced_sheet(None);
+    let ctx = egui::Context::default();
+    let text = frames_in(&ctx, &mut b, Vec::new());
+    assert!(!b.owner_ui.session.is_locked(), "the look locks nothing");
+    assert_eq!(b.place, crate::desktop::Place::Settings);
+    assert!(
+        matches!(
+            &b.ui.sheet,
+            Some(Sheet::Vault(VaultSheet::Sync(SyncSheet::OpenSynced { id }))) if *id == personal
+        ),
+        "{:?}",
+        b.ui.sheet
+    );
+    assert!(
+        text.contains(concat!("Use a vault from another ", crate::computer!())),
+        "{text}"
+    );
+    assert!(text.contains("Team"), "the Dropbox file is listed: {text}");
+    assert!(text.contains("Cancel"), "{text}");
+
+    // Escape: back to Settings of the open, unlocked vault.
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frames_in(&ctx, &mut b, vec![escape]);
+    assert_eq!(b.ui.sheet, None);
+    assert!(!b.owner_ui.session.is_locked());
+    assert_eq!(b.place, crate::desktop::Place::Settings);
+    assert_eq!(current_id(&b), personal);
+
+    // "Apassy Connect" needs the start screen: the sheet says first what closes.
+    b.open_synced_sheet(None);
+    b.sync.relay.source = super::sync::OpenSource::Connect;
+    let text = frames_in(&ctx, &mut b, Vec::new());
+    assert!(text.contains("This closes “Personal”."), "{text}");
+    assert!(!b.owner_ui.session.is_locked());
+
+    // A wrong passphrase keeps the open vault.
+    b.open_synced_sheet(None);
+    let file = folders.dropbox.join("Team.apassy");
+    b.vault_list.name_input = "Team".to_owned();
+    b.owner_ui.passphrase.push_str(OTHER_PASS);
+    b.sync_open_vault(&file, None);
+    assert!(!b.owner_ui.session.is_locked(), "{}", b.status_text);
+    assert_eq!(current_id(&b), personal);
+
+    // The other vault opens in its place.
+    b.vault_list.name_input = "Team".to_owned();
+    b.owner_ui.passphrase.push_str(PASS);
+    b.sync_open_vault(&file, None);
+    assert!(!b.owner_ui.session.is_locked(), "{}", b.status_text);
+    assert_ne!(current_id(&b), personal);
+    assert_eq!(names(&b), vec!["Shared"]);
+    assert_eq!(b.ui.sheet, None);
+}
+
+/// FLOW-21: with no synced file found, the path field shows under the message.
+#[test]
+fn no_synced_file_found_shows_the_path_field_at_once() {
+    let folders = folders();
+    fs::create_dir_all(&folders.icloud).expect("icloud folder");
+    fs::create_dir_all(&folders.dropbox).expect("dropbox folder");
+    let mut b = folders.mac("mac-b");
+    super::sync::begin_open(&mut b);
+    let text = frames(&mut b);
+    assert!(text.contains("No vault files were found."), "{text}");
+    assert!(text.contains("Full path"), "{text}");
+    assert!(!text.contains("Details"), "{text}");
+}
+
 #[test]
 fn a_rebuilt_list_links_sync_again() {
     let folders = folders();
@@ -1926,6 +2018,80 @@ fn join_b(folders: &Folders, a: &mut DesktopApp, id: &str) -> (DesktopApp, Strin
     a.ui.sheet = None;
     let id_b = current_id(&b);
     (b, id_b)
+}
+
+/// FLOW-15: a link from another computer, pasted in "Open a Synced Vault…" of an open,
+/// unlocked vault, keeps that vault open until the joined copy opens in its place.
+#[test]
+fn a_relay_join_over_settings_locks_the_open_vault_only_when_the_copy_opens() {
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, id) = relay_mac_a(&folders, &relay);
+    let link = new_link(&mut a, &id);
+    let mut b = folders.mac("mac-b");
+    create(&mut b, "Work", OTHER_PASS, None);
+    let work = current_id(&b);
+    b.open_synced_sheet(None);
+    b.sync.relay.source = super::sync::OpenSource::Relay;
+    let _ = send_link(&mut b, &link);
+    confirm_waiting_mac(&mut a);
+    b.relay_join_poll_now_for_test();
+    assert!(!b.owner_ui.session.is_locked(), "the join locks nothing");
+    assert_eq!(current_id(&b), work);
+    b.owner_ui.passphrase.push_str(PASS);
+    b.relay_open_vault(None);
+    b.relay_settle_for_test();
+    assert!(!b.owner_ui.session.is_locked(), "{}", b.status_text);
+    assert_ne!(current_id(&b), work);
+    assert_eq!(names(&b), vec!["Alpha"]);
+    assert_eq!(b.ui.sheet, None);
+}
+
+/// FLOW-06: "Join" and "Open…" of a shared vault in Settings › Connect show the download
+/// in a sheet over Settings, with its result; the open vault stays open.
+#[test]
+fn opening_a_shared_vault_shows_its_progress_over_settings() {
+    let folders = folders();
+    let mut app = folders.mac("mac-a");
+    create(&mut app, "Personal", PASS, None);
+    super::open_settings(&mut app, super::SettingsSection::Connect);
+    let store = crate::connect::VaultStoreView {
+        team_id: "t_familyaaaa".to_owned(),
+        vault_id: "0f3c2a10-5b7e-4d9a-8c21-6f0e4b1d9a77".to_owned(),
+        name: "Family".to_owned(),
+        account_id: String::new(),
+        created_at: 1_790_000_000,
+        shared: true,
+        devices: Vec::new(),
+        void: Vec::new(),
+    };
+    // No account on this computer: the sheet shows why nothing downloads.
+    app.open_store_in_sheet(store, None);
+    let ctx = egui::Context::default();
+    let text = frames_in(&ctx, &mut app, Vec::new());
+    assert!(
+        matches!(
+            &app.ui.sheet,
+            Some(Sheet::Vault(VaultSheet::Sync(SyncSheet::OpenStore { .. })))
+        ),
+        "{:?}",
+        app.ui.sheet
+    );
+    assert!(text.contains("Open Shared Vault"), "{text}");
+    assert!(text.contains(super::sync::relay::CONNECT_SIGN_IN), "{text}");
+    assert!(text.contains("Close"), "{text}");
+    assert!(!app.owner_ui.session.is_locked());
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frames_in(&ctx, &mut app, vec![escape]);
+    assert_eq!(app.ui.sheet, None);
+    assert!(!app.owner_ui.session.is_locked());
+    assert_eq!(app.place, crate::desktop::Place::Settings);
 }
 
 #[test]
@@ -4095,9 +4261,8 @@ fn add_questions_membership(app: &mut DesktopApp, url: &str) {
 }
 
 #[test]
-fn the_free_connect_notice_names_the_ending_release_and_both_choices() {
+fn the_free_connect_notice_says_connect_and_the_free_choice() {
     use super::sync::questions::free_approvals_notice;
-    use crate::relay::membership::FREE_RELAY_PATHS_END_VERSION;
 
     // The hosted relay, as the owner may type it.
     for url in [
@@ -4106,10 +4271,9 @@ fn the_free_connect_notice_names_the_ending_release_and_both_choices() {
         " https://apassy-relay.wyderka.cc:443 ",
     ] {
         let notice = free_approvals_notice(url).unwrap_or_else(|| panic!("{url}"));
-        assert!(
-            notice.contains(&format!("end with Apassy {FREE_RELAY_PATHS_END_VERSION}.")),
-            "{notice}"
-        );
+        // FLOW-05: 0.5.21 is past the end of the free paths; no release is promised.
+        assert!(!notice.contains("0.5."), "{notice}");
+        assert!(!notice.contains("No account"), "{notice}");
         assert!(notice.contains("apassy-relay.wyderka.cc"), "{notice}");
         // Both choices: Tailscale with this Mac as the node (free), or Connect (paid).
         assert!(notice.contains("free over Tailscale"), "{notice}");
@@ -4143,25 +4307,81 @@ fn the_free_connect_notice_names_the_ending_release_and_both_choices() {
     assert_eq!(app.questions_free_notice(), None, "no questions team");
     add_questions_membership(&mut app, crate::sync::DEFAULT_RELAY_URL);
     let notice = app.questions_free_notice().expect("hosted questions team");
-    assert!(notice.contains(FREE_RELAY_PATHS_END_VERSION), "{notice}");
+    assert!(notice.contains("need Apassy Connect (paid)"), "{notice}");
     let mut other = folders.mac("mac-b");
     create(&mut other, "Work", PASS, None);
     add_questions_membership(&mut other, "https://relay.example.test");
     assert_eq!(other.questions_free_notice(), None, "own relay");
 }
 
+/// FLOW-05: the two sheets of the hosted relay promise no free relay and name no release
+/// that is past: "Get approvals on your iPhone" and "Apassy relay" of Sync.
+#[test]
+fn the_hosted_relay_sheets_promise_no_free_relay() {
+    let folders = folders();
+    let mut app = folders.mac("mac-a");
+    create(&mut app, "Personal", PASS, None);
+    let id = current_id(&app);
+    super::open_settings(&mut app, super::SettingsSection::Devices);
+    app.sync_open_sheet(SyncSheet::QuestionsTeam { id: id.clone() }, None);
+    app.sync.relay.url_input = crate::sync::DEFAULT_RELAY_URL.to_owned();
+    let text = frames(&mut app);
+    assert!(text.contains("Get approvals on your iPhone"), "{text}");
+    assert!(text.contains("need Apassy Connect (paid)"), "{text}");
+    super::open_settings(&mut app, super::SettingsSection::Vault);
+    app.sync_open_sheet(SyncSheet::RelaySetup { id }, None);
+    app.sync.relay.url_input = crate::sync::DEFAULT_RELAY_URL.to_owned();
+    let relay_text = frames(&mut app);
+    assert!(
+        relay_text.contains("part of Apassy Connect"),
+        "{relay_text}"
+    );
+    for text in [&text, &relay_text] {
+        for banned in [
+            "No account",
+            "subscription",
+            "free until",
+            "end with Apassy",
+            crate::relay::membership::FREE_RELAY_PATHS_END_VERSION,
+        ] {
+            assert!(!text.contains(banned), "{banned}: {text}");
+        }
+    }
+}
+
+/// FLOW-25: an unreachable relay is said once, in the sheet that asked, in words that
+/// fit it; the window message says it only when the sheet is closed.
+#[test]
+fn an_unreachable_relay_is_said_once() {
+    let folders = folders();
+    let mut app = folders.mac("mac-a");
+    create(&mut app, "Personal", PASS, None);
+    let id = current_id(&app);
+    let offline = crate::relay::connect::ConnectError::Offline.to_string();
+    assert_eq!(
+        offline,
+        "The relay could not be reached. Check your internet connection and try again."
+    );
+    super::open_settings(&mut app, super::SettingsSection::Devices);
+    app.sync_open_sheet(SyncSheet::QuestionsTeam { id }, None);
+    let before = app.status_text.clone();
+    app.questions_failed(offline.clone());
+    assert_eq!(app.status_text, before, "no second report");
+    let text = frames(&mut app);
+    assert_eq!(text.matches(offline.as_str()).count(), 1, "{text}");
+    app.ui.sheet = None;
+    app.questions_failed(offline.clone());
+    assert_eq!(app.status_text, offline);
+}
+
 #[test]
 fn the_relay_sync_notice_shows_only_for_the_hosted_relay() {
     use super::sync::relay::relay_sync_notice;
-    use crate::relay::membership::FREE_RELAY_PATHS_END_VERSION;
 
     let notice = relay_sync_notice(crate::sync::DEFAULT_RELAY_URL).expect("hosted relay");
-    assert!(
-        notice.contains(&format!(
-            "free until Apassy {FREE_RELAY_PATHS_END_VERSION}."
-        )),
-        "{notice}"
-    );
+    // FLOW-05: no promise of a free hosted relay, and no release that is past.
+    assert!(!notice.contains("free until"), "{notice}");
+    assert!(!notice.contains("0.5."), "{notice}");
     assert!(notice.contains("part of Apassy Connect"), "{notice}");
     assert!(
         notice.contains(concat!(
@@ -4191,8 +4411,8 @@ fn the_relay_sync_notice_shows_only_for_the_hosted_relay() {
     super::open_settings(&mut a, super::SettingsSection::Vault);
     let text = settled_frames(&mut a);
     assert!(text.contains("Apassy relay"), "{text}");
-    assert!(!text.contains("free until Apassy"), "{text}");
-    assert!(!text.contains("apassy-relay.wyderka.cc is free"), "{text}");
+    assert!(!text.contains("part of Apassy Connect"), "{text}");
+    assert!(!text.contains("free until"), "{text}");
 }
 
 #[test]
@@ -4213,7 +4433,6 @@ fn the_iphone_notice_names_the_same_release() {
 #[test]
 fn the_new_relay_copy_step_has_no_code_field_for_the_hosted_relay() {
     use super::sync::relay::{codeless_copy_words, needs_team_code};
-    use crate::relay::membership::FREE_RELAY_PATHS_END_VERSION;
 
     // The hosted relay, typed or left empty: no team code, unless the owner chose
     // "Relay with a team code".
@@ -4231,11 +4450,13 @@ fn the_new_relay_copy_step_has_no_code_field_for_the_hosted_relay() {
     }
     let words = codeless_copy_words();
     assert!(words.contains("No team code needed."), "{words}");
+    // FLOW-05: no promise of a free hosted relay, and no release that is past.
+    assert!(!words.contains("free until"), "{words}");
+    assert!(!words.contains("0.5."), "{words}");
     assert!(
-        words.contains("Relay sync is free until Apassy Connect starts"),
+        words.contains("relay sync is part of Apassy Connect"),
         "{words}"
     );
-    assert!(words.contains(FREE_RELAY_PATHS_END_VERSION), "{words}");
     assert!(
         words.contains(concat!(
             crate::computer!(),

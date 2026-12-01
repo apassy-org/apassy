@@ -1020,6 +1020,28 @@ impl OwnerSession {
         Ok(())
     }
 
+    /// Delete the item `id` at `expected_revision` after the owner check for
+    /// [`OwnerAction::DeleteItem`] of this item and revision (FLOW-19). The proof is used
+    /// up, also on a failure.
+    pub fn delete_checked(
+        &mut self,
+        id: u64,
+        expected_revision: u64,
+        proof: OwnerProof,
+    ) -> ModelResult<()> {
+        self.unlocked_for(
+            proof,
+            &OwnerAction::DeleteItem {
+                item_id: id,
+                revision: expected_revision,
+            },
+        )?
+        .delete(id, expected_revision)
+        .map_err(map_err)?;
+        self.forget_item_reveals(id);
+        Ok(())
+    }
+
     /// Show the secret values of an item for [`REVEAL_TIME`]. Needs a fresh owner
     /// check for [`OwnerAction::Reveal`] of this item (goal item A4).
     pub fn reveal(&mut self, id: u64, proof: OwnerProof) -> ModelResult<OwnerDetails> {
