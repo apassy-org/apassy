@@ -80,11 +80,10 @@ use crate::desktop::owner_check::{OwnerRequest, Task, TaskPoll};
 use crate::node::{MoveDone, MoveStart};
 use crate::questions::{QuestionsClient, TeamDevice};
 use crate::relay::membership::{
-    PathEnded, QuestionsAvailability, adopt_questions_team,
-    disable_questions, enable_questions, finish_move_to_connect, join_questions_team,
-    leave_hosted_team, new_questions_team, on_hosted_relay, questions_availability,
-    questions_membership, questions_only, retiring_questions_membership, this_device,
-    undo_move_to_connect,
+    PathEnded, QuestionsAvailability, adopt_questions_team, disable_questions, enable_questions,
+    finish_move_to_connect, join_questions_team, leave_hosted_team, new_questions_team,
+    on_hosted_relay, questions_availability, questions_membership, questions_only,
+    retiring_questions_membership, this_device, undo_move_to_connect,
 };
 use crate::sync::{
     DEFAULT_RELAY_URL, DeviceKey, JoinedDevice, PendingJoin, RelayRefusal, RelayUrl, SyncError,
@@ -139,9 +138,9 @@ impl DesktopApp {
     pub(crate) fn questions_failed(&mut self, text: String) {
         let in_sheet = matches!(
             &self.ui.sheet,
-            Some(super::super::Sheet::Vault(super::super::vaults::VaultSheet::Sync(
-                SyncSheet::QuestionsTeam { .. }
-            )))
+            Some(super::super::Sheet::Vault(
+                super::super::vaults::VaultSheet::Sync(SyncSheet::QuestionsTeam { .. })
+            ))
         );
         self.sync.relay.questions.error = Some(text.clone());
         if !in_sheet {

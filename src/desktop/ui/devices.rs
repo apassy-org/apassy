@@ -144,8 +144,7 @@ pub(crate) const RELAY_QUESTIONS_ON: &str =
     "End-to-end encrypted. The relay sees no command or credential.";
 pub(crate) const RELAY_QUESTIONS_OFF: &str =
     "Off. Answer on your other devices away from this network.";
-pub(crate) const RELAY_QUESTIONS_NEW_TEAM: &str =
-    "Approve on your iPhone on any network.";
+pub(crate) const RELAY_QUESTIONS_NEW_TEAM: &str = "Approve on your iPhone on any network.";
 pub(crate) const RELAY_QUESTIONS_JOIN: &str =
     "Off. Turning it on joins this vault's questions team.";
 pub(crate) const RELAY_QUESTIONS_REMOVED: &str = concat!(

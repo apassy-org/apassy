@@ -2078,10 +2078,7 @@ fn opening_a_shared_vault_shows_its_progress_over_settings() {
         app.ui.sheet
     );
     assert!(text.contains("Open Shared Vault"), "{text}");
-    assert!(
-        text.contains(super::sync::relay::CONNECT_SIGN_IN),
-        "{text}"
-    );
+    assert!(text.contains(super::sync::relay::CONNECT_SIGN_IN), "{text}");
     assert!(text.contains("Close"), "{text}");
     assert!(!app.owner_ui.session.is_locked());
     let escape = egui::Event::Key {
@@ -4335,7 +4332,10 @@ fn the_hosted_relay_sheets_promise_no_free_relay() {
     app.sync_open_sheet(SyncSheet::RelaySetup { id }, None);
     app.sync.relay.url_input = crate::sync::DEFAULT_RELAY_URL.to_owned();
     let relay_text = frames(&mut app);
-    assert!(relay_text.contains("part of Apassy Connect"), "{relay_text}");
+    assert!(
+        relay_text.contains("part of Apassy Connect"),
+        "{relay_text}"
+    );
     for text in [&text, &relay_text] {
         for banned in [
             "No account",
@@ -4453,7 +4453,10 @@ fn the_new_relay_copy_step_has_no_code_field_for_the_hosted_relay() {
     // FLOW-05: no promise of a free hosted relay, and no release that is past.
     assert!(!words.contains("free until"), "{words}");
     assert!(!words.contains("0.5."), "{words}");
-    assert!(words.contains("relay sync is part of Apassy Connect"), "{words}");
+    assert!(
+        words.contains("relay sync is part of Apassy Connect"),
+        "{words}"
+    );
     assert!(
         words.contains(concat!(
             crate::computer!(),

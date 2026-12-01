@@ -1019,7 +1019,9 @@ fn a_join_request_reaches_the_organizer_within_seconds() {
     assert_eq!(reads(&connect), asked, "no fast polling");
     // Settings › Connect shows: it reads the account again.
     super::open_settings(&mut app, super::SettingsSection::Connect);
-    until(&ctx, &mut app, "a read for the page", |_| reads(&connect) > asked);
+    until(&ctx, &mut app, "a read for the page", |_| {
+        reads(&connect) > asked
+    });
     settle(&ctx, &mut app);
 
     act(&ctx, &mut app, Action::Invite);

@@ -2353,7 +2353,12 @@ fn paint_lead(ui: &Ui, center: Pos2, lead: &Lead, side: f32) {
 /// A small count at the top right of a button `rect`, as on the gear of the sidebar.
 pub(crate) fn corner_badge(ui: &Ui, rect: Rect, badge: Badge) {
     if badge.count > 0 {
-        paint_badge(ui, Pos2::new(rect.right() + 4.0, rect.top() + 3.0), badge, true);
+        paint_badge(
+            ui,
+            Pos2::new(rect.right() + 4.0, rect.top() + 3.0),
+            badge,
+            true,
+        );
     }
 }
 
