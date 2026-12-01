@@ -388,8 +388,26 @@ fn paste_field(ui: &mut egui::Ui, value: &mut String, detected: &[Detected]) {
         if pasting && response.changed() {
             response.surrender_focus();
         }
-        // The owner pastes at once, also after a click on "+".
+        // A paste while a button of the sheet has the focus goes into the empty field:
+        // no other field of the sheet takes text then.
+        let top = ui.ctx().memory(|memory| memory.top_modal_layer()) == Some(ui.layer_id());
+        if pasting && !response.changed() && value.is_empty() && top {
+            ui.input(|input| {
+                for event in &input.events {
+                    if let egui::Event::Paste(text) = event {
+                        let room =
+                            (SECRET_VALUE_CAPACITY / 4).saturating_sub(value.chars().count());
+                        value.extend(text.chars().take(room));
+                    }
+                }
+            });
+        }
+        // The owner pastes at once, also after a click on "+" and after ⌘N: the field,
+        // not "Add Login…", takes the focus that the sheet gives its first control.
         kit::claim_first_field(&response);
+        if kit::sheet_takes_focus(ui.ctx()) {
+            response.request_focus();
+        }
         return;
     }
     let (rect, response) =
