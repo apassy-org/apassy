@@ -1191,15 +1191,33 @@ fn painted(shapes: &[egui::epaint::ClippedShape]) -> Vec<Painted> {
     out
 }
 
-/// The question window in `shapes`: a fill of the window color with the size of the
-/// window comes before the question, and each text of the question that shows stays
-/// inside the margin of the window. Returns the texts of the window.
-fn assert_question_window(shapes: &[egui::epaint::ClippedShape], at: &str) -> String {
+/// The question window in `shapes`: a fill of the window color comes before the
+/// countdown and holds it, and each text of the question that shows stays inside the
+/// margin of that fill. `native`: the fill has the size of the window. The tour draws the
+/// window inside an egui window of the main one, which sizes the frame to its content,
+/// so there the fill is at most as wide as the window. Returns the texts of the window.
+fn assert_question_window(shapes: &[egui::epaint::ClippedShape], at: &str, native: bool) -> String {
     let painted = painted(shapes);
     let color = super::kit::palette().window;
-    let fill = painted.iter().position(|shape| {
+    let countdown = painted
+        .iter()
+        .position(|shape| matches!(shape, Painted::Text { text, .. } if text.ends_with(" left")));
+    let Some(countdown) = countdown else {
+        panic!("{at}: no countdown");
+    };
+    let Painted::Text { rect: timer, .. } = &painted[countdown] else {
+        unreachable!()
+    };
+    let timer = timer.center();
+    let fill = painted[..countdown].iter().rposition(|shape| {
         matches!(shape, Painted::Fill(rect, fill)
-            if *fill == color && (rect.size() - QUESTION_WINDOW).length() < 1.0)
+        if *fill == color
+            && rect.contains(timer)
+            && if native {
+                (rect.size() - QUESTION_WINDOW).length() < 1.0
+            } else {
+                rect.width() <= QUESTION_WINDOW.x + 1.0
+            })
     });
     let Some(fill) = fill else {
         panic!("{at}: no fill of the window color under the question window");
@@ -1291,7 +1309,7 @@ fn the_question_window_paints_its_background_and_keeps_a_margin() {
         .last()
         .cloned()
         .expect("the window was shown");
-    let texts = assert_question_window(&native, "native window");
+    let texts = assert_question_window(&native, "native window", true);
     assert!(texts.contains("1 of 2"), "{texts}");
 
     // The screenshot tour: the same window inside the main one.
@@ -1303,7 +1321,7 @@ fn the_question_window_paints_its_background_and_keeps_a_margin() {
         embedded = std::mem::take(&mut output.shapes);
         output.drop_without_applying_deltas();
     }
-    assert_question_window(&embedded, "tour window");
+    assert_question_window(&embedded, "tour window", false);
     app.tour_question_window(false);
 
     for (queue_id, waiter) in [(pending.id, waiter), (second_pending.id, second_waiter)] {
