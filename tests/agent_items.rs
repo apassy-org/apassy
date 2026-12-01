@@ -1708,7 +1708,7 @@ fn several_fields_save_one_item_with_a_variable_for_each() {
             placeholder_hosts: None,
         },
     );
-    assert_eq!(code(&taken), "invalid_request", "{taken:?}");
+    assert_eq!(code(&taken), "env_name_taken", "{taken:?}");
     let listed = send(&fx, Action::ListAccess);
     let catalog = result(&listed)["catalog"].clone();
     let entry = catalog

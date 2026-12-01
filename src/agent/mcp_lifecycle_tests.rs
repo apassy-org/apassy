@@ -940,7 +940,7 @@ fn bounded_dispatch_reserves_a_read_slot_and_keeps_descriptions_available() {
 fn cancelling_a_credential_request_dismisses_its_owner_inbox_entry() {
     let fx = Fixture::new();
     let mut host = fx.connect();
-    host.call(1, json!({"name":TOOL_ASK_OWNER_FOR_CREDENTIAL, "arguments":{"name":"Synthetic missing credential", "purpose":"Test cancellation", "cwd":fx.dir.path().display().to_string()}, "_meta":{"progressToken":8}}));
+    host.call(1, json!({"name":TOOL_ASK_OWNER_FOR_CREDENTIAL, "arguments":{"name":"Synthetic missing credential", "purpose":"Test cancellation", "fields":[{"name":"Key","secret":true}], "cwd":fx.dir.path().display().to_string()}, "_meta":{"progressToken":8}}));
     let id = host.operation();
     let end = Instant::now() + Duration::from_secs(5);
     loop {

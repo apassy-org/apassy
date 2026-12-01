@@ -3540,17 +3540,27 @@ mod credential_requests {
             .post_credential(&card, &other_digest)
             .expect("relay takes it");
         // 3. A value changed after the signature.
-        let mut changed = signed(&card, PHONE_UUID, save, values(CLIENT_SECRET), now(), |m| {
-            sign_with_answer_key(m)
-        });
+        let mut changed = signed(
+            &card,
+            PHONE_UUID,
+            save,
+            values(CLIENT_SECRET),
+            now(),
+            sign_with_answer_key,
+        );
         changed.values[1].value = SecretText::new("FAKE-changed-after-signing".into());
         phone
             .post_credential(&card, &changed)
             .expect("relay takes it");
         // 4. An Apple Watch: it cannot paste, and the Mac refuses its row.
-        let from_watch = signed(&card, WATCH_UUID, save, values(CLIENT_SECRET), now(), |m| {
-            sign_with_answer_key(m)
-        });
+        let from_watch = signed(
+            &card,
+            WATCH_UUID,
+            save,
+            values(CLIENT_SECRET),
+            now(),
+            sign_with_answer_key,
+        );
         watch
             .post_credential(&card, &from_watch)
             .expect("relay takes it");
@@ -3568,9 +3578,14 @@ mod credential_requests {
             .post_credential(&card, &from_removed)
             .expect("relay takes it");
         // 6. The answer of the iPhone, posted by another device.
-        let relayed = signed(&card, PHONE_UUID, save, values(CLIENT_SECRET), now(), |m| {
-            sign_with_answer_key(m)
-        });
+        let relayed = signed(
+            &card,
+            PHONE_UUID,
+            save,
+            values(CLIENT_SECRET),
+            now(),
+            sign_with_answer_key,
+        );
         other
             .post_credential(&card, &relayed)
             .expect("relay takes it");
@@ -3581,7 +3596,7 @@ mod credential_requests {
             save,
             values(CLIENT_SECRET),
             now() + 60,
-            |m| sign_with_answer_key(m),
+            sign_with_answer_key,
         );
         other
             .post_credential(&card, &early)
@@ -3598,9 +3613,14 @@ mod credential_requests {
         assert_eq!(world.request_state(request), CredentialRequestState::Open);
 
         // 8. The valid answer: every value is saved as one item with its variables.
-        let good = signed(&card, OTHER_UUID, save, values(CLIENT_SECRET), now(), |m| {
-            sign_with_answer_key(m)
-        });
+        let good = signed(
+            &card,
+            OTHER_UUID,
+            save,
+            values(CLIENT_SECRET),
+            now(),
+            sign_with_answer_key,
+        );
         other.post_credential(&card, &good).expect("relay takes it");
         let start = Instant::now();
         while world.request_state(request) == CredentialRequestState::Open {
