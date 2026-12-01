@@ -1522,7 +1522,9 @@ pub(crate) const ADD_TITLE: &str = "Add a Device";
 pub(crate) const CHOOSE_LEAD: &str = "What are you adding?";
 /// Step 2 for an iPhone and an Apple Watch: the iPhone scans.
 pub(crate) const SCAN_TITLE: &str = "Scan with Your iPhone";
-pub(crate) const SCAN_IPHONE: &str = "Open Apassy on the iPhone and scan this code.";
+/// The iPhone's own entry point for this code (Agents › "Connect this iPhone").
+pub(crate) const SCAN_IPHONE: &str =
+    "On the iPhone: Apassy › Agents › Connect this iPhone, then scan this code.";
 /// ADR 0039 section 6: the iPhone scans the Mac's code and forwards the link to the watch.
 pub(crate) const SCAN_WATCH: &str =
     "On the iPhone: Apassy › Settings › Devices › Add Apple Watch, then scan this code.";
