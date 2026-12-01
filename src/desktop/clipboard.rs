@@ -101,6 +101,8 @@ pub(crate) mod test_session {
 pub(crate) const MIN_CLEAR: Duration = Duration::from_secs(10);
 /// The latest clear after a copy.
 pub(crate) const MAX_CLEAR: Duration = Duration::from_secs(30);
+/// A copied public link stays this long.
+pub(crate) const LINK_CLEAR: Duration = Duration::from_secs(120);
 
 /// Why the pasteboard did not take the code. It has no secret value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +181,17 @@ impl CodeClipboard {
         now: Instant,
     ) -> Result<Duration, PasteboardError> {
         self.copy_for(code, clear_delay(left), epoch, now)
+    }
+
+    /// Copy a public link for [`LINK_CLEAR`]: the owner opens another app and finds the
+    /// person to send it to before the paste.
+    pub(crate) fn copy_link(
+        &mut self,
+        link: Zeroizing<String>,
+        epoch: [u8; 32],
+        now: Instant,
+    ) -> Result<Duration, PasteboardError> {
+        self.copy_for(link, LINK_CLEAR, epoch, now)
     }
 
     /// Copy an ordinary secret for exactly 30 seconds, without changing TOTP timing.
@@ -580,6 +593,31 @@ mod tests {
         assert_eq!(clip.tick(start + MAX_CLEAR, Some(EPOCH)), None);
         assert_eq!(board.text().as_deref(), Some("synthetic-secret"));
         assert_eq!(board.with(|b| b.clears), 0);
+    }
+
+    /// A public link stays two minutes, and still goes with the vault session.
+    #[test]
+    fn a_link_stays_two_minutes_and_goes_with_the_session() {
+        let (mut clip, board) = clipboard();
+        let start = Instant::now();
+        assert_eq!(
+            clip.copy_link(code("https://example.test/p/synthetic"), EPOCH, start)
+                .expect("copy"),
+            LINK_CLEAR
+        );
+        assert_eq!(LINK_CLEAR, Duration::from_secs(120));
+        assert!(
+            clip.tick(start + Duration::from_secs(60), Some(EPOCH))
+                .is_some()
+        );
+        assert!(board.text().is_some(), "the link is there after a minute");
+        clip.tick(start + LINK_CLEAR, Some(EPOCH));
+        assert_eq!(board.text(), None);
+
+        clip.copy_link(code("https://example.test/p/synthetic"), EPOCH, start)
+            .expect("copy");
+        clip.tick(start, Some(OTHER_EPOCH));
+        assert_eq!(board.text(), None, "a lock clears the link");
     }
 
     #[test]

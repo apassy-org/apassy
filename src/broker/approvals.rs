@@ -1735,7 +1735,7 @@ mod tests {
         assert_eq!(owner_refusal(None), "The owner denied this run.");
         assert_eq!(
             owner_refusal(Some("Stop here".into())),
-            "The owner refused: Stop here"
+            "The owner refused and wrote: \"Stop here\"."
         );
         let comment = decision.refusal_comment.unwrap();
         assert_eq!(comment.chars().count(), 500);
@@ -2707,6 +2707,7 @@ pub(crate) fn refusal_comment(text: &str) -> String {
 pub(crate) fn owner_refusal(comment: Option<String>) -> String {
     comment.map_or_else(
         || "The owner denied this run.".to_owned(),
-        |text| format!("The owner refused: {text}"),
+        // Quoted and closed, so the comment does not run into the text after it.
+        |text| format!("The owner refused and wrote: \"{text}\"."),
     )
 }

@@ -104,8 +104,12 @@ const LOG_TAIL_LINES: usize = 6;
 pub const INSTALL_LOG: &str = "bouncer-install.log";
 /// The Laya package of `docs/operations/bouncer.md` section 1.
 pub const LAYA_PACKAGE: &str = "laya[serve]==0.3.20";
-/// The note when Apassy cannot find `uv`.
-pub const UV_MISSING: &str = "Install uv first: brew install uv";
+/// The note when Apassy cannot find `uv`, with the install command of the platform.
+pub const UV_MISSING: &str = if cfg!(target_os = "linux") {
+    "Install uv first: pipx install uv"
+} else {
+    "Install uv first: brew install uv"
+};
 /// The install thread looks at `uv` this often.
 const INSTALL_POLL: Duration = Duration::from_millis(200);
 const INSTALL_TAIL_LINES: usize = 8;

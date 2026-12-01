@@ -902,7 +902,7 @@ pub(super) fn next_steps_panel(app: &mut DesktopApp, ui: &mut egui::Ui) -> bool 
             s.row(|ui| {
                 kit::note(
                     ui,
-                    "You can do these steps later in Agents or Settings > Agents > Command line.",
+                    "You can do these steps later in Agents, or in Settings › Tools.",
                 );
             });
         },
@@ -942,7 +942,7 @@ fn connection_progress(app: &mut DesktopApp, ui: &mut egui::Ui, cli: bool) {
             (
                 "CLI tools installed",
                 links,
-                "Check in Settings > Agents > Command line",
+                "Check in Settings › Tools › Command line",
             ),
             (
                 "App available to CLI",

@@ -224,9 +224,19 @@ fn cases() -> [(
             &["Back up now…", "Socket", "Sessions", "None open"],
         ),
         (
+            SettingsSection::Keyboard,
+            &["Keyboard shortcuts", "New credential", "Lock the vault"],
+            &["Back up now…", "Version", "All shortcuts"],
+        ),
+        (
             SettingsSection::Updates,
-            &["Updates", "Version", "Keyboard shortcuts"],
-            &["Back up now…", "Contract", "Install tools…"],
+            &["Updates", "Version"],
+            &[
+                "Back up now…",
+                "Contract",
+                "Install tools…",
+                "Keyboard shortcuts",
+            ],
         ),
     ]
 }

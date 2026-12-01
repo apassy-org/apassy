@@ -379,6 +379,8 @@ pub(crate) mod fixed {
     pub(crate) const SETTINGS_CONNECT: Color32 = rgb(52, 199, 89);
     pub(crate) const SETTINGS_BOUNCER: Color32 = rgb(175, 82, 222);
     pub(crate) const SETTINGS_TOOLS: Color32 = rgb(99, 99, 102);
+    #[cfg(feature = "vault")]
+    pub(crate) const SETTINGS_KEYBOARD: Color32 = rgb(255, 149, 0);
     pub(crate) const SETTINGS_UPDATES: Color32 = rgb(142, 142, 147);
     #[cfg(not(feature = "vault"))]
     pub(crate) const SETTINGS_RULES: Color32 = rgb(255, 149, 0);
