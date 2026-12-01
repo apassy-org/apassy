@@ -4,6 +4,37 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+## [0.5.22] - 2026-12-01
+
+### Added
+
+- **Newest first:** the credential list on the Mac and Linux shows the newest credentials first, also in folders and search results. The sort button next to **+** switches to **Name**, and this device keeps the choice.
+- **Questions of your other computers alert here:** while the vault is unlocked, a question that waits on another Mac or Linux computer of the account shows a notification on this one too. A click opens it in Decisions, and the small question window can answer it ("… · from <computer>"). The notification goes when the question is answered elsewhere.
+- **Reminders and missed questions:** about a minute before a question ends, one reminder replaces its notification. Questions that ran out show as an orange count on Decisions, and as at most one "N questions expired" every 10 minutes. A question that went through the relay names the other devices that can answer it ("Also on: …").
+- **Settings › Keyboard:** the keyboard shortcuts have a page of their own, with the shortcut beside each command.
+- **Show and Generate for a new login:** the password field of a new login has **Show** and **Generate**.
+
+### Changed
+
+- **Approve agent runs on the iPhone:** the first screen's button joins with the code that the Mac shows in Settings › Devices › **Add an iPhone or a Mac…**, or opens the vault from iCloud Drive first. It no longer asks for the Wi-Fi pairing code that the Mac stopped making. The Wi-Fi rows show only while a Mac on Wi-Fi is paired. When the Mac keeps the vault out of the relay, the join says "Open the vault from iCloud Drive" and offers **Vault in iCloud Drive**.
+- **Notifications on the iPhone:** right after pairing, the iPhone asks "Get notified when an agent asks?". While notifications are off, Requests shows one row: **Notifications are off · Turn On**.
+- **Request cards on the iPhone:** a tap on a card opens only its page, and no longer also opens **Dismiss with comment**. The answer buttons are full size, and VoiceOver names the credential ("Allow Stripe live"). An access request shows its facts first and keeps **Deny** and **Allow once** at the bottom of the screen; the rules and the exact identities are under **Details**.
+- **Production asks for Face ID each time on the iPhone:** **Allow** on a production request, or on a credential that is production by default, asks for Face ID every time, whatever Settings › Security › **Ask for Face ID** allows. Other requests keep the chosen time, and Dismiss needs no Face ID.
+- **Delete asks first:** deleting a credential for good asks for the owner check, as **Show** does, and **How often to ask** covers it. Archive does not ask.
+- **A locked vault says so:** when an agent finds the vault locked, Apassy shows "Apassy is locked — An agent needs the vault. Unlock Apassy." at most every 5 minutes. The request is still refused at once.
+- **Opening another vault keeps yours open:** **Open a Synced Vault…** is a sheet over Settings, and Cancel goes back to the open vault. **Join** of a shared vault goes on in a sheet: the download, then the passphrase and **Open**.
+- **Settings › Connect stays current:** while it shows, the account and its family or team refresh every 15 seconds. People who wait for your confirmation show as a count on the Settings gear.
+- **Connect an agent from Settings › Tools:** **Connect…** opens "Connect an Agent" with that host chosen, and the owner check comes only with its **Connect** button.
+- **The start screens:** an error shows in the form, and the field to fix takes the cursor. After "The two passphrases are different." the first passphrase stays and only the repeat goes. A wrong passphrase says "The passphrase is incorrect."; a file that is not a vault, or whose pages fail a check with the right passphrase, says "The vault file is damaged. Restore a backup, or open the vault on another device." **New vault…** in the vault menu puts the cursor in Name.
+- **Paste after ⌘N:** New Credential gives the paste field the cursor, so ⌘N then ⌘V (Ctrl+N, Ctrl+V on Linux) pastes.
+- **Import and Find duplicates:** every item that can be imported starts selected. Logins with the same name and username group as possible duplicates when one of them has no website, as an import often leaves one; such a login never joins logins of two different websites.
+- **Words:** known short forms keep their capitals ("Acme API Token", "SMTP Password"); Linux screens no longer show Mac paths or FileVault; the hosted-relay sheets no longer say that approvals are free; a copied link stays on the clipboard for 2 minutes; an owner's comment reaches the agent in quotation marks.
+
+### Upgrade notes
+
+- Vault schema stays 35, the relay team schema stays 8, and the relay directory stays 1006. The relay and the edge Worker have no change but the version.
+- The iPhone core answers `relay_empty` for a relay with no copy of the vault (contract ios-core-v1, section 4); before, it was `invalid_input` with the same message.
+
 ## [0.5.21] - 2026-11-30
 
 ### Added
