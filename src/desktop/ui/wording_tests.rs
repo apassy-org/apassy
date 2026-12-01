@@ -99,13 +99,6 @@ fn render_with(
     }
 }
 
-/// Open the hidden rows of Settings > Updates (the keyboard shortcuts).
-fn show_all_rows(ctx: &egui::Context) {
-    ctx.data_mut(|data| {
-        data.insert_temp(egui::Id::new(("apassy-settings-more", "shortcuts")), true);
-    });
-}
-
 /// The owner-check dialogs of the guard: one request of each kind that a Linux owner
 /// meets (agents, secrets, the browser, passkeys, devices and the relay), for `item`.
 /// Linux only, like [`sync_screens`]: the macOS sibling keeps its own screen list.
@@ -394,7 +387,7 @@ fn screens() -> Vec<Screen> {
         screens.push(render(
             &format!("Settings > {}", section.label()),
             &mut app,
-            show_all_rows,
+            |_| {},
         ));
     }
     connect_screens(&mut screens);
@@ -784,4 +777,26 @@ fn mac_views_keep_their_mac_words() {
             );
         }
     }
+}
+
+/// The words of the flow fixes (FLOW-11, FLOW-14, FLOW-26): a card points to a place
+/// that exists, a copied link says how long it stays, and the examples and the install
+/// note of Linux name no Mac path and no Homebrew.
+#[test]
+fn flow_fix_words() {
+    assert_eq!(
+        super::share_sheet::COPIED,
+        "Link copied. It clears from the clipboard in 2 minutes."
+    );
+    let agents = include_str!("agents.rs");
+    assert!(!agents.contains("Settings > Agents > Command line"));
+    assert!(agents.contains("later in Agents, or in Settings › Tools."));
+    #[cfg(target_os = "linux")]
+    {
+        assert!(!super::start::BACKUP_EXAMPLE.starts_with("/Volumes"));
+        assert!(!super::start::VAULT_EXAMPLE.starts_with("/Volumes"));
+        assert!(!crate::broker::model_server::UV_MISSING.contains("brew"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert!(crate::broker::model_server::UV_MISSING.contains("brew install uv"));
 }

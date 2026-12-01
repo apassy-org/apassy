@@ -941,7 +941,6 @@ fn the_page_scrolls_to_the_focus_and_with_page_keys() {
     let (mut app, _) = unlocked_app_with_item(&dir);
     super::open_settings(&mut app, super::SettingsSection::Updates);
     let mut window = Window::new();
-    show_shortcuts(&window);
     window.idle(&mut app);
     let screen = Rect::from_min_size(Pos2::ZERO, SIZE);
     let mut below_the_fold = 0;
@@ -962,28 +961,24 @@ fn the_page_scrolls_to_the_focus_and_with_page_keys() {
         below_the_fold > 0,
         "the walk reached the lower part of the page"
     );
-    // Without updates (Linux), Updates has only the version row: the page is too short
-    // for Page Down to move its first row by half a window.
-    if !crate::desktop::update::SUPPORTED {
-        return;
-    }
 
-    // Page Down and Home with no focus in a field.
+    // Page Down and Home with no focus in a field, on the list of shortcuts in a low
+    // window.
     let mut fresh = Window::new();
+    fresh.size = Vec2::new(SIZE.x, 420.0);
     let second = TempDir::new().expect("temp dir");
     let (mut app, _) = unlocked_app_with_item(&second);
-    super::open_settings(&mut app, super::SettingsSection::Updates);
-    show_shortcuts(&fresh);
+    super::open_settings(&mut app, super::SettingsSection::Keyboard);
     fresh.idle(&mut app);
-    // The first row of Updates, and the last shortcut.
-    const TOP: &str = "Check for updates automatically";
+    // The title of the list, and the last shortcut.
+    const TOP: &str = "Keyboard shortcuts";
     const BOTTOM: &str = "Close the sheet, a menu, or an error";
     let top = text_top(&fresh, TOP).expect("the top of Settings shows");
     assert_eq!(text_top(&fresh, BOTTOM), None, "the bottom is out of view");
     fresh.press(&mut app, Key::PageDown, Modifiers::NONE);
     let after = text_top(&fresh, TOP);
     assert!(
-        after.is_none_or(|after| after < top - SIZE.y / 2.0),
+        after.is_none_or(|after| after < top - fresh.size.y / 4.0),
         "Page Down scrolled: {top} -> {after:?}"
     );
     fresh.press(&mut app, Key::PageUp, Modifiers::NONE);
@@ -995,13 +990,6 @@ fn the_page_scrolls_to_the_focus_and_with_page_keys() {
     fresh.press(&mut app, Key::Home, Modifiers::NONE);
     let home = text_top(&fresh, TOP).expect("Home scrolled back up");
     assert!((home - top).abs() < 2.0, "{top} -> {home}");
-}
-
-/// "Show" of Settings > Updates > Keyboard shortcuts, as a click leaves it.
-fn show_shortcuts(window: &Window) {
-    window.ctx.data_mut(|data| {
-        data.insert_temp(egui::Id::new(("apassy-settings-more", "shortcuts")), true);
-    });
 }
 
 /// Escape closes an error message when no sheet is open.
@@ -1620,5 +1608,238 @@ fn saved_rows_scroll_into_view_once_from_a_previous_large_library_offset_without
     assert!(
         !visible_row(&window, "Z saved result"),
         "The owner can scroll away after the one-time reveal"
+    );
+}
+
+/// The number of painted texts that are `needle`: an error in a form and in a toast
+/// would be two.
+fn painted(window: &Window, needle: &str) -> usize {
+    window
+        .texts
+        .iter()
+        .filter(|(text, _)| text == needle)
+        .count()
+}
+
+/// FLOW-01: ⌘N, then ⌘V. The paste field, not "Add Login…", has the focus, so the
+/// paste goes in.
+#[test]
+fn command_n_then_paste_fills_the_paste_field() {
+    let dir = TempDir::new().expect("temp dir");
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    let mut window = Window::new();
+    window.idle(&mut app);
+    window.press(&mut app, Key::N, Modifiers::COMMAND);
+    assert_eq!(app.ui.sheet, Some(Sheet::NewCredential));
+    assert_eq!(
+        window.focused(),
+        Some(super::secret_field_id(super::new_credential::PASTE_FIELD)),
+        "the paste field has the focus, not {:?}",
+        window.focused_name()
+    );
+    window.frame(
+        &mut app,
+        // A synthetic value, built here so that it is no key-like literal.
+        vec![Event::Paste(format!(
+            "STRIPE_SECRET_KEY=sk_{}_{}",
+            "test",
+            "EXAMPLE0".repeat(3)
+        ))],
+    );
+    window.idle(&mut app);
+    assert!(
+        app.owner_ui
+            .add_secrets
+            .custom_value
+            .starts_with("STRIPE_SECRET_KEY="),
+        "the paste is in the field"
+    );
+}
+
+/// FLOW-01: a paste while a button of the sheet has the focus still goes into the
+/// empty paste field.
+#[test]
+fn a_paste_with_the_focus_on_a_button_goes_into_the_paste_field() {
+    let dir = TempDir::new().expect("temp dir");
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    let mut window = Window::new();
+    window.idle(&mut app);
+    window.press(&mut app, Key::N, Modifiers::COMMAND);
+    window.tab_to(&mut app, "Cancel", 15);
+    window.frame(
+        &mut app,
+        vec![Event::Paste(
+            "SENTRY_AUTH_TOKEN=sntrys_EXAMPLE0EXAMPLE0".to_owned(),
+        )],
+    );
+    window.idle(&mut app);
+    assert_eq!(app.ui.sheet, Some(Sheet::NewCredential));
+    assert!(
+        app.owner_ui
+            .add_secrets
+            .custom_value
+            .starts_with("SENTRY_AUTH_TOKEN="),
+        "the paste is in the field"
+    );
+}
+
+/// The Create screen of a window with no vault, with `name` typed.
+fn create_screen(dir: &TempDir, name: &str) -> (DesktopApp, Window) {
+    let mut app = DesktopApp::new();
+    app.load_vault_list(dir.path().join("data"), true);
+    let mut window = Window::new();
+    window.idle(&mut app);
+    window.click(&mut app, "Create my first vault");
+    assert_eq!(app.ui.start, super::start::Step::Create);
+    window.frame(&mut app, vec![Event::Text(name.to_owned())]);
+    (app, window)
+}
+
+/// FLOW-02, FLOW-03: a passphrase that is too short. The error stands in the form, not
+/// in a toast; both passphrase fields are empty, and Passphrase has the focus.
+#[test]
+fn a_short_create_passphrase_shows_in_the_form_and_focuses_passphrase() {
+    let dir = TempDir::new().expect("temp dir");
+    let (mut app, mut window) = create_screen(&dir, "Short");
+    app.owner_ui.passphrase = "short".to_owned();
+    app.owner_ui.passphrase_confirm = "short".to_owned();
+    window.click(&mut app, "Create vault");
+    assert!(!app.owner_ui.session.has_file());
+    let message = "The passphrase must have a minimum of 12 characters.";
+    assert_eq!(painted(&window, message), 1, "{}", window.text);
+    assert_eq!(app.ui.toast_closed, app.status_seq, "no toast");
+    assert!(app.owner_ui.passphrase.is_empty());
+    assert!(app.owner_ui.passphrase_confirm.is_empty());
+    assert_eq!(app.vault_list.name_input, "Short", "the name stays");
+    assert_eq!(
+        window.focused(),
+        Some(super::secret_field_id(super::VAULT_PASSPHRASE_FIELD))
+    );
+    // Typing again removes the error.
+    window.frame(&mut app, vec![Event::Text("a".to_owned())]);
+    window.idle(&mut app);
+    assert_eq!(painted(&window, message), 0, "{}", window.text);
+}
+
+/// FLOW-03: two different passphrases with Return. The passphrase stays, the repeat is
+/// empty and has the focus (not "Back"), and the error goes when the owner leaves.
+#[test]
+fn different_create_passphrases_keep_the_first_and_focus_the_repeat() {
+    let dir = TempDir::new().expect("temp dir");
+    let (mut app, mut window) = create_screen(&dir, "Mismatch");
+    app.owner_ui.passphrase = super::owner_tests::PASS.to_owned();
+    window.ctx.memory_mut(|memory| {
+        memory.request_focus(super::secret_field_id(super::VAULT_REPEAT_FIELD))
+    });
+    window.idle(&mut app);
+    window.frame(&mut app, vec![Event::Text("ui-owner-pass-typo".to_owned())]);
+    window.press(&mut app, Key::Enter, Modifiers::NONE);
+    assert!(!app.owner_ui.session.has_file());
+    let message = "The two passphrases are different.";
+    assert_eq!(painted(&window, message), 1, "{}", window.text);
+    assert_eq!(app.owner_ui.passphrase, super::owner_tests::PASS);
+    assert!(app.owner_ui.passphrase_confirm.is_empty());
+    assert_eq!(
+        window.focused(),
+        Some(super::secret_field_id(super::VAULT_REPEAT_FIELD)),
+        "the focus is on Repeat, not on {:?}",
+        window.focused_name()
+    );
+    window.click(&mut app, "Back");
+    assert_eq!(app.ui.start, super::start::Step::Home);
+    assert!(app.ui.form_error.is_none(), "the error went with the form");
+    assert_eq!(painted(&window, message), 0, "{}", window.text);
+    window.click(&mut app, "Create my first vault");
+    assert_eq!(painted(&window, message), 0, "{}", window.text);
+}
+
+/// FLOW-02, FLOW-13: a wrong passphrase at the unlock says only that, in the form, and
+/// the field keeps the focus for the next try.
+#[test]
+fn a_wrong_unlock_passphrase_shows_in_the_form() {
+    let dir = TempDir::new().expect("temp dir");
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    app.lock_vault(None);
+    let mut window = Window::new();
+    window.idle(&mut app);
+    window.frame(
+        &mut app,
+        vec![Event::Text(super::owner_tests::WRONG.to_owned())],
+    );
+    window.press(&mut app, Key::Enter, Modifiers::NONE);
+    assert!(app.owner_ui.session.is_locked());
+    let message = crate::desktop::owner_store::WRONG_PASSPHRASE;
+    assert_eq!(message, "The passphrase is incorrect.");
+    assert_eq!(painted(&window, message), 1, "{}", window.text);
+    assert!(!window.text.contains("damaged"), "{}", window.text);
+    assert_eq!(
+        window.focused(),
+        Some(super::secret_field_id(super::VAULT_PASSPHRASE_FIELD))
+    );
+    window.frame(&mut app, vec![Event::Text("x".to_owned())]);
+    window.idle(&mut app);
+    assert_eq!(painted(&window, message), 0, "typing removes the error");
+}
+
+/// FLOW-13: a file that cannot be a vault is called damaged.
+#[test]
+fn a_damaged_vault_file_says_so_at_the_unlock() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut app = super::owner_tests::locked_app(&dir, "damaged.db");
+    std::fs::write(dir.path().join("damaged.db"), vec![7u8; 5000]).expect("damage");
+    let error = app
+        .owner_ui
+        .session
+        .unlock(super::owner_tests::PASS)
+        .expect_err("a damaged file does not open");
+    assert_eq!(error.message, crate::desktop::owner_store::DAMAGED_FILE);
+}
+
+/// FLOW-10: "New vault…" in the vault menu leaves the vault for the Create page; its
+/// Name field has the cursor, so typed text goes in.
+#[test]
+fn a_page_from_the_vault_menu_focuses_its_first_field() {
+    let dir = TempDir::new().expect("temp dir");
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    let mut window = Window::new();
+    window.idle(&mut app);
+    let ctx = window.ctx.clone();
+    app.leave_vault_for(super::start::Step::Create, Some(&ctx));
+    window.idle(&mut app);
+    assert!(
+        window.text.contains("Create a new vault"),
+        "{}",
+        window.text
+    );
+    assert!(window.ctx.text_edit_focused(), "Name has the cursor");
+    window.frame(&mut app, vec![Event::Text("Menu vault".to_owned())]);
+    assert_eq!(app.vault_list.name_input, "Menu vault");
+}
+
+/// FLOW-22: the password of a new login has "Show" and "Generate".
+#[test]
+fn a_new_login_password_can_show_and_generate() {
+    let dir = TempDir::new().expect("temp dir");
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    app.place = Place::CREDENTIALS;
+    app.add_form.kind = crate::contracts::CredentialKind::Login;
+    app.ui.sheet = Some(Sheet::AddItem { kind_chosen: true });
+    let mut window = Window::new();
+    window.idle(&mut app);
+    assert!(window.text.contains("Show"), "{}", window.text);
+    window.click(&mut app, "Generate");
+    assert_eq!(app.owner_ui.add_secrets.password.chars().count(), 20);
+    assert!(
+        window
+            .text
+            .contains(app.owner_ui.add_secrets.password.as_str()),
+        "a generated password shows"
+    );
+    window.click(&mut app, "Hide");
+    assert!(
+        !window
+            .text
+            .contains(app.owner_ui.add_secrets.password.as_str()),
+        "Hide masks it again"
     );
 }
