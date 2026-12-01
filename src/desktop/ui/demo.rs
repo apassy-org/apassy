@@ -2019,11 +2019,6 @@ pub(super) fn devices_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
     let action = devices::draw(ui, &view, |g| {
         g.labeled("Notifications", rows::value("On"));
     });
-    if view.advanced
-        && let Some(wifi) = &view.wifi
-    {
-        let _ = devices::wifi_group(ui, wifi, view.now);
-    }
     let next = match action {
         Some(Action::Advanced(open)) => {
             app.ui.devices.advanced = open;
