@@ -2027,6 +2027,12 @@ fn the_add_button_opens_the_guide_and_picks_the_route() {
     app.confirm_owner_now(OwnerCheck::passphrase(PASS))
         .expect("owner check");
     super::super::open_settings(&mut app, SettingsSection::Devices);
+    let facts = devices::route_facts(&app);
+    assert_eq!(
+        devices::add_route(AddKind::Watch, facts),
+        devices::AddRoute::Team,
+        "{facts:?}"
+    );
     app.ui.devices.sheet = Some(DevicesSheet::Guide(GuideStep::Choose));
     let mut texts = Vec::new();
     for _ in 0..3 {
@@ -2042,7 +2048,10 @@ fn the_add_button_opens_the_guide_and_picks_the_route() {
                 super::super::sync::SyncSheet::AddIphone { .. }
             )))
         ),
-        "the code of the vault's team"
+        "the code of the vault's team: {:?}, a sheet {}, {}",
+        app.ui.devices.sheet,
+        app.ui.sheet.is_some(),
+        app.status_text
     );
     let mut texts = Vec::new();
     for _ in 0..3 {

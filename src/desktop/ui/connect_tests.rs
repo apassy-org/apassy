@@ -3838,7 +3838,7 @@ fn click_node(
 fn the_account_menu_opens_and_its_items_act() {
     use super::connect::{MORE_ACCOUNT, NEW_RECOVERY};
     const COPY: &str = "Copy Account ID acc_k7m2q4x3ca";
-    const FORGET: &str = concat!("Forget This ", crate::computer_cap!(), "…");
+    const FORGET: &str = concat!("Remove This ", crate::computer_cap!(), "…");
     const DELETE: &str = "Delete Account…";
     let press = |view: &ConnectView, item: &str| {
         let ctx = egui::Context::default();

@@ -3305,7 +3305,7 @@ fn questions_through_a_notifications_only_team_need_the_owner_check() {
     assert!(
         request
             .describe()
-            .starts_with("Connect this vault to the Apassy relay"),
+            .starts_with("Connect this vault to the server at"),
         "{}",
         request.describe()
     );

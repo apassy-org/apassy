@@ -131,7 +131,7 @@ pub fn ended_text(why: PathEnded) -> String {
     match why {
         PathEnded::FreeEnded => format!(
             concat!(
-                "Free approvals through apassy-relay.wyderka.cc ended with Apassy {}. Questions wait on this ",
+                "Free approvals through the old hosted server ended with Apassy {}. Questions wait on this ",
                 crate::computer!(),
                 ". Keep them free over Tailscale with this ",
                 crate::computer!(),
@@ -140,7 +140,7 @@ pub fn ended_text(why: PathEnded) -> String {
             FREE_RELAY_PATHS_END_VERSION
         ),
         PathEnded::Retired => concat!(
-            "apassy-relay.wyderka.cc no longer carries these approvals. Questions wait on this ",
+            "The old hosted server no longer carries these approvals. Questions wait on this ",
             crate::computer!(),
             ". Keep them free over Tailscale with this ",
             crate::computer!(),
