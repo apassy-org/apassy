@@ -659,6 +659,12 @@ struct QueueState {
     /// The device of an answer through the relay that the questions worker hands to the
     /// queue now ([`ApprovalQueue::note_answer_device`]).
     answer_devices: BTreeMap<u64, String>,
+    /// How many waiting runs timed out since the queue started
+    /// ([`ApprovalQueue::timed_out_total`]).
+    timed_out: u64,
+    /// How many requests found the vault locked since the queue started
+    /// ([`ApprovalQueue::note_locked_request`]).
+    locked_requests: u64,
 }
 
 type Notifier = Box<dyn Fn() + Send + Sync>;
@@ -775,6 +781,28 @@ impl ApprovalQueue {
     /// Runs that wait for a decision, oldest first.
     pub fn pending(&self) -> Vec<PendingRun> {
         self.state().pending.clone()
+    }
+
+    /// How many waiting runs timed out with no answer since the queue started. The
+    /// notification center counts the questions that nobody answered (ALERT-01).
+    pub fn timed_out_total(&self) -> u64 {
+        self.state().timed_out
+    }
+
+    /// The broker refused a request of an agent because the vault is locked (FLOW-07).
+    /// The notification center tells the owner. The broker cannot name the agent without
+    /// the vault, so this counts only.
+    pub fn note_locked_request(&self) {
+        {
+            let mut state = self.state();
+            state.locked_requests = state.locked_requests.saturating_add(1);
+        }
+        self.notify_owner();
+    }
+
+    /// How many requests found the vault locked since the queue started.
+    pub fn locked_requests_total(&self) -> u64 {
+        self.state().locked_requests
     }
 
     /// Runs that wait for a decision, oldest first, with the time since each one started
@@ -1182,6 +1210,9 @@ impl ApprovalQueue {
         method: Option<CheckMethod>,
     ) {
         if state.pending.iter().any(|run| run.id == id) {
+            if outcome == ApprovalOutcome::TimedOut {
+                state.timed_out = state.timed_out.saturating_add(1);
+            }
             if state.ended.len() >= MAX_ENDED {
                 state.ended.pop_front();
             }

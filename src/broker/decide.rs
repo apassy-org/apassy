@@ -112,7 +112,22 @@ pub fn evaluate_run(ctx: &BrokerContext, request: &WireRequest) -> WireResponse 
 }
 
 /// Handle one request from an agent. The response never contains a secret value.
+///
+/// A request that finds the vault locked is refused at once, as before; the approval
+/// queue counts it, so the desktop app can tell the owner (FLOW-07).
 pub fn handle(ctx: &BrokerContext, request: &WireRequest) -> WireResponse {
+    let response = handle_request(ctx, request);
+    if response
+        .error
+        .as_ref()
+        .is_some_and(|error| error.code == "vault_locked")
+    {
+        ctx.approvals.note_locked_request();
+    }
+    response
+}
+
+fn handle_request(ctx: &BrokerContext, request: &WireRequest) -> WireResponse {
     let vault = &ctx.vault;
     if request.v != request.action.wire_version() {
         return WireResponse::failure("unsupported_version", "The wire version is not supported.");
