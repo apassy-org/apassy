@@ -2240,9 +2240,75 @@ fn bouncer_brain_says_ready_only_after_inference_readiness() {
                 problem: Problem::Readiness("failed inference".into()),
                 log_tail: vec![],
             },
+            ServerState::Failed {
+                problem: Problem::KeyRefused {
+                    port: 8770,
+                    external: false,
+                },
+                log_tail: vec![],
+            },
         ] {
             assert_ne!(words(state.clone(), remote), "Ready", "{state:?}");
         }
+    }
+}
+
+/// A server that refuses the key of this Apassy (status 401) is named in one short
+/// sentence. "Managed outside Apassy" also names the fix.
+#[test]
+fn a_refused_key_is_one_short_sentence() {
+    use std::path::PathBuf;
+
+    use crate::broker::model_server::{
+        BouncerSettings, InstallState, Problem, ServerState, StartMode, Status,
+    };
+    let note = |start: StartMode, external: bool| {
+        let status = Status {
+            settings: BouncerSettings {
+                start,
+                ..BouncerSettings::default()
+            },
+            state: ServerState::Failed {
+                problem: Problem::KeyRefused {
+                    port: 8770,
+                    external,
+                },
+                log_tail: vec![],
+            },
+            preflight: Err(Problem::NoScript),
+            url: "http://127.0.0.1:8770".to_owned(),
+            url_from_env: false,
+            remote: false,
+            log: PathBuf::from("/tmp/apassy-test/bouncer.log"),
+            laya_dir: PathBuf::from("/tmp/apassy-test/laya"),
+            script_dir: None,
+            owned: false,
+            venv_ready: false,
+            uv: None,
+            venv_args: None,
+            install: InstallState::Idle,
+            install_log: PathBuf::from("/tmp/apassy-test/install.log"),
+            launch_agents: Vec::new(),
+            weights_cached: true,
+        };
+        super::model_server_words(&status)
+    };
+    let (words, _, managed) = note(StartMode::WhenNeeded, false);
+    assert_eq!(words, "Not ready");
+    assert_eq!(
+        managed.as_deref(),
+        Some("The bouncer brain on port 8770 refuses this Apassy's key. Every run waits for you.")
+    );
+    let (_, _, external) = note(StartMode::External, true);
+    assert_eq!(
+        external.as_deref(),
+        Some(
+            "The bouncer brain on port 8770 refuses this Apassy's key. Set APASSY_BOUNCER_KEY to its LAYA_API_KEY. Every run waits for you."
+        )
+    );
+    for text in [managed, external].into_iter().flatten() {
+        assert!(!text.contains("status 401"), "{text}");
+        assert!(!text.contains("not ready"), "{text}");
     }
 }
 

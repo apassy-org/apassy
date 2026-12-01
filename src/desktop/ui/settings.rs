@@ -897,6 +897,15 @@ fn model_server_words(status: &Status) -> (String, Tone, Option<String>) {
                 model_note(model)
             },
         ),
+        // The server runs, but with the key of another start of Apassy.
+        ServerState::Failed {
+            problem: problem @ Problem::KeyRefused { .. },
+            ..
+        } => (
+            "Not ready".to_owned(),
+            Tone::Warning,
+            Some(format!("{} Every run waits for you.", problem.text())),
+        ),
         ServerState::Failed { problem, .. } => (
             "Not running".to_owned(),
             Tone::Warning,

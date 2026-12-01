@@ -60,6 +60,8 @@ Settings > Bouncer > "Start the bouncer brain" sets how Apassy starts the model 
 
 Apassy runs `/bin/bash tools/basemodel/start.sh` from `Apassy.app/Contents/Resources`, or from the repository when it runs from `target/`. It sets `LAYA_HOST=127.0.0.1`, `LAYA_PORT` from the address, `APASSY_LAYA_DIR`, and `APASSY_BASE_MODEL` only when it finds a checkpoint. Without a checkpoint the model is zero-shot. The server gets its own process group. Stop sends SIGTERM, then SIGKILL after 5 seconds. The output goes to `~/Library/Logs/Apassy/bouncer.log`. "Open log" opens it.
 
+The server ends with the Apassy that started it, also after a crash, SIGKILL, or an update. Its stdin is a pipe, Apassy keeps the other end, and `start.sh` gets `APASSY_PARENT_PIPE=1`. When the pipe closes, `start.sh` stops the process group (SIGKILL after 5 seconds). A LaunchAgent or a start in Terminal does not set the variable.
+
 Without the base weights in the Hugging Face cache, the first start downloads them. Apassy checks for `model.safetensors` and `rl_agent_config.json` of the pinned revision; for the zero-shot model, the snapshot of `refs/main` also counts. The zero-shot `laya-serve` does not pin a revision: it asks Hugging Face for `main`. If `main` is no longer the pinned revision, its first start downloads the new weights even when Apassy counts them as there, and the status shows only "Starting (N s)" with the normal limits. During a start that Apassy knows downloads the weights:
 
 - The status says "Starting (downloading the model weights, first start only)".
@@ -71,6 +73,8 @@ Without the base weights in the Hugging Face cache, the first start downloads th
 Readiness requires a valid inference response, including the active model version when pinned; a successful `/health` response alone is insufficient. A failed warm-up stays unavailable while the monitor retries inference on the existing process. Managed starts and waiting requests wait for this readiness result. External mode never starts a process, including during recovery.
 
 If an existing server passes readiness on the port, for example from a LaunchAgent, Apassy does not start a second one. The status says "Running (started outside Apassy)". In "With Apassy", when that server stops, Apassy starts its own (ADR 0024: Apassy is the program that starts the bouncer). If another program uses the port, the status says so.
+
+Each start of Apassy has a new key. A server with another key answers `401`, and the status says "The bouncer brain on port 8770 refuses this Apassy's key." In "With Apassy" and "When a run needs it", Apassy stops it and starts its own only when an earlier Apassy left it behind: the same user, launchd (PID 1) as its parent, its own process group, the command of `start.sh`, and no LaunchAgent that runs `start.sh`. Apassy finds it with `lsof` and `ps`, and the log says what it did. Otherwise every run waits for you. In "Managed outside Apassy", Apassy stops nothing: set `APASSY_BOUNCER_KEY` to the server's `LAYA_API_KEY`.
 
 Apassy reads `~/Library/LaunchAgents` when it starts and then each minute. It reads each `.plist` with `plutil -convert json`. A LaunchAgent counts when its `ProgramArguments` name `tools/basemodel/start.sh`, for example `com.wydrox.apassy.bouncer.plist`. The section shows a note for it in two cases:
 

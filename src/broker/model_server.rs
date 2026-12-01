@@ -25,6 +25,12 @@
 //!   `APASSY_BOUNCER_KEY` sets one). A server that Apassy starts gets it as
 //!   `LAYA_API_KEY`, so its routes that write work on this Mac; a server without a key
 //!   ignores it.
+//! - A server that Apassy starts ends with that Apassy, also after a crash or SIGKILL:
+//!   its stdin is a pipe whose write end stays in the [`Child`], and `start.sh` stops the
+//!   server when the pipe closes (`APASSY_PARENT_PIPE`).
+//! - A server that an earlier Apassy left behind has the key of that start, so it answers
+//!   401 ([`Problem::KeyRefused`]). In the modes that Apassy manages, Apassy stops it and
+//!   starts its own, only when it is surely such a server ([`stale_verdict`]).
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -38,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::bouncer::{self, BouncerClient, DEFAULT_URL, Health};
+use super::bouncer::{self, BouncerClient, DEFAULT_URL, Health, NotReady};
 
 /// The settings file in the data directory.
 pub const SETTINGS_FILE: &str = "bouncer.json";
@@ -498,6 +504,9 @@ pub enum Problem {
     NoAnswer(Duration),
     /// The endpoint answered, but a valid readiness inference did not.
     Readiness(String),
+    /// The server on `port` refused the key of this Apassy (status 401). `external`:
+    /// "Managed outside Apassy", where the owner sets the key.
+    KeyRefused { port: u16, external: bool },
 }
 
 impl Problem {
@@ -526,6 +535,16 @@ impl Problem {
                 limit.as_secs()
             ),
             Self::Readiness(reason) => format!("The model is not ready: {reason}."),
+            Self::KeyRefused {
+                port,
+                external: false,
+            } => format!("The bouncer brain on port {port} refuses this Apassy's key."),
+            Self::KeyRefused {
+                port,
+                external: true,
+            } => format!(
+                "The bouncer brain on port {port} refuses this Apassy's key. Set APASSY_BOUNCER_KEY to its LAYA_API_KEY."
+            ),
         }
     }
 }
@@ -1183,14 +1202,18 @@ impl ModelServer {
             }
             ServerState::Starting { .. } => {}
             ServerState::Stopped | ServerState::Failed { .. } => {
-                if let ServerState::Failed {
-                    problem: Problem::Readiness(reason),
-                    ..
-                } = &inner.state
+                if let ServerState::Failed { problem, .. } = &inner.state
+                    && match problem {
+                        Problem::Readiness(_) => true,
+                        // In a managed mode a later start can replace a server that an
+                        // earlier Apassy left behind (`launch`).
+                        Problem::KeyRefused { .. } => !inner.settings.start.managed(),
+                        _ => false,
+                    }
                 {
                     // The monitor retries inference on the existing process. Do not
                     // spawn another process or hide the last readiness failure.
-                    return Err(Problem::Readiness(reason.clone()).text());
+                    return Err(problem.text());
                 }
                 if !inner.settings.start.managed() {
                     return Err("the external model server is not ready".to_owned());
@@ -1356,7 +1379,7 @@ impl ModelServer {
             inner.state,
             ServerState::Running { outside: false, .. }
                 | ServerState::Failed {
-                    problem: Problem::Readiness(_),
+                    problem: Problem::Readiness(_) | Problem::KeyRefused { .. },
                     ..
                 }
         );
@@ -1377,7 +1400,7 @@ impl ModelServer {
             ServerState::External { .. }
                 | ServerState::Running { outside: true, .. }
                 | ServerState::Failed {
-                    problem: Problem::Readiness(_),
+                    problem: Problem::Readiness(_) | Problem::KeyRefused { .. },
                     ..
                 }
         );
@@ -1490,9 +1513,12 @@ impl ModelServer {
         // A health response alone never establishes readiness. Failed warm-ups are
         // retried on the same process, including one managed outside Apassy.
         let ready = if up {
-            client.warm_up(WARM_UP_LIMIT)
+            client.readiness(WARM_UP_LIMIT)
         } else {
-            Err(format!("no healthy model server at {}", client.url()))
+            Err(NotReady::Failed(format!(
+                "no healthy model server at {}",
+                client.url()
+            )))
         };
         let mut inner = self.lock();
         if inner.generation != generation || inner.quit {
@@ -1528,7 +1554,16 @@ impl ModelServer {
                     inner.state = ServerState::Stopped;
                 }
             }
-            Err(reason) => self.fail(&mut inner, Problem::Readiness(reason)),
+            Err(failure) => {
+                let problem = not_ready(inner.settings.start, client, failure);
+                // The same refusal again keeps the time of the first one, so a run can
+                // try a start after `RETRY_AFTER` (`ensure_running`).
+                let repeated = matches!(problem, Problem::KeyRefused { .. })
+                    && matches!(&inner.state, ServerState::Failed { problem: old, .. } if *old == problem);
+                if !repeated {
+                    self.fail(&mut inner, problem);
+                }
+            }
         }
     }
 
@@ -1549,21 +1584,30 @@ impl ModelServer {
         let port = client.port().unwrap_or(8770);
         match client.probe_health(PROBE_TIMEOUT) {
             Health::Healthy => {
-                let ready = client.warm_up(WARM_UP_LIMIT);
-                let mut inner = self.lock();
-                if current(&inner) {
-                    inner.last_probe = Some(Instant::now());
-                    match ready {
-                        Ok(model) => {
-                            inner.state = ServerState::Running {
-                                model,
-                                outside: inner.child.is_none(),
+                let ready = client.readiness(WARM_UP_LIMIT);
+                // A server that an earlier Apassy left behind has the key of that start.
+                // After its stop, the port is free and this start goes on.
+                let replaced = matches!(ready, Err(NotReady::Refused))
+                    && self.replace_stale(generation, port, &client);
+                if !replaced {
+                    let mut inner = self.lock();
+                    if current(&inner) {
+                        inner.last_probe = Some(Instant::now());
+                        match ready {
+                            Ok(model) => {
+                                inner.state = ServerState::Running {
+                                    model,
+                                    outside: inner.child.is_none(),
+                                }
+                            }
+                            Err(failure) => {
+                                let problem = not_ready(inner.settings.start, &client, failure);
+                                self.fail(&mut inner, problem);
                             }
                         }
-                        Err(reason) => self.fail(&mut inner, Problem::Readiness(reason)),
                     }
+                    return;
                 }
-                return;
             }
             Health::NotBouncer => {
                 let mut inner = self.lock();
@@ -1649,7 +1693,7 @@ impl ModelServer {
                 break;
             }
         }
-        let ready = client.warm_up(WARM_UP_LIMIT);
+        let ready = client.readiness(WARM_UP_LIMIT);
         let mut inner = self.lock();
         if current(&inner) && inner.child.is_some() {
             inner.last_probe = Some(Instant::now());
@@ -1660,9 +1704,87 @@ impl ModelServer {
                         outside: false,
                     }
                 }
-                Err(reason) => self.fail(&mut inner, Problem::Readiness(reason)),
+                Err(failure) => {
+                    let problem = not_ready(inner.settings.start, &client, failure);
+                    self.fail(&mut inner, problem);
+                }
             }
         }
+    }
+
+    /// Stop the server on `port` that refused the key of this start, so that this start
+    /// can go on, only when it is surely a server that an earlier Apassy started and
+    /// left behind: a mode that Apassy manages, no server of this Apassy, no LaunchAgent
+    /// that runs `start.sh`, and [`stale_verdict`]. `true`: it stopped and the port is
+    /// free. The server log gets one line either way.
+    fn replace_stale(&self, generation: u64, port: u16, client: &BouncerClient) -> bool {
+        let allowed = |inner: &Inner| {
+            inner.generation == generation
+                && !inner.quit
+                && inner.remote.is_none()
+                && inner.settings.start.managed()
+                && inner.child.is_none()
+        };
+        if !allowed(&self.lock()) {
+            return false;
+        }
+        let refused =
+            format!("apassy: the bouncer brain on port {port} refuses the key of this Apassy");
+        // A fresh scan: a LaunchAgent would start the server again.
+        let agents = self
+            .host
+            .launch_agents
+            .as_deref()
+            .map(scan_launch_agents)
+            .unwrap_or_default();
+        let found = if agents.is_empty() {
+            find_stale_server(port, &self.layout.laya_dir)
+        } else {
+            Err("a LaunchAgent runs start.sh")
+        };
+        let pid = match found {
+            Ok(pid) => pid,
+            Err(why) => {
+                log_line(
+                    &self.layout.log,
+                    &format!("{refused}. Apassy did not stop it: {why}."),
+                );
+                return false;
+            }
+        };
+        if !allowed(&self.lock()) {
+            return false;
+        }
+        stop_group(pid, STOP_GRACE);
+        let deadline = Instant::now() + STOP_GRACE;
+        while client.probe_health(PROBE_TIMEOUT) != Health::NoServer {
+            if Instant::now() >= deadline {
+                log_line(
+                    &self.layout.log,
+                    &format!("{refused}. Process {pid} stopped, but the port is still in use."),
+                );
+                return false;
+            }
+            thread::sleep(START_POLL);
+        }
+        log_line(
+            &self.layout.log,
+            &format!(
+                "{refused}. Apassy stopped it (process {pid}, left by an earlier Apassy) and starts its own."
+            ),
+        );
+        true
+    }
+}
+
+/// The problem of a readiness question that failed in `mode`.
+fn not_ready(mode: StartMode, client: &BouncerClient, failure: NotReady) -> Problem {
+    match failure {
+        NotReady::Refused => Problem::KeyRefused {
+            port: client.port().unwrap_or(8770),
+            external: mode == StartMode::External,
+        },
+        NotReady::Failed(reason) => Problem::Readiness(reason),
     }
 }
 
@@ -2285,7 +2407,10 @@ const KEPT_ENV: [&str; 7] = [
 /// Prefixes of variables for Laya, Hugging Face, and PyTorch.
 const KEPT_PREFIXES: [&str; 3] = ["LAYA_", "HF_", "PYTORCH_"];
 
-/// The command of the server: `/bin/bash start.sh` in its own process group.
+/// The command of the server: `/bin/bash start.sh` in its own process group. Its stdin
+/// is a pipe: with `APASSY_PARENT_PIPE=1`, `start.sh` stops the server when the write
+/// end closes, which the [`Child`] keeps. So the server ends with this Apassy, also after
+/// a crash or SIGKILL.
 pub fn server_command(ready: &Ready, port: u16, api_key: Option<&str>) -> Command {
     use std::os::unix::process::CommandExt;
 
@@ -2306,7 +2431,8 @@ pub fn server_command(ready: &Ready, port: u16, api_key: Option<&str>) -> Comman
         .env("LAYA_HOST", "127.0.0.1")
         .env("LAYA_PORT", port.to_string())
         .env("APASSY_LAYA_DIR", &ready.laya_dir)
-        .stdin(Stdio::null())
+        .env("APASSY_PARENT_PIPE", "1")
+        .stdin(Stdio::piped())
         .process_group(0);
     if let Some(checkpoint) = &ready.checkpoint {
         command.env("APASSY_BASE_MODEL", checkpoint);
@@ -2412,6 +2538,220 @@ pub fn terminate(mut child: Child, grace: Duration) {
     }
     signal_group(pgid, "-KILL");
     let _ = child.wait();
+}
+
+/// Stop the process group `pgid` of a process that Apassy did not start: SIGTERM, then
+/// SIGKILL after `grace`. Its parent reaps it.
+fn stop_group(pgid: u32, grace: Duration) {
+    signal_group(pgid, "-TERM");
+    let deadline = Instant::now() + grace;
+    while group_exists(pgid) {
+        if Instant::now() >= deadline {
+            signal_group(pgid, "-KILL");
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A process of the group `pgid` still runs.
+fn group_exists(pgid: u32) -> bool {
+    let Some(pid) = i32::try_from(pgid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return false;
+    };
+    !matches!(
+        rustix::process::test_kill_process_group(pid),
+        Err(rustix::io::Errno::SRCH)
+    )
+}
+
+/// One line of Apassy in the server log.
+fn log_line(log: &Path, line: &str) {
+    if let Ok(mut file) = open_log(log) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// `lsof` and `ps` of this computer, by absolute path.
+const LSOF: [&str; 2] = ["/usr/sbin/lsof", "/usr/bin/lsof"];
+const PS: [&str; 2] = ["/bin/ps", "/usr/bin/ps"];
+/// The time limit of one `lsof` or `ps`.
+const LOOKUP_LIMIT: Duration = Duration::from_secs(5);
+
+/// What `ps` says about one process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInfo {
+    pub uid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    /// The arguments, joined with spaces (`ps -o args`).
+    pub command: String,
+}
+
+/// The PIDs of `lsof -F p` output, without duplicates.
+pub fn parse_lsof_pids(text: &str) -> Vec<u32> {
+    let mut pids: Vec<u32> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix('p')?.trim().parse().ok())
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// The line of `ps -o uid= -o ppid= -o pgid= -o args=`.
+pub fn parse_ps_line(text: &str) -> Option<ProcessInfo> {
+    let line = text.lines().find(|line| !line.trim().is_empty())?;
+    let mut fields = [0u32; 3];
+    let mut rest = line.trim_start();
+    for field in &mut fields {
+        let end = rest.find(char::is_whitespace)?;
+        *field = rest[..end].parse().ok()?;
+        rest = rest[end..].trim_start();
+    }
+    let command = rest.trim_end();
+    (!command.is_empty()).then(|| ProcessInfo {
+        uid: fields[0],
+        ppid: fields[1],
+        pgid: fields[2],
+        command: command.to_owned(),
+    })
+}
+
+/// `command` is what `start.sh` runs with the Laya environment in `laya_dir`:
+/// `.venv/bin/python …/tools/basemodel/serve.py [--checkpoint …]`, or
+/// `.venv/bin/laya-serve` (its script line runs the same Python). A framework Python of
+/// macOS (Homebrew, python.org) shows as `…/Python.app/Contents/MacOS/Python`.
+pub fn is_server_command(command: &str, laya_dir: &Path) -> bool {
+    const FRAMEWORK: &str = "/Resources/Python.app/Contents/MacOS/Python ";
+    const SERVE: &str = "/tools/basemodel/serve.py";
+    let bin = laya_dir.join(".venv").join("bin");
+    let bin = bin.to_string_lossy();
+    let venv_python = command
+        .strip_prefix(&*bin)
+        .and_then(|rest| rest.strip_prefix("/python"))
+        .and_then(|rest| {
+            let version = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(rest.len());
+            rest[version..].strip_prefix(' ')
+        });
+    let framework = || {
+        let at = command.find(FRAMEWORK)?;
+        (command.starts_with('/') && !command[..at].contains(' '))
+            .then(|| &command[at + FRAMEWORK.len()..])
+    };
+    let Some(script) = venv_python.or_else(framework) else {
+        return false;
+    };
+    let laya_serve = format!("{bin}/laya-serve");
+    if script == laya_serve || script.starts_with(&format!("{laya_serve} ")) {
+        return true;
+    }
+    script.starts_with('/')
+        && script.find(SERVE).is_some_and(|at| {
+            let after = &script[at + SERVE.len()..];
+            after.is_empty() || after.starts_with(" --checkpoint ")
+        })
+}
+
+/// Why Apassy may not stop the process `pid` on its port, or `Ok` when it is a server
+/// that an earlier Apassy started and left behind: the same user, launchd (PID 1) as
+/// its parent, its own process group, and the server command ([`is_server_command`]).
+pub fn stale_verdict(
+    pid: u32,
+    info: &ProcessInfo,
+    uid: u32,
+    laya_dir: &Path,
+) -> Result<(), &'static str> {
+    if info.uid != uid {
+        return Err("another user runs it");
+    }
+    if info.ppid != 1 {
+        return Err("the program that started it still runs");
+    }
+    if info.pgid != pid {
+        return Err("it does not lead its own process group");
+    }
+    if !is_server_command(&info.command, laya_dir) {
+        return Err("it is not the server command of Apassy");
+    }
+    Ok(())
+}
+
+/// The first of `paths` that is a file.
+fn first_file(paths: &[&'static str]) -> Option<&'static Path> {
+    paths
+        .iter()
+        .copied()
+        .map(Path::new)
+        .find(|path| path.is_file())
+}
+
+/// The one process that listens on `port`, when Apassy may stop it ([`stale_verdict`]).
+fn find_stale_server(port: u16, laya_dir: &Path) -> Result<u32, &'static str> {
+    const NOT_FOUND: &str = "Apassy cannot find the process on the port";
+    let port_arg = format!("-iTCP:{port}");
+    let listing = first_file(&LSOF)
+        .and_then(|lsof| read_command(lsof, &["-nP", "-w", &port_arg, "-sTCP:LISTEN", "-Fp"]))
+        .ok_or(NOT_FOUND)?;
+    let pids = parse_lsof_pids(&listing);
+    let &[pid] = pids.as_slice() else {
+        return Err(NOT_FOUND);
+    };
+    let pid_arg = pid.to_string();
+    let info = first_file(&PS)
+        .and_then(|ps| {
+            read_command(
+                ps,
+                &[
+                    "-ww", "-o", "uid=", "-o", "ppid=", "-o", "pgid=", "-o", "args=", "-p",
+                    &pid_arg,
+                ],
+            )
+        })
+        .as_deref()
+        .and_then(parse_ps_line)
+        .ok_or("Apassy cannot read the process on the port")?;
+    stale_verdict(pid, &info, rustix::process::getuid().as_raw(), laya_dir)?;
+    Ok(pid)
+}
+
+/// The output of `program` with `args`: no environment, no stdin, at most
+/// [`LOOKUP_LIMIT`]. `None` when it fails or takes longer.
+fn read_command(program: &Path, args: &[&str]) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take();
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(stdout) = stdout {
+            let _ = stdout.take(256 * 1024).read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let deadline = Instant::now() + LOOKUP_LIMIT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    String::from_utf8(reader.join().ok()?).ok()
 }
 
 fn stop_in_background(child: Child) {
@@ -3083,6 +3423,8 @@ mod tests {
         assert_eq!(get("LAYA_PORT").as_deref(), Some("8771"));
         assert_eq!(get("APASSY_LAYA_DIR").as_deref(), Some("/tmp/x/laya"));
         assert_eq!(get("APASSY_BASE_MODEL"), None, "no checkpoint, no variable");
+        // `start.sh` stops the server when its stdin pipe closes.
+        assert_eq!(get("APASSY_PARENT_PIPE").as_deref(), Some("1"));
         assert_eq!(get("LAYA_API_KEY"), None);
 
         let with_model = Ready {
@@ -4875,5 +5217,457 @@ mod tests {
             "{log_tail:?}"
         );
         server.shutdown();
+    }
+
+    #[test]
+    fn only_a_server_that_an_earlier_apassy_left_behind_may_be_stopped() {
+        let laya = Path::new("/Users/a b/Library/Application Support/Apassy/laya");
+        let bin = "/Users/a b/Library/Application Support/Apassy/laya/.venv/bin";
+        let serve = "/Applications/Apassy.app/Contents/Resources/tools/basemodel/serve.py";
+        let framework = "/opt/homebrew/Cellar/python@3.12/3.12.14/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python";
+        for command in [
+            format!("{bin}/python {serve} --checkpoint /x/apassy-base-v1.safetensors"),
+            format!("{bin}/python3.12 {serve} --checkpoint /x y/m.safetensors"),
+            format!("{framework} {serve} --checkpoint /x/m.safetensors"),
+            format!("{bin}/python {serve}"),
+            format!("{bin}/python {bin}/laya-serve"),
+            format!("{framework} {bin}/laya-serve"),
+        ] {
+            assert!(is_server_command(&command, laya), "{command}");
+        }
+        for command in [
+            format!("/usr/bin/python3 {serve} --checkpoint /x"),
+            format!("/other/laya/.venv/bin/python {serve}"),
+            format!("{bin}/python-config {serve}"),
+            format!("{bin}/python /tmp/serve.py --checkpoint /x"),
+            format!("{bin}/python {serve}.bak"),
+            format!("{bin}/python tools/basemodel/serve.py"),
+            format!("{bin}/python -m http.server 8770"),
+            format!("{bin}/python /other/.venv/bin/laya-serve"),
+            format!("/usr/bin/perl {serve}"),
+            format!("/tmp/a {framework} {serve}"),
+            framework.to_owned(),
+            String::new(),
+        ] {
+            assert!(!is_server_command(&command, laya), "{command}");
+        }
+
+        let good = format!("{bin}/python {serve} --checkpoint /x");
+        let info = |uid, ppid, pgid, command: &str| ProcessInfo {
+            uid,
+            ppid,
+            pgid,
+            command: command.to_owned(),
+        };
+        assert_eq!(
+            stale_verdict(700, &info(501, 1, 700, &good), 501, laya),
+            Ok(())
+        );
+        for (process, why) in [
+            (info(502, 1, 700, &good), "another user runs it"),
+            (
+                info(501, 650, 700, &good),
+                "the program that started it still runs",
+            ),
+            (
+                info(501, 1, 650, &good),
+                "it does not lead its own process group",
+            ),
+            (
+                info(501, 1, 700, "/usr/bin/nc -l 8770"),
+                "it is not the server command of Apassy",
+            ),
+        ] {
+            assert_eq!(stale_verdict(700, &process, 501, laya), Err(why));
+        }
+
+        assert_eq!(parse_lsof_pids("p123\nf3\np456\np123\n"), vec![123, 456]);
+        assert_eq!(parse_lsof_pids(""), Vec::<u32>::new());
+        assert_eq!(
+            parse_ps_line(
+                "  501     1 60143 /x y/.venv/bin/python /a b/serve.py --checkpoint /c d\n"
+            ),
+            Some(info(
+                501,
+                1,
+                60143,
+                "/x y/.venv/bin/python /a b/serve.py --checkpoint /c d"
+            ))
+        );
+        for line in ["", "501 1\n", "x 1 2 /bin/sh", "501 1 2 \n"] {
+            assert_eq!(parse_ps_line(line), None, "{line:?}");
+        }
+
+        assert_eq!(
+            Problem::KeyRefused {
+                port: 8770,
+                external: false
+            }
+            .text(),
+            "The bouncer brain on port 8770 refuses this Apassy's key."
+        );
+        assert_eq!(
+            Problem::KeyRefused {
+                port: 8771,
+                external: true
+            }
+            .text(),
+            "The bouncer brain on port 8771 refuses this Apassy's key. Set APASSY_BOUNCER_KEY to its LAYA_API_KEY."
+        );
+    }
+
+    /// A fake bouncer brain in Perl at `<dir>/tools/basemodel/serve.py`: `GET /health`
+    /// answers "ok", a decision with the bearer `LAYA_API_KEY` answers, any other gets
+    /// 401. `LAYA_PORT` is its port.
+    const FAKE_BRAIN: &str = r#"use strict;
+use warnings;
+use IO::Socket::INET;
+my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $ENV{LAYA_PORT},
+    Listen => 16, ReuseAddr => 1, Proto => 'tcp') or die "listen: $!";
+my $key = $ENV{LAYA_API_KEY} // '';
+while (my $client = $server->accept) {
+    my $head = '';
+    while (defined(my $line = <$client>)) { $head .= $line; last if $line eq "\r\n"; }
+    my ($length) = $head =~ /^content-length:\s*(\d+)/mi;
+    my $body = '';
+    read($client, $body, $length) if $length;
+    my ($status, $answer) = ('401 Unauthorized', '{"detail":"Unauthorized"}');
+    if ($head =~ m{^GET /health}) {
+        ($status, $answer) = ('200 OK', '{"status":"ok"}');
+    } elsif ($key ne '' && $head =~ /^authorization: Bearer \Q$key\E\r?$/mi) {
+        ($status, $answer) = ('200 OK', '{"model":"fake-base-v1","answers":{"ready":{"type":"noul","noul":0.5}}}');
+    }
+    print $client "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: "
+        . length($answer) . "\r\nConnection: close\r\n\r\n$answer";
+    close $client;
+}
+"#;
+
+    /// Ends the process group of a fake server, also when a test fails. Disarm it once
+    /// the group ended, so that a reused group ID never gets the signal.
+    struct GroupGuard(u32);
+
+    impl GroupGuard {
+        fn disarm(self) {
+            std::mem::forget(self);
+        }
+    }
+
+    impl Drop for GroupGuard {
+        fn drop(&mut self) {
+            signal_group(self.0, "-KILL");
+        }
+    }
+
+    /// A layout whose `start.sh` runs the fake brain with the key of this Apassy, and
+    /// the path of the fake brain.
+    fn fake_brain_layout(dir: &Path) -> (Layout, PathBuf) {
+        let layout = layout(dir);
+        let script = layout.script.clone().expect("script");
+        let serve = script.with_file_name("serve.py");
+        executable(
+            &script,
+            &format!("#!/bin/bash\nexec /usr/bin/perl '{}'\n", serve.display()),
+        );
+        fs::write(&serve, FAKE_BRAIN).expect("serve.py");
+        executable(&layout.python(), "#!/bin/sh\n");
+        executable(&layout.laya_serve(), "#!/bin/sh\n");
+        (layout, serve)
+    }
+
+    /// Start the fake brain with the key `key`, as `start.sh` of an earlier Apassy runs
+    /// it: `<venv>/bin/python <dir>/tools/basemodel/serve.py --checkpoint …`, in its own
+    /// process group. `orphan`: the shell between ends at once, so launchd (PID 1)
+    /// becomes its parent. Else it is a child of this test, like a server of an Apassy
+    /// that still runs. Returns the PID and the guard of its group, and the child.
+    fn start_fake_brain(
+        layout: &Layout,
+        serve: &Path,
+        port: u16,
+        key: &str,
+        orphan: bool,
+    ) -> (u32, GroupGuard, Option<Child>) {
+        use std::os::unix::process::CommandExt;
+
+        let python = layout.python();
+        let checkpoint = layout.laya_dir.join("models").join(CHECKPOINT);
+        let mut command = Command::new("/bin/bash");
+        command
+            .env("LAYA_PORT", port.to_string())
+            .env("LAYA_API_KEY", key)
+            .stdin(Stdio::null());
+        let (pid, child) = if orphan {
+            // `set -m`: the job gets its own process group.
+            let output = command
+                .args([
+                    "-c",
+                    "set -m; exec -a \"$0\" /usr/bin/perl \"$@\" </dev/null >/dev/null 2>&1 & echo $!",
+                ])
+                .arg(&python)
+                .arg(serve)
+                .arg("--checkpoint")
+                .arg(&checkpoint)
+                .stderr(Stdio::null())
+                .output()
+                .expect("start the orphan");
+            let pid: u32 = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse()
+                .expect("pid of the orphan");
+            (pid, None)
+        } else {
+            let child = command
+                .args(["-c", "exec -a \"$0\" /usr/bin/perl \"$@\""])
+                .arg(&python)
+                .arg(serve)
+                .arg("--checkpoint")
+                .arg(&checkpoint)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .expect("start the server");
+            (child.id(), Some(child))
+        };
+        let guard = GroupGuard(pid);
+        let probe = BouncerClient::new(&format!("http://127.0.0.1:{port}")).expect("client");
+        wait_until(Duration::from_secs(10), "the fake brain answers", || {
+            probe.probe_health(PROBE_TIMEOUT) == Health::Healthy
+        });
+        (pid, guard, child)
+    }
+
+    fn settings_at(start: StartMode, port: u16) -> BouncerSettings {
+        BouncerSettings {
+            start,
+            idle_minutes: 10,
+            url: Some(format!("http://127.0.0.1:{port}")),
+        }
+    }
+
+    /// A server that an earlier Apassy started and left behind (parent launchd, the key
+    /// of that start) answers 401. In both managed modes Apassy stops it and starts its
+    /// own, and the log says so.
+    #[test]
+    fn an_orphan_with_the_wrong_key_is_replaced() {
+        for start in [StartMode::WhenNeeded, StartMode::WithApassy] {
+            let dir = TempDir::new().expect("temp dir");
+            let (layout, serve) = fake_brain_layout(dir.path());
+            let port = free_port();
+            let (orphan, guard, _) = start_fake_brain(&layout, &serve, port, "old-key", true);
+            let server = ModelServer::start_timed(
+                None,
+                settings_at(start, port),
+                layout.clone(),
+                Host::none(),
+                fast_timing(None),
+            );
+            server
+                .ensure_running(Duration::from_secs(20))
+                .unwrap_or_else(|reason| panic!("{start:?}: {reason}"));
+            assert_eq!(
+                server.state(),
+                ServerState::Running {
+                    model: Some("fake-base-v1".to_owned()),
+                    outside: false,
+                },
+                "{start:?}"
+            );
+            assert!(server.status().owned, "{start:?}");
+            wait_until(Duration::from_secs(5), "the orphan ended", || {
+                !group_exists(orphan)
+            });
+            guard.disarm();
+            let log = fs::read_to_string(&layout.log).expect("log");
+            assert!(
+                log.contains(&format!(
+                    "port {port} refuses the key of this Apassy. Apassy stopped it (process {orphan}"
+                )),
+                "{log}"
+            );
+            server.shutdown();
+        }
+    }
+
+    /// Apassy never stops a server whose parent still runs (another Apassy), a server
+    /// in "Managed outside Apassy", or one that a LaunchAgent starts. It fails closed
+    /// with one short sentence.
+    #[test]
+    fn a_listener_with_a_live_parent_or_in_external_mode_is_not_stopped() {
+        let refused =
+            |port: u16| format!("The bouncer brain on port {port} refuses this Apassy's key.");
+
+        // A server of an Apassy that still runs: its parent is this test.
+        let dir = TempDir::new().expect("temp dir");
+        let (layout, serve) = fake_brain_layout(dir.path());
+        let port = free_port();
+        let (_, guard, child) = start_fake_brain(&layout, &serve, port, "other-key", false);
+        let mut child = child.expect("child");
+        let server = ModelServer::start_timed(
+            None,
+            settings_at(StartMode::WhenNeeded, port),
+            layout.clone(),
+            Host::none(),
+            fast_timing(None),
+        );
+        assert_eq!(
+            server.ensure_running(Duration::from_secs(20)),
+            Err(refused(port))
+        );
+        assert_eq!(
+            server.before_model(),
+            Err(refused(port)),
+            "the next run fails closed at once"
+        );
+        assert!(
+            matches!(child.try_wait(), Ok(None)),
+            "the server still runs"
+        );
+        assert!(!server.status().owned);
+        let log = fs::read_to_string(&layout.log).expect("log");
+        assert!(log.contains("Apassy did not stop it"), "{log}");
+        assert!(!log.contains("Apassy stopped it"), "{log}");
+        server.shutdown();
+        drop(guard);
+        let _ = child.wait();
+
+        // "Managed outside Apassy": nothing is stopped, also an orphan.
+        let dir = TempDir::new().expect("temp dir");
+        let (layout, serve) = fake_brain_layout(dir.path());
+        let port = free_port();
+        let (orphan, _guard, _) = start_fake_brain(&layout, &serve, port, "other-key", true);
+        let server = ModelServer::start_timed(
+            None,
+            settings_at(StartMode::External, port),
+            layout.clone(),
+            Host::none(),
+            fast_timing(None),
+        );
+        let external = format!(
+            "{} Set APASSY_BOUNCER_KEY to its LAYA_API_KEY.",
+            refused(port)
+        );
+        assert_eq!(
+            server.ensure_running(Duration::from_secs(20)),
+            Err(external)
+        );
+        thread::sleep(Duration::from_millis(500));
+        assert!(group_exists(orphan), "the outside server still runs");
+        assert!(
+            !layout.log.exists(),
+            "no line of Apassy: {:?}",
+            log_tail(&layout.log, 6)
+        );
+        server.shutdown();
+
+        // A LaunchAgent that runs start.sh would start it again (macOS: plutil).
+        #[cfg(target_os = "macos")]
+        {
+            let dir = TempDir::new().expect("temp dir");
+            let (layout, serve) = fake_brain_layout(dir.path());
+            let agents = dir.path().join("LaunchAgents");
+            fs::create_dir_all(&agents).expect("dir");
+            fs::write(
+                agents.join("com.example.bouncer.plist"),
+                plist(
+                    "com.example.bouncer",
+                    "/Applications/Apassy.app/Contents/Resources/tools/basemodel/start.sh",
+                    None,
+                ),
+            )
+            .expect("plist");
+            let port = free_port();
+            let (orphan, _guard, _) = start_fake_brain(&layout, &serve, port, "other-key", true);
+            let server = ModelServer::start_timed(
+                None,
+                settings_at(StartMode::WhenNeeded, port),
+                layout.clone(),
+                Host {
+                    uv_dirs: Vec::new(),
+                    launch_agents: Some(agents),
+                    hf_cache: None,
+                },
+                fast_timing(None),
+            );
+            assert_eq!(
+                server.ensure_running(Duration::from_secs(20)),
+                Err(refused(port))
+            );
+            assert!(
+                group_exists(orphan),
+                "the server of the LaunchAgent still runs"
+            );
+            let log = fs::read_to_string(&layout.log).expect("log");
+            assert!(
+                log.contains("Apassy did not stop it: a LaunchAgent runs start.sh."),
+                "{log}"
+            );
+            server.shutdown();
+        }
+    }
+
+    /// The real `start.sh`: a server that Apassy starts ends when the write end of its
+    /// stdin pipe closes, as when Apassy crashes or gets SIGKILL. Without
+    /// `APASSY_PARENT_PIPE` (a LaunchAgent, Terminal), it keeps running.
+    #[test]
+    fn the_child_exits_after_the_pipe_write_end_closes() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = TempDir::new().expect("temp dir");
+        let laya_dir = dir.path().join("laya");
+        // The fake Python of the environment: the server waits.
+        executable(
+            &laya_dir.join(".venv/bin/python"),
+            "#!/bin/sh\nexec sleep 60\n",
+        );
+        let checkpoint = dir.path().join(CHECKPOINT);
+        fs::write(&checkpoint, b"weights").expect("checkpoint");
+        let ready = Ready {
+            script: Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/basemodel/start.sh"),
+            laya_dir,
+            checkpoint: Some(checkpoint),
+        };
+        let log = dir.path().join("bouncer.log");
+        let mut child = spawn_server(&ready, free_port(), Some("k"), &log).expect("spawn");
+        let pgid = child.id();
+        let guard = GroupGuard(pgid);
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            matches!(child.try_wait(), Ok(None)),
+            "it runs while the pipe is open"
+        );
+        drop(child.stdin.take());
+        let mut status = None;
+        wait_until(Duration::from_secs(10), "the server ends", || {
+            status = child.try_wait().ok().flatten();
+            status.is_some()
+        });
+        assert_eq!(
+            status.and_then(|status| status.signal()),
+            Some(15),
+            "SIGTERM"
+        );
+        wait_until(Duration::from_secs(10), "the process group ends", || {
+            !group_exists(pgid)
+        });
+        guard.disarm();
+        let text = fs::read_to_string(&log).expect("log");
+        assert!(text.contains("start: base model"), "{text}");
+
+        // Without the variable, an end of stdin does not stop it.
+        let mut command = server_command(&ready, free_port(), None);
+        command
+            .env_remove("APASSY_PARENT_PIPE")
+            .stdin(Stdio::null());
+        let mut child = command
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        let guard = GroupGuard(child.id());
+        thread::sleep(Duration::from_millis(1500));
+        assert!(matches!(child.try_wait(), Ok(None)), "it still runs");
+        terminate(child, STOP_GRACE);
+        guard.disarm();
     }
 }
