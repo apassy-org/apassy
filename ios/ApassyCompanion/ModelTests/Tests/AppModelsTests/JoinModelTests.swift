@@ -26,11 +26,12 @@ struct JoinModelTests {
 
         init(
             biometry: Biometry = .faceID, deviceName: String = "Test iPhone",
+            purpose: JoinModel.Purpose = .vault,
             answerKey: (@Sendable (_ team: String?) throws -> Data)? = nil
         ) {
             model = JoinModel(
                 service: service, passphraseStore: store, settings: settings, biometry: biometry,
-                deviceName: deviceName, pollInterval: .milliseconds(20),
+                deviceName: deviceName, purpose: purpose, pollInterval: .milliseconds(20),
                 isAway: { [unowned self] in away }, answerKey: answerKey,
                 onFinished: { [unowned self] vault in finished.append(vault) },
                 onCancel: { [unowned self] in cancelled += 1 },
@@ -65,6 +66,25 @@ struct JoinModelTests {
         #expect(fixture.model.step == .name(link: link))
         #expect(fixture.model.scanNote == nil)
         #expect(fixture.companionCodes.isEmpty)
+    }
+
+    @Test("a join for approvals takes the device link of the Mac and adds the vault the same way")
+    func approvalsJoin() async {
+        let fixture = Fixture(purpose: .approvals)
+        #expect(fixture.model.purpose == .approvals)
+        #expect(await fixture.toPassphrase(link: link))
+        await fixture.model.finish(passphrase: PreviewVaultService.passphrase)
+        fixture.model.notNow()
+        fixture.model.complete()
+        #expect(fixture.finished.count == 1)
+    }
+
+    @Test("the approvals instructions name the place of the Mac today, not the Wi-Fi Pair…")
+    func approvalsInstructions() {
+        #expect(JoinModel.approvalsInstructions.contains("Settings > Devices"))
+        #expect(JoinModel.approvalsInstructions.contains("“Add an iPhone or a Mac…”"))
+        #expect(!JoinModel.approvalsInstructions.contains("Pair…"))
+        #expect(JoinModel.approvalsICloudNote.contains("Connect this iPhone"))
     }
 
     @Test("a valid companion QR from either scan entry routes to companion pairing")

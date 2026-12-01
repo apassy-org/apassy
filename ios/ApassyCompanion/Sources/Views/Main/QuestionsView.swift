@@ -7,6 +7,8 @@ import UIKit
 struct ConnectQuestionsView: View {
     @Bindable var model: QuestionsModel
     @State private var link = ""
+    /// The owner answered the notification question after the connection.
+    @State private var notificationsAnswered = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -42,7 +44,7 @@ struct ConnectQuestionsView: View {
                         if case .failed(let message) = model.attach {
                             Text(message).foregroundStyle(.red)
                         } else {
-                            Text("On your Mac: Settings > Devices > Get approvals on your iPhone. Use the same vault from iCloud Drive on this iPhone. After reinstalling, remove the old iPhone in Devices on the Mac, then make a new pairing code.")
+                            Text("On your Mac, open Apassy > Settings > Devices, and select “Add an iPhone or a Mac…”. Use the same vault on this iPhone. After a reinstall, remove the old iPhone there first.")
                         }
                     }
                 case .companion:
@@ -63,9 +65,14 @@ struct ConnectQuestionsView: View {
                 case .attached:
                     Section {
                         Label("Connected. Requests from your Mac appear on this iPhone on any network.", systemImage: "checkmark.circle")
-                        Button("Open Requests") { dismiss() }
                     }
-                    RequestsNotificationSettings(model: model)
+                    // The next step asks for notifications while they are off (review IOS-03).
+                    if !model.notificationsOn && !notificationsAnswered {
+                        NotificationsAskSection(model: model) { notificationsAnswered = true }
+                    } else {
+                        Section { Button("Open Requests") { dismiss() } }
+                        RequestsNotificationSettings(model: model)
+                    }
                 }
             }
             .navigationTitle("Connect this iPhone")
@@ -128,6 +135,75 @@ struct ApprovalsHub: View {
 
     var body: some View {
         DecisionsView(questions: questions, companion: companion, onSettings: onSettings, isPresented: isPresented)
+    }
+}
+
+/// The question right after a pairing for approvals: notifications, with one line on why. Turn On
+/// asks iOS, an explicit owner action (`QuestionsModel.setNotifications`).
+enum NotificationsAsk {
+    static let title = "Get notified when an agent asks?"
+    static let why = "So you see questions in time."
+    static let turnOn = "Turn On Notifications"
+    static let notNow = "Not Now"
+}
+
+/// `NotificationsAsk` as the last screen of the join flow.
+struct NotificationsAskScreen: View {
+    let model: QuestionsModel
+    let answered: () -> Void
+    @State private var working = false
+
+    var body: some View {
+        PairingScreen {
+            PairingHero(symbol: "bell.badge.fill", title: NotificationsAsk.title, message: NotificationsAsk.why)
+        } actions: {
+            Button {
+                working = true
+                Task {
+                    await model.setNotifications(true)
+                    working = false
+                    answered()
+                }
+            } label: {
+                Text(NotificationsAsk.turnOn).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.glassProminent)
+            .disabled(working)
+            Button(action: answered) {
+                Text(NotificationsAsk.notNow).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.glass)
+            .disabled(working)
+        }
+    }
+}
+
+/// `NotificationsAsk` as a section of "Connect this iPhone".
+struct NotificationsAskSection: View {
+    let model: QuestionsModel
+    let answered: () -> Void
+    @State private var working = false
+
+    var body: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(NotificationsAsk.title).font(.headline)
+                Text(NotificationsAsk.why).foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            Button(NotificationsAsk.turnOn) {
+                working = true
+                Task {
+                    await model.setNotifications(true)
+                    working = false
+                    answered()
+                }
+            }
+            .bold()
+            .disabled(working)
+            Button(NotificationsAsk.notNow, action: answered)
+                .disabled(working)
+        }
     }
 }
 

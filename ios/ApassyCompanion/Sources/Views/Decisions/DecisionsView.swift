@@ -1,6 +1,7 @@
 import ApassyCompanionKit
 import ApassyVaultKit
 import SwiftUI
+import UIKit
 
 /// Source-qualified navigation in Requests.
 enum DecisionRoute: Hashable {
@@ -25,6 +26,7 @@ enum DecisionRoute: Hashable {
 struct DecisionsView: View {
     @Environment(RootModel.self) private var root: RootModel?
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     let questions: QuestionsModel?
     let companion: AppModel
     var onSettings: (() -> Void)?
@@ -213,6 +215,7 @@ struct DecisionsView: View {
             model.contexts.contains { $0.error != nil && !model.isUnreachableNode($0) }
         } ?? false
         return RequestsList {
+            notificationsOffRow
             if waiting.isEmpty && access.isEmpty && relayAccess.isEmpty && (questions?.lockedVaults.isEmpty ?? true) && !hasUnavailableVaults {
                 emptyWaiting
                     .listRowBackground(Color.clear)
@@ -380,6 +383,44 @@ struct DecisionsView: View {
         }
     }
 
+    /// One row while notifications are off and a vault sends its requests here: the way to turn
+    /// them on stays on Requests, not only in Settings (review IOS-03).
+    @ViewBuilder
+    private var notificationsOffRow: some View {
+        if let questions, root?.isDemo != true, questions.phase == .ready || questions.phase == .locked {
+            if !questions.notificationsOn {
+                Section {
+                    Button {
+                        Task { await questions.setNotifications(true) }
+                    } label: {
+                        notificationsOffLabel(action: "Turn On")
+                    }
+                    .accessibilityIdentifier("requests.notificationsOff")
+                }
+            } else if questions.notificationStatus == .denied {
+                Section {
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    } label: {
+                        notificationsOffLabel(action: "Open Settings")
+                    }
+                    .accessibilityIdentifier("requests.notificationsOff")
+                }
+            }
+        }
+    }
+
+    private func notificationsOffLabel(action: String) -> some View {
+        HStack {
+            Label("Notifications are off", systemImage: "bell.slash")
+                .foregroundStyle(.primary)
+            Spacer(minLength: 8)
+            Text(action).foregroundStyle(.tint)
+        }
+        .frame(minHeight: 44)
+        .contentShape(.rect)
+    }
+
     @ViewBuilder
     private var notices: some View {
         if let questions {
@@ -444,17 +485,16 @@ struct DecisionsView: View {
                 }
             }
         }
-        if destination == .waiting {
+        // The Mac makes no new Wi-Fi pairing codes (ADR 0028): "Mac on Wi-Fi" shows only while one
+        // is paired, and the menu only when it has an item.
+        if destination == .waiting, questions?.canConnect == true || session != nil {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    if let questions {
-                        if questions.canConnect {
-                            Button("Connect this iPhone", systemImage: "qrcode.viewfinder") { connect() }
-                        }
+                    if let questions, questions.canConnect {
+                        Button("Connect this iPhone", systemImage: "qrcode.viewfinder") { connect() }
                     }
-                    Button(session.map { "\($0.macName) on Wi-Fi" } ?? "Mac on Wi-Fi", systemImage: "wifi") {
-                        // The demo pairs with no Mac: the pairing would make keys in the keychain.
-                        if root?.isDemo == true { root?.showNotAvailableInDemo() } else { showsMac = true }
+                    if let session {
+                        Button("\(session.macName) on Wi-Fi", systemImage: "wifi") { showsMac = true }
                     }
                 } label: {
                     Label("Devices", systemImage: "ellipsis")

@@ -1,7 +1,7 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// No vault and no pairing yet: add the vault of the Mac, only approve agent runs, or try the demo.
+/// No vault and no pairing yet: add the vault of the Mac, approve agent runs, or try the demo.
 struct AppWelcomeView: View {
     @Environment(RootModel.self) private var root
 
@@ -51,9 +51,10 @@ struct AppWelcomeView: View {
             Button {
                 root.approveOnly()
             } label: {
-                Text("Only approve agent runs").frame(maxWidth: .infinity)
+                Text("Approve agent runs").frame(maxWidth: .infinity)
             }
             .buttonStyle(.glass)
+            .accessibilityIdentifier("welcome.approve")
             // Try the app without a Mac: a vault of sample data in memory (`AppShell`).
             Button {
                 root.tryDemo()

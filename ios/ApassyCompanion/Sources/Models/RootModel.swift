@@ -168,15 +168,16 @@ final class RootModel {
         screen = .addVault
     }
 
-    func joinTeam() {
+    func joinTeam(purpose: JoinModel.Purpose = .vault) {
         guard case .addVault = screen, let vault else { return }
         screen = .join(
             JoinModel(
                 service: vault.service, passphraseStore: vault.passphraseStore, settings: settings,
                 biometry: vault.gate.biometry, deviceName: settings.deviceName ?? DeviceName.current(),
+                purpose: purpose,
                 isAway: { [weak vault] in vault?.isInBackground ?? false },
                 answerKey: { [answerSigners] team in try answerSigners.joinKey(team: team) },
-                onFinished: { [weak self] _ in self?.finishAddVault() },
+                onFinished: { [weak self] _ in self?.finishAddVault(openRequests: purpose == .approvals) },
                 onCancel: { [weak self] in self?.cancelAddVault() },
                 onCompanionCode: { [weak self] code in self?.pairCompanion(code: code) }))
     }
@@ -193,7 +194,7 @@ final class RootModel {
     private func prepareCompanion(code: String) -> String? {
         guard case .pairing(let model) = companion.phase else {
             return
-                "This iPhone is already paired with a Mac on Wi-Fi, and that pairing is for one Mac. To answer several Macs, use Questions through the relay: on each Mac, open Settings > Devices > Notifications through the relay > Add an iPhone."
+                "This iPhone is already paired with a Mac on Wi-Fi, and that pairing is for one Mac. To answer several Macs, on each Mac open Apassy > Settings > Devices and select “Add an iPhone or a Mac…”."
         }
         return model.receiveCode(code)
     }
@@ -223,7 +224,7 @@ final class RootModel {
         route()
     }
 
-    func addICloudVault() {
+    func addICloudVault(openRequests: Bool = false) {
         guard case .addVault = screen, let vault else { return }
         screen = .iCloud(
             ICloudVaultModel(
@@ -232,14 +233,17 @@ final class RootModel {
                 isAway: { [weak vault] in vault?.isInBackground ?? false },
                 readAutoFillEnabled: { await ASCredentialIdentityStore.shared.state().isEnabled },
                 openAutoFillSettings: { try await ASSettingsHelper.openCredentialProviderAppSettings() },
-                onFinished: { [weak self] _ in self?.finishAddVault() },
+                onFinished: { [weak self] _ in self?.finishAddVault(openRequests: openRequests) },
                 onCancel: { [weak self] in self?.cancelAddVault() }))
     }
 
-    private func finishAddVault() {
+    /// `openRequests`: the owner came to approve agent runs, so the vault opens on Requests, where
+    /// "Connect this iPhone" and the notifications are.
+    private func finishAddVault(openRequests: Bool = false) {
         Task {
             await vault?.didJoin()
             route()
+            if openRequests, case .vault = screen { questionsRequested = true }
         }
     }
 
@@ -253,9 +257,27 @@ final class RootModel {
         }
     }
 
-    /// "Only approve agent runs" on the welcome.
+    /// "Approve agent runs" on the welcome. Approvals reach an iPhone through a vault on it: the
+    /// code of "Add an iPhone or a Mac…" in Settings > Devices of the Mac adds the vault of a Mac
+    /// that syncs through the relay, with its approvals. The Wi-Fi pairing of the companion has no
+    /// new codes on the Mac (ADR 0028), so it is no longer a way in.
     func approveOnly() {
         guard !isDemo else { return showNotAvailableInDemo() }
+        addVault()
+        joinTeam(purpose: .approvals)
+    }
+
+    /// "Vault in iCloud Drive" on the approvals instructions: the vault comes from Files, and
+    /// Requests connects it after.
+    func approvalsFromICloud() {
+        guard case .join(let model) = screen, model.purpose == .approvals else { return }
+        screen = .addVault
+        addICloudVault(openRequests: true)
+    }
+
+    /// The core failed, but a Mac on Wi-Fi is paired: its approvals still work without the vault.
+    func showCompanion() {
+        guard !isDemo, companionIsPaired else { return }
         screen = .companion
     }
 

@@ -5,7 +5,10 @@ import SwiftUI
 /// Adding the vault of the Mac to this iPhone (`JoinModel`): one screen per step.
 struct JoinFlowView: View {
     @Bindable var model: JoinModel
+    @Environment(RootModel.self) private var root: RootModel?
     @State private var passphrase = ""
+    /// The owner answered the notification question of the last step.
+    @State private var notificationsAnswered = false
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -36,10 +39,20 @@ struct JoinFlowView: View {
     private var instructions: some View {
         PairingScreen {
             VStack(spacing: 20) {
-                PairingHero(
-                    symbol: "macbook.and.iphone", title: "Join from your Mac",
-                    message:
-                        "On your Mac, open Apassy > Settings > Vault > Sync, and select “Add a device…”. The Mac shows a QR code.")
+                if model.purpose == .approvals {
+                    PairingHero(
+                        symbol: "checkmark.seal.fill", title: "Approve agent runs",
+                        message: JoinModel.approvalsInstructions)
+                    Text(JoinModel.approvalsICloudNote)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                } else {
+                    PairingHero(
+                        symbol: "macbook.and.iphone", title: "Join from your Mac",
+                        message:
+                            "On your Mac, open Apassy > Settings > Vault > Sync, and select “Add a device…”. The Mac shows a QR code.")
+                }
                 if let note = model.scanNote {
                     CalloutView(symbol: "exclamationmark.triangle.fill", text: note)
                 }
@@ -51,7 +64,16 @@ struct JoinFlowView: View {
                 Label("Scan the QR code", systemImage: "qrcode.viewfinder").frame(maxWidth: .infinity)
             }
             .buttonStyle(.glassProminent)
+            .accessibilityIdentifier("join.scan")
             paste
+            if model.purpose == .approvals {
+                Button {
+                    root?.approvalsFromICloud()
+                } label: {
+                    Label("Vault in iCloud Drive", systemImage: "icloud").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.glass)
+            }
             cancelButton
         }
     }
@@ -244,7 +266,20 @@ struct JoinFlowView: View {
         }
     }
 
+    /// After a join for approvals, the next step asks for notifications while they are off: the
+    /// phone is there to tell the owner in time (ADR 0026 §8, review IOS-03).
+    @ViewBuilder
     private func done(_ vault: VaultEntry) -> some View {
+        if model.purpose == .approvals, let questions = root?.questions, !questions.notificationsOn,
+            !notificationsAnswered
+        {
+            NotificationsAskScreen(model: questions) { notificationsAnswered = true }
+        } else {
+            joined(vault)
+        }
+    }
+
+    private func joined(_ vault: VaultEntry) -> some View {
         PairingScreen {
             VStack(spacing: 20) {
                 PairingHero(
