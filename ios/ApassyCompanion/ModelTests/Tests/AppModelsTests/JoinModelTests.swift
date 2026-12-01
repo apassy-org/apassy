@@ -49,13 +49,38 @@ struct JoinModelTests {
         }
     }
 
-    @Test("text that is not a device link only sets a note")
+    @Test("text that is not an Apassy code only sets the one plain line")
     func notALink() {
         let fixture = Fixture()
         fixture.model.showScanner()
         fixture.model.handleCode("https://example.com")
-        #expect(fixture.model.scanNote != nil)
+        #expect(fixture.model.scanNote == ApassyCode.notApassyText)
         #expect(fixture.model.step == .scan)
+    }
+
+    @Test("the scanner takes each kind of the Mac's codes, and never calls one of them not an Apassy code")
+    func everyKindOfCode() {
+        let device = "https://100.64.0.7:8444/link#apassy_lnk_t_7k2m5q4x3c_\(String(repeating: "ab", count: 32))&pin=\(Self.pin)"
+        let connect = "apassy_alk_acc_k7m2q4x3ca_\(String(repeating: "cd", count: 32))_\(String(repeating: "ab", count: 16))"
+        let node = "https://100.64.0.7:8444/pair#apassy_tcd_\(String(repeating: "cd", count: 32))&pin=\(Self.pin)"
+        for (code, step) in [(device, JoinModel.Step.name(link: device)), (connect, .name(link: connect))] {
+            let fixture = Fixture(purpose: .approvals)
+            fixture.model.showScanner()
+            fixture.model.handleCode(" \(code)\n")
+            #expect(fixture.model.step == step)
+            #expect(fixture.model.scanNote == nil)
+        }
+        let wifi = Fixture()
+        wifi.model.showScanner()
+        wifi.model.handleCode(pairingLinkText(expiresIn: 300))
+        #expect(wifi.companionCodes.count == 1)
+        let pairing = Fixture()
+        pairing.model.showScanner()
+        pairing.model.handleCode(node)
+        #expect(pairing.model.scanNote == JoinModel.nodePairingNote)
+        for note in [wifi.model.scanNote, pairing.model.scanNote] {
+            #expect(note != ApassyCode.notApassyText)
+        }
     }
 
     @Test("a device link goes to the name step")
@@ -81,8 +106,8 @@ struct JoinModelTests {
 
     @Test("the approvals instructions name the place of the Mac today, not the Wi-Fi Pair…")
     func approvalsInstructions() {
-        #expect(JoinModel.approvalsInstructions.contains("Settings > Devices"))
-        #expect(JoinModel.approvalsInstructions.contains("“Add an iPhone or a Mac…”"))
+        #expect(JoinModel.approvalsInstructions.contains("Settings › Devices › Add a Device…"))
+        #expect(!JoinModel.approvalsInstructions.contains("Add an iPhone or a Mac"))
         #expect(!JoinModel.approvalsInstructions.contains("Pair…"))
         #expect(JoinModel.approvalsICloudNote.contains("Connect this iPhone"))
     }
@@ -381,7 +406,7 @@ struct JoinModelTests {
         }
         #expect(!vault.isNode)
         #expect(fixture.model.syncLine(for: vault) == "Apassy syncs it with your Mac through the relay.")
-        #expect(DeviceRoute.of(vault) == .viaApassyRelay)
+        #expect(DeviceRoute.of(vault) == .viaServer(hosted: true))
     }
 
     @Test("a node that does not answer asks for Tailscale on this iPhone")

@@ -34,6 +34,8 @@ struct DecisionsView: View {
     var isPresented = false
     @State private var path: [DecisionRoute] = []
     @State private var showsConnect = false
+    /// The device link that another flow read, for "Connect this iPhone" (`RootModel.connectRequest`).
+    @State private var connectCode: String?
     @State private var showsMac = false
     @State private var localSheetPresented = false
     @State private var destination = Destination.waiting
@@ -58,6 +60,18 @@ struct DecisionsView: View {
     /// "Connect this iPhone": the scanner of a Connect code, except in the demo.
     private func connect() {
         if root?.isDemo == true { root?.showNotAvailableInDemo() } else { showsConnect = true }
+    }
+
+    /// "Connect this iPhone" asked from another flow (the Wi-Fi pairing that the Mac no longer
+    /// offers): it opens here once the sheet of the Mac on Wi-Fi has closed.
+    private func openConnectRequest() {
+        guard root?.connectRequest != nil, !showsConnect else { return }
+        if showsMac {
+            showsMac = false
+            return
+        }
+        connectCode = root?.takeConnectRequest()?.code
+        connect()
     }
 
     private var requestsListVisible: Bool {
@@ -110,16 +124,19 @@ struct DecisionsView: View {
         }
         .sheet(isPresented: $showsConnect, onDismiss: {
             localSheetPresented = false
-            let opensCompanion = questions?.attach == .companion
-            questions?.dismissAttach()
-            if opensCompanion { root?.openPreparedCompanion() }
+            connectCode = nil
+            if let root { root.connectSheetDismissed() } else { questions?.dismissAttach() }
         }) {
             if let questions {
-                ConnectQuestionsView(model: questions)
+                ConnectQuestionsView(model: questions, initialCode: connectCode)
                     .onAppear { localSheetPresented = true }
             }
         }
-        .sheet(isPresented: $showsMac, onDismiss: { localSheetPresented = false }) {
+        .onChange(of: root?.connectRequest, initial: true) { openConnectRequest() }
+        .sheet(isPresented: $showsMac, onDismiss: {
+            localSheetPresented = false
+            openConnectRequest()
+        }) {
             ApprovalsView(app: companion)
                 .presentationDragIndicator(.visible)
                 .onAppear { localSheetPresented = true }

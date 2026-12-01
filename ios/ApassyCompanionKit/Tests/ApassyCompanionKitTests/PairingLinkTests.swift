@@ -163,7 +163,8 @@ struct PairingLinkTests {
         ]
         for error in errors {
             let text = error.errorDescription ?? ""
-            #expect(text.hasSuffix("."))
+            // A sentence, or the Mac's button "Add a Device…" at its end.
+            #expect(text.hasSuffix(".") || text.hasSuffix("Add a Device…"))
             #expect(!text.contains("PairingLinkError"))
         }
     }

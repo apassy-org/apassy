@@ -1,3 +1,4 @@
+import ApassyCompanionKit
 import Foundation
 import Observation
 
@@ -349,8 +350,9 @@ public final class WatchAppModel {
             }
         }
         let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard WatchConnectLink.isConnectLink(trimmed), let team = WatchConnectLink.team(of: trimmed) else {
-            return "This is not an Apassy Connect code. Show the code of Settings › Devices on your Mac."
+        let classified = ApassyCode.classify(trimmed)
+        guard WatchConnectLink.problem(classified) == nil, let team = WatchConnectLink.team(of: trimmed) else {
+            return WatchConnectLink.problem(classified) ?? ApassyCode.notApassyText
         }
         let wasRemoved = screen == .removed
         connectGeneration += 1

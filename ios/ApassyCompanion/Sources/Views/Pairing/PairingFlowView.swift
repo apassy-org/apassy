@@ -1,3 +1,4 @@
+import ApassyCompanionKit
 import SwiftUI
 
 /// The pairing flow. It shows one screen for each step of `PairingModel`.
@@ -27,7 +28,7 @@ struct PairingFlowView: View {
                 PairingResultView(
                     symbol: "clock.badge.exclamationmark.fill", tint: .orange, title: "The code has expired",
                     message:
-                        "The pairing window of your Mac ended. Select \"Pair an iPhone\" in Apassy on your Mac to make a new code. Nothing is paired.",
+                        "The pairing window of your Mac ended. Nothing is paired. \(ApassyCode.macPlace)",
                     model: model)
             case .failed(let title, let message):
                 PairingResultView(

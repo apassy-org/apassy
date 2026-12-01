@@ -10,7 +10,7 @@ struct AddVaultChoiceView: View {
         PairingScreen {
             PairingHero(
                 symbol: "externaldrive.badge.plus", title: "Add a vault",
-                message: "Open your vault from iCloud Drive, or join a vault that your Mac syncs through the Apassy relay.")
+                message: "Open your vault from iCloud Drive, or scan the code of your Mac.")
         } actions: {
             Button {
                 root.addICloudVault()
@@ -21,7 +21,7 @@ struct AddVaultChoiceView: View {
             Button {
                 root.joinTeam()
             } label: {
-                Label("From your Mac · Apassy relay", systemImage: "macbook.and.iphone").frame(maxWidth: .infinity)
+                Label("From your Mac", systemImage: "macbook.and.iphone").frame(maxWidth: .infinity)
             }
             .buttonStyle(.glass)
             Button("Cancel") { root.cancelAddVault() }

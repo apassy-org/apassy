@@ -13,7 +13,7 @@ struct AddAppleWatchView: View {
     var body: some View {
         Form {
             Section {
-                numbered(1, "On your Mac, open Apassy › Settings › Devices › Add an iPhone or a Mac…")
+                numbered(1, "On your Mac, open Apassy › Settings › Devices › Add a Device…")
                 numbered(2, "Scan the code with this iPhone.")
                 numbered(3, "Check the words on your watch and your Mac.")
             } footer: {
@@ -23,7 +23,7 @@ struct AddAppleWatchView: View {
             case .scanning:
                 Section {
                     CodeScannerPanel(
-                        accessibilityLabel: "Camera for the Connect code", use: "to read the Connect code on your Mac"
+                        accessibilityLabel: "Camera for the code of your Mac", use: "to read the code on your Mac"
                     ) { code in scan.receive(code, isReachable: watch.isReachable) }
                     Button("Cancel", role: .cancel) { scan.cancelScanning() }
                 }

@@ -13,6 +13,8 @@ struct PairingModelTests {
         let mac: ScriptedPairingMac
         let store = InMemoryPairingStore()
         var paired: [PairingRecord] = []
+        /// What went to the flow that takes the Mac's code instead (nil: "Connect this iPhone").
+        var connectInstead: [String?] = []
         var model: PairingModel!
 
         init(polls: [ScriptedPairingMac.Poll], deviceName: String = "Test iPhone", notice: String? = nil) {
@@ -23,6 +25,7 @@ struct PairingModelTests {
                 makeClient: { [mac] link, keys in
                     CompanionClient(link: link, deviceID: DeviceID.random(), keys: keys, transport: mac)
                 },
+                onConnectInstead: { [unowned self] code in connectInstead.append(code) },
                 onPaired: { [unowned self] record, _ in paired.append(record) })
         }
 
@@ -65,11 +68,48 @@ struct PairingModelTests {
         #expect(f.model.step == .scan)
         f.model.handleScan("https://example.test/not-a-link")
         #expect(f.model.step == .scan)
-        #expect(f.model.scanNote != nil)
+        #expect(f.model.scanNote == ApassyCode.notApassyText)
         f.model.handleScan(pairingLinkText(expiresIn: -10))
         #expect(f.model.step == .scan)
         #expect(f.model.scanNote == PairingLinkError.expired.errorDescription)
         #expect(f.mac.requests.isEmpty)
+    }
+
+    @Test("the Mac's device link or Connect code in the Wi-Fi scanner goes to the flow that takes it")
+    func otherCodesGoToTheirFlow() {
+        let device =
+            "https://apassy-relay.wyderka.cc/link#apassy_lnk_t_7k2m5q4x3c_\(String(repeating: "ab", count: 32))&handoff=2.oKGio6SlpqeoqaqrrK2urw.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8.BAIX5hfwtkQ5KCePlpmeaaI6TywVK99tbN9m5bgCgtTtGUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"
+        let connect = "apassy_alk_acc_k7m2q4x3ca_\(String(repeating: "cd", count: 32))_\(String(repeating: "ab", count: 16))"
+        let f = Fixture(polls: [])
+        f.model.startScanning()
+        f.model.handleScan(" \(device)\n")
+        f.model.handleScan(connect)
+        #expect(f.connectInstead == [device, connect])
+        #expect(f.model.scanNote == nil)
+        #expect(f.mac.requests.isEmpty)
+        // A node pairing code keeps its own note; nothing says "not an Apassy code" for it.
+        f.model.handleScan("https://100.64.0.7:8444/pair#apassy_tcd_\(String(repeating: "cd", count: 32))")
+        #expect(f.model.scanNote == ApassyCode.nodePairingText)
+        #expect(f.connectInstead.count == 2)
+    }
+
+    @Test("without a scanned Wi-Fi code, the welcome leads to Connect this iPhone")
+    func welcomeConnectsInstead() {
+        let f = Fixture(polls: [])
+        #expect(!f.model.hasScannedCode)
+        f.model.connectInstead()
+        #expect(f.connectInstead == [nil])
+        #expect(f.model.step == .welcome)
+    }
+
+    @Test("no text of the Wi-Fi pairing names a Mac place that is gone")
+    func noOldPlaces() {
+        #expect(received(pairingLinkText(expiresIn: -10))?.contains("Pair an iPhone") == false)
+        #expect(received("https://example.test")! == ApassyCode.notApassyText)
+    }
+
+    private func received(_ text: String) -> String? {
+        Fixture(polls: []).model.receiveCode(text)
     }
 
     @Test("a good link shows the code, the Mac says paired, and Continue hands over the record")

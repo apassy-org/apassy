@@ -24,22 +24,37 @@ struct DeviceRouteTests {
     func words() {
         #expect(DeviceRoute.viaYourMac(name: nil).text == "via your Mac")
         #expect(DeviceRoute.viaYourMac(name: "Mac mini").text == "via your Mac")
-        #expect(DeviceRoute.viaApassyRelay.text == "via Apassy relay")
+        #expect(DeviceRoute.viaServer(hosted: true).text == "via Apassy Connect")
+        #expect(DeviceRoute.viaServer(hosted: false).text == "via your own server")
         #expect(DeviceRoute.wifi.text == "Wi-Fi")
         #expect(DeviceRoute.viaYourMac(name: "Mac mini").detail == "Through Tailscale to Mac mini.")
         #expect(DeviceRoute.viaYourMac(name: nil).detail == "Through Tailscale to your Mac.")
-        #expect(DeviceRoute.viaApassyRelay.detail == nil)
+        #expect(DeviceRoute.viaServer(hosted: true).detail == nil)
     }
 
-    @Test("the sync route of a vault: a pinned relay is via your Mac, a hosted one via Apassy relay, none else")
+    @Test("the sync route of a vault: a pinned relay is via your Mac, a hosted one via Apassy Connect, another via your own server, none else")
     func vaultRoutes() {
         #expect(DeviceRoute.of(Self.entry(relay: Self.origin, pin: Self.pin, name: "Mac mini")) == .viaYourMac(name: "Mac mini"))
         #expect(DeviceRoute.of(Self.entry(relay: Self.origin, pin: Self.pin)) == .viaYourMac(name: nil))
-        #expect(DeviceRoute.of(Self.entry(relay: "https://apassy-relay.wyderka.cc")) == .viaApassyRelay)
+        #expect(DeviceRoute.of(Self.entry(relay: "https://apassy-relay.wyderka.cc")) == .viaServer(hosted: true))
+        #expect(DeviceRoute.of(Self.entry(relay: "https://relay.example.test")) == .viaServer(hosted: false))
         #expect(DeviceRoute.of(Self.entry(relay: nil)) == nil)
         #expect(DeviceRoute.of(Self.entry(relay: nil, source: "icloud")) == nil)
+        // No route word names the Apassy relay as a product.
+        for route in [DeviceRoute.viaServer(hosted: true), .viaServer(hosted: false), .viaYourMac(name: nil), .wifi] {
+            #expect(!route.text.contains("Apassy relay"))
+        }
         // A pinned node is never the hosted relay: no free-relay notice for it.
         #expect(FreeRelayNotice.relaySyncLine(for: Self.entry(relay: Self.origin, pin: Self.pin)) == nil)
+    }
+
+    @Test("the Devices footer names the Mac on Wi-Fi only while one is paired, and never the Apassy relay")
+    func footer() {
+        #expect(!DevicesFooter.text(wifiPaired: false).contains("Wi-Fi"))
+        #expect(DevicesFooter.text(wifiPaired: true).hasSuffix("Runs of the Mac on Wi-Fi show on the same network."))
+        for paired in [false, true] {
+            #expect(!DevicesFooter.text(wifiPaired: paired).contains("Apassy relay"))
+        }
     }
 
     @Test("the node words line shows the words of the core, and nothing for a hosted team")
@@ -61,7 +76,11 @@ struct DeviceRouteTests {
         #expect(DeviceRoute.of(node, entries: []) == .viaYourMac(name: nil))
         let other = QuestionsStatus(enabled: true, node: NodeInfo(origin: "https://100.64.0.9:8444"))
         #expect(DeviceRoute.of(other, entries: entries) == .viaYourMac(name: nil))
-        #expect(DeviceRoute.of(QuestionsStatus(enabled: true), entries: entries) == .viaApassyRelay)
+        #expect(DeviceRoute.of(QuestionsStatus(enabled: true), entries: entries) == .viaServer(hosted: true))
+        // A team without a node takes the server of its own vault when that vault syncs through one.
+        let own = [Self.entry(id: "d", relay: "https://relay.example.test")]
+        #expect(DeviceRoute.of(QuestionsStatus(enabled: true), vaultID: "d", entries: own) == .viaServer(hosted: false))
+        #expect(DeviceRoute.of(QuestionsStatus(enabled: true), vaultID: "a", entries: entries) == .viaServer(hosted: true))
         // An entry without a pin never names a node, even with the same origin.
         let unpinned = [Self.entry(id: "c", relay: Self.origin, name: "Not a node")]
         #expect(DeviceRoute.of(node, entries: unpinned) == .viaYourMac(name: nil))

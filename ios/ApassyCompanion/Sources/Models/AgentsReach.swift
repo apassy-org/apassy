@@ -19,21 +19,18 @@ enum AgentsReach: Equatable {
         case connect
         /// "Open Requests": where the questions of the agents arrive.
         case openDecisions
-        /// "Pair with the Mac on Wi-Fi": the companion, which brings the requests of the agents.
-        case pairOnWiFi
 
         var title: String {
             switch self {
             case .connect: "Connect this iPhone"
             case .openDecisions: "Open Requests"
-            case .pairOnWiFi: "Pair with the Mac on Wi-Fi"
             }
         }
     }
 
     /// Another place that shows a part of the Mac's vault which does not reach this iPhone.
     enum Place: Equatable {
-        /// Decisions › Requests, while no Mac is paired on Wi-Fi (a paired Mac sends them).
+        /// Decisions › Requests: the requests of the agents.
         case requests
         /// Decisions › Suggestions: they never leave the Mac yet.
         case suggestions
@@ -88,7 +85,11 @@ extension AgentsReach {
     func note(_ place: Place) -> String {
         switch place {
         case .requests:
-            "Requests from agents show in Apassy on your Mac. To see them here too, pair this iPhone with the Mac on Wi-Fi."
+            switch self {
+            case .connected: "Requests from agents on your Mac arrive in Requests."
+            case .notConnected: "Requests from agents show in Apassy on your Mac. Connect this iPhone to see them here too."
+            case .checking: "Requests from agents show in Apassy on your Mac."
+            }
         case .suggestions:
             "Suggestions come from your Mac. They show in Apassy on the Mac."
         case .agentUse:
@@ -108,9 +109,10 @@ extension AgentsReach {
     /// The one action of `place` that helps now, if any.
     func action(_ place: Place) -> Action? {
         switch place {
-        case .requests: .pairOnWiFi
         case .suggestions, .rules: nil
-        case .agentUse: action
+        // The Mac makes no new Wi-Fi pairing codes (ADR 0028): "Connect this iPhone" takes the
+        // code of "Add a Device…".
+        case .requests, .agentUse: action
         }
     }
 }

@@ -93,7 +93,7 @@ final class JoinModel {
         answerKey: (@Sendable (_ team: String?) throws -> Data)? = nil,
         onFinished: @escaping @MainActor (VaultEntry) -> Void, onCancel: @escaping @MainActor () -> Void,
         onCompanionCode: @escaping @MainActor (String) -> String? = { _ in
-            "This code pairs the iPhone companion. Open Decisions to pair with your Mac."
+            "This code pairs this iPhone with a Mac on Wi-Fi."
         }
     ) {
         self.service = service
@@ -119,76 +119,48 @@ final class JoinModel {
         step = .scan
     }
 
-    /// Classify the scanned or pasted code before using it. A companion link must pass its full
-    /// parser; it never goes to the relay, even when its text contains a relay token.
+    /// Classify the scanned or pasted code (`ApassyCode`, the one classifier of every scanner)
+    /// and send it to its flow. A companion link never goes to the relay, even when its text
+    /// contains a relay token.
     func handleCode(_ text: String) {
         switch step {
         case .instructions, .scan: break
         default: return
         }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        do {
-            _ = try PairingLink.parse(trimmed, now: now())
-            scanNote = onCompanionCode(trimmed)
-            return
-        } catch let error as PairingLinkError {
-            if error != .notAPairingLink || trimmed.lowercased().hasPrefix("apassy:") {
-                scanNote = error.localizedDescription
-                return
-            }
-        } catch {
-            scanNote = error.localizedDescription
-            return
-        }
-        if VaultText.isNodePairingLink(trimmed) {
-            scanNote = Self.nodePairingNote
-            return
-        }
-        if let code = connectLinkCode(trimmed) {
+        let code = ApassyCode.classify(text, now: now())
+        switch code {
+        case .wifiPairing:
+            scanNote = onCompanionCode(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        case .deviceLink(let link):
+            scanNote = nil
+            node = nil
+            step = .name(link: link.text)
+        case .connect(let connectCode):
             // Apassy Connect: the same name step, then the words of the account.
             scanNote = nil
             node = nil
-            step = .name(link: code)
-            return
+            step = .name(link: connectCode)
+        case .nodePairing, .unusable, .notApassy:
+            scanNote = code.problem
         }
-        if trimmed.hasPrefix(Self.connectCodePrefix) {
-            // The prefix of a Connect code without its form (an old code without the key
-            // fingerprint, or a cut one): the core's reason, and nothing is sent.
-            scanNote = Self.connectCodeInvalid
-            return
-        }
-        guard let link = VaultText.joinLink(from: text) else {
-            scanNote = "This is not the code of “Add a device…”. On your Mac, open Apassy > Settings > Vault > Sync."
-            return
-        }
-        scanNote = nil
-        node = nil
-        step = .name(link: link)
     }
 
-    /// Where the Mac makes the code of approvals now: Settings > Devices, "Add an iPhone or a Mac…"
-    /// (`src/desktop/ui/devices.rs`, `ADD_DEVICE`). A Mac without approvals yet asks "Get approvals
-    /// on your iPhone" first, then shows the code.
-    static let approvalsInstructions =
-        "On your Mac, open Apassy > Settings > Devices, and select “Add an iPhone or a Mac…”. The Mac shows a QR code."
+    /// The one place on the Mac for every code: Settings › Devices, "Add a Device…"
+    /// (`src/desktop/ui/devices.rs`, `ADD_DEVICE`).
+    static let approvalsInstructions = "\(ApassyCode.macPlace) The Mac shows a QR code."
 
     /// Approvals come through a vault on this iPhone. A vault that syncs through iCloud Drive comes
     /// from Files first; Requests then connects it with the same code.
     static let approvalsICloudNote =
         "Vault in iCloud Drive? Open it from iCloud first, then select Connect this iPhone in Requests."
 
-    /// The prefix of the code of "Add a device…" of Apassy Connect (connect-account-v1 section 2).
-    static let connectCodePrefix = "apassy_alk_"
-
     /// The core's reason for a text that is not a Connect code (`link_invalid` of
     /// `ios/ApassyCore/src/core/connect.rs`; a model test pins it to that file).
-    static let connectCodeInvalid =
-        "This code does not work: it was used, it expired, or it is not valid. On your Mac, open Apassy > Settings > Connect and make a new code with “Add a device…”."
+    static let connectCodeInvalid = ApassyCode.connectInvalidText
 
     /// A node pairing code (`/pair#`) makes a team on a Linux node for a Mac; an iPhone joins with
     /// the Mac's device link.
-    static let nodePairingNote =
-        "This code connects a Mac to a node. On your Mac, add this iPhone with “Add an iPhone or a Mac…”, then scan that code."
+    static let nodePairingNote = ApassyCode.nodePairingText
 
     // MARK: Via your Mac
 
@@ -305,7 +277,7 @@ final class JoinModel {
                     pollTask = nil
                     step = .failed(
                         title: "The link has expired",
-                        message: "Select “Add a device…” on your Mac again to make a new code.")
+                        message: ApassyCode.macPlace)
                     return
                 }
             } catch {
