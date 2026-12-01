@@ -1829,8 +1829,10 @@ fn a_page_from_the_vault_menu_focuses_its_first_field() {
     app.leave_vault_for(super::start::Step::Create, Some(&ctx));
     window.idle(&mut app);
     assert!(
-        window.text.contains("Create a new vault"),
-        "{}",
+        window
+            .text
+            .contains("Apassy cannot recover a lost passphrase."),
+        "the Create page: {}",
         window.text
     );
     assert!(window.ctx.text_edit_focused(), "Name has the cursor");

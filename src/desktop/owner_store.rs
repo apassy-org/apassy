@@ -2504,6 +2504,7 @@ fn require_passphrase(passphrase: &str) -> ModelResult<()> {
 
 /// The rules of a new passphrase, before anything is created: the message of the first
 /// rule that it breaks.
+#[cfg(feature = "desktop")]
 pub(crate) fn check_new_passphrase(passphrase: &str) -> Result<(), String> {
     require_new_passphrase(passphrase).map_err(|error| error.message)
 }

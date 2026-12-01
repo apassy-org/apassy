@@ -226,7 +226,16 @@ fn cases() -> [(
         (
             SettingsSection::Keyboard,
             &["Keyboard shortcuts", "New credential", "Lock the vault"],
-            &["Back up now…", "Version", "All shortcuts"],
+            // "Version" is also the status line of Updates in the list column: look for
+            // a row of the Updates page itself.
+            &[
+                "Back up now…",
+                "All shortcuts",
+                #[cfg(target_os = "linux")]
+                "your package manager",
+                #[cfg(not(target_os = "linux"))]
+                "Check now",
+            ],
         ),
         (
             SettingsSection::Updates,

@@ -280,7 +280,14 @@ fn settings_show_the_groups_of_the_selected_section_only() {
         (
             SettingsSection::Keyboard,
             &["Keyboard shortcuts", "Search credentials"][..],
-            &["Back up now…", "Version"][..],
+            // "Version" is also the status line of Updates in the list column.
+            &[
+                "Back up now…",
+                #[cfg(target_os = "linux")]
+                "your package manager",
+                #[cfg(not(target_os = "linux"))]
+                "Check now",
+            ][..],
         ),
         (
             SettingsSection::Updates,
