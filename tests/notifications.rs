@@ -869,7 +869,10 @@ fn old_or_changed_request_cannot_be_approved() {
     assert!(!fx.project.join("ran").exists());
 }
 
+/// The destination of a click on a notification. A click opens Apassy, which becomes
+/// active: the center asks the notifier at once (`NotificationCenter::app_activated`).
 fn activation(center: &NotificationCenter) -> NotificationDestination {
+    center.app_activated();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(destination) = center.take_activation() {

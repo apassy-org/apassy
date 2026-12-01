@@ -612,6 +612,7 @@ impl eframe::App for DesktopApp {
             self.poll_cli(ctx);
             self.poll_browser(ctx);
             self.poll_platform(ctx);
+            ui::watch_activation(self, ctx);
             ui::poll_notifications(self);
             self.poll_update_restart(ctx);
             // The Connect account session follows the vault here too, before the node,

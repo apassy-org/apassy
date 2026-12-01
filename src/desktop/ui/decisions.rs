@@ -3789,15 +3789,17 @@ pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending
             egui::ViewportId::from_hash_of(("browser-owner-question", identity)),
             egui::ViewportBuilder::default()
                 .with_title("Apassy")
-                .with_inner_size([440.0, 320.0])
+                .with_inner_size(PROMPT_SIZE)
                 .with_always_on_top()
                 .with_active(false),
             |ui, class| {
                 if class == egui::ViewportClass::EmbeddedWindow {
                     return; // The main owner sheet already shows this question.
                 }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    super::owner_check_view::browser_question(app, ui);
+                prompt_frame(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        super::owner_check_view::browser_question(app, ui);
+                    });
                 });
             },
         );
@@ -3821,7 +3823,7 @@ pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending
         egui::ViewportId::from_hash_of(("owner-question", key)),
         egui::ViewportBuilder::default()
             .with_title("Apassy")
-            .with_inner_size([440.0, 320.0])
+            .with_inner_size(PROMPT_SIZE)
             .with_position(position)
             .with_resizable(false)
             .with_always_on_top()
@@ -3848,7 +3850,9 @@ pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending
                 return;
             }
             ui.ctx().request_repaint_after(Duration::from_secs(1));
-            prompt_body(app, ui, &first, count, subtitle.as_deref(), &mut answer);
+            prompt_frame(ui, |ui| {
+                prompt_body(app, ui, &first, count, subtitle.as_deref(), &mut answer);
+            });
         },
     );
     if let Some(answer) = answer {
@@ -3857,6 +3861,31 @@ pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending
             Prompt::Remote(remote) => apply_remote(app, ctx, &remote.question, answer),
         }
     }
+}
+
+/// The size of the floating question windows. They do not resize.
+pub(super) const PROMPT_SIZE: Vec2 = Vec2::new(440.0, 320.0);
+/// The margin of the floating question windows: the content keeps clear of the edges.
+pub(super) const PROMPT_MARGIN: Margin = Margin::symmetric(16, 12);
+
+/// The background and the margin of a floating question window. eframe clears a window
+/// of its own (an immediate viewport) to transparent black, and the window color of the
+/// app (`clear_color`) applies to the main window only: without this fill, the content
+/// draws on black. The screenshot tour draws the window embedded, inside the main one,
+/// through the same frame, so a tour screenshot shows what the real window shows.
+fn prompt_frame<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    // The tour's egui window sizes itself to its content: give the frame the size of
+    // the real window, so both lay out the question the same way.
+    ui.set_min_size(PROMPT_SIZE);
+    ui.set_max_size(PROMPT_SIZE);
+    egui::CentralPanel::default()
+        .frame(
+            Frame::NONE
+                .fill(kit::palette().window)
+                .inner_margin(PROMPT_MARGIN),
+        )
+        .show(ui, add)
+        .inner
 }
 
 /// The floating question window's content: the agent and the project with the time
