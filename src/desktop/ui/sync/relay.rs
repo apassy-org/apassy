@@ -75,7 +75,7 @@ pub(crate) const LABEL: &str = "Apassy relay";
 pub(crate) const CONNECT_LABEL: &str = "Apassy Connect";
 /// What a vault store of Apassy Connect offers instead of "Add a Device…" and
 /// "Devices…": a store has no device links; the devices of the account sync it.
-pub(crate) const CONNECT_DEVICES: &str = "Devices…";
+pub(crate) const CONNECT_DEVICES: &str = "Open Devices…";
 /// Its hint.
 pub(crate) const CONNECT_DEVICES_NOTE: &str =
     "Every device of your Apassy Connect account syncs this vault.";

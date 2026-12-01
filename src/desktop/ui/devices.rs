@@ -130,7 +130,7 @@ pub(crate) const STARTING_FOR: std::time::Duration = std::time::Duration::from_s
 
 /// The help of the direct connection switch.
 const DIRECT_HELP: [&str; 2] = [
-    "Only devices on your tailnet can connect. Nothing opens to the internet.",
+    "Only devices in your Tailscale network can connect. Nothing opens to the internet.",
     concat!(
         "Switching needs ",
         crate::touch_id!(),
@@ -1402,6 +1402,7 @@ pub(crate) enum GuideStep {
 
 /// A sheet of the section, over the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // One sheet at a time; a box buys nothing.
 pub(crate) enum DevicesSheet {
     /// "Remove <Device>?".
     Remove {

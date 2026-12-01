@@ -94,10 +94,12 @@ fn can_connect(port: u16) -> bool {
     .is_ok()
 }
 
-/// The text of Settings > Devices after three frames, and the output commands of
-/// the last one (a copy to the pasteboard would be one).
+/// The text of Settings › Devices with "How devices connect" open (Wi-Fi pairing is
+/// there) after three frames, and the output commands of the last one (a copy to the
+/// pasteboard would be one).
 fn settings_frame(ctx: &egui::Context, app: &mut DesktopApp) -> (String, Vec<OutputCommand>) {
     super::open_settings(app, super::SettingsSection::Devices);
+    app.ui.devices.advanced = true;
     let mut text = String::new();
     let mut commands = Vec::new();
     for _ in 0..3 {
@@ -724,7 +726,7 @@ fn a_pairing_goes_from_the_phone_through_the_code_and_the_owner_check() {
         "Wi-Fi pairing ends in two versions.",
         WIFI_LISTEN,
         "Test iPhone",
-        "Remove…",
+        super::devices::REMOVE_DEVICE,
         "Reset Pairing…",
     ] {
         assert!(text.contains(expected), "shows {expected}: {text}");
@@ -747,17 +749,13 @@ fn a_pairing_goes_from_the_phone_through_the_code_and_the_owner_check() {
     let (text, _) = settings_frame(&ctx, &mut app);
     assert!(text.contains("Now"), "{text}");
 
-    // The next unlock shows the notice once (frame 6b: no tailnet route); Escape, as OK,
-    // closes it for good.
+    // The next unlock shows the notice once (no direct connection); Escape, as OK, closes
+    // it for good.
     app.ui.devices.notice_epoch = None;
     let text = super::owner_tests::app_frame(&ctx, &mut app);
     assert!(text.contains(WIFI_NOTICE_TITLE), "{text}");
     assert!(
-        text.contains(concat!(
-            "The iPhone app now reaches this ",
-            crate::computer!(),
-            " through Apassy relay."
-        )),
+        text.contains("Add your iPhone again with Add a Device…."),
         "{text}"
     );
     let escape = egui::Event::Key {

@@ -1254,7 +1254,7 @@ fn a_vault_on_connect_is_named_apassy_connect() {
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
-    // Open Connect…, not the relay's device links.
+    // Open Devices…, not the relay's device links.
     for refused in [
         "Apassy relay",
         "Saved to the relay",
@@ -3258,8 +3258,8 @@ fn questions_through_a_notifications_only_team_need_the_owner_check() {
     );
     let text = frames(&mut a);
     for expected in [
-        "Get approvals on your iPhone",
-        "Relay address",
+        super::sync::questions::OWN_SERVER_TITLE,
+        "Server address",
         concat!("Name of this ", crate::computer!()),
         "Connect…",
     ] {
@@ -3369,10 +3369,7 @@ fn questions_through_a_notifications_only_team_need_the_owner_check() {
         Some(&membership.device_id)
     );
     let text = frames(&mut a);
-    assert!(
-        text.contains(concat!("Add an iPhone or a ", crate::computer!(), "…")),
-        "{text}"
-    );
+    assert!(text.contains(super::devices::ADD_DEVICE), "{text}");
 
     // Off: no check; the membership and its key go, and the vault keeps its sync.
     a.questions_turn_off();
@@ -3437,17 +3434,16 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
         )),
         "{link}"
     );
-    // Frame 2a of the Devices mockup, through hosted Connect: "via Apassy relay".
+    // Step 2 of the guide for an iPhone: the code to scan, no link to copy.
     for expected in [
-        super::devices::ADD_TITLE,
-        super::devices::ADD_LEAD,
-        "via Apassy relay",
+        super::devices::SCAN_TITLE,
+        super::devices::SCAN_IPHONE,
         super::devices::EXPIRES_IN,
         "Cancel",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
-    for gone in ["Copy link", "Copy", super::devices::PASTE_ON_MAC] {
+    for gone in ["Copy link", "Copy", "Apassy relay", "via "] {
         assert!(
             !text.contains(gone),
             "Connect must not copy its capability to the pasteboard: {gone}: {text}"
@@ -3478,20 +3474,17 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
         "legacy wire proof"
     );
     let text = frames(&mut a);
-    // Frame 2b: the device, the two safety words, Kind and Route, Refuse and Confirm….
+    // Step 3 of the guide: the device, the six safety words, Refuse and Confirm….
     for expected in [
         super::devices::join_title("Test iPhone").as_str(),
-        "Confirm only if the iPhone shows these words.",
-        "Kind",
-        "iPhone",
-        "via Apassy relay",
+        super::devices::WORDS_LEAD,
         "Refuse",
         "Confirm…",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
     assert!(!text.contains(&link_name), "the key is not shown: {text}");
-    assert!(text.contains(&pending.safety), "{text}");
+    assert!(shows_words(&text, &pending.safety), "{text}");
 
     // "Confirm…" opens the owner check for exactly this iPhone.
     a.relay_ask_confirm_for_test(links[0].id);
@@ -3584,17 +3577,16 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
         Some(&joined.device_id())
     );
     a.ui.sheet = None;
-    // Settings > Devices of N7 (Devices mockup, frame 1): the row of the iPhone with its
-    // route and "Revoke…" for a device on the relay; its kind and role are the hover
-    // text of the row.
+    // Settings › Devices: the row of the iPhone with how it connects and "Remove
+    // Device…"; its kind and role are the hover text of the row.
     super::open_settings(&mut a, super::SettingsSection::Devices);
     let text = frames(&mut a);
     a.questions_settle_for_test();
     // This Mac's row has the name of the machine, not its device name on the relay.
     for expected in [
-        concat!("This ", crate::computer!()),
+        super::devices::THIS_DEVICE,
         "Test iPhone",
-        "Revoke…",
+        super::devices::REMOVE_DEVICE,
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
@@ -3865,9 +3857,8 @@ fn connect_watch_from_devices(relay_sync: bool) {
     let text = frames(&mut a);
     for expected in [
         super::devices::join_title("Test Watch").as_str(),
-        "Apple Watch",
-        "This watch can allow an access request once while it is unlocked on a wrist. It cannot approve runs or change access.",
-        "Confirm only if the iPhone shows these words.",
+        super::devices::WATCH_LINE,
+        super::devices::WORDS_LEAD,
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
@@ -3876,7 +3867,7 @@ fn connect_watch_from_devices(relay_sync: bool) {
         !text.contains("an iPhone that answers with Face ID"),
         "a watch is no iPhone: {text}"
     );
-    assert!(text.contains(&pending.safety), "{text}");
+    assert!(shows_words(&text, &pending.safety), "{text}");
 
     // The owner check is the same check, for exactly this link; its words name the watch.
     a.relay_ask_confirm_for_test(links[0].id);
@@ -4038,7 +4029,7 @@ fn a_second_mac_joins_the_questions_team_with_a_link() {
         }
     );
     super::open_settings(&mut b, super::SettingsSection::Devices);
-    // "Add an iPhone or a Mac…" of Devices (plan S2–S3, unit N7) joins the team.
+    // "Add a Device…" of Devices joins the team first on a Mac that is not in it.
     b.questions_add_iphone(None);
     let text = frames(&mut b);
     for expected in ["Join the questions of “Personal”", "Join…"] {
@@ -4102,7 +4093,7 @@ fn a_second_mac_joins_the_questions_team_with_a_link() {
     assert_eq!(words.split_whitespace().count(), 6);
     let text = frames(&mut a);
     assert!(
-        text.contains(&words),
+        shows_words(&text, &words),
         "both devices authenticate the same transcript: {text}"
     );
     a.relay_ask_confirm_for_test(links[0].id);
@@ -4178,7 +4169,10 @@ fn connect_onboarding_checks_the_owner_then_continues_to_iphone_pairing() {
     super::open_settings(&mut app, super::SettingsSection::Devices);
     app.questions_add_iphone(None);
     let text = frames(&mut app);
-    assert!(text.contains("Get approvals on your iPhone"), "{text}");
+    assert!(
+        text.contains(super::sync::questions::OWN_SERVER_TITLE),
+        "{text}"
+    );
     assert!(!text.contains("Team code"), "{text}");
     let entry = app.vault_list.registry.get(&id).unwrap().clone();
     app.questions_ask_new_team(
@@ -4260,6 +4254,11 @@ fn add_questions_membership(app: &mut DesktopApp, url: &str) {
         .expect("membership");
 }
 
+/// Every safety word of `words` is painted: step 3 of the guide shows them as chips.
+fn shows_words(text: &str, words: &str) -> bool {
+    words.split_whitespace().all(|word| text.contains(word))
+}
+
 #[test]
 fn the_free_connect_notice_says_connect_and_the_free_choice() {
     use super::sync::questions::free_approvals_notice;
@@ -4274,9 +4273,13 @@ fn the_free_connect_notice_says_connect_and_the_free_choice() {
         // FLOW-05: 0.5.21 is past the end of the free paths; no release is promised.
         assert!(!notice.contains("0.5."), "{notice}");
         assert!(!notice.contains("No account"), "{notice}");
-        assert!(notice.contains("apassy-relay.wyderka.cc"), "{notice}");
-        // Both choices: Tailscale with this Mac as the node (free), or Connect (paid).
-        assert!(notice.contains("free over Tailscale"), "{notice}");
+        // The UI names no host of the hosted server.
+        assert!(!notice.contains("apassy-relay.wyderka.cc"), "{notice}");
+        // Both choices: the direct connection (free), or Apassy Connect (paid).
+        assert!(
+            notice.contains("direct connection (Tailscale), free"),
+            "{notice}"
+        );
         assert!(notice.contains("Apassy Connect (paid)"), "{notice}");
         // Plans section 5: no price, no other plan name, no promise that it stays free.
         for banned in [
@@ -4315,7 +4318,7 @@ fn the_free_connect_notice_says_connect_and_the_free_choice() {
 }
 
 /// FLOW-05: the two sheets of the hosted relay promise no free relay and name no release
-/// that is past: "Get approvals on your iPhone" and "Apassy relay" of Sync.
+/// that is past: "Use Your Own Server" of Devices and "Apassy relay" of Sync.
 #[test]
 fn the_hosted_relay_sheets_promise_no_free_relay() {
     let folders = folders();
@@ -4326,7 +4329,10 @@ fn the_hosted_relay_sheets_promise_no_free_relay() {
     app.sync_open_sheet(SyncSheet::QuestionsTeam { id: id.clone() }, None);
     app.sync.relay.url_input = crate::sync::DEFAULT_RELAY_URL.to_owned();
     let text = frames(&mut app);
-    assert!(text.contains("Get approvals on your iPhone"), "{text}");
+    assert!(
+        text.contains(super::sync::questions::OWN_SERVER_TITLE),
+        "{text}"
+    );
     assert!(text.contains("need Apassy Connect (paid)"), "{text}");
     super::open_settings(&mut app, super::SettingsSection::Vault);
     app.sync_open_sheet(SyncSheet::RelaySetup { id }, None);
