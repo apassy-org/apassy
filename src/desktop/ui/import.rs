@@ -232,7 +232,7 @@ pub(super) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
         g.line("Duplicates", Some(rows::value("Same account twice")), |ui| {
             duplicates = kit::small_button(ui, "Find Duplicates…", Style::Bordered)
                 .on_hover_text(
-                    "Apassy lists the items with the same website and username, or the same secret values. Merge keeps one item and archives the others.",
+                    "Apassy lists the items with the same username and website or name, or the same secret values. Merge keeps one item and archives the others.",
                 )
                 .clicked();
         });

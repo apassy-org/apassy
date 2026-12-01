@@ -255,8 +255,34 @@ fn logins_group_by_title_and_username_when_one_has_no_host() {
             &["mail.two.example"],
         ),
     );
+    // A login without a website and one title on two sites: it cannot say which site it
+    // is, so it joins neither, and the two sites stay apart (review of FLOW-18).
+    add(
+        &mut vault,
+        login("Mail", "me@example.com", "SYNTH-DUP-m3", &[]),
+    );
     assert_eq!(ids(&vault), [vec![a, b]]);
     assert_no_value(&vault.duplicate_groups().unwrap());
+}
+
+/// Two copies without a website group with each other, and with the one login of that
+/// title and username that has one.
+#[test]
+fn logins_without_a_host_group_with_each_other_and_one_site() {
+    let dir = TempDir::new().unwrap();
+    let mut vault = vault(&dir, "hostless.db");
+    let a = add(
+        &mut vault,
+        login("Admin", "admin", "SYNTH-DUP-a1", &["staging.example.com"]),
+    );
+    let b = add(&mut vault, login("Admin", "admin", "SYNTH-DUP-a2", &[]));
+    let c = add(&mut vault, login("admin", "ADMIN", "SYNTH-DUP-a3", &[]));
+    assert_eq!(ids(&vault), [vec![a, b, c]]);
+    add(
+        &mut vault,
+        login("Admin", "admin", "SYNTH-DUP-a4", &["prod.example.com"]),
+    );
+    assert_eq!(ids(&vault), [vec![b, c]], "two sites: only the copies without one");
 }
 
 #[test]

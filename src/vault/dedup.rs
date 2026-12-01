@@ -11,7 +11,9 @@
 //!   without regard to case. A login without a username is never a duplicate.
 //! - both are logins with the same title and the same username (both trimmed, without
 //!   regard to case), and at least one of them has no host: an import often leaves one
-//!   copy without its website. The owner decides in the sheet.
+//!   copy without its website. A login without a host never joins two logins of
+//!   different websites: it joins the others only while they share one group. The owner
+//!   decides in the sheet.
 //! - both have the same kind (API key, SSH key, database, or custom; not a login) and
 //!   the same secret values: the same set of (field name, value) over the secret fields
 //!   with a value. A reused password is not one account, so logins never match by
@@ -1236,8 +1238,20 @@ impl Vault {
             }
         }
         for (hostless, hosted) in by_name.values() {
-            if let Some((&first, rest)) = hostless.split_first() {
-                for &other in rest.iter().chain(hosted) {
+            let Some((&first, rest)) = hostless.split_first() else {
+                continue;
+            };
+            for &other in rest {
+                union(&mut parent, first, other);
+            }
+            // Logins of two websites stay apart: a login without one cannot say which
+            // it belongs to, so it joins the others only when they are one group.
+            let groups: BTreeSet<usize> = hosted
+                .iter()
+                .map(|&index| find(&mut parent, index))
+                .collect();
+            if groups.len() == 1 {
+                for &other in hosted {
                     union(&mut parent, first, other);
                 }
             }

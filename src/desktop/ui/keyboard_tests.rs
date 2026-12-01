@@ -1770,6 +1770,10 @@ fn different_create_passphrases_keep_the_first_and_focus_the_repeat() {
     window.click(&mut app, "Back");
     assert_eq!(app.ui.start, super::start::Step::Home);
     assert!(app.ui.form_error.is_none(), "the error went with the form");
+    assert!(
+        app.owner_ui.passphrase.is_empty(),
+        "the kept passphrase leaves with its page"
+    );
     assert_eq!(painted(&window, message), 0, "{}", window.text);
     window.click(&mut app, "Create my first vault");
     assert_eq!(painted(&window, message), 0, "{}", window.text);

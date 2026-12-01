@@ -1305,7 +1305,7 @@ impl OwnerSession {
             }
             Err(err) => {
                 self.attach(previous);
-                Err(map_err(err))
+                Err(unlock_err(err, backup))
             }
         }
     }
@@ -2431,16 +2431,21 @@ fn folder_operation_error(error: VaultError) -> ModelError {
 }
 
 /// A passphrase that does not open the vault file. SQLCipher cannot tell it from a
-/// damaged first page; a typing mistake is the cause almost every time.
+/// damaged first page; a typing mistake is the cause almost every time. A file whose
+/// header the key opens but whose pages fail a check is `Damaged` (`verify_vault_schema`).
 pub(crate) const WRONG_PASSPHRASE: &str = "The passphrase is incorrect.";
-/// A vault file that cannot be a vault: empty, or not a whole number of pages.
-pub(crate) const DAMAGED_FILE: &str = "The vault file is damaged.";
+/// A vault file that cannot be a vault (empty, or not a whole number of pages), or one
+/// that the passphrase opens but whose pages fail a check.
+pub(crate) const DAMAGED_FILE: &str =
+    "The vault file is damaged. Restore a backup, or open the vault on another device.";
 
-/// The unlock failure for the file at `path`: a damaged file when its size shows it,
-/// else the wrong passphrase.
+/// The unlock or restore failure for the file at `path`: a damaged file when the vault
+/// says so or its size shows it, else the wrong passphrase.
 fn unlock_err(error: VaultError, path: &Path) -> ModelError {
+    let damaged = error.kind() == VaultErrorKind::Damaged;
     let mut mapped = map_err(error);
-    if mapped.code == "wrong_key" && looks_damaged(path) {
+    if damaged || (mapped.code == "wrong_key" && looks_damaged(path)) {
+        mapped.code = "damaged";
         mapped.message = DAMAGED_FILE.to_owned();
     }
     mapped

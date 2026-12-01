@@ -790,7 +790,7 @@ fn toolbar(app: &mut DesktopApp, ui: &mut egui::Ui, duplicates: usize) {
         ui.horizontal(|ui| {
             if kit::small_button(ui, &duplicates_label, Style::Link)
                 .on_hover_text(
-                    "Show credentials with the same website and username, or the same secret",
+                    "Show credentials with the same username and website or name, or the same secret",
                 )
                 .clicked()
             {

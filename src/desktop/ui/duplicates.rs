@@ -271,7 +271,7 @@ pub(super) fn sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
             ui,
             "Find Duplicates",
             Some(
-                "Items that look like the same account: the same website and username, or the same secret values. Merge keeps one item, adds what the others have, and archives them.",
+                "Items that look like the same account: the same username with the same website or the same name, or the same secret values. Merge keeps one item, adds what the others have, and archives them.",
             ),
         );
         kit::sheet_body(ui, |ui| {

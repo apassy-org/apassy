@@ -158,6 +158,9 @@ fn title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
 
 fn back(app: &mut DesktopApp, ui: &mut egui::Ui) {
     if kit::back_link(ui, "Back") {
+        // The passphrase fields share one buffer across Create, Open, and Restore: a
+        // passphrase kept after an error leaves with its page.
+        erase_passphrases(app, ui.ctx());
         go(app, Step::Home);
     }
     ui.add_space(8.0);
@@ -355,9 +358,7 @@ pub(super) fn create_vault(app: &mut DesktopApp, ctx: &egui::Context) {
         crate::desktop::owner_store::check_new_passphrase(&app.owner_ui.passphrase)
     {
         // A passphrase that is too short goes, with its repeat: the owner types a new one.
-        if !app.owner_ui.passphrase.is_empty() {
-            erase_passphrases(app, ctx);
-        }
+        erase_passphrases(app, ctx);
         app.ui.fix_field = Some(VAULT_PASSPHRASE_FIELD);
         app.set_form_err(CREATE_FORM, message);
         ctx.request_repaint();
