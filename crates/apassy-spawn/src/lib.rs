@@ -495,7 +495,21 @@ impl Drop for Process {
         if self.status.is_none() {
             let _ = self.kill();
             drop(self.stdin.take());
-            while let Ok(None) = self.reap(0) {}
+            // A traced child can briefly have no waitable parent status while macOS
+            // transfers its `PT_KILL` result. Do not treat that transient `ECHILD` as
+            // proof that the child was reaped: keep polling for the terminal status.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.status.is_none() && Instant::now() < deadline {
+                match self.reap(libc::WNOHANG | libc::WUNTRACED) {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {}
+                    Err(err)
+                        if err.kind() == io::ErrorKind::Interrupted
+                            || err.raw_os_error() == Some(libc::ECHILD) => {}
+                    Err(_) => break,
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 }
