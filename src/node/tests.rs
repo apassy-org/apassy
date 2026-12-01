@@ -1038,7 +1038,10 @@ fn a_denial_denies_with_the_reason_and_the_injection_flag_is_on_the_card() {
             .deny_with_comment(question.id, "not now")
     );
     let (_, reason) = until("the denial", || fx.state().denied.first().cloned());
-    assert!(reason.contains("The owner refused: not now"), "{reason}");
+    assert!(
+        reason.contains("The owner refused and wrote: \"not now\"."),
+        "{reason}"
+    );
     assert!(fx.state().released.is_empty());
     let rows = fx.activity();
     assert!(

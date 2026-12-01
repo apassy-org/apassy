@@ -67,7 +67,7 @@ pub(crate) const COPY: &str = "Copy";
 pub(crate) const COPY_LINK: &str = "Copy Link";
 pub(crate) const REVOKE: &str = "Revoke";
 pub(crate) const READY: &str = "Link ready";
-pub(crate) const COPIED: &str = "Link copied. It clears from the clipboard in 30 seconds.";
+pub(crate) const COPIED: &str = "Link copied. It clears from the clipboard in 2 minutes.";
 pub(crate) const TRY_AGAIN: &str = "Try Again";
 pub(crate) const DONE: &str = "Done";
 pub(crate) const CANCEL: &str = "Cancel";
@@ -1078,7 +1078,7 @@ fn copy(app: &mut DesktopApp, text: Zeroizing<String>) {
     let Some(epoch) = app.owner_ui.session.epoch() else {
         return;
     };
-    match app.owner.clipboard.copy_secret(text, epoch, Instant::now()) {
+    match app.owner.clipboard.copy_link(text, epoch, Instant::now()) {
         Ok(_) => app.set_ok(COPIED),
         Err(err) => app.set_err(err.message()),
     }

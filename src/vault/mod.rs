@@ -369,7 +369,11 @@ impl Vault {
         // or incorrect passphrase. No old connection survives an error.
         self.lock()?;
         validate_unlock_passphrase(passphrase)?;
-        self.conn = Some(open_working_conn(&self.path, passphrase)?);
+        self.conn = Some(open_working_conn_with(
+            &self.path,
+            passphrase,
+            verify_vault_schema,
+        )?);
         self.delivery = std::sync::Arc::new(std::sync::RwLock::new(true));
         // Goal item N3: a run that waited when the process ended or the vault was
         // locked has no final entry. It gets one now. A broker thread that still holds
@@ -638,7 +642,7 @@ impl Vault {
         // Restore accepts a closed single-file backup, not a live WAL or a
         // database that needs journal recovery. Never discard its companions.
         refuse_sqlite_companions(&source, VaultErrorKind::InvalidInput)?;
-        validate_encrypted_source(&source, passphrase)?;
+        validate_encrypted_source_with(&source, passphrase, verify_vault_schema)?;
         copy_into_new_file(&source, &dest)?;
         // Restored agent authority is not trusted. The owner registers agents again and
         // reviews the agent settings of each item (goal item V4).
@@ -1451,6 +1455,25 @@ fn verify_expected_columns_in(conn: &Connection, schema: &str, version: i64) -> 
     Ok(())
 }
 
+/// As [`verify_readable_schema`], for the owner's unlock and restore: once the key opens
+/// the header (`user_version`), a page that fails a check is `Damaged`, not a wrong
+/// passphrase. SQLCipher reads the header first, so a wrong key still fails there. Sync
+/// keeps `WrongKeyOrCorrupt` for both: its callers treat it as a changed passphrase.
+fn verify_vault_schema(conn: &Connection) -> VaultResult<i64> {
+    let version = verify_user_version(conn)?;
+    let damaged = |error: VaultError| {
+        if error.kind() == VaultErrorKind::WrongKeyOrCorrupt {
+            err(VaultErrorKind::Damaged)
+        } else {
+            error
+        }
+    };
+    verify_cipher_integrity(conn).map_err(damaged)?;
+    verify_sqlite_integrity(conn).map_err(damaged)?;
+    verify_expected_columns(conn, version)?;
+    Ok(version)
+}
+
 /// Returns the schema version of a readable file.
 fn verify_readable_schema(conn: &Connection) -> VaultResult<i64> {
     let version = verify_user_version(conn)?;
@@ -1644,6 +1667,14 @@ fn initialize_new_db(path: &Path, passphrase: &str) -> VaultResult<()> {
 }
 
 fn open_working_conn(path: &Path, passphrase: &str) -> VaultResult<Connection> {
+    open_working_conn_with(path, passphrase, verify_readable_schema)
+}
+
+fn open_working_conn_with(
+    path: &Path,
+    passphrase: &str,
+    verify: fn(&Connection) -> VaultResult<i64>,
+) -> VaultResult<Connection> {
     let mut conn = Connection::open_with_flags(path, OPEN_EXISTING).map_err(map_open_err)?;
     if let Err(key_err) = apply_key(&conn, passphrase) {
         drop(conn);
@@ -1653,7 +1684,7 @@ fn open_working_conn(path: &Path, passphrase: &str) -> VaultResult<Connection> {
         drop(conn);
         return Err(cipher_err);
     }
-    let version = match verify_readable_schema(&conn) {
+    let version = match verify(&conn) {
         Ok(version) => version,
         Err(schema_err) => {
             drop(conn);
@@ -1679,11 +1710,19 @@ fn open_working_conn(path: &Path, passphrase: &str) -> VaultResult<Connection> {
 }
 
 fn validate_encrypted_source(path: &Path, passphrase: &str) -> VaultResult<()> {
+    validate_encrypted_source_with(path, passphrase, verify_readable_schema)
+}
+
+fn validate_encrypted_source_with(
+    path: &Path,
+    passphrase: &str,
+    verify: fn(&Connection) -> VaultResult<i64>,
+) -> VaultResult<()> {
     validate_unlock_passphrase(passphrase)?;
     let conn = Connection::open_with_flags(path, OPEN_READONLY).map_err(map_open_err)?;
     let result = apply_key(&conn, passphrase)
         .and_then(|()| verify_cipher_defaults(&conn))
-        .and_then(|()| verify_readable_schema(&conn).map(|_| ()));
+        .and_then(|()| verify(&conn).map(|_| ()));
     match close_conn(conn) {
         Ok(()) => result,
         Err(close_err) => {
@@ -2077,6 +2116,52 @@ mod tests {
         for internal in ["sqlcipher", "hmac", "ERROR CORE"] {
             assert!(!stderr.contains(internal), "{stderr}");
         }
+    }
+
+    /// FLOW-13 review: the right passphrase on a file with a damaged page is `Damaged`
+    /// at the unlock and the restore, so the owner is not told the passphrase is wrong.
+    /// A wrong passphrase stays `WrongKeyOrCorrupt`.
+    #[test]
+    fn a_damaged_page_is_damaged_and_a_wrong_passphrase_is_not() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("damaged-page.db");
+        drop(Vault::create(&path, PASS).unwrap());
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(
+            bytes.len() >= 3 * 4096 && bytes.len().is_multiple_of(4096),
+            "{}",
+            bytes.len()
+        );
+        let at = bytes.len() - 2048;
+        bytes[at] ^= 0x5a;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut vault = Vault::open(&path).unwrap();
+        assert_eq!(
+            vault
+                .unlock("synthetic-wrong-passphrase")
+                .unwrap_err()
+                .kind(),
+            VaultErrorKind::WrongKeyOrCorrupt
+        );
+        assert_eq!(
+            vault.unlock(PASS).unwrap_err().kind(),
+            VaultErrorKind::Damaged
+        );
+        assert!(vault.is_locked());
+        drop(vault);
+
+        let restored = dir.path().join("restored.db");
+        assert_eq!(
+            Vault::restore(&path, &restored, PASS).unwrap_err().kind(),
+            VaultErrorKind::Damaged
+        );
+        assert!(!restored.exists(), "a damaged backup makes no file");
+        // The passphrase check of sync and of the owner check keep one kind for both.
+        assert_eq!(
+            Vault::verify_passphrase_at(&path, PASS).unwrap_err().kind(),
+            VaultErrorKind::WrongKeyOrCorrupt
+        );
     }
 
     #[test]

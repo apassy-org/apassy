@@ -51,10 +51,40 @@ pub(super) fn draw(app: &mut DesktopApp, ui: &mut egui::Ui) {
         });
 }
 
+/// Example paths of the fields, in the style of the platform.
+pub(super) const VAULT_EXAMPLE: &str = if cfg!(target_os = "linux") {
+    "/media/work/work.db"
+} else {
+    "/Volumes/Work/work.db"
+};
+pub(super) const BACKUP_EXAMPLE: &str = if cfg!(target_os = "linux") {
+    "/media/backup/apassy.backup"
+} else {
+    "/Volumes/Backup/apassy.backup"
+};
+
+/// The forms of the start screens, for their errors ([`super::form_error`]).
+pub(crate) const CREATE_FORM: &str = "start-create";
+pub(crate) const OPEN_FORM: &str = "start-open";
+pub(crate) const RESTORE_FORM: &str = "start-restore";
+pub(crate) const UNLOCK_FORM: &str = "start-unlock";
+
 /// The first field of a step takes the focus once, after [`go`]. A text field takes
 /// it also for a pointer user, as in a macOS form: the owner types next.
 fn first_field(app: &mut DesktopApp, field: &egui::Response) {
     kit::claim_start_focus(&mut app.ui.focus_start_field, field);
+}
+
+/// The field `salt` takes the focus once when a failed submit named it to fix.
+fn fix_field(app: &mut DesktopApp, salt: &'static str, field: &egui::Response) {
+    if app.ui.fix_field != Some(salt) {
+        return;
+    }
+    let mut pending = true;
+    kit::claim_start_focus(&mut pending, field);
+    if !pending {
+        app.ui.fix_field = None;
+    }
 }
 
 /// A column of `WIDTH`, centered in the window. The height of the last frame gives the
@@ -128,6 +158,9 @@ fn title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
 
 fn back(app: &mut DesktopApp, ui: &mut egui::Ui) {
     if kit::back_link(ui, "Back") {
+        // The passphrase fields share one buffer across Create, Open, and Restore: a
+        // passphrase kept after an error leaves with its page.
+        erase_passphrases(app, ui.ctx());
         go(app, Step::Home);
     }
     ui.add_space(8.0);
@@ -219,6 +252,7 @@ fn create(app: &mut DesktopApp, ui: &mut egui::Ui) {
         |s| {
             let name = vaults::name_field(app, s, "vault-create-name", name_hint);
             first_field(app, &name);
+            let mut typed = name.changed();
             // Return in a field goes on to the next one.
             if enter_pressed(&name) {
                 ctx.memory_mut(|memory| {
@@ -234,6 +268,8 @@ fn create(app: &mut DesktopApp, ui: &mut egui::Ui) {
                     "Required",
                 )
             });
+            fix_field(app, VAULT_PASSPHRASE_FIELD, &first);
+            typed |= first.changed();
             if enter_pressed(&first) {
                 ctx.memory_mut(|memory| {
                     memory.request_focus(super::secret_field_id(VAULT_REPEAT_FIELD));
@@ -248,9 +284,15 @@ fn create(app: &mut DesktopApp, ui: &mut egui::Ui) {
                     "Type it again",
                 )
             });
+            fix_field(app, VAULT_REPEAT_FIELD, &repeat);
+            typed |= repeat.changed();
             submit = enter_pressed(&repeat);
+            if typed {
+                app.clear_form_err(CREATE_FORM);
+            }
         },
     );
+    super::form_error(app, ui, CREATE_FORM);
     super::sync::create_option(app, ui);
     let mut open = app.ui.is_expanded("start-location");
     if kit::disclosure(ui, &mut open, "Location").changed() {
@@ -294,8 +336,10 @@ fn create(app: &mut DesktopApp, ui: &mut egui::Ui) {
 }
 
 /// Create the vault file, add it to the vault list, and unlock it with the same
-/// passphrase. A wrong name or file keeps the typed passphrases. Then the passphrase
-/// fields and their undo history are erased (key-memory review F1, F3).
+/// passphrase. A failure keeps what the owner typed, except a passphrase that is the
+/// problem, and the error stands in the form with the focus on the field to fix. After
+/// the create, the passphrase fields and their undo history are erased (key-memory
+/// review F1, F3).
 pub(super) fn create_vault(app: &mut DesktopApp, ctx: &egui::Context) {
     let fallback = app.create_fallback_name();
     let (name, path) = match app.new_vault_target(&app.owner_ui.create_path, fallback) {
@@ -306,27 +350,50 @@ pub(super) fn create_vault(app: &mut DesktopApp, ctx: &egui::Context) {
                 app.ui.focus_start_field = true;
                 ctx.request_repaint();
             }
-            app.set_err(message);
+            app.set_form_err(CREATE_FORM, message);
             return;
         }
     };
-    let passphrase = Ephemeral::take(&mut app.owner_ui.passphrase);
-    let repeat = Ephemeral::take(&mut app.owner_ui.passphrase_confirm);
-    forget_secret_field(ctx, VAULT_PASSPHRASE_FIELD);
-    forget_secret_field(ctx, VAULT_REPEAT_FIELD);
-    if passphrase.expose() != repeat.expose() {
-        app.set_err("The two passphrases are different. Type the same passphrase two times.");
+    if let Err(message) =
+        crate::desktop::owner_store::check_new_passphrase(&app.owner_ui.passphrase)
+    {
+        // A passphrase that is too short goes, with its repeat: the owner types a new one.
+        erase_passphrases(app, ctx);
+        app.ui.fix_field = Some(VAULT_PASSPHRASE_FIELD);
+        app.set_form_err(CREATE_FORM, message);
+        ctx.request_repaint();
         return;
     }
-    drop(repeat);
+    if app.owner_ui.passphrase != app.owner_ui.passphrase_confirm {
+        // Only the repeat goes: the owner types it again.
+        use zeroize::Zeroize;
+        app.owner_ui.passphrase_confirm.zeroize();
+        forget_secret_field(ctx, VAULT_REPEAT_FIELD);
+        app.ui.fix_field = Some(VAULT_REPEAT_FIELD);
+        app.set_form_err(CREATE_FORM, "The two passphrases are different.");
+        ctx.request_repaint();
+        return;
+    }
     if let Err(message) = ensure_private_folder(&path) {
-        app.set_err(message);
+        app.set_form_err(CREATE_FORM, message);
+        app.ui.focus_start_field = true;
         return;
     }
-    let created = app.owner_ui.session.create_file(&path, passphrase.expose());
-    if app.apply(created, "The vault is created.").is_none() {
+    let mut created = None;
+    app.in_form(CREATE_FORM, |app| {
+        let result = app
+            .owner_ui
+            .session
+            .create_file(&path, &app.owner_ui.passphrase);
+        created = app.apply(result, "The vault is created.");
+    });
+    if created.is_none() {
+        // The name gives the file: the owner fixes it there.
+        app.ui.focus_start_field = true;
         return;
     }
+    let passphrase = Ephemeral::take(&mut app.owner_ui.passphrase);
+    erase_passphrases(app, ctx);
     let unlocked = app.owner_ui.session.unlock(passphrase.expose());
     app.reset_vault_state(Some(ctx));
     app.end_waiting_runs();
@@ -352,6 +419,15 @@ pub(super) fn create_vault(app: &mut DesktopApp, ctx: &egui::Context) {
     if let Err(message) = synced {
         app.set_err(message);
     }
+}
+
+/// Erase both passphrase fields of the create form and their undo history.
+fn erase_passphrases(app: &mut DesktopApp, ctx: &egui::Context) {
+    use zeroize::Zeroize;
+    app.owner_ui.passphrase.zeroize();
+    app.owner_ui.passphrase_confirm.zeroize();
+    forget_secret_field(ctx, VAULT_PASSPHRASE_FIELD);
+    forget_secret_field(ctx, VAULT_REPEAT_FIELD);
 }
 
 /// Create a missing parent folder with mode 0700. The broker does not start in a data
@@ -409,7 +485,7 @@ fn open(app: &mut DesktopApp, ui: &mut egui::Ui) {
                     &mut app.files,
                     &mut app.owner_ui.open_path,
                     "vault-open-path",
-                    "/Volumes/Work/work.db",
+                    VAULT_EXAMPLE,
                     files::DialogKind::OpenVault,
                 )
             });
@@ -417,12 +493,16 @@ fn open(app: &mut DesktopApp, ui: &mut egui::Ui) {
             submit = enter_pressed(&field);
             let name = vaults::name_field(app, s, "vault-open-name", &name_hint);
             submit |= enter_pressed(&name);
+            if field.changed() || name.changed() {
+                app.clear_form_err(OPEN_FORM);
+            }
         },
     );
+    super::form_error(app, ui, OPEN_FORM);
     if kit::wide_button(ui, "Open", Style::Prominent).clicked() || submit {
         let ctx = ui.ctx().clone();
         let typed = app.owner_ui.open_path.clone();
-        app.open_vault_file(&typed, Some(&ctx));
+        app.in_form(OPEN_FORM, |app| app.open_vault_file(&typed, Some(&ctx)));
     }
 }
 
@@ -437,11 +517,11 @@ fn restore(app: &mut DesktopApp, ui: &mut egui::Ui) {
     );
     ui.add_space(14.0);
     let ctx = ui.ctx().clone();
-    if restore_form(app, ui) {
-        restore_now(app, &ctx);
-    }
-    if kit::wide_button(ui, "Restore", Style::Prominent).clicked() {
-        restore_now(app, &ctx);
+    let mut submit = restore_form(app, ui);
+    super::form_error(app, ui, RESTORE_FORM);
+    submit |= kit::wide_button(ui, "Restore", Style::Prominent).clicked();
+    if submit {
+        app.in_form(RESTORE_FORM, |app| restore_now(app, &ctx));
     }
 }
 
@@ -465,7 +545,7 @@ pub(super) fn restore_form(app: &mut DesktopApp, ui: &mut egui::Ui) -> bool {
                 &mut app.files,
                 &mut app.owner_ui.restore_source,
                 "vault-restore-source",
-                "/Volumes/Backup/apassy.backup",
+                BACKUP_EXAMPLE,
                 files::DialogKind::OpenBackup,
             )
         });
@@ -629,6 +709,9 @@ pub(super) fn draw_unlock_card(app: &mut DesktopApp, ui: &mut egui::Ui) {
                 "Required",
             )
         });
+        if field.changed() {
+            app.clear_form_err(UNLOCK_FORM);
+        }
         // Check Return before restoring focus. A single-line TextEdit surrenders
         // focus on Return; requesting it again would hide that submit event.
         submit = enter_pressed(&field);
@@ -636,6 +719,7 @@ pub(super) fn draw_unlock_card(app: &mut DesktopApp, ui: &mut egui::Ui) {
             field.request_focus();
         }
     });
+    super::form_error(app, ui, UNLOCK_FORM);
     if kit::wide_button(
         ui,
         "Unlock",
@@ -676,7 +760,9 @@ pub(crate) fn unlock_with_passphrase(app: &mut DesktopApp, ctx: &egui::Context) 
         Some(line) => format!("The vault is unlocked. {line}"),
         None => "The vault is unlocked.".to_owned(),
     };
-    let _ = app.apply(result, &ok);
+    app.in_form(UNLOCK_FORM, |app| {
+        let _ = app.apply(result, &ok);
+    });
 }
 
 /// Touch ID unlock (goal items A2, A3). It shows only when it is set up for this file.

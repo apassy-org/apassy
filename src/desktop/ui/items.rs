@@ -790,7 +790,7 @@ fn toolbar(app: &mut DesktopApp, ui: &mut egui::Ui, duplicates: usize) {
         ui.horizontal(|ui| {
             if kit::small_button(ui, &duplicates_label, Style::Link)
                 .on_hover_text(
-                    "Show credentials with the same website and username, or the same secret",
+                    "Show credentials with the same username and website or name, or the same secret",
                 )
                 .clicked()
             {
@@ -4287,6 +4287,12 @@ pub(super) fn secret_rows(
     };
     match kind {
         CredentialKind::ApiKey => row(s, "Token", "token", &mut secrets.token, placeholder),
+        // A new login: "Show" to check what was typed, and "Generate".
+        CredentialKind::Login if salt == "add" => {
+            s.field("Password", |ui| {
+                new_password_input(ui, &format!("{salt}-password"), &mut secrets.password, cap)
+            });
+        }
         CredentialKind::Login | CredentialKind::Database => {
             row(
                 s,
@@ -4327,6 +4333,55 @@ pub(super) fn secret_rows(
             );
         }
     }
+}
+
+/// The password of a new login: a masked field with "Show" or "Hide", and "Generate"
+/// for a new password of 20 characters, which then shows.
+fn new_password_input(
+    ui: &mut egui::Ui,
+    salt: &str,
+    value: &mut String,
+    capacity: usize,
+) -> egui::Response {
+    super::presize(value, capacity);
+    let id = super::secret_field_id(salt);
+    let shown_id = id.with("shown");
+    // An empty field starts hidden again, as a new form does.
+    let mut shown = !value.is_empty() && ui.data(|data| data.get_temp(shown_id).unwrap_or(false));
+    let mut generate = false;
+    let field = ui
+        .horizontal(|ui| {
+            let style = Style::Bordered;
+            let buttons = kit::button_width(ui, "Hide", style, kit::Size::Small)
+                .max(kit::button_width(ui, "Show", style, kit::Size::Small))
+                + kit::button_width(ui, "Generate", style, kit::Size::Small)
+                + 2.0 * ui.spacing().item_spacing.x;
+            let field = ui.add(
+                egui::TextEdit::singleline(value)
+                    .password(!shown)
+                    .id(id)
+                    .char_limit(capacity / 4)
+                    .hint_text(
+                        kit::text("Required", kit::Font::Body).color(kit::palette().tertiary),
+                    )
+                    .margin(kit::FIELD_MARGIN)
+                    .desired_width((ui.available_width() - buttons).max(80.0)),
+            );
+            if kit::small_button(ui, if shown { "Hide" } else { "Show" }, style).clicked() {
+                shown = !shown;
+            }
+            generate = kit::small_button(ui, "Generate", style).clicked();
+            field
+        })
+        .inner;
+    if generate && let Ok(new) = crate::browser::password::generate(20, true) {
+        use zeroize::Zeroize;
+        value.zeroize();
+        value.push_str(&new);
+        shown = true;
+    }
+    ui.data_mut(|data| data.insert_temp(shown_id, shown));
+    field
 }
 
 // ---- The passkey. ----

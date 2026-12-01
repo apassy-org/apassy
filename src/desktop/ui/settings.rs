@@ -7,7 +7,8 @@
 //!   the Wi-Fi Pairing group in its notice state (plan S2–S3, unit N7).
 //! - Bouncer: the bouncer brain with its actions, and calibration and learning.
 //! - Tools: the command line and the browser extension.
-//! - Updates: the updater, the version, and the keyboard shortcuts.
+//! - Keyboard: the keyboard shortcuts.
+//! - Updates: the updater and the version.
 //!
 //! Each section is a list of groups of rows ([`rows`]): the label on the left, the value
 //! or the control on the right, and at most one short note for each group. A status that
@@ -60,10 +61,8 @@ pub(super) fn draw(app: &mut DesktopApp, ui: &mut egui::Ui, section: SettingsSec
             command_line_section(app, ui);
             super::browser_settings::section(app, ui);
         }
-        SettingsSection::Updates => {
-            super::updates::section(app, ui);
-            shortcuts_section(ui);
-        }
+        SettingsSection::Keyboard => shortcuts_section(ui),
+        SettingsSection::Updates => super::updates::section(app, ui),
     }
 }
 
@@ -115,6 +114,7 @@ pub(super) fn status_line(app: &DesktopApp, section: SettingsSection) -> String 
                 "Command line not installed".to_owned()
             }
         }
+        SettingsSection::Keyboard => format!("{} shortcuts", SHORTCUTS.len()),
         SettingsSection::Updates => format!("Version {}", app.updates.build().label()),
     }
 }
@@ -561,27 +561,19 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Esc", "Close the sheet, a menu, or an error"),
 ];
 
-/// Settings > Updates > Keyboard shortcuts, behind "Show".
+/// Settings > Keyboard: each shortcut beside its command.
 fn shortcuts_section(ui: &mut egui::Ui) {
-    let (id, open) = shows_more(ui, "shortcuts");
     rows::group(ui, Some("Keyboard shortcuts"), |g| {
-        g.line("All shortcuts", None, |ui| {
-            show_more_button(ui, id, open, "keyboard shortcuts");
-        });
-        if open {
-            for &(keys, action) in SHORTCUTS {
-                g.line(
-                    action,
-                    Some(kit::text(keys, Font::Mono).color(kit::palette().secondary)),
-                    |_| {},
-                );
-            }
-            // macOS only: its app menu owns ⌘H. Linux has no such menu.
-            #[cfg(not(target_os = "linux"))]
-            g.note_row(
-                "⌘H stays the macOS shortcut for \"Hide Apassy\", so showing values uses ⌘⇧H.",
+        for &(keys, action) in SHORTCUTS {
+            g.line(
+                action,
+                Some(kit::text(keys, Font::Mono).color(kit::palette().secondary)),
+                |_| {},
             );
         }
+        // macOS only: its app menu owns ⌘H. Linux has no such menu.
+        #[cfg(not(target_os = "linux"))]
+        g.note_row("⌘H stays the macOS shortcut for \"Hide Apassy\", so showing values uses ⌘⇧H.");
     });
 }
 
@@ -1492,7 +1484,7 @@ pub(super) fn backup_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
                         &mut app.files,
                         &mut app.owner_ui.backup_path,
                         "vault-backup-path",
-                        "/Volumes/Backup/apassy.backup",
+                        start::BACKUP_EXAMPLE,
                         super::files::DialogKind::SaveBackup,
                     )
                 });

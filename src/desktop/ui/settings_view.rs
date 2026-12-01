@@ -35,7 +35,10 @@ pub(crate) enum SettingsSection {
     /// The command line and the browser extension.
     #[cfg(feature = "vault")]
     Tools,
-    /// Updates, the version, and the keyboard shortcuts.
+    /// The keyboard shortcuts.
+    #[cfg(feature = "vault")]
+    Keyboard,
+    /// Updates and the version.
     #[cfg(feature = "vault")]
     Updates,
     /// The demo build: the fixture rule interpreter (ADR 0026 §2).
@@ -47,13 +50,14 @@ pub(crate) enum SettingsSection {
 impl SettingsSection {
     /// The sections in the order of the list.
     #[cfg(feature = "vault")]
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Vault,
         Self::Security,
         Self::Devices,
         Self::Connect,
         Self::Bouncer,
         Self::Tools,
+        Self::Keyboard,
         Self::Updates,
     ];
     #[cfg(not(feature = "vault"))]
@@ -71,6 +75,8 @@ impl SettingsSection {
             Self::Bouncer => "Bouncer",
             #[cfg(feature = "vault")]
             Self::Tools => "Tools",
+            #[cfg(feature = "vault")]
+            Self::Keyboard => "Keyboard",
             #[cfg(feature = "vault")]
             Self::Updates => "Updates",
             #[cfg(not(feature = "vault"))]
@@ -91,6 +97,8 @@ impl SettingsSection {
             Self::Bouncer => (kit::fixed::SETTINGS_BOUNCER, Icon::Shield),
             #[cfg(feature = "vault")]
             Self::Tools => (kit::fixed::SETTINGS_TOOLS, Icon::Terminal),
+            #[cfg(feature = "vault")]
+            Self::Keyboard => (kit::fixed::SETTINGS_KEYBOARD, Icon::Lines),
             #[cfg(feature = "vault")]
             Self::Updates => (kit::fixed::SETTINGS_UPDATES, Icon::Download),
             #[cfg(not(feature = "vault"))]

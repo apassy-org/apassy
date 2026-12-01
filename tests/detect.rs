@@ -230,7 +230,7 @@ fn a_dotenv_file_gives_one_item_for_each_line() {
             ),
             (
                 Some(8),
-                "Dev Api Token · DEV_API_TOKEN · development".to_owned()
+                "Dev API Token · DEV_API_TOKEN · development".to_owned()
             ),
             (
                 Some(10),

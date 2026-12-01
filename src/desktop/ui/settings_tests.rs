@@ -125,7 +125,7 @@ fn cases() -> [(
     SettingsSection,
     &'static [&'static str],
     &'static [&'static str],
-); 6] {
+); 7] {
     [
         (
             SettingsSection::Vault,
@@ -224,9 +224,28 @@ fn cases() -> [(
             &["Back up now…", "Socket", "Sessions", "None open"],
         ),
         (
+            SettingsSection::Keyboard,
+            &["Keyboard shortcuts", "New credential", "Lock the vault"],
+            // "Version" is also the status line of Updates in the list column: look for
+            // a row of the Updates page itself.
+            &[
+                "Back up now…",
+                "All shortcuts",
+                #[cfg(target_os = "linux")]
+                "your package manager",
+                #[cfg(not(target_os = "linux"))]
+                "Check now",
+            ],
+        ),
+        (
             SettingsSection::Updates,
-            &["Updates", "Version", "Keyboard shortcuts"],
-            &["Back up now…", "Contract", "Install tools…"],
+            &["Updates", "Version"],
+            &[
+                "Back up now…",
+                "Contract",
+                "Install tools…",
+                "Keyboard shortcuts",
+            ],
         ),
     ]
 }

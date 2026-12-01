@@ -434,6 +434,91 @@ pub(crate) struct UiState {
     /// The first field of a start screen takes the focus, after a step change.
     #[cfg(feature = "vault")]
     pub(crate) focus_start_field: bool,
+    /// The field of a start screen to fix after a failed submit: it takes the focus once.
+    #[cfg(feature = "vault")]
+    pub(crate) fix_field: Option<&'static str>,
+    /// The error of a form, shown in the form.
+    #[cfg(feature = "vault")]
+    pub(crate) form_error: Option<FormError>,
+}
+
+/// An error of a form. It stands in the form, under the fields, not in a toast at the
+/// edge of the window. It goes when the form is not on the screen any more, and when the
+/// owner types in the field it is about.
+#[cfg(feature = "vault")]
+#[derive(Debug)]
+pub(crate) struct FormError {
+    pub(crate) form: &'static str,
+    pub(crate) text: String,
+    /// The form drew it in this frame.
+    drawn: bool,
+}
+
+#[cfg(feature = "vault")]
+impl DesktopApp {
+    /// Show `message` in `form` ([`form_error`]) instead of a toast. The status text keeps
+    /// the message.
+    pub(crate) fn set_form_err(&mut self, form: &'static str, message: impl Into<String>) {
+        let message = message.into();
+        self.set_err(message.clone());
+        self.ui.toast_closed = self.status_seq;
+        self.ui.form_error = Some(FormError {
+            form,
+            text: message,
+            drawn: true,
+        });
+    }
+
+    /// Run `action`; an error that it reports goes to `form` instead of a toast.
+    pub(crate) fn in_form(&mut self, form: &'static str, action: impl FnOnce(&mut Self)) {
+        let seq = self.status_seq;
+        action(self);
+        if self.status_seq != seq && self.status_kind == crate::desktop::StatusKind::Error {
+            let message = self.status_text.clone();
+            self.set_form_err(form, message);
+        }
+    }
+
+    /// The owner typed again in `form`: its error goes.
+    pub(crate) fn clear_form_err(&mut self, form: &'static str) {
+        if self
+            .ui
+            .form_error
+            .as_ref()
+            .is_some_and(|error| error.form == form)
+        {
+            self.ui.form_error = None;
+        }
+    }
+}
+
+/// The error of `form`, when it has one: red text in the form.
+#[cfg(feature = "vault")]
+pub(crate) fn form_error(app: &mut DesktopApp, ui: &mut egui::Ui, form: &'static str) {
+    let Some(error) = app
+        .ui
+        .form_error
+        .as_mut()
+        .filter(|error| error.form == form)
+    else {
+        return;
+    };
+    error.drawn = true;
+    ui.add_space(6.0);
+    kit::tone_note(ui, error.text.as_str(), kit::Tone::Critical);
+    ui.add_space(6.0);
+}
+
+/// At the end of a frame: the error of a form that did not draw goes.
+#[cfg(feature = "vault")]
+fn end_form_error(app: &mut DesktopApp) {
+    if let Some(error) = app.ui.form_error.as_mut() {
+        if error.drawn {
+            error.drawn = false;
+        } else {
+            app.ui.form_error = None;
+        }
+    }
 }
 
 #[cfg_attr(not(feature = "vault"), allow(dead_code))]
@@ -909,6 +994,8 @@ pub(crate) fn draw(app: &mut DesktopApp, ui: &mut egui::Ui) {
     draw_toast(app, &ctx);
     #[cfg(feature = "vault")]
     owner_check_view::draw(app, &ctx);
+    #[cfg(feature = "vault")]
+    end_form_error(app);
     focus::end_frame(&mut app.ui.focus, &ctx);
 }
 
@@ -1353,7 +1440,8 @@ mod tests {
         }
     }
 
-    /// The two create fields must match. Both fields are empty after the try.
+    /// The two create fields must match. After a mismatch the passphrase stays, the
+    /// repeat is empty and takes the focus, and the error stands in the form.
     #[cfg(feature = "vault")]
     #[test]
     fn create_needs_the_same_passphrase_two_times() {
@@ -1371,10 +1459,14 @@ mod tests {
         start::create_vault(&mut app, &ctx);
         assert!(!app.owner_ui.session.has_file(), "no file after a mismatch");
         assert!(app.status_text.contains("different"), "{}", app.status_text);
-        assert!(app.owner_ui.passphrase.is_empty());
+        assert_eq!(app.owner_ui.passphrase, "ui-create-pass-1");
         assert!(app.owner_ui.passphrase_confirm.is_empty());
+        assert_eq!(app.ui.fix_field, Some(VAULT_REPEAT_FIELD));
+        assert_eq!(
+            app.ui.form_error.as_ref().map(|error| error.form),
+            Some(start::CREATE_FORM)
+        );
 
-        app.owner_ui.passphrase.push_str("ui-create-pass-1");
         app.owner_ui.passphrase_confirm.push_str("ui-create-pass-1");
         start::create_vault(&mut app, &ctx);
         assert!(app.owner_ui.session.has_file());

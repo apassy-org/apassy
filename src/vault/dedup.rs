@@ -8,8 +8,12 @@
 //! - both are logins with a shared host and the same username. The hosts of a login are
 //!   its website details and the RP ID of its passkey, without the scheme, the port, the
 //!   path, and a leading `www.`, in lowercase. The username is trimmed and compared
-//!   without regard to case. A login without a host or without a username is never a
-//!   duplicate.
+//!   without regard to case. A login without a username is never a duplicate.
+//! - both are logins with the same title and the same username (both trimmed, without
+//!   regard to case), and at least one of them has no host: an import often leaves one
+//!   copy without its website. A login without a host never joins two logins of
+//!   different websites: it joins the others only while they share one group. The owner
+//!   decides in the sheet.
 //! - both have the same kind (API key, SSH key, database, or custom; not a login) and
 //!   the same secret values: the same set of (field name, value) over the secret fields
 //!   with a value. A reused password is not one account, so logins never match by
@@ -180,6 +184,9 @@ struct Item {
     /// The shared vaults of the item: items in different places never group.
     place: String,
 }
+
+/// The logins of one title and username: the indexes without a host, and the others.
+type NameMatches = (Vec<usize>, Vec<usize>);
 
 /// What agents have of an item.
 #[derive(Default)]
@@ -1171,6 +1178,8 @@ impl Vault {
         let mut parent: Vec<usize> = (0..items.len()).collect();
         let mut by_login: BTreeMap<(String, String, String), usize> = BTreeMap::new();
         let mut by_secret: BTreeMap<(String, &'static str, [u8; 32]), usize> = BTreeMap::new();
+        // Logins by title and username: the items without a host, and the others.
+        let mut by_name: BTreeMap<(String, String, String), NameMatches> = BTreeMap::new();
         for (index, item) in items.iter().enumerate() {
             if item.kind == CredentialKind::Login {
                 let mut hosts: BTreeSet<String> = item
@@ -1194,6 +1203,16 @@ impl Vault {
                 if username.is_empty() {
                     hosts.clear();
                 }
+                let title = item.title.trim().to_lowercase();
+                if !username.is_empty() && !title.is_empty() {
+                    let key = (item.place.clone(), title, username.clone());
+                    let (hostless, hosted) = by_name.entry(key).or_default();
+                    if hosts.is_empty() {
+                        hostless.push(index);
+                    } else {
+                        hosted.push(index);
+                    }
+                }
                 for host in hosts {
                     let key = (item.place.clone(), host, username.clone());
                     match by_login.get(&key) {
@@ -1215,6 +1234,25 @@ impl Vault {
                     None => {
                         by_secret.insert(key, index);
                     }
+                }
+            }
+        }
+        for (hostless, hosted) in by_name.values() {
+            let Some((&first, rest)) = hostless.split_first() else {
+                continue;
+            };
+            for &other in rest {
+                union(&mut parent, first, other);
+            }
+            // Logins of two websites stay apart: a login without one cannot say which
+            // it belongs to, so it joins the others only when they are one group.
+            let groups: BTreeSet<usize> = hosted
+                .iter()
+                .map(|&index| find(&mut parent, index))
+                .collect();
+            if groups.len() == 1 {
+                for &other in hosted {
+                    union(&mut parent, first, other);
                 }
             }
         }

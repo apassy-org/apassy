@@ -1601,7 +1601,7 @@ fn add_detects_and_adds_each_credential_of_a_paste() {
         [
             "Anthropic API key · ANTHROPIC_API_KEY · production",
             "Shop database · DATABASE_URL · production",
-            "Dev Api Token · DEV_API_TOKEN · development",
+            "Dev API Token · DEV_API_TOKEN · development",
         ]
     );
     assert_eq!(items[1].kind, CredentialKind::Database);

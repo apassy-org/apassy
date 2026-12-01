@@ -702,7 +702,9 @@ impl OwnerSession {
         let vault = slot
             .as_mut()
             .ok_or_else(|| fail("vault_locked", "No vault file is open."))?;
-        vault.unlock(passphrase).map_err(map_err)?;
+        vault
+            .unlock(passphrase)
+            .map_err(|error| unlock_err(error, vault.path()))?;
         self.owner_window.seed(vault.epoch(), method, generation);
         // Previous values that are no longer valid go now. A failure leaves them for the
         // next unlock; each reader treats an invalid one as gone already.
@@ -1303,7 +1305,7 @@ impl OwnerSession {
             }
             Err(err) => {
                 self.attach(previous);
-                Err(map_err(err))
+                Err(unlock_err(err, backup))
             }
         }
     }
@@ -2428,6 +2430,32 @@ fn folder_operation_error(error: VaultError) -> ModelError {
     }
 }
 
+/// A passphrase that does not open the vault file. SQLCipher cannot tell it from a
+/// damaged first page; a typing mistake is the cause almost every time. A file whose
+/// header the key opens but whose pages fail a check is `Damaged` (`verify_vault_schema`).
+pub(crate) const WRONG_PASSPHRASE: &str = "The passphrase is incorrect.";
+/// A vault file that cannot be a vault (empty, or not a whole number of pages), or one
+/// that the passphrase opens but whose pages fail a check.
+pub(crate) const DAMAGED_FILE: &str =
+    "The vault file is damaged. Restore a backup, or open the vault on another device.";
+
+/// The unlock or restore failure for the file at `path`: a damaged file when the vault
+/// says so or its size shows it, else the wrong passphrase.
+fn unlock_err(error: VaultError, path: &Path) -> ModelError {
+    let damaged = error.kind() == VaultErrorKind::Damaged;
+    let mut mapped = map_err(error);
+    if damaged || (mapped.code == "wrong_key" && looks_damaged(path)) {
+        mapped.code = "damaged";
+        mapped.message = DAMAGED_FILE.to_owned();
+    }
+    mapped
+}
+
+/// An encrypted vault file is a whole number of 4096-byte pages, and at least one.
+fn looks_damaged(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0 || !meta.len().is_multiple_of(4096))
+}
+
 /// Owner-facing text for a vault failure. `VaultError` text stays terse for logs and callers.
 fn owner_message(kind: VaultErrorKind) -> &'static str {
     match kind {
@@ -2440,9 +2468,7 @@ fn owner_message(kind: VaultErrorKind) -> &'static str {
         VaultErrorKind::InvalidInput => {
             "A value is not valid. Examine the required fields and the passphrase."
         }
-        VaultErrorKind::WrongKeyOrCorrupt => {
-            "The passphrase is incorrect, or the vault file is damaged."
-        }
+        VaultErrorKind::WrongKeyOrCorrupt => WRONG_PASSPHRASE,
         VaultErrorKind::UnsupportedSchema => {
             "The vault file has a format that this app cannot read."
         }
@@ -2479,6 +2505,13 @@ fn require_passphrase(passphrase: &str) -> ModelResult<()> {
     } else {
         Ok(())
     }
+}
+
+/// The rules of a new passphrase, before anything is created: the message of the first
+/// rule that it breaks.
+#[cfg(feature = "desktop")]
+pub(crate) fn check_new_passphrase(passphrase: &str) -> Result<(), String> {
+    require_new_passphrase(passphrase).map_err(|error| error.message)
 }
 
 fn require_new_passphrase(passphrase: &str) -> ModelResult<()> {

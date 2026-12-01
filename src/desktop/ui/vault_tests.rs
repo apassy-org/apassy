@@ -278,9 +278,26 @@ fn settings_show_the_groups_of_the_selected_section_only() {
             &["Back up now…", "Socket", "Sessions"][..],
         ),
         (
+            SettingsSection::Keyboard,
+            &["Keyboard shortcuts", "Search credentials"][..],
+            // "Version" is also the status line of Updates in the list column.
+            &[
+                "Back up now…",
+                #[cfg(target_os = "linux")]
+                "your package manager",
+                #[cfg(not(target_os = "linux"))]
+                "Check now",
+            ][..],
+        ),
+        (
             SettingsSection::Updates,
-            &["Version", "Keyboard shortcuts"][..],
-            &["Back up now…", "Contract", "Install tools…"][..],
+            &["Version"][..],
+            &[
+                "Back up now…",
+                "Contract",
+                "Install tools…",
+                "Keyboard shortcuts",
+            ][..],
         ),
     ];
     for (section, shown, hidden) in cases {
@@ -418,7 +435,7 @@ fn settings_show_how_the_bouncer_model_starts() {
         "Cannot start",
         "Apassy cannot find the start script tools/basemodel/start.sh.",
         // No uv here, so no install button.
-        "Install uv first: brew install uv",
+        crate::broker::model_server::UV_MISSING,
         "Until then, every run waits for you.",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
@@ -592,7 +609,10 @@ fn settings_offer_the_model_install_and_name_a_launch_agent() {
     // Without uv: the note instead of the button.
     std::fs::remove_file(&uv).expect("remove");
     let text = frames(&mut app);
-    assert!(text.contains("Install uv first: brew install uv"), "{text}");
+    assert!(
+        text.contains(crate::broker::model_server::UV_MISSING),
+        "{text}"
+    );
     assert!(!text.contains("Install…"), "{text}");
 
     // A `.venv` whose Python is gone: the Terminal commands clear it, as the install.
