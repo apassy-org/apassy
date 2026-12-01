@@ -3721,7 +3721,8 @@ mod answered_tests {
 /// account (ALERT-01).
 #[derive(Debug, Clone)]
 enum Prompt {
-    Local(Waiting),
+    /// Boxed, like `Remote`: a question of this computer is a large value too.
+    Local(Box<Waiting>),
     /// Boxed: the card of another computer is much larger than a question of this one.
     Remote(Box<RemoteWaiting>),
 }
@@ -3730,7 +3731,7 @@ impl Prompt {
     /// The question as the window draws it, with its time left.
     fn waiting(&self) -> Waiting {
         match self {
-            Self::Local(waiting) => waiting.clone(),
+            Self::Local(waiting) => (**waiting).clone(),
             Self::Remote(remote) => Waiting {
                 run: remote.run().clone(),
                 left: remote.left,
@@ -3762,7 +3763,7 @@ fn prompt_queue(waiting: &[Waiting], remote: &[RemoteWaiting]) -> Option<(Prompt
     let local = waiting
         .iter()
         .filter(|w| !w.left.is_zero())
-        .map(|w| ((w.left, 0u8, w.run.id), Prompt::Local(w.clone())));
+        .map(|w| ((w.left, 0u8, w.run.id), Prompt::Local(Box::new(w.clone()))));
     let other = remote
         .iter()
         .filter(|r| !r.left.is_zero() && r.question.sent.is_none())

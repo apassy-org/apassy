@@ -403,12 +403,15 @@ mod tests {
     fn a_local_question_is_announced_once() {
         let mut alerts = QuestionAlerts::default();
         let run = local(7, 1300);
-        assert_eq!(waiting(&alerts.local(1000, &[run.clone()])), vec![run.key]);
-        assert!(alerts.local(1001, &[run.clone()]).is_empty());
+        assert_eq!(
+            waiting(&alerts.local(1000, std::slice::from_ref(&run))),
+            vec![run.key]
+        );
+        assert!(alerts.local(1001, std::slice::from_ref(&run)).is_empty());
         assert!(alerts.local(1002, &[]).is_empty());
         let next = local(8, 1400);
         assert_eq!(
-            waiting(&alerts.local(1003, &[next.clone()])),
+            waiting(&alerts.local(1003, std::slice::from_ref(&next))),
             vec![next.key]
         );
     }
@@ -419,17 +422,17 @@ mod tests {
     fn one_reminder_a_minute_before_the_end() {
         let mut alerts = QuestionAlerts::default();
         let run = local(1, 1300);
-        alerts.local(1000, &[run.clone()]);
+        alerts.local(1000, std::slice::from_ref(&run));
         // 61 seconds left: not yet.
-        assert!(reminders(&alerts.local(1239, &[run.clone()])).is_empty());
+        assert!(reminders(&alerts.local(1239, std::slice::from_ref(&run))).is_empty());
         // 60 seconds left: the reminder.
         assert_eq!(
-            reminders(&alerts.local(1240, &[run.clone()])),
+            reminders(&alerts.local(1240, std::slice::from_ref(&run))),
             vec![run.key]
         );
         // Once.
-        assert!(alerts.local(1250, &[run.clone()]).is_empty());
-        assert!(alerts.local(1299, &[run.clone()]).is_empty());
+        assert!(alerts.local(1250, std::slice::from_ref(&run)).is_empty());
+        assert!(alerts.local(1299, std::slice::from_ref(&run)).is_empty());
 
         // A question of another computer that arrives with 90 seconds left: announced,
         // and no reminder 30 seconds later.
