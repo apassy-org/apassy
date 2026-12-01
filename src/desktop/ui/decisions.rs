@@ -171,7 +171,9 @@ impl Drop for Paste {
 pub(crate) struct State {
     /// The selected decision.
     selected: Option<Key>,
-    floating_fallback: Option<u64>,
+    /// The question that the small window showed in the main window, where a platform
+    /// has no second window: once per question.
+    floating_fallback: Option<Key>,
     /// Notification navigation never substitutes a newer request.
     routed: bool,
     /// The run of History that the detail shows, read-only, by its key
@@ -200,6 +202,8 @@ pub(crate) struct State {
         super::decisions_past::CacheKey,
         Option<super::decisions_past::Past>,
     )>,
+    /// "Also on: …" of the question that shows, read once per question (FLOW-20).
+    also_on: Option<(Key, Option<String>)>,
 }
 
 impl State {
@@ -802,6 +806,17 @@ fn open_requests(app: &DesktopApp) -> usize {
         .map_or(0, |requests| requests.len())
 }
 
+/// The number in the window of the question of another computer whose `qid` has the
+/// notification key `key` ([`crate::desktop::question_alerts::remote_key`]).
+fn remote_by_key(app: &DesktopApp, key: u64) -> Option<u64> {
+    remote_waiting(app)
+        .into_iter()
+        .find(|remote| {
+            crate::desktop::question_alerts::remote_key(&remote.question.question.record.qid) == key
+        })
+        .map(|remote| remote.question.id)
+}
+
 /// The questions of other Macs of the vault that still wait, the soonest end first.
 pub(super) fn remote_waiting(app: &DesktopApp) -> Vec<RemoteWaiting> {
     let Some(questions) = &app.owner.questions else {
@@ -1012,6 +1027,10 @@ pub(super) fn route_notification(
         app.ui.settings_section = super::SettingsSection::Updates;
         return;
     }
+    // "Apassy is locked": the click brought the app forward, at its lock screen.
+    if matches!(destination, NotificationDestination::Unlock) {
+        return;
+    }
     app.ui.decisions.paste.erase();
     app.ui.decisions.forget_evaluation();
     app.ui.decisions.disconnect = None;
@@ -1040,7 +1059,22 @@ pub(super) fn route_notification(
             super::logs::open_activity(app, id);
             return;
         }
-        NotificationDestination::Update(_) => None,
+        NotificationDestination::Event {
+            key: EventKey::Remote(key),
+            ..
+        } => match remote_by_key(app, key) {
+            Some(id) => Some(Key::Remote(id)),
+            None => {
+                app.set_note("This request is no longer waiting. Review current requests or Logs.");
+                None
+            }
+        },
+        // "N questions expired": Decisions as the owner left it, with its history.
+        NotificationDestination::Missed => {
+            app.ui.decisions.routed = false;
+            None
+        }
+        NotificationDestination::Update(_) | NotificationDestination::Unlock => None,
         NotificationDestination::Requests => {
             app.set_note("This request is no longer waiting. Review current requests or Logs.");
             None
@@ -1240,6 +1274,13 @@ fn list_rows(open: Open, this_mac: &str) -> Vec<Group<ListRow>> {
 
 pub(super) fn list_column(app: &mut DesktopApp, ui: &mut egui::Ui, pending: &[PendingRun]) {
     let ctx = ui.ctx().clone();
+    // ALERT-01: the owner looks at Decisions, so the questions that expired are seen:
+    // the count in the sidebar and a shown "N questions expired" go.
+    if ctx.input(|i| i.viewport().focused) == Some(true)
+        && let Some(center) = &app.owner.notifications
+    {
+        center.decisions_seen();
+    }
     // History reads the Bouncer cache: at most one read of the vault per 2 seconds.
     super::bouncer_load::refresh(app, &ctx, pending);
     let open = open(app, pending);
@@ -1624,6 +1665,94 @@ pub(super) fn answered_lines(view: &crate::questions::QuestionsView, now: u64) -
             format!("{agent}: Answered on {device}")
         })
         .collect()
+}
+
+/// The questions that ended with no answer since the owner last looked at Decisions
+/// (ALERT-01): the sidebar shows the count while nothing waits.
+pub(super) fn missed_count(app: &DesktopApp) -> usize {
+    app.owner
+        .notifications
+        .as_ref()
+        .map_or(0, |center| center.missed() as usize)
+}
+
+/// The team of the relay when the waiting question `run_id` of this Mac went to the relay.
+fn posted_team(app: &DesktopApp, run_id: u64) -> Option<String> {
+    let view = app.owner.questions.as_ref()?.view();
+    view.posted
+        .contains_key(&run_id)
+        .then_some(view.team_id)
+        .flatten()
+}
+
+/// FLOW-20: "Also on: …", the other devices that the question reaches through the relay,
+/// by name. A question of this Mac reaches the trusted devices of the vault but this
+/// Mac; a question of another Mac reaches them but this Mac and the asker (`asker`, its
+/// device UUID). Read from the vault once per question.
+fn also_on(app: &mut DesktopApp, key: Key, team_id: &str, asker: Option<&str>) -> Option<String> {
+    if let Some((cached, line)) = &app.ui.decisions.also_on
+        && *cached == key
+    {
+        return line.clone();
+    }
+    let names: Vec<String> = app
+        .owner_ui
+        .session
+        .with_vault(|vault| {
+            let Some(membership) = vault
+                .relay_memberships()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|membership| membership.team_id == team_id)
+            else {
+                return Vec::new();
+            };
+            let me = crate::relay::membership::this_device(vault, &membership)
+                .ok()
+                .flatten()
+                .map(|device| device.uuid);
+            vault
+                .trusted_devices()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|device| {
+                    Some(&device.uuid) != me.as_ref() && Some(device.uuid.as_str()) != asker
+                })
+                .map(|device| device_label(&device.name, device.kind))
+                .collect()
+        })
+        .unwrap_or_default();
+    let line = also_on_line(&names);
+    app.ui.decisions.also_on = Some((key, line.clone()));
+    line
+}
+
+/// The name of a device for "Also on": its name, or its kind without one.
+fn device_label(name: &str, kind: crate::vault::TrustedDeviceKind) -> String {
+    use crate::vault::TrustedDeviceKind;
+    let name = shown_path(name.trim(), 40);
+    if !name.is_empty() {
+        return name;
+    }
+    match kind {
+        TrustedDeviceKind::Iphone => "iPhone",
+        TrustedDeviceKind::Watch => "Apple Watch",
+        TrustedDeviceKind::Mac => crate::computer!(),
+    }
+    .to_owned()
+}
+
+/// "Also on: A, B, C" with at most three names, then "and N more". `None` without names.
+pub(super) fn also_on_line(names: &[String]) -> Option<String> {
+    let (first, rest) = names.split_at(names.len().min(3));
+    if first.is_empty() {
+        return None;
+    }
+    let mut line = format!("Also on: {}", first.join(", "));
+    if !rest.is_empty() {
+        line.push_str(&format!(" and {} more", rest.len()));
+    }
+    Some(line)
 }
 
 /// Why a waiting question stays on this Mac, when it does.
@@ -2289,6 +2418,14 @@ fn draw_question(
                 ),
                 Tone::Accent,
             );
+            if let Some(line) = also_on(
+                app,
+                Key::Remote(remote.id),
+                &remote.question.team_id,
+                Some(remote.question.asker.uuid.as_str()),
+            ) {
+                kit::paragraph(ui, line, Font::Callout, kit::palette().secondary);
+            }
             if let Some(sent) = &remote.sent {
                 kit::tone_note(ui, sent, Tone::Good);
             }
@@ -2297,6 +2434,11 @@ fn draw_question(
             if let Some(note) = local_only_note(app, run.id) {
                 notes = true;
                 kit::tone_note(ui, &note, Tone::Warning);
+            } else if let Some(team) = posted_team(app, run.id)
+                && let Some(line) = also_on(app, Key::Run(run.id), &team, None)
+            {
+                notes = true;
+                kit::paragraph(ui, line, Font::Callout, kit::palette().secondary);
             }
         }
     }
@@ -3559,13 +3701,60 @@ mod answered_tests {
     }
 }
 
-/// Stable oldest-first selection; answered, expired, and replaced entries disappear.
-fn prompt_queue(waiting: &[Waiting]) -> Option<(&Waiting, usize)> {
-    waiting
+/// One question of the small window: of this computer, or of another computer of the
+/// account (ALERT-01).
+#[derive(Debug, Clone)]
+enum Prompt {
+    Local(Waiting),
+    Remote(RemoteWaiting),
+}
+
+impl Prompt {
+    /// The question as the window draws it, with its time left.
+    fn waiting(&self) -> Waiting {
+        match self {
+            Self::Local(waiting) => waiting.clone(),
+            Self::Remote(remote) => Waiting {
+                run: remote.run().clone(),
+                left: remote.left,
+            },
+        }
+    }
+
+    /// The decision of the main window that the question is.
+    fn key(&self) -> Key {
+        match self {
+            Self::Local(waiting) => Key::Run(waiting.run.id),
+            Self::Remote(remote) => Key::Remote(remote.question.id),
+        }
+    }
+
+    /// "from MAC" for a question of another computer.
+    fn subtitle(&self) -> Option<String> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote(remote) => Some(remote_subtitle(&remote.question)),
+        }
+    }
+}
+
+/// Stable oldest-first selection of the questions of this computer and of the other
+/// computers; answered, expired, and replaced entries disappear, and so does a question
+/// of another computer that this computer answered already.
+fn prompt_queue(waiting: &[Waiting], remote: &[RemoteWaiting]) -> Option<(Prompt, usize)> {
+    let local = waiting
         .iter()
         .filter(|w| !w.left.is_zero())
-        .min_by_key(|w| (w.left, w.run.id))
-        .map(|first| (first, waiting.iter().filter(|w| !w.left.is_zero()).count()))
+        .map(|w| ((w.left, 0u8, w.run.id), Prompt::Local(w.clone())));
+    let other = remote
+        .iter()
+        .filter(|r| !r.left.is_zero() && r.question.sent.is_none())
+        .map(|r| ((r.left, 1u8, r.question.id), Prompt::Remote(r.clone())));
+    let all: Vec<_> = local.chain(other).collect();
+    let count = all.len();
+    all.into_iter()
+        .min_by_key(|(order, _)| *order)
+        .map(|(_, first)| (first, count))
 }
 
 pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending: &[PendingRun]) {
@@ -3592,17 +3781,21 @@ pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending
         return;
     }
     let waiting = waiting(app, pending);
-    let Some((first, count)) = prompt_queue(&waiting) else {
+    let remote = remote_waiting(app);
+    let Some((prompt, count)) = prompt_queue(&waiting, &remote) else {
         return;
     };
+    let first = prompt.waiting();
     let run = &first.run;
+    let key = prompt.key();
+    let subtitle = prompt.subtitle();
     let position = ctx
         .input(|i| i.viewport().monitor_size)
         .map(|size| egui::pos2((size.x - 440.0).max(0.0) / 2.0, 32.0))
         .unwrap_or(egui::pos2(100.0, 32.0));
     let mut answer = None;
     ctx.show_viewport_immediate(
-        egui::ViewportId::from_hash_of(("owner-question", run.id)),
+        egui::ViewportId::from_hash_of(("owner-question", key)),
         egui::ViewportBuilder::default()
             .with_title("Apassy")
             .with_inner_size([440.0, 320.0])
@@ -3613,9 +3806,18 @@ pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending
         |ui, class| {
             // The screenshot tour draws the window inside the main one.
             if class == egui::ViewportClass::EmbeddedWindow && !app.ui.decisions.tour_window {
-                if app.ui.decisions.floating_fallback != Some(run.id) {
-                    app.ui.decisions.floating_fallback = Some(run.id);
-                    select(app, run.id);
+                if app.ui.decisions.floating_fallback != Some(key) {
+                    app.ui.decisions.floating_fallback = Some(key);
+                    match key {
+                        Key::Run(id) => select(app, id),
+                        other => {
+                            app.ui.decisions.forget_evaluation();
+                            app.ui.decisions.routed = false;
+                            app.ui.decisions.past = None;
+                            app.ui.decisions.selected = Some(other);
+                            app.ui.decisions.disconnect = None;
+                        }
+                    }
                     app.place = crate::desktop::Place::Decisions;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -3623,35 +3825,38 @@ pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending
                 return;
             }
             ui.ctx().request_repaint_after(Duration::from_secs(1));
-            prompt_body(app, ui, first, count, &mut answer);
+            prompt_body(app, ui, &first, count, subtitle.as_deref(), &mut answer);
         },
     );
     if let Some(answer) = answer {
-        apply(app, ctx, run, answer);
+        match &prompt {
+            Prompt::Local(_) => apply(app, ctx, run, answer),
+            Prompt::Remote(remote) => apply_remote(app, ctx, &remote.question, answer),
+        }
     }
 }
 
 /// The floating question window's content: the agent and the project with the time
-/// left, the title and why it asks, the credentials, the request lines that have text,
-/// the command, and the answer bar. `count`: how many questions wait.
+/// left (and "from MAC" for a question of another computer: `subtitle`), the title and
+/// why it asks, the credentials, the request lines that have text, the command, and the
+/// answer bar. `count`: how many questions wait.
 fn prompt_body(
     app: &DesktopApp,
     ui: &mut egui::Ui,
     first: &Waiting,
     count: usize,
+    subtitle: Option<&str>,
     answer: &mut Option<Answer>,
 ) {
     let run = &first.run;
+    let header = subtitle.map_or_else(
+        || format!("{} · {}", run.agent, project_text(run)),
+        str::to_owned,
+    );
     egui::Sides::new().shrink_left().show(
         ui,
         |ui| {
-            ui.add(
-                Label::new(kit::medium(
-                    format!("{} · {}", run.agent, project_text(run)),
-                    Font::Body,
-                ))
-                .truncate(),
-            );
+            ui.add(Label::new(kit::medium(header, Font::Body)).truncate());
         },
         |ui| {
             ui.label(
@@ -3776,12 +3981,12 @@ mod prompt_tests {
             },
             left: Duration::from_secs(seconds),
         };
-        assert!(prompt_queue(&[]).is_none());
+        assert!(prompt_queue(&[], &[]).is_none());
         let mut queue = vec![make(3, 20), make(2, 10), make(1, 0)];
-        let (first, count) = prompt_queue(&queue).unwrap();
-        assert_eq!((first.run.id, count), (2, 2));
+        let (first, count) = prompt_queue(&queue, &[]).unwrap();
+        assert_eq!((first.key(), count), (Key::Run(2), 2));
         queue.retain(|w| w.run.id != 2);
-        assert_eq!(prompt_queue(&queue).unwrap().0.run.id, 3);
+        assert_eq!(prompt_queue(&queue, &[]).unwrap().0.key(), Key::Run(3));
     }
 
     /// The words of one frame of the window's content.
@@ -3807,7 +4012,7 @@ mod prompt_tests {
         };
         let mut answer = None;
         let mut output = ctx.run_ui(input, |ui| {
-            prompt_body(&app, ui, waiting, count, &mut answer);
+            prompt_body(&app, ui, waiting, count, None, &mut answer);
         });
         output.textures_delta.clear();
         let mut text = String::new();
@@ -3844,7 +4049,7 @@ mod prompt_tests {
             };
             let mut answer = None;
             let mut output = ctx.run_ui(input, |ui| {
-                prompt_body(&app, ui, waiting, count, &mut answer);
+                prompt_body(&app, ui, waiting, count, None, &mut answer);
             });
             output.textures_delta.clear();
             placed.clear();

@@ -2074,6 +2074,88 @@ fn a_question_of_another_mac_waits_from_that_mac_and_allow_needs_the_owner_check
     assert_eq!(queue.pending().len(), 0, "the local queue is untouched");
 }
 
+/// ALERT-01: a question of another Mac comes forward as the small question window does
+/// for a question of this Mac (here its fallback in the main window, since a test has no
+/// second window), and its notification opens exactly it. An unknown one opens none.
+/// "N questions expired" opens Decisions.
+#[test]
+fn a_question_of_another_mac_opens_from_its_notification_and_from_the_small_window() {
+    use crate::desktop::inbox::EventKey;
+    use crate::desktop::notify::NotificationDestination;
+    use crate::desktop::question_alerts::remote_key;
+    use crate::questions::{QuestionsConfig, QuestionsWorker};
+    let dir = TempDir::new().expect("temp dir");
+    let (mut app, item_id) = unlocked_app_with_item(&dir);
+    let queue = queue_of(&mut app, &dir);
+    let worker = QuestionsWorker::start(
+        Arc::clone(&queue),
+        app.owner_ui.session.shared_vault(),
+        app.owner_gate(),
+        QuestionsConfig {
+            question_wait: Duration::from_secs(300),
+            tick: Duration::from_millis(50),
+            device_name: "Synthetic MacBook".to_owned(),
+            ..QuestionsConfig::default()
+        },
+    );
+    let mut pending = run(
+        "claude-code",
+        question(vec![item(item_id, "Guarded key")], &[]),
+    );
+    pending.id = 41;
+    let opened = remote_opened(&pending);
+    let qid = opened.record.qid.clone();
+    let remote_id = worker.insert_remote_for_test(opened);
+    app.owner.questions = Some(worker);
+
+    // The owner is on another page: the question of the other Mac comes forward.
+    app.place = Place::Overview;
+    frames(&mut app, DEFAULT, 2);
+    assert_eq!(app.place, Place::Decisions);
+    assert_eq!(decisions::selected_key(&app), Some(Key::Remote(remote_id)));
+
+    // A click on its notification opens exactly it.
+    app.place = Place::Overview;
+    let at = |key| NotificationDestination::Event {
+        key,
+        vault_path: app.owner_ui.session.vault_path().unwrap(),
+        session_epoch: app.owner_ui.session.epoch().unwrap(),
+    };
+    let known = at(EventKey::Remote(remote_key(&qid)));
+    let unknown = at(EventKey::Remote(remote_key("another-qid")));
+    decisions::route_notification(&mut app, known);
+    assert_eq!(app.place, Place::Decisions);
+    assert_eq!(decisions::selected_key(&app), Some(Key::Remote(remote_id)));
+    decisions::route_notification(&mut app, unknown);
+    assert_eq!(decisions::selected_key(&app), None);
+
+    // "N questions expired" opens Decisions; "Apassy is locked" changes nothing.
+    app.place = Place::Overview;
+    decisions::route_notification(&mut app, NotificationDestination::Missed);
+    assert_eq!(app.place, Place::Decisions);
+    app.place = Place::Overview;
+    decisions::route_notification(&mut app, NotificationDestination::Unlock);
+    assert_eq!(app.place, Place::Overview);
+}
+
+/// FLOW-20: the card names the other places of a question in one short line.
+#[test]
+fn the_card_names_the_other_places_of_a_question() {
+    assert_eq!(decisions::also_on_line(&[]), None);
+    assert_eq!(
+        decisions::also_on_line(&["Synthetic iPhone".to_owned()]).as_deref(),
+        Some("Also on: Synthetic iPhone")
+    );
+    let many: Vec<String> = ["A", "B", "C", "D", "E"]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert_eq!(
+        decisions::also_on_line(&many).as_deref(),
+        Some("Also on: A, B, C and 2 more")
+    );
+}
+
 /// Each answer on the bar is the answer kind of the card (section 9.1).
 #[test]
 fn the_answers_of_the_bar_map_to_the_answer_kinds() {

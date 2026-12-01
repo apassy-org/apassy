@@ -38,6 +38,9 @@ mod native_menu;
 pub(crate) mod node;
 #[cfg(feature = "vault")]
 pub mod notify;
+/// When a question notifies, reminds, and counts as missed (ALERT-01).
+#[cfg(feature = "vault")]
+pub mod question_alerts;
 /// Tests of the guarded show and copy of one-time codes.
 #[cfg(all(test, feature = "vault"))]
 mod otp_guard_tests;

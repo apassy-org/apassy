@@ -756,6 +756,20 @@ impl QuestionsWorker {
         }
     }
 
+    /// A function that lists the open questions of the other devices for the notification
+    /// center of the app (ALERT-01): `None` while this Mac has no questions session (the
+    /// vault is locked, or the questions are off). It reads the view only.
+    pub fn remote_source(
+        &self,
+    ) -> impl Fn() -> Option<Vec<RemoteQuestion>> + Send + Sync + 'static {
+        let shared = Arc::downgrade(&self.shared);
+        move || {
+            let shared = shared.upgrade()?;
+            let view = lock(&shared.view);
+            view.on.then(|| view.remote.clone())
+        }
+    }
+
     /// Run `on_change` when the view changes, so the window can repaint.
     pub fn set_on_change(&self, on_change: impl Fn() + Send + Sync + 'static) {
         *lock(&self.shared.on_change) = Some(Box::new(on_change));
