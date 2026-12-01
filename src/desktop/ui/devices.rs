@@ -1,32 +1,37 @@
-//! Settings > Devices (plan S2–S3, unit N7, decision D9; the approved mockup
-//! `docs/design/devices-settings-mockup.html`, frames 1 and 3 to 7).
+//! Settings › Devices (finding DESK-18 of the UI review of 0.5.21): one list of every
+//! device of the owner, one "Add a Device…" guide, and "How devices connect", closed by
+//! default.
 //!
-//! The section has, in this order: the This Mac group with the node of this Mac on the
-//! tailnet ("Reachable on Your Tailnet", its address, port, and Node Words, one line for
-//! each problem, "Move to This Mac…" when the approvals still go through
-//! Apassy relay, and the notifications), the Devices list with one row for each device of
-//! each team (one line: the name, a route chip only where its route differs from the
-//! most common route of the list, the last contact, and Revoke… or Details…; the kind and
-//! the roles on hover), the one add button, the Relay group, and the Wi-Fi Pairing group
-//! while a Wi-Fi iPhone is paired (`companion.rs`, ADR 0028 stage 3).
+//! - The list has this Mac, each iPhone with its Apple Watches under it, the other Macs,
+//!   the owner's own servers, and the devices of the Apassy Connect account. A row has
+//!   the name, one plain line of how the device connects ([`Route::line`]), the last
+//!   contact, and "Remove Device…": one removal sheet and one owner check for every route
+//!   ([`removal_sheet`]).
+//! - "Add a Device…" is a short guide: what the owner adds ([`choose_step`]), the code to
+//!   scan or the link to paste ([`code_step`]), the safety words ([`words_step`]), and
+//!   the end ([`added_step`]). Apassy picks the route ([`add_route`]): Apassy Connect when
+//!   this Mac is on it, else the team that the vault uses, else the direct connection,
+//!   else one choice, "Set Up Apassy Connect…". The steps draw inside the sheets of the
+//!   existing flows (the questions team of `sync/questions.rs` and `sync/relay.rs`, the
+//!   account of `connect.rs`); no wire changes.
+//! - "How devices connect" holds the direct connection (Tailscale) with its address and
+//!   safety words, your own server, the moves of the approvals, the switches of the
+//!   requests and of the agents feed, and Wi-Fi pairing. No line names Tailscale unless
+//!   the owner turned the direct connection on, and no line names a route that the vault
+//!   does not use.
 //!
-//! Apassy Connect (plan s7 unit M5; mockup frames 9a to 9e): "Move to Connect…" beside
-//! the move to this Mac while the node runs on Connect, the row of a move that waits for
-//! its first approval through Connect ("Undo"), the route "via Apassy Connect" for a
-//! device that reaches a node with only the Connect route (named once by the This Mac
-//! group when it is the most common route), and the
-//! state of approvals that the hosted relay ended (`410`) with the same two choices as
-//! the notice.
+//! The words follow the glossary of the review (section 4): "Apassy Connect", "your own
+//! server", "direct connection (Tailscale)", "safety words", "Remove Device".
 //!
 //! The drawing is pure: [`draw`] takes a [`DevicesView`] and returns the [`Action`] that
-//! the owner chose. The vault build makes the view from the vault and from
-//! [`NodeCache`], the copy of `Node::status` that a worker thread reads (a frame never
-//! runs the Tailscale command line); the demo build makes it from the fixtures of each
-//! mockup frame (`demo.rs`).
+//! the owner chose. The vault build makes the view from the vault, the account of Apassy
+//! Connect, and [`NodeCache`] (the copy of `Node::status` that a worker thread reads; a
+//! frame never runs the Tailscale command line); the demo build makes it from fixtures
+//! (`demo.rs`).
 //!
-//! The route switch and every Revoke… go through the owner check first
-//! (`OwnerRequest::SetTailnetRoute`, `OwnerRequest::RevokeNodeDevice`); the node itself
-//! checks nothing (plan unit N4).
+//! The direct connection switch and every removal go through the owner check first
+//! (`OwnerRequest::SetTailnetRoute`, `OwnerRequest::RevokeNodeDevice`,
+//! `OwnerRequest::RevokeConnectDevice`); the node itself checks nothing (plan unit N4).
 
 // The demo build draws the fixtures only: the parts of the vault build stay unused there.
 #![cfg_attr(not(feature = "vault"), allow(dead_code))]
@@ -42,51 +47,89 @@ pub(super) use super::settings::rows;
 #[path = "settings_rows.rs"]
 pub(super) mod rows;
 
-/// The label of the route switch, and its name for VoiceOver.
-pub(crate) const ROUTE_SWITCH: &str = "Reachable on Your Tailnet";
-/// The subline of the switch while the route is off or cannot be on, and the approvals
-/// go through Apassy relay (or the vault is locked, so the window cannot tell).
-pub(crate) const ROUTE_OFF: &str = "Approvals go through Apassy relay.";
-/// The same while the questions of the vault do not go through the relay: they wait on
-/// this Mac.
-pub(crate) const ROUTE_OFF_HERE: &str = concat!("Approvals stay on this ", crate::computer!(), ".");
-/// The same while the node of this Mac runs only on Apassy Connect: its devices reach it
-/// through Connect, and their rows draw no chip, so this line names the route.
-pub(crate) const ROUTE_OFF_CONNECT: &str = "Approvals go through Apassy Connect.";
-/// The subline of the switch while the vault is locked.
-pub(crate) const ROUTE_LOCKED: &str = "Stopped while the vault is locked.";
-/// The one add button of the section.
-pub(crate) const ADD_DEVICE: &str = concat!("Add an iPhone or a ", crate::computer!(), "…");
-/// The button of the move row (frame 4).
-pub(crate) const MOVE_APPROVALS: &str = concat!("Move to This ", crate::computer_cap!(), "…");
-/// The button of the move to Apassy Connect (frame 9a; plan s7 unit M5).
-pub(crate) const MOVE_TO_CONNECT: &str = "Move to Connect…";
+// ---- Texts of the pane. ----
+
+/// The one button of the pane.
+pub(crate) const ADD_DEVICE: &str = "Add a Device…";
+/// The button of each row but this Mac's.
+pub(crate) const REMOVE_DEVICE: &str = "Remove Device…";
+/// The tag of this Mac's row.
+pub(crate) const THIS_DEVICE: &str = concat!("This ", crate::computer_cap!());
+/// The disclosure of the routes, closed by default.
+pub(crate) const ADVANCED: &str = "How devices connect";
+/// The switch of the direct connection, and its name for VoiceOver.
+pub(crate) const DIRECT: &str = "Direct connection (Tailscale)";
+/// The subline of the switch while the vault is locked and the connection was on.
+pub(crate) const DIRECT_LOCKED: &str = "Stopped while the vault is locked.";
+/// The row of the six words of the certificate of this Mac's node.
+pub(crate) const SAFETY_WORDS: &str = "Safety words";
+/// The row of a server that the owner runs.
+pub(crate) const OWN_SERVER: &str = "Your own server";
+/// Its button while the vault has no team, and the button's spoken name.
+pub(crate) const USE_OWN_SERVER: &str = "Set Up…";
+pub(crate) const USE_OWN_SERVER_SPOKEN: &str = "Use Your Own Server";
+/// The group of the approvals in "How devices connect".
+pub(crate) const APPROVALS: &str = "Approvals";
+/// The row of the moves of the approvals.
+pub(crate) const MOVE_ROW: &str = "Move approvals";
+/// The move to this Mac's node over the direct connection.
+pub(crate) const MOVE_HERE: &str = concat!("Move to This ", crate::computer_cap!(), "…");
+/// The move to this Mac's node through Apassy Connect (plan s7 unit M5).
+pub(crate) const MOVE_TO_CONNECT: &str = "Move to Apassy Connect…";
 /// Its spoken name: what moves, and where.
 pub(crate) const MOVE_TO_CONNECT_SPOKEN: &str = "Move Approvals to Apassy Connect";
-/// The row of a move to Apassy Connect that waits for its first approval (frame 9c).
-pub(crate) const CONNECT_PENDING: &str = "Moving approvals to Apassy Connect";
+/// The row of a move to Apassy Connect that waits for its first approval.
+pub(crate) const CONNECT_PENDING: &str = "Moving to Apassy Connect";
 pub(crate) const CONNECT_PENDING_NOTE: &str =
-    "The old path stays until an approval goes through Connect.";
-/// Its button: the hosted team carries the approvals again.
+    "The old way works until a request goes through Apassy Connect.";
+/// Its button: the old team carries the approvals again.
 pub(crate) const CONNECT_UNDO: &str = "Undo";
-/// The subline of the relay switch while the hosted relay ended the approvals (frame 9d).
-pub(crate) const RELAY_QUESTIONS_ENDED: &str =
-    concat!("Stopped. Questions wait on this ", crate::computer!(), ".");
-/// The hint row of a list with only this Mac (frame 7).
-pub(crate) const ONLY_THIS_MAC: &str = "Add an iPhone to approve runs with Face ID.";
+/// The line after a move whose old server did not answer the removal of the old devices.
+pub(crate) const OLD_SERVER_ENTRY: &str = "Old devices still on the old server";
+/// The switch of the requests to the other devices of the vault (ADR 0025 §3e, contract
+/// relay-questions-v1), and its name for VoiceOver.
+pub(crate) const REQUESTS: &str = "Send Requests to My Devices";
+pub(crate) const REQUESTS_OFF: &str =
+    concat!("Off. Only this ", crate::computer!(), " sees requests.");
+pub(crate) const REQUESTS_JOIN: &str = "Off. Turning it on joins this vault's devices.";
+pub(crate) const REQUESTS_REMOVED: &str = concat!(
+    "This ",
+    crate::computer!(),
+    " was removed. Turning it on needs a new link."
+);
+pub(crate) const REQUESTS_REMOVED_SYNC: &str = concat!(
+    "This ",
+    crate::computer!(),
+    " was removed from this vault's requests."
+);
+/// The line under a Mac whose sync key was removed from the requests.
+pub(crate) const REQUESTS_REMOVED_SYNC_FIX: &str = concat!(
+    "Turn sync off, then join the vault again from another ",
+    crate::computer!(),
+    "."
+);
+pub(crate) const REQUESTS_LOCKED: &str = "Unlock the vault to change it.";
+/// The subline while the old server ended the requests of the vault.
+pub(crate) const REQUESTS_ENDED: &str =
+    concat!("Stopped. Requests wait on this ", crate::computer!(), ".");
+/// The switch of the feed of the agents for the other devices of the vault (relay-feed-v1
+/// section 8), and its name for VoiceOver. On by default; `ui.json` keeps it.
+pub(crate) const SHOW_AGENTS: &str = "Show Agents on My Other Devices";
+pub(crate) const SHOW_AGENTS_NOTE: &str =
+    concat!("Only this ", crate::computer!(), " changes them.");
 /// The group of the Wi-Fi iPhones (ADR 0028 stage 3).
 pub(crate) const WIFI_GROUP: &str = "Wi-Fi Pairing";
 /// The switch of the Wi-Fi listener.
 pub(crate) const WIFI_LISTEN: &str = "Listen on This Network";
-/// The title of the once-only alert of the end of Wi-Fi pairing (frame 6a, 6b).
+/// The title of the once-only alert of the end of Wi-Fi pairing.
 pub(crate) const WIFI_NOTICE_TITLE: &str = "Wi-Fi Pairing Is Ending";
 /// Where "Get Tailscale…" goes.
 pub(crate) const TAILSCALE_DOWNLOAD: &str = "https://tailscale.com/download";
 /// After this long without a bound front, "Starting…" gives way to the problem.
 pub(crate) const STARTING_FOR: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// The help of the route switch (frame 3e).
-const ROUTE_HELP: [&str; 2] = [
+/// The help of the direct connection switch.
+const DIRECT_HELP: [&str; 2] = [
     "Only devices on your tailnet can connect. Nothing opens to the internet.",
     concat!(
         "Switching needs ",
@@ -94,95 +137,30 @@ const ROUTE_HELP: [&str; 2] = [
         ". It stops when the vault locks."
     ),
 ];
-/// The help of Node Words: safety words to compare, never proof of the node (N8-7).
+/// The help of the safety words: words to compare, never proof of the node (N8-7).
 pub(crate) const WORDS_HELP: [&str; 4] = [
     concat!(
-        "Safety words to compare: six words from this ",
+        "Six words from this ",
         crate::computer!(),
         "'s certificate."
     ),
     "Your iPhone shows them in Settings → Devices.",
-    "Other words there: revoke that iPhone and pair again.",
+    "Other words there: remove that iPhone and add it again.",
     concat!(
         "The same words are not proof of this ",
         crate::computer!(),
         ". The iPhone checks the whole certificate."
     ),
 ];
-/// The help of the Devices list.
-const DEVICES_HELP: [&str; 5] = [
-    concat!(
-        "via your ",
-        crate::computer!(),
-        ": straight to this ",
-        crate::computer!(),
-        " over your tailnet."
-    ),
-    "via Apassy relay: through apassy-relay.wyderka.cc, end-to-end encrypted.",
-    concat!(
-        "via Apassy Connect: to this ",
-        crate::computer!(),
-        " through Apassy Connect, pinned to its certificate."
-    ),
-    "Tailnet: your own Linux node.",
-    "Wi-Fi: the old pairing. It ends soon.",
-];
-/// The help of the Wi-Fi Pairing group (frame 6c).
+/// The help of the Wi-Fi Pairing group.
 const WIFI_HELP: [&str; 2] = [
-    "The iPhone app now uses your tailnet or Apassy relay, on any network.",
+    "The iPhone app now uses Apassy Connect or the direct connection (Tailscale), on any network.",
     "Paired iPhones keep working until the removal.",
 ];
-
-/// The group of the questions through the relay, the feed, and the other Macs (the old
-/// Relay and Other Macs groups, restored inside this layout).
-pub(crate) const RELAY_GROUP: &str = "Relay";
-/// The switch of the questions through the relay, and its name for VoiceOver (ADR 0025
-/// §3e, contract relay-questions-v1). Off by default: only a relay membership with the
-/// purpose `questions` turns it on.
-pub(crate) const RELAY_QUESTIONS: &str = "Send Questions Through the Relay";
-pub(crate) const RELAY_QUESTIONS_ON: &str =
-    "End-to-end encrypted. The relay sees no command or credential.";
-pub(crate) const RELAY_QUESTIONS_OFF: &str =
-    "Off. Answer on your other devices away from this network.";
-pub(crate) const RELAY_QUESTIONS_NEW_TEAM: &str = "Approve on your iPhone on any network.";
-pub(crate) const RELAY_QUESTIONS_JOIN: &str =
-    "Off. Turning it on joins this vault's questions team.";
-pub(crate) const RELAY_QUESTIONS_REMOVED: &str = concat!(
-    "This ",
-    crate::computer!(),
-    " was removed. Turning it on needs a new link."
-);
-pub(crate) const RELAY_QUESTIONS_REMOVED_SYNC: &str = concat!(
-    "This ",
-    crate::computer!(),
-    " was removed from the questions of this vault."
-);
-/// The line under a Mac whose relay sync key was removed from the questions.
-pub(crate) const RELAY_QUESTIONS_REMOVED_SYNC_FIX: &str = concat!(
-    "Turn relay sync off, then join the vault again from another ",
-    crate::computer!(),
-    "."
-);
-pub(crate) const RELAY_QUESTIONS_LOCKED: &str = "Unlock the vault to change it.";
-/// The switch of the feed of the agents for the other devices of the vault (relay-feed-v1
-/// section 8), and its name for VoiceOver. On by default; `ui.json` keeps it.
-pub(crate) const SHOW_AGENTS: &str = "Show Agents on My Other Devices";
-pub(crate) const SHOW_AGENTS_NOTE: &str =
-    concat!("Only this ", crate::computer!(), " changes them.");
-/// The row of the other Macs of a synced vault.
-pub(crate) const OTHER_MACS: &str = concat!("Other ", crate::computers!());
-/// Its buttons while the vault syncs through the relay.
-pub(crate) const OTHER_MACS_DEVICES: &str = "Devices…";
-pub(crate) const ADD_MAC: &str = concat!("Add a ", crate::computer!(), "…");
-/// The Other Macs row of a vault whose relay team removed this Mac.
-pub(crate) const OTHER_MACS_REMOVED: &str = "Removed from the relay";
-/// The row of frame 4d after "Later": the hosted relay kept the old entry of a move.
-pub(crate) const OLD_RELAY_ENTRY: &str = "Old entry still on Apassy relay";
-
-/// The help of the relay switch.
-const RELAY_HELP: [&str; 3] = [
-    RELAY_QUESTIONS_ON,
-    "Questions also reach your other devices of this vault.",
+/// The help of the requests switch.
+const REQUESTS_HELP: [&str; 3] = [
+    "End-to-end encrypted. The server sees no command or credential.",
+    "Requests also reach your other devices of this vault.",
     concat!(
         "Turning it on needs ",
         crate::touch_id!(),
@@ -202,96 +180,73 @@ const SHOW_AGENTS_HELP: [&str; 3] = [
     concat!(
         "Off: Apassy deletes this ",
         crate::computer!(),
-        "'s feed from the relay."
+        "'s feed from the server."
     ),
 ];
-/// The help of the old entry row (frame 4d).
-const OLD_RELAY_ENTRY_HELP: [&str; 2] = [
+/// The help of the old entry line.
+const OLD_SERVER_ENTRY_HELP: [&str; 2] = [
     concat!(
         "Approvals already go through this ",
         crate::computer!(),
         "."
     ),
-    "Apassy relay did not answer the removal of the old devices.",
+    "The old server did not answer the removal of the old devices.",
 ];
 
 // ---- The view. ----
 
-/// Where a device reaches the approvals of this Mac: one of four words.
+/// How a device reaches the approvals of this Mac: the one plain line of its row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Route {
-    /// Straight to this Mac's node over the tailnet.
-    Mac,
-    /// Through the hosted Apassy relay.
-    Relay,
-    /// Through the owner's own Linux node.
-    Tailnet,
-    /// The old Wi-Fi pairing (ADR 0020), until W2.
-    Wifi,
-    /// To this Mac's node through the Apassy Connect dial (plan s7 unit M5): the node runs
-    /// with only the Connect route, so a device reaches it no other way.
+    /// This Mac's node over the tailnet.
+    Direct,
+    /// This Mac's node through the Apassy Connect dial (plan s7 unit M5), or a device of
+    /// the Apassy Connect account.
     Connect,
+    /// The old hosted server of the free approvals (ADR 0037 D14): it needs Apassy
+    /// Connect now.
+    Hosted,
+    /// A server that the owner runs: a relay, or a Linux node.
+    OwnServer,
 }
 
 impl Route {
-    pub(crate) fn words(self) -> &'static str {
+    /// The line under the name of a device.
+    pub(crate) fn line(self) -> &'static str {
         match self {
-            Self::Mac => concat!("via your ", crate::computer!()),
-            Self::Relay => "via Apassy relay",
-            Self::Tailnet => "Tailnet",
-            Self::Wifi => "Wi-Fi",
-            Self::Connect => "via Apassy Connect",
+            Self::Direct => DIRECT,
+            Self::Connect => "Connected through Apassy Connect",
+            Self::Hosted => "Needs Apassy Connect",
+            Self::OwnServer => OWN_SERVER,
         }
     }
 
-    /// Green, grey, blue, orange; Connect green, as the node of this Mac.
+    /// The old hosted server is the one route that needs the owner: orange.
     fn tone(self) -> Tone {
         match self {
-            Self::Mac | Self::Connect => Tone::Good,
-            Self::Relay => Tone::Neutral,
-            Self::Tailnet => Tone::Accent,
-            Self::Wifi => Tone::Warning,
+            Self::Hosted => Tone::Warning,
+            _ => Tone::Neutral,
         }
     }
 }
 
-/// Why the hosted relay refuses the approvals of the vault for good (`410`, plan s7 unit
-/// M5; `crate::relay::membership::PathEnded`).
+/// Why the old hosted server refuses the approvals of the vault for good (`410`, plan s7
+/// unit M5; `crate::relay::membership::PathEnded`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ended {
     /// `410 free_connect_ended`: the free approvals ended with the release of the notice.
     Free,
-    /// `410 hosted_retired`: the hosted relay serves Apassy Connect only.
+    /// `410 hosted_retired`: the hosted server serves Apassy Connect only.
     Retired,
 }
 
-/// The line of approvals that the hosted relay ended (frame 9d).
-pub(crate) fn ended_line(ended: Ended, version: &str) -> String {
+/// The one line of the old hosted team of a vault (ADR 0037 D14): its approvals need
+/// Apassy Connect now. The server's host name is never shown.
+pub(crate) fn legacy_line(ended: Option<Ended>, version: &str) -> String {
     match ended {
-        Ended::Free => {
-            format!("Free approvals through apassy-relay.wyderka.cc ended with Apassy {version}.")
-        }
-        Ended::Retired => "apassy-relay.wyderka.cc no longer carries these approvals.".to_owned(),
+        Some(Ended::Retired) => "These approvals now need Apassy Connect.".to_owned(),
+        Some(Ended::Free) | None => format!("Free approvals ended with Apassy {version}."),
     }
-}
-
-/// Its help: what still works and the two choices of the notice (plans section 5).
-fn ended_help() -> [&'static str; 3] {
-    [
-        concat!(
-            "Questions wait on this ",
-            crate::computer!(),
-            ". Nothing on this ",
-            crate::computer!(),
-            " is lost."
-        ),
-        concat!(
-            "Keep them free over Tailscale with this ",
-            crate::computer!(),
-            " as the node."
-        ),
-        "Or use Apassy Connect (paid).",
-    ]
 }
 
 /// The kind of a device row.
@@ -309,12 +264,20 @@ impl Kind {
             Self::Mac => crate::computer_cap!(),
             Self::Iphone => "iPhone",
             Self::Watch => "Apple Watch",
-            Self::LinuxNode => "Linux node",
+            Self::LinuxNode => "Linux server",
         }
     }
 }
 
-/// What Revoke… or Details… of a row acts on.
+/// A device of the Apassy Connect account: its removal finds it by this ID, and the owner
+/// check names its key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AccountDevice {
+    /// The device ID of the account.
+    pub(crate) id: String,
+}
+
+/// What "Remove Device…" of a row acts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
     /// This Mac: no button.
@@ -325,7 +288,7 @@ pub(crate) enum Target {
         id: u64,
         uuid: Option<String>,
     },
-    /// A trusted device of a team on another relay: today's removal.
+    /// A trusted device of a team on another server.
     Hosted {
         team_id: String,
         id: Option<u64>,
@@ -336,27 +299,47 @@ pub(crate) enum Target {
         vault: String,
         team_id: String,
         device_id: u64,
-        origin: String,
     },
+    /// A device of the Apassy Connect account only.
+    Account(AccountDevice),
 }
 
-/// One row of the Devices list.
+/// One row of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DeviceEntry {
     pub(crate) name: String,
     pub(crate) kind: Kind,
-    /// "Hosts approvals", "Approves runs", "Syncs Personal".
+    /// "Approves runs", "Syncs Personal", "Key c815 2d6e a093": the hover text.
     pub(crate) roles: Vec<String>,
     pub(crate) route: Option<Route>,
-    /// Unix seconds of the last contact, when the relay knows it.
+    /// Unix seconds of the last contact, when a server knows it.
     pub(crate) last_contact: Option<u64>,
     pub(crate) target: Target,
-    /// The last revoke of this device failed: "Not revoked. Try Again" under the name.
+    /// The last removal of this device failed: "Not removed. Try Again" under the name.
     pub(crate) failed: bool,
+    /// The same device in the Apassy Connect account: its removal goes with this one.
+    pub(crate) account: Option<AccountDevice>,
+    /// The device list of Apassy Connect did not verify this device: no removal.
+    pub(crate) unverified: bool,
 }
 
 impl DeviceEntry {
-    /// `<Kind> · <Role>[ · <Role>]`.
+    /// A row with no roles, contact, account, or failure.
+    pub(crate) fn new(name: &str, kind: Kind, route: Option<Route>, target: Target) -> Self {
+        Self {
+            name: name.to_owned(),
+            kind,
+            roles: Vec::new(),
+            route,
+            last_contact: None,
+            target,
+            failed: false,
+            account: None,
+            unverified: false,
+        }
+    }
+
+    /// `<Kind> · <Role>[ · <Role>]`: the hover text of the name.
     pub(crate) fn subline(&self) -> String {
         std::iter::once(self.kind.words().to_owned())
             .chain(self.roles.iter().cloned())
@@ -364,14 +347,23 @@ impl DeviceEntry {
             .join(" · ")
     }
 
-    /// The button of the row: Revoke… for node and relay devices, Details… for a Linux
-    /// node, none for this Mac.
+    /// The line under the name and its tone: how the device connects, or that Apassy
+    /// Connect did not verify it. This Mac has none.
+    pub(crate) fn line(&self) -> Option<(&'static str, Tone)> {
+        if self.unverified {
+            return Some(("Not verified", Tone::Warning));
+        }
+        self.route.map(|route| (route.line(), route.tone()))
+    }
+
+    /// The button of the row: "Remove Device…", "Try Again" after a failed removal, none
+    /// for this Mac or a device that Apassy Connect did not verify.
     pub(crate) fn button(&self) -> Option<&'static str> {
         match self.target {
             Target::ThisMac => None,
-            Target::Linux { .. } => Some("Details…"),
-            Target::Node { .. } | Target::Hosted { .. } if self.failed => Some("Try Again"),
-            Target::Node { .. } | Target::Hosted { .. } => Some("Revoke…"),
+            _ if self.unverified => None,
+            _ if self.failed => Some("Try Again"),
+            _ => Some(REMOVE_DEVICE),
         }
     }
 }
@@ -388,28 +380,28 @@ pub(crate) struct Address {
     pub(crate) words: Option<String>,
 }
 
-/// The state of the node of this Mac on the tailnet (frame 3).
+/// The state of the direct connection of this Mac.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NodeState {
-    /// 3a: no Tailscale command line.
+    /// No Tailscale command line.
     Missing,
-    /// 3b: Tailscale is not running or not signed in.
+    /// Tailscale is not running or not signed in.
     NotConnected,
-    /// 3c: the route is off.
+    /// The direct connection is off.
     Off,
-    /// 3f: the vault is locked; the route was on.
+    /// The vault is locked; the direct connection was on.
     Locked,
-    /// The route is on: 3d (`address` `None`, "Starting…"), 1, 3e, 3g, 3h.
+    /// The direct connection is on (`address` `None` while it starts).
     On { address: Option<Address> },
 }
 
-/// A problem of a route that is on: one line, at most one button.
+/// A problem of a direct connection that is on: one line, at most one button.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NodeProblem {
-    /// 3g: another program listens on the port. Before the first pairing the route can
-    /// take the next port.
+    /// Another program listens on the port. Before the first pairing the route can take
+    /// the next port.
     PortTaken { port: u16, before_pairing: bool },
-    /// 3h: the tailnet address is not the one that the paired devices know.
+    /// The tailnet address is not the one that the paired devices know.
     AddressChanged,
     /// Any other failure of the start, as the node said it.
     Failed(String),
@@ -458,114 +450,113 @@ pub(crate) struct WifiView {
     pub(crate) end: WifiEnd,
 }
 
-/// The state of "Send Questions Through the Relay" for the open vault.
+/// The state of "Send Requests to My Devices" for the open vault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Questions {
     On,
     CanTurnOn,
+    /// The vault has no team: the guide makes one, and the switch does not show.
     NeedsTeam,
     JoinTeam,
     /// This Mac was removed; a new link turns it on again.
     Removed,
-    /// The relay sync key of this Mac was removed: the switch cannot move.
+    /// The sync key of this Mac was removed: the switch cannot move.
     RemovedSync,
     /// The vault is locked or not open.
     Locked,
-    /// The hosted relay ended the questions of the team (`410`): they wait on this Mac.
+    /// The old hosted server ended the requests of the team (`410`): they wait on this Mac.
     Ended,
 }
 
 impl Questions {
-    /// The subline of the switch, and whether the switch can move.
-    pub(crate) fn subline(self) -> (&'static str, bool) {
+    /// The subline of the switch (none while on), and whether the switch can move.
+    pub(crate) fn subline(self) -> (Option<&'static str>, bool) {
         match self {
-            Self::On => (RELAY_QUESTIONS_ON, true),
-            Self::CanTurnOn => (RELAY_QUESTIONS_OFF, true),
-            Self::NeedsTeam => (RELAY_QUESTIONS_NEW_TEAM, true),
-            Self::JoinTeam => (RELAY_QUESTIONS_JOIN, true),
-            Self::Removed => (RELAY_QUESTIONS_REMOVED, true),
-            Self::RemovedSync => (RELAY_QUESTIONS_REMOVED_SYNC, false),
-            Self::Locked => (RELAY_QUESTIONS_LOCKED, false),
-            Self::Ended => (RELAY_QUESTIONS_ENDED, true),
+            Self::On => (None, true),
+            Self::CanTurnOn | Self::NeedsTeam => (Some(REQUESTS_OFF), true),
+            Self::JoinTeam => (Some(REQUESTS_JOIN), true),
+            Self::Removed => (Some(REQUESTS_REMOVED), true),
+            Self::RemovedSync => (Some(REQUESTS_REMOVED_SYNC), false),
+            Self::Locked => (Some(REQUESTS_LOCKED), false),
+            Self::Ended => (Some(REQUESTS_ENDED), true),
         }
     }
 }
 
-/// The other Macs of a synced vault.
+/// The switches of the requests and of the feed, in the Approvals group.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OtherMacsRow {
-    /// The vault syncs through the relay and this Mac is in its team: Devices… and Add a
-    /// Mac… work. Vault › Sync names the way of a folder: that vault has no row.
-    pub(crate) relay: bool,
-    /// The relay removed this Mac from the vault's team: the row says so, without
-    /// buttons.
-    pub(crate) removed: bool,
-}
-
-/// The Relay group: the questions through the relay, the feed of the agents, the other
-/// Macs, and the end of the free approvals (ADR 0037 D14).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RelayView {
+pub(crate) struct RequestsView {
     pub(crate) questions: Questions,
-    /// "Show Agents on My Other Devices": shown only while the questions are on.
+    /// "Show Agents on My Other Devices": shown only while the requests are on.
     pub(crate) feed_shown: bool,
-    pub(crate) other_macs: Option<OtherMacsRow>,
-    /// The version with which the free approvals through the hosted relay end, while the
-    /// questions of the vault go through it.
-    pub(crate) free_end: Option<String>,
-    /// The hosted relay ended the approvals of the vault (`410`), with the version of the
-    /// end: the line with the choices replaces the notice (frame 9d).
-    pub(crate) ended: Option<(Ended, String)>,
-    /// The choices of that line: the move to this Mac (the tailnet route runs) and the
-    /// move to Apassy Connect (the node runs on Connect).
-    pub(crate) can_move: bool,
-    pub(crate) can_move_connect: bool,
 }
 
-/// Everything that Settings > Devices shows.
+/// The owner's own server, in "How devices connect".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnServerView {
+    /// The host of the server that the vault's approvals go through, when it is one.
+    pub(crate) host: Option<String>,
+    /// The vault has no team yet: "Set Up…" makes one on a server of the owner.
+    pub(crate) can_set_up: bool,
+}
+
+/// The old hosted team of the vault (ADR 0037 D14): one line, one action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Legacy {
+    /// The server ended the approvals (`410`), or `None` before it said so.
+    pub(crate) ended: Option<Ended>,
+    /// The version with which the free approvals ended.
+    pub(crate) version: String,
+    /// No other route can add a device: the line shows above the list, not in "How
+    /// devices connect".
+    pub(crate) blocks: bool,
+}
+
+/// Everything that Settings › Devices shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DevicesView {
     pub(crate) node: NodeState,
     pub(crate) problem: Option<NodeProblem>,
-    /// The vault is locked or not open: the switch does not move.
+    /// The vault is locked or not open: no switch moves and no device is added.
     pub(crate) locked: bool,
-    /// The approvals go through Apassy relay and the route runs: frame 4.
+    /// The owner turned the direct connection on (also while Tailscale is missing).
+    pub(crate) direct_on: bool,
+    /// The approvals go through another server and the direct connection runs: "Move
+    /// to This Mac…".
     pub(crate) can_move: bool,
-    /// The approvals go through Apassy relay and the node runs on Apassy Connect: frame 9a
-    /// ("Move to Connect…").
+    /// The approvals go through another server and the node runs on Apassy Connect:
+    /// "Move to Apassy Connect…".
     pub(crate) can_move_connect: bool,
-    /// A move to Apassy Connect waits for its first approval through Connect: frame 9c.
+    /// A move to Apassy Connect waits for its first approval through Connect.
     pub(crate) connect_pending: bool,
     pub(crate) devices: Vec<DeviceEntry>,
-    /// Problems of the approvals or of the feed, one line each.
+    /// Problems of the requests, of the feed, or of the device list of Apassy Connect,
+    /// one line each, under the list.
     pub(crate) notes: Vec<(String, Tone)>,
     pub(crate) wifi: Option<WifiView>,
-    /// The Relay group, while a vault is open.
-    pub(crate) relay: Option<RelayView>,
-    /// Frame 4d after "Later": the hosted relay kept the old entry of a move.
-    pub(crate) old_relay_entry: bool,
+    /// The requests and the feed of the open vault.
+    pub(crate) requests: Option<RequestsView>,
+    pub(crate) own_server: Option<OwnServerView>,
+    pub(crate) legacy: Option<Legacy>,
+    /// A move left the old devices on the old server.
+    pub(crate) old_server_entry: bool,
+    /// "How devices connect" is open.
+    pub(crate) advanced: bool,
     /// Unix seconds now, for the last contact.
     pub(crate) now: u64,
 }
 
 impl DevicesView {
-    /// The route switch is on.
+    /// The direct connection switch is on.
     pub(crate) fn route_on(&self) -> bool {
-        matches!(self.node, NodeState::On { .. } | NodeState::Locked)
+        self.direct_on || matches!(self.node, NodeState::On { .. } | NodeState::Locked)
     }
 
-    /// The status line of the section: "Tailnet on · 6 devices", "This Mac only".
+    /// The status line of the section: "3 devices", "This Mac only".
     pub(crate) fn status_line(&self) -> String {
-        let count = self.devices.len();
-        let devices = match count {
-            0 | 1 => None,
-            count => Some(format!("{count} devices")),
-        };
-        match (self.route_on(), devices) {
-            (true, Some(devices)) => format!("Tailnet on · {devices}"),
-            (true, None) => concat!("Tailnet on · This ", crate::computer!(), " only").to_owned(),
-            (false, Some(devices)) => devices,
-            (false, None) => concat!("This ", crate::computer!(), " only").to_owned(),
+        match self.devices.len() {
+            0 | 1 => concat!("This ", crate::computer!(), " only").to_owned(),
+            count => format!("{count} devices"),
         }
     }
 }
@@ -573,36 +564,36 @@ impl DevicesView {
 /// What the owner chose in the section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
-    /// The route switch moved: the owner check first.
+    /// The direct connection switch moved: the owner check first.
     SetRoute(bool),
     GetTailscale,
     CheckAgain,
     UsePort(u16),
     PairAgain,
     Copy(String),
+    /// "Move to This Mac…".
     Move,
-    /// "Move to Connect…" (plan s7 unit M5).
+    /// "Move to Apassy Connect…" (plan s7 unit M5), also of the old hosted team.
     MoveConnect,
     /// "Undo" of a move to Apassy Connect that waits for its first approval.
     UndoConnectMove,
+    /// "Add a Device…": the guide.
     Add,
-    /// Revoke… or Try Again of the row with this index.
-    Revoke(usize),
-    /// Details… of the Linux node row with this index.
-    Details(usize),
+    /// "Remove Device…" or "Try Again" of the row with this index.
+    Remove(usize),
     Listen(bool),
-    /// Remove… of a Wi-Fi iPhone: its ID and name.
+    /// "Remove Device…" of a Wi-Fi iPhone: its ID and name.
     RemoveWifi(String, String),
     ResetWifi,
     RetryWifi,
-    /// "Send Questions Through the Relay" moved: on runs the owner check first.
+    /// "Send Requests to My Devices" moved: on runs the owner check first.
     SetQuestions(bool),
     /// "Show Agents on My Other Devices" moved.
     ShowAgents(bool),
-    /// Devices… of the other Macs: the relay sync sheet of the Macs.
-    OtherMacs,
-    /// Add a Mac… of the other Macs: the relay sync link.
-    AddMac,
+    /// "How devices connect" opened or closed.
+    Advanced(bool),
+    /// "Set Up…" of your own server.
+    OwnServer,
 }
 
 // ---- Words. ----
@@ -656,23 +647,132 @@ pub(crate) fn origin_host(origin: &str) -> String {
     }
 }
 
-// ---- Drawing. ----
+// ---- The route of "Add a Device…". ----
 
-/// Draw the section. `notifications` draws the notification rows of the This Mac group.
+/// What the owner adds (step 1 of the guide).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum AddKind {
+    Iphone,
+    Watch,
+    Mac,
+}
+
+impl AddKind {
+    pub(crate) const ALL: [Self; 3] = [Self::Iphone, Self::Watch, Self::Mac];
+
+    pub(crate) fn words(self) -> &'static str {
+        self.kind().words()
+    }
+
+    pub(crate) fn kind(self) -> Kind {
+        match self {
+            Self::Iphone => Kind::Iphone,
+            Self::Watch => Kind::Watch,
+            Self::Mac => Kind::Mac,
+        }
+    }
+}
+
+/// Where the approvals team of the vault runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TeamPlace {
+    /// This Mac's node (over the direct connection, Apassy Connect, or both).
+    Node,
+    /// A server that the owner runs.
+    OwnServer,
+    /// The old hosted server of the free approvals (ADR 0037 D14).
+    Hosted,
+}
+
+/// What [`add_route`] decides from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct RouteFacts {
+    /// This Mac is on Apassy Connect: its account is open here.
+    pub(crate) connect: bool,
+    /// The node of this Mac can run with the Apassy Connect route (the account is set up
+    /// for it).
+    pub(crate) connect_route: bool,
+    /// The node of this Mac runs on Apassy Connect now.
+    pub(crate) connect_running: bool,
+    /// The approvals team of the vault that this Mac is in.
+    pub(crate) team: Option<TeamPlace>,
+    /// The vault has a team that this Mac is not in.
+    pub(crate) join_team: bool,
+    /// The direct connection runs (the node has a pairing origin on the tailnet).
+    pub(crate) direct: bool,
+}
+
+/// The route of "Add a Device…", which Apassy picks so that the owner never has to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddRoute {
+    /// The code of the vault's team (`questions_add_iphone`).
+    Team,
+    /// This Mac joins the vault's team first, with the link of the other Mac.
+    JoinTeam,
+    /// A new team on this Mac's node, then its code.
+    NewTeam,
+    /// The approvals move to this Mac's node through Apassy Connect, then its code.
+    MoveToConnect,
+    /// The approvals move to this Mac's node over the direct connection, then its code.
+    MoveHere,
+    /// The node turns its Apassy Connect route on first; then the route is picked again.
+    StartConnect,
+    /// The Apassy Connect account adds the Mac (`connect.rs`, "Add a Device…").
+    Account,
+    /// No route yet: "Set Up Apassy Connect…" (or your own server, in "How devices
+    /// connect").
+    Setup,
+}
+
+/// Pick the route: Apassy Connect when this Mac is on it, else the team that the vault
+/// already uses, else the direct connection if the owner turned it on, else the setup of
+/// Apassy Connect. A team on the owner's own server stays the owner's choice. An iPhone
+/// and an Apple Watch need the vault's team (their code carries the keys of the
+/// requests); a Mac on Apassy Connect joins the account.
+pub(crate) fn add_route(kind: AddKind, facts: RouteFacts) -> AddRoute {
+    if facts.join_team {
+        return AddRoute::JoinTeam;
+    }
+    if kind == AddKind::Mac && facts.connect {
+        return AddRoute::Account;
+    }
+    if facts.team == Some(TeamPlace::OwnServer) {
+        return AddRoute::Team;
+    }
+    if facts.connect && facts.connect_route {
+        if !facts.connect_running {
+            return AddRoute::StartConnect;
+        }
+        return match facts.team {
+            Some(TeamPlace::Node | TeamPlace::OwnServer) => AddRoute::Team,
+            Some(TeamPlace::Hosted) => AddRoute::MoveToConnect,
+            None => AddRoute::NewTeam,
+        };
+    }
+    match facts.team {
+        Some(TeamPlace::Node | TeamPlace::OwnServer) => AddRoute::Team,
+        Some(TeamPlace::Hosted) if facts.direct => AddRoute::MoveHere,
+        None if facts.direct => AddRoute::NewTeam,
+        Some(TeamPlace::Hosted) | None => AddRoute::Setup,
+    }
+}
+
+// ---- Drawing of the pane. ----
+
+/// Draw the section. `notifications` draws the notification rows of this Mac.
 pub(crate) fn draw(
     ui: &mut Ui,
     view: &DevicesView,
     notifications: impl FnOnce(&mut rows::Group<'_>),
 ) -> Option<Action> {
     let mut action = None;
-    this_mac_group(ui, view, notifications, &mut action);
+    // The old hosted team blocks every way to add a device: its line comes first.
+    if let Some(legacy) = view.legacy.as_ref().filter(|legacy| legacy.blocks) {
+        rows::group(ui, None, |g| legacy_row(g, legacy, &mut action));
+    }
     devices_group(ui, view, &mut action);
-    if let Some(relay) = &view.relay {
-        relay_group(ui, relay, &mut action);
-    }
-    if let Some(wifi) = &view.wifi {
-        action = wifi_group(ui, wifi, view.now).or(action);
-    }
+    rows::group(ui, None, notifications);
+    advanced(ui, view, &mut action);
     action
 }
 
@@ -768,70 +868,195 @@ fn switch_row(
     });
 }
 
-/// The subline of a route that is off: "Approvals go through Apassy relay." only while
-/// they do (or while the vault is locked or not open, when the window cannot tell).
-fn route_off_line(view: &DevicesView) -> &'static str {
-    // The rows of the devices draw no chip for the common route: when it is Apassy
-    // Connect, this line is the one place on the pane that names it.
-    if common_route(&view.devices) == Some(Route::Connect) {
-        return ROUTE_OFF_CONNECT;
+/// A small button whose spoken name says more than its label.
+fn named_button(ui: &mut Ui, label: &str, spoken: &str, style: Style) -> egui::Response {
+    let button = kit::small_button(ui, label, style);
+    let spoken = spoken.to_owned();
+    ui.ctx()
+        .accesskit_node_builder(button.id, |node| node.set_label(spoken));
+    button
+}
+
+/// The list and the one button.
+fn devices_group(ui: &mut Ui, view: &DevicesView, action: &mut Option<Action>) {
+    rows::group(ui, None, |g| {
+        // A watch under the iPhone before it (the list puts them there).
+        let mut after_phone = false;
+        for (index, device) in view.devices.iter().enumerate() {
+            let under = device.kind == Kind::Watch && after_phone;
+            after_phone = device.kind == Kind::Iphone || under;
+            if device_row(g, device, under, view.now) {
+                *action = Some(Action::Remove(index));
+            }
+        }
+        for (note, tone) in &view.notes {
+            g.tone_row(note.as_str(), tone.text());
+        }
+    });
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(!view.locked, |ui| {
+            if kit::button(ui, ADD_DEVICE, Style::Prominent).clicked() {
+                *action = Some(Action::Add);
+            }
+        });
+    });
+}
+
+/// The small tile of a device kind: a gray rounded square with its glyph.
+pub(crate) fn device_glyph(ui: &mut Ui, kind: Kind) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
     }
-    match view.relay.as_ref().map(|relay| relay.questions) {
-        None | Some(Questions::On | Questions::Locked) => ROUTE_OFF,
-        Some(_) => ROUTE_OFF_HERE,
+    let painter = ui.painter();
+    painter.rect_filled(rect, 7, kit::palette().fill_hover);
+    let inner = Rect::from_center_size(rect.center(), Vec2::splat(17.0));
+    let stroke = Stroke::new(1.4, kit::palette().label);
+    match kind {
+        Kind::Mac => kit::paint_icon(painter, inner, Icon::Laptop, kit::palette().label),
+        Kind::LinuxNode => kit::paint_icon(painter, inner, Icon::Terminal, kit::palette().label),
+        Kind::Iphone => {
+            let body = Rect::from_center_size(inner.center(), Vec2::new(9.0, 15.0));
+            painter.rect_stroke(body, 2.5, stroke, egui::StrokeKind::Middle);
+            painter.hline(
+                (body.center().x - 1.5)..=(body.center().x + 1.5),
+                body.bottom() - 2.2,
+                Stroke::new(1.2, kit::palette().label),
+            );
+        }
+        Kind::Watch => {
+            let face = Rect::from_center_size(inner.center(), Vec2::new(10.0, 11.0));
+            painter.rect_stroke(face, 3.0, stroke, egui::StrokeKind::Middle);
+            let band = |top: f32, bottom: f32| {
+                Rect::from_min_max(
+                    egui::pos2(face.left() + 2.0, top),
+                    egui::pos2(face.right() - 2.0, bottom),
+                )
+            };
+            painter.rect_filled(band(inner.top(), face.top()), 1, kit::palette().label);
+            painter.rect_filled(band(face.bottom(), inner.bottom()), 1, kit::palette().label);
+        }
     }
 }
 
-/// The moves of the row of frame 4 and 9a in the This Mac group: (to this Mac, to
-/// Apassy Connect), or `None` without a row. Once the hosted relay ended the approvals
-/// (frame 9d) the same choices sit under its line in the Relay group only.
-fn move_choices(view: &DevicesView) -> Option<(bool, bool)> {
-    if view
-        .relay
-        .as_ref()
-        .is_some_and(|relay| relay.ended.is_some())
+/// One device row: the glyph, the name (this Mac with its tag), the line of how it
+/// connects, the last contact, and "Remove Device…". A watch under its iPhone is indented.
+/// Returns whether the button was pressed.
+fn device_row(g: &mut rows::Group<'_>, device: &DeviceEntry, under: bool, now: u64) -> bool {
+    let mut clicked = false;
+    let detail = device.subline();
+    g.row(|ui| {
+        egui::Sides::new()
+            .shrink_left()
+            .wrap_mode(egui::TextWrapMode::Truncate)
+            .height(rows::LINE)
+            .show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if under {
+                        ui.add_space(18.0);
+                    }
+                    device_glyph(ui, device.kind);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            // The kind and the roles ("iPhone · Approves runs") are the
+                            // hover text of the name and its VoiceOver description.
+                            let name =
+                                ui.add(Label::new(rows::label_text(&device.name)).truncate());
+                            ui.ctx().accesskit_node_builder(name.id, |node| {
+                                node.set_description(detail.as_str());
+                            });
+                            name.on_hover_text(detail.as_str());
+                            if device.target == Target::ThisMac {
+                                kit::cap_toned(ui, THIS_DEVICE, Tone::Neutral);
+                            }
+                        });
+                        if device.failed {
+                            ui.label(
+                                kit::text("Not removed. Try Again", Font::Callout)
+                                    .color(Tone::Critical.text()),
+                            );
+                        } else if let Some((line, tone)) = device.line() {
+                            let color = match tone {
+                                Tone::Neutral => kit::palette().secondary,
+                                tone => tone.text(),
+                            };
+                            ui.add(
+                                Label::new(kit::text(line, Font::Callout).color(color)).truncate(),
+                            );
+                        }
+                    });
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if let Some(label) = device.button() {
+                        // "Remove MacBook Pro".
+                        let spoken = format!("Remove {}", device.name);
+                        clicked = named_button(ui, label, &spoken, Style::Bordered).clicked();
+                    }
+                    if let Some(at) = device.last_contact {
+                        ui.label(rows::value(last_contact(at, now)).size(12.0));
+                    }
+                },
+            );
+    });
+    clicked
+}
+
+/// The line of the old hosted team with its one action, "Move to Apassy Connect…".
+fn legacy_row(g: &mut rows::Group<'_>, legacy: &Legacy, action: &mut Option<Action>) {
+    let line = legacy_line(legacy.ended, &legacy.version);
+    if problem_line(g, &line, Tone::Warning, Some(MOVE_TO_CONNECT), None) {
+        *action = Some(Action::MoveConnect);
+    }
+}
+
+/// "How devices connect": the disclosure, and while it is open the direct connection,
+/// your own server, the approvals, and Wi-Fi pairing.
+fn advanced(ui: &mut Ui, view: &DevicesView, action: &mut Option<Action>) {
+    ui.add_space(14.0);
+    let mut open = view.advanced;
+    kit::disclosure(ui, &mut open, ADVANCED);
+    if open != view.advanced {
+        *action = Some(Action::Advanced(open));
+    }
+    if !view.advanced {
+        return;
+    }
+    direct_group(ui, view, action);
+    own_server_group(ui, view, action);
+    approvals_group(ui, view, action);
+    if let Some(wifi) = &view.wifi
+        && let Some(chosen) = wifi_group(ui, wifi, view.now)
     {
-        return None;
+        *action = Some(chosen);
     }
-    let to_mac = view.can_move && matches!(view.node, NodeState::On { address: Some(_) });
-    (to_mac || view.can_move_connect).then_some((to_mac, view.can_move_connect))
 }
 
-fn this_mac_group(
-    ui: &mut Ui,
-    view: &DevicesView,
-    notifications: impl FnOnce(&mut rows::Group<'_>),
-    action: &mut Option<Action>,
-) {
-    rows::group(ui, Some(concat!("This ", crate::computer!())), |g| {
-        // The move row below says that the approvals go through the relay (frame 9b):
-        // then neither route line shows, so the pane never says both.
-        let moving = move_choices(view).is_some();
-        let off = Some(route_off_line(view))
-            .filter(|line| !moving || (*line != ROUTE_OFF && *line != ROUTE_OFF_CONNECT));
-        // A switch that is on whose front is not bound yet (starting, a port taken, a
-        // failure) while the node runs on Apassy Connect: every row goes through
-        // Connect and draws no chip, so this line names the route.
-        let on_connect = (!moving && common_route(&view.devices) == Some(Route::Connect))
-            .then_some(ROUTE_OFF_CONNECT);
-        let (subline, enabled) = match &view.node {
-            NodeState::Missing | NodeState::NotConnected => (off, false),
-            NodeState::Off => (off, !view.locked),
-            NodeState::Locked => (Some(ROUTE_LOCKED), false),
-            NodeState::On { .. } => (on_connect, !view.locked),
-        };
+/// The direct connection: its switch, and while the owner has it on, its address, its
+/// safety words, and its problems. Nothing names Tailscale while it is off.
+fn direct_group(ui: &mut Ui, view: &DevicesView, action: &mut Option<Action>) {
+    rows::group(ui, None, |g| {
         let was = view.route_on();
+        let subline = matches!(view.node, NodeState::Locked).then_some(DIRECT_LOCKED);
         let mut on = was;
         switch_row(
             g,
-            ROUTE_SWITCH,
+            DIRECT,
             subline,
             &mut on,
-            enabled,
-            Some(&ROUTE_HELP),
+            !view.locked,
+            Some(&DIRECT_HELP),
         );
         if on != was {
             *action = Some(Action::SetRoute(on));
+        }
+        if !view.route_on() {
+            return;
         }
         match &view.node {
             NodeState::Missing => {
@@ -856,30 +1081,13 @@ fn this_mac_group(
                     *action = Some(Action::CheckAgain);
                 }
             }
-            // 3f: the subline of the switch says that it stopped.
             NodeState::Off | NodeState::Locked => {}
             NodeState::On { address } => on_rows(g, view, address.as_ref(), action),
         }
-        if let Some((to_mac, to_connect)) = move_choices(view) {
-            move_row(g, to_mac, to_connect, action);
-        }
-        if view.connect_pending {
-            connect_pending_row(g, action);
-        }
-        if view.old_relay_entry {
-            problem_line(
-                g,
-                OLD_RELAY_ENTRY,
-                Tone::Warning,
-                None,
-                Some((OLD_RELAY_ENTRY, &OLD_RELAY_ENTRY_HELP)),
-            );
-        }
-        notifications(g);
     });
 }
 
-/// The rows of a route that is on.
+/// The rows of a direct connection that is on.
 fn on_rows(
     g: &mut rows::Group<'_>,
     view: &DevicesView,
@@ -938,9 +1146,9 @@ fn on_rows(
     if view.problem == Some(NodeProblem::AddressChanged) {
         if problem_line(
             g,
-            "The address changed. Paired devices must pair again.",
+            "The address changed. Add your devices again.",
             Tone::Critical,
-            Some("Pair Again…"),
+            Some("Add Again…"),
             None,
         ) {
             *action = Some(Action::PairAgain);
@@ -949,451 +1157,147 @@ fn on_rows(
     }
     if let Some(words) = &address.words {
         g.line(
-            "Node Words",
+            SAFETY_WORDS,
             Some(kit::text(words, Font::Mono).color(kit::palette().label)),
             |ui| {
-                kit::help_button(ui, "Node Words", &WORDS_HELP);
+                kit::help_button(ui, SAFETY_WORDS, &WORDS_HELP);
             },
         );
     }
 }
 
-/// Frame 9c: a move to Apassy Connect waits for its first approval through Connect.
-fn connect_pending_row(g: &mut rows::Group<'_>, action: &mut Option<Action>) {
-    g.row(|ui| {
-        egui::Sides::new()
-            .shrink_left()
-            .wrap_mode(egui::TextWrapMode::Wrap)
-            .height(rows::LINE)
-            .show(
-                ui,
-                |ui| {
-                    ui.horizontal_top(|ui| {
-                        kit::icon_tile_sized(ui, Icon::Globe, kit::palette().accent, 22.0);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(
-                                kit::medium(CONNECT_PENDING, Font::Body)
-                                    .color(kit::palette().label),
-                            );
-                            ui.add(Label::new(rows::note(CONNECT_PENDING_NOTE)).wrap());
-                        });
-                    });
-                },
+/// Your own server: the host that the approvals go through, or "Set Up…" while the vault
+/// has no team.
+fn own_server_group(ui: &mut Ui, view: &DevicesView, action: &mut Option<Action>) {
+    let Some(server) = view
+        .own_server
+        .as_ref()
+        .filter(|server| server.host.is_some() || server.can_set_up)
+    else {
+        return;
+    };
+    rows::group(ui, None, |g| {
+        let host = server
+            .host
+            .as_deref()
+            .map(|host| kit::text(host, Font::Mono).color(kit::palette().label));
+        g.line(OWN_SERVER, host, |ui| {
+            if server.can_set_up
+                && ui
+                    .add_enabled_ui(!view.locked, |ui| {
+                        named_button(ui, USE_OWN_SERVER, USE_OWN_SERVER_SPOKEN, Style::Bordered)
+                    })
+                    .inner
+                    .clicked()
+            {
+                *action = Some(Action::OwnServer);
+            }
+        });
+    });
+}
+
+/// The moves of the approvals: (to this Mac, to Apassy Connect), or `None` without a
+/// row. The old hosted team has its own line with the move to Apassy Connect.
+fn move_choices(view: &DevicesView) -> Option<(bool, bool)> {
+    if view.legacy.is_some() {
+        return None;
+    }
+    let here = view.can_move && matches!(view.node, NodeState::On { address: Some(_) });
+    (here || view.can_move_connect).then_some((here, view.can_move_connect))
+}
+
+/// The Approvals group: the old hosted team, the moves, a move that waits, an old entry,
+/// and the switches of the requests and of the feed. No group without a row.
+fn approvals_group(ui: &mut Ui, view: &DevicesView, action: &mut Option<Action>) {
+    let legacy = view.legacy.as_ref().filter(|legacy| !legacy.blocks);
+    let moves = move_choices(view);
+    let requests = view
+        .requests
+        .as_ref()
+        .filter(|requests| requests.questions != Questions::NeedsTeam);
+    if legacy.is_none()
+        && moves.is_none()
+        && !view.connect_pending
+        && !view.old_server_entry
+        && requests.is_none()
+    {
+        return;
+    }
+    rows::group(ui, Some(APPROVALS), |g| {
+        if let Some(legacy) = legacy {
+            legacy_row(g, legacy, action);
+        }
+        if let Some((here, connect)) = moves {
+            g.line(MOVE_ROW, None, |ui| {
+                // Right to left: the second button first.
+                if connect
+                    && named_button(ui, MOVE_TO_CONNECT, MOVE_TO_CONNECT_SPOKEN, Style::Bordered)
+                        .clicked()
+                {
+                    *action = Some(Action::MoveConnect);
+                }
+                if here && named_button(ui, MOVE_HERE, MOVE_TITLE, Style::Bordered).clicked() {
+                    *action = Some(Action::Move);
+                }
+            });
+        }
+        if view.connect_pending {
+            g.line_note(
+                CONNECT_PENDING,
+                None,
+                Some(rows::note(CONNECT_PENDING_NOTE)),
                 |ui| {
                     if kit::small_button(ui, CONNECT_UNDO, Style::Bordered).clicked() {
                         *action = Some(Action::UndoConnectMove);
                     }
                 },
             );
-    });
-}
-
-/// Frame 4: the approvals still go through Apassy relay. `to_mac`: the tailnet route
-/// runs ("Move to This Mac…"); `to_connect`: the node runs on Apassy Connect
-/// ("Move to Connect…", frame 9a). The first one is the blue button.
-fn move_row(g: &mut rows::Group<'_>, to_mac: bool, to_connect: bool, action: &mut Option<Action>) {
-    let text = |ui: &mut Ui| {
-        ui.horizontal_top(|ui| {
-            kit::icon_tile_sized(ui, Icon::Globe, kit::palette().accent, 22.0);
-            ui.label(
-                kit::medium("Approvals go through Apassy relay", Font::Body)
-                    .color(kit::palette().label),
-            );
-        });
-    };
-    // Frame 9a: the text spans the row, and the two buttons have their own row below.
-    if to_mac && to_connect {
-        g.row(text);
-        buttons_row(g, |ui| {
-            // Right to left: the second button first.
-            if move_button(ui, MOVE_TO_CONNECT, Style::Bordered).clicked() {
-                *action = Some(Action::MoveConnect);
-            }
-            if move_button(ui, MOVE_APPROVALS, Style::Prominent).clicked() {
-                *action = Some(Action::Move);
-            }
-        });
-        return;
-    }
-    g.row(|ui| {
-        egui::Sides::new()
-            .shrink_left()
-            .wrap_mode(egui::TextWrapMode::Wrap)
-            .height(rows::LINE)
-            .show(ui, text, |ui| {
-                if to_connect {
-                    if move_button(ui, MOVE_TO_CONNECT, Style::Prominent).clicked() {
-                        *action = Some(Action::MoveConnect);
-                    }
-                } else if move_button(ui, MOVE_APPROVALS, Style::Prominent).clicked() {
-                    *action = Some(Action::Move);
-                }
-            });
-    });
-}
-
-/// A move button, spoken with what it moves: "Move Approvals to This Mac", "Move Approvals
-/// to Apassy Connect".
-fn move_button(ui: &mut Ui, label: &str, style: Style) -> egui::Response {
-    let button = kit::small_button(ui, label, style);
-    let spoken = if label == MOVE_TO_CONNECT {
-        MOVE_TO_CONNECT_SPOKEN
-    } else {
-        MOVE_TITLE
-    };
-    ui.ctx()
-        .accesskit_node_builder(button.id, |node| node.set_label(spoken));
-    button
-}
-
-/// A row of buttons on the right, under the row that they act on (frames 9a and 9d).
-/// `add` adds them right to left: the first is the rightmost.
-fn buttons_row(g: &mut rows::Group<'_>, add: impl FnOnce(&mut Ui)) {
-    g.row(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), rows::LINE),
-            Layout::right_to_left(Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                add(ui);
-            },
-        );
-    });
-}
-
-/// "Devices ⓘ": the title of the list, without a count (the header says how many), and
-/// the ⓘ of the routes while the list has more than this Mac.
-fn devices_label(ui: &mut Ui, count: usize) {
-    let help: &[&str] = if count > 1 { &DEVICES_HELP } else { &[] };
-    rows::group_label_with_help(ui, "Devices", help);
-}
-
-fn devices_group(ui: &mut Ui, view: &DevicesView, action: &mut Option<Action>) {
-    devices_label(ui, view.devices.len());
-    let common = common_route(&view.devices);
-    rows::group_box(ui, |g| {
-        for (index, device) in view.devices.iter().enumerate() {
-            // A route chip only where the route differs from the common one.
-            let chip = device.route.filter(|route| Some(*route) != common);
-            if let Some(clicked) = device_row(g, device, chip, view.now)
-                && clicked
-            {
-                *action = Some(match device.target {
-                    Target::Linux { .. } => Action::Details(index),
-                    _ => Action::Revoke(index),
-                });
-            }
         }
-        if view.devices.len() <= 1 {
-            // A hint, in the note style (frame 7).
-            g.note_row(ONLY_THIS_MAC);
-        }
-        for (note, tone) in &view.notes {
-            g.tone_row(note.as_str(), tone.text());
-        }
-    });
-    ui.add_space(12.0);
-    // One blue button for each view: the move row has it in frame 4. The choices under
-    // the end of the hosted approvals (frame 9d) are bordered.
-    let style = if move_choices(view).is_some() {
-        Style::Bordered
-    } else {
-        Style::Prominent
-    };
-    ui.horizontal(|ui| {
-        if kit::button(ui, ADD_DEVICE, style)
-            .on_hover_text("An iPhone answers the questions with Face ID, also away from home.")
-            .clicked()
-        {
-            *action = Some(Action::Add);
-        }
-    });
-}
-
-/// The small tile of a device kind: a gray rounded square with its glyph.
-fn device_glyph(ui: &mut Ui, kind: Kind) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    let painter = ui.painter();
-    painter.rect_filled(rect, 7, kit::palette().fill_hover);
-    let inner = Rect::from_center_size(rect.center(), Vec2::splat(17.0));
-    let stroke = Stroke::new(1.4, kit::palette().label);
-    match kind {
-        Kind::Mac => kit::paint_icon(painter, inner, Icon::Laptop, kit::palette().label),
-        Kind::LinuxNode => kit::paint_icon(painter, inner, Icon::Terminal, kit::palette().label),
-        Kind::Iphone => {
-            let body = Rect::from_center_size(inner.center(), Vec2::new(9.0, 15.0));
-            painter.rect_stroke(body, 2.5, stroke, egui::StrokeKind::Middle);
-            painter.hline(
-                (body.center().x - 1.5)..=(body.center().x + 1.5),
-                body.bottom() - 2.2,
-                Stroke::new(1.2, kit::palette().label),
-            );
-        }
-        Kind::Watch => {
-            let face = Rect::from_center_size(inner.center(), Vec2::new(10.0, 11.0));
-            painter.rect_stroke(face, 3.0, stroke, egui::StrokeKind::Middle);
-            let band = |top: f32, bottom: f32| {
-                Rect::from_min_max(
-                    egui::pos2(face.left() + 2.0, top),
-                    egui::pos2(face.right() - 2.0, bottom),
-                )
-            };
-            painter.rect_filled(band(inner.top(), face.top()), 1, kit::palette().label);
-            painter.rect_filled(band(face.bottom(), inner.bottom()), 1, kit::palette().label);
-        }
-    }
-}
-
-/// A route chip: the route word in the tint of its tone.
-fn route_chip(ui: &mut Ui, route: Route) -> egui::Response {
-    kit::cap_toned(ui, route.words(), route.tone())
-}
-
-/// One device row. `Some(true)` when its button was pressed; `None` without a button.
-/// The route of most devices, when one is the most common; the rows on it draw no chip.
-/// With every device on one route, no row draws one.
-fn common_route(devices: &[DeviceEntry]) -> Option<Route> {
-    let routes: Vec<Route> = devices.iter().filter_map(|device| device.route).collect();
-    let count = |route: Route| routes.iter().filter(|other| **other == route).count();
-    let best = routes.iter().copied().max_by_key(|route| count(*route))?;
-    let ties = routes
-        .iter()
-        .copied()
-        .filter(|route| *route != best && count(*route) == count(best))
-        .count();
-    (ties == 0).then_some(best)
-}
-
-fn device_row(
-    g: &mut rows::Group<'_>,
-    device: &DeviceEntry,
-    chip: Option<Route>,
-    now: u64,
-) -> Option<bool> {
-    let mut clicked = None;
-    let detail = device.subline();
-    g.row(|ui| {
-        egui::Sides::new()
-            .shrink_left()
-            .wrap_mode(egui::TextWrapMode::Truncate)
-            .height(rows::LINE)
-            .show(
-                ui,
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    device_glyph(ui, device.kind);
-                    // One line: the kind and the roles ("iPhone · Approves runs") are the
-                    // hover text of the name and its VoiceOver description.
-                    let head = |ui: &mut Ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let name =
-                                ui.add(Label::new(rows::label_text(&device.name)).truncate());
-                            ui.ctx().accesskit_node_builder(name.id, |node| {
-                                node.set_description(detail.as_str());
-                            });
-                            name.on_hover_text(detail.as_str());
-                            if device.target == Target::ThisMac {
-                                kit::cap_toned(
-                                    ui,
-                                    concat!("This ", crate::computer_cap!()),
-                                    Tone::Neutral,
-                                );
-                            }
-                        });
-                    };
-                    // One line, centered on the glyph; a problem keeps its second line.
-                    if device.failed {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            head(ui);
-                            ui.label(
-                                kit::text("Not revoked. Try Again", Font::Callout)
-                                    .color(Tone::Critical.text()),
-                            );
-                        });
-                    } else {
-                        head(ui);
-                    }
-                },
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    if let Some(label) = device.button() {
-                        let button = kit::small_button(ui, label, Style::Bordered);
-                        // "Revoke MacBook Pro", "Details build-box".
-                        let spoken = format!("{} {}", label.trim_end_matches('…'), device.name);
-                        ui.ctx()
-                            .accesskit_node_builder(button.id, |node| node.set_label(spoken));
-                        clicked = Some(button.clicked());
-                    }
-                    if let Some(at) = device.last_contact {
-                        ui.label(rows::value(last_contact(at, now)).size(12.0));
-                    }
-                    if let Some(route) = chip {
-                        route_chip(ui, route);
-                    }
-                },
-            );
-    });
-    clicked
-}
-
-/// The Relay group: "Send Questions Through the Relay" with its ⓘ, "Show Agents on My
-/// Other Devices" while it is on, the other Macs of a synced vault, and the end of the
-/// free approvals through Apassy relay.
-fn relay_group(ui: &mut Ui, relay: &RelayView, action: &mut Option<Action>) {
-    rows::group(ui, Some(RELAY_GROUP), |g| {
-        let was = matches!(relay.questions, Questions::On | Questions::Ended);
-        let (subline, enabled) = relay.questions.subline();
-        // On says nothing more; its words are the first line of the ⓘ.
-        let subline = (relay.questions != Questions::On).then_some(subline);
-        let mut on = was;
-        switch_row(
-            g,
-            RELAY_QUESTIONS,
-            subline,
-            &mut on,
-            enabled,
-            Some(&RELAY_HELP),
-        );
-        if on != was {
-            *action = Some(Action::SetQuestions(on));
-        }
-        if relay.questions == Questions::RemovedSync {
-            g.note_row(RELAY_QUESTIONS_REMOVED_SYNC_FIX);
-        }
-        if relay.questions == Questions::On {
-            let mut shown = relay.feed_shown;
-            switch_row(
-                g,
-                SHOW_AGENTS,
-                None,
-                &mut shown,
-                true,
-                Some(&SHOW_AGENTS_HELP),
-            );
-            if shown != relay.feed_shown {
-                *action = Some(Action::ShowAgents(shown));
-            }
-        }
-        match &relay.other_macs {
-            Some(others) if others.relay => {
-                g.line(OTHER_MACS, None, |ui| {
-                    if kit::small_button(ui, ADD_MAC, Style::Bordered).clicked() {
-                        *action = Some(Action::AddMac);
-                    }
-                    if kit::small_button(ui, OTHER_MACS_DEVICES, Style::Bordered).clicked() {
-                        *action = Some(Action::OtherMacs);
-                    }
-                });
-            }
-            Some(others) if others.removed => {
-                let removed = kit::text(OTHER_MACS_REMOVED, Font::Body).color(Tone::Warning.text());
-                g.line(OTHER_MACS, Some(removed), |_| {});
-            }
-            _ => {}
-        }
-        if let Some((ended, version)) = &relay.ended {
-            ended_row(g, relay, *ended, version, action);
-        } else if let Some(version) = &relay.free_end {
-            let line = free_end_line(version);
+        if view.old_server_entry {
             problem_line(
                 g,
-                &line,
+                OLD_SERVER_ENTRY,
                 Tone::Warning,
                 None,
-                Some((RELAY_GROUP, &free_end_help())),
+                Some((OLD_SERVER_ENTRY, &OLD_SERVER_ENTRY_HELP)),
             );
+        }
+        if let Some(requests) = requests {
+            requests_rows(g, requests, action);
         }
     });
 }
 
-/// Frame 9d: the hosted relay ended the approvals of the vault (`410`). One line, its
-/// help, and on a row below the choices of the notice that this Mac can take now;
-/// without either, a note says where to turn them on.
-fn ended_row(
-    g: &mut rows::Group<'_>,
-    relay: &RelayView,
-    ended: Ended,
-    version: &str,
-    action: &mut Option<Action>,
-) {
-    let line = ended_line(ended, version);
-    let help = ended_help();
-    g.row(|ui| {
-        egui::Sides::new()
-            .shrink_left()
-            .wrap_mode(egui::TextWrapMode::Wrap)
-            .height(rows::LINE)
-            .show(
-                ui,
-                |ui| {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        kit::paint_icon_in(ui, Icon::Warning, 13.0, Tone::Warning.text());
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.add(
-                                Label::new(
-                                    kit::text(&line, Font::Callout).color(Tone::Warning.text()),
-                                )
-                                .wrap(),
-                            );
-                            if !relay.can_move && !relay.can_move_connect {
-                                ui.add(
-                                    Label::new(rows::note(concat!(
-                                        "Turn on “Reachable on Your Tailnet” above, or Apassy Connect for this ",
-                                        crate::computer!(),
-                                        " in Bouncer › Agents."
-                                    )))
-                                    .wrap(),
-                                );
-                            }
-                        });
-                    });
-                },
-                |ui| {
-                    kit::help_button(ui, RELAY_GROUP, &help);
-                },
-            );
-    });
-    // The choices on their own row under the line, so that the line spans the row.
-    if relay.can_move || relay.can_move_connect {
-        buttons_row(g, |ui| {
-            if relay.can_move_connect && move_button(ui, MOVE_TO_CONNECT, Style::Bordered).clicked()
-            {
-                *action = Some(Action::MoveConnect);
-            }
-            if relay.can_move && move_button(ui, MOVE_APPROVALS, Style::Bordered).clicked() {
-                *action = Some(Action::Move);
-            }
-        });
+/// "Send Requests to My Devices" with its ⓘ, and "Show Agents on My Other Devices"
+/// while it is on.
+fn requests_rows(g: &mut rows::Group<'_>, requests: &RequestsView, action: &mut Option<Action>) {
+    let was = matches!(requests.questions, Questions::On | Questions::Ended);
+    let (subline, enabled) = requests.questions.subline();
+    let mut on = was;
+    switch_row(g, REQUESTS, subline, &mut on, enabled, Some(&REQUESTS_HELP));
+    if on != was {
+        *action = Some(Action::SetQuestions(on));
+    }
+    if requests.questions == Questions::RemovedSync {
+        g.note_row(REQUESTS_REMOVED_SYNC_FIX);
+    }
+    if requests.questions == Questions::On {
+        let mut shown = requests.feed_shown;
+        switch_row(
+            g,
+            SHOW_AGENTS,
+            None,
+            &mut shown,
+            true,
+            Some(&SHOW_AGENTS_HELP),
+        );
+        if shown != requests.feed_shown {
+            *action = Some(Action::ShowAgents(shown));
+        }
     }
 }
 
-/// The warning line of the end of the free approvals (ADR 0037 D14): they ended with
-/// Apassy `version`, so the hosted relay needs Apassy Connect.
-pub(crate) fn free_end_line(version: &str) -> String {
-    format!("Free approvals through Apassy relay ended with Apassy {version}.")
-}
-
-/// Its help: the notice of plan s7 unit N1, a line each.
-fn free_end_help() -> [&'static str; 2] {
-    [
-        "Approvals through apassy-relay.wyderka.cc need Apassy Connect (paid).",
-        concat!(
-            "Or keep them free over Tailscale with this ",
-            crate::computer!(),
-            " as the node."
-        ),
-    ]
-}
-
-/// The Wi-Fi Pairing group (frame 6c, 6d). Shown only while a Wi-Fi iPhone is paired.
+/// The Wi-Fi Pairing group. Shown only while a Wi-Fi iPhone is paired.
 pub(crate) fn wifi_group(ui: &mut Ui, wifi: &WifiView, now: u64) -> Option<Action> {
     let mut action = None;
     rows::group(ui, Some(WIFI_GROUP), |g| {
@@ -1416,15 +1320,6 @@ pub(crate) fn wifi_group(ui: &mut Ui, wifi: &WifiView, now: u64) -> Option<Actio
             action = Some(Action::RetryWifi);
         }
         for device in &wifi.devices {
-            let entry = DeviceEntry {
-                name: device.name.clone(),
-                kind: Kind::Iphone,
-                roles: Vec::new(),
-                route: Some(Route::Wifi),
-                last_contact: device.last_seen_at,
-                target: Target::ThisMac,
-                failed: false,
-            };
             g.row(|ui| {
                 egui::Sides::new()
                     .shrink_left()
@@ -1436,7 +1331,8 @@ pub(crate) fn wifi_group(ui: &mut Ui, wifi: &WifiView, now: u64) -> Option<Actio
                             ui.spacing_mut().item_spacing.x = 10.0;
                             device_glyph(ui, Kind::Iphone);
                             let paired = format!("Paired {}", day_month(device.paired_at));
-                            let name = ui.add(Label::new(rows::label_text(&entry.name)).truncate());
+                            let name =
+                                ui.add(Label::new(rows::label_text(&device.name)).truncate());
                             ui.ctx().accesskit_node_builder(name.id, |node| {
                                 node.set_description(paired.as_str());
                             });
@@ -1444,17 +1340,14 @@ pub(crate) fn wifi_group(ui: &mut Ui, wifi: &WifiView, now: u64) -> Option<Actio
                         },
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
-                            let button = kit::small_button(ui, "Remove…", Style::Bordered);
                             let spoken = format!("Remove {}", device.name);
-                            ui.ctx()
-                                .accesskit_node_builder(button.id, |node| node.set_label(spoken));
-                            if button.clicked() {
+                            if named_button(ui, REMOVE_DEVICE, &spoken, Style::Bordered).clicked() {
                                 action = Some(Action::RemoveWifi(
                                     device.id.clone(),
                                     device.name.clone(),
                                 ));
                             }
-                            if let Some(at) = entry.last_contact {
+                            if let Some(at) = device.last_seen_at {
                                 ui.label(rows::value(last_contact(at, now)).size(12.0));
                             }
                         },
@@ -1475,7 +1368,7 @@ pub(crate) fn wifi_group(ui: &mut Ui, wifi: &WifiView, now: u64) -> Option<Actio
     action
 }
 
-// ---- Sheets. ----
+// ---- Sheets of the pane. ----
 
 /// What a confirmation sheet gave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1486,54 +1379,64 @@ pub(crate) enum Choice {
     Open,
 }
 
-/// A watch of the iPhone in the revoke sheet, and whether it goes too.
+/// A watch of the iPhone in the removal sheet, and whether it goes too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WatchChoice {
     pub(crate) index: usize,
     pub(crate) name: String,
-    pub(crate) revoke: bool,
+    pub(crate) remove: bool,
+}
+
+/// A step of the guide that the pane draws itself (the code, the words, and the end are
+/// steps of the sheets of the flows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuideStep {
+    /// Step 1: "What are you adding?".
+    Choose,
+    /// The node of this Mac turns its Apassy Connect route on before the code of `kind`.
+    /// `failed`: it did not run in time.
+    Starting { kind: AddKind, failed: bool },
+    /// No route: "Set Up Apassy Connect…".
+    Setup,
 }
 
 /// A sheet of the section, over the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DevicesSheet {
-    /// Frame 5a and 5b: "Revoke <Device>?".
-    Revoke {
+    /// "Remove <Device>?".
+    Remove {
         device: DeviceEntry,
-        /// The vault that the device syncs, for a Mac.
+        /// The vault that the device syncs, for a Mac or a Linux node.
         vault: Option<String>,
         watches: Vec<WatchChoice>,
     },
-    /// Details… of a Linux node, with Revoke.
-    Linux { device: DeviceEntry, vault: String },
-    /// Frame 6a and 6b, once: the end of Wi-Fi pairing.
+    /// Once: the end of Wi-Fi pairing.
     WifiNotice { tailnet: bool },
+    /// "Add a Device…".
+    Guide(GuideStep),
 }
 
-/// Frame 5a and 5b. Revoke is the destructive button (red text); Cancel is the default,
-/// so Return never revokes.
-pub(crate) fn revoke_sheet(
+/// "Remove <Device>?": one line of what changes, the watches of an iPhone, and "Remove
+/// Device" in red. Cancel is the default, so Return never removes.
+pub(crate) fn removal_sheet(
     ctx: &egui::Context,
     device: &DeviceEntry,
     vault: Option<&str>,
     watches: &mut [WatchChoice],
 ) -> (Option<Choice>, bool) {
     let mut choice = None;
-    let response = kit::sheet(ctx, "devices-revoke", 400.0, |ui| {
-        let title = format!("Revoke {}?", device.name);
-        let (lead, note) = match (device.kind, vault) {
-            (Kind::Mac, Some(vault)) => (
-                format!("It stops syncing {vault} and seeing approvals."),
-                Some(concat!(
-                    "Its copy of the vault stays on that ",
-                    crate::computer!(),
-                    "."
-                )),
+    let response = kit::sheet(ctx, "devices-remove", 400.0, |ui| {
+        let title = format!("Remove {}?", device.name);
+        let lead = match (&device.target, device.kind, vault) {
+            (Target::Linux { .. }, _, Some(vault)) => format!(
+                concat!("This ", crate::computer!(), " stops syncing {} through it."),
+                vault
             ),
-            _ => (
-                "It can no longer see or answer questions.".to_owned(),
-                Some("To use it again, pair it again."),
-            ),
+            (_, Kind::Mac, Some(vault)) => {
+                format!("It stops syncing {vault} and seeing requests.")
+            }
+            (Target::Account(_), _, _) => "It leaves your Apassy Connect account.".to_owned(),
+            _ => "It can no longer see or answer requests.".to_owned(),
         };
         kit::sheet_title(ui, &title, Some(&lead));
         if !watches.is_empty() {
@@ -1541,23 +1444,19 @@ pub(crate) fn revoke_sheet(
                 for watch in watches.iter_mut() {
                     g.row(|ui| {
                         ui.checkbox(
-                            &mut watch.revoke,
-                            rows::label_text(&format!("Also revoke {}", watch.name)),
+                            &mut watch.remove,
+                            rows::label_text(&format!("Also remove {}", watch.name)),
                         );
                     });
                 }
             });
             ui.add_space(8.0);
         }
-        if let Some(note) = note {
-            kit::note(ui, note);
-            ui.add_space(8.0);
-        }
         kit::sheet_buttons(
             ui,
             |_| {},
             |ui| {
-                if kit::button(ui, "Revoke", Style::DestructiveBordered).clicked() {
+                if kit::button(ui, "Remove Device", Style::DestructiveBordered).clicked() {
                     choice = Some(Choice::Confirm);
                 }
                 if kit::alert_cancel(ui).clicked() {
@@ -1569,57 +1468,8 @@ pub(crate) fn revoke_sheet(
     (choice, response.escape)
 }
 
-/// Details… of a Linux node: what it is, and Revoke (this Mac leaves its team).
-pub(crate) fn linux_sheet(
-    ctx: &egui::Context,
-    device: &DeviceEntry,
-    vault: &str,
-    origin: &str,
-) -> (Option<Choice>, bool) {
-    let mut choice = None;
-    let response = kit::sheet(ctx, "devices-linux", 420.0, |ui| {
-        kit::sheet_title(ui, &device.name, Some(&device.subline()));
-        rows::group(ui, None, |g| {
-            g.labeled("Kind", rows::value(Kind::LinuxNode.words()));
-            g.line("Route", None, |ui| {
-                route_chip(ui, Route::Tailnet);
-            });
-            g.labeled(
-                "Address",
-                kit::text(origin_host(origin), Font::Mono).color(kit::palette().label),
-            );
-        });
-        ui.add_space(8.0);
-        kit::note(
-            ui,
-            format!(
-                concat!(
-                    "Revoke: this ",
-                    crate::computer!(),
-                    " stops syncing {vault} through it. Its copy stays there."
-                ),
-                vault = vault
-            ),
-        );
-        ui.add_space(8.0);
-        let mut revoke = false;
-        let mut done = false;
-        kit::sheet_buttons(
-            ui,
-            |ui| revoke = kit::button(ui, "Revoke…", Style::DestructiveBordered).clicked(),
-            |ui| done = kit::alert_default_button(ui, "Done").clicked(),
-        );
-        if revoke {
-            choice = Some(Choice::Confirm);
-        } else if done {
-            choice = Some(Choice::Cancel);
-        }
-    });
-    (choice, response.escape)
-}
-
-/// Frame 6a (the route on) and 6b (no route): once, after the update. Either button
-/// dismisses it for good.
+/// Once, after the update, with a paired Wi-Fi iPhone. Either button dismisses it for
+/// good.
 pub(crate) fn wifi_notice(ctx: &egui::Context, tailnet: bool) -> (Option<Choice>, bool) {
     let mut choice = None;
     let response = kit::sheet(ctx, "devices-wifi-notice", 340.0, |ui| {
@@ -1629,17 +1479,9 @@ pub(crate) fn wifi_notice(ctx: &egui::Context, tailnet: bool) -> (Option<Choice>
             ui.label(kit::text(WIFI_NOTICE_TITLE, Font::Title3).color(kit::palette().label));
             ui.add_space(4.0);
             let way = if tailnet {
-                concat!(
-                    "The iPhone app now reaches this ",
-                    crate::computer!(),
-                    " through your tailnet."
-                )
+                "Your iPhone can use the direct connection (Tailscale) instead."
             } else {
-                concat!(
-                    "The iPhone app now reaches this ",
-                    crate::computer!(),
-                    " through Apassy relay."
-                )
+                "Add your iPhone again with Add a Device…."
             };
             kit::paragraph(ui, way, Font::Callout, kit::palette().secondary);
             kit::paragraph(
@@ -1666,65 +1508,87 @@ pub(crate) fn wifi_notice(ctx: &egui::Context, tailnet: bool) -> (Option<Choice>
     (choice, response.escape)
 }
 
-// ---- Frames 2 and 4b–4d: the add and move sheets. ----
+// ---- The guide of "Add a Device…". ----
 //
-// The sheet of "Add an iPhone or a Mac…" and of "Move to This Mac…" is the
-// questions mode of "Add a Device…" of relay sync (`sync/relay.rs`); these functions draw
-// its steps inside it, with the exact texts of the mockup, and the demo build draws them
-// from fixtures.
+// Step 1 and the states before a code are sheets of this pane ([`DevicesSheet::Guide`]).
+// Steps 2 and 3 and the end are drawn by these functions inside the sheets of the flow
+// that the route picked: the questions team (`sync/relay.rs`, `questions_add_sheet`) or
+// the Apassy Connect account (`connect.rs`). The demo build draws them from fixtures.
 
+/// The title of the guide.
 pub(crate) const ADD_TITLE: &str = "Add a Device";
-pub(crate) const ADD_LEAD: &str = "Scan with the Apassy app on the iPhone.";
-pub(crate) const LINK_EXPIRED: &str = "The link expired.";
-pub(crate) const PASTE_ON_MAC: &str =
-    concat!("On a ", crate::computer!(), ", paste the link instead.");
-pub(crate) const NEW_LINK: &str = "New Link";
-pub(crate) const EXPIRES_IN: &str = "Expires In";
-pub(crate) const ADDED_LEAD: &str =
-    concat!("It approves runs through this ", crate::computer!(), ".");
-/// The lead of 2c for an Apple Watch: it cannot approve runs (ADR 0039).
-pub(crate) const ADDED_WATCH_LEAD: &str = "It allows access requests once, on a wrist.";
-pub(crate) const ADDED_TAILSCALE: &str = concat!(
-    "The iPhone needs Tailscale on to reach this ",
+/// Step 1.
+pub(crate) const CHOOSE_LEAD: &str = "What are you adding?";
+/// Step 2 for an iPhone and an Apple Watch: the iPhone scans.
+pub(crate) const SCAN_TITLE: &str = "Scan with Your iPhone";
+pub(crate) const SCAN_IPHONE: &str = "Open Apassy on the iPhone and scan this code.";
+/// ADR 0039 section 6: the iPhone scans the Mac's code and forwards the link to the watch.
+pub(crate) const SCAN_WATCH: &str =
+    "On the iPhone: Apassy › Settings › Devices › Add Apple Watch, then scan this code.";
+/// Step 2 for a Mac: it pastes.
+pub(crate) const PASTE_TITLE: &str = concat!("Paste on the Other ", crate::computer_cap!());
+/// The link of the vault's team: the other Mac opens the same vault first.
+pub(crate) const PASTE_TEAM: &str = concat!(
+    "On the other ",
     crate::computer!(),
-    "."
+    ", open this vault, choose Settings › Devices › Add a Device…, and paste this link."
 );
+/// The code of the Apassy Connect account.
+pub(crate) const PASTE_ACCOUNT: &str = concat!(
+    "On the other ",
+    crate::computer!(),
+    ": Apassy › Settings › Connect › Add This ",
+    crate::computer_cap!(),
+    "…, then paste this code."
+);
+pub(crate) const EXPIRES_IN: &str = "Expires in";
+pub(crate) const CODE_EXPIRED: &str = "The code expired.";
+pub(crate) const NEW_CODE: &str = "New Code";
+/// Step 3: the same words on every route (six).
+pub(crate) const WORDS_LEAD: &str = "Check that both show the same words.";
+/// What an Apple Watch can do (ADR 0039 §2): visible before Touch ID.
+pub(crate) const WATCH_LINE: &str = "An Apple Watch allows a request once, on a wrist.";
+/// The end of an iPhone on the direct connection.
+pub(crate) const DIRECT_NOTE: &str = "The iPhone needs Tailscale on.";
+/// The end of a Mac whose vault does not sync yet.
+pub(crate) const KEEP_VAULT: &str = "Also keep your vault there?";
+pub(crate) const TURN_ON_SYNC: &str = "Turn On Sync";
+/// Before the code: the node turns its Apassy Connect route on.
+pub(crate) const CONNECTING: &str = "Connecting to Apassy Connect…";
+pub(crate) const CONNECT_FAILED: &str = "Apassy Connect did not answer.";
+/// No route: one choice.
+pub(crate) const SETUP_TITLE: &str = "Set Up Apassy Connect";
+pub(crate) const SETUP_LEAD: &str = "Your devices reach this vault through it, on any network.";
+pub(crate) const SET_UP_CONNECT: &str = "Set Up Apassy Connect…";
+/// The steps that the moves of "How devices connect" show (not the guide).
 pub(crate) const MOVE_TITLE: &str = concat!("Move Approvals to This ", crate::computer_cap!());
 pub(crate) const MOVE_LEAD: &str = concat!(
-    "Your iPhone pairs again, with this ",
+    "Your iPhone is added again, to this ",
     crate::computer!(),
     "."
 );
 pub(crate) const MOVE_STEP_TEAM: &str = "Approvals team made here";
 pub(crate) const MOVE_STEP_WORDS: &str = "Then check the words on both.";
-pub(crate) const MOVE_STEP_REMOVE: &str = "Remove from Apassy relay";
+pub(crate) const MOVE_STEP_REMOVE: &str = "Remove from the old server";
 pub(crate) const MOVED_TITLE: &str = "Approvals Moved";
 pub(crate) const MOVED_LEAD: &str =
-    concat!("Questions now go through this ", crate::computer!(), ".");
-pub(crate) const MOVED_REMOVED: &str = "Removed from Apassy relay";
-pub(crate) const OLD_ENTRY_TITLE: &str = "Old Entry Still on Relay";
+    concat!("Requests now go through this ", crate::computer!(), ".");
+pub(crate) const MOVED_REMOVED: &str = "Removed from the old server";
+pub(crate) const OLD_ENTRY_TITLE: &str = "Old Devices Still Listed";
 pub(crate) const OLD_ENTRY_LEAD: &str =
     concat!("Approvals already use this ", crate::computer!(), ".");
-pub(crate) const OLD_ENTRY_NOTE: &str = "Apassy relay did not answer the removal.";
+pub(crate) const OLD_ENTRY_NOTE: &str = "The old server did not answer the removal.";
+/// The state of the end of a move of the guide.
+pub(crate) const FINISHING: &str = "Finishing…";
 
 /// "Rafal's iPhone Wants to Join".
 pub(crate) fn join_title(name: &str) -> String {
     format!("{name} Wants to Join")
 }
 
-/// "Confirm only if the iPhone shows these words." ("the Mac" for a Mac; a watch pairs
-/// from the iPhone).
-pub(crate) fn join_lead(kind: Kind) -> String {
-    let device = match kind {
-        Kind::Mac | Kind::LinuxNode => crate::computer!(),
-        Kind::Iphone | Kind::Watch => "iPhone",
-    };
-    format!("Confirm only if the {device} shows these words.")
-}
-
-/// "Rafal's iPhone Added".
+/// "Rafal's iPhone Is Added".
 pub(crate) fn added_title(name: &str) -> String {
-    format!("{name} Added")
+    format!("{name} Is Added")
 }
 
 /// "Scan with Rafal's iPhone".
@@ -1732,12 +1596,12 @@ pub(crate) fn move_scan(iphone: &str) -> String {
     format!("Scan with {iphone}")
 }
 
-/// "Pair Rafal's Apple Watch again from the iPhone."
+/// "Add Rafal's Apple Watch again from the iPhone."
 pub(crate) fn pair_watch_again(watch: &str) -> String {
-    format!("Pair {watch} again from the iPhone.")
+    format!("Add {watch} again from the iPhone.")
 }
 
-/// The countdown of "Expires In": "9:41".
+/// The countdown of "Expires in": "9:41".
 pub(crate) fn expires_in(seconds: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
@@ -1750,9 +1614,16 @@ pub(crate) fn shown_link(link: &str) -> String {
     }
 }
 
-/// What the owner chose in a step of the add or move sheet.
+/// "Step 2 of 3", above the title of a step.
+pub(crate) fn step_caption(number: u8) -> String {
+    format!("Step {number} of 3")
+}
+
+/// What the owner chose in a step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StepChoice {
+    /// Step 1: the kind of device.
+    Kind(AddKind),
     Copy,
     NewLink,
     Cancel,
@@ -1761,76 +1632,158 @@ pub(crate) enum StepChoice {
     Done,
     Later,
     TryAgain,
+    /// "Set Up Apassy Connect…".
+    SetUp,
+    /// "Turn On Sync" at the end of a Mac.
+    TurnOnSync,
 }
 
-/// The link of frame 2a and of step 2 of 4b.
+/// The code of step 2.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LinkStep {
-    /// Where the device goes: "via your Mac" with the route on, else "via Apassy relay".
-    pub(crate) route: Route,
-    /// The link field, for a link that may go to the pasteboard (a node link). `None`:
-    /// no field, no Copy, and no "On a Mac, paste the link instead." (hosted Connect
-    /// never copies its capability).
+pub(crate) struct CodeStep {
+    pub(crate) kind: AddKind,
+    /// The code of the Apassy Connect account (a Mac on Apassy Connect), not a link of
+    /// the vault's team.
+    pub(crate) account: bool,
+    /// The link or code as the field shows it, for a code that may go to the pasteboard.
+    /// `None`: no field and no Copy (a link of the old hosted server never goes there).
     pub(crate) shown: Option<String>,
-    /// Seconds until the link expires; `None` while the link is made.
+    /// Seconds until the code expires; `None` while it is made.
     pub(crate) seconds_left: Option<u64>,
 }
 
-impl LinkStep {
+impl CodeStep {
     pub(crate) fn expired(&self) -> bool {
         self.seconds_left == Some(0)
     }
+
+    /// The title and the one line of the step.
+    pub(crate) fn texts(&self) -> (&'static str, &'static str) {
+        match (self.kind, self.account) {
+            (AddKind::Iphone, _) => (SCAN_TITLE, SCAN_IPHONE),
+            (AddKind::Watch, _) => (SCAN_TITLE, SCAN_WATCH),
+            (AddKind::Mac, false) => (PASTE_TITLE, PASTE_TEAM),
+            (AddKind::Mac, true) => (PASTE_TITLE, PASTE_ACCOUNT),
+        }
+    }
 }
 
-/// The step of the move sheet (frame 4b).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MovePhase {
-    /// Step 2: the iPhone scans; Cancel deletes the new node team.
-    Scan,
-    /// Step 3: the join was confirmed; the old devices leave Apassy relay. No Cancel.
-    Removing,
+/// The caption of a step, small and secondary, above its title.
+fn caption(ui: &mut Ui, number: u8) {
+    ui.label(kit::text(step_caption(number), Font::Callout).color(kit::palette().secondary));
+    ui.add_space(2.0);
 }
 
-/// The route chip, on its own line.
-fn route_line(ui: &mut Ui, route: Route) {
-    ui.horizontal(|ui| {
-        route_chip(ui, route);
+/// Step 1: "What are you adding?" with iPhone, Apple Watch, and Mac, and Cancel.
+pub(crate) fn choose_step(ui: &mut Ui) -> Option<StepChoice> {
+    let mut choice = None;
+    caption(ui, 1);
+    kit::sheet_title(ui, ADD_TITLE, Some(CHOOSE_LEAD));
+    rows::group_box(ui, |g| {
+        for kind in AddKind::ALL {
+            let row = g.clickable_row(kind.words(), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                device_glyph(ui, kind.kind());
+                ui.label(rows::label_text(kind.words()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    kit::paint_icon_in(ui, Icon::ChevronRight, 10.0, kit::palette().secondary);
+                });
+            });
+            if row.clicked() {
+                choice = Some(StepChoice::Kind(kind));
+            }
+        }
     });
+    ui.add_space(10.0);
+    kit::sheet_buttons(
+        ui,
+        |_| {},
+        |ui| {
+            if kit::alert_cancel(ui).clicked() {
+                choice = Some(StepChoice::Cancel);
+            }
+        },
+    );
+    choice
 }
 
-/// Frame 2a: "Add a Device", the QR code, the link, "Expires In", and Cancel; expired,
-/// "The link expired." and New Link only. `extra` draws the progress or the error of
-/// the sheet above the buttons.
-pub(crate) fn link_step(
+/// Before a code: the node turns its Apassy Connect route on. Cancel; after a failure,
+/// Try Again.
+pub(crate) fn starting_step(ui: &mut Ui, failed: bool) -> Option<StepChoice> {
+    let mut choice = None;
+    caption(ui, 2);
+    kit::sheet_title(ui, ADD_TITLE, None);
+    if failed {
+        kit::tone_note(ui, CONNECT_FAILED, Tone::Critical);
+    } else {
+        ui.horizontal(|ui| {
+            kit::spinner(ui, 12.0);
+            ui.label(rows::value(CONNECTING));
+        });
+    }
+    ui.add_space(10.0);
+    kit::sheet_buttons(
+        ui,
+        |_| {},
+        |ui| {
+            if failed && kit::button(ui, "Try Again", Style::Prominent).clicked() {
+                choice = Some(StepChoice::TryAgain);
+            }
+            if kit::alert_cancel(ui).clicked() {
+                choice = Some(StepChoice::Cancel);
+            }
+        },
+    );
+    choice
+}
+
+/// No route yet: one choice, "Set Up Apassy Connect…" (your own server is in "How devices
+/// connect").
+pub(crate) fn setup_step(ui: &mut Ui) -> Option<StepChoice> {
+    let mut choice = None;
+    kit::sheet_title(ui, SETUP_TITLE, Some(SETUP_LEAD));
+    kit::sheet_buttons(
+        ui,
+        |_| {},
+        |ui| {
+            if kit::button(ui, SET_UP_CONNECT, Style::Prominent).clicked() {
+                choice = Some(StepChoice::SetUp);
+            }
+            if kit::alert_cancel(ui).clicked() {
+                choice = Some(StepChoice::Cancel);
+            }
+        },
+    );
+    choice
+}
+
+/// Step 2: the code to scan (an iPhone, for itself or for its Apple Watch) or the link to
+/// paste (a Mac), one line of where, the countdown, and Cancel; expired, "The code
+/// expired." and New Code. `extra` draws the progress or the error of the sheet above the
+/// buttons.
+pub(crate) fn code_step(
     ui: &mut Ui,
-    step: &LinkStep,
+    step: &CodeStep,
     qr: impl FnOnce(&mut Ui),
     extra: impl FnOnce(&mut Ui),
 ) -> Option<StepChoice> {
     let mut choice = None;
     let expired = step.expired();
-    kit::sheet_title(
-        ui,
-        ADD_TITLE,
-        Some(if expired { LINK_EXPIRED } else { ADD_LEAD }),
-    );
-    let shows_qr = !expired && step.seconds_left.is_some();
-    if !shows_qr {
-        route_line(ui, step.route);
-    }
-    ui.add_space(8.0);
-    if shows_qr {
-        // The route chip sits under the QR code, centered (frame 2a).
-        ui.vertical_centered(|ui| {
-            qr(ui);
-            ui.add_space(6.0);
-            route_chip(ui, step.route);
-        });
-        ui.add_space(10.0);
+    let (title, line) = step.texts();
+    caption(ui, 2);
+    kit::sheet_title(ui, title, Some(if expired { CODE_EXPIRED } else { line }));
+    let ready = !expired && step.seconds_left.is_some();
+    if ready {
+        // A Mac cannot scan: its step has the field only.
+        if step.kind != AddKind::Mac {
+            ui.vertical_centered(|ui| qr(ui));
+            ui.add_space(10.0);
+        }
         rows::group(ui, None, |g| {
             if let Some(shown) = &step.shown {
+                let label = if step.account { "Code" } else { "Link" };
                 g.line(
-                    "Link",
+                    label,
                     Some(kit::text(shown, Font::Mono).color(kit::palette().label)),
                     |ui| {
                         if kit::small_button(ui, "Copy", Style::Bordered).clicked() {
@@ -1840,17 +1793,17 @@ pub(crate) fn link_step(
                 );
             }
             if let Some(seconds) = step.seconds_left {
-                // The countdown in orange, as the mockup (frame 2a).
                 g.labeled(
                     EXPIRES_IN,
                     rows::value(expires_in(seconds)).color(Tone::Warning.text()),
                 );
             }
         });
-        if step.shown.is_some() {
-            ui.add_space(6.0);
-            kit::note(ui, PASTE_ON_MAC);
-        }
+    } else if !expired {
+        ui.horizontal(|ui| {
+            kit::spinner(ui, 12.0);
+            ui.label(rows::value("Making the code…"));
+        });
     }
     extra(ui);
     ui.add_space(8.0);
@@ -1859,7 +1812,7 @@ pub(crate) fn link_step(
         |_| {},
         |ui| {
             if expired {
-                if kit::button(ui, NEW_LINK, Style::Prominent).clicked() {
+                if kit::button(ui, NEW_CODE, Style::Prominent).clicked() {
                     choice = Some(StepChoice::NewLink);
                 }
             } else if kit::alert_cancel(ui).clicked() {
@@ -1870,45 +1823,25 @@ pub(crate) fn link_step(
     choice
 }
 
-/// The safety words, large, in a box. One text, so that VoiceOver reads them in order.
-fn big_words(ui: &mut Ui, words: &str) {
-    ui.add_space(6.0);
-    ui.vertical_centered(|ui| {
-        egui::Frame::new()
-            .fill(kit::palette().window)
-            .stroke(Stroke::new(0.5, kit::palette().border))
-            .corner_radius(8)
-            .inner_margin(egui::Margin::symmetric(14, 6))
-            .show(ui, |ui| {
-                ui.label(
-                    kit::text(words, Font::Title)
-                        .variation(b"wght", 600.0)
-                        .color(kit::palette().label),
-                );
-            });
-    });
-    ui.add_space(10.0);
-}
-
-/// Frame 2b: "<Device> Wants to Join", the two safety words, Kind and Route, Refuse and
-/// Confirm…. `extra` draws a note under the rows (the limits of an Apple Watch).
-pub(crate) fn join_step(
+/// Step 3: "<Device> Wants to Join", "Check that both show the same words.", the six
+/// words, a line for an Apple Watch, Refuse and Confirm…. `extra` draws the progress or
+/// the error of the sheet under the words.
+pub(crate) fn words_step(
     ui: &mut Ui,
     name: &str,
     kind: Kind,
     words: &str,
-    route: Route,
     enabled: bool,
     extra: impl FnOnce(&mut Ui),
 ) -> Option<StepChoice> {
-    kit::sheet_title(ui, &join_title(name), Some(&join_lead(kind)));
-    big_words(ui, words);
-    rows::group(ui, None, |g| {
-        g.labeled("Kind", rows::value(kind.words()));
-        g.line("Route", None, |ui| {
-            route_chip(ui, route);
-        });
-    });
+    caption(ui, 3);
+    kit::sheet_title(ui, &join_title(name), Some(WORDS_LEAD));
+    ui.add_space(2.0);
+    kit::word_chips(ui, words);
+    if kind == Kind::Watch {
+        ui.add_space(4.0);
+        kit::note(ui, WATCH_LINE);
+    }
     extra(ui);
     ui.add_space(8.0);
     let mut refuse = false;
@@ -1934,7 +1867,7 @@ fn result_head(ui: &mut Ui, icon: Icon, tone: Tone, title: &str, lines: &[(&str,
     ui.vertical_centered(|ui| {
         ui.add_space(6.0);
         if matches!(icon, Icon::CheckCircle) {
-            // Done (frames 2c and 4c): a white check in a filled circle.
+            // Done: a white check in a filled circle.
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
             ui.painter().circle_filled(rect.center(), 15.0, tone.mark());
             let inner = Rect::from_center_size(rect.center(), Vec2::splat(15.0));
@@ -1957,20 +1890,36 @@ fn result_head(ui: &mut Ui, icon: Icon, tone: Tone, title: &str, lines: &[(&str,
     ui.add_space(10.0);
 }
 
-/// Frame 2c: "<Device> Added", what it does, and for a device of this Mac's node that it
-/// needs Tailscale. `extra` draws the question about an older device of the same kind.
+/// What the end of the guide says besides the name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AddedFacts {
+    /// The iPhone reaches this Mac over the direct connection only.
+    pub(crate) direct: bool,
+    /// A Mac whose vault does not sync yet: "Also keep your vault there?".
+    pub(crate) offer_sync: bool,
+    /// Watches that the owner adds again from the iPhone (after a move).
+    pub(crate) watches: Vec<String>,
+}
+
+/// The end: "<Device> Is Added", a line for an Apple Watch or an iPhone on the direct
+/// connection, and for a Mac whose vault does not sync "Also keep your vault there?"
+/// with Turn On Sync. `extra` draws the question about an older device of the same kind.
 pub(crate) fn added_step(
     ui: &mut Ui,
     name: &str,
-    watch: bool,
-    node: bool,
+    kind: Kind,
+    facts: &AddedFacts,
     extra: impl FnOnce(&mut Ui),
 ) -> Option<StepChoice> {
     let mut choice = None;
-    let lead = if watch { ADDED_WATCH_LEAD } else { ADDED_LEAD };
-    let mut lines = vec![(lead, false)];
-    if node {
-        lines.push((ADDED_TAILSCALE, true));
+    let mut lines: Vec<(&str, bool)> = Vec::new();
+    match kind {
+        Kind::Watch => lines.push((WATCH_LINE, true)),
+        Kind::Iphone if facts.direct => lines.push((DIRECT_NOTE, true)),
+        _ => {}
+    }
+    if facts.offer_sync {
+        lines.push((KEEP_VAULT, false));
     }
     result_head(
         ui,
@@ -1979,17 +1928,59 @@ pub(crate) fn added_step(
         &added_title(name),
         &lines,
     );
+    for watch in &facts.watches {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            kit::paint_icon_in(ui, Icon::Info, 13.0, Tone::Accent.text());
+            ui.add(
+                Label::new(
+                    kit::text(pair_watch_again(watch), Font::Callout).color(Tone::Accent.text()),
+                )
+                .wrap(),
+            );
+        });
+        ui.add_space(6.0);
+    }
     extra(ui);
     kit::sheet_buttons(
         ui,
         |_| {},
         |ui| {
-            if kit::button(ui, "Done", Style::Prominent).clicked() {
+            if facts.offer_sync {
+                if kit::button(ui, TURN_ON_SYNC, Style::Prominent).clicked() {
+                    choice = Some(StepChoice::TurnOnSync);
+                }
+                if kit::button(ui, "Done", Style::Bordered).clicked() {
+                    choice = Some(StepChoice::Done);
+                }
+            } else if kit::button(ui, "Done", Style::Prominent).clicked() {
                 choice = Some(StepChoice::Done);
             }
         },
     );
     choice
+}
+
+/// The end of a move of the guide, while the old devices leave the old server: a
+/// spinner, no Cancel.
+pub(crate) fn finishing_step(ui: &mut Ui, extra: impl FnOnce(&mut Ui)) {
+    caption(ui, 3);
+    kit::sheet_title(ui, ADD_TITLE, None);
+    ui.horizontal(|ui| {
+        kit::spinner(ui, 12.0);
+        ui.label(rows::value(FINISHING));
+    });
+    extra(ui);
+    ui.add_space(8.0);
+}
+
+/// The step of the move sheet of "How devices connect".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MovePhase {
+    /// Step 2: the iPhone scans; Cancel deletes the new node team.
+    Scan,
+    /// Step 3: the join was confirmed; the old devices leave the old server. No Cancel.
+    Removing,
 }
 
 /// One step of the move: a numbered circle (a check when done), its title, its line.
@@ -2041,14 +2032,14 @@ fn move_step_row(g: &mut rows::Group<'_>, number: u8, title: &str, line: Option<
     });
 }
 
-/// Frame 4b: "Move Approvals to This Mac", the three steps, the QR code while the iPhone
-/// scans, the route chip, and Cancel before the join (none after it). An expired link
-/// shows "The link expired." and New Link.
+/// The move sheet of "Move to This Mac…" and "Move to Apassy Connect…": the three steps,
+/// the code while the iPhone scans, and Cancel before the join (none after it). An
+/// expired code shows "The code expired." and New Code.
 pub(crate) fn move_step(
     ui: &mut Ui,
     iphone: &str,
     phase: MovePhase,
-    link: Option<&LinkStep>,
+    code: Option<&CodeStep>,
     qr: impl FnOnce(&mut Ui),
     extra: impl FnOnce(&mut Ui),
 ) -> Option<StepChoice> {
@@ -2067,22 +2058,14 @@ pub(crate) fn move_step(
         move_step_row(g, 3, MOVE_STEP_REMOVE, None, if scanning { -1 } else { 0 });
     });
     ui.add_space(10.0);
-    let expired = link.is_some_and(LinkStep::expired);
-    let shows_qr = scanning && !expired && link.is_some_and(|link| link.seconds_left.is_some());
+    let expired = code.is_some_and(CodeStep::expired);
+    let shows_qr = scanning && !expired && code.is_some_and(|code| code.seconds_left.is_some());
     if shows_qr {
-        // The route chip sits under the QR code, centered (frame 4b).
-        ui.vertical_centered(|ui| {
-            qr(ui);
-            ui.add_space(6.0);
-            route_chip(ui, Route::Mac);
-        });
+        ui.vertical_centered(|ui| qr(ui));
         ui.add_space(8.0);
     }
     if expired {
-        kit::note(ui, LINK_EXPIRED);
-    }
-    if !shows_qr {
-        route_line(ui, Route::Mac);
+        kit::note(ui, CODE_EXPIRED);
     }
     extra(ui);
     ui.add_space(8.0);
@@ -2094,7 +2077,7 @@ pub(crate) fn move_step(
                 return;
             }
             if expired {
-                if kit::button(ui, NEW_LINK, Style::Prominent).clicked() {
+                if kit::button(ui, NEW_CODE, Style::Prominent).clicked() {
                     choice = Some(StepChoice::NewLink);
                 }
             } else if kit::alert_cancel(ui).clicked() {
@@ -2105,9 +2088,8 @@ pub(crate) fn move_step(
     choice
 }
 
-/// Frame 4c: "Approvals Moved", each device that joined with its route, "Removed from
-/// Apassy relay" when the old devices left it, and a line for each watch that must pair
-/// again.
+/// "Approvals Moved", each device that joined, "Removed from the old server" when the old
+/// devices left it, and a line for each watch that must be added again.
 pub(crate) fn moved_step(
     ui: &mut Ui,
     joined: &[String],
@@ -2128,17 +2110,11 @@ pub(crate) fn moved_step(
     rows::group(ui, None, |g| {
         for name in joined {
             g.row(|ui| {
-                egui::Sides::new().height(rows::LINE).show(
-                    ui,
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ok(ui);
-                        ui.label(rows::label_text(name));
-                    },
-                    |ui| {
-                        route_chip(ui, Route::Mac);
-                    },
-                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ok(ui);
+                    ui.label(rows::label_text(name));
+                });
             });
         }
         if removed {
@@ -2177,9 +2153,9 @@ pub(crate) fn moved_step(
     choice
 }
 
-/// Frame 4d: the hosted relay did not answer the removal of the old devices. Later keeps
-/// the row "Old entry still on Apassy relay" in the This Mac group. Try Again shows only
-/// with `retry`: a move that ended keeps no hosted team to ask again.
+/// The old server did not answer the removal of the old devices. Later keeps the line
+/// "Old devices still on the old server" in the Approvals group. Try Again shows only
+/// with `retry`: a move that ended keeps no old team to ask again.
 pub(crate) fn old_entry_step(ui: &mut Ui, retry: bool) -> Option<StepChoice> {
     let mut choice = None;
     result_head(
@@ -2209,21 +2185,49 @@ pub(crate) fn old_entry_step(ui: &mut Ui, retry: bool) -> Option<StepChoice> {
     choice
 }
 
+/// Draw a step of the guide that the pane owns ([`GuideStep`]) as a sheet.
+pub(crate) fn guide_sheet(ctx: &egui::Context, step: GuideStep) -> (Option<StepChoice>, bool) {
+    let mut choice = None;
+    let response = kit::sheet(ctx, "devices-guide", 420.0, |ui| {
+        choice = match step {
+            GuideStep::Choose => choose_step(ui),
+            GuideStep::Starting { failed, .. } => starting_step(ui, failed),
+            GuideStep::Setup => setup_step(ui),
+        };
+    });
+    (choice, response.escape)
+}
+
 /// The state of the section in the window.
 #[derive(Default)]
 pub(crate) struct State {
     /// The sheet of the section, over the window.
     pub(crate) sheet: Option<DevicesSheet>,
+    /// "How devices connect" is open.
+    pub(crate) advanced: bool,
+    /// The kind that the guide adds, while its flow runs: the steps of the sheets of the
+    /// flow say where to scan or paste. `None`: a move of "How devices connect".
+    pub(crate) adding: Option<AddKind>,
     /// The copy of the node status, read on a worker thread.
     #[cfg(feature = "vault")]
     pub(crate) cache: NodeCache,
     /// The vault session in which the Wi-Fi notice was considered last.
     #[cfg(feature = "vault")]
     pub(crate) notice_epoch: Option<[u8; 32]>,
-    /// The names of devices whose last revoke failed.
+    /// The names of devices whose last removal failed.
     #[cfg(feature = "vault")]
     pub(crate) failed: std::collections::BTreeSet<String>,
-    /// The demo build: the mockup frame that the section shows.
+    /// A device of the Apassy Connect account that goes after the removal of the same
+    /// device from the vault's team: its account device ID.
+    #[cfg(feature = "vault")]
+    pub(crate) then_account: Option<String>,
+    /// Since when the guide waits for the Apassy Connect route of the node.
+    #[cfg(feature = "vault")]
+    pub(crate) starting_at: Option<std::time::Instant>,
+    /// "Move to Apassy Connect…" waits for the Apassy Connect route of the node.
+    #[cfg(feature = "vault")]
+    pub(crate) move_after_connect: bool,
+    /// The demo build: the frame that the section shows.
     #[cfg(not(feature = "vault"))]
     pub(crate) demo: super::demo::DevicesFrame,
 }
@@ -2240,991 +2244,11 @@ pub(super) fn overlays(app: &mut crate::desktop::DesktopApp, ctx: &egui::Context
 #[cfg(feature = "vault")]
 pub(super) use live::{NodeCache, section, status_line};
 
-/// The vault build: the view from the vault, the node cache, and the owner check.
-#[cfg(feature = "vault")]
-mod live {
-    use std::collections::BTreeMap;
-    use std::time::{Duration, Instant};
-
-    use eframe::egui;
-
-    use super::super::sync::SyncSheet;
-    use super::{
-        Action, Address, Choice, DeviceEntry, DevicesSheet, DevicesView, Kind, NodeProblem,
-        NodeState, Questions, Route, Target, WatchChoice,
-    };
-    use crate::broker::approvals::{OwnerAction, OwnerProof};
-    use crate::desktop::DesktopApp;
-    use crate::desktop::owner_check::{OwnerRequest, Task, TaskPoll};
-    use crate::node::NodeStatus;
-    use crate::node::funnel::Tailscale;
-    use crate::relay::membership::{
-        FREE_RELAY_PATHS_END_VERSION, QuestionsAvailability, questions_availability,
-        questions_membership, this_device,
-    };
-    use crate::vault::TrustedDeviceKind;
-
-    /// While Settings > Devices shows, the node status is read again this often (on a
-    /// worker thread: it runs the Tailscale command line).
-    pub(crate) const READ_EVERY: Duration = Duration::from_secs(10);
-    /// The words of a start that failed because the port is taken (`tailnet_port_taken`).
-    const PORT_TAKEN: &str = concat!(
-        "on the tailnet address of this ",
-        crate::computer!(),
-        " is taken"
-    );
-
-    /// The node status as the last read on a worker thread saw it. The section draws this
-    /// copy; a frame never runs the Tailscale command line.
-    #[derive(Default)]
-    pub(crate) struct NodeCache {
-        /// `None` until the first read ends.
-        pub(crate) status: Option<NodeStatus>,
-        reading: Option<Task<NodeStatus>>,
-        read_at: Option<Instant>,
-        /// A change of the owner: read again at once.
-        pub(crate) stale: bool,
-        /// How many reads started (a test counts them).
-        pub(crate) reads: u64,
-        /// Since when the route is on without a bound front.
-        starting_since: Option<Instant>,
-        /// The route switch was on in the last unlocked read.
-        last_on: bool,
-        /// A change of the route or a revoke on its way.
-        call: Option<Task<Result<String, (String, String)>>>,
-        /// Wakes the window when a read or a call ends.
-        repaint: Option<egui::Context>,
-    }
-
-    impl NodeCache {
-        /// Read again at the next frame.
-        pub(crate) fn invalidate(&mut self) {
-            self.stale = true;
-        }
-    }
-
-    impl DesktopApp {
-        /// Read the node status again when the copy is older than [`READ_EVERY`] or a
-        /// change made it stale, on a worker thread; take the result of a read that
-        /// ended. The section calls it each frame: a frame reads only memory.
-        pub(crate) fn poll_devices(&mut self, ctx: &egui::Context) {
-            self.poll_devices_call();
-            let Some(node) = self.cloud_node() else {
-                return;
-            };
-            let cache = &mut self.ui.devices.cache;
-            if cache.repaint.is_none() {
-                cache.repaint = Some(ctx.clone());
-            }
-            if let Some(task) = &cache.reading {
-                match task.poll() {
-                    TaskPoll::Waiting => return,
-                    TaskPoll::Done(status) => {
-                        if status.tailnet.on || status.route_on {
-                            cache.last_on = status.tailnet.on;
-                        } else if self.owner_ui.session.epoch().is_some() {
-                            cache.last_on = false;
-                        }
-                        cache.status = Some(status);
-                    }
-                    TaskPoll::Lost => {}
-                }
-                cache.reading = None;
-                cache.read_at = Some(Instant::now());
-            }
-            let due = cache.stale || cache.read_at.is_none_or(|at| at.elapsed() >= READ_EVERY);
-            if !due {
-                if let Some(at) = cache.read_at {
-                    ctx.request_repaint_after(READ_EVERY.saturating_sub(at.elapsed()));
-                }
-                return;
-            }
-            cache.stale = false;
-            cache.reads += 1;
-            let vault = self.owner_ui.session.shared_vault();
-            cache.reading = Some(Task::spawn(Some(ctx.clone()), move || node.status(&vault)));
-        }
-
-        /// The end of a change of the route or of a revoke.
-        fn poll_devices_call(&mut self) {
-            let cache = &mut self.ui.devices.cache;
-            let Some(task) = &cache.call else {
-                return;
-            };
-            let done = match task.poll() {
-                TaskPoll::Waiting => return,
-                TaskPoll::Done(done) => Some(done),
-                TaskPoll::Lost => None,
-            };
-            cache.call = None;
-            cache.stale = true;
-            match done {
-                Some(Ok(message)) => {
-                    self.node_changed();
-                    self.set_ok(message);
-                }
-                Some(Err((name, message))) => {
-                    if !name.is_empty() {
-                        self.ui.devices.failed.insert(name);
-                    }
-                    self.node_changed();
-                    self.set_err(message);
-                }
-                None => self.set_err("The node did not answer. Nothing changed."),
-            }
-        }
-
-        /// After the owner check of the route switch (`OwnerRequest::SetTailnetRoute`):
-        /// the setting on its own thread, then the node starts or stops at the next
-        /// comparison.
-        pub(crate) fn devices_set_route(&mut self, on: bool, proof: OwnerProof) {
-            let Some(epoch) = self.owner_ui.session.epoch() else {
-                return self.set_err("Unlock the vault first.");
-            };
-            if proof
-                .check(&OwnerAction::SetTailnetRoute { on }, &epoch)
-                .is_err()
-            {
-                return self.set_err("The owner check did not match. Nothing changed.");
-            }
-            let Some(node) = self.cloud_node() else {
-                return self.set_err("This build has no node. Nothing changed.");
-            };
-            let vault = self.owner_ui.session.shared_vault();
-            let repaint = self.ui.devices.cache.repaint.clone();
-            self.ui.devices.cache.call = Some(Task::spawn(repaint, move || {
-                node.set_tailnet(&vault, on)
-                    .map(|()| {
-                        if on {
-                            concat!(
-                                "This ",
-                                crate::computer!(),
-                                " is reachable on your tailnet."
-                            )
-                            .to_owned()
-                        } else {
-                            concat!(
-                                "This ",
-                                crate::computer!(),
-                                " is off your tailnet. Approvals go through Apassy relay."
-                            )
-                            .to_owned()
-                        }
-                    })
-                    .map_err(|error| (String::new(), error.message))
-            }));
-            self.ui.devices.cache.starting_since = on.then(Instant::now);
-        }
-
-        /// After the owner check of a revoke (`OwnerRequest::RevokeNodeDevice`): a device
-        /// of the node team on its own thread, a device of another relay with today's
-        /// removal, or this Mac leaves a Linux node.
-        pub(crate) fn devices_revoke(&mut self, request: &RevokeRequest, proof: OwnerProof) {
-            let Some(epoch) = self.owner_ui.session.epoch() else {
-                return self.set_err("Unlock the vault first.");
-            };
-            if proof.check(&request.action(), &epoch).is_err() {
-                return self.set_err("The owner check did not match. Nothing was revoked.");
-            }
-            drop(proof);
-            self.ui.devices.failed.remove(&request.device_name);
-            let name = request.device_name.clone();
-            if let Some(vault_id) = &request.linux_vault {
-                return match self.relay_turn_off(vault_id, false, None) {
-                    Ok(()) => self.set_ok(format!("{name} revoked")),
-                    Err(message) => {
-                        self.ui.devices.failed.insert(name);
-                        self.set_err(message);
-                    }
-                };
-            }
-            if !request.node {
-                for (_, uuid) in &request.devices {
-                    if !uuid.is_empty() {
-                        self.questions_remove_device(uuid);
-                    }
-                }
-                self.ui.devices.cache.stale = true;
-                return self.set_ok(format!("{name} revoked"));
-            }
-            let Some(node) = self.cloud_node() else {
-                return self.set_err("This build has no node. Nothing was revoked.");
-            };
-            let vault = self.owner_ui.session.shared_vault();
-            let devices = request.devices.clone();
-            let repaint = self.ui.devices.cache.repaint.clone();
-            self.ui.devices.cache.call = Some(Task::spawn(repaint, move || {
-                for (id, uuid) in devices {
-                    node.revoke_device(&vault, id, &uuid)
-                        .map_err(|error| (name.clone(), error.message))?;
-                }
-                Ok(format!("{name} revoked"))
-            }));
-        }
-    }
-
-    /// A revoke as the owner check names it.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct RevokeRequest {
-        pub team_id: String,
-        /// Each device: its relay number (0 when unknown) and its trusted device UUID
-        /// (empty for none).
-        pub devices: Vec<(u64, String)>,
-        pub device_name: String,
-        /// The devices are on this Mac's node.
-        pub node: bool,
-        /// A Linux node that the vault with this list ID syncs through.
-        pub linux_vault: Option<String>,
-    }
-
-    impl RevokeRequest {
-        pub fn action(&self) -> OwnerAction {
-            OwnerAction::RevokeNodeDevice {
-                team_id: self.team_id.clone(),
-                device_ids: self.devices.iter().map(|(id, _)| *id).collect(),
-                device_name: self.device_name.clone(),
-            }
-        }
-    }
-
-    /// The status line of Settings > Devices in the list of sections.
-    pub(crate) fn status_line(app: &DesktopApp) -> String {
-        let broken = app
-            .owner
-            .notifications
-            .as_ref()
-            .is_some_and(|center| !center.view().channel.can_deliver());
-        let line = view(app).status_line();
-        if broken {
-            format!("Notifications off · {line}")
-        } else {
-            line
-        }
-    }
-
-    /// The state of the route from the cache, the vault, and the failure of the start.
-    fn node_state(app: &DesktopApp) -> (NodeState, Option<NodeProblem>, bool) {
-        let locked = app
-            .owner_ui
-            .session
-            .with_vault(|vault| vault.is_locked())
-            .unwrap_or(true);
-        let cache = &app.ui.devices.cache;
-        if locked {
-            let state = if cache.last_on {
-                NodeState::Locked
-            } else {
-                NodeState::Off
-            };
-            return (state, None, true);
-        }
-        if app.cloud_node().is_none() {
-            return (NodeState::Missing, None, false);
-        }
-        // Before the first read: the setting of the vault, without Tailscale.
-        let setting_on = app
-            .owner_ui
-            .session
-            .with_vault(|vault| vault.cloud_node_setting().ok().map(|s| s.tailnet_on))
-            .flatten()
-            .unwrap_or(false);
-        let Some(status) = &cache.status else {
-            let state = if setting_on {
-                NodeState::On { address: None }
-            } else {
-                NodeState::Off
-            };
-            return (state, None, false);
-        };
-        let tailnet = &status.tailnet;
-        let on = setting_on;
-        match &status.tailscale {
-            Tailscale::Missing => return (NodeState::Missing, None, false),
-            Tailscale::NotConnected { .. } if !tailnet.running => {
-                return (NodeState::NotConnected, None, false);
-            }
-            _ => {}
-        }
-        if !on {
-            return (NodeState::Off, None, false);
-        }
-        let origin = tailnet.origin.clone().filter(|_| tailnet.running);
-        let Some(origin) = origin else {
-            // On, without a bound front: "Starting…", then the problem.
-            let failure = app.node.failed.as_ref().map(|(_, message)| message.clone());
-            let waited = cache
-                .starting_since
-                .is_none_or(|since| since.elapsed() >= super::STARTING_FOR);
-            let problem = match failure {
-                Some(message) if message.contains(PORT_TAKEN) => Some(NodeProblem::PortTaken {
-                    port: tailnet.port,
-                    before_pairing: before_pairing(app),
-                }),
-                Some(message) if waited => Some(NodeProblem::Failed(message)),
-                _ => None,
-            };
-            return (NodeState::On { address: None }, problem, false);
-        };
-        let address = Address {
-            ipv4: super::origin_host(&origin),
-            origin: origin.clone(),
-            port: tailnet.port,
-            words: tailnet.pin_words.clone(),
-        };
-        // 3h: the paired devices know another address of this Mac.
-        let changed = app
-            .owner_ui
-            .session
-            .with_vault(|vault| questions_membership(vault).ok().flatten())
-            .flatten()
-            .is_some_and(|membership| membership.pin.is_some() && membership.relay_url != origin);
-        let problem = changed.then_some(NodeProblem::AddressChanged);
-        (
-            NodeState::On {
-                address: Some(address),
-            },
-            problem,
-            false,
-        )
-    }
-
-    /// No device paired with this Mac's node yet: the port may still change.
-    fn before_pairing(app: &DesktopApp) -> bool {
-        !app.owner_ui
-            .session
-            .with_vault(|vault| questions_membership(vault).ok().flatten())
-            .flatten()
-            .is_some_and(|membership| membership.pin.is_some())
-    }
-
-    /// The view of the section now.
-    pub(crate) fn view(app: &DesktopApp) -> DevicesView {
-        let (node, problem, locked) = node_state(app);
-        let cache = &app.ui.devices.cache;
-        let tailnet = cache.status.as_ref().map(|status| &status.tailnet);
-        let on_node = matches!(node, NodeState::On { address: Some(_) });
-        let can_move = on_node
-            && problem.is_none()
-            && tailnet.is_some_and(|tailnet| tailnet.questions_elsewhere.is_some())
-            && app.questions_can_move();
-        // The node runs on Apassy Connect (plan s7 unit M5): from the cached status, so a
-        // frame reads no file.
-        let on_connect = cache.status.as_ref().is_some_and(|status| {
-            status.connect.available
-                && status.connect.on
-                && status.connect.running
-                && status.connect.public_name.is_some()
-        });
-        let can_move_connect = !locked
-            && on_connect
-            && tailnet.is_some_and(|tailnet| tailnet.questions_elsewhere.is_some())
-            && app.questions_can_move();
-        let connect_pending = !locked && app.questions_connect_pending().is_some();
-        let mut devices = if locked { Vec::new() } else { device_rows(app) };
-        if devices.is_empty() {
-            devices.push(this_mac_row(false));
-        }
-        for device in &mut devices {
-            device.failed = app.ui.devices.failed.contains(&device.name);
-        }
-        let notes = notes(app);
-        DevicesView {
-            node,
-            problem,
-            locked,
-            can_move,
-            can_move_connect,
-            connect_pending,
-            devices,
-            notes,
-            wifi: None,
-            relay: relay_view(app, can_move, can_move_connect),
-            old_relay_entry: !locked && app.questions_old_hosted_entry(),
-            now: crate::desktop::companion::now(),
-        }
-    }
-
-    /// The Relay group of the open vault: the state of its questions ("Unlock the vault
-    /// to change it." while locked), the feed switch, the other Macs while it syncs, and
-    /// the D14 notice while its questions go through the hosted relay.
-    fn relay_view(
-        app: &DesktopApp,
-        can_move: bool,
-        can_move_connect: bool,
-    ) -> Option<super::RelayView> {
-        let questions = app
-            .owner_ui
-            .session
-            .with_vault(|vault| {
-                if vault.is_locked() {
-                    return None;
-                }
-                questions_availability(vault).ok()
-            })
-            .flatten();
-        let questions = match questions {
-            Some(QuestionsAvailability::On { .. }) => Questions::On,
-            Some(QuestionsAvailability::CanTurnOn { .. }) => Questions::CanTurnOn,
-            Some(QuestionsAvailability::NeedsTeam) => Questions::NeedsTeam,
-            Some(QuestionsAvailability::JoinTeam { .. }) => Questions::JoinTeam,
-            Some(QuestionsAvailability::Removed { sync: false, .. }) => Questions::Removed,
-            Some(QuestionsAvailability::Removed { sync: true, .. }) => Questions::RemovedSync,
-            None => Questions::Locked,
-        };
-        let synced = app
-            .current_vault()
-            .is_some_and(|entry| entry.sync.is_some() && entry.sync_state().is_some());
-        let other_macs = synced.then(|| {
-            let others = super::super::sync::other_macs(app);
-            super::OtherMacsRow {
-                relay: others.relay.is_some(),
-                removed: app
-                    .current_vault()
-                    .is_some_and(|entry| app.relay_removed(&entry.id)),
-            }
-        });
-        let free_end = app
-            .questions_free_notice()
-            .map(|_| FREE_RELAY_PATHS_END_VERSION.to_owned());
-        // The hosted relay ended the approvals (`410`): one state with the choices.
-        let ended = app.questions_ended().map(|why| {
-            let ended = match why {
-                crate::relay::membership::PathEnded::FreeEnded => super::Ended::Free,
-                crate::relay::membership::PathEnded::Retired => super::Ended::Retired,
-            };
-            (ended, FREE_RELAY_PATHS_END_VERSION.to_owned())
-        });
-        let questions = match questions {
-            Questions::On if ended.is_some() => Questions::Ended,
-            other => other,
-        };
-        Some(super::RelayView {
-            questions,
-            feed_shown: !app.ui.feed_off,
-            other_macs,
-            free_end,
-            ended,
-            can_move,
-            can_move_connect,
-        })
-    }
-
-    /// "Show Agents on My Other Devices" on or off. Off: the questions waiter deletes the
-    /// feed of this Mac from the relay on its own thread, and takes no action from the
-    /// other devices.
-    pub(crate) fn set_feed_shown(app: &mut DesktopApp, on: bool) {
-        app.ui.set_feed_off(!on);
-        if let Some(questions) = &app.owner.questions {
-            questions.set_feed(on);
-        }
-    }
-
-    /// The row of this Mac: it hosts the approvals on its node, or asks for them.
-    fn this_mac_row(hosts: bool) -> DeviceEntry {
-        DeviceEntry {
-            name: crate::sync::device_name(),
-            kind: Kind::Mac,
-            roles: vec![if hosts {
-                "Hosts approvals".to_owned()
-            } else {
-                "Asks for approvals".to_owned()
-            }],
-            route: None,
-            // This Mac is the one reading the pane: it shows no time of its own.
-            last_contact: None,
-            target: Target::ThisMac,
-            failed: false,
-        }
-    }
-
-    /// The problems of the questions waiter and of the feed, one line each.
-    fn notes(app: &DesktopApp) -> Vec<(String, super::Tone)> {
-        let mut notes = Vec::new();
-        if app
-            .node
-            .node
-            .as_ref()
-            .is_some_and(|node| node.serve_without_peer_addresses())
-        {
-            notes.push((
-                crate::net::tailnet::SERVE_WITHOUT_PEER_ADDRESSES.to_owned(),
-                super::Tone::Warning,
-            ));
-        }
-        let Some(view) = app
-            .owner
-            .questions
-            .as_ref()
-            .map(|questions| questions.view())
-        else {
-            return notes;
-        };
-        if view.unsupported
-            && let Some(problem) = view.problem
-        {
-            notes.push((problem, super::Tone::Critical));
-        }
-        if !app.ui.feed_off
-            && let Some(problem) = view.feed_problem
-        {
-            notes.push((problem, super::Tone::Warning));
-        }
-        notes
-    }
-
-    /// One row for each device of the vault: this Mac first, then the trusted devices
-    /// of the questions team (through the node or another relay), then each Linux node
-    /// that a vault of the list syncs through.
-    fn device_rows(app: &DesktopApp) -> Vec<DeviceEntry> {
-        let entry = app.current_vault();
-        let vault_name = entry.map(|entry| entry.name.clone()).unwrap_or_default();
-        let syncs = entry.is_some_and(|entry| entry.sync_relay().is_some());
-        let found = app.owner_ui.session.with_vault(|vault| {
-            let membership = questions_membership(vault).ok().flatten();
-            let me = membership
-                .as_ref()
-                .and_then(|membership| this_device(vault, membership).ok().flatten());
-            let devices = vault.trusted_devices().unwrap_or_default();
-            (membership, me, devices)
-        });
-        let Some((membership, me, trusted)) = found else {
-            return Vec::new();
-        };
-        let tailnet = app
-            .ui
-            .devices
-            .cache
-            .status
-            .as_ref()
-            .map(|status| &status.tailnet);
-        let node_seen: BTreeMap<u64, Option<u64>> = tailnet
-            .map(|tailnet| {
-                tailnet
-                    .devices
-                    .iter()
-                    .map(|device| (device.id, device.last_seen_at))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let on_node = membership.as_ref().is_some_and(|membership| {
-            membership.pin.is_some()
-                && tailnet.is_some_and(|tailnet| tailnet.questions_team.is_some())
-        });
-        // A node with only the Connect route: its devices reach it through Connect.
-        let node_route = match app.ui.devices.cache.status.as_ref() {
-            Some(status) if !status.tailnet.running && status.connect.running => Route::Connect,
-            _ => Route::Mac,
-        };
-        let mut rows = vec![this_mac_row(on_node)];
-        let me_uuid = me.map(|me| me.uuid);
-        for device in trusted {
-            if me_uuid.as_deref() == Some(device.uuid.as_str()) {
-                continue;
-            }
-            let team = membership
-                .as_ref()
-                .map(|membership| membership.team_id.clone());
-            let relay_id = team
-                .as_ref()
-                .and_then(|team| device.relay_devices.get(team).copied());
-            let kind = match device.kind {
-                TrustedDeviceKind::Mac => Kind::Mac,
-                TrustedDeviceKind::Iphone => Kind::Iphone,
-                TrustedDeviceKind::Watch => Kind::Watch,
-            };
-            let role = match kind {
-                Kind::Iphone => "Approves runs".to_owned(),
-                Kind::Watch => "Sees requests".to_owned(),
-                Kind::Mac if syncs => format!("Syncs {vault_name}"),
-                _ => "Asks for approvals".to_owned(),
-            };
-            let route = membership.as_ref().map(|membership| {
-                if membership.pin.is_some() {
-                    node_route
-                } else {
-                    Route::Relay
-                }
-            });
-            let target = match (&team, on_node) {
-                (Some(team_id), true) => Target::Node {
-                    team_id: team_id.clone(),
-                    id: relay_id.unwrap_or(0),
-                    uuid: Some(device.uuid.clone()),
-                },
-                (Some(team_id), false) => Target::Hosted {
-                    team_id: team_id.clone(),
-                    id: relay_id,
-                    uuid: device.uuid.clone(),
-                },
-                (None, _) => Target::Hosted {
-                    team_id: String::new(),
-                    id: None,
-                    uuid: device.uuid.clone(),
-                },
-            };
-            let last_contact = relay_id.and_then(|id| node_seen.get(&id).copied().flatten());
-            rows.push(DeviceEntry {
-                name: device.name.clone(),
-                kind,
-                roles: vec![role],
-                route,
-                last_contact,
-                target,
-                failed: false,
-            });
-        }
-        // Devices of the node team that the vault has no row for.
-        if on_node && let Some(tailnet) = tailnet {
-            let known: Vec<u64> = rows
-                .iter()
-                .filter_map(|row| match &row.target {
-                    Target::Node { id, .. } => Some(*id),
-                    _ => None,
-                })
-                .collect();
-            for device in &tailnet.devices {
-                if device.this_mac || known.contains(&device.id) {
-                    continue;
-                }
-                let kind = match device.kind {
-                    Some(TrustedDeviceKind::Iphone) => Kind::Iphone,
-                    Some(TrustedDeviceKind::Watch) => Kind::Watch,
-                    _ => Kind::Mac,
-                };
-                rows.push(DeviceEntry {
-                    name: device.name.clone(),
-                    kind,
-                    roles: Vec::new(),
-                    route: Some(node_route),
-                    last_contact: device.last_seen_at,
-                    target: Target::Node {
-                        team_id: tailnet.questions_team.clone().unwrap_or_default(),
-                        id: device.id,
-                        uuid: None,
-                    },
-                    failed: false,
-                });
-            }
-        }
-        // The Linux nodes: a pinned sync link that is not this Mac's node.
-        let own = tailnet.and_then(|tailnet| tailnet.origin.clone());
-        for entry in app.vault_list.registry.entries() {
-            let Some(link) = entry.sync_relay() else {
-                continue;
-            };
-            if link.pin.is_none() || own.as_deref() == Some(link.url.as_str()) {
-                continue;
-            }
-            rows.push(DeviceEntry {
-                name: super::origin_host(&link.url),
-                kind: Kind::LinuxNode,
-                roles: vec![format!("Syncs {}", entry.name)],
-                route: Some(Route::Tailnet),
-                last_contact: None,
-                target: Target::Linux {
-                    vault: entry.id.clone(),
-                    team_id: link.team_id.clone(),
-                    device_id: link.device_id,
-                    origin: link.url.clone(),
-                },
-                failed: false,
-            });
-        }
-        rows
-    }
-
-    /// Settings > Devices.
-    pub(crate) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        app.poll_devices(&ctx);
-        let starting = matches!(node_state(app).0, NodeState::On { address: None });
-        if starting {
-            app.ui
-                .devices
-                .cache
-                .starting_since
-                .get_or_insert_with(Instant::now);
-        } else {
-            app.ui.devices.cache.starting_since = None;
-        }
-        let view = view(app);
-        let mut notify = None;
-        let action = super::draw(ui, &view, |g| {
-            notify = super::super::settings::notification_rows(app, g);
-        });
-        super::super::companion::draw(app, ui);
-        if let Some(notify) = notify {
-            super::super::settings::notify(app, notify);
-        }
-        if let Some(action) = action {
-            act(app, &ctx, &view, action);
-        }
-    }
-
-    fn act(app: &mut DesktopApp, ctx: &egui::Context, view: &DevicesView, action: Action) {
-        match action {
-            Action::SetRoute(on) => {
-                app.ask_owner(OwnerRequest::SetTailnetRoute { on }, Some(ctx));
-            }
-            Action::GetTailscale => {
-                ctx.open_url(egui::OpenUrl::new_tab(super::TAILSCALE_DOWNLOAD));
-            }
-            Action::CheckAgain => {
-                app.ui.devices.cache.invalidate();
-                app.ui.devices.cache.starting_since = Some(Instant::now());
-                app.retry_node();
-            }
-            Action::UsePort(port) => {
-                let Some(node) = app.cloud_node() else {
-                    return;
-                };
-                let vault = app.owner_ui.session.shared_vault();
-                match node.set_tailnet_port(&vault, Some(port)) {
-                    Ok(()) => {
-                        app.ui.devices.cache.invalidate();
-                        app.node_changed();
-                        app.set_ok(format!(
-                            concat!(
-                                "The node of this ",
-                                crate::computer!(),
-                                " uses port {port} now."
-                            ),
-                            port = port
-                        ));
-                    }
-                    Err(error) => app.set_err(error.message),
-                }
-            }
-            Action::PairAgain | Action::Move => app.questions_move_to_node(Some(ctx)),
-            Action::MoveConnect => app.questions_move_to_connect(Some(ctx)),
-            Action::UndoConnectMove => app.questions_undo_connect_move(),
-            Action::Copy(origin) => {
-                ctx.copy_text(origin);
-                app.set_ok(concat!(
-                    "The address of this ",
-                    crate::computer!(),
-                    " is copied."
-                ));
-            }
-            Action::Add => app.questions_add_iphone(Some(ctx)),
-            Action::Revoke(index) => {
-                let Some(device) = view.devices.get(index) else {
-                    return;
-                };
-                let watches = if device.kind == Kind::Iphone {
-                    view.devices
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, other)| {
-                            other.kind == Kind::Watch && other.route == device.route
-                        })
-                        .map(|(index, other)| WatchChoice {
-                            index,
-                            name: other.name.clone(),
-                            revoke: true,
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let vault = device
-                    .roles
-                    .iter()
-                    .find_map(|role| role.strip_prefix("Syncs ").map(str::to_owned));
-                app.ui.devices.sheet = Some(DevicesSheet::Revoke {
-                    device: device.clone(),
-                    vault,
-                    watches,
-                });
-            }
-            Action::Details(index) => {
-                let Some(device) = view.devices.get(index) else {
-                    return;
-                };
-                let vault = device
-                    .roles
-                    .iter()
-                    .find_map(|role| role.strip_prefix("Syncs ").map(str::to_owned))
-                    .unwrap_or_default();
-                app.ui.devices.sheet = Some(DevicesSheet::Linux {
-                    device: device.clone(),
-                    vault,
-                });
-            }
-            // On is a new channel that can approve runs: the owner check first, for the
-            // relay sync team of the vault, or the sheet of a new team. Off needs no
-            // check and takes the purpose `questions` away; relay sync never changes.
-            Action::SetQuestions(true) => app.questions_turn_on(Some(ctx)),
-            Action::SetQuestions(false) => app.questions_turn_off(),
-            Action::ShowAgents(on) => set_feed_shown(app, on),
-            Action::OtherMacs | Action::AddMac => {
-                let Some(id) = super::super::sync::other_macs(app).relay else {
-                    return;
-                };
-                let sheet = if action == Action::AddMac {
-                    SyncSheet::AddMac { id }
-                } else {
-                    SyncSheet::Devices { id }
-                };
-                app.sync_open_sheet(sheet, Some(ctx));
-            }
-            Action::Listen(_) | Action::RemoveWifi(..) | Action::ResetWifi | Action::RetryWifi => {}
-        }
-    }
-
-    /// The owner check of a revoke for `device` (and the watches that go with it).
-    fn ask_revoke(
-        app: &mut DesktopApp,
-        ctx: &egui::Context,
-        device: &DeviceEntry,
-        watches: &[DeviceEntry],
-    ) {
-        let mut request = match &device.target {
-            Target::ThisMac => return,
-            Target::Node { team_id, id, uuid } => RevokeRequest {
-                team_id: team_id.clone(),
-                devices: vec![(*id, uuid.clone().unwrap_or_default())],
-                device_name: device.name.clone(),
-                node: true,
-                linux_vault: None,
-            },
-            Target::Hosted { team_id, id, uuid } => RevokeRequest {
-                team_id: team_id.clone(),
-                devices: vec![(id.unwrap_or(0), uuid.clone())],
-                device_name: device.name.clone(),
-                node: false,
-                linux_vault: None,
-            },
-            Target::Linux {
-                vault,
-                team_id,
-                device_id,
-                ..
-            } => RevokeRequest {
-                team_id: team_id.clone(),
-                devices: vec![(*device_id, String::new())],
-                device_name: device.name.clone(),
-                node: false,
-                linux_vault: Some(vault.clone()),
-            },
-        };
-        for watch in watches {
-            match &watch.target {
-                Target::Node { id, uuid, .. } => request
-                    .devices
-                    .push((*id, uuid.clone().unwrap_or_default())),
-                Target::Hosted { id, uuid, .. } => {
-                    request.devices.push((id.unwrap_or(0), uuid.clone()));
-                }
-                Target::ThisMac | Target::Linux { .. } => {}
-            }
-        }
-        app.ask_owner(OwnerRequest::RevokeNodeDevice(request), Some(ctx));
-    }
-
-    /// The sheets of the section and the Wi-Fi notice.
-    pub(crate) fn overlays(app: &mut DesktopApp, ctx: &egui::Context) {
-        if app.ui.devices.sheet.is_none() {
-            notice_due(app);
-        }
-        let Some(sheet) = app.ui.devices.sheet.clone() else {
-            return;
-        };
-        let checking = app.owner.check.is_some();
-        match sheet {
-            DevicesSheet::Revoke {
-                device,
-                vault,
-                mut watches,
-            } => {
-                let (choice, escape) =
-                    super::revoke_sheet(ctx, &device, vault.as_deref(), &mut watches);
-                match choice {
-                    Some(Choice::Confirm) => {
-                        app.ui.devices.sheet = None;
-                        let view = view(app);
-                        let chosen: Vec<DeviceEntry> = watches
-                            .iter()
-                            .filter(|watch| watch.revoke)
-                            .filter_map(|watch| view.devices.get(watch.index).cloned())
-                            .collect();
-                        ask_revoke(app, ctx, &device, &chosen);
-                    }
-                    Some(_) => app.ui.devices.sheet = None,
-                    None if escape && !checking => app.ui.devices.sheet = None,
-                    None => {
-                        app.ui.devices.sheet = Some(DevicesSheet::Revoke {
-                            device,
-                            vault,
-                            watches,
-                        });
-                    }
-                }
-            }
-            DevicesSheet::Linux { device, vault } => {
-                let origin = match &device.target {
-                    Target::Linux { origin, .. } => origin.clone(),
-                    _ => String::new(),
-                };
-                let (choice, escape) = super::linux_sheet(ctx, &device, &vault, &origin);
-                match choice {
-                    Some(Choice::Confirm) => {
-                        app.ui.devices.sheet = None;
-                        ask_revoke(app, ctx, &device, &[]);
-                    }
-                    Some(_) => app.ui.devices.sheet = None,
-                    None if escape && !checking => app.ui.devices.sheet = None,
-                    None => {}
-                }
-            }
-            DevicesSheet::WifiNotice { tailnet } => {
-                let (choice, escape) = super::wifi_notice(ctx, tailnet);
-                let choice = choice.or(escape.then_some(Choice::Cancel));
-                if let Some(choice) = choice {
-                    app.ui.devices.sheet = None;
-                    app.ui.set_wifi_notice_seen();
-                    if choice == Choice::Open {
-                        super::super::settings_view::open(
-                            app,
-                            super::super::settings_view::SettingsSection::Devices,
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// Frame 6a and 6b: once per Mac, at the first unlock after the update, only with
-    /// a paired Wi-Fi iPhone. Considered once per vault session.
-    fn notice_due(app: &mut DesktopApp) {
-        if app.ui.wifi_notice_seen || app.ui.sheet.is_some() || app.owner.check.is_some() {
-            return;
-        }
-        let Some(epoch) = app.owner_ui.session.epoch() else {
-            return;
-        };
-        if app.ui.devices.notice_epoch == Some(epoch) {
-            return;
-        }
-        app.ui.devices.notice_epoch = Some(epoch);
-        let paired = !app
-            .owner_ui
-            .session
-            .companion_devices()
-            .unwrap_or_default()
-            .is_empty();
-        if !paired {
-            return;
-        }
-        let tailnet = app
-            .owner_ui
-            .session
-            .with_vault(|vault| vault.cloud_node_setting().ok().map(|s| s.tailnet_on))
-            .flatten()
-            .unwrap_or(false);
-        app.ui.devices.sheet = Some(DevicesSheet::WifiNotice { tailnet });
-    }
-}
-
 #[cfg(feature = "vault")]
 pub(crate) use live::RevokeRequest;
+
+/// The vault build: the view from the vault, the node cache, the account of Apassy
+/// Connect, and the owner check.
+#[cfg(feature = "vault")]
+#[path = "devices_live.rs"]
+mod live;

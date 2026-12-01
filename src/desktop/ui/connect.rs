@@ -1,7 +1,8 @@
 //! Settings > Connect (plan s7 unit M2; the mockup `docs/design/connect-mockup.html`):
 //! the Apassy Connect account of this Mac, its plan, the checkout and the Customer
-//! Portal in the default browser, the devices of the account, the family or team, and
-//! the deletion of the account. The contracts are connect-account-v1 and
+//! Portal in the default browser, the family or team, and the deletion of the account.
+//! The devices of the account are rows of the one list of Settings › Devices
+//! (`devices.rs`); this section has one row that opens it. The contracts are connect-account-v1 and
 //! connect-billing-v1; the account calls are those of `crate::connect` (unit M1).
 //!
 //! The drawing is pure, as in Settings > Devices: [`draw`] takes a [`ConnectView`] and
@@ -27,7 +28,7 @@
 // The demo build draws the fixtures only: the parts of the vault build stay unused there.
 #![cfg_attr(not(feature = "vault"), allow(dead_code))]
 
-use eframe::egui::{self, Label, Rect, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{self, Label, Sense, Stroke, Ui, Vec2};
 
 use super::devices::rows;
 use super::kit::{self, Font, Icon, Style, Tone};
@@ -72,7 +73,10 @@ pub(crate) const CHOOSE_PLAN: &str = "Choose a Plan…";
 pub(crate) const MANAGE_BILLING: &str = "Manage Billing…";
 pub(crate) const PENDING_PAYMENT: &str = "Waiting for the payment";
 pub(crate) const LOCKED: &str = "Unlock Apassy to change Connect.";
-pub(crate) const ADD_DEVICE: &str = "Add a Device…";
+/// The row that opens Settings › Devices, with the number of devices of the account.
+pub(crate) const DEVICES_ROW: &str = "Devices";
+pub(crate) const OPEN_DEVICES: &str = "Open";
+pub(crate) const OPEN_DEVICES_SPOKEN: &str = "Open Devices";
 pub(crate) const JOIN_GROUP: &str = "Join a Family or Team";
 /// The lead of the sheet of "Join…".
 pub(crate) const JOIN_GROUP_NOTE: &str = "Paste the invite link that the organizer sent you.";
@@ -237,18 +241,11 @@ pub(crate) const OPEN_AGAIN: &str = "Open Page Again";
 pub(crate) const WAIT_STOPPED: &str = "Stopped waiting. If you paid, the plan shows here soon.";
 pub(crate) const CHECK_AGAIN: &str = "Check Again";
 
-pub(crate) const ADD_TITLE: &str = "Add a Device";
-pub(crate) const ADD_LEAD: &str = concat!(
-    "Scan this code with the iPhone, or paste it on the other ",
-    crate::computer!(),
-    "."
-);
+/// The line under the code of "Add a Device…" while the other device has not asked.
 pub(crate) const ADD_WAITING: &str = "Waiting for the other device…";
-pub(crate) const WORDS_TAIL: &str = "Confirm only if the other device shows the same words.";
 pub(crate) const REVOKE_LEAD: &str =
-    "It leaves your Connect account and every vault copy at Connect. Its vaults stay on it.";
-pub(crate) const FORGET_TITLE: &str = concat!("Forget This ", crate::computer_cap!(), "?");
-pub(crate) const NOT_VERIFIED: &str = "Not verified";
+    "It leaves your Apassy Connect account and every vault copy there. Its vaults stay on it.";
+pub(crate) const FORGET_TITLE: &str = concat!("Remove This ", crate::computer_cap!(), "?");
 /// The device list that Connect sent did not verify on this device: every device shows
 /// "Not verified", and this says why.
 pub(crate) const LIST_NOT_VERIFIED: &str =
@@ -260,18 +257,16 @@ pub(crate) const REMOVED: &str = "Removed from the account";
 pub(crate) const REMOVED_NOTE: &str = concat!(
     "Apassy Connect removed this ",
     crate::computer!(),
-    " from its account. Forget this ",
-    crate::computer!(),
-    " here."
+    " from its account. Remove it here too."
 );
-pub(crate) const FORGET_THIS_MAC: &str = concat!("Forget This ", crate::computer_cap!(), "…");
+pub(crate) const FORGET_THIS_MAC: &str = concat!("Remove This ", crate::computer_cap!(), "…");
 /// The title of an account file of an earlier version of Apassy.
 pub(crate) const OLD_FILE_TITLE: &str = "Join the account again";
 /// The account file is from an earlier version of Apassy.
 pub(crate) const OLD_FILE: &str = concat!(
     "This ",
     crate::computer!(),
-    "'s account file is from an earlier Apassy. Forget this ",
+    "'s account file is from an earlier Apassy. Remove this ",
     crate::computer!(),
     ", then add it again from another device."
 );
@@ -285,7 +280,7 @@ pub(crate) const FORGET_REMOVED_LEAD: &str = concat!(
 pub(crate) const FORGET_LEAD: &str = concat!(
     "This ",
     crate::computer!(),
-    " leaves your Connect account, and its Connect key is deleted. To come back, add it from another device."
+    " leaves your Apassy Connect account, and its key is deleted. To come back, add it from another device."
 );
 pub(crate) const JOIN_ACCOUNT_TITLE: &str =
     concat!("Add This ", crate::computer_cap!(), " to an Account");
@@ -329,7 +324,9 @@ pub(crate) const TEXTS: &[&str] = &[
     MANAGE_BILLING,
     PENDING_PAYMENT,
     LOCKED,
-    ADD_DEVICE,
+    DEVICES_ROW,
+    OPEN_DEVICES,
+    OPEN_DEVICES_SPOKEN,
     JOIN_GROUP,
     JOIN_GROUP_NOTE,
     INVITE,
@@ -376,14 +373,10 @@ pub(crate) const TEXTS: &[&str] = &[
     OPEN_AGAIN,
     WAIT_STOPPED,
     CHECK_AGAIN,
-    ADD_TITLE,
-    ADD_LEAD,
     ADD_WAITING,
-    WORDS_TAIL,
     REVOKE_LEAD,
     FORGET_TITLE,
     FORGET_LEAD,
-    NOT_VERIFIED,
     LIST_NOT_VERIFIED,
     LIST_NEARLY_FULL,
     REMOVED,
@@ -938,7 +931,10 @@ pub(crate) enum Action {
     SignIn,
     ChoosePlan,
     ManageBilling,
+    /// The code of "Add a Device…" for a Mac, from the guide of Settings › Devices.
     AddDevice,
+    /// "Open" of the Devices row: Settings › Devices.
+    OpenDevices,
     /// Revoke… or Forget… of the device with this index.
     Revoke(usize),
     /// "Forget This Mac…" of a Mac that Connect removed from its account.
@@ -1233,15 +1229,25 @@ fn account_section(
         if let Some((line, tone)) = plan_note(plan) {
             g.tone_icon_row(line, tone);
         }
+        // The devices of the account are in the one list of Settings › Devices.
+        let count = account.devices.len();
+        let devices = if count == 1 {
+            "1 device".to_owned()
+        } else {
+            format!("{count} devices")
+        };
+        g.line(DEVICES_ROW, Some(rows::value(devices)), |ui| {
+            if named_button(ui, OPEN_DEVICES, OPEN_DEVICES_SPOKEN, Style::Bordered).clicked() {
+                *action = Some(Action::OpenDevices);
+            }
+        });
     });
     if view.locked {
         rows::footnote(ui, LOCKED);
     }
-    // A family or team comes before the devices (frame 9).
     if let Some(group) = group.filter(|group| group.manages()) {
         group_section(ui, view, account, group, action);
     }
-    devices_group(ui, view, account, action);
 }
 
 /// One item of the ⋯ menu of the Account row.
@@ -1326,30 +1332,6 @@ fn named_button(ui: &mut Ui, label: &str, spoken: &str, style: Style) -> egui::R
     button
 }
 
-/// The small tile of a device: a gray rounded square with its glyph.
-fn device_glyph(ui: &mut Ui, platform: &str) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    let painter = ui.painter();
-    painter.rect_filled(rect, 7, kit::palette().fill_hover);
-    let inner = Rect::from_center_size(rect.center(), Vec2::splat(17.0));
-    match platform {
-        "iphone" => {
-            let body = Rect::from_center_size(inner.center(), Vec2::new(9.0, 15.0));
-            painter.rect_stroke(
-                body,
-                2.5,
-                Stroke::new(1.4, kit::palette().label),
-                egui::StrokeKind::Middle,
-            );
-        }
-        "linux" => kit::paint_icon(painter, inner, Icon::Terminal, kit::palette().label),
-        _ => kit::paint_icon(painter, inner, Icon::Laptop, kit::palette().label),
-    }
-}
-
 /// A row with a glyph, a title with an optional cap, a subline, and controls on the
 /// right (the first is the rightmost). An empty subline draws the row on one line.
 /// `detail` is the hover text of the title and its description for VoiceOver.
@@ -1402,76 +1384,6 @@ fn entity_row(
                     controls(ui);
                 },
             );
-    });
-}
-
-fn devices_group(ui: &mut Ui, view: &ConnectView, account: &Account, action: &mut Option<Action>) {
-    // The title says no count: the list shows them.
-    rows::group_label(ui, "Devices");
-    if account.list_nearly_full && account.list_verified {
-        rows::footnote(ui, LIST_NEARLY_FULL);
-    }
-    rows::group_box(ui, |g| {
-        for (index, device) in account.devices.iter().enumerate() {
-            let detail = device_detail(device);
-            let key =
-                (!device.fingerprint.is_empty()).then(|| format!("Key {}", device.fingerprint));
-            let caps: &[(&str, Tone)] = if device.this {
-                &[(THIS_DEVICE, Tone::Neutral)]
-            } else if !device.verified {
-                &[(NOT_VERIFIED, Tone::Warning)]
-            } else {
-                &[]
-            };
-            entity_row(
-                g,
-                |ui| device_glyph(ui, &device.platform),
-                &device.name,
-                caps,
-                "",
-                Some(detail.as_str()),
-                |ui| {
-                    // This Mac shows its own key, which the Revoke owner check of another
-                    // device names; "Forget This Mac…" is in the menu of the Account row.
-                    // A device that this Mac did not verify is no device of the account
-                    // for it: it has nothing to revoke, and its key stands in for the time.
-                    if device.this || !device.verified {
-                        if let Some(key) = &key {
-                            ui.label(rows::value(key.as_str()).size(12.0));
-                        }
-                        return;
-                    }
-                    let spoken = format!("Revoke {}", device.name);
-                    let button = ui
-                        .add_enabled_ui(!view.locked, |ui| {
-                            named_button(ui, "Revoke…", &spoken, Style::Bordered)
-                        })
-                        .inner;
-                    if button.clicked() {
-                        *action = Some(Action::Revoke(index));
-                    }
-                    if let Some(at) = device.last_seen_at {
-                        ui.label(
-                            rows::value(super::devices::last_contact(at, view.now)).size(12.0),
-                        );
-                    }
-                },
-            );
-        }
-    });
-    if !account.list_verified {
-        // An error of the device list: one red line with its icon under the group that
-        // failed (the rule of every view of the mockup).
-        ui.add_space(6.0);
-        kit::tone_note_icon(ui, LIST_NOT_VERIFIED, Tone::Critical, Font::Callout);
-    }
-    ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.add_enabled_ui(!view.locked, |ui| {
-            if kit::button(ui, ADD_DEVICE, Style::Bordered).clicked() {
-                *action = Some(Action::AddDevice);
-            }
-        });
     });
 }
 
@@ -1599,8 +1511,13 @@ pub(crate) enum Sheet {
         platform: String,
         words: String,
     },
-    /// After a confirmed device.
-    DeviceAdded { name: String },
+    /// After a confirmed device: the end of the guide of Settings › Devices. `platform`
+    /// as the join named it; `offer_sync`: a Mac whose open vault does not sync yet.
+    DeviceAdded {
+        name: String,
+        platform: String,
+        offer_sync: bool,
+    },
     /// Frame 7c and 7d.
     Revoke {
         index: usize,
@@ -1663,8 +1580,11 @@ pub(crate) enum SheetChoice {
     Done,
     OpenAgain,
     CheckAgain,
-    /// Ask Connect again after a failed step: the prices of the picker.
+    /// Ask Connect again after a failed step: the prices of the picker, a new code of
+    /// "Add a Device…".
     TryAgain,
+    /// "Turn On Sync" at the end of a Mac: Vault › Sync through Apassy Connect.
+    TurnOnSync,
     Copy(String),
 }
 
@@ -2304,46 +2224,38 @@ fn sheet_body(
             choice
         }
         Sheet::Active { title, line } => done_sheet(ui, title, &line.lines().collect::<Vec<_>>()),
+        // The steps of the guide of Settings › Devices for a Mac on Apassy Connect: the
+        // code to paste, the six words, and the end.
         Sheet::AddDevice { code, expires_at } => {
-            let mut choice = None;
-            kit::sheet_title(ui, ADD_TITLE, Some(ADD_LEAD));
-            ui.vertical_centered(|ui| qr(ui, code.as_str()));
-            ui.add_space(8.0);
-            rows::group_box(ui, |g| {
-                let shown = format!("{}…", &code[..code.len().min(26)]);
-                g.line(
-                    "Code",
-                    Some(kit::text(shown, Font::Mono).color(kit::palette().label)),
-                    |ui| {
-                        if kit::small_button(ui, "Copy", Style::Bordered).clicked() {
-                            choice = Some(SheetChoice::Copy(code.as_str().to_owned()));
-                        }
-                    },
-                );
-                let left = expires_at.saturating_sub(now);
-                g.labeled(
-                    "Expires In",
-                    rows::value(format!("{}:{:02}", left / 60, left % 60)),
-                );
-            });
-            ui.add_space(8.0);
-            ui.vertical_centered(|ui| {
-                ui.horizontal(|ui| {
-                    kit::spinner(ui, 12.0);
-                    ui.label(rows::value(ADD_WAITING));
-                });
-            });
-            ui.add_space(8.0);
-            kit::sheet_buttons(
+            let step = super::devices::CodeStep {
+                kind: super::devices::AddKind::Mac,
+                account: true,
+                shown: Some(format!("{}…", &code[..code.len().min(26)])),
+                seconds_left: Some(expires_at.saturating_sub(now)),
+            };
+            let waiting = !step.expired();
+            let choice = super::devices::code_step(
                 ui,
-                |_| {},
+                &step,
+                |ui| qr(ui, code.as_str()),
                 |ui| {
-                    if kit::alert_cancel(ui).clicked() {
-                        choice = Some(SheetChoice::Cancel);
+                    if waiting {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            kit::spinner(ui, 12.0);
+                            ui.label(rows::value(ADD_WAITING));
+                        });
                     }
                 },
             );
-            choice
+            match choice {
+                Some(super::devices::StepChoice::Copy) => {
+                    Some(SheetChoice::Copy(code.as_str().to_owned()))
+                }
+                Some(super::devices::StepChoice::NewLink) => Some(SheetChoice::TryAgain),
+                Some(super::devices::StepChoice::Cancel) => Some(SheetChoice::Cancel),
+                _ => None,
+            }
         }
         Sheet::Words {
             device_name,
@@ -2351,56 +2263,50 @@ fn sheet_body(
             words,
             ..
         } => {
-            kit::sheet_title(
-                ui,
-                &format!("\"{device_name}\" Asks to Join"),
-                Some(WORDS_TAIL),
-            );
-            big_words(ui, words);
-            let kind = Device {
-                id: String::new(),
-                name: String::new(),
-                platform: platform.clone(),
-                created_at: 0,
-                last_seen_at: None,
-                this: false,
-                verified: false,
-                fingerprint: String::new(),
+            let kind = match platform.as_str() {
+                "iphone" => super::devices::Kind::Iphone,
+                "linux" => super::devices::Kind::LinuxNode,
+                _ => super::devices::Kind::Mac,
+            };
+            match super::devices::words_step(ui, device_name, kind, words, !busy, |_| {}) {
+                Some(super::devices::StepChoice::Confirm) => Some(SheetChoice::Go),
+                Some(super::devices::StepChoice::Refuse) => Some(SheetChoice::Refuse),
+                _ => None,
             }
-            .kind();
-            rows::group_box(ui, |g| g.labeled("Kind", rows::value(kind)));
-            ui.add_space(8.0);
-            ui.add_enabled_ui(!busy, |ui| {
-                pair(
-                    ui,
-                    |ui| {
-                        kit::button(ui, "Refuse", Style::DestructiveBordered)
-                            .clicked()
-                            .then_some(SheetChoice::Refuse)
-                    },
-                    |ui| {
-                        kit::button(ui, "Confirm…", Style::Prominent)
-                            .clicked()
-                            .then_some(SheetChoice::Go)
-                    },
-                )
-            })
-            .inner
         }
-        Sheet::DeviceAdded { name } => done_sheet(ui, &format!("{name} Added"), &[]),
-        Sheet::ForgetRemoved => destructive(ui, FORGET_TITLE, FORGET_REMOVED_LEAD, None, "Forget"),
+        Sheet::DeviceAdded {
+            name,
+            platform,
+            offer_sync,
+        } => {
+            let kind = match platform.as_str() {
+                "iphone" => super::devices::Kind::Iphone,
+                "linux" => super::devices::Kind::LinuxNode,
+                _ => super::devices::Kind::Mac,
+            };
+            let facts = super::devices::AddedFacts {
+                offer_sync: *offer_sync,
+                ..Default::default()
+            };
+            match super::devices::added_step(ui, name, kind, &facts, |_| {}) {
+                Some(super::devices::StepChoice::TurnOnSync) => Some(SheetChoice::TurnOnSync),
+                Some(super::devices::StepChoice::Done) => Some(SheetChoice::Done),
+                _ => None,
+            }
+        }
+        Sheet::ForgetRemoved => destructive(ui, FORGET_TITLE, FORGET_REMOVED_LEAD, None, "Remove"),
         Sheet::Revoke {
             name, this, detail, ..
         } => {
             if *this {
-                destructive(ui, FORGET_TITLE, FORGET_LEAD, None, "Forget…")
+                destructive(ui, FORGET_TITLE, FORGET_LEAD, None, "Remove…")
             } else {
                 destructive(
                     ui,
-                    &format!("Revoke {name}?"),
+                    &format!("Remove {name}?"),
                     REVOKE_LEAD,
                     Some(detail.as_str()),
-                    "Revoke…",
+                    "Remove…",
                 )
             }
         }

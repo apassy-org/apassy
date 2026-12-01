@@ -2029,8 +2029,9 @@ pub(super) fn settings_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
         },
     );
     let ctx = ui.ctx().clone();
+    // The devices of the account sync the store: the one list of Settings › Devices.
     if open_connect {
-        super::open_settings(app, super::settings_view::SettingsSection::Connect);
+        super::open_settings(app, super::settings_view::SettingsSection::Devices);
     }
     if let Some(id) = sync_again {
         app.relay_sync_again(&id, Some(&ctx));
@@ -2097,6 +2098,21 @@ impl DesktopApp {
         self.sync_forget_secrets(ctx);
         self.relay_prepare_sheet(&sheet);
         self.ui.sheet = Some(Sheet::Vault(VaultSheet::Sync(sheet)));
+    }
+
+    /// "Turn On Sync" at the end of "Add a Device…" for a Mac: the setup sheet of the open
+    /// vault on its "Apassy Connect" choice while this Mac can sync through it, else
+    /// Settings › Vault, where the owner picks the way.
+    pub(crate) fn sync_turn_on_for_new_mac(&mut self, ctx: Option<&egui::Context>) {
+        let Some(id) = self.vault_list.current.clone() else {
+            return;
+        };
+        if self.connect_sync_available() {
+            self.sync_open_sheet(SyncSheet::RelaySetup { id }, ctx);
+            self.sync.relay.mode = relay::SetupMode::Connect;
+        } else {
+            super::open_settings(self, super::settings_view::SettingsSection::Vault);
+        }
     }
 }
 

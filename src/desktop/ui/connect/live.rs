@@ -874,6 +874,66 @@ pub(crate) fn view(app: &DesktopApp) -> ConnectView {
     }
 }
 
+/// The devices of the open Apassy Connect account, for the one list of Settings ›
+/// Devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AccountDevices {
+    pub(crate) devices: Vec<Device>,
+    /// The device list that Connect sent verified on this device.
+    pub(crate) verified: bool,
+    /// The list has few versions left for a new device.
+    pub(crate) nearly_full: bool,
+}
+
+/// The devices of the account while it is open here and Connect answered, or `None`:
+/// this Mac is not on Apassy Connect now.
+pub(crate) fn account_devices(app: &DesktopApp) -> Option<AccountDevices> {
+    let live = &app.ui.connect.live;
+    if !matches!(live.session.state(), SessionState::Open) {
+        return None;
+    }
+    let file = live.file()?;
+    let snapshot = live.snapshot.as_ref()?;
+    let account = account_of(snapshot, &file.device_id);
+    Some(AccountDevices {
+        devices: account.devices,
+        verified: account.list_verified,
+        nearly_full: account.list_nearly_full,
+    })
+}
+
+/// "Remove Device…" of a device of the account (Settings › Devices, and "Remove This
+/// Mac…" here): the owner check names the device and its key; the removal follows it.
+pub(crate) fn remove_device(app: &mut DesktopApp, ctx: &egui::Context, device_id: &str) {
+    let view = view(app);
+    let Shown::Account(account) = view.shown else {
+        app.set_err("Apassy Connect is not open on this device. Nothing was removed.");
+        return;
+    };
+    let Some(device) = account
+        .devices
+        .iter()
+        .find(|device| device.id == device_id)
+        .cloned()
+    else {
+        return;
+    };
+    app.ui.connect.live.error = None;
+    app.ui.connect.live.guarded = Some(Guarded::Revoke {
+        device_id: device.id.clone(),
+    });
+    app.ask_owner(
+        OwnerRequest::RevokeConnectDevice {
+            account_id: account.account_id,
+            device_id: device.id,
+            device_name: device.name,
+            fingerprint: device.fingerprint,
+            this_device: device.this,
+        },
+        Some(ctx),
+    );
+}
+
 /// An account file that is there and cannot be read now: the section asks to try again
 /// (no step decides on it; "Forget" is only for a file that this version cannot take).
 fn unreadable_file(live: &Live) -> Option<String> {
@@ -1620,7 +1680,20 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, outcome: Outcome) {
         Outcome::Confirmed(Ok(name)) => {
             live.link = slot();
             live.pending.clear();
-            app.ui.connect.sheet = Some(Sheet::DeviceAdded { name });
+            let platform = match &app.ui.connect.sheet {
+                Some(Sheet::Words { platform, .. }) => platform.clone(),
+                _ => String::new(),
+            };
+            // A Mac whose open vault does not sync yet: "Also keep your vault there?".
+            let offer_sync = platform == "mac"
+                && app
+                    .current_vault()
+                    .is_some_and(|entry| entry.sync.is_none());
+            app.ui.connect.sheet = Some(Sheet::DeviceAdded {
+                name,
+                platform,
+                offer_sync,
+            });
             refresh(app, ctx);
         }
         Outcome::Refused(Ok(())) => {
@@ -1635,7 +1708,7 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, outcome: Outcome) {
             app.set_ok(LEFT);
         }
         Outcome::Revoked(Ok(None)) => {
-            app.set_ok("The device is revoked.");
+            app.set_ok("The device is removed.");
             refresh(app, ctx);
         }
         Outcome::Deleted(Ok(forgotten)) => {
@@ -1727,6 +1800,19 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, outcome: Outcome) {
             }
             let _ = error;
         }
+        // A removal also starts from Settings › Devices: its failure shows there too.
+        Outcome::Revoked(Err(error)) => {
+            live.session.note(&error);
+            if matches!(live.session.state(), SessionState::Removed(_)) && live.file().is_some() {
+                live.snapshot = None;
+                live.waiting = None;
+                app.ui.connect.sheet = None;
+                return;
+            }
+            let text = message(&error);
+            live.error = Some(text.clone());
+            app.set_err(format!("Nothing was removed. {text}"));
+        }
         Outcome::Failed(error)
         | Outcome::Created(Err(error))
         | Outcome::Refreshed(Err(error))
@@ -1737,7 +1823,6 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, outcome: Outcome) {
         | Outcome::Pending(Err(error))
         | Outcome::Confirmed(Err(error))
         | Outcome::Refused(Err(error))
-        | Outcome::Revoked(Err(error))
         | Outcome::NewRecovery(Err(error))
         | Outcome::RecoverySeen(Err(error))
         | Outcome::RecoveryChangeSeen(Err(error))
@@ -2117,6 +2202,10 @@ pub(crate) fn act(app: &mut DesktopApp, ctx: &egui::Context, action: Action) {
                 }))
             });
         }
+        Action::OpenDevices => super::super::settings_view::open(
+            app,
+            super::super::settings_view::SettingsSection::Devices,
+        ),
         Action::Revoke(index) => {
             if let Some(device) = account
                 .as_ref()
@@ -2450,9 +2539,16 @@ pub(crate) fn choose(app: &mut DesktopApp, ctx: &egui::Context, choice: SheetCho
             app.ui.connect.live.waiting = None;
             refresh(app, ctx);
         }
+        // "New Code" of a code that expired.
+        (Sheet::AddDevice { .. }, SheetChoice::TryAgain) => {
+            app.ui.connect.live.link = slot();
+            app.ui.connect.live.pending.clear();
+            act(app, ctx, Action::AddDevice);
+        }
         (Sheet::AddDevice { .. }, _) => {
             app.ui.connect.live.link = slot();
             app.ui.connect.live.pending.clear();
+            app.ui.devices.adding = None;
         }
         (
             Sheet::Words {
@@ -2505,31 +2601,12 @@ pub(crate) fn choose(app: &mut DesktopApp, ctx: &egui::Context, choice: SheetCho
             app.ui.connect.live.link = slot();
             app.ui.connect.live.pending.clear();
         }
-        (
-            Sheet::Revoke {
-                index, name, this, ..
-            },
-            SheetChoice::Go,
-        ) => {
-            let Some((account, device)) = account.and_then(|account| {
-                let device = account.devices.get(index).cloned()?;
-                Some((account, device))
-            }) else {
+        (Sheet::Revoke { index, .. }, SheetChoice::Go) => {
+            let Some(device) = account.and_then(|account| account.devices.get(index).cloned())
+            else {
                 return;
             };
-            app.ui.connect.live.guarded = Some(Guarded::Revoke {
-                device_id: device.id.clone(),
-            });
-            app.ask_owner(
-                OwnerRequest::RevokeConnectDevice {
-                    account_id: account.account_id,
-                    device_id: device.id,
-                    device_name: name,
-                    fingerprint: device.fingerprint,
-                    this_device: this,
-                },
-                Some(ctx),
-            );
+            remove_device(app, ctx, &device.id);
         }
         (Sheet::JoinAccount { code }, SheetChoice::Go) => {
             let (Some(store), Some(path)) =
@@ -2678,7 +2755,14 @@ pub(crate) fn choose(app: &mut DesktopApp, ctx: &egui::Context, choice: SheetCho
                 Outcome::Forgot(forget_this_device(store.as_ref(), &path))
             });
         }
-        (Sheet::DeviceAdded { .. } | Sheet::Joined | Sheet::JoinSent { .. }, _) => {
+        (Sheet::DeviceAdded { .. }, choice) => {
+            app.ui.devices.adding = None;
+            refresh(app, ctx);
+            if choice == SheetChoice::TurnOnSync {
+                app.sync_turn_on_for_new_mac(Some(ctx));
+            }
+        }
+        (Sheet::Joined | Sheet::JoinSent { .. }, _) => {
             refresh(app, ctx);
         }
         // Cancel, Done, OK, and Close of every other sheet: it closes.

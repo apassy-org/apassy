@@ -50,8 +50,8 @@ const FRAMES: &[(&str, &str)] = &[
     ("6h", "Frame 6h: Family, Member"),
     ("7a", "Frame 7a: Add a Device"),
     ("7b", "Frame 7b: Safety Words"),
-    ("7c", "Frame 7c: Revoke"),
-    ("7d", "Frame 7d: Forget This Mac"),
+    ("7c", "Frame 7c: Remove"),
+    ("7d", "Frame 7d: Remove This Mac"),
     ("8a", "Frame 8a: Join, the Code"),
     ("8b", "Frame 8b: Join, Waiting"),
     ("8c", "Frame 8c: Join, Added"),
@@ -458,8 +458,8 @@ fn frame(code: &str) -> (Shown, Option<Sheet>) {
             personal(),
             Some(Sheet::Words {
                 join_id: 4,
-                device_name: "Alex's iPhone".to_owned(),
-                platform: "iphone".to_owned(),
+                device_name: "MacBook Pro".to_owned(),
+                platform: "mac".to_owned(),
                 words: words.to_owned(),
             }),
         ),
@@ -670,7 +670,9 @@ fn frame(code: &str) -> (Shown, Option<Sheet>) {
         "T8" => (
             personal(),
             Some(Sheet::DeviceAdded {
-                name: "Alex's iPhone".to_owned(),
+                name: "MacBook Pro".to_owned(),
+                platform: "mac".to_owned(),
+                offer_sync: true,
             }),
         ),
         // "3", and any other code.
@@ -742,6 +744,13 @@ pub(crate) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
         Some(Action::SignIn) => Some("6a"),
         Some(Action::ChoosePlan) => Some("4a"),
         Some(Action::AddDevice) => Some("7a"),
+        Some(Action::OpenDevices) => {
+            super::super::settings_view::open(
+                app,
+                super::super::settings_view::SettingsSection::Devices,
+            );
+            None
+        }
         Some(Action::Revoke(index)) => Some(if index == 0 { "7d" } else { "7c" }),
         Some(Action::Invite) => Some("9a"),
         Some(Action::RemoveMember(_)) => Some("9c"),

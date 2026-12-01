@@ -952,8 +952,8 @@ impl OwnerAction {
             Self::SetTailnetRoute { on: true } => {
                 concat!("Reach this ", crate::computer!(), " on your tailnet")
             }
-            Self::SetTailnetRoute { on: false } => "Stop the tailnet route",
-            Self::RevokeNodeDevice { .. } => "Revoke a device",
+            Self::SetTailnetRoute { on: false } => "Turn off the direct connection",
+            Self::RevokeNodeDevice { .. } => "Remove a device",
             Self::RememberAnswer { .. } => "Allow without asking",
             _ => "Confirm with Touch ID",
         }
@@ -1336,13 +1336,12 @@ impl OwnerAction {
             )
             .to_owned(),
             Self::SetTailnetRoute { on: false } => concat!(
-                "stop the tailnet route of this ",
-                crate::computer!(),
-                "; approvals go through Apassy relay"
+                "turn off the direct connection (Tailscale) of this ",
+                crate::computer!()
             )
             .to_owned(),
             Self::RevokeNodeDevice { device_name, .. } => format!(
-                "revoke the device \"{}\"; it can no longer see or answer questions",
+                "remove the device \"{}\"; it can no longer see or answer requests",
                 short_device_name(device_name)
             ),
             Self::AllowConnect {
