@@ -1803,6 +1803,7 @@ impl HelperChild {
         }
     }
 
+    #[cfg(all(feature = "vault", feature = "desktop"))]
     pub(crate) fn stdin_mut(&mut self) -> Option<&mut ChildStdin> {
         match self {
             #[cfg(target_os = "macos")]

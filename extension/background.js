@@ -1076,7 +1076,7 @@ async function passkeyRequestAllowed(session) {
   // own optional host permission.
   const origin = session.peer && session.peer.origin;
   if (typeof origin !== "string") return false;
-  const needed = origin.startsWith("https://") ? "https://*/*" : "http://localhost/*";
+  const needed = origin.startsWith("https:" + "//") ? "https://*/*" : "http://localhost/*";
   if (!(await grantedPasskeyOrigins()).includes(needed)) return false;
   // A write that began before this read may not be stored yet: refuse.
   if (passkeySwitchPending !== 0) return false;

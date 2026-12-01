@@ -346,6 +346,23 @@ impl Process {
         if self.status.is_some() {
             return Ok(());
         }
+        // A child stopped after `PT_TRACE_ME` does not finish a queued `SIGKILL`
+        // until its tracer lets it run. Kill that trace stop through ptrace instead;
+        // otherwise `waitpid` reports the stop and a drop would wait forever.
+        if bsd_info(self.pid).is_ok_and(|info| {
+            info.pbi_status == libc::SSTOP && info.pbi_flags & PROC_FLAG_TRACED != 0
+        }) {
+            // SAFETY: this process is the tracee's parent and tracer, `self.pid` is an
+            // unreaped child, and `PT_KILL` ignores the address and data arguments.
+            if unsafe { libc::ptrace(libc::PT_KILL, self.pid, std::ptr::null_mut(), 0) } == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(err);
+        }
         match self.signal(libc::SIGKILL) {
             Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(()),
             other => other,
