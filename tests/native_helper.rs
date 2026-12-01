@@ -1067,6 +1067,8 @@ fn swift_and_rust_previews_match() {
         NotificationEvent::ApprovalWaiting,
         NotificationEvent::RequestBlocked,
         NotificationEvent::Suggestion,
+        NotificationEvent::ApprovalReminder,
+        NotificationEvent::VaultLocked,
     ] {
         for agent in ["Codex", "Claude Code", "n1-check", "a \"quoted\" name"] {
             let request = serde_json::json!({
@@ -1096,6 +1098,21 @@ fn swift_and_rust_previews_match() {
             assert_eq!(responses[0]["title"], rust.title(), "{reason:?} {vault}");
             assert_eq!(responses[0]["body"], rust.body(), "{reason:?} {vault}");
         }
+    }
+    // "N questions expired" (ALERT-01): the count only.
+    for count in [1u32, 2, 999] {
+        let request = serde_json::json!({
+            "cmd": "preview",
+            "event": NotificationEvent::QuestionsExpired.as_wire(),
+            "agent": "Apassy",
+            "count": count,
+        });
+        let responses = raw_exchange(real_notifier(), &format!("{request}\n"));
+        let rust =
+            Notification::questions_expired("questions-expired", count).expect("notification");
+        assert_eq!(responses[0]["ok"], true, "{responses:?}");
+        assert_eq!(responses[0]["title"], rust.title(), "{count}");
+        assert_eq!(responses[0]["body"], rust.body(), "{count}");
     }
 }
 
@@ -1162,6 +1179,14 @@ fn the_notifier_takes_no_free_text() {
         serde_json::json!({"cmd": "notify", "id": "sync-5", "event": "sync_stuck", "agent": "Personal", "reason": "rm -rf canary"}),
         serde_json::json!({"cmd": "notify", "id": "sync-5", "event": "sync_stuck", "agent": "Personal", "reason": 3}),
         serde_json::json!({"cmd": "preview", "event": "sync_stuck", "agent": "Personal", "reason": "error", "body": "x"}),
+        // A count only with questions_expired, and only a whole number from 1 to 999.
+        serde_json::json!({"cmd": "notify", "id": "run-5", "event": "approval_waiting", "agent": "Codex", "count": 3}),
+        serde_json::json!({"cmd": "notify", "id": "questions-expired", "event": "questions_expired", "agent": "Apassy"}),
+        serde_json::json!({"cmd": "notify", "id": "questions-expired", "event": "questions_expired", "agent": "Apassy", "count": 0}),
+        serde_json::json!({"cmd": "notify", "id": "questions-expired", "event": "questions_expired", "agent": "Apassy", "count": 1000}),
+        serde_json::json!({"cmd": "notify", "id": "questions-expired", "event": "questions_expired", "agent": "Apassy", "count": 2.5}),
+        serde_json::json!({"cmd": "notify", "id": "questions-expired", "event": "questions_expired", "agent": "Apassy", "count": "3"}),
+        serde_json::json!({"cmd": "notify", "id": "questions-expired", "event": "questions_expired", "agent": "Apassy", "count": true}),
     ];
     let input: String = bad.iter().map(|request| format!("{request}\n")).collect();
     let responses = raw_exchange(real_notifier(), &input);

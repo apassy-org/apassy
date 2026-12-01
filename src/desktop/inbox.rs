@@ -57,6 +57,9 @@ pub enum EventKey {
     Correction(u64),
     /// An entry of the activity log.
     Activity(u64),
+    /// A question of another computer of the account, by the key of its `qid`
+    /// (`crate::desktop::question_alerts::remote_key`).
+    Remote(u64),
 }
 
 impl EventKey {
@@ -68,6 +71,7 @@ impl EventKey {
             Self::Request(id) => format!("request-{id}"),
             Self::Correction(id) => format!("correction-{id}"),
             Self::Activity(id) => format!("activity-{id}"),
+            Self::Remote(id) => format!("remote-{id}"),
         }
     }
 }

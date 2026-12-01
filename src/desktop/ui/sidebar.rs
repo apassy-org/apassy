@@ -507,11 +507,28 @@ fn shared_section(app: &mut DesktopApp, ui: &mut egui::Ui, rail: bool) {
 }
 
 /// What blocks an agent: the waiting questions, the open credential requests, and the
-/// connect requests of remote agents.
+/// connect requests of remote agents. While nothing waits, an orange count of the
+/// questions that expired with no answer since the owner last looked at Decisions
+/// (ALERT-01).
 fn decisions_badge(app: &DesktopApp, pending: &Pending) -> Badge {
     #[cfg(feature = "vault")]
     let count = super::decisions::badge_count(app, pending)
         + super::bouncer_load::pending_connects(app).len();
+    #[cfg(feature = "vault")]
+    if count == 0 {
+        let missed = super::decisions::missed_count(app);
+        if missed > 0 {
+            return Badge {
+                count: missed,
+                tone: Tone::Warning,
+                what: if missed == 1 {
+                    "question expired"
+                } else {
+                    "questions expired"
+                },
+            };
+        }
+    }
     #[cfg(not(feature = "vault"))]
     let count = {
         let _ = pending;

@@ -47,6 +47,9 @@ pub mod owner_check;
 pub(crate) mod owner_cli;
 #[cfg(feature = "vault")]
 mod owner_frequency;
+/// When a question notifies, reminds, and counts as missed (ALERT-01).
+#[cfg(feature = "vault")]
+pub mod question_alerts;
 /// Shared with the headless owner service: [`crate::owner::owner_store`].
 #[cfg(feature = "vault")]
 pub use crate::owner::owner_store;

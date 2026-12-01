@@ -2944,12 +2944,16 @@ impl DesktopApp {
         }
         if let (Some(approvals), Some(helper)) = (self.approvals(), helper) {
             let repaint = ctx.clone();
-            self.owner.notifications = Some(NotificationCenter::start(
+            let center = NotificationCenter::start(
                 approvals,
                 self.owner_ui.session.shared_vault(),
                 helper,
                 move || repaint.request_repaint(),
-            ));
+            );
+            if let BrokerState::Running(handle) = &self.broker {
+                center.set_question_wait(handle.approval_timeout());
+            }
+            self.owner.notifications = Some(center);
         }
         if let Some(approvals) = self.approvals() {
             let worker = crate::questions::QuestionsWorker::start(
@@ -2962,6 +2966,16 @@ impl DesktopApp {
             worker.set_on_change(move || repaint.request_repaint());
             if let Some(center) = &self.owner.notifications {
                 center.set_question_hook(worker.waker());
+                // ALERT-01: the questions of the other computers notify here too.
+                let remote = worker.remote_source();
+                center.set_remote_source(move || {
+                    remote().map(|questions| {
+                        questions
+                            .iter()
+                            .map(crate::desktop::question_alerts::open_remote)
+                            .collect()
+                    })
+                });
             }
             self.owner.questions = Some(worker);
         }

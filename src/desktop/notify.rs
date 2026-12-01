@@ -10,6 +10,13 @@
 //!   (`Contents/Helpers/ApassyNotify.app`, see `apassy::native`). A call can block up
 //!   to 40 s, so the sender never delays the watcher.
 //!
+//! The bookkeeping of [`QuestionAlerts`] (ALERT-01) decides when a question notifies:
+//! each question of this computer and of the other computers of the account
+//! ([`NotificationCenter::set_remote_source`]) once, one reminder about a minute before
+//! its end, one "N questions expired" at most every 10 minutes with a count that the
+//! sidebar shows until the owner opens Decisions ([`NotificationCenter::missed`]), and
+//! "Apassy is locked" when an agent asked while the vault was locked (FLOW-07).
+//!
 //! A preview has the agent name and the event type only. [`Notification::new`] takes
 //! no other text (N2). The notice of a vault that does not sync
 //! ([`NotificationCenter::sync_notifier`], docs/operations/sync.md section 7) has the
@@ -20,7 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
@@ -29,6 +36,7 @@ use std::time::Duration;
 use crate::broker::SharedVault;
 use crate::broker::approvals::ApprovalQueue;
 use crate::desktop::inbox::{EventKey, needs_notification};
+use crate::desktop::question_alerts::{Alert, OpenQuestion, QuestionAlerts};
 use crate::native::{
     HelperErrorCode, MAX_AGENT_NAME_CHARS, NativeError, NativeHelper, Notification,
     NotificationAuthorization, NotificationEvent, NotificationSetting, NotificationStatus,
@@ -39,6 +47,10 @@ use crate::native::{
 pub const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 /// How many new activity entries the watcher reads in one pass.
 const ACTIVITY_WINDOW: usize = 50;
+/// The notification ID of "N questions expired" without a route.
+const EXPIRED_ID: &str = "questions-expired";
+/// The notification ID of "Apassy is locked" without a route.
+const LOCKED_ID: &str = "vault-locked";
 /// System Settings > Notifications, at the entry of the notifier bundle ("Apassy").
 pub const NOTIFICATION_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=com.wydrox.apassy.notify";
 
@@ -222,6 +234,10 @@ pub enum NotificationDestination {
     },
     /// Unknown, settled, locked, or another vault: show the list, select nothing.
     Requests,
+    /// "N questions expired": Decisions, with nothing chosen.
+    Missed,
+    /// "Apassy is locked": the app comes to the front at its lock screen; nothing else.
+    Unlock,
 }
 
 #[derive(Default)]
@@ -304,6 +320,10 @@ enum Job {
         vault: String,
         reason: SyncStuckReason,
     },
+    /// "N questions expired". It is not an inbox event: no delivery is kept.
+    Expired(u32),
+    /// "Apassy is locked": an agent asked while the vault was locked.
+    Locked,
     Remove(Vec<String>),
     PollActivations,
     Reconcile,
@@ -325,7 +345,22 @@ struct Shared {
     /// Also called when a run starts to wait: the questions waiter posts it through the
     /// relay ([`NotificationCenter::set_question_hook`]).
     question_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// When questions notify, remind, and count as missed (ALERT-01).
+    alerts: Mutex<QuestionAlerts>,
+    /// The questions of the other computers ([`NotificationCenter::set_remote_source`]).
+    remote_source: Mutex<Option<RemoteSource>>,
+    /// How long a question of this computer waits, in seconds: the approval timeout of
+    /// the broker ([`NotificationCenter::set_question_wait`]).
+    question_wait: AtomicU64,
+    /// The routes of "N questions expired" and "Apassy is locked". Each is one route for
+    /// the life of the center, so a new notification replaces the last one.
+    expired_route: Option<String>,
+    locked_route: Option<String>,
 }
+
+/// Lists the open questions of the other computers of the account, or `None` when this
+/// computer cannot list them now (the vault is locked, or the questions are off).
+type RemoteSource = Box<dyn Fn() -> Option<Vec<OpenQuestion>> + Send + Sync>;
 
 impl Shared {
     fn update(&self, change: impl FnOnce(&mut CenterView)) {
@@ -336,6 +371,21 @@ impl Shared {
     fn wake(&self) {
         *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.woken.notify_all();
+    }
+
+    /// The open questions of the other computers, or `None` without a source or a list.
+    /// Never call it with the vault mutex held: the source takes the lock of the
+    /// questions waiter.
+    fn remote_questions(&self) -> Option<Vec<OpenQuestion>> {
+        self.remote_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|source| source())
+    }
+
+    fn alerts(&self) -> std::sync::MutexGuard<'_, QuestionAlerts> {
+        self.alerts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Wait for a wake-up or the poll interval. Returns false after `stop`.
@@ -377,6 +427,14 @@ impl NotificationCenter {
         helper: NativeHelper,
         on_change: impl Fn() + Send + Sync + 'static,
     ) -> Self {
+        let mut routing = RoutingState::default();
+        let mut fixed_route = |destination: NotificationDestination| {
+            let route = random_token()?;
+            routing.routes.insert(route.clone(), destination);
+            Some(route)
+        };
+        let expired_route = fixed_route(NotificationDestination::Missed);
+        let locked_route = fixed_route(NotificationDestination::Unlock);
         let shared = Arc::new(Shared {
             view: Mutex::new(CenterView {
                 channel: ChannelState::Unknown,
@@ -387,7 +445,12 @@ impl NotificationCenter {
             woken: Condvar::new(),
             on_change: Box::new(on_change),
             question_hook: Mutex::new(None),
-            routing: Mutex::new(RoutingState::default()),
+            alerts: Mutex::new(QuestionAlerts::default()),
+            remote_source: Mutex::new(None),
+            question_wait: AtomicU64::new(crate::broker::server::QUESTION_WAIT.as_secs()),
+            expired_route,
+            locked_route,
+            routing: Mutex::new(routing),
             vault: Arc::clone(&vault),
             approvals: Arc::downgrade(&approvals),
             // Run IDs belong to this process; persistent request/correction IDs do not.
@@ -504,6 +567,47 @@ impl NotificationCenter {
             .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
     }
 
+    /// List the questions of the other computers of the account with `source` (the
+    /// questions waiter, `crate::questions::QuestionsWorker::remote_source`). Each one then
+    /// notifies, reminds, and counts as missed as a question of this computer does. A
+    /// click on its notification opens it in Decisions.
+    pub fn set_remote_source(
+        &self,
+        source: impl Fn() -> Option<Vec<OpenQuestion>> + Send + Sync + 'static,
+    ) {
+        *self
+            .shared
+            .remote_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(source));
+        self.shared.wake();
+    }
+
+    /// How long a question of this computer waits: the approval timeout of the broker.
+    /// The reminder comes about a minute before its end.
+    pub fn set_question_wait(&self, wait: Duration) {
+        self.shared
+            .question_wait
+            .store(wait.as_secs(), Ordering::SeqCst);
+    }
+
+    /// The questions that ended with no answer since the owner last looked at Decisions:
+    /// the sidebar shows the count.
+    pub fn missed(&self) -> u32 {
+        self.shared.alerts().missed()
+    }
+
+    /// The owner looks at Decisions now: the missed questions are seen, and a shown "N
+    /// questions expired" goes.
+    pub fn decisions_seen(&self) {
+        if self.shared.alerts().looked(unix_now()) {
+            self.send(Job::Remove(vec![fixed_id(
+                self.shared.expired_route.as_ref(),
+                EXPIRED_ID,
+            )]));
+        }
+    }
+
     /// A copy of the channel state and the deliveries.
     pub fn view(&self) -> CenterView {
         self.shared
@@ -545,9 +649,24 @@ impl NotificationCenter {
         &self,
         destination: &NotificationDestination,
     ) -> NotificationDestination {
-        if matches!(destination, NotificationDestination::Update(_)) {
+        if matches!(
+            destination,
+            NotificationDestination::Update(_)
+                | NotificationDestination::Missed
+                | NotificationDestination::Unlock
+        ) {
             return destination.clone();
         }
+        // Before the vault mutex: the source takes the lock of the questions waiter.
+        let remote = matches!(
+            destination,
+            NotificationDestination::Event {
+                key: EventKey::Remote(_),
+                ..
+            }
+        )
+        .then(|| self.shared.remote_questions())
+        .flatten();
         let NotificationDestination::Event {
             key,
             vault_path,
@@ -575,6 +694,9 @@ impl NotificationCenter {
             EventKey::Activity(id) => open
                 .recent_activity(ACTIVITY_WINDOW)
                 .is_ok_and(|items| items.iter().any(|item| item.id == id)),
+            EventKey::Remote(_) => remote
+                .as_ref()
+                .is_some_and(|questions| questions.iter().any(|question| question.key == *key)),
         });
         if valid {
             destination.clone()
@@ -659,6 +781,26 @@ impl Drop for NotificationCenter {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Unix seconds now.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// A random route: 64 lowercase hex characters, or `None` without entropy.
+fn random_token() -> Option<String> {
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).ok()?;
+    Some(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// The macOS identifier of a notification with a fixed route: the notifier uses the
+/// route when there is one, else the ID.
+fn fixed_id(route: Option<&String>, id: &str) -> String {
+    route.cloned().unwrap_or_else(|| id.to_owned())
 }
 
 /// The notification ID of the vault with the list ID `id`: `sync-<id>`, or `sync` for an
@@ -763,7 +905,6 @@ fn announce_owner_items(
 }
 
 fn watch_loop(shared: &Shared, approvals: &ApprovalQueue, vault: &SharedVault, jobs: &Sender<Job>) {
-    let mut notified_runs = BTreeSet::new();
     // `None` until the watcher sees an unlocked vault. Then that vault file and its
     // newest entry ID: older entries are history and cause no notification. Each vault
     // file has its own entry IDs, so another file starts again (ADR 0013).
@@ -771,8 +912,15 @@ fn watch_loop(shared: &Shared, approvals: &ApprovalQueue, vault: &SharedVault, j
     // The same for the credential requests and the corrections.
     let mut owner_marks: Option<OwnerMarks> = None;
     loop {
-        let pending = approvals.pending();
-        let (rows, owner_items) = {
+        let now = unix_now();
+        let pending = approvals.pending_with_age();
+        // Before the vault state: a refusal after this read counts in the next pass, never
+        // as history of an open vault.
+        let locked_total = approvals.locked_requests_total();
+        // Before the vault mutex: the source takes the lock of the questions waiter.
+        let remote = shared.remote_questions();
+        let remote_keys = remote_keys(shared, remote.as_deref(), now);
+        let (rows, owner_items, unlocked) = {
             let guard = vault.lock().unwrap_or_else(PoisonError::into_inner);
             match guard.as_ref() {
                 Some(open) if !open.is_locked() => {
@@ -799,9 +947,10 @@ fn watch_loop(shared: &Shared, approvals: &ApprovalQueue, vault: &SharedVault, j
                             .ok()
                             .map(|rows| (path, rows)),
                         owner_items,
+                        true,
                     )
                 }
-                _ => (None, None),
+                _ => (None, None, false),
             }
         };
         // Reconcile only from a successful unlocked refresh. Locking or an I/O
@@ -809,7 +958,8 @@ fn watch_loop(shared: &Shared, approvals: &ApprovalQueue, vault: &SharedVault, j
         if let Some((path, items)) = owner_items.as_ref() {
             let live: BTreeSet<_> = pending
                 .iter()
-                .map(|run| EventKey::Run(run.id))
+                .map(|(run, _)| EventKey::Run(run.id))
+                .chain(remote_keys.iter().copied())
                 .chain(items.requests.iter().map(|(id, _)| EventKey::Request(*id)))
                 .chain(items.corrections.iter().map(|id| EventKey::Correction(*id)))
                 .collect();
@@ -823,19 +973,21 @@ fn watch_loop(shared: &Shared, approvals: &ApprovalQueue, vault: &SharedVault, j
             }
             let _ = jobs.send(Job::Reconcile);
         }
-        for run in &pending {
-            if notified_runs.insert(run.id) {
-                queue_event(
-                    shared,
-                    jobs,
-                    OwnerEvent::QuestionWaiting,
-                    run.id,
-                    &run.agent,
-                    owner_items.as_ref().map(|(path, _)| path),
-                );
-            }
-        }
-        notified_runs.retain(|id| pending.iter().any(|run| run.id == *id));
+        let path = owner_items.as_ref().map(|(path, _)| path);
+        announce_questions(
+            shared,
+            approvals,
+            jobs,
+            now,
+            &pending,
+            remote.as_deref(),
+            path,
+            if unlocked {
+                Locking::Open(locked_total)
+            } else {
+                Locking::Locked(locked_total)
+            },
+        );
 
         let _ = jobs.send(Job::PollActivations);
         owner_marks = owner_items.map(|(path, items)| {
@@ -869,6 +1021,101 @@ fn watch_loop(shared: &Shared, approvals: &ApprovalQueue, vault: &SharedVault, j
         if !shared.sleep(POLL_INTERVAL) {
             return;
         }
+    }
+}
+
+/// The questions of the other computers whose notifications stay: those of the list, or
+/// without a list (an unlock before the first list, a relay error) those of the last list
+/// that have not ended. No list is not evidence that a question ended.
+fn remote_keys(shared: &Shared, remote: Option<&[OpenQuestion]>, now: u64) -> Vec<EventKey> {
+    match remote {
+        Some(questions) => questions.iter().map(|question| question.key).collect(),
+        None => shared.alerts().remote_open(now),
+    }
+}
+
+/// The vault in one pass of the watcher, with the total of requests that found it locked
+/// ([`ApprovalQueue::locked_requests_total`]), read before the vault.
+enum Locking {
+    Open(u64),
+    Locked(u64),
+}
+
+/// The questions of one pass of the watcher (ALERT-01): each new question of this
+/// computer and of the other computers gets "Approval waiting", a question near its end
+/// gets its reminder, the questions that ended with no answer get "N questions expired"
+/// when it is due, and a request that found the vault locked gets "Apassy is locked"
+/// (FLOW-07). Each text has the agent name or a count only (N2).
+#[allow(clippy::too_many_arguments)]
+fn announce_questions(
+    shared: &Shared,
+    approvals: &ApprovalQueue,
+    jobs: &Sender<Job>,
+    now: u64,
+    pending: &[(crate::broker::approvals::PendingRun, Duration)],
+    remote: Option<&[OpenQuestion]>,
+    path: Option<&PathBuf>,
+    locking: Locking,
+) {
+    let wait = Duration::from_secs(shared.question_wait.load(Ordering::SeqCst));
+    let local: Vec<OpenQuestion> = pending
+        .iter()
+        .map(|(run, age)| OpenQuestion {
+            key: EventKey::Run(run.id),
+            agent: run.agent.clone(),
+            ends_at: now.saturating_add(wait.saturating_sub(*age).as_secs()),
+            answered_here: false,
+        })
+        .collect();
+    let (alerts, locked, clear_locked) = {
+        let mut book = shared.alerts();
+        let mut alerts = book.local(now, &local);
+        alerts.extend(book.remote(now, remote));
+        book.timed_out(now, approvals.timed_out_total());
+        alerts.extend(book.summary(now));
+        match locking {
+            Locking::Open(total) => {
+                book.locked_history(total);
+                (alerts, false, book.unlocked())
+            }
+            Locking::Locked(total) => (alerts, book.locked(now, total), false),
+        }
+    };
+    for alert in alerts {
+        match alert {
+            Alert::Waiting {
+                key: EventKey::Run(id),
+                agent,
+            } => queue_event(shared, jobs, OwnerEvent::QuestionWaiting, id, &agent, path),
+            Alert::Waiting { key, agent } => queue_notification(
+                shared,
+                jobs,
+                key,
+                &OwnerEvent::QuestionWaiting.preview_name(&agent),
+                NotificationEvent::ApprovalWaiting,
+                path,
+            ),
+            Alert::Reminder { key, agent } => queue_notification(
+                shared,
+                jobs,
+                key,
+                &OwnerEvent::QuestionWaiting.preview_name(&agent),
+                NotificationEvent::ApprovalReminder,
+                path,
+            ),
+            Alert::Expired { count } => {
+                let _ = jobs.send(Job::Expired(count));
+            }
+        }
+    }
+    if locked {
+        let _ = jobs.send(Job::Locked);
+    }
+    if clear_locked {
+        let _ = jobs.send(Job::Remove(vec![fixed_id(
+            shared.locked_route.as_ref(),
+            LOCKED_ID,
+        )]));
     }
 }
 
@@ -938,6 +1185,9 @@ fn waiting_key(path: &std::path::Path, key: EventKey, run_epoch: &str) -> String
 }
 
 fn current_waiting_keys(shared: &Shared) -> Option<Vec<String>> {
+    // Before the vault mutex: the source takes the lock of the questions waiter.
+    let remote = shared.remote_questions();
+    let remote = remote_keys(shared, remote.as_deref(), unix_now());
     let guard = shared.vault.lock().unwrap_or_else(PoisonError::into_inner);
     let open = guard.as_ref().filter(|open| !open.is_locked())?;
     let requests = open.credential_requests(true).ok()?;
@@ -947,6 +1197,7 @@ fn current_waiting_keys(shared: &Shared) -> Option<Vec<String>> {
         .pending()
         .iter()
         .map(|run| EventKey::Run(run.id))
+        .chain(remote)
         .chain(requests.iter().map(|item| EventKey::Request(item.id)))
         .chain(corrections.iter().map(|item| EventKey::Correction(item.id)))
         .map(|key| waiting_key(open.path(), key, &shared.run_epoch))
@@ -1008,17 +1259,24 @@ fn send_loop(shared: &Shared, helper: &NativeHelper, jobs: &Receiver<Job>) {
             Job::SyncStuck { id, vault, reason } => {
                 let result = Notification::sync_stuck(&id, &vault, reason)
                     .and_then(|notification| helper.notify(&notification));
-                let denied = matches!(&result, Err(err) if err.code() == Some(HelperErrorCode::NotificationsDenied));
                 // No delivery to keep: the status line of the vault in Settings shows the
-                // sync problem itself. The channel shows a problem with the notifier, and
-                // the real permission state after a refusal, as for an inbox event.
-                let (_, mut channel) = delivery_of(result);
-                if denied && let Ok(status) = helper.notify_status() {
-                    channel = Some(ChannelState::Ready(status));
-                }
-                if let Some(channel) = channel {
-                    shared.update(|view| view.channel = channel);
-                }
+                // sync problem itself.
+                post_result(shared, helper, result);
+            }
+            Job::Expired(count) => {
+                // The sidebar and Decisions show the missed questions themselves.
+                let result =
+                    Notification::questions_expired(EXPIRED_ID, count).and_then(|notification| {
+                        helper.notify_routed(&notification, shared.expired_route.as_deref(), None)
+                    });
+                post_result(shared, helper, result);
+            }
+            Job::Locked => {
+                let result = Notification::new(LOCKED_ID, "Apassy", NotificationEvent::VaultLocked)
+                    .and_then(|notification| {
+                        helper.notify_routed(&notification, shared.locked_route.as_deref(), None)
+                    });
+                post_result(shared, helper, result);
             }
             Job::Remove(ids) => {
                 if let Err(error) = helper.notify_remove(&ids) {
@@ -1087,6 +1345,20 @@ fn send_loop(shared: &Shared, helper: &NativeHelper, jobs: &Receiver<Job>) {
                 shared.update(|view| view.channel = channel);
             }
         }
+    }
+}
+
+/// Show what a notification that keeps no delivery says of the channel: a problem with
+/// the notifier, and the real permission state after a refusal, as for an inbox event.
+fn post_result(shared: &Shared, helper: &NativeHelper, result: Result<NotifyOutcome, NativeError>) {
+    let denied =
+        matches!(&result, Err(err) if err.code() == Some(HelperErrorCode::NotificationsDenied));
+    let (_, mut channel) = delivery_of(result);
+    if denied && let Ok(status) = helper.notify_status() {
+        channel = Some(ChannelState::Ready(status));
+    }
+    if let Some(channel) = channel {
+        shared.update(|view| view.channel = channel);
     }
 }
 

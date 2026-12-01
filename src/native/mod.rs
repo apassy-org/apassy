@@ -410,6 +410,14 @@ pub enum NotificationEvent {
     /// A synced vault has not synced for minutes (docs/operations/sync.md, section 7).
     /// Only [`Notification::sync_stuck`] makes one.
     SyncStuck,
+    /// A question still waits, and about one minute of its wait is left.
+    ApprovalReminder,
+    /// Questions ended with no answer. Only [`Notification::questions_expired`] makes
+    /// one: it has the count.
+    QuestionsExpired,
+    /// An agent asked while the vault was locked. The broker cannot name the agent
+    /// without the vault, so the text names none.
+    VaultLocked,
 }
 
 impl NotificationEvent {
@@ -422,9 +430,16 @@ impl NotificationEvent {
             Self::RequestBlocked => "request_blocked",
             Self::Suggestion => "suggestion",
             Self::SyncStuck => "sync_stuck",
+            Self::ApprovalReminder => "approval_reminder",
+            Self::QuestionsExpired => "questions_expired",
+            Self::VaultLocked => "vault_locked",
         }
     }
 }
+
+/// The most questions that one "Questions expired" notification counts. The notifier has
+/// the same limit.
+pub const MAX_EXPIRED_COUNT: u32 = 999;
 
 /// Why a vault does not sync, for a [`NotificationEvent::SyncStuck`] notification. A
 /// fixed list: the notifier has the same texts (goal N2).
@@ -494,6 +509,8 @@ pub struct Notification {
     event: NotificationEvent,
     agent: String,
     reason: Option<SyncStuckReason>,
+    /// The number of a [`NotificationEvent::QuestionsExpired`] notification.
+    count: Option<u32>,
     title: String,
     body: String,
 }
@@ -526,9 +543,24 @@ impl Notification {
                 "Request blocked",
                 format!("Apassy blocked a request from agent \"{agent_name}\"."),
             ),
+            NotificationEvent::ApprovalReminder => (
+                "Approval waiting",
+                format!(
+                    "Agent \"{agent_name}\" still waits for your decision. About 1 minute is left. Open Apassy to review."
+                ),
+            ),
+            NotificationEvent::VaultLocked => (
+                "Apassy is locked",
+                "An agent needs the vault. Unlock Apassy.".to_owned(),
+            ),
             NotificationEvent::SyncStuck => {
                 return Err(NativeError::InvalidArgument(
                     "a sync notification has a reason: use Notification::sync_stuck",
+                ));
+            }
+            NotificationEvent::QuestionsExpired => {
+                return Err(NativeError::InvalidArgument(
+                    "an expiry notification has a count: use Notification::questions_expired",
                 ));
             }
         };
@@ -537,8 +569,35 @@ impl Notification {
             event,
             agent: agent_name.to_owned(),
             reason: None,
+            count: None,
             title: title.to_owned(),
             body,
+        })
+    }
+
+    /// "N questions expired": `count` questions ended with no answer. The only input is
+    /// the number, 1 to [`MAX_EXPIRED_COUNT`]; the notifier builds the same text. The
+    /// `agent` field on the wire is the fixed name "Apassy".
+    pub fn questions_expired(event_id: &str, count: u32) -> Result<Self, NativeError> {
+        check_identifier(event_id, EVENT_ID_RULE)?;
+        if !(1..=MAX_EXPIRED_COUNT).contains(&count) {
+            return Err(NativeError::InvalidArgument(
+                "the count of expired questions must be 1 to 999",
+            ));
+        }
+        let title = if count == 1 {
+            "1 question expired".to_owned()
+        } else {
+            format!("{count} questions expired")
+        };
+        Ok(Self {
+            id: event_id.to_owned(),
+            event: NotificationEvent::QuestionsExpired,
+            agent: "Apassy".to_owned(),
+            reason: None,
+            count: Some(count),
+            title,
+            body: "No answer came in time. Open Decisions in Apassy.".to_owned(),
         })
     }
 
@@ -557,6 +616,7 @@ impl Notification {
             event: NotificationEvent::SyncStuck,
             agent: vault_name.to_owned(),
             reason: Some(reason),
+            count: None,
             title: "Sync stopped".to_owned(),
             body: format!(
                 "\"{vault_name}\" has not synced for {} minutes: {}. Open Settings > Vault > Sync.",
@@ -581,6 +641,11 @@ impl Notification {
     /// The reason of a [`NotificationEvent::SyncStuck`] notification.
     pub fn reason(&self) -> Option<SyncStuckReason> {
         self.reason
+    }
+
+    /// The number of a [`NotificationEvent::QuestionsExpired`] notification.
+    pub fn count(&self) -> Option<u32> {
+        self.count
     }
 
     pub fn title(&self) -> &str {
@@ -1123,6 +1188,9 @@ impl NativeHelper {
         req.insert("agent".into(), Value::String(notification.agent.clone()));
         if let Some(reason) = notification.reason {
             req.insert("reason".into(), Value::String(reason.as_wire().to_owned()));
+        }
+        if let Some(count) = notification.count {
+            req.insert("count".into(), Value::from(count));
         }
         let response = self.call(&self.notifier, req, self.timeouts.notify)?;
         Ok(NotifyOutcome {
