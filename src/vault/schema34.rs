@@ -159,6 +159,8 @@ mod tests {
         drop(vault);
         let conn = raw(&path);
         // Schema 35 (several folders and public links, `schema35.rs`) first.
+        conn.execute_batch(&crate::vault::schema36::downgrade_sql())
+            .unwrap();
         conn.execute_batch(&crate::vault::schema35::downgrade_sql())
             .unwrap();
         conn.execute_batch(&downgrade_sql()).unwrap();
@@ -259,6 +261,8 @@ mod tests {
         vault.lock().unwrap();
         drop(vault);
         let conn = raw(&path);
+        conn.execute_batch(&crate::vault::schema36::downgrade_sql())
+            .unwrap();
         conn.execute_batch(&crate::vault::schema35::downgrade_sql())
             .unwrap();
         conn.execute_batch(&downgrade_sql()).unwrap();
