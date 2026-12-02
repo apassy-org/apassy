@@ -80,9 +80,9 @@ const AGENT_WAIT: Duration = Duration::from_secs(50);
 pub(crate) const BROWSER_ORIGIN_NOTE: &str = "Your browser asked for this (the Apassy extension). If you did not ask for it in your browser just now, click Cancel.";
 
 /// The note in the owner check dialog for a password `fill`, `save`, `create` or
-/// `update` from a verified unsafe browser instance. The extension shows the same text.
-pub(crate) const REMOTE_CONTROL_NOTE: &str =
-    "This browser allows remote control, so Apassy asks each time.";
+/// `update` from a verified unsafe browser instance. The extension shows the same text
+/// (the wording of the approved extension mockup).
+pub(crate) const REMOTE_CONTROL_NOTE: &str = "Asks each time: this browser allows remote control";
 
 /// The ES256 algorithm of COSE: the only passkey type that Apassy makes.
 const ES256: i64 = -7;

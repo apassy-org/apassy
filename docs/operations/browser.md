@@ -31,8 +31,7 @@ historical device acceptance remains historical.
 
 In a browser started with remote debugging, every fill, save, create and update
 asks for Touch ID or the passphrase; "How often to ask" does not cover them. Apassy
-says: "This browser allows remote control, so Apassy asks each time." The extension
-says: "Asks each time: this browser allows remote control". A separate browser profile (its own user data folder) started without remote
+and the extension say: "Asks each time: this browser allows remote control". A separate browser profile (its own user data folder) started without remote
 debugging keeps the window. On Linux, Apassy refuses a browser with remote debugging
 or a switch that weakens site isolation: that browser handles logins itself.
 
@@ -146,7 +145,7 @@ The app checks the site when the popup opens, before the owner check, and again 
 | Another owner check is open in Apassy. | Finish the other check in Apassy, then try again. |
 | The page changed. Nothing was filled. | The tab went to another site. Open the login page again. |
 | A red "!" on the Apassy button | The fill failed after the popup closed. Hover over the button for the reason. |
-| This browser allows remote control, so Apassy asks each time. (In the extension: "Asks each time: this browser allows remote control".) | The browser runs with remote debugging. Confirm in Apassy each time, or use a separate browser profile without remote debugging. |
+| Asks each time: this browser allows remote control | The browser runs with remote debugging. Confirm in Apassy each time, or use a separate browser profile without remote debugging. |
 
 ## 7. Agents and the sandbox
 
