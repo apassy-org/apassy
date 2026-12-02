@@ -24,7 +24,7 @@
     const visibleBanner = banner;
     const root = banner.attachShadow({ mode: "closed" });
     const el = (tag, text) => { const n = document.createElement(tag); if (text) n.textContent = text; return n; };
-    const style = el("style", `:host{all:initial;color-scheme:light dark;font:13px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:light-dark(#1d1d1f,#f5f5f7)}*{box-sizing:border-box}section{all:initial;display:block;box-sizing:border-box;direction:ltr;writing-mode:horizontal-tb;font:13px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:light-dark(#1d1d1f,#f5f5f7);color-scheme:light dark;position:fixed;inset:16px 16px auto auto;margin:0;max-height:calc(100vh - 32px);overflow:auto;width:min(380px,calc(100vw - 32px));padding:18px;border:1px solid light-dark(#d5d5da,#505055);border-radius:12px;background:light-dark(#fff,#242426);box-shadow:0 8px 32px #0003}.identity{display:flex;gap:12px;align-items:center}img{width:32px;height:32px}strong{font-size:15px}small{display:block;overflow-wrap:anywhere}small,p,.never{color:light-dark(#63636b,#b5b5bd)}p{margin:14px 0}.actions{display:flex;gap:8px;justify-content:flex-end}button{font:inherit;border:1px solid light-dark(#c6c6cd,#62626b);border-radius:7px;padding:7px 13px;cursor:pointer;background:transparent;color:inherit}button:focus-visible{outline:2px solid light-dark(#0066d6,#80b8ff);outline-offset:2px}.primary{background:light-dark(#0066d6,#80b8ff);color:light-dark(#fff,#10233a);border-color:transparent}.never{border:0;padding:4px 0;margin-top:10px;font-size:12px}button:disabled{opacity:.6}@media(forced-colors:active){section,button{border:1px solid CanvasText}}`);
+    const style = el("style", `:host{all:initial;color-scheme:light dark;font:13px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:light-dark(#1d1d1f,#f5f5f7)}*{box-sizing:border-box}section{all:initial;display:block;box-sizing:border-box;direction:ltr;writing-mode:horizontal-tb;font:13px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:light-dark(#1d1d1f,#f5f5f7);color-scheme:light dark;position:fixed;inset:16px 16px auto auto;margin:0;max-height:calc(100vh - 32px);overflow:auto;width:min(380px,calc(100vw - 32px));padding:18px;border:1px solid light-dark(#d5d5da,#505055);border-radius:12px;background:light-dark(#fff,#242426);box-shadow:0 8px 32px #0003}.identity{display:flex;gap:12px;align-items:center}img{width:32px;height:32px}strong{font-size:15px}small{display:block;overflow-wrap:anywhere}small,p,.never{color:light-dark(#63636b,#b5b5bd)}p{margin:14px 0}.actions{display:flex;gap:8px;justify-content:flex-end}button{font:inherit;border:1px solid light-dark(#c6c6cd,#62626b);border-radius:7px;padding:7px 13px;cursor:pointer;background:transparent;color:inherit}button:focus-visible{outline:2px solid light-dark(#0066d6,#80b8ff);outline-offset:2px}.primary{background:#0066d6;color:#fff;border-color:transparent}.primary:hover:not(:disabled){background:#0052ad}.primary:focus-visible{outline-color:light-dark(#1d1d1f,#f5f5f7)}.never{border:0;padding:4px 0;margin-top:10px;font-size:12px}button:disabled{opacity:.6}@media(forced-colors:active){section,button{border:1px solid CanvasText}}`);
     const section = el("section"); section.popover = "manual"; section.setAttribute("role", "region"); section.setAttribute("aria-label", "Apassy save login");
     const identity = el("div"); identity.className = "identity";
     const icon = el("img"); icon.src = chrome.runtime.getURL("icons/32.png"); icon.alt = "";
@@ -188,8 +188,8 @@
     if (event.isTrusted && activation?.scope === event.target && Date.now() - activation.at < 1000) stage(event.target, event.submitter);
   }, true);
   self.apassyLoginSave = Object.freeze({
-    filled(el) { typed.clear(el); },
-    stop() { enabled = false; typed.clearAll(); activation = null; clearAttempt(); removeBanner(); },
+    filled(el) { typed.filled(el); },
+    stop() { enabled = false; typed.clearAll(); typed.forget(); activation = null; clearAttempt(); removeBanner(); },
     resume() { enabled = true; send({ type: "login_save_offer" }).then(show); },
   });
   // Revoked host access prevents executeScript, but messages still reach an
@@ -197,7 +197,7 @@
   chrome.runtime.onMessage.addListener((message, sender) => {
     if (message?.type === "login_features_stop" && sender.id === chrome.runtime.id && !sender.tab) self.apassyLoginSave.stop();
   });
-  addEventListener("pagehide", () => { typed.clearAll(); activation = null; clearAttempt(); removeBanner(); });
+  addEventListener("pagehide", () => { typed.clearAll(); typed.forget(); activation = null; clearAttempt(); removeBanner(); });
   // Only a page back from the back/forward cache: the first pageshow of a document comes
   // after the resume below when this script runs before the load event.
   addEventListener("pageshow", (event) => { if (event.persisted && enabled) self.apassyLoginSave.resume(); });

@@ -136,7 +136,7 @@ test("a failed fill with the popup closed shows a badge", async ({ h }) => {
 test("a page without login fields reports it", async ({ h }) => {
   await h.openGranted("/blank");
   const { reply } = await fillFirst(h);
-  expect(reply).toEqual({ ok: false, code: "no_fields", message: "Apassy found no login fields on this page." });
+  expect(reply).toEqual({ ok: false, code: "no_fields", message: "No login form on this page." });
 });
 
 test("no reply of the background holds a secret value", async ({ h }) => {

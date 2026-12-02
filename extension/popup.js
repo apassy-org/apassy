@@ -13,12 +13,12 @@ const site = document.getElementById("site");
 // These controls only request a native owner question. Browser clicks cannot approve.
 let refreshingBypass = false;
 // The app asks each time in this browser (remote control): `asks_each_time` of bypass_status.
-const REMOTE_CONTROL = "This browser allows remote control, so Apassy asks each time.";
+const REMOTE_CONTROL = "Asks each time: this browser allows remote control";
 let asksEachTime = false;
 // The note of an open "Confirm in Apassy" view of a password fill, save, create or
 // update, or null. A code fill is not one of them.
 let waitNote = null;
-const PASSWORD_ACTIONS = ["fill", "save", "create", "update"];
+const PASSWORD_ACTIONS = ["fill", "save", "create", "create_strong", "update"];
 async function refreshBypass() {
   if (refreshingBypass) return;
   refreshingBypass = true;
@@ -154,21 +154,17 @@ function renderState(reply) {
       break;
     }
     case "empty":
-      show(
-        element("h2", "", `No logins for ${reply.host}`),
-        note(
-          "Save the login you entered on this page, or create a password for a new account.",
-        ),
-        actions(),
-        element(
-          "p",
-          "hint",
-          "Already saved? A missing Website field prevents matching. Open the login in Apassy and add this site's address.",
-        ),
-      );
+      if (reply.signup) renderSignup();
+      else
+        show(
+          element("h2", "", `No logins for ${reply.host}`),
+          actions(),
+          element("p", "hint", "Saved already? Add this site in Apassy."),
+        );
       break;
     case "list":
-      renderList();
+      if (reply.signup) renderSignup();
+      else renderList();
       break;
     case "host_failed":
     case "timeout": {
@@ -191,28 +187,105 @@ function renderState(reply) {
   }
 }
 
-function renderList(message, isError) {
-  if (!message && current.recent) {
-    message = current.recent.message;
-    isError = !current.recent.ok;
+// A sign-up form on the page: lead with the same "Use Strong Password" as the field
+// panel. Apassy makes the password, saves the login, then fills the form. Without an
+// account on the page, "New password" (which asks for one) stays the way to go.
+// Rows in the style of the field menu: an icon, a title, and a secondary line.
+const SVG_NS = "http://www.w3.org/2000/svg";
+// White on each of these keeps 4.5:1.
+const AVATARS = ["#5856d6", "#0066d6", "#1e7f38", "#b4235a", "#8e4ec6", "#9a5b00"];
+function keyIcon() {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 20 20");
+  for (const [tag, attrs] of [["circle", { cx: "7", cy: "10", r: "3.6" }], ["path", { d: "M10.6 10H17M14.5 10v2.6M16.6 10v1.8" }]]) {
+    const shape = document.createElementNS(SVG_NS, tag);
+    for (const [key, value] of Object.entries({ ...attrs, fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round" })) {
+      shape.setAttribute(key, value);
+    }
+    svg.append(shape);
   }
+  return svg;
+}
+function avatar(name) {
+  const text = String(name || "?");
+  const node = element("span", "av", text.trim().slice(0, 1).toUpperCase() || "?");
+  node.style.background = AVATARS[[...text].reduce((sum, c) => sum + c.charCodeAt(0), 0) % AVATARS.length];
+  return node;
+}
+function rowButton({ icon, tone, title, sub, cls }) {
+  const button = element("button", ["row", sub ? "two" : "", cls || ""].filter(Boolean).join(" "));
+  button.type = "button";
+  button.setAttribute("aria-label", [title, sub].filter(Boolean).join(", "));
+  const ic = element("span", tone ? `ic ${tone}` : "ic");
+  ic.setAttribute("aria-hidden", "true");
+  ic.append(icon === "key" ? keyIcon() : avatar(title));
+  const tx = element("span", "tx");
+  tx.append(element("span", "t", title));
+  if (sub) tx.append(element("span", "s", sub));
+  const key = element("span", "k", "↵");
+  key.setAttribute("aria-hidden", "true");
+  button.append(ic, tx, key);
+  return button;
+}
+
+// A sign-up form on the page: lead with the same "Use Strong Password" row as the field
+// menu. Apassy makes the password, saves the login, then fills the form. Without an
+// account on the page, "New password" (which asks for one) stays the way to go.
+function renderSignup(message, isError) {
+  const account = String(current.account || "").trim();
+  const nodes = message ? [note(message, isError)] : [];
+  const rows = element("div", "rows");
+  rows.setAttribute("role", "menu");
+  rows.setAttribute("aria-label", "New account");
+  const strong = rowButton({ icon: "key", tone: "accent", title: "Use Strong Password",
+    sub: account ? `Saves ${account}` : "Enter an email first" });
+  strong.id = "strong";
+  strong.setAttribute("role", "menuitem");
+  if (account) strong.addEventListener("click", (event) => createStrong(event, account));
+  else strong.disabled = true;
+  rows.append(strong);
+  nodes.push(rows);
+  if (current.logins.length) nodes.push(loginRows());
+  nodes.push(actions(!account));
+  onEscape = null;
+  show(...nodes);
+  (account ? strong : main.querySelector("button:not(:disabled)"))?.focus();
+}
+
+async function createStrong(event, account) {
+  const login = { title: "New account", username: account };
+  // The account shown here: the page must still show it when Apassy acts.
+  const result = await ownerAction(event, { type: "create_strong", pageAccount: account }, login);
+  if (!result) return;
+  if (result.code === "partial") {
+    // Saved, but a re-rendered form lost its confirmation: Back lists the saved login,
+    // whose Fill fills both new-password fields of a sign-up form.
+    show(element("h2", "", "Saved in Apassy"), accountContext(login), note("Confirmation not filled. Go back to fill it from the saved login.", true), backLink(true));
+  } else if (result.ok || Number.isInteger(result.item)) {
+    // The login is in Apassy, even when the page did not get it: do not offer it again.
+    show(
+      element("h2", result.ok ? "success" : "", result.ok ? "Saved in Apassy" : "Login saved, page not filled"),
+      accountContext(login),
+      ...(result.ok ? [] : [note(result.message, true)]),
+      backLink(true),
+    );
+  } else if (["timeout", "host_failed"].includes(result.code)) {
+    show(element("h2", "", "Check Apassy"), accountContext(login), note(result.message, true), backLink(true));
+  } else {
+    show(element("h2", "", "Not saved"), accountContext(login), note(result.message, true), backLink(true));
+  }
+  onEscape = () => goBack(true);
+  document.getElementById("back").focus();
+}
+
+// The saved logins of the page, as rows (avatar, username, title), each with its details.
+function loginRows() {
   const list = element("ul");
   list.id = "logins";
   list.setAttribute("aria-label", "Logins");
   for (const login of current.logins) {
-    const button = element("button", "login");
-    button.type = "button";
+    const button = rowButton({ icon: "avatar", title: login.username || login.title || "Login", sub: login.title || "Login", cls: "login" });
     button.dataset.item = String(login.item);
-    const identity = element("span", "identity");
-    identity.append(
-      element("span", "title", login.title || "Login"),
-      element("span", "username", login.username),
-    );
-    button.append(
-      element("span", "mark", (login.title || "L").slice(0, 1).toUpperCase()),
-      identity,
-      element("span", "fill-label", "Fill"),
-    );
     button.title = `${login.title || "Login"} · ${login.username}`;
     button.addEventListener("click", (event) => fill(login, event));
     const row = element("li");
@@ -224,6 +297,16 @@ function renderList(message, isError) {
     row.append(details);
     list.append(row);
   }
+  list.addEventListener("keydown", moveFocus);
+  return list;
+}
+
+function renderList(message, isError) {
+  if (!message && current.recent) {
+    message = current.recent.message;
+    isError = !current.recent.ok;
+  }
+  const list = loginRows();
   const search = element("input");
   search.type = "search";
   search.placeholder = "Find an account for this site";
@@ -246,14 +329,12 @@ function renderList(message, isError) {
       ? `${visible} accounts for this site`
       : "No account matches your search";
   });
-  list.addEventListener("keydown", moveFocus);
   onEscape = null;
   show(
     ...(message ? [note(message, isError)] : []),
     search,
     count,
     list,
-    element("p", "hint", "Choose an account, then approve in Apassy."),
     actions(),
   );
   const first = list.querySelector("button");
@@ -364,8 +445,9 @@ async function fillCode(login, event) {
   else renderList(result.message || "Apassy could not fill the code.", true);
 }
 
-// "Save this login" and "New password", under the list.
-function actions() {
+// "Save this login" and "New password", under the list. A sign-up form with an account
+// has "Use Strong Password" instead of "New password".
+function actions(withNew = true) {
   const row = element("div", "actions");
   const save = element("button", "secondary", "Save this login");
   save.type = "button";
@@ -375,7 +457,7 @@ function actions() {
   create.type = "button";
   create.id = "new-open";
   create.addEventListener("click", () => openForm(renderNew));
-  row.append(save, create);
+  row.append(save, ...(withNew ? [create] : []));
   return row;
 }
 
@@ -450,6 +532,8 @@ async function openForm(render, purpose = "login") {
   render(page, {
     title: current.host || "",
     username: String(page.username || "").trim(),
+    // The page's account when the form opened: the page must still show it.
+    pageAccount: String(page.username || ""),
     length: NEW_LENGTH.standard,
     symbols: true,
   });
@@ -544,6 +628,7 @@ async function submitSave(page, values, event) {
       type: "save",
       title: values.title.trim(),
       username: values.username.trim(),
+      pageAccount: values.pageAccount,
     },
     values,
   );
@@ -673,6 +758,7 @@ function renderNew(page, values, message, isError) {
     username: username.box.value,
     length: clampLength(length.value),
     symbols: symbols.checked,
+    pageAccount: values.pageAccount,
   });
   drawForm({
     id: "new-form",
@@ -699,6 +785,7 @@ async function submitNew(page, values, event) {
       username: values.username.trim(),
       length: values.length,
       symbols: values.symbols,
+      pageAccount: values.pageAccount,
     },
     values,
   );
@@ -710,7 +797,7 @@ async function submitNew(page, values, event) {
       element(
         "h2",
         result.ok ? "success" : "",
-        result.ok ? "Login created" : "Login saved, page not filled",
+        result.ok ? "Login created" : result.code === "partial" ? "Saved in Apassy" : "Login saved, page not filled",
       ),
       accountContext(values),
       note(result.message, !result.ok),

@@ -96,6 +96,22 @@ jobs:
       - name: Run extension Playwright tests in isolated Helium profiles
         working-directory: extension-tests
         run: npm test
+      # Review screenshots of the field panel and the popup for the owner. Evidence to
+      # look at, not a check: neither step can change the result of this job.
+      - name: Capture extension review screenshots
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        working-directory: extension-tests
+        run: npx playwright test --config playwright.screenshots.config.mjs
+      - name: Upload extension review screenshots
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extension-screenshots
+          path: extension-tests/review-screenshots/
+          if-no-files-found: warn
+          retention-days: 14
 
   macos:
     needs: reuse-pr

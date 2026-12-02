@@ -7,7 +7,16 @@
   --edge: #e1e1e5;
   --control: #85858e;
   --blue: #0066d6;
-  --on-blue: #fff;
+  /* The primary button: white on blue in both themes (WCAG AA, 5.4:1 and 7.5:1). */
+  --action: #0066d6;
+  --action-hover: #0052ad;
+  --on-action: #fff;
+  /* Rows (as the field menu): hover fill, secondary text (stronger on a highlighted row), accent, separator. */
+  --row-hover: #eaf2fd;
+  --row-secondary: #6e6e73;
+  --row-secondary-sel: #5c5c61;
+  --row-accent: #0066d6;
+  --row-sep: rgba(0, 0, 0, 0.09);
   --tint: #edf3ff;
   --error: #b42318;
   --good: #25633c;
@@ -25,7 +34,11 @@
     --secondary: #b5b5bd;
     --edge: #424246;
     --blue: #80b8ff;
-    --on-blue: #10233a;
+    --row-hover: #33425c;
+    --row-secondary: #a1a1a6;
+    --row-secondary-sel: #c2c2c7;
+    --row-accent: #4f9dff;
+    --row-sep: rgba(255, 255, 255, 0.1);
     --tint: #303c50;
     --error: #ffaaa3;
     --good: #9dd5ad;
@@ -115,10 +128,18 @@ button {
   padding: 7px 12px;
 }
 .action {
-  background: var(--blue);
-  color: var(--on-blue);
-  border: 1px solid var(--blue);
+  background: var(--action);
+  color: var(--on-action);
+  border: 1px solid var(--action);
   font-weight: 500;
+}
+.action:hover:not(:disabled) {
+  background: var(--action-hover);
+  border-color: var(--action-hover);
+}
+/* An offset ring in the text colour: it contrasts with the surface and the fill. */
+.action:focus-visible {
+  outline-color: var(--text);
 }
 .secondary,
 .code {
@@ -201,81 +222,113 @@ input[type="search"] {
   border: 1px solid var(--edge);
   border-radius: 8px;
 }
+/* Rows, as in the field menu: the sign-up action and the saved accounts. */
+.rows,
 #logins {
   list-style: none;
+  display: flex;
+  flex-direction: column;
   padding: 0;
-  margin: 0;
+  margin: 0 0 8px;
+}
+#logins {
   max-height: 292px;
   overflow: auto;
 }
+.rows + #logins {
+  border-top: 1px solid var(--row-sep);
+  padding-top: 4px;
+}
 #logins li {
   display: flex;
-  gap: 4px;
+  gap: 2px;
   align-items: center;
-  min-height: 58px;
-  padding: 2px 8px;
-  border-radius: 7px;
-}
-#logins li:hover,
-#logins li:focus-within {
-  background: var(--tint);
-}
-#logins li:has(:focus-visible) {
-  outline: 2px solid var(--blue);
-  outline-offset: -2px;
 }
 #logins .details {
   flex: 0 0 28px;
+  min-height: 28px;
 }
-.login {
-  border: 0;
-  background: transparent;
+.row {
   display: flex;
-  gap: 10px;
   align-items: center;
-  text-align: left;
+  gap: 9px;
   flex: 1;
   min-width: 0;
-  min-height: 58px;
-  padding: 8px 4px;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  font-size: 13px;
+  line-height: 1.3;
 }
-.login:focus-visible {
-  outline: none;
+.row.two {
+  min-height: 42px;
 }
-.login:hover,
+.row:hover:not(:disabled),
+.row:focus-visible,
 .details:hover {
-  background: var(--tint);
+  background: var(--row-hover);
 }
-.mark {
-  width: 30px;
-  height: 30px;
-  background: var(--canvas);
-  border: 1px solid var(--edge);
-  border-radius: 8px;
+.row:focus-visible {
+  outline: 2px solid var(--row-accent);
+  outline-offset: -2px;
+}
+.ic {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
   display: grid;
   place-items: center;
-  flex-shrink: 0;
-  font-weight: 600;
-  color: var(--secondary);
+  color: var(--row-secondary);
 }
-.identity {
+.ic svg {
+  width: 18px;
+  height: 18px;
+}
+.ic.accent {
+  color: var(--row-accent);
+}
+.tx {
   flex: 1;
   min-width: 0;
 }
-.title,
-.username {
+.t,
+.s {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.title {
-  font-weight: 600;
-}
-.fill-label {
-  color: var(--blue);
+.s {
   font-size: 12px;
-  flex-shrink: 0;
+  color: var(--row-secondary);
+}
+.row:hover:not(:disabled) .s,
+.row:focus-visible .s,
+.row:focus-visible .k {
+  color: var(--row-secondary-sel);
+}
+.k {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--row-secondary);
+  border: 1px solid var(--row-sep);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.row:not(:focus-visible) .k {
+  display: none;
+}
+.av {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font: 600 11px/1 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  color: #fff;
 }
 .count {
   color: var(--secondary);
@@ -345,4 +398,7 @@ aside section + section {
   button {
     border: 1px solid CanvasText;
   }
+}
+.account {
+  overflow-wrap: anywhere;
 }
