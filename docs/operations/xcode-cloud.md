@@ -1,4 +1,76 @@
-# Manual macOS quality pilot
+# Xcode Cloud
+
+Two products use Xcode Cloud: the iPhone app's Simulator tests (below) and the macOS
+quality pilot (after it).
+
+## iPhone and Apple Watch Simulator tests
+
+Status: prepared, never run. The workflow does not exist yet. The owner creates it in
+Xcode as described below. GitHub CI does not build the iPhone or watch Swift code.
+
+**What runs.** One Test action of the shared scheme `ApassyCompanion` on one iPhone
+Simulator: the UI tests of `ApassyCompanionUITests` (31 tests, synthetic preview vault
+only). The same build compiles the embedded Apple Watch app (`ApassyWatch`) for the watch
+Simulator. The `ApassyWatch` scheme has no test target, so the workflow has no watch Test
+action. The watch rules and models are tested on macOS in `ApassyVaultKitTests`.
+
+**The hook.** `ios/ApassyCompanion/ci_scripts/ci_post_clone.sh` builds the vault core,
+which is not committed and which `ios/ApassyVaultKit` needs before Xcode can resolve it:
+
+- It does nothing unless `CI_WORKFLOW` is exactly `Apassy iOS tests`. It also does nothing
+  in the second test phase (`test-without-building`, which has no source). It refuses
+  other actions, such as archive, and any project other than `ApassyCompanion.xcodeproj`.
+- It installs the Rust version from `rust-toolchain.toml` the same way as the macOS pilot:
+  the rustup 1.28.2 bootstrap with a pinned SHA-256, and a temporary `CARGO_HOME` and
+  `RUSTUP_HOME`. It uses no sudo and changes no shell profile.
+- It runs `cargo fetch --locked`, then `scripts/build-ios-core.sh sim watchsim` offline:
+  release profile, with `CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=false` for Xcode 27.
+  The core is not stripped.
+- It checks that the XCFramework contains `ios-arm64-simulator` and
+  `watchos-arm64-simulator`. These are the only slices the Simulator build links. Without
+  device slices this workflow cannot archive.
+
+Each step logs `apassy-ios-tests: START <step>` and `END <step>: exit <n>, <s> s`, and has
+a time limit: 5 or 10 minutes for downloads, 30 minutes for the core build. The hook uses
+no secrets, no signing and no uploads. GitHub CI tests it with inert tools in
+`scripts/tests/test_ci_ios_tests_hook.py`.
+
+**Cost.** This is an estimate; nothing has been measured. One run takes about 20 to 30
+compute minutes: 1 to 2 for Rust, 5 to 8 for the two core slices (nothing is cached),
+4 to 6 to build for testing, and 7 to 12 for the UI tests. The 25 free hours a month cover
+about 50 to 75 runs. Each extra Simulator destination adds another test phase.
+
+### Create the workflow (once, in Xcode)
+
+1. Open `ios/ApassyCompanion/ApassyCompanion.xcodeproj` in Xcode 27, signed in to the
+   account of team `7S3F9767BM`.
+2. Choose Integrate › Create Workflow…, then select the product `ApassyCompanion`. Xcode
+   links it to the existing App Store Connect app. Do not start the build that Xcode
+   suggests: edit the workflow first.
+3. At "Grant Access", grant access to `apassy-org/apassy`. On GitHub, allow the Xcode
+   Cloud app for that repository only. The repository moved from `wydrox/apassy`, so the
+   pilot's access may not cover it.
+4. Enter these settings, then save:
+
+| Setting | Value |
+| --- | --- |
+| Name | `Apassy iOS tests`, exactly. The hook checks this name. |
+| Environment | The latest Xcode 27 release and the macOS version it recommends. Clean: off. No environment variables. |
+| Start condition | Pull Request Changes. Files and Folders: Custom Conditions, Start a Build: Any File in folder `ios`, and file name `build-ios-core.sh` in folder `scripts`. Keep Auto-cancel Builds on. |
+| Start condition | Manual Start. |
+| Remove | The default Branch Changes condition. |
+| Action | Test, platform iOS, scheme `ApassyCompanion`, Use Scheme Settings, Required to Pass. Destination: one iPhone 17 Simulator with the latest iOS release. |
+| Do not add | Build, Analyze or Archive actions (remove the Archive action that Xcode suggests), a watch Test action, TestFlight or App Store distribution, or post-actions. |
+
+5. Start the first build with Manual Start on the branch that contains the hook. In the
+   build log, check the `apassy-ios-tests:` lines and the test result.
+
+Xcode may add `ApassyCompanion.xcodeproj/xcshareddata/xcodecloud/manifest.json`. It holds
+identifiers, not credentials: commit it, as for the pilot. Changes outside `ios/` and
+`scripts/build-ios-core.sh`, such as Rust-only changes, do not start a build. Start one by
+hand when they matter to the app.
+
+## Manual macOS quality pilot
 
 Status: one manual Cloud pilot passed on
 `c6f416653580cf511e548199a469c81282ddc69a` on 2026-11-05. The framework was discovered,
@@ -113,7 +185,8 @@ Do not dispatch GitHub Actions as part of code preparation.
 Only `native/ApassyCIPilot/ci_scripts/ci_pre_xcodebuild.sh` is introduced, adjacent
 to this project. It uses Apple's `CI_PRIMARY_REPOSITORY_PATH`,
 `CI_PROJECT_FILE_PATH`, `CI_WORKFLOW` and `CI_XCODEBUILD_ACTION`; other workflow
-names do no work. There are no iOS hook/project changes. The pre-build script
+names do no work. The pilot changed no iOS hook or project; the iPhone tests hook
+is described above. The pre-build script
 requires the primary checkout to be available and fails if it cannot access it.
 
 The helper uses Python supplied by Xcode/macOS and a fresh temporary, user-writable
@@ -190,3 +263,8 @@ Read for this preparation (2026-11-05):
 - [Apple: Setting up your project](https://developer.apple.com/documentation/xcode/setting-up-your-project-to-use-xcode-cloud): stable committed project, shared scheme/archive capability, account and signing requirements.
 - [Apple: Configuring your first workflow](https://developer.apple.com/documentation/xcode/configuring-your-first-xcode-cloud-workflow): onboarding, environment/actions, and build reports.
 - [Rust: Manual installation](https://rust-lang.github.io/rustup/installation/other): versioned bootstrap archives and checksum files.
+
+Read for the iPhone tests (2026-12-02):
+
+- [Apple: Configuring your Xcode Cloud workflow's actions](https://developer.apple.com/documentation/xcode/configuring-your-xcode-cloud-workflow-s-actions): a Test action builds for testing with the source, then runs the tests without it.
+- [Apple: Configuring start conditions](https://developer.apple.com/documentation/xcode/configuring-start-conditions): pull request changes, Files and Folders custom conditions, Manual Start.

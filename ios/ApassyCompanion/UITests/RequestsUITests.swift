@@ -150,19 +150,24 @@ final class RequestsUITests: XCTestCase {
     func testAccessDenyIsSeparateFromExecutionAndHistoryIsReadOnly() {
         let app=launch(["-ApassyPreviewDecisions","access"])
         accessDetail(app)
-        XCTAssertTrue(app.staticTexts["The agent says"].exists)
         XCTAssertTrue(app.buttons["access.deny"].isHittable, "the answer shows without a scroll")
         attach(app,"iphone-access-card")
         for _ in 0..<5 where !app.staticTexts["api.example.test:8443"].isHittable {app.swipeUp()}
         XCTAssertTrue(app.staticTexts["api.example.test:8443"].exists)
         XCTAssertTrue(app.staticTexts["xn--bcher-kva.example"].exists)
+        // What the agent says follows the hosts; with the Variables row it is below the first screen.
+        let says=app.staticTexts["The agent says"]
+        for _ in 0..<5 where !says.exists {app.swipeUp()}
+        XCTAssertTrue(says.exists)
         accessActions(app)
         XCTAssertGreaterThanOrEqual(app.buttons["access.deny"].frame.height,44)
         XCTAssertTrue(app.buttons["access.allow-once"].exists)
         XCTAssertFalse(app.buttons["Always allow"].exists)
         app.buttons["access.deny"].tap()
+        // The receipt shows under the header, above the hosts that the page is scrolled to.
         let answered=app.staticTexts["Answered on Synthetic iPhone"]
-        XCTAssertTrue(answered.waitForExistence(timeout:10))
+        for _ in 0..<4 where !answered.waitForExistence(timeout:3) {app.swipeDown()}
+        XCTAssertTrue(answered.exists)
         XCTAssertFalse(app.buttons["access.allow-once"].exists)
         attach(app,"iphone-access-denied")
         app.navigationBars.buttons.firstMatch.tap()

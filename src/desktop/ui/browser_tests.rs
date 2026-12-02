@@ -22,7 +22,12 @@ use crate::vault::{FILL_DETAIL_PREFIX, ItemEventKind};
 const PASSWORD: &str = "browser-fill-canary-0123456789";
 const OTHER_PASSWORD: &str = "browser-other-canary-9876543210";
 
-fn add_login(app: &mut DesktopApp, name: &str, username: &str, websites: &[&str]) -> u64 {
+pub(super) fn add_login(
+    app: &mut DesktopApp,
+    name: &str,
+    username: &str,
+    websites: &[&str],
+) -> u64 {
     let mut secrets = SecretForm::default();
     secrets.password = PASSWORD.to_owned();
     let details = websites
@@ -79,7 +84,11 @@ fn add_api_key_with_website(app: &mut DesktopApp) -> u64 {
         .id
 }
 
-fn ask(app: &mut DesktopApp, ctx: &egui::Context, command: Command) -> Receiver<Response> {
+pub(super) fn ask(
+    app: &mut DesktopApp,
+    ctx: &egui::Context,
+    command: Command,
+) -> Receiver<Response> {
     let (reply, answer) = mpsc::channel();
     app.handle_browser(
         Envelope {
@@ -372,6 +381,85 @@ fn a_fill_while_another_check_is_open_is_busy() {
         Some(OwnerRequest::Reveal { item_id: key }),
         "the open dialog stays"
     );
+}
+
+/// A check that the question window started by itself gives way to a fill, a save or
+/// a create of the browser: that check ends, and the request gets its own check. A check
+/// that the owner started from the window keeps the dialog: the request is busy.
+#[test]
+fn a_browser_request_ends_an_automatic_question_check_but_not_a_clicked_one() {
+    use crate::broker::approvals::{PendingRun, QuestionInfo};
+    use crate::desktop::owner_check::{QuestionTarget, WindowQuestion};
+    let dir = TempDir::new().unwrap();
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    let ctx = egui::Context::default();
+    let github = add_login(&mut app, "GitHub", "rafal", &["github.com"]);
+    let run = PendingRun {
+        id: 5,
+        agent: "Codex".to_owned(),
+        command: vec!["true".to_owned()],
+        cwd: "/synthetic".to_owned(),
+        env_names: Vec::new(),
+        purpose: String::new(),
+        risk: String::new(),
+        user_request: String::new(),
+        request_source: String::new(),
+        agent_request: String::new(),
+        remember: None,
+        question: QuestionInfo::default(),
+    };
+    let window_check = |app: &mut DesktopApp, automatic: bool| {
+        app.prepare_owner(OwnerRequest::ApproveRun(run.clone()), Some(&ctx), false);
+        app.owner.check.as_mut().unwrap().question = Some(WindowQuestion {
+            target: QuestionTarget::Run(run.id),
+            run: run.clone(),
+            automatic,
+        });
+    };
+    let command = |index: usize| match index {
+        0 => Command::Fill {
+            url: "https://github.com/".to_owned(),
+            item: github,
+        },
+        1 => Command::Save {
+            url: "https://example.com/login".to_owned(),
+            title: "Example".to_owned(),
+            username: "rafal@example.com".to_owned(),
+            password: crate::owner::wire::SecretText::new(OTHER_PASSWORD.to_owned()),
+        },
+        _ => Command::Create {
+            url: "https://example.com/join".to_owned(),
+            title: "Example".to_owned(),
+            username: "rafal@example.com".to_owned(),
+            length: 24,
+            symbols: false,
+        },
+    };
+    for index in 0..3 {
+        window_check(&mut app, true);
+        let answer = ask(&mut app, &ctx, command(index));
+        assert!(
+            answer.try_recv().is_err(),
+            "{index}: the request waits for its own check"
+        );
+        let dialog = app.owner.check.as_ref().expect("the request's check");
+        assert!(dialog.question.is_none(), "{index}");
+        assert!(dialog.browser.is_some(), "{index}");
+        app.close_owner_check(Some(&ctx));
+        assert_eq!(answer.try_recv().expect("cancelled").code, "cancelled");
+
+        window_check(&mut app, false);
+        let response = now(&ask(&mut app, &ctx, command(index)));
+        assert_eq!(response.code, "busy", "{index}");
+        assert!(
+            app.owner
+                .check
+                .as_ref()
+                .is_some_and(|dialog| dialog.question.is_some()),
+            "the clicked check stays"
+        );
+        app.close_owner_check(Some(&ctx));
+    }
 }
 
 #[test]

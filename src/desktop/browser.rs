@@ -755,7 +755,7 @@ impl DesktopApp {
                     })
                     .unwrap_or_default();
                 if let Some(identity) = self.browser.unsafe_instance.clone() {
-                    if self.owner.check.is_some() {
+                    if self.owner_check_busy(ctx) {
                         ticket.send(Response::error(
                             "busy",
                             "Finish the owner question in Apassy first.",
@@ -941,7 +941,7 @@ impl DesktopApp {
                 return;
             }
         };
-        if self.owner.check.is_some() {
+        if self.owner_check_busy(ctx) {
             ticket.send(Response::error(
                 "busy",
                 "Another owner check is open in Apassy. Finish it, then try again.",
@@ -1033,7 +1033,7 @@ impl DesktopApp {
                 return;
             }
         }
-        if self.owner.check.is_some() {
+        if self.owner_check_busy(ctx) {
             ticket.send(Response::error(
                 "busy",
                 "Another owner check is open in Apassy. Finish it, then try again.",
@@ -1081,7 +1081,7 @@ impl DesktopApp {
         ticket: BrowserTicket,
         ctx: &egui::Context,
     ) {
-        if self.owner.check.is_some() {
+        if self.owner_check_busy(ctx) {
             ticket.send(Response::error(
                 "busy",
                 "Another owner check is open in Apassy. Finish it, then try again.",

@@ -71,16 +71,22 @@ final class VaultTabsUITests: XCTestCase {
         enter(username, into: app.textFields["Username"], in: app)
         enter("Synthetic-only-password-47!", into: app.secureTextFields["Password"], in: app)
         app.buttons["Save"].tap()
+        assertNoSystemSavePasswordPrompt(app)
 
         XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts[username].waitForExistence(timeout: 5))
         let folder = app.buttons.matching(
             NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "Folder", "Acme › Billing")
         ).firstMatch
-        for _ in 0..<4 where !folder.isHittable { app.swipeUp() }
-        XCTAssertTrue(folder.exists, "The saved credential must retain its inherited Billing destination")
+        // The folder row is on the first screen of the detail. No swipe: scrolling down minimizes
+        // the tab bar (`tabBarMinimizeBehavior(.onScrollDown)`), and Search is tapped next.
+        XCTAssertTrue(
+            folder.waitForExistence(timeout: 5), "The saved credential must retain its inherited Billing destination")
 
-        app.tabBars.buttons["Search"].tap()
+        let searchTab = app.tabBars.buttons["Search"]
+        // A scroll may have minimized the tab bar; a swipe down brings the full bar back.
+        if !searchTab.isHittable { app.swipeDown() }
+        searchTab.tap()
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
@@ -91,6 +97,31 @@ final class VaultTabsUITests: XCTestCase {
         result.firstMatch.tap()
         XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts[username].waitForExistence(timeout: 5))
+    }
+
+    /// Saving a login in Apassy is no sign-in: iOS must not offer to keep it in Apple Passwords.
+    /// Before the fix, its "Save Password?" prompt (Save Password, Not Now) showed about 4 s after
+    /// Save (Xcode Cloud build 1, iPhone 17 Simulator) and covered the tab bar. The prompt is a
+    /// system view: build 2 found its Not Now in the app's tree, so look in the app and SpringBoard.
+    private func assertNoSystemSavePasswordPrompt(_ app: XCUIApplication, for seconds: TimeInterval = 8) {
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let prompt = NSPredicate(
+            format: "label BEGINSWITH[c] %@ OR label ==[c] %@", "Save Password", "Not Now")
+        let marks = [app, springboard].flatMap { root in
+            [root.buttons.matching(prompt).firstMatch, root.staticTexts.matching(prompt).firstMatch]
+        }
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            if let shown = marks.first(where: { $0.exists }) {
+                let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+                shot.name = "system-save-password-prompt"
+                shot.lifetime = .keepAlways
+                add(shot)
+                XCTFail("iOS offered to save the login in Apple Passwords: “\(shown.label)”")
+                return
+            }
+            _ = marks[0].waitForExistence(timeout: 0.5)
+        } while Date() < deadline
     }
 
     private func enter(_ text: String, into field: XCUIElement, in app: XCUIApplication) {
@@ -139,7 +170,7 @@ final class VaultTabsUITests: XCTestCase {
     func testRequestsWithoutConnectionOffersConnect() {
         let app = launch(["-ApassyOpen", "decisions"])
         XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 15))
-        XCTAssertTrue(app.buttons["Connect Mac"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Connect this iPhone"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["Suggestions"].exists)
         XCTAssertTrue(app.segmentedControls.buttons["History"].exists)
     }
