@@ -433,9 +433,16 @@ pub(super) enum Answer {
     Never,
     AlwaysAsk,
     Disconnect,
+    /// "Allow This Program": allow the capture and keep its program (owner decision D2).
+    Program,
 }
 
 // ---- Pure parts, for the tests. ----
+
+/// The question offers "Allow This Program" next to "Allow Once".
+pub(super) fn offers_program(question: &QuestionInfo) -> bool {
+    question.valid_answers.contains(&AnswerKind::AllowProgram)
+}
 
 /// The time left of a wait of `timeout` that started `age` ago.
 #[cfg(test)]
@@ -2340,6 +2347,13 @@ fn action_bar(ui: &mut egui::Ui, run: &PendingRun, answer: &mut Option<Answer>) 
             if others > 0 && bar_button(ui, "Allow once", Bar::Plain).clicked() {
                 *answer = Some(Answer::Once);
             }
+        } else if offers_program(&run.question) {
+            if bar_button(ui, "Allow Once", Bar::Plain).clicked() {
+                *answer = Some(Answer::Once);
+            }
+            if bar_button(ui, "Allow This Program", Bar::Main).clicked() {
+                *answer = Some(Answer::Program);
+            }
         } else {
             let key = egui::Id::new(("remember-project", run.id));
             let remember = ui
@@ -2694,6 +2708,13 @@ pub(super) fn apply(app: &mut DesktopApp, ctx: &egui::Context, run: &PendingRun,
             }
         }
         Answer::Once => app.allow_once_clicked(OwnerRequest::ApproveRun(run.clone()), ctx),
+        Answer::Program => {
+            if !offers_program(&run.question) {
+                app.set_err("The question no longer offers this answer.");
+                return;
+            }
+            app.ask_owner(OwnerRequest::ApproveProgram(run.clone()), Some(ctx));
+        }
         Answer::Evaluate {
             offer,
             confirmations,
@@ -2820,7 +2841,8 @@ pub(super) fn remote_choice(run: &PendingRun, answer: &Answer) -> Option<Choice>
     Some(match answer {
         Answer::Deny => Choice::Deny,
         Answer::Once => Choice::ApproveOnce,
-        Answer::Evaluate { .. } => return None,
+        // Only on this Mac: a card never offers it.
+        Answer::Evaluate { .. } | Answer::Program => return None,
         Answer::DenyWithComment(comment) => Choice::DenyWithComment {
             comment: crate::broker::approvals::refusal_comment(comment),
         },
@@ -3994,6 +4016,7 @@ fn request_target(request: &OwnerRequest) -> Option<QuestionTarget> {
     match request {
         OwnerRequest::ApproveRun(run)
         | OwnerRequest::ApproveAndRemember(run)
+        | OwnerRequest::ApproveProgram(run)
         | OwnerRequest::ApproveAndEvaluate { run, .. }
         | OwnerRequest::ApproveInProject { run, .. }
         | OwnerRequest::AllowProduction { run, .. }
@@ -4053,6 +4076,7 @@ fn pending_answer(request: &OwnerRequest, run: &PendingRun) -> String {
         )
     };
     match request {
+        OwnerRequest::ApproveProgram(_) => "Allow This Program".to_owned(),
         OwnerRequest::ApproveInProject { action, .. } => in_project(*action),
         OwnerRequest::AllowProduction { action, .. } => production(*action),
         OwnerRequest::CorrectEnvironment {

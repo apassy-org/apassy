@@ -2,9 +2,9 @@
 //! D2 of 2026-12-02; contract vault-v1, schema 36).
 //!
 //! - `program_approval` (local, [`super::merge::LOCAL_TABLES`]: a pushed copy carries
-//!   none of its rows) holds one row for each agent, project, and program path: the size
-//!   and the SHA-256 of the program file that the owner allowed. A capture of that agent
-//!   in that project with a known token command of a program that is not from the system
+//!   none of its rows) holds one row for each agent, project, program path, and known
+//!   command shape: the size and the SHA-256 of the program file that the owner allowed
+//!   with "Allow This Program". A capture of that agent in that project with that shape
 //!   then runs without a question while the program has that content
 //!   (`broker::agent_items`). A program with another content asks again.
 //! - The revoke and the delete of the agent delete its rows (triggers), so an agent that
@@ -43,10 +43,11 @@ CREATE TABLE program_approval (
     project_key TEXT NOT NULL,
     project_label TEXT NOT NULL,
     path TEXT NOT NULL CHECK (length(path) > 0),
+    shape TEXT NOT NULL CHECK (length(shape) > 0),
     size INTEGER NOT NULL CHECK (size >= 0),
     sha256 BLOB NOT NULL CHECK (length(sha256) = 32),
     approved_at INTEGER NOT NULL,
-    UNIQUE (agent_id, project_key, path)
+    UNIQUE (agent_id, project_key, path, shape)
 );
 CREATE TRIGGER program_approval_agent_revoke AFTER UPDATE OF revoked_at ON agent
 WHEN NEW.revoked_at IS NOT NULL BEGIN
@@ -59,7 +60,7 @@ END;
 
 /// What `verify_expected_columns_in` reads for schema 36 and later.
 pub(super) const COLUMNS: [&str; 1] = ["SELECT id, agent_id, project_key, project_label, path, \
-     size, sha256, approved_at FROM program_approval LIMIT 0"];
+     shape, size, sha256, approved_at FROM program_approval LIMIT 0"];
 
 /// The version marks of `version` in `vault_meta` and in the header.
 fn marks_sql(version: i64) -> String {
@@ -159,8 +160,9 @@ mod tests {
             assert!(
                 conn.execute(
                     "INSERT INTO program_approval
-                         (agent_id, project_key, project_label, path, size, sha256, approved_at)
-                     VALUES (1, 'k', 'p', ?1, 1, ?2, 1)",
+                         (agent_id, project_key, project_label, path, shape, size, sha256,
+                          approved_at)
+                     VALUES (1, 'k', 'p', ?1, 'gh auth token', 1, ?2, 1)",
                     rusqlite::params![path, digest],
                 )
                 .is_err(),

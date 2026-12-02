@@ -30,6 +30,7 @@ mod operations;
 pub mod packs;
 pub mod patterns;
 pub mod profile;
+mod program_kind;
 pub mod project;
 pub mod prompts;
 pub mod proxy;

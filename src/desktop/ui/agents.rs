@@ -347,6 +347,13 @@ fn read_facts(app: &DesktopApp, agent_id: u64) -> Option<LocalFacts> {
                 .map(|program| ProgramRow {
                     id: program.id,
                     path: program.path,
+                    // The shape without its optional parts: "gh auth token".
+                    command: program
+                        .shape
+                        .split(' ')
+                        .take_while(|word| !word.starts_with('['))
+                        .collect::<Vec<_>>()
+                        .join(" "),
                     project: if program.project_label.is_empty() {
                         "no project".to_owned()
                     } else {

@@ -633,6 +633,7 @@ fn the_page_lists_the_allowed_programs_with_forget() {
     facts.programs = vec![ProgramRow {
         id: 9,
         path: "/opt/homebrew/bin/gh".to_owned(),
+        command: "gh auth token".to_owned(),
         project: "shop".to_owned(),
     }];
     let page = AgentPage::of(&data, &AgentRef::Local(3), Some(&facts), NOW, 0).expect("page");
@@ -643,7 +644,7 @@ fn the_page_lists_the_allowed_programs_with_forget() {
     for words in [
         "Allowed programs",
         "/opt/homebrew/bin/gh",
-        "in shop",
+        "gh auth token in shop",
         "Forget",
     ] {
         assert!(text.contains(words), "{words}: {text}");

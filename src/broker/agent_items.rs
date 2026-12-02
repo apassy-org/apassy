@@ -36,22 +36,33 @@
 //!   token.
 //! - **Any other command** waits for the owner first: a question "AGENT wants to capture
 //!   the output of: ARGV in PROJECT" with the program as the agent's `PATH` finds it
-//!   (absolute). The question says when the program is not from the system. Only "Allow
-//!   once" or "Deny". It waits like a run question (ADR 0025 §3e): up to the question
-//!   time, the same request again joins it, and an agent has one waiting question. The
-//!   content of the program is hashed before the question ([`pin_program`]). A system
-//!   program is hashed again right before the start, and a change refuses the run. A
-//!   program of the user runs from a private copy of exactly that content
-//!   ([`stage_program`]); a change before the copy refuses the run.
-//! - **A known token command of a program of the user** (owner decision D2, for example
-//!   `/opt/homebrew/bin/gh auth token`) asks the same way the first time, and the
-//!   question says that the answer is kept. "Allow once" keeps the path, the size, and
-//!   the SHA-256 of the program for the agent in its project (`program_approval`,
-//!   schema 36). Then the same command shape with the same content runs without a
-//!   question, from a copy, as a known command does. Another content asks again, and
-//!   the question starts with "This program changed since you approved it." The owner
-//!   forgets a program on the page of the agent. Any other command of such a program
-//!   still asks each time.
+//!   (absolute). The question says when the program is not from the system. "Allow
+//!   Once" or "Deny". It waits like a run question (ADR 0025 §3e): up to the question
+//!   time, the same request again joins it when the program has the same content, and
+//!   an agent has one waiting question. The content of the program is hashed before the
+//!   question ([`pin_program`]), and its kind is read from the same bytes
+//!   ([`ProgramKind`]). A native program of the user that names no file relative to
+//!   itself runs from a private copy of exactly that content ([`stage_program`]); a
+//!   change before the copy refuses the run. A system program, a script, any other file,
+//!   and a native program that loads files relative to itself run in place: they are
+//!   hashed again right before the start, and a change refuses the run. A process of the
+//!   user that changes such a program between that hash and the start runs its own
+//!   content once; only a copy closes that gap, and a copy would not find the files next
+//!   to the program.
+//! - **A known token command of a native program of the user** (owner decision D2, for
+//!   example `/opt/homebrew/bin/gh auth token`) also offers "Allow This Program" when
+//!   the program can be kept ([`keeps_program`]): a native file that loads only system
+//!   libraries ([`ProgramKind::can_be_kept`]), outside the working folder and the
+//!   project of the agent, and not a program that runs another program from the
+//!   configuration of the user ([`ALWAYS_ASK_PROGRAMS`]: `aws`, `vault`). That answer
+//!   keeps the path, the command shape that the question showed, the size, and the
+//!   SHA-256 of the program for the agent in its project (`program_approval`, schema
+//!   36). Then the same shape with the same content runs without a question, from a
+//!   copy, with [`KNOWN_PATH`] (never the `PATH` of the request). Another content asks
+//!   again, and the question starts with "This program changed since you approved it."
+//!   Another shape, another command, a script, and any program that cannot be kept ask
+//!   each time. "Allow Once" keeps nothing. The owner forgets a program on the page of
+//!   the agent.
 //! - **A file** inside the git repository of the agent ([`own_tree`]: the root that
 //!   `project_of(cwd)` finds with `.git`, never `cwd` itself or a broad folder) is read
 //!   at once. Any other file waits for the owner the same way. The file is found one
@@ -104,10 +115,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::action_kind::ActionKind;
 use super::approvals::{
-    AnswerKind, ApprovalOutcome, PendingRun, QuestionInfo, QuestionRefusal, Settled,
+    AnswerKind, ApprovalOutcome, PendingRun, QuestionInfo, QuestionRefusal, Settled, baseline_of,
 };
 use super::decide::{BrokerContext, authenticate, lock, locked_response};
 use super::exec;
+use super::program_kind::{Classifier, ProgramKind};
 use super::project::{Project, project_of};
 use super::shell_risk;
 use crate::agent::wire::{Extract, GenerateSpec, RequestFieldSpec, WireResponse, codes};
@@ -137,6 +149,11 @@ pub const MAX_GENERATED_LENGTH: u32 = 128;
 /// `/usr/local/bin`, which is Homebrew's on an Intel Mac and holds software that the
 /// system does not ship on Apple silicon and Linux.
 pub const KNOWN_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin"];
+/// The programs whose token commands run another program that the configuration of the
+/// user names: AWS `credential_process`, and the Vault `token_helper`. That configuration
+/// is not part of the hash of the program, so their commands ask each time: "Allow This
+/// Program" is never offered for them (owner decision of 2026-12-02).
+pub const ALWAYS_ASK_PROGRAMS: &[&str] = &["aws", "vault"];
 /// The `PATH` of a known token command: system folders only, so that a known program
 /// does not start a program of a folder of the user.
 pub const KNOWN_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -1376,11 +1393,12 @@ const PROGRAM_CHANGED_SINCE: &str = "This program changed since you approved it.
 const MAX_PROGRAM_BYTES: u64 = 1 << 30;
 
 /// The program of an allowed command, as the owner was asked about it: the size and the
-/// SHA-256 of the file that its path names.
+/// SHA-256 of the file that its path names, and its kind, read from the same bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ProgramPin {
     size: u64,
     digest: [u8; 32],
+    kind: ProgramKind,
 }
 
 impl ProgramPin {
@@ -1408,14 +1426,15 @@ fn open_program(path: &Path) -> Result<fs::File, String> {
     Ok(file)
 }
 
-/// Read `file` to its end, at most [`MAX_PROGRAM_BYTES`], hash it, and give each part to
-/// `sink` as it comes.
+/// Read `file` to its end, at most [`MAX_PROGRAM_BYTES`], hash it, classify it, and give
+/// each part to `sink` as it comes.
 fn hash_program(
     file: fs::File,
     mut sink: impl FnMut(&[u8]) -> std::io::Result<()>,
 ) -> Result<ProgramPin, String> {
     let unchecked = || PROGRAM_UNCHECKED.to_owned();
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut classifier = Classifier::default();
     let mut size = 0u64;
     let mut buffer = vec![0u8; 64 * 1024];
     let mut reader = file.take(MAX_PROGRAM_BYTES + 1);
@@ -1429,6 +1448,7 @@ fn hash_program(
             return Err(unchecked());
         }
         context.update(&buffer[..read]);
+        classifier.feed(&buffer[..read]);
         sink(&buffer[..read]).map_err(|_| unchecked())?;
     }
     let digest = context
@@ -1436,7 +1456,11 @@ fn hash_program(
         .as_ref()
         .try_into()
         .map_err(|_| unchecked())?;
-    Ok(ProgramPin { size, digest })
+    Ok(ProgramPin {
+        size,
+        digest,
+        kind: classifier.finish(),
+    })
 }
 
 /// Hash the file that `path` names, through one open descriptor of the entry that the
@@ -1484,6 +1508,8 @@ fn stage_program(path: &Path, pin: &ProgramPin, dir: &Path) -> Result<StagedProg
             .mode(0o700)
             .create(dir)
             .map_err(|_| unchecked())?;
+        // The mode does not depend on the umask of the broker.
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| unchecked())?;
     }
     // The folder of this user, which no other user can open.
     let private = fs::symlink_metadata(dir).is_ok_and(|meta| {
@@ -1508,6 +1534,7 @@ fn stage_program(path: &Path, pin: &ProgramPin, dir: &Path) -> Result<StagedProg
         .mode(0o700)
         .create(&folder)
         .map_err(|_| unchecked())?;
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).map_err(|_| unchecked())?;
     let name = path
         .file_name()
         .filter(|name| !name.is_empty())
@@ -1523,6 +1550,9 @@ fn stage_program(path: &Path, pin: &ProgramPin, dir: &Path) -> Result<StagedProg
         .mode(0o700)
         .custom_flags(OFlags::NOFOLLOW.bits() as i32)
         .open(&staged.file)
+        .map_err(|_| unchecked())?;
+    // The copy can run whatever the umask: read, write, and run for its owner only.
+    copy.set_permissions(fs::Permissions::from_mode(0o700))
         .map_err(|_| unchecked())?;
     let copied = hash_program(source, |part| std::io::Write::write_all(&mut copy, part))?;
     drop(copy);
@@ -1684,16 +1714,57 @@ fn known_program(command: &[String], dirs: &[&str], trust: Trust<'_>) -> Option<
         .find(|path| trusted_program(path, trust))
 }
 
-/// Whether `command` has the shape of a known token command, by the name of its program
-/// and its arguments, wherever the program is.
-fn known_shape(command: &[String]) -> bool {
-    let Some((program, args)) = command.split_first() else {
-        return false;
-    };
+/// The known token command whose shape `command` has, by the name of its program and its
+/// arguments, wherever the program is.
+fn known_shape(command: &[String]) -> Option<&'static KnownCommand> {
+    let (program, args) = command.split_first()?;
     let name = base_name(program);
     KNOWN_COMMANDS
         .iter()
-        .any(|known| known.programs.contains(&name.as_str()) && known.matches(args))
+        .find(|known| known.programs.contains(&name.as_str()) && known.matches(args))
+}
+
+/// Whether the owner can allow `program` for later runs of the known token command
+/// `shape` ("Allow This Program", owner decision D2 and its review of 2026-12-02): a
+/// program of the user (not of the system), a native file that loads only system
+/// libraries ([`ProgramKind::can_be_kept`]), not one of [`ALWAYS_ASK_PROGRAMS`], and
+/// outside the working folder and the project of the agent, also by its resolved path:
+/// a program there can be the work of the agent.
+fn keeps_program(
+    program: &Path,
+    pin: ProgramPin,
+    system: bool,
+    shape: Option<&KnownCommand>,
+    cwd: &Path,
+    project: Option<&Project>,
+) -> bool {
+    let Some(shape) = shape else {
+        return false;
+    };
+    if system
+        || !pin.kind.can_be_kept()
+        || shape
+            .programs
+            .iter()
+            .any(|name| ALWAYS_ASK_PROGRAMS.contains(name))
+    {
+        return false;
+    }
+    let Ok(resolved) = fs::canonicalize(program) else {
+        return false;
+    };
+    let named = lexical(program);
+    let mut folders = vec![cwd.to_path_buf()];
+    folders.extend(project.map(|project| project.root.clone()));
+    folders.into_iter().all(|folder| {
+        let Ok(canonical) = fs::canonicalize(&folder) else {
+            return false;
+        };
+        let folder = lexical(&folder);
+        [&resolved, &named]
+            .iter()
+            .all(|path| !path.starts_with(&canonical) && !path.starts_with(&folder))
+    })
 }
 
 /// The program as the `PATH` of the agent finds it: an absolute path. A name with `/` is
@@ -2225,12 +2296,15 @@ enum ProgramNote {
 /// What a capture question asks the owner about.
 enum Ask<'a> {
     /// Run this command, shown with its resolved program. `known`: a known token command
-    /// ([`known_shape`]). `remember`: an answer "Allow" remembers the program.
+    /// ([`known_shape`]). `pin`: the content of the program; a request joins the waiting
+    /// question only with the same content. `keep`: the question offers "Allow This
+    /// Program" ([`keeps_program`]).
     Command {
         argv: &'a [String],
         known: bool,
         program: ProgramNote,
-        remember: bool,
+        pin: ProgramPin,
+        keep: bool,
     },
     /// Read this file. `other_names`: it has more than one hard link.
     File { path: &'a Path, other_names: bool },
@@ -2260,10 +2334,11 @@ fn busy_request(vault: &Vault, ctx: &BrokerContext, agent: &AgentSummary) -> Opt
 
 /// Ask the owner before a capture runs a command or reads a file that is not known
 /// (ADR 0025 §6). The question waits like a run question: up to the question time, the
-/// same request again joins it, and an agent has one waiting question. Only "Allow once"
-/// or "Deny"; the question keeps no answer (the caller keeps an allowed program of the
-/// user, owner decision D2). `Ok` when the owner allowed it in the same vault session,
-/// and the agent is still connected.
+/// same request again joins it (a command only with the same program content), and an
+/// agent has one waiting question. "Allow Once" or "Deny", and "Allow This Program" when
+/// the command can keep its program (owner decision D2); the caller keeps the program.
+/// `Ok(true)` when the owner answered "Allow This Program", `Ok(false)` for "Allow Once",
+/// both in the same vault session and with the agent still connected.
 fn ask_first(
     ctx: &BrokerContext,
     token: &str,
@@ -2271,7 +2346,7 @@ fn ask_first(
     ask: &Ask<'_>,
     purpose: &str,
     operation: &str,
-) -> Result<(), WireResponse> {
+) -> Result<bool, WireResponse> {
     {
         let guard = lock(&ctx.vault);
         if let Some(vault) = guard.as_ref().filter(|vault| !vault.is_locked())
@@ -2283,10 +2358,7 @@ fn ask_first(
     let place = caller.question_place();
     let (command, question, why) = match ask {
         Ask::Command {
-            argv,
-            known,
-            program,
-            remember,
+            argv, known, program, ..
         } => {
             let refs: Vec<String> = argv
                 .iter()
@@ -2305,9 +2377,6 @@ fn ask_first(
             }
             if matches!(program, ProgramNote::User { .. }) {
                 why.push("The program is not from the system: any process of this user can change it.");
-            }
-            if *remember {
-                why.push("If you allow it, this agent runs this program here again without asking until it changes.");
             }
             why.push("It runs outside the sandbox of the agent, without a secret, and can use the network.");
             let mut why = why.join(" ");
@@ -2364,21 +2433,30 @@ fn ask_first(
             production: false,
             why,
             items: Vec::new(),
-            valid_answers: vec![AnswerKind::Once],
+            valid_answers: match ask {
+                Ask::Command { keep: true, .. } => {
+                    vec![AnswerKind::Once, AnswerKind::AllowProgram]
+                }
+                _ => vec![AnswerKind::Once],
+            },
         },
+    };
+    // A capture uses no credential. A command joins a waiting question only with the
+    // same content of its program: each caller runs and keeps its own content.
+    let baseline = match ask {
+        Ask::Command { pin, .. } => baseline_of(pin),
+        Ask::File { .. } => [0; 32],
     };
     let same_session = || {
         lock(&ctx.vault)
             .as_ref()
             .is_some_and(|vault| !vault.is_locked() && vault.epoch() == caller.epoch)
     };
-    // A capture uses no credential, so there is nothing to check again but the agent:
-    // every call of the agent has the same baseline.
     let settled = ctx.approvals.wait_for_question(
         pending,
         caller.agent.id,
         caller.epoch,
-        [0; 32],
+        baseline,
         ctx.approval_timeout,
         same_session,
     );
@@ -2423,7 +2501,7 @@ fn ask_first(
                     "The agent changed while the owner answered. Send the request again.",
                 ));
             }
-            Ok(())
+            Ok(outcome == ApprovalOutcome::ApprovedAndRemembered)
         }
         ApprovalOutcome::Denied => Err(WireResponse::failure(
             codes::APPROVAL_DENIED,
@@ -2602,12 +2680,14 @@ fn store(
     WireResponse::success(item_answer(vault, summary.id, true, note))
 }
 
-/// Whether the owner allowed this content of the program at `path` for the agent in its
-/// project. A locked vault or another session knows nothing.
+/// Whether the owner allowed this content of the program at `path` with the known
+/// command `shape` for the agent in its project. A locked vault or another session knows
+/// nothing.
 fn program_check(
     ctx: &BrokerContext,
     caller: &Caller,
     path: &str,
+    shape: &str,
     pin: ProgramPin,
 ) -> ProgramCheck {
     lock(&ctx.vault)
@@ -2615,15 +2695,28 @@ fn program_check(
         .filter(|vault| !vault.is_locked() && vault.epoch() == caller.epoch)
         .and_then(|vault| {
             vault
-                .program_check(caller.agent.id, &caller.project_key(), path, pin.content())
+                .program_check(
+                    caller.agent.id,
+                    &caller.project_key(),
+                    path,
+                    shape,
+                    pin.content(),
+                )
                 .ok()
         })
         .unwrap_or(ProgramCheck::Unknown)
 }
 
-/// Remember that the owner allowed this content of the program at `path` for the agent in
-/// its project. A failure only means that the next use asks again.
-fn remember_program(ctx: &BrokerContext, caller: &Caller, path: &str, pin: ProgramPin) {
+/// Remember that the owner allowed this content of the program at `path` with the known
+/// command `shape` for the agent in its project. A failure only means that the next use
+/// asks again.
+fn remember_program(
+    ctx: &BrokerContext,
+    caller: &Caller,
+    path: &str,
+    shape: &str,
+    pin: ProgramPin,
+) {
     let mut guard = lock(&ctx.vault);
     if let Some(vault) = guard
         .as_mut()
@@ -2634,14 +2727,19 @@ fn remember_program(ctx: &BrokerContext, caller: &Caller, path: &str, pin: Progr
             &caller.project_key(),
             &caller.project_label(),
             path,
+            shape,
             pin.content(),
         );
     }
 }
 
-/// Run the allowed program `program` with the content `pin`. A program of the user runs
-/// from a private copy of that content ([`stage_program`]); a system program, which no
-/// process of the user can change, runs by its path after one more hash.
+/// Run the allowed program `program` with the content `pin`. A native program of the user
+/// that names no file relative to itself runs from a private copy of that content
+/// ([`stage_program`], [`ProgramKind::runs_from_copy`]). Any other program runs by its
+/// path after one more hash right before the start: a system program, which no process
+/// of the user can change, and a script or a native program that loads files next to
+/// itself, which a copy would break. Between that hash and the start a process of the
+/// user can still change such a program (the module documentation).
 fn start_pinned(
     ctx: &BrokerContext,
     program: &Path,
@@ -2651,7 +2749,7 @@ fn start_pinned(
     cwd: &Path,
     path: Option<&str>,
 ) -> Result<Zeroizing<String>, WireResponse> {
-    let staged = if system {
+    let staged = if system || !pin.kind.runs_from_copy() {
         if pin_program(program).map_err(refused)? != pin {
             return Err(refused(PROGRAM_CHANGED));
         }
@@ -2704,49 +2802,54 @@ fn obtain(
                     false,
                 ),
                 Some(Plan::Ask(program)) => {
-                    // Pinned before the question. What runs is a copy with this content
-                    // (a program of the user) or the program after one more hash (a
-                    // system program): the content that the owner allowed.
+                    // Pinned before the question: the content and its kind. What runs has
+                    // this content (a copy, or the program after one more hash).
                     let pin = pin_program(&program).map_err(refused)?;
                     let mut shown = command.to_vec();
                     shown[0] = program.display().to_string();
                     let system = trusted_program(&program, ROOT_TRUST);
-                    let known = known_shape(command);
-                    let note = if system {
-                        ProgramNote::System
-                    } else {
-                        match program_check(ctx, caller, &shown[0], pin) {
+                    let shape = known_shape(command);
+                    let keep =
+                        keeps_program(&program, pin, system, shape, cwd, caller.project.as_ref());
+                    // Owner decision D2: an approval is of one known shape, the one that
+                    // the question showed.
+                    let kept = shape.filter(|_| keep).map(KnownCommand::describe);
+                    let note = match &kept {
+                        _ if system => ProgramNote::System,
+                        Some(kept) => match program_check(ctx, caller, &shown[0], kept, pin) {
                             ProgramCheck::Allowed => ProgramNote::Allowed,
                             ProgramCheck::Changed => ProgramNote::User { changed: true },
                             ProgramCheck::Unknown => ProgramNote::User { changed: false },
-                        }
+                        },
+                        None => ProgramNote::User { changed: false },
                     };
-                    // Owner decision D2: a known token command of a program of the user
-                    // that the owner allowed with this content runs as one of the system
-                    // does. Any other command asks.
-                    let asks = !(known && note == ProgramNote::Allowed);
-                    if asks {
-                        let remember = known && matches!(note, ProgramNote::User { .. });
-                        ask_first(
+                    // A program that the owner allowed with this content and this shape
+                    // runs without a question, with the system `PATH` only: the `PATH`
+                    // of the request is not part of what the owner allowed.
+                    let silent = note == ProgramNote::Allowed;
+                    if !silent {
+                        let keep_it = ask_first(
                             ctx,
                             token,
                             caller,
                             &Ask::Command {
                                 argv: &shown,
-                                known,
+                                known: shape.is_some(),
                                 program: note,
-                                remember,
+                                pin,
+                                keep,
                             },
                             purpose,
                             operation,
                         )?;
-                        if remember {
-                            remember_program(ctx, caller, &shown[0], pin);
+                        if let (true, Some(kept)) = (keep_it, &kept) {
+                            remember_program(ctx, caller, &shown[0], kept, pin);
                         }
                     }
+                    let path = if silent { Some(KNOWN_PATH) } else { path };
                     (
                         start_pinned(ctx, &program, pin, system, command, cwd, path)?,
-                        asks,
+                        !silent,
                     )
                 }
                 None => {
@@ -4205,29 +4308,72 @@ mod tests {
         fs::rename(&temporary, path).expect("rename");
     }
 
-    /// Owner decision D2: a program of the user runs from a private copy of the content
-    /// that the owner allowed. A program that changes before its copy is made does not
-    /// run; one that changes after it does not run either, and the copy runs. The copy
-    /// goes when the run ends.
+    /// The C source of the native test programs, by `MODE`: 0 prints its arguments, 1
+    /// starts the program that its first argument names from the `PATH`, 2 prints a fixed
+    /// text, 3 prints nothing. (A copy of a system program of macOS does not run from
+    /// another folder.)
+    const NATIVE_SOURCE: &str = concat!(
+        "#include <stdio.h>\n",
+        "#include <unistd.h>\n",
+        "int main(int argc, char **argv) {\n",
+        "#if MODE == 0\n",
+        "    for (int i = 1; i < argc; i++) printf(\"%s%s\", i > 1 ? \" \" : \"\", argv[i]);\n",
+        "    printf(\"\\n\");\n",
+        "    return 0;\n",
+        "#elif MODE == 1\n",
+        "    if (argc < 2) return 2;\n",
+        "    execvp(argv[1], argv + 1);\n",
+        "    return 127;\n",
+        "#elif MODE == 2\n",
+        "    printf(\"FAKE-changed-canary-7070\\n\");\n",
+        "    return 0;\n",
+        "#else\n",
+        "    return 0;\n",
+        "#endif\n",
+        "}\n",
+    );
+
+    /// A native program of the user, built with the C compiler that links Rust, put at
+    /// `path` in one step.
+    fn write_native(path: &Path, mode: u8) {
+        let work = tempfile::TempDir::new().expect("build folder");
+        let source = work.path().join("tool.c");
+        let built = work.path().join("tool");
+        fs::write(&source, NATIVE_SOURCE).expect("source");
+        let compiler = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let status = std::process::Command::new(compiler)
+            .arg(format!("-DMODE={mode}"))
+            .arg("-o")
+            .arg(&built)
+            .arg(&source)
+            .status()
+            .expect("C compiler");
+        assert!(status.success(), "the C compiler failed");
+        let temporary = path.with_extension("new");
+        fs::copy(&built, &temporary).expect("copy");
+        fs::rename(&temporary, path).expect("rename");
+    }
+
+    /// Owner decision D2: a native program of the user runs from a private copy of the
+    /// content that the owner allowed. A program that changes before its copy is made
+    /// does not run; one that changes after it does not run either, and the copy runs.
+    /// The copy goes when the run ends.
     #[test]
-    fn a_program_of_the_user_runs_exactly_the_content_that_was_allowed() {
+    fn a_native_program_of_the_user_runs_from_a_copy_of_the_allowed_content() {
         let root = tempfile::TempDir::new().expect("temp");
         let root = fs::canonicalize(root.path()).expect("canonical");
         let bin = root.join("bin");
         fs::create_dir(&bin).expect("bin");
         let program = bin.join("synthetic-tool");
-        let swapped = root.join("swapped-ran");
-        let allowed = "#!/bin/sh\nprintf FAKE-allowed-canary-5150\n";
-        let other = format!(
-            "#!/bin/sh\ntouch {}\nprintf FAKE-swapped-canary-5151\n",
-            swapped.display()
-        );
-        write_program(&program, allowed);
+        // The allowed program prints its arguments; the other one prints nothing, so a
+        // run of the other one gives no value.
+        write_native(&program, 0);
         let pin = pin_program(&program).expect("pin");
+        assert_eq!(pin.kind, ProgramKind::Native);
         let programs = root.join("data").join(PROGRAM_DIR);
         fs::create_dir(root.join("data")).expect("data");
         let ctx = program_ctx(programs.clone());
-        let command = argv(&["synthetic-tool"]);
+        let command = argv(&["synthetic-tool", "FAKE-allowed-canary-5150"]);
         let run = |ctx: &BrokerContext| {
             start_pinned(
                 ctx,
@@ -4243,25 +4389,23 @@ mod tests {
         assert_eq!(*run(&ctx).expect("run"), "FAKE-allowed-canary-5150");
         assert_eq!(fs::read_dir(&programs).expect("programs").count(), 0);
         // Changed after the question, before the copy: nothing runs.
-        write_program(&program, &other);
+        write_native(&program, 3);
         let refused = run(&ctx).expect_err("refused");
         assert_eq!(refused.error.expect("error").message, PROGRAM_CHANGED);
-        assert!(!swapped.exists(), "the changed program ran");
         assert_eq!(fs::read_dir(&programs).expect("programs").count(), 0);
         // Changed after the copy, before the start: the copy of the allowed content runs.
-        write_program(&program, allowed);
-        let (at, text) = (program.clone(), other.clone());
+        write_native(&program, 0);
+        let at = program.clone();
         let output = {
             let _hook = on_race(Race::BeforeStart, &program, move || {
-                write_program(&at, &text);
+                write_native(&at, 3);
             });
             run(&ctx).expect("run")
         };
         assert_eq!(*output, "FAKE-allowed-canary-5150");
-        assert!(!swapped.exists(), "the swapped program ran");
         assert_eq!(pin_program(&program).map(|now| now == pin), Ok(false));
         // With no folder for the copies, or one that other users can open, nothing runs.
-        write_program(&program, allowed);
+        write_native(&program, 0);
         assert!(run(&program_ctx(PathBuf::new())).is_err());
         fs::set_permissions(&programs, fs::Permissions::from_mode(0o755)).expect("mode");
         assert!(run(&ctx).is_err());
@@ -4271,6 +4415,129 @@ mod tests {
         fs::create_dir_all(programs.join("left")).expect("left");
         clear_programs(&programs);
         assert!(!programs.exists());
+    }
+
+    /// A script runs in place, so it finds the files next to it: a copy would not. It is
+    /// hashed again right before the start, and a change refuses the run. No copy is made.
+    #[test]
+    fn a_script_of_the_user_runs_in_place_and_finds_the_files_next_to_it() {
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let bin = root.join("bin");
+        fs::create_dir(&bin).expect("bin");
+        fs::write(
+            bin.join("synthetic-lib.sh"),
+            "CANARY=FAKE-sibling-canary-5152\n",
+        )
+        .expect("library");
+        let program = bin.join("synthetic-tool");
+        let changed = root.join("changed-ran");
+        write_program(
+            &program,
+            "#!/bin/sh\n. \"$(dirname \"$0\")/synthetic-lib.sh\"\nprintf %s \"$CANARY\"\n",
+        );
+        let pin = pin_program(&program).expect("pin");
+        assert_eq!(pin.kind, ProgramKind::Other);
+        let programs = root.join("data").join(PROGRAM_DIR);
+        let ctx = program_ctx(programs.clone());
+        let command = argv(&["synthetic-tool"]);
+        let run = || {
+            start_pinned(
+                &ctx,
+                &program,
+                pin,
+                false,
+                &command,
+                &root,
+                Some("/usr/bin:/bin"),
+            )
+        };
+        assert_eq!(*run().expect("run"), "FAKE-sibling-canary-5152");
+        assert!(!programs.exists(), "a script is not copied");
+        write_program(
+            &program,
+            &format!("#!/bin/sh\ntouch {}\nprintf changed\n", changed.display()),
+        );
+        let refused = run().expect_err("refused");
+        assert_eq!(refused.error.expect("error").message, PROGRAM_CHANGED);
+        assert!(!changed.exists(), "the changed script ran");
+    }
+
+    /// "Allow This Program" (owner decisions of 2026-12-02): only a known shape of a
+    /// native program of the user that loads only system libraries, not `aws` or `vault`,
+    /// and outside the working folder and the project of the agent.
+    #[test]
+    fn only_a_native_program_outside_the_agent_folders_can_be_kept() {
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let (bin, work, project_root) = (root.join("bin"), root.join("work"), root.join("repo"));
+        for folder in [&bin, &work, &project_root.join("tools")] {
+            fs::create_dir_all(folder).expect("folder");
+        }
+        let project = Project {
+            key: "synthetic-key".to_owned(),
+            label: "repo".to_owned(),
+            root: project_root.clone(),
+        };
+        let pin = |kind| ProgramPin {
+            size: 1,
+            digest: [7; 32],
+            kind,
+        };
+        let shape = |line: &[&str]| known_shape(&argv(line));
+        let op = shape(&["op", "read", "op://Synthetic/Item/token"]);
+        let tool = bin.join("op");
+        write_native(&tool, 0);
+        let keeps = |program: &Path, kind, system, shape, cwd: &Path| {
+            keeps_program(program, pin(kind), system, shape, cwd, Some(&project))
+        };
+        assert!(keeps(&tool, ProgramKind::Native, false, op, &work));
+        // Not a known shape, a system program, or not a native program of system
+        // libraries only.
+        assert!(!keeps(&tool, ProgramKind::Native, false, None, &work));
+        assert!(!keeps(&tool, ProgramKind::Native, true, op, &work));
+        for kind in [
+            ProgramKind::NativeLinked,
+            ProgramKind::NativeRelative,
+            ProgramKind::Other,
+        ] {
+            assert!(!keeps(&tool, kind, false, op, &work), "{kind:?}");
+        }
+        // A program that runs a program of the configuration of the user.
+        for line in [
+            &["aws", "configure", "get", "synthetic_key"][..],
+            &["vault", "print", "token"],
+        ] {
+            let program = bin.join(line[0]);
+            write_native(&program, 0);
+            assert!(shape(line).is_some(), "{line:?}");
+            assert!(
+                !keeps(&program, ProgramKind::Native, false, shape(line), &work),
+                "{line:?}"
+            );
+        }
+        // Inside the working folder or the project, also by a link from there.
+        let inside = project_root.join("tools").join("op");
+        write_native(&inside, 0);
+        assert!(!keeps(&inside, ProgramKind::Native, false, op, &work));
+        assert!(!keeps(&tool, ProgramKind::Native, false, op, &bin));
+        let link = work.join("op");
+        std::os::unix::fs::symlink(&tool, &link).expect("link");
+        assert!(!keeps(&link, ProgramKind::Native, false, op, &work));
+        let outside = project_root.join("tools").join("outside");
+        std::os::unix::fs::symlink(&tool, &outside).expect("link");
+        assert!(!keeps(&outside, ProgramKind::Native, false, op, &work));
+        // A working folder that the agent names through a link, and a program named
+        // through that folder.
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&work, &alias).expect("link");
+        assert!(!keeps(
+            &alias.join("op"),
+            ProgramKind::Native,
+            false,
+            op,
+            &alias
+        ));
     }
 
     /// Each check against a change between two steps of a file capture is reached: a

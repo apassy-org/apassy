@@ -274,6 +274,10 @@ pub enum OwnerAction {
     },
     /// Approve one waiting run and remember a narrow pattern for later runs (ADR 0010).
     ApproveAndRemember(PendingRun),
+    /// Approve one waiting capture and keep its program by its content for the agent in
+    /// the project ("Allow This Program", owner decision D2). The question must offer
+    /// it. Local owner check only.
+    ApproveProgram(PendingRun),
     /// Approve this run once and authorize future model evaluation in this exact
     /// scope. Future requests still require their own evaluation. Local owner check only.
     ApproveAndEvaluate {
@@ -910,6 +914,7 @@ impl OwnerAction {
             Self::RemovePasskey { .. } => "Remove a passkey",
             Self::DeleteItem { .. } => "Delete a credential",
             Self::AllowAccessOnce { .. } | Self::ApproveRun(_) => "Allow once",
+            Self::ApproveProgram(_) => "Allow this program until it changes",
             Self::AnswerRemoteQuestion { answer, .. }
                 if matches!(**answer, Self::ApproveRun(_)) =>
             {
@@ -994,7 +999,9 @@ impl OwnerAction {
     /// format and line-separator characters become `?` in every text.
     pub fn touch_id_reason(&self) -> String {
         match self {
-            Self::ApproveRun(run) => run_touch_id_reason(run, MAX_REASON_CHARS),
+            Self::ApproveRun(run) | Self::ApproveProgram(run) => {
+                run_touch_id_reason(run, MAX_REASON_CHARS)
+            }
             Self::AnswerRemoteQuestion { asker, answer, .. } => {
                 let prefix = format!(
                     "on {}: ",
@@ -1108,6 +1115,10 @@ impl OwnerAction {
                     short_name(run)
                 )
             }
+            Self::ApproveProgram(run) => format!(
+                "allow a program for agent \"{}\" until it changes",
+                short_name(run)
+            ),
             Self::ApproveAndEvaluate { run, offer, .. } => format!(
                 "approve this run of agent \"{}\" once and allow future model evaluation of {} in \"{}\"",
                 short_name(run),
@@ -1506,6 +1517,7 @@ impl OwnerAction {
         match self {
             Self::ApproveRun(run)
             | Self::ApproveAndRemember(run)
+            | Self::ApproveProgram(run)
             | Self::ApproveAndEvaluate { run, .. }
             | Self::ApproveAndGrant { run, .. }
             | Self::ApproveInProject { run, .. }
@@ -2872,7 +2884,9 @@ fn remote_choice<'a>(
 ) -> Result<(Choice, &'a PendingRun), OwnerAuthError> {
     match action {
         OwnerAction::ApproveRun(run) => Ok((Choice::ApproveOnce, run)),
-        OwnerAction::ApproveAndEvaluate { .. } => Err(OwnerAuthError::RemoteUnsupported),
+        OwnerAction::ApproveAndEvaluate { .. } | OwnerAction::ApproveProgram(_) => {
+            Err(OwnerAuthError::RemoteUnsupported)
+        }
         OwnerAction::ApproveInProject {
             run,
             project,

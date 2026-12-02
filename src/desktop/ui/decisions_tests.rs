@@ -422,6 +422,55 @@ fn compatibility_evaluation_cannot_be_encoded_remotely_and_has_no_ui_draft() {
         .expect("lock settles the question");
 }
 
+/// A capture whose program can be kept shows "Allow Once" and "Allow This Program"
+/// (owner decision D2). "Allow This Program" starts the owner check only when the
+/// question offers it, and it never goes to another Mac.
+#[test]
+fn allow_this_program_shows_only_when_the_question_offers_it() {
+    let dir = TempDir::new().expect("dir");
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    let queue = queue_of(&mut app, &dir);
+    app.place = Place::Decisions;
+    let plain = question(Vec::new(), &[]);
+    assert!(!decisions::offers_program(&plain));
+    let (waiter, pending) = ask(&app, &queue, 1, run("Claude Code", plain));
+    let (text, _) = frames(&mut app, WIDE, 2);
+    assert!(!text.contains("Allow This Program"), "{text}");
+    decisions::apply(
+        &mut app,
+        &egui::Context::default(),
+        &pending,
+        Answer::Program,
+    );
+    assert!(
+        app.owner.check.is_none(),
+        "an unoffered answer needs no check"
+    );
+    queue.deny(pending.id);
+    waiter.join().expect("waiter").expect("denied");
+
+    let mut offered = question(Vec::new(), &[]);
+    offered.valid_answers = vec![AnswerKind::Once, AnswerKind::AllowProgram];
+    assert!(decisions::offers_program(&offered));
+    let (waiter, pending) = ask(&app, &queue, 1, run("Claude Code", offered));
+    let (text, _) = frames(&mut app, WIDE, 2);
+    assert!(text.contains("Allow This Program"), "{text}");
+    assert!(text.contains("Allow Once"), "{text}");
+    assert!(decisions::remote_choice(&pending, &Answer::Program).is_none());
+    decisions::apply(
+        &mut app,
+        &egui::Context::default(),
+        &pending,
+        Answer::Program,
+    );
+    assert!(
+        app.owner.check.is_some(),
+        "Allow This Program needs the owner check"
+    );
+    queue.deny(pending.id);
+    waiter.join().expect("waiter").expect("denied");
+}
+
 /// `frames` frames of the whole app at `size`. Returns the painted text of the last one,
 /// and each text that runs past the right edge of its clip.
 fn frames(app: &mut DesktopApp, size: Vec2, frames: usize) -> (String, Vec<String>) {

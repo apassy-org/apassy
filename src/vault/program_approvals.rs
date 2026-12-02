@@ -1,10 +1,11 @@
 //! The programs that the owner allowed for a capture (owner decision D2 of 2026-12-02,
 //! table `program_approval` of schema 36, `schema36.rs`).
 //!
-//! A row is one program path for one agent in one project, with the size and the SHA-256
-//! of the file that the owner allowed. The broker reads it before a capture
-//! (`broker::agent_items`): the same path with the same content needs no question for a
-//! known token command; another content asks again and says that the program changed.
+//! A row is one program path and one known command shape for one agent in one project,
+//! with the size and the SHA-256 of the file that the owner allowed with "Allow This
+//! Program". The broker reads it before a capture (`broker::agent_items`): the same
+//! path, shape, and content needs no question; another content asks again and says that
+//! the program changed; another shape asks as a new one.
 //! The owner forgets a row on the page of the agent; that takes authority away and needs
 //! no owner check. The table is local: a pushed copy has none of its rows.
 
@@ -16,6 +17,8 @@ use super::{Vault, to_public_id, to_sql_id};
 
 /// The longest program path that a row keeps, in bytes.
 pub const MAX_PROGRAM_PATH_BYTES: usize = 4096;
+/// The longest command shape that a row keeps, in bytes.
+pub const MAX_PROGRAM_SHAPE_BYTES: usize = 512;
 /// The most programs that one agent keeps in one project. The oldest goes first.
 pub const MAX_PROGRAMS_PER_PROJECT: usize = 32;
 
@@ -28,6 +31,8 @@ pub struct ProgramApproval {
     pub project_label: String,
     /// The absolute path of the program as the agent's `PATH` found it.
     pub path: String,
+    /// The known command shape that the owner allowed, such as `gh auth token`.
+    pub shape: String,
     pub size: u64,
     pub sha256: [u8; 32],
     pub approved_at: u64,
@@ -43,7 +48,7 @@ pub struct ProgramContent {
 /// The answer of [`Vault::program_check`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgramCheck {
-    /// No row for this agent, project, and path.
+    /// No row for this agent, project, path, and shape.
     Unknown,
     /// The owner allowed this content.
     Allowed,
@@ -51,9 +56,10 @@ pub enum ProgramCheck {
     Changed,
 }
 
-type Row = (i64, i64, String, String, String, i64, Vec<u8>, i64);
+type Row = (i64, i64, String, String, String, String, i64, Vec<u8>, i64);
 
-const COLUMNS: &str = "id, agent_id, project_key, project_label, path, size, sha256, approved_at";
+const COLUMNS: &str =
+    "id, agent_id, project_key, project_label, path, shape, size, sha256, approved_at";
 
 fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     Ok((
@@ -65,11 +71,12 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         row.get(5)?,
         row.get(6)?,
         row.get(7)?,
+        row.get(8)?,
     ))
 }
 
 fn parse(row: Row) -> VaultResult<ProgramApproval> {
-    let (id, agent_id, project_key, project_label, path, size, sha256, approved_at) = row;
+    let (id, agent_id, project_key, project_label, path, shape, size, sha256, approved_at) = row;
     let sha256: [u8; 32] = sha256
         .try_into()
         .map_err(|_| err(VaultErrorKind::Storage))?;
@@ -79,6 +86,7 @@ fn parse(row: Row) -> VaultResult<ProgramApproval> {
         project_key,
         project_label,
         path,
+        shape,
         size: u64::try_from(size).map_err(|_| err(VaultErrorKind::Storage))?,
         sha256,
         approved_at: from_sql_time(approved_at)?,
@@ -100,20 +108,30 @@ fn checked_path(path: &str) -> VaultResult<&str> {
     Ok(path)
 }
 
+fn checked_shape(shape: &str) -> VaultResult<&str> {
+    if shape.is_empty() || shape.len() > MAX_PROGRAM_SHAPE_BYTES || shape.contains('\0') {
+        return Err(err(VaultErrorKind::InvalidInput));
+    }
+    Ok(shape)
+}
+
 impl Vault {
-    /// Remember that the owner allowed `content` of the program at `path` for the agent
-    /// in the project. A row of the same path takes the new content. Past
-    /// [`MAX_PROGRAMS_PER_PROJECT`] the oldest row of the agent in the project goes.
+    /// Remember that the owner allowed `content` of the program at `path` with the known
+    /// command `shape` for the agent in the project. A row of the same path and shape
+    /// takes the new content. Past [`MAX_PROGRAMS_PER_PROJECT`] the oldest row of the
+    /// agent in the project goes.
     pub fn remember_program(
         &mut self,
         agent_id: u64,
         project_key: &str,
         project_label: &str,
         path: &str,
+        shape: &str,
         content: ProgramContent,
     ) -> VaultResult<()> {
         let agent = to_sql_id(agent_id)?;
         let path = checked_path(path)?;
+        let shape = checked_shape(shape)?;
         let size = i64::try_from(content.size).map_err(|_| err(VaultErrorKind::InvalidInput))?;
         let at = to_sql_time(now_unix())?;
         let tx = self
@@ -122,9 +140,9 @@ impl Vault {
             .map_err(storage)?;
         tx.execute(
             "INSERT INTO program_approval
-                 (agent_id, project_key, project_label, path, size, sha256, approved_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT (agent_id, project_key, path) DO UPDATE SET
+                 (agent_id, project_key, project_label, path, shape, size, sha256, approved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (agent_id, project_key, path, shape) DO UPDATE SET
                  project_label = excluded.project_label, size = excluded.size,
                  sha256 = excluded.sha256, approved_at = excluded.approved_at",
             rusqlite::params![
@@ -132,6 +150,7 @@ impl Vault {
                 project_key,
                 project_label,
                 path,
+                shape,
                 size,
                 content.sha256.as_slice(),
                 at
@@ -148,13 +167,14 @@ impl Vault {
         tx.commit().map_err(storage)
     }
 
-    /// Whether the owner allowed `content` of the program at `path` for the agent in the
-    /// project.
+    /// Whether the owner allowed `content` of the program at `path` with the known command
+    /// `shape` for the agent in the project.
     pub fn program_check(
         &self,
         agent_id: u64,
         project_key: &str,
         path: &str,
+        shape: &str,
         content: ProgramContent,
     ) -> VaultResult<ProgramCheck> {
         let agent = to_sql_id(agent_id)?;
@@ -163,9 +183,9 @@ impl Vault {
             .query_row(
                 &format!(
                     "SELECT {COLUMNS} FROM program_approval
-                     WHERE agent_id = ?1 AND project_key = ?2 AND path = ?3"
+                     WHERE agent_id = ?1 AND project_key = ?2 AND path = ?3 AND shape = ?4"
                 ),
-                rusqlite::params![agent, project_key, path],
+                rusqlite::params![agent, project_key, path, shape],
                 read_row,
             )
             .optional()
@@ -182,14 +202,14 @@ impl Vault {
         )
     }
 
-    /// The programs that the owner allowed for the agent, by project and path.
+    /// The programs that the owner allowed for the agent, by project, path, and shape.
     pub fn program_approvals(&self, agent_id: u64) -> VaultResult<Vec<ProgramApproval>> {
         let agent = to_sql_id(agent_id)?;
         let conn = self.conn_ref()?;
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {COLUMNS} FROM program_approval WHERE agent_id = ?1
-                 ORDER BY project_label, path, id"
+                 ORDER BY project_label, path, shape, id"
             ))
             .map_err(storage)?;
         let rows = stmt.query_map([agent], read_row).map_err(storage)?;
@@ -221,6 +241,7 @@ mod tests {
     use super::*;
 
     const PASS: &str = "synthetic-programs-pass";
+    const GH: &str = "gh auth token [--hostname VALUE]";
 
     fn content(byte: u8, size: u64) -> ProgramContent {
         ProgramContent {
@@ -243,42 +264,51 @@ mod tests {
         let (mut vault, one, two) = vault(&dir);
         let gh = "/opt/homebrew/bin/gh";
         assert_eq!(
-            vault.program_check(one, "k1", gh, content(1, 10)).unwrap(),
+            vault
+                .program_check(one, "k1", gh, GH, content(1, 10))
+                .unwrap(),
             ProgramCheck::Unknown
         );
         vault
-            .remember_program(one, "k1", "shop", gh, content(1, 10))
+            .remember_program(one, "k1", "shop", gh, GH, content(1, 10))
             .unwrap();
         assert_eq!(
-            vault.program_check(one, "k1", gh, content(1, 10)).unwrap(),
+            vault
+                .program_check(one, "k1", gh, GH, content(1, 10))
+                .unwrap(),
             ProgramCheck::Allowed
         );
-        // Another content, size, agent, project, or path.
-        for (agent, key, path, seen, expected) in [
-            (one, "k1", gh, content(2, 10), ProgramCheck::Changed),
-            (one, "k1", gh, content(1, 11), ProgramCheck::Changed),
-            (two, "k1", gh, content(1, 10), ProgramCheck::Unknown),
-            (one, "k2", gh, content(1, 10), ProgramCheck::Unknown),
+        // Another content, size, agent, project, path, or shape.
+        let op = "/opt/homebrew/bin/op";
+        for (agent, key, path, shape, seen, expected) in [
+            (one, "k1", gh, GH, content(2, 10), ProgramCheck::Changed),
+            (one, "k1", gh, GH, content(1, 11), ProgramCheck::Changed),
+            (two, "k1", gh, GH, content(1, 10), ProgramCheck::Unknown),
+            (one, "k2", gh, GH, content(1, 10), ProgramCheck::Unknown),
+            (one, "k1", op, GH, content(1, 10), ProgramCheck::Unknown),
             (
                 one,
                 "k1",
-                "/opt/homebrew/bin/op",
+                gh,
+                "gh api",
                 content(1, 10),
                 ProgramCheck::Unknown,
             ),
         ] {
             assert_eq!(
-                vault.program_check(agent, key, path, seen).unwrap(),
+                vault.program_check(agent, key, path, shape, seen).unwrap(),
                 expected,
                 "{agent} {key} {path}"
             );
         }
         // A new approval of the changed program replaces the row.
         vault
-            .remember_program(one, "k1", "shop", gh, content(2, 10))
+            .remember_program(one, "k1", "shop", gh, GH, content(2, 10))
             .unwrap();
         assert_eq!(
-            vault.program_check(one, "k1", gh, content(2, 10)).unwrap(),
+            vault
+                .program_check(one, "k1", gh, GH, content(2, 10))
+                .unwrap(),
             ProgramCheck::Allowed
         );
         assert_eq!(vault.program_approvals(one).unwrap().len(), 1);
@@ -290,7 +320,14 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let (mut vault, one, two) = vault(&dir);
         vault
-            .remember_program(one, "k1", "shop", "/opt/homebrew/bin/gh", content(1, 10))
+            .remember_program(
+                one,
+                "k1",
+                "shop",
+                "/opt/homebrew/bin/gh",
+                GH,
+                content(1, 10),
+            )
             .unwrap();
         let id = vault.program_approvals(one).unwrap()[0].id;
         assert!(!vault.forget_program(two, id).unwrap());
@@ -305,7 +342,14 @@ mod tests {
         let (mut vault, one, two) = vault(&dir);
         for agent in [one, two] {
             vault
-                .remember_program(agent, "k1", "shop", "/opt/homebrew/bin/gh", content(1, 10))
+                .remember_program(
+                    agent,
+                    "k1",
+                    "shop",
+                    "/opt/homebrew/bin/gh",
+                    GH,
+                    content(1, 10),
+                )
                 .unwrap();
         }
         vault.revoke_agent(one).unwrap();
@@ -317,10 +361,17 @@ mod tests {
     fn a_relative_or_empty_path_is_refused_and_old_rows_go_past_the_limit() {
         let dir = tempfile::TempDir::new().unwrap();
         let (mut vault, one, _) = vault(&dir);
+        assert_eq!(
+            vault
+                .remember_program(one, "k1", "shop", "/bin/gh", "", content(1, 1))
+                .unwrap_err()
+                .kind(),
+            VaultErrorKind::InvalidInput
+        );
         for path in ["", "gh", "bin/gh", "/bin/g\0h"] {
             assert_eq!(
                 vault
-                    .remember_program(one, "k1", "shop", path, content(1, 1))
+                    .remember_program(one, "k1", "shop", path, GH, content(1, 1))
                     .unwrap_err()
                     .kind(),
                 VaultErrorKind::InvalidInput,
@@ -329,7 +380,7 @@ mod tests {
         }
         for n in 0..=MAX_PROGRAMS_PER_PROJECT {
             vault
-                .remember_program(one, "k1", "shop", &format!("/bin/p{n}"), content(1, 1))
+                .remember_program(one, "k1", "shop", &format!("/bin/p{n}"), GH, content(1, 1))
                 .unwrap();
         }
         let paths: Vec<String> = vault

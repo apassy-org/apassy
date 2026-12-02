@@ -420,9 +420,11 @@ impl Card {
                 action: question.action.as_str().to_owned(),
                 production: question.production,
                 why: question.why.clone(),
+                // "Allow This Program" stays on this Mac (`AnswerKind::remote`).
                 valid_answers: question
                     .valid_answers
                     .iter()
+                    .filter(|kind| kind.remote())
                     .map(|kind| answer_kind_text(*kind))
                     .collect(),
             },
@@ -1528,6 +1530,20 @@ mod tests {
         let mut unknown = Card::from_run_with_version("q", "d", "n", 1, &run, 2);
         unknown.owner_prompt.as_mut().unwrap().reason_headline = "Something new.".into();
         assert_eq!(unknown.reason_kind(), None);
+    }
+
+    /// "Allow This Program" stays on this Mac: the card of such a question offers "Allow
+    /// once", and its digest is the digest of the question as the card has it.
+    #[test]
+    fn a_card_never_offers_allow_program() {
+        let card = r#"{"v":1,"qid":"q","asker":{"device":"d","name":"n"},"created_at":1,"run":{"id":"1","agent":"a","command":[],"cwd":"/","env_names":[],"purpose":"","risk":"","user_request":"","request_source":"","agent_request":"","remember":null},"question":{"id":"1","item_ids":[],"items":[],"project":null,"action":"read","production":false,"why":"","valid_answers":["once"]},"digest":"x"}"#;
+        let mut run = Card::parse(card.as_bytes()).unwrap().to_run().unwrap();
+        run.question.valid_answers = vec![AnswerKind::Once, AnswerKind::AllowProgram];
+        let card = Card::from_run("q", "d", "n", 1, &run);
+        assert_eq!(card.question.valid_answers, vec!["once".to_owned()]);
+        let received = card.to_run().expect("run");
+        assert_eq!(received.question.valid_answers, vec![AnswerKind::Once]);
+        assert_eq!(card.digest, question_digest_v2_hex(&received));
     }
 
     #[test]

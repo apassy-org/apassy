@@ -1026,12 +1026,14 @@ pub(crate) struct LocalFacts {
     pub(crate) programs: Vec<ProgramRow>,
 }
 
-/// One program that the owner allowed for the captures of an agent in one project.
+/// One program that the owner allowed for one command of an agent in one project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProgramRow {
     pub(crate) id: u64,
     /// The absolute path, as the question showed it.
     pub(crate) path: String,
+    /// The command that the approval covers, such as `gh auth token`.
+    pub(crate) command: String,
     pub(crate) project: String,
 }
 
@@ -1558,8 +1560,11 @@ fn programs(ui: &mut Ui, agent: u64, rows: &[ProgramRow]) -> Option<Action> {
                             );
                             ui.add(
                                 Label::new(
-                                    kit::text(format!("in {}", row.project), Font::Callout)
-                                        .color(kit::palette().secondary),
+                                    kit::text(
+                                        format!("{} in {}", row.command, row.project),
+                                        Font::Callout,
+                                    )
+                                    .color(kit::palette().secondary),
                                 )
                                 .truncate(),
                             );
