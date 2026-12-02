@@ -30,11 +30,11 @@ const PSEUDO = {
   ":hover": (s) => s.hover, ":disabled": (s) => s.disabled, ":not(:disabled)": (s) => !s.disabled, ":focus-visible": (s) => s.focus,
 };
 // The value of `name` for a button with `classes` in a state (hover, disabled, focus):
-// the most specific matching rule wins, then the later one. Specificity: classes and
-// pseudo-classes (`:not(x)` counts as x), then the type selector.
+// an !important declaration wins, then the most specific matching rule, then the later
+// one. Specificity: classes and pseudo-classes (`:not(x)` counts as x), then the type.
 function computed(css, name, { classes, hover = false, disabled = false, focus = false }) {
   const state = { hover, disabled, focus };
-  let best = null, bestRank = [-1, -1];
+  let best = null, bestRank = [-1, -1, -1];
   for (const [list, body] of rules(css)) {
     const value = declaration(body, name);
     if (!value) continue;
@@ -44,8 +44,9 @@ function computed(css, name, { classes, hover = false, disabled = false, focus =
       const needs = (m[2].match(/\.[\w-]+/g) || []).map((c) => c.slice(1));
       const pseudos = m[3].match(/:not\(:[\w-]+\)|:[\w-]+/g) || [];
       if (!needs.every((c) => classes.includes(c)) || !pseudos.every((p) => PSEUDO[p]?.(state))) continue;
-      const rank = [needs.length + pseudos.length, m[1] ? 1 : 0];
-      if (rank[0] > bestRank[0] || (rank[0] === bestRank[0] && rank[1] >= bestRank[1])) { best = value; bestRank = rank; }
+      const rank = [/!important/.test(value) ? 1 : 0, needs.length + pseudos.length, m[1] ? 1 : 0];
+      const wins = rank.findIndex((v, i) => v !== bestRank[i]);
+      if (wins === -1 || rank[wins] > bestRank[wins]) { best = value; bestRank = rank; }
     }
   }
   return best;
@@ -130,4 +131,20 @@ test("the contrast check itself: the old dark hover pair fails, white on the fil
   assert.ok(contrast("#303c50", "#10233a") < 2);
   assert.ok(contrast("#0066d6", "#ffffff") >= 4.5);
   assert.ok(contrast("#0052ad", "#ffffff") >= 4.5);
+});
+
+test("field panel: the page cannot restyle the host or the text of the section and its buttons", () => {
+  const sheet = panelCss();
+  const host = /:host\{([^}]*)\}/.exec(sheet)[1];
+  assert.match(host, /^all:initial!important;/, "the host resets every property, beating the page's important rules");
+  for (const property of ["position", "font", "color"]) assert.match(host, new RegExp(`(^|;)${property}:[^;]*!important`), property);
+  const block = (selector) => new RegExp(`(?:^|\\})${selector.replace(/[.*,()]/g, "\\$&")}\\{([^}]*)\\}`).exec(sheet)?.[1] || "";
+  const hardened = block("section,section *,.launcher");
+  for (const property of ["opacity:1", "filter:none", "letter-spacing:normal", "text-indent:0", "-webkit-text-fill-color:currentcolor"]) {
+    assert.ok(hardened.includes(`${property}!important`), property);
+  }
+  assert.match(block("section"), /font:13px[^;]*!important/);
+  assert.match(block("section"), /color:[^;]*!important/);
+  const button = block("button");
+  for (const property of ["font-family", "font-size:13px", "color"]) assert.match(button, new RegExp(`(^|;)${property}[^;]*!important`), property);
 });

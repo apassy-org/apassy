@@ -33,7 +33,7 @@ function twoForms({ signupAction } = {}) {
 }
 const capture = (p) => ({ ...p.api.capture() });
 
-test("after a blur, the popup's capture finds the field the owner was in", () => {
+test("after a blur, the popup's capture finds the field the owner was in", async () => {
   const p = twoForms();
   p.focusIn(p.signUp.password);
   p.clock.now += 4 * MINUTE;
@@ -45,7 +45,7 @@ test("after a blur, the popup's capture finds the field the owner was in", () =>
   assert.equal(result.signup, true);
   assert.equal(result.username, "new@example.com");
   // The token binds that form: a fill reaches the sign-up fields only.
-  const fill = p.api.fill(result.token, p.location.origin, "new@example.com", "made-by-apassy", "new");
+  const fill = await p.api.fill(result.token, p.location.origin, "new@example.com", "made-by-apassy", "new");
   assert.equal(fill.passwords, 2);
   assert.equal(p.signUp.confirm.value, "made-by-apassy");
   assert.equal(p.signIn.password.value, "");
@@ -54,14 +54,41 @@ test("after a blur, the popup's capture finds the field the owner was in", () =>
 test("two forms and nothing remembered: the popup cannot choose", () => {
   const p = twoForms();
   p.blur();
-  assert.deepEqual(capture(p), { ok: false, reason: "ambiguous", source: "single" });
+  assert.deepEqual(capture(p), { ok: false, reason: "ambiguous", source: "single", focusPath: true });
 });
 
-test("a focus that a page script made is not remembered", () => {
+test("a focus that a page script made is not remembered, also when its focus events are trusted", () => {
   const p = twoForms();
   p.focusIn(p.signUp.password, false);
+  p.scriptFocus(p.signIn.password); // el.focus(): trusted focus events, no owner input
   p.blur();
   assert.equal(capture(p).reason, "ambiguous");
+});
+
+test("a Tab into a field is the owner's choice", () => {
+  const p = twoForms();
+  p.tabInto(p.signUp.password);
+  p.blur();
+  assert.equal(capture(p).source, "remembered");
+  assert.equal(capture(p).signup, true);
+});
+
+test("a field that a page script focused in another form than the owner's choice is not taken", () => {
+  const p = twoForms();
+  p.focusIn(p.signUp.password); // the owner clicks the sign-up password
+  p.scriptFocus(p.signIn.username); // then the page moves the focus to the sign-in form
+  assert.deepEqual([capture(p).ok, capture(p).reason], [false, "ambiguous"]);
+  // Typing in it makes it the owner's choice.
+  p.typeIn(p.signIn.username);
+  assert.deepEqual([capture(p).ok, capture(p).source, capture(p).signup], [true, "focus", false]);
+});
+
+test("a page script that moves the focus inside the owner's form keeps that form", () => {
+  const p = twoForms();
+  p.focusIn(p.signUp.email);
+  p.scriptFocus(p.signUp.password); // e.g. the page moves on to the password field
+  const result = capture(p);
+  assert.deepEqual([result.ok, result.source, result.signup], [true, "focus", true]);
 });
 
 test("a remembered field older than five minutes is not used", () => {
@@ -91,10 +118,10 @@ test("a remembered field from another URL of the document is not used", () => {
   assert.equal(capture(p).reason, "ambiguous");
 });
 
-test("a focused field beats the remembered one", () => {
+test("a field that the owner focused later beats the remembered one", () => {
   const p = twoForms();
   p.focusIn(p.signUp.password);
-  p.signIn.username.focus();
+  p.focusIn(p.signIn.username);
   const result = capture(p);
   assert.equal(result.source, "focus");
   assert.equal(result.signup, false);
@@ -104,5 +131,5 @@ test("a remembered field keeps the form-origin check", () => {
   const p = twoForms({ signupAction: "https://other.example/join" });
   p.focusIn(p.signUp.password);
   p.blur();
-  assert.deepEqual(capture(p), { ok: false, reason: "form_origin", source: "remembered", focusAt: 1_000_000 });
+  assert.deepEqual(capture(p), { ok: false, reason: "form_origin", source: "remembered", focusAt: 1_000_000, focusPath: true });
 });

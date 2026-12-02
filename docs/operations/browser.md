@@ -147,6 +147,8 @@ The app checks the site when the popup opens, before the owner check, and again 
 ## 8. Limits
 
 - Cross-origin frames and form actions are not filled. Open the sign-in site in its own tab. Same-origin blank/srcdoc frames are supported.
+- Accepted: a page that re-renders its account field during a Use Strong Password fill, even with the same value, fails closed: nothing is filled, and the saved login can fill it.
+- Accepted: after login suggestions are turned off and on, or after 32 fills in one page, the save banner no longer recognizes a value that Apassy filled there, and can offer it again.
 - Post-submit offers support the top frame on granted sites. Closed page shadow roots are not accessible. Offers require a same-origin document navigation, URL change or removal/hiding of the submitted form within 15 seconds; a site that keeps the same form visible can still use the toolbar's Save this login. Ambiguous or capped metadata results suppress an offer.
 - Metadata lists contain at most 50 accounts, with username filtering before that limit. Targets and nonsecret result messages expire after five minutes. Owner checks wait up to 180 seconds; native transport waits up to 240 seconds and the extension timeout is 250 seconds.
 - A process of your user outside the sandbox can ask for the titles and usernames of the logins of a site while the vault is unlocked. It gets no password without your Touch ID (ADR 0021, D1).

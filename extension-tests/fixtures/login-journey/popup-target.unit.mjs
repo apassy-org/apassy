@@ -47,8 +47,8 @@ const found = (source, focusAt = 0, token = TOKEN, extra = {}) =>
 
 test("the field in a same-origin frame is found when the top frame's focus is in that frame", async () => {
   const { capture, captures } = setup({ frames: [
-    frame(0, { ok: false, reason: "frame", source: "focus" }),
-    frame(3, found("focus", 0, CHILD_TOKEN)),
+    frame(0, { ok: false, reason: "frame", source: "focus", focusPath: true }),
+    frame(3, found("focus", 0, CHILD_TOKEN, { focusPath: true })),
   ] });
   const target = await capture();
   assert.deepEqual({ frameId: target.frameId, documentId: target.documentId, token: target.token }, { frameId: 3, documentId: "CHILD-3", token: CHILD_TOKEN });
@@ -64,16 +64,28 @@ test("a frame of another origin stays refused with the frame message", async () 
   assert.equal(peek.message, MESSAGE.frame);
 });
 
-test("the latest trusted focus wins across frames; the top frame wins a tie", async () => {
+test("the latest owner choice wins across frames; the top frame wins a tie", async () => {
   for (const [topAt, childAt, want] of [[200, 100, 0], [100, 200, 3], [0, 0, 0]]) {
-    const { capture } = setup({ frames: [frame(0, found("remembered", topAt)), frame(3, found("focus", childAt, CHILD_TOKEN))] });
+    const { capture } = setup({ frames: [frame(0, found("remembered", topAt)), frame(3, found("remembered", childAt, CHILD_TOKEN))] });
     assert.equal((await capture()).frameId, want, `${topAt} vs ${childAt}`);
   }
 });
 
-test("two frames that both claim the latest focus are not guessed", async () => {
+test("focus inside a frame: never a remembered field or a stale focused field elsewhere", async () => {
+  const focusInFrame = { ok: false, reason: "frame", source: "focus", focusPath: true };
+  for (const [name, frames] of [
+    ["a remembered field in a same-origin frame", [frame(0, focusInFrame), frame(3, found("remembered", 9, CHILD_TOKEN, { focusPath: false }))]],
+    ["a focused field in a frame off the focus path", [frame(0, focusInFrame), frame(3, found("focus", 9, CHILD_TOKEN, { focusPath: false }))]],
+    ["the top frame's only form", [frame(0, focusInFrame), frame(3, null)]],
+  ]) {
+    const { capture } = setup({ frames });
+    assert.deepEqual(await capture(), { failure: "frame" }, name);
+  }
+});
+
+test("two frames that both claim the latest choice are not guessed", async () => {
   const { capture } = setup({ frames: [frame(0, { ok: false, reason: "no_fields", source: "single" }),
-    frame(3, found("focus", 0, CHILD_TOKEN)), frame(4, found("focus", 0, CHILD_TOKEN))] });
+    frame(3, found("remembered", 7, CHILD_TOKEN)), frame(4, found("remembered", 7, CHILD_TOKEN))] });
   assert.deepEqual(await capture(), { failure: "ambiguous" });
 });
 
@@ -113,7 +125,7 @@ test("state gives the popup the sign-up flag and the account beside a plain targ
   assert.equal(state.state, "empty");
   assert.equal(state.signup, true);
   assert.equal(state.account, "new@example.com");
-  assert.deepEqual(state.target, { tabId: 5, url: URL, origin: ORIGIN, frameId: 0, documentId: "TOP", token: TOKEN });
+  assert.deepEqual(state.target, { tabId: 5, url: URL, origin: ORIGIN, frameId: 0, documentId: "TOP", token: TOKEN, topNav: 0 });
 });
 
 test("Use Strong Password from the popup: the app gets the rule of the form, then the form is filled", async () => {
@@ -121,7 +133,7 @@ test("Use Strong Password from the popup: the app gets the rule of the form, the
   const { page: _page, ...target } = await capture();
   bg.setHost((request, { port }) => port.postMessage(request.cmd === "status" ? ok({ type: "status", version: "0.5.22" })
     : ok({ type: "fill", item: 13, origin: ORIGIN, username: request.username, password: "made-by-apassy" })));
-  const reply = await bg.handle({ type: "create_strong", tabId: 5, url: URL, target, trustedGesture: true });
+  const reply = await bg.handle({ type: "create_strong", tabId: 5, url: URL, target, trustedGesture: true, pageAccount: "new@example.com" });
   assert.equal(reply.ok, true);
   assert.deepEqual(bg.natives[1].sent[0], { v: 1, cmd: "create", url: URL, title: "login.example.com", username: "new@example.com",
     length: 16, symbols: false, trusted_gesture: true });
@@ -134,8 +146,39 @@ test("Use Strong Password from the popup asks nothing of the app without an acco
     [{ rule: { ok: true, length: 8, symbols: true } }, "no_rule"]]) {
     const { bg, capture } = setup({ frames: [frame(0, found("remembered", 5))], ...options });
     const { page: _page, ...target } = await capture();
-    const reply = await bg.handle({ type: "create_strong", tabId: 5, url: URL, target, trustedGesture: true });
+    const reply = await bg.handle({ type: "create_strong", tabId: 5, url: URL, target, trustedGesture: true, pageAccount: "new@example.com" });
     assert.equal(reply.code, code);
     assert.equal(bg.natives.length, 0);
   }
+});
+
+test("the popup acts only for the account it showed: create and save refuse another one", async () => {
+  const { bg, capture } = setup({ frames: [frame(0, found("remembered", 5))], page: { username: "bob@example.com", hasPassword: true } });
+  const { page: _page, ...target } = await capture();
+  for (const message of [
+    { type: "create_strong", pageAccount: "alice@example.com" },
+    { type: "save", title: "Example", username: "alice@example.com", pageAccount: "alice@example.com" },
+    { type: "create", title: "Example", username: "alice@example.com", length: 20, symbols: true, pageAccount: "alice@example.com" },
+  ]) {
+    const reply = await bg.handle({ tabId: 5, url: URL, target, trustedGesture: true, ...message });
+    assert.deepEqual([reply.ok, reply.code, reply.message], [false, "account_changed", "The account on the page changed. Open Apassy again."], message.type);
+  }
+  assert.equal(bg.natives.length, 0);
+  // create_strong must say which account it showed.
+  assert.equal((await bg.handle({ type: "create_strong", tabId: 5, url: URL, target, trustedGesture: true })).code, "bad_request");
+});
+
+test("a route change of the top document ends a target, also one in a frame", async () => {
+  const { bg, capture } = setup({ frames: [frame(0, { ok: false, reason: "frame", source: "focus", focusPath: true }),
+    frame(3, found("focus", 0, CHILD_TOKEN, { focusPath: true }))] });
+  const { page: _page, ...target } = await capture();
+  assert.equal(target.frameId, 3);
+  bg.chrome.tabs.onUpdated.fire(5, { url: `${ORIGIN}/other` }, { id: 5, url: `${ORIGIN}/other` });
+  bg.tabs.set(5, URL); // and back to the same address
+  bg.chrome.tabs.onUpdated.fire(5, { url: URL }, { id: 5, url: URL });
+  const peek = await bg.handle({ type: "peek", tabId: 5, url: URL, target });
+  assert.equal(peek.code, "page_changed");
+  const reply = await bg.handle({ type: "create_strong", tabId: 5, url: URL, target, trustedGesture: true, pageAccount: "new@example.com" });
+  assert.equal(reply.code, "page_changed");
+  assert.equal(bg.natives.length, 0);
 });

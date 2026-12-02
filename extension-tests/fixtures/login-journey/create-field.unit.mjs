@@ -158,3 +158,28 @@ test("an account that changed on the page during the owner check gets nothing; t
   assert.deepEqual([result.ok, result.code, result.item], [false, "account_changed", 13]);
   assert.match(result.message, /account on the page changed/);
 });
+
+test("rules that changed during the owner check: saved, nothing filled, and the reply says so", async () => {
+  const { bg, create } = setup({ filled: { ok: false, reason: "rules_changed", username: false, password: false, passwords: 0, fields: 2 } });
+  bg.setHost(answer((request) => ok({ type: "fill", item: 13, origin: ORIGIN, username: request.username, password: MADE })));
+  const result = await create();
+  assert.deepEqual([result.ok, result.code, result.item, result.message],
+    [false, "rules_changed", 13, "Saved in Apassy. Not filled: this field's rules changed."]);
+});
+
+test("a fill that the page did not keep in any field, read back after its events, is not a success", async () => {
+  const { bg, create } = setup({ filled: { ok: true, username: false, password: true, passwords: 0, fields: 2 } });
+  bg.setHost(answer((request) => ok({ type: "fill", item: 13, origin: ORIGIN, username: request.username, password: MADE })));
+  const result = await create();
+  assert.deepEqual([result.ok, result.code, result.item], [false, "fill_failed", 13]);
+});
+
+test("a saved login fill with a confirmation left empty is reported, never as full success", async () => {
+  for (const [passwords, code] of [[1, "partial"], [0, "fill_failed"]]) {
+    const { bg } = setup({ filled: { ok: true, username: true, password: true, passwords, fields: 2 } });
+    bg.setHost((request, { port }) => port.postMessage(ok({ type: "fill", item: 7, origin: ORIGIN, username: "u", password: "saved" })));
+    const target = { tabId: 5, frameId: 0, documentId: "DOC-1", token: TOKEN, origin: ORIGIN, url: URL };
+    const reply = await bg.handle({ type: "fill", tabId: 5, url: URL, item: 7, target });
+    assert.deepEqual([reply.ok, reply.code], [false, code]);
+  }
+});

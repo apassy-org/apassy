@@ -1,6 +1,6 @@
 import { test, expect, LOGINS, NEW_PASSWORD, PASSWORD, USERNAME } from "../support/fixtures.mjs";
 import { goto } from "../support/helium.mjs";
-import { shadowButton } from "../cdp/closed-shadow.mjs";
+import { shadowButton, shadowNodes } from "../cdp/closed-shadow.mjs";
 // A temporary extension copy grants localhost, as the existing passkey fixture
 // does. The production manifest and all real browser profiles remain untouched.
 test.use({ loginSiteAccess: true });
@@ -68,7 +68,8 @@ test("focus retrieves metadata only, keyboard choice fills after explicit native
   await choose(page);
   await expect(page.locator("#password")).toHaveValue(PASSWORD);
   expect(h.requests("fill")).toHaveLength(1);
-  expect(h.requests("fill")[0].trusted_gesture).toBe(true);
+  // A key press never reuses a recent approval: Apassy asks the owner again.
+  expect(Object.hasOwn(h.requests("fill")[0], "trusted_gesture")).toBe(false);
   await expect(page.locator("#username")).toHaveValue(USERNAME);
 });
 
@@ -88,7 +89,8 @@ test("same-origin iframe chooser fills only that frame document", async ({ h }) 
   await choose(page, frame);
   await expect(frame.locator("#password")).toHaveValue(PASSWORD);
   expect(h.requests("fill")).toHaveLength(1);
-  expect(h.requests("fill")[0].trusted_gesture).toBe(true);
+  // A key press never reuses a recent approval: Apassy asks the owner again.
+  expect(Object.hasOwn(h.requests("fill")[0], "trusted_gesture")).toBe(false);
 });
 
 test("navigation during owner approval drops the password and retains a safe result", async ({ h }) => {
@@ -184,8 +186,11 @@ async function useStrongPassword(page, field) {
   await expect(page.locator(selector)).toBeFocused();
   await page.keyboard.press("Enter");
 }
+// A create that may reuse a recent approval (a mouse press on a steady panel, or the
+// popup) has trusted_gesture; a key press on the panel does not.
+const REUSE = { trusted_gesture: true };
 const createRequest = (page, username, fields = {}) => ({
-  v: 1, cmd: "create", url: page.url(), title: "localhost", username, length: 20, symbols: true, trusted_gesture: true, ...fields,
+  v: 1, cmd: "create", url: page.url(), title: "localhost", username, length: 20, symbols: true, ...fields,
 });
 
 test("sign-up form: Use Strong Password saves in Apassy, then fills the password and its confirmation", async ({ h }) => {
@@ -244,7 +249,9 @@ test("sign-in and change-password forms keep the account list; only the sign-up 
 test("popup after the field lost focus: a page with two forms still leads with Use Strong Password", async ({ h }) => {
   const page = await signupPage(h, "/new-and-current");
   await page.fill("#join-email", "new@example.com");
-  await page.focus("#new-password");
+  // The owner moves on with Tab: an owner choice, unlike a focus that a script makes.
+  await page.locator("#join-email").press("Tab");
+  await expect(page.locator("#new-password")).toBeFocused();
   await expect(page.locator(selector)).toHaveAttribute("data-state", "signup");
   // Opening the popup can take the focus from the page; a page may also blur its field.
   await page.evaluate(() => document.activeElement.blur());
@@ -260,7 +267,7 @@ test("popup after the field lost focus: a page with two forms still leads with U
   await expect(page.locator("#join-email")).toHaveValue("new@example.com");
   await expect(page.locator("#password")).toHaveValue("");
   await expect(page.locator("#username")).toHaveValue("");
-  expect(h.requests("create")).toEqual([createRequest(page, "new@example.com")]);
+  expect(h.requests("create")).toEqual([createRequest(page, "new@example.com", REUSE)]);
 });
 
 // The guard of the inline actions: a press on a panel that the page covers still
@@ -273,7 +280,7 @@ test("inline press: a mouse press on a steady, uncovered panel reuses the owner 
   await page.waitForTimeout(STEADY_WAIT);
   await shadowButton(cdp, "data-apassy-login-suggestions", "Use Strong Password");
   await expect(page.locator(selector)).toHaveAttribute("data-state", "success");
-  expect(h.requests("create")).toEqual([createRequest(page, "owner@example.com")]);
+  expect(h.requests("create")).toEqual([createRequest(page, "owner@example.com", REUSE)]);
 });
 
 test("inline press: Use Strong Password under a page cover asks the owner again", async ({ h }) => {
@@ -286,21 +293,85 @@ test("inline press: Use Strong Password under a page cover asks the owner again"
   await page.waitForTimeout(400);
   await shadowButton(cdp, "data-apassy-login-suggestions", "Use Strong Password");
   await expect.poll(() => h.requests("create").length).toBe(1);
-  const { trusted_gesture: _gesture, ...fresh } = createRequest(page, "owner@example.com");
-  expect(h.requests("create")).toEqual([fresh]);
+  expect(h.requests("create")).toEqual([createRequest(page, "owner@example.com")]);
 });
 
-test("inline press: Fill under a page cover asks the owner again", async ({ h }) => {
-  const page = await setup(h);
-  await page.focus("#username");
-  await expect(page.locator(selector)).toHaveAttribute("data-state", "list");
-  await page.waitForTimeout(STEADY_WAIT);
-  await coverPage(page);
-  await page.waitForTimeout(400);
-  await page.locator("#username").press("Alt+ArrowDown");
-  await page.keyboard.press("Enter");
-  await expect.poll(() => h.requests("fill").length).toBe(1);
-  expect(Object.hasOwn(h.requests("fill")[0], "trusted_gesture")).toBe(false);
+// A mouse press on the account row whose text includes `title`, through CDP (the panel is a closed shadow root).
+async function pressRow(cdp, title) {
+  const nodes = await shadowNodes(cdp, "data-apassy-login-suggestions");
+  const texts = (n) => [n.nodeType === 3 ? n.nodeValue : "", ...(n.children || []).flatMap(texts)];
+  const row = nodes.find((n) => n.nodeName === "BUTTON" && texts(n).includes(title));
+  if (!row) throw new Error(`no row for ${title}`);
+  const { model } = await cdp.send("DOM.getBoxModel", { nodeId: row.nodeId });
+  const q = model.content, x = (q[0] + q[2] + q[4] + q[6]) / 4, y = (q[1] + q[3] + q[5] + q[7]) / 4;
+  for (const type of ["mousePressed", "mouseReleased"]) await cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+}
+
+for (const covered of [false, true]) {
+  test(`inline press: Fill by mouse ${covered ? "under a page cover asks the owner again" : "on a steady panel reuses the owner check"}`, async ({ h }) => {
+    const page = await setup(h);
+    const cdp = await h.context.newCDPSession(page);
+    await page.focus("#username");
+    await expect(page.locator(selector)).toHaveAttribute("data-state", "list");
+    await page.waitForTimeout(STEADY_WAIT);
+    if (covered) { await coverPage(page); await page.waitForTimeout(400); }
+    await pressRow(cdp, LOGINS[0].title);
+    await expect.poll(() => h.requests("fill").length).toBe(1);
+    expect(Object.hasOwn(h.requests("fill")[0], "trusted_gesture")).toBe(!covered);
+    if (!covered) expect(h.requests("fill")[0].trusted_gesture).toBe(true);
+  });
+}
+
+test("page CSS on the panel's host and on html and body cannot make the panel unreadable", async ({ h }) => {
+  const page = await signupPage(h, "/signup-readonly");
+  await page.addStyleTag({ content: `html, body, [data-apassy-login-suggestions] { color: transparent !important;
+    font-size: 0 !important; letter-spacing: 40px !important; text-indent: -9999px !important; opacity: 0.05 !important;
+    filter: blur(6px) !important; }` });
+  await page.focus("#password");
+  await expect(page.locator(selector)).toHaveAttribute("data-state", "signup");
+  const host = await page.locator(selector).evaluate((el) => {
+    const style = getComputedStyle(el);
+    return { opacity: style.opacity, filter: style.filter, fontSize: style.fontSize, letterSpacing: style.letterSpacing, color: style.color };
+  });
+  expect(host.opacity).toBe("1");
+  expect(host.filter).toBe("none");
+  expect(host.fontSize).toBe("13px");
+  expect(host.letterSpacing).toBe("normal");
+  expect(host.color).not.toBe("rgba(0, 0, 0, 0)");
+  // Inside the closed shadow root, through CDP: the section and the primary button.
+  const cdp = await h.context.newCDPSession(page);
+  const nodes = await shadowNodes(cdp, "data-apassy-login-suggestions");
+  await cdp.send("CSS.enable");
+  const computed = async (node) => Object.fromEntries((await cdp.send("CSS.getComputedStyleForNode", { nodeId: node.nodeId }))
+    .computedStyle.map((p) => [p.name, p.value]));
+  const section = await computed(nodes.find((n) => n.nodeName === "SECTION"));
+  const button = await computed(nodes.find((n) => n.nodeName === "BUTTON" && n.children?.some((c) => c.nodeValue === "Use Strong Password")));
+  for (const [name, style, size, color] of [["section", section, "13px", null], ["button", button, "13px", "rgb(255, 255, 255)"]]) {
+    expect(style["font-size"], name).toBe(size);
+    expect(style["letter-spacing"], name).toBe("normal");
+    expect(style["text-indent"], name).toBe("0px");
+    expect(style.opacity, name).toBe("1");
+    expect(style.filter, name).toBe("none");
+    expect(style.color, name).not.toBe("rgba(0, 0, 0, 0)");
+    if (color) expect(style.color, name).toBe(color);
+  }
+});
+
+test("popup: a field that a page script focused in another form is not taken for the owner's", async ({ h }) => {
+  const page = await signupPage(h, "/new-and-current");
+  // The owner clicks the sign-up password; then the page moves the focus to the sign-in form.
+  await page.locator("#new-password").click();
+  await page.evaluate(() => document.querySelector("#password").focus());
+  let popup = await h.openPopupPage();
+  await popup.locator("#save-open").click();
+  await expect(popup.locator("#note")).toHaveText("Click the password field you want, then open Apassy.");
+  await popup.close();
+  // The owner clicks the sign-in password: now it is the owner's choice.
+  await page.bringToFront();
+  await page.locator("#password").click();
+  popup = await h.openPopupPage();
+  await popup.locator("#save-open").click();
+  await expect(popup.locator("#save-form")).toBeVisible();
 });
 
 // After Use Strong Password the login is in Apassy: submitting the form offers nothing,

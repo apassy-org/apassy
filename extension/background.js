@@ -193,7 +193,17 @@ const CREATED_BUT = {
   host_failed: "Apassy did not answer as expected. Check the new login in Apassy.",
   account_changed: "The account on the page changed. Nothing was filled. The new login is in Apassy.",
   partial: "Saved in Apassy. Confirmation not filled.",
+  rules_changed: "Saved in Apassy. Not filled: this field's rules changed.",
 };
+
+// The popup acts only for the account that it showed; the page must still show it.
+const ACCOUNT_CHANGED = "The account on the page changed. Open Apassy again.";
+const sameAccount = (a, b) => String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+async function pageShows(target, account) {
+  if (account === undefined) return true;
+  const page = await targetCall(target, "read");
+  return Boolean(page?.ok) && sameAccount(page.username, account);
+}
 
 // The answer of a create was lost: the app may have added the login before.
 const MAYBE_CREATED = "Apassy did not answer in time. The new login may be in Apassy: look for it before you try again.";
@@ -455,6 +465,12 @@ async function fill(tabId, url, item, suppliedTarget, trustedGesture = false) {
       if (!result.ok) {
         return { ok: false, code: "no_fields", message: MESSAGES.no_fields };
       }
+      // Read back after the page's events: a password field that lost it is not filled.
+      if (result.password && Number.isInteger(result.fields) && count(result.passwords) < result.fields) {
+        return count(result.passwords)
+          ? failure("partial", "Password filled. Confirmation not filled.")
+          : failure("fill_failed", "The page did not keep the password. Check the form.");
+      }
       return {
         ok: true,
         code: "ok",
@@ -531,7 +547,7 @@ async function peek(tabId, url, suppliedTarget, purpose = "login") {
 // Reads the login that the owner typed on the page and asks Apassy to save
 // it. The password goes from the page to the host only. The reply has a code
 // and a message, never a value.
-async function save(tabId, url, title, username, suppliedTarget, trustedGesture = false) {
+async function save(tabId, url, title, username, suppliedTarget, trustedGesture = false, pageAccount = undefined) {
   const target = await resolveLoginTarget(tabId, url, suppliedTarget);
   return boundLoginAction(target, async () => {
     const changed = "The page changed. Nothing was saved.";
@@ -544,6 +560,7 @@ async function save(tabId, url, title, username, suppliedTarget, trustedGesture 
     let request = null;
     try {
       if (!page.ok) return failure("page_changed", changed);
+      if (pageAccount !== undefined && !sameAccount(page.username, pageAccount)) return failure("account_changed", ACCOUNT_CHANGED);
       if (!password) return failure("no_password");
       // The tab may have gone to another site while the page was read. The
       // password must not be saved for another site.
@@ -572,11 +589,12 @@ async function save(tabId, url, title, username, suppliedTarget, trustedGesture 
 // With bindAccount (Use Strong Password), the page must still show the approved
 // account when the password arrives. Every new-password field must be filled for a
 // plain success; otherwise the reply says that the confirmation was not filled.
-async function create(tabId, url, fields, suppliedTarget, trustedGesture = false, bindAccount = false) {
+async function create(tabId, url, fields, suppliedTarget, trustedGesture = false, bindAccount = false, pageAccount = undefined) {
   const target = await resolveLoginTarget(tabId, url, suppliedTarget);
   return boundLoginAction(target, async () => {
     const tab = await tabOn(tabId, url);
     if (!tab) return failure("page_changed");
+    if (!(await pageShows(target, pageAccount))) return failure("account_changed", ACCOUNT_CHANGED);
     const startOrigin = originOf(tab.url);
 
     const answer = await ask({ cmd: "create", url: tab.url, ...fields, ...(trustedGesture ? { trusted_gesture: true } : {}) });
@@ -602,8 +620,10 @@ async function create(tabId, url, fields, suppliedTarget, trustedGesture = false
       if (result.reason === "target") return failed("page_changed");
       if (result.reason === "origin") return failed("page_changed");
       if (result.reason === "account_changed") return failed("account_changed");
+      if (result.reason === "rules_changed") return failed("rules_changed");
       if (!result.ok || !result.password) return failed("no_fields");
-      if (Number.isInteger(result.fields) && count(result.passwords) < result.fields) return failed("partial");
+      // Read back after the page's events: every new-password field must hold it.
+      if (Number.isInteger(result.fields) && count(result.passwords) < result.fields) return failed(count(result.passwords) ? "partial" : "fill_failed");
       return {
         ok: true,
         code: "ok",
@@ -790,6 +810,10 @@ async function withBadge(action) {
   return result;
 }
 
+// The account that the popup showed for the page: absent, or a string of at most 1 KiB.
+const shownAccount = (message) => message.pageAccount === undefined ||
+  (typeof message.pageAccount === "string" && bytes(message.pageAccount) <= 1024);
+
 // The one entry point for the popup.
 async function handleMessage(message) {
   const bad = () => ({ ok: false, code: "bad_request", message: MESSAGES.bad_request });
@@ -814,25 +838,27 @@ async function handleMessage(message) {
     case "save": {
       const title = field(message && message.title, 128);
       const username = field(message && message.username, 1024);
-      if (!onPage || !title || !username) return bad();
-      return withBadge(() => save(message.tabId, message.url, title, username, message.target, message.trustedGesture === true));
+      if (!onPage || !title || !username || !shownAccount(message)) return bad();
+      return withBadge(() => save(message.tabId, message.url, title, username, message.target, message.trustedGesture === true, message.pageAccount));
     }
     case "create": {
       const title = field(message && message.title, 128);
       const username = field(message && message.username, 1024);
       const { length, symbols } = message || {};
-      if (!onPage || !title || !username || typeof symbols !== "boolean" ||
+      if (!onPage || !title || !username || typeof symbols !== "boolean" || !shownAccount(message) ||
           !Number.isInteger(length) || length < NEW_LENGTH.min || length > NEW_LENGTH.max) {
         return bad();
       }
-      return withBadge(() => create(message.tabId, message.url, { title, username, length, symbols }, message.target, message.trustedGesture === true));
+      return withBadge(() => create(message.tabId, message.url, { title, username, length, symbols }, message.target,
+        message.trustedGesture === true, false, message.pageAccount));
     }
     case "create_strong": {
-      // "Use Strong Password" on a sign-up form: the same create as the field panel.
-      if (!onPage) return bad();
+      // "Use Strong Password" on a sign-up form: the same create as the field panel, for
+      // the account that the popup showed.
+      if (!onPage || typeof message.pageAccount !== "string" || !shownAccount(message)) return bad();
       const target = await resolveLoginTarget(message.tabId, message.url, message.target);
       if (!target || target.failure) return targetFailure(target);
-      return createStrong(target, message.trustedGesture === true);
+      return createStrong(target, message.trustedGesture === true, message.pageAccount);
     }
     case "fill_code": {
       if (!onPage || !Number.isInteger(message.item)) return bad();

@@ -69,6 +69,7 @@ const NOT_SIGNUPS = {
   "a sign-in heading beats a Get started button": facts({ passwords: [pw(["new-password"])], heading: "Sign in to Example", submit: "Get started" }),
   "a current-password field beats a Get started button": facts({ passwords: [pw(["current-password"])], submit: "Get started" }),
   "a sign-in path beats a Get started button": facts({ submit: "Get started", path: "/login" }),
+  "Get started under a mixed sign-in or sign-up title": facts({ submit: "Get started", title: "Sign in or sign up" }),
   "French: se connecter": facts({ submit: "Se connecter" }),
   "French: mot de passe oublié": facts({ passwords: [pw(["new-password"])], heading: "Mot de passe oublié ?" }),
   "Spanish: iniciar sesión": facts({ submit: "Iniciar sesión" }),
@@ -78,7 +79,7 @@ for (const [name, value] of Object.entries(SIGNUPS)) test(`sign-up: ${name}`, ()
 for (const [name, value] of Object.entries(NOT_SIGNUPS)) test(`not a sign-up: ${name}`, () => assert.equal(signup(value), false));
 
 test("password rule: the default, maxlength, minlength and the 12 to 64 range of the app", () => {
-  assert.deepEqual({ ...passwordRule([{ maxLength: -1, minLength: -1, pattern: "" }]) }, { ok: true, length: 20, symbols: true });
+  assert.deepEqual({ ...passwordRule([{ maxLength: -1, minLength: -1, pattern: null }]) }, { ok: true, length: 20, symbols: true });
   assert.equal(passwordRule([{ maxLength: 16, minLength: -1 }]).length, 16);
   assert.equal(passwordRule([{ maxLength: -1, minLength: 32 }]).length, 32);
   assert.equal(passwordRule([{ maxLength: 40, minLength: 30 }]).length, 30);
@@ -90,33 +91,40 @@ test("password rule: the default, maxlength, minlength and the 12 to 64 range of
   assert.equal(passwordRule([{ maxLength: 64, minLength: 64 }]).length, 64);
 });
 
-test("password rule: a pattern bounds the length and the alphabet of the app's password", () => {
+test("password rule: a strictly simple pattern bounds the length and the alphabet", () => {
   const rule = (pattern, maxLength = -1) => ({ ...passwordRule([{ maxLength, minLength: -1, pattern }]) });
   assert.deepEqual(rule(".{8,}"), { ok: true, length: 20, symbols: true });
-  assert.deepEqual(rule("(?=.*[A-Z])(?=.*[a-z])(?=.*\\d).{12,}"), { ok: true, length: 20, symbols: true });
-  assert.deepEqual(rule("(?=.*[!#$%&*+\\-.:;=?@\\^_~]).{8,64}"), { ok: true, length: 20, symbols: true });
-  assert.deepEqual(rule("(?!.*\\s).{12,40}"), { ok: true, length: 20, symbols: true });
+  assert.deepEqual(rule("^.{12,40}$"), { ok: true, length: 20, symbols: true });
+  assert.deepEqual(rule(".+"), { ok: true, length: 20, symbols: true });
   // Exactly 16 letters and digits: the quantifier sets the length.
   assert.deepEqual(rule("[A-Za-z0-9]{16}"), { ok: true, length: 16, symbols: false });
+  assert.deepEqual(rule("^[A-Za-z0-9]{16}$"), { ok: true, length: 16, symbols: false });
   assert.deepEqual(rule("[A-Za-z0-9]{8,32}"), { ok: true, length: 20, symbols: false });
   assert.deepEqual(rule("^[A-Za-z0-9]{8,14}$"), { ok: true, length: 14, symbols: false });
+  assert.deepEqual(rule("[\\w]{12,}"), { ok: true, length: 20, symbols: false });
   // Refuses only some of the app's symbols (~ and ^): letters and digits only.
   assert.deepEqual(rule("[A-Za-z0-9!@#$%&*]+"), { ok: true, length: 20, symbols: false });
-  assert.deepEqual(rule("^(?=.*[A-Za-z])(?=.*\\d)[A-Za-z\\d@$!%*#?&]{8,}$"), { ok: true, length: 20, symbols: false });
+  assert.deepEqual(rule("[^\\s]{8,64}"), { ok: true, length: 20, symbols: true });
   assert.deepEqual(rule(".{12,14}", 14), { ok: true, length: 14, symbols: true });
-  // A pattern that does not compile is ignored, as the browser ignores it.
-  assert.deepEqual(rule("(unclosed"), { ok: true, length: 20, symbols: true });
 });
 
-test("password rule: no rule when a password of the app could fail the field", () => {
+test("password rule: no rule for any other pattern, or when a password of the app could fail the field", () => {
   for (const [pattern, maxLength = -1] of [
+    [""], // an empty pattern: only an empty value matches
+    ["(?=.*[A-Z])(?=.*[a-z])(?=.*\\d).{12,}"], // lookarounds
+    ["(?!.*\\s).{12,40}"],
+    ["(?:[A-Za-z0-9]){12,}"], // a group
+    ["[a-z]+|[A-Z]+"], // alternation
+    ["[[a-z][A-Z]]{12,}"], // a nested class
+    ["[\\q{ab}a-z]{12,}"], // a v-flag string class
+    ["[\\w--_]{12,}"], // a v-flag set operation
+    ["\\S{12,}"], // an atom that is not a class or "."
+    ["(unclosed"], // does not compile
     ["\\d{6}"], // digits only
     [".{20}", 14], // the pattern wants 20, maxlength allows 14
     ["[A-Za-z0-9]{8}"], // shorter than the app makes
     ["[A-Za-z0-9]{70}"], // longer than the app makes
-    ["(?=.*[!@#$]).{8,}"], // a random password may lack all four
-    ["[a-z]+|[A-Z]+"], // a shape Apassy does not reason about
-    ["(\\w)+\\1"],
+    ["[a-z]{12,}"], // letters only: the app's password has digits
     ["x".repeat(300)], // too long to evaluate
   ]) assert.equal(passwordRule([{ maxLength, minLength: -1, pattern }]).ok, false, pattern);
 });
@@ -147,7 +155,7 @@ function changePassword() {
   return { ...p, fresh };
 }
 
-test("capture reads the DOM: a Backblaze-like page is a sign-up, and the read-only email is its account", () => {
+test("capture reads the DOM: a Backblaze-like page is a sign-up, and the read-only email is its account", async () => {
   const p = backblaze();
   const capture = p.context.apassyLoginTarget.capture(p.password);
   assert.equal(capture.ok, true);
@@ -157,7 +165,7 @@ test("capture reads the DOM: a Backblaze-like page is a sign-up, and the read-on
   assert.equal(read.username, "owner@example.com");
   assert.deepEqual({ ...p.context.apassyLoginTarget.newPassword(capture.token) }, { ok: true, length: 20, symbols: true });
   // The read-only field is shown, never filled.
-  const fill = p.context.apassyLoginTarget.fill(capture.token, p.location.origin, "other@example.com", "synthetic-new", "new");
+  const fill = await p.context.apassyLoginTarget.fill(capture.token, p.location.origin, "other@example.com", "synthetic-new", "new");
   assert.equal(fill.password, true);
   assert.equal(fill.username, false);
   assert.equal(p.email.value, "owner@example.com");
@@ -191,7 +199,7 @@ test("the new-password rule reads maxlength, minlength and pattern of the bound 
   assert.deepEqual({ ...p.context.apassyLoginTarget.newPassword(capture.token) }, { ok: true, length: 16, symbols: false });
 });
 
-test("a filled password is never offered again by the save banner; a typed one still is", () => {
+test("a filled password is never offered again by the save banner; a typed one still is", async () => {
   const p = backblaze();
   const api = p.context.apassyLoginTarget;
   const typed = api.typedTracker({ schedule: () => 0, cancel() {} });
@@ -203,7 +211,7 @@ test("a filled password is never offered again by the save banner; a typed one s
   // A typed password with a read-only email: the banner gets that email.
   assert.deepEqual({ ...api.submission(scope, (field) => typed.has(field)) }, { username: "owner@example.com", password: "typed-by-owner" });
   const capture = api.capture(p.password);
-  api.fill(capture.token, p.location.origin, "owner@example.com", "made-by-apassy", "new");
+  await api.fill(capture.token, p.location.origin, "owner@example.com", "made-by-apassy", "new");
   assert.equal(p.password.value, "made-by-apassy");
   assert.equal(api.submission(scope, (field) => typed.has(field)), null);
 });

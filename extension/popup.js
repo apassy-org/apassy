@@ -202,7 +202,8 @@ function renderSignup(message, isError) {
 
 async function createStrong(event, account) {
   const login = { title: "New account", username: account };
-  const result = await ownerAction(event, { type: "create_strong" }, login);
+  // The account shown here: the page must still show it when Apassy acts.
+  const result = await ownerAction(event, { type: "create_strong", pageAccount: account }, login);
   if (!result) return;
   if (result.code === "partial") {
     // Saved, but a re-rendered form lost its confirmation: Back lists the saved login,
@@ -487,6 +488,8 @@ async function openForm(render, purpose = "login") {
   render(page, {
     title: current.host || "",
     username: String(page.username || "").trim(),
+    // The page's account when the form opened: the page must still show it.
+    pageAccount: String(page.username || ""),
     length: NEW_LENGTH.standard,
     symbols: true,
   });
@@ -581,6 +584,7 @@ async function submitSave(page, values, event) {
       type: "save",
       title: values.title.trim(),
       username: values.username.trim(),
+      pageAccount: values.pageAccount,
     },
     values,
   );
@@ -710,6 +714,7 @@ function renderNew(page, values, message, isError) {
     username: username.box.value,
     length: clampLength(length.value),
     symbols: symbols.checked,
+    pageAccount: values.pageAccount,
   });
   drawForm({
     id: "new-form",
@@ -736,6 +741,7 @@ async function submitNew(page, values, event) {
       username: values.username.trim(),
       length: values.length,
       symbols: values.symbols,
+      pageAccount: values.pageAccount,
     },
     values,
   );

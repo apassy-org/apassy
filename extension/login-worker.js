@@ -99,13 +99,29 @@ async function captureLoginTarget(tabId, url) {
   return chooseLoginFrame(results, tabId, url, origin);
 }
 
+// The count of top-document URL changes of each tab. A target keeps the count at its
+// capture, so a route change of the page also ends a target in one of its frames.
+const tabNavigations = new Map();
+const tabNavigation = (tabId) => tabNavigations.get(tabId) || 0;
+chrome.tabs.onUpdated?.addListener((tabId, change) => { if (change.url) tabNavigations.set(tabId, tabNavigation(tabId) + 1); });
+chrome.tabs.onRemoved?.addListener((tabId) => { tabNavigations.delete(tabId); });
+
 function chooseLoginFrame(results, tabId, url, origin) {
   const frames = (Array.isArray(results) ? results : []).filter((r) => r && Number.isInteger(r.frameId) && r.frameId >= 0 &&
     typeof r.documentId === "string" && r.documentId && r.result && typeof r.result === "object");
   const top = frames.find((r) => r.frameId === 0);
   if (!top) return null;
+  const usable = (r) => r.result.ok || r.result.reason === "form_origin";
+  // The focus is inside a child frame: only a same-origin frame on the focus path with a
+  // focused login field counts. A frame of another origin has the focus otherwise: the
+  // frame refusal, never a remembered field or a form elsewhere.
+  if (top.result.reason === "frame") {
+    const inside = frames.filter((r) => r.frameId !== 0 && r.result.focusPath === true && r.result.source === "focus" && usable(r));
+    return inside.length === 1 ? frameTarget(inside[0], tabId, url, origin) : { failure: "frame" };
+  }
   const at = (r) => (Number.isFinite(r.result.focusAt) ? r.result.focusAt : 0);
-  const explicit = frames.filter((r) => ["focus", "remembered"].includes(r.result.source) && (r.result.ok || r.result.reason === "form_origin"))
+  // An owner's choice: the top frame's focused field, or any frame's remembered one.
+  const explicit = frames.filter((r) => usable(r) && (r.result.source === "remembered" || (r.result.source === "focus" && r.frameId === 0)))
     .sort((a, b) => at(b) - at(a) || (a.frameId === 0 ? -1 : b.frameId === 0 ? 1 : 0));
   let chosen = explicit[0];
   // Two frames that both claim the latest focus: never guess.
@@ -117,9 +133,12 @@ function chooseLoginFrame(results, tabId, url, origin) {
     chosen = singles[0];
     if (!chosen) return { failure: ["no_fields", "form_origin"].includes(top.result.reason) ? top.result.reason : "page_changed" };
   }
+  return frameTarget(chosen, tabId, url, origin);
+}
+function frameTarget(chosen, tabId, url, origin) {
   if (!chosen.result.ok) return { failure: chosen.result.reason === "form_origin" ? "form_origin" : "page_changed" };
   if (typeof chosen.result.token !== "string") return null;
-  return { tabId, url, origin, frameId: chosen.frameId, documentId: chosen.documentId, token: chosen.result.token,
+  return { tabId, url, origin, frameId: chosen.frameId, documentId: chosen.documentId, token: chosen.result.token, topNav: tabNavigation(tabId),
     page: { signup: chosen.result.signup === true, account: typeof chosen.result.username === "string" ? chosen.result.username.trim() : "" } };
 }
 
@@ -130,7 +149,7 @@ function validLoginTarget(target, tabId, url) {
 }
 
 async function targetCall(target, method, args = []) {
-  if (!target || !(await tabOn(target.tabId, target.url))) return null;
+  if (!target || (target.topNav ?? 0) !== tabNavigation(target.tabId) || !(await tabOn(target.tabId, target.url))) return null;
   if (method === "fill") {
     const active = await targetTab();
     if (!active || active.id !== target.tabId) return null;
@@ -161,7 +180,7 @@ async function rememberLoginResult(target, result) {
   const code = Object.hasOwn(MESSAGES, result.code) || ["ok", "cancelled", "busy", "exists", "owner_check_failed", "refused"].includes(result.code)
     ? result.code : "host_failed";
   await chrome.storage.session.set({ [key]: { at: Date.now(), origin: target.origin, documentId: target.documentId,
-    token: target.token, url: target.origin, frameId: target.frameId, tabId: target.tabId,
+    token: target.token, url: target.origin, frameId: target.frameId, tabId: target.tabId, topNav: target.topNav ?? 0,
     ok: result.ok === true, code, message: result.ok ? result.message : MESSAGES[result.code] || "Apassy did not confirm the action. Check the login in Apassy before trying again." } });
 }
 
@@ -228,7 +247,8 @@ async function handleLoginField(message, sender) {
   if (!message || !["login_suggestions", "login_fill", "login_show", "login_create"].includes(message.type) ||
       Object.keys(message).some((key) => !["type", "token", "username", "item", "trustedGesture"].includes(key))) return failure("bad_request");
   const target = { tabId: sender.tab.id, frameId: sender.frameId, documentId: sender.documentId,
-    origin: sender.origin, url: sender.tab.url, token: message.token, inline: true, generation: loginFeatureGeneration };
+    origin: sender.origin, url: sender.tab.url, token: message.token, inline: true, generation: loginFeatureGeneration,
+    topNav: tabNavigation(sender.tab.id) };
   if (!validLoginTarget(target, sender.tab.id, sender.tab.url) || !(await targetCall(target, "read"))?.ok) return failure("page_changed");
   const key = `${target.tabId}:${target.documentId}:${target.token}`;
   if (message.type === "login_show") {
@@ -273,13 +293,15 @@ async function createFromField(message, target) {
       typeof message.trustedGesture !== "boolean") return failure("bad_request");
   return createStrong(target, message.trustedGesture);
 }
-async function createStrong(target, trustedGesture) {
+// `shown`: the account that the popup showed, which the page must still show.
+async function createStrong(target, trustedGesture, shown) {
   const changed = () => failure("page_changed", "The page changed. Nothing was saved.");
   const page = await targetCall(target, "read");
   if (!page?.ok) return changed();
   if (!count(page.newPasswordFields)) return failure("no_fields", "Apassy found no field for a new password.");
   const username = field(page.username, 1024);
   if (!username) return failure("no_username", "Enter an email or username first.");
+  if (shown !== undefined && sameAccount(username, shown) === false) return failure("account_changed", ACCOUNT_CHANGED);
   const rule = await targetCall(target, "newPassword");
   if (!rule || rule.reason === "target") return changed();
   if (rule.ok !== true || !Number.isInteger(rule.length) || rule.length < NEW_LENGTH.min || rule.length > NEW_LENGTH.max ||

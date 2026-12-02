@@ -81,7 +81,10 @@ export class Input extends Element {
   get form() { return this.closest("form"); }
   get labels() { const label = this.closest("label"); return label ? [label] : []; }
   get textContent() { return ""; }
-  getBoundingClientRect() { return this.attrs.hidden ? { width: 0, height: 0 } : { width: 200, height: 32 }; }
+  getBoundingClientRect() {
+    return this.attrs.hidden ? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }
+      : { left: 10, top: 10, right: 210, bottom: 42, width: 200, height: 32 };
+  }
   // `transparent`: opacity 0 on the field, seen only with the opacity check.
   checkVisibility(options = {}) {
     return !this.attrs.hidden && !((options.opacityProperty || options.checkOpacity) && this.attrs.transparent);
@@ -117,7 +120,7 @@ export function page(children, { title = "", path = "/", focus = null, extra = {
   // Window events (popstate, hashchange, pagehide) and the Navigation API's navigate.
   const listeners = new Map();
   const on = (name, fn) => listeners.set(name, [...(listeners.get(name) || []), fn]);
-  const navigation = { addEventListener: (name, fn) => on(`navigation:${name}`, fn) };
+  const navigation = { addEventListener: (name, fn) => on(`navigation:${name}`, fn), get currentEntry() { return { url: location.href }; } };
   const context = vm.createContext({
     document, location, origin: location.origin, HTMLInputElement: Input, crypto: webcrypto, URL, Date,
     Event: class { constructor(type) { this.type = type; } },
@@ -126,14 +129,23 @@ export function page(children, { title = "", path = "/", focus = null, extra = {
       getURL: (file) => `chrome-extension://extension/${file}` } },
     ...extra,
   });
-  context.self = context;
+  context.self = context.top = context;
   const run = (name) => vm.runInContext(extensionSource(name), context, { filename: name });
   if (focus) focus.focus();
-  // A focus of the owner (trusted) or of a page script (isTrusted false) on `field`.
+  const dispatch = (name, event) => { for (const fn of document.listeners.get(name) || []) fn(event); };
+  const focusEvent = (field, isTrusted) => { field.focus(); dispatch("focusin", { isTrusted, composedPath: () => [field] }); };
+  // The owner clicks `field` (a trusted pointerdown, then the focus), or an untrusted
+  // synthetic focus with isTrusted false.
   const focusIn = (field, isTrusted = true) => {
-    field.focus();
-    for (const fn of document.listeners.get("focusin") || []) fn({ isTrusted, composedPath: () => [field] });
+    if (isTrusted) dispatch("pointerdown", { isTrusted: true, button: 0, composedPath: () => [field] });
+    focusEvent(field, isTrusted);
   };
+  // A page script calls field.focus(): the focus events are trusted, but no owner input chose it.
+  const scriptFocus = (field) => focusEvent(field, true);
+  // The owner presses Tab, which moves the focus into `field`.
+  const tabInto = (field) => { dispatch("keydown", { isTrusted: true, key: "Tab", composedPath: () => [document.activeElement] }); focusEvent(field, true); };
+  // The owner types in the focused field.
+  const typeIn = (field) => dispatch("keydown", { isTrusted: true, key: "a", composedPath: () => [field] });
   const fire = (name, event = {}) => { for (const fn of listeners.get(name) || []) fn(event); };
-  return { context, document, location, run, focusIn, fire };
+  return { context, document, location, run, focusIn, scriptFocus, tabInto, typeIn, fire };
 }
