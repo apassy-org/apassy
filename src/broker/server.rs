@@ -196,11 +196,12 @@ pub fn start_with(
     };
     let operations = Arc::new(super::operations::Operations::new()?);
     prepare_directory(socket)?;
-    // Program copies of runs that a stop ended stay no longer (`agent_items::stage_program`).
-    super::agent_items::clear_programs(&ctx.program_dir);
     remove_stale_socket(socket)?;
     let listener = UnixListener::bind(socket)?;
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    // This broker owns the socket now, so no other broker of this folder runs: the
+    // program copies of runs that a stop ended go (`agent_items::stage_program`).
+    super::agent_items::clear_programs(&ctx.program_dir);
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let active = Arc::new(AtomicUsize::new(0));
