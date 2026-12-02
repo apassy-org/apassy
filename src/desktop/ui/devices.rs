@@ -1025,7 +1025,7 @@ fn device_row(g: &mut rows::Group<'_>, device: &DeviceEntry, under: bool, now: u
                         let spoken = format!("Remove {}", device.name);
                         clicked = named_button(ui, label, &spoken, Style::Bordered).clicked();
                     } else if device.waiting() {
-                        ui.add(egui::Spinner::new().size(14.0));
+                        row_spinner(ui);
                     }
                     if let Some(at) = device.last_contact {
                         ui.label(rows::value(last_contact(at, now)).size(12.0));
@@ -1034,6 +1034,29 @@ fn device_row(g: &mut rows::Group<'_>, device: &DeviceEntry, under: bool, now: u
             );
     });
     clicked
+}
+
+/// The spinner of a row whose removal waits for the relay: a light arc of three quarters
+/// that turns once a second, in the secondary color, so each frame shows it whole.
+fn row_spinner(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.ctx().request_repaint();
+    let turn = ui.input(|input| input.time).fract() as f32;
+    let start = turn * std::f32::consts::TAU;
+    const POINTS: usize = 24;
+    let points: Vec<egui::Pos2> = (0..=POINTS)
+        .map(|i| {
+            let angle = start + i as f32 / POINTS as f32 * 1.5 * std::f32::consts::PI;
+            rect.center() + 5.5 * Vec2::new(angle.cos(), angle.sin())
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(
+        points,
+        Stroke::new(1.6, kit::palette().secondary),
+    ));
 }
 
 /// The line of the old hosted team with its one action, "Move to Apassy Connect…".
