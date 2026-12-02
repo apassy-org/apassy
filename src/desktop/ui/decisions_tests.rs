@@ -3694,16 +3694,19 @@ mod window_check {
         })
     }
 
+    /// A question of agent `agent_id` about the guarded key. The queue joins a second
+    /// question of the same agent into the first: two questions need two agents.
     fn guarded(
         app: &DesktopApp,
         queue: &Arc<ApprovalQueue>,
         item_id: u64,
+        agent_id: u64,
         agent: &str,
     ) -> (Waiter, PendingRun) {
         ask(
             app,
             queue,
-            1,
+            agent_id,
             run(agent, question(vec![item(item_id, "Guarded key")], &[])),
         )
     }
@@ -3739,7 +3742,7 @@ mod window_check {
         let dir = TempDir::new().expect("temp dir");
         let (mut app, item_id) = unlocked_app_with_item(&dir);
         let queue = queue_of(&mut app, &dir);
-        let (waiter, pending) = guarded(&app, &queue, item_id, "Codex");
+        let (waiter, pending) = guarded(&app, &queue, item_id, 1, "Codex");
         let screen = WindowScreen::new();
         let window = screen.frames(&mut app, 3);
         assert_eq!(
@@ -3785,7 +3788,7 @@ mod window_check {
         waiter.join().unwrap().unwrap();
 
         // A browser or AutoFill request of the owner ends an automatic check.
-        let (waiter, pending) = guarded(&app, &queue, item_id, "Codex");
+        let (waiter, pending) = guarded(&app, &queue, item_id, 1, "Codex");
         screen.frames(&mut app, 3);
         assert_eq!(
             open_check(&app).and_then(|(_, automatic)| automatic),
@@ -3808,8 +3811,8 @@ mod window_check {
         let dir = TempDir::new().expect("temp dir");
         let (mut app, item_id) = unlocked_app_with_item(&dir);
         let queue = queue_of(&mut app, &dir);
-        let (first_waiter, first) = guarded(&app, &queue, item_id, "Codex");
-        let (second_waiter, second) = guarded(&app, &queue, item_id, "Claude Code");
+        let (first_waiter, first) = guarded(&app, &queue, item_id, 1, "Codex");
+        let (second_waiter, second) = guarded(&app, &queue, item_id, 2, "Claude Code");
         let screen = WindowScreen::new();
         let window = screen.frames(&mut app, 3);
         assert_eq!(
@@ -3870,7 +3873,7 @@ mod window_check {
             (OwnerAuthError::TouchIdCancelled, false),
             (OwnerAuthError::TouchIdFailed, true),
         ] {
-            let (waiter, pending) = guarded(&app, &queue, item_id, "Codex");
+            let (waiter, pending) = guarded(&app, &queue, item_id, 1, "Codex");
             screen.frames(&mut app, 3);
             let status = app.status_seq;
             let (send, _cancel) = touch_id_running(&mut app, Err(error.clone()));
@@ -3894,7 +3897,7 @@ mod window_check {
             assert!(queue.deny(pending.id));
             waiter.join().unwrap().unwrap();
         }
-        let (waiter, pending) = guarded(&app, &queue, item_id, "Codex");
+        let (waiter, pending) = guarded(&app, &queue, item_id, 1, "Codex");
         screen.frames(&mut app, 3);
         let (send, _cancel) = touch_id_running(&mut app, Err(OwnerAuthError::PassphraseRequested));
         send.send(()).unwrap();
@@ -3920,7 +3923,7 @@ mod window_check {
         let dir = TempDir::new().expect("temp dir");
         let (mut app, item_id) = unlocked_app_with_item(&dir);
         let queue = queue_of(&mut app, &dir);
-        let (first_waiter, first) = guarded(&app, &queue, item_id, "Codex");
+        let (first_waiter, first) = guarded(&app, &queue, item_id, 1, "Codex");
         // The second question ends after a few seconds without an answer.
         let (second_waiter, second) = {
             let before: Vec<u64> = queue.pending().iter().map(|run| run.id).collect();
@@ -3934,7 +3937,7 @@ mod window_check {
                 std::thread::spawn(move || {
                     queue.wait_for_evaluation_question(
                         pending,
-                        1,
+                        2,
                         epoch,
                         [0; 32],
                         None,
@@ -4013,7 +4016,7 @@ mod window_check {
         app.owner_ui.session.lock().unwrap();
         app.owner_ui.session.unlock(PASS).unwrap();
         window.observe(true);
-        let (waiter, pending) = guarded(&app, &queue, item_id, "Codex");
+        let (waiter, pending) = guarded(&app, &queue, item_id, 1, "Codex");
         let screen = WindowScreen::new();
         screen.frames(&mut app, 5);
         assert!(app.owner.check.is_none(), "no check starts");
@@ -4025,7 +4028,7 @@ mod window_check {
             ApprovalOutcome::Approved
         );
         window.invalidate();
-        let (waiter, pending) = guarded(&app, &queue, item_id, "Codex");
+        let (waiter, pending) = guarded(&app, &queue, item_id, 1, "Codex");
         screen.frames(&mut app, 3);
         assert_eq!(
             open_check(&app),
@@ -4044,8 +4047,8 @@ mod window_check {
         let dir = TempDir::new().unwrap();
         let (mut app, item_id) = unlocked_app_with_item(&dir);
         let queue = queue_of(&mut app, &dir);
-        let (first_waiter, first) = guarded(&app, &queue, item_id, "Codex");
-        let (second_waiter, second) = guarded(&app, &queue, item_id, "Claude Code");
+        let (first_waiter, first) = guarded(&app, &queue, item_id, 1, "Codex");
+        let (second_waiter, second) = guarded(&app, &queue, item_id, 2, "Claude Code");
         let screen = WindowScreen::new();
         let ctx = egui::Context::default();
         app.prepare_owner(OwnerRequest::Reveal { item_id }, Some(&ctx), false);
