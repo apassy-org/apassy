@@ -423,14 +423,6 @@ fn read_response_head<S: Read>(
     }
 }
 
-fn header_text<'a>(headers: &'a [(String, Zeroizing<Vec<u8>>)], name: &str) -> Vec<&'a str> {
-    headers
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-        .filter_map(|(_, value)| std::str::from_utf8(value).ok())
-        .collect()
-}
-
 /// The coding that a `Transfer-Encoding` value of bytes that are not UTF-8 stands for.
 const UNREADABLE_CODING: &str = "\u{fffd}";
 
@@ -440,7 +432,14 @@ fn framing(
     method: &str,
 ) -> Result<ResponseHead, UpstreamError> {
     let mut content_length = None;
-    for value in header_text(&headers, "content-length") {
+    for (_, value) in headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+    {
+        // A value that is not UTF-8 is not valid. It is never left out: without it the
+        // body would be read until close and the length the upstream sent ignored.
+        let value = std::str::from_utf8(value)
+            .map_err(|_| UpstreamError("The upstream Content-Length is not valid."))?;
         for part in value.split(',') {
             let part = part.trim();
             let parsed: u64 = part
@@ -685,6 +684,14 @@ mod tests {
         ));
         assert!(bad("HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n"));
         assert!(bad("HTTP/1.1 200 OK\r\nContent-Length: 1x\r\n\r\n"));
+        // A value that is not UTF-8 is refused, alone or beside a valid one.
+        for values in [&[&b"3\xff"[..]][..], &[&b"3"[..], &b"\xff"[..]][..]] {
+            let headers = values
+                .iter()
+                .map(|value| ("Content-Length".to_owned(), Zeroizing::new(value.to_vec())))
+                .collect();
+            assert!(framing(200, headers, "GET").is_err(), "{values:?}");
+        }
     }
 
     /// Only `chunked` alone is a transfer coding the relay can undo. `gzip, chunked` is
