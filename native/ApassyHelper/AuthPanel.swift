@@ -110,8 +110,10 @@ final class AuthPanel: NSPanel {
         detail.font = .systemFont(ofSize: 13)
         detail.textColor = .secondaryLabelColor
         detail.alignment = .center
-        detail.maximumNumberOfLines = 3
-        detail.lineBreakMode = .byTruncatingTail
+        // The whole reason, up to the app's 200 characters: no truncation of its own.
+        detail.maximumNumberOfLines = 0
+        detail.lineBreakMode = .byWordWrapping
+        detail.preferredMaxLayoutWidth = 292
         let authentication = LAAuthenticationView(context: context, controlSize: .large)
         let hint = NSTextField(labelWithString: "Touch the Touch ID sensor")
         hint.font = .systemFont(ofSize: 11)

@@ -852,6 +852,27 @@ impl ApprovalQueue {
             .collect()
     }
 
+    /// Runs that wait for a decision, oldest first, with the time left until each one
+    /// stops waiting: its own deadline, which can be shorter than the broker's wait (a
+    /// mail send ends with its task). The question window shows this time.
+    pub fn pending_with_left(&self) -> Vec<(PendingRun, Duration)> {
+        let state = self.state();
+        let now = Instant::now();
+        state
+            .pending
+            .iter()
+            .map(|run| {
+                let left = state
+                    .deadlines
+                    .get(&run.id)
+                    .map_or(Duration::ZERO, |deadline| {
+                        deadline.saturating_duration_since(now)
+                    });
+                (run.clone(), left)
+            })
+            .collect()
+    }
+
     /// Approve a waiting run (goal item A4). `proof` must come from
     /// [`OwnerGate::authorize`] for [`OwnerAction::ApproveRun`] or
     /// [`OwnerAction::ApproveAndRemember`], with the run exactly as it waits now. A
@@ -877,11 +898,7 @@ impl ApprovalQueue {
             return Err(ApprovalRefusal::Stale);
         }
         // A run past its deadline no longer waits, also before its waiter wakes to end it.
-        if state
-            .deadlines
-            .get(&confirmed.id)
-            .is_some_and(|deadline| Instant::now() >= *deadline)
-        {
+        if Self::past_deadline(&state, confirmed.id) {
             return Err(ApprovalRefusal::NotWaiting);
         }
         if let Some(question) = state.questions.get(&confirmed.id) {
@@ -940,6 +957,11 @@ impl ApprovalQueue {
                     }
                     _ => None,
                 };
+                // Checking the proof can wait on the owner window's lifecycle probe:
+                // the deadline is checked again just before the decision, under the lock.
+                if Self::past_deadline(&state, confirmed.id) {
+                    return Err(ApprovalRefusal::NotWaiting);
+                }
                 Self::settle(
                     &mut state,
                     confirmed.id,
@@ -953,6 +975,14 @@ impl ApprovalQueue {
                 Ok(())
             }
         }
+    }
+
+    /// True when the run `id` is past its deadline now.
+    fn past_deadline(state: &QueueState, id: u64) -> bool {
+        state
+            .deadlines
+            .get(&id)
+            .is_some_and(|deadline| Instant::now() >= *deadline)
     }
 
     fn evaluation_choice(
@@ -1890,6 +1920,88 @@ mod tests {
         assert!(
             queue.state().deadlines.is_empty(),
             "the deadline goes with the run"
+        );
+    }
+
+    /// The time left of a waiting run is its own deadline, also when its wait is
+    /// shorter than another run's (a mail send ends with its task).
+    #[test]
+    fn the_time_left_of_a_run_is_its_own_deadline() {
+        let queue = Arc::new(ApprovalQueue::new());
+        let long = start_waiter(&queue);
+        let first = wait_until_pending(&queue);
+        let short = {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || queue.wait_for(run(), Duration::from_secs(2), || true))
+        };
+        let second = loop {
+            if let Some(run) = queue.pending().into_iter().find(|run| run.id != first) {
+                break run.id;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let left: BTreeMap<u64, Duration> = queue
+            .pending_with_left()
+            .into_iter()
+            .map(|(run, left)| (run.id, left))
+            .collect();
+        assert!(left[&first] > Duration::from_secs(3), "{left:?}");
+        assert!(left[&second] <= Duration::from_secs(2), "{left:?}");
+        assert_eq!(short.join().unwrap(), ApprovalOutcome::TimedOut);
+        assert!(queue.deny(first));
+        assert_eq!(long.join().unwrap(), ApprovalOutcome::Denied);
+    }
+
+    /// Checking a proof that reuses the owner window can wait on the window's lifecycle
+    /// probe. The deadline passes during that wait, after the first check of the
+    /// deadline: the approval is still refused, because the queue checks the deadline
+    /// again just before the decision. The probe is the seam: it waits past the deadline
+    /// on the second proof check of `approve`.
+    #[test]
+    fn a_deadline_that_passes_while_the_proof_is_checked_refuses_the_approval() {
+        use super::owner_window::{LifecycleProbe, OwnerFrequency, OwnerWindow};
+        let queue = Arc::new(ApprovalQueue::new());
+        // A question of a known agent: `approve` checks its proof a second time.
+        let waiter = {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || {
+                queue
+                    .wait_for_question(run(), 7, [0; 32], [0; 32], Duration::from_secs(30), || true)
+            })
+        };
+        let id = wait_until_pending(&queue);
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed = Arc::new(AtomicBool::new(false));
+        let window = OwnerWindow::default();
+        {
+            let (calls, armed) = (Arc::clone(&calls), Arc::clone(&armed));
+            window.set_probe(LifecycleProbe(Arc::new(move || {
+                if armed.load(Ordering::SeqCst) && calls.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    while Instant::now() <= deadline + Duration::from_millis(5) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                true
+            })));
+        }
+        window.observe(true);
+        window.configure(OwnerFrequency::UntilLock);
+        window.seed([0; 32], CheckMethod::TouchId, window.generation());
+        let (window_proof, _) = window.ticket([0; 32]).expect("the window is open");
+        let proof = proof_for(&queue, id).with_window_for_test(window_proof);
+        queue.state().deadlines.insert(id, deadline);
+        armed.store(true, Ordering::SeqCst);
+        assert_eq!(queue.approve(proof), Err(ApprovalRefusal::NotWaiting));
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2,
+            "the proof was checked twice"
+        );
+        assert!(queue.state().decisions.is_empty(), "nothing was decided");
+        assert!(queue.deny(id));
+        assert_eq!(
+            waiter.join().unwrap().unwrap().outcome,
+            ApprovalOutcome::Denied
         );
     }
 

@@ -234,14 +234,32 @@ impl OwnerWindow {
         state.healthy_at = active.then_some(now);
     }
     pub(crate) fn seed(&self, epoch: [u8; 32], method: super::CheckMethod, generation: u64) {
+        self.seed_at(epoch, method, generation, None);
+    }
+
+    /// [`Self::seed`] with the time of the check, `at` (`None`: now). A check that ends
+    /// later than it passed ([`WindowSeed`]) starts the window at its own time, so the
+    /// window never lasts longer than the check's time plus the policy, and it never
+    /// replaces a verification that is newer than the check.
+    fn seed_at(
+        &self,
+        epoch: [u8; 32],
+        method: super::CheckMethod,
+        generation: u64,
+        at: Option<Duration>,
+    ) {
         if !self.refresh() {
             return;
         }
         let mut s = self.state.lock().unwrap();
+        let now = self.clock.now();
+        let at = at.unwrap_or(now);
         let reason = if s.generation != generation {
             "generation_changed"
-        } else if !healthy(&s, self.clock.now()) {
+        } else if !healthy(&s, now) {
             "observer_unhealthy"
+        } else if s.verified.is_some_and(|v| v.at > at) {
+            "newer_verification"
         } else if !matches!(
             method,
             // Polkit auth_self is Linux's local owner check (never cached by polkit).
@@ -257,7 +275,7 @@ impl OwnerWindow {
         if reason == "seeded" {
             s.verified = Some(Verification {
                 epoch,
-                at: self.clock.now(),
+                at,
                 lifecycle: s.lifecycle,
                 #[cfg(any(feature = "desktop", test))]
                 method,
@@ -346,26 +364,33 @@ pub(crate) struct WindowSeed {
     epoch: [u8; 32],
     method: super::CheckMethod,
     generation: u64,
+    /// When the check passed, on the window's clock.
+    at: Duration,
 }
 impl WindowSeed {
+    /// The seed of a check that passed now.
     pub(crate) fn new(
         window: OwnerWindow,
         epoch: [u8; 32],
         method: super::CheckMethod,
         generation: u64,
     ) -> Self {
+        let at = window.clock.now();
         Self {
             window,
             epoch,
             method,
             generation,
+            at,
         }
     }
-    /// Seed the window as the check would have when it passed: nothing after a lock, a
-    /// sleep or another revocation since the check began.
+    /// Seed the window as the check would have when it passed, from the time it passed:
+    /// nothing after a lock, a sleep or another revocation since the check began, and
+    /// nothing over a newer verification.
     #[cfg(feature = "desktop")]
     pub(crate) fn apply(self) {
-        self.window.seed(self.epoch, self.method, self.generation);
+        self.window
+            .seed_at(self.epoch, self.method, self.generation, Some(self.at));
     }
 }
 fn healthy(s: &State, _now: Duration) -> bool {
@@ -436,6 +461,59 @@ mod tests {
             assert!(w.ticket([1; 32]).is_none());
         }
     }
+    /// A seed kept back from a check counts from the time of the check: applied later,
+    /// it does not lengthen the window, and it never replaces a newer verification.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn a_kept_seed_counts_from_its_check_and_never_replaces_a_newer_one() {
+        let (w, c) = fixture();
+        w.configure(OwnerFrequency::OneMinute);
+        c.0.store(10, Ordering::SeqCst);
+        let seed = WindowSeed::new(
+            w.clone(),
+            [1; 32],
+            super::super::CheckMethod::TouchId,
+            w.generation(),
+        );
+        // The answer takes effect 50 seconds after the check.
+        c.0.store(60, Ordering::SeqCst);
+        seed.apply();
+        assert!(w.covers([1; 32]), "seeded at 10");
+        c.0.store(70, Ordering::SeqCst);
+        assert!(!w.covers([1; 32]), "10 + 60 s: not extended to 60 + 60 s");
+
+        // A newer check seeded the window first: an older seed changes nothing.
+        let (w, c) = fixture();
+        w.configure(OwnerFrequency::OneMinute);
+        c.0.store(10, Ordering::SeqCst);
+        let old = WindowSeed::new(
+            w.clone(),
+            [1; 32],
+            super::super::CheckMethod::TouchId,
+            w.generation(),
+        );
+        c.0.store(40, Ordering::SeqCst);
+        w.seed([1; 32], super::super::CheckMethod::TouchId, w.generation());
+        old.apply();
+        c.0.store(90, Ordering::SeqCst);
+        assert!(w.covers([1; 32]), "the verification of 40 stays");
+        c.0.store(100, Ordering::SeqCst);
+        assert!(!w.covers([1; 32]));
+
+        // A revocation since the check: the seed does nothing.
+        let (w, _) = fixture();
+        w.configure(OwnerFrequency::UntilLock);
+        let seed = WindowSeed::new(
+            w.clone(),
+            [1; 32],
+            super::super::CheckMethod::TouchId,
+            w.generation(),
+        );
+        w.invalidate();
+        seed.apply();
+        assert!(!w.covers([1; 32]));
+    }
+
     /// The question window asks `covers` each frame: it follows `ticket` for the stored
     /// state, and it never calls the lifecycle probe.
     #[test]

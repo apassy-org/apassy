@@ -58,6 +58,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use unicode_segmentation::UnicodeSegmentation as _;
 use zeroize::Zeroizing;
 
 use super::{EvaluationOffer, FirstUseDeclaration, FirstUseOffer, PendingRun};
@@ -1641,11 +1642,9 @@ pub fn grant_has_production(offer: &FirstUseOffer, chosen: &[FirstUseDeclaration
         .any(|(_, declaration)| declaration.is_some_and(Declaration::is_production))
 }
 
-/// Agent name for the prompt: printable characters only, at most 40 characters.
 /// "approve a run of agent "NAME" with KEY, KEY +2: COMMAND…": the Touch ID text of
 /// Allow once, at most `max` characters. The credentials that do not fit count as "+N",
-/// and the command is quoted as the question window shows it ([`super::shell_words`]),
-/// so its arguments keep their boundaries before it is clipped.
+/// and the command is quoted as the question window shows it ([`quoted_command`]).
 fn run_touch_id_reason(run: &PendingRun, max: usize) -> String {
     const ITEMS: usize = 44;
     let mut text = format!("approve a run of agent \"{}\"", short_name(run));
@@ -1659,32 +1658,67 @@ fn run_touch_id_reason(run: &PendingRun, max: usize) -> String {
         text.push_str(" with ");
         text.push_str(&item_list(&names, ITEMS));
     }
-    let command = super::shell_words(&run.command);
     let room = max.saturating_sub(text.chars().count() + 2);
-    if !command.trim().is_empty() && room >= 8 {
+    let command = quoted_command(&run.command, room);
+    if !command.is_empty() && room >= 8 {
         text.push_str(": ");
-        text.push_str(&clipped(&command, room));
+        text.push_str(&command);
     }
     clipped(&text, max)
+}
+
+/// The command as the question window shows it ([`super::shell_words`]), in at most
+/// `max` characters. An argument that does not fit is clipped first, with "…", and
+/// quoted after, so every quote it opens is closed; the arguments after it are left
+/// out.
+fn quoted_command(command: &[String], max: usize) -> String {
+    let mut out = String::new();
+    for arg in command {
+        let arg = super::shown_path(arg, usize::MAX);
+        let space = usize::from(!out.is_empty());
+        let room = max.saturating_sub(out.chars().count() + space);
+        let whole = super::shell_words(std::slice::from_ref(&arg));
+        let (shown, cut) = if whole.chars().count() <= room {
+            (Some(whole), false)
+        } else {
+            let graphemes: Vec<&str> = arg.graphemes(true).collect();
+            let shown = (0..=graphemes.len().min(room))
+                .rev()
+                .map(|n| super::shell_words(&[format!("{}…", graphemes[..n].concat())]))
+                .find(|quoted| quoted.chars().count() <= room);
+            (shown, true)
+        };
+        let Some(shown) = shown else {
+            break;
+        };
+        if space == 1 {
+            out.push(' ');
+        }
+        out.push_str(&shown);
+        if cut {
+            break;
+        }
+    }
+    out
 }
 
 /// The credential names, as many whole names as fit in `max` characters, and "+N" for
 /// the others: "GitHub token +2". A first name longer than that is clipped.
 fn item_list(names: &[&str], max: usize) -> String {
-    let names: Vec<String> = names
+    let shown: Vec<String> = names
         .iter()
-        .map(|name| clipped(name, MAX_AGENT_NAME_CHARS))
+        .map(|name| shown_name(name, MAX_AGENT_NAME_CHARS))
         .collect();
-    let more = |shown: usize| {
-        let rest = names.len() - shown;
+    let more = |count: usize| {
+        let rest = names.len() - count;
         if rest > 0 {
             format!(" +{rest}")
         } else {
             String::new()
         }
     };
-    for shown in (1..=names.len()).rev() {
-        let text = format!("{}{}", names[..shown].join(", "), more(shown));
+    for count in (1..=shown.len()).rev() {
+        let text = format!("{}{}", shown[..count].join(", "), more(count));
         if text.chars().count() <= max {
             return text;
         }
@@ -1692,29 +1726,64 @@ fn item_list(names: &[&str], max: usize) -> String {
     let suffix = more(1);
     format!(
         "{}{suffix}",
-        clipped(&names[0], max.saturating_sub(suffix.chars().count()))
+        shown_name(names[0], max.saturating_sub(suffix.chars().count()))
     )
 }
 
-/// `text` for a native prompt: control and format characters become `?`, and a longer
-/// text keeps its first `max - 1` characters and ends with "…".
+/// A credential name in a list, at most `max` characters. A name that has a comma, a
+/// quote or a plus, or space at either end, is in double quotes, with its own double
+/// quotes as single ones: the list then reads only one way.
+fn shown_name(name: &str, max: usize) -> String {
+    let clean = super::shown_path(name, usize::MAX);
+    let quote =
+        clean.is_empty() || clean.contains([',', '"', '+']) || clean.trim() != clean.as_str();
+    if quote {
+        format!(
+            "\"{}\"",
+            clipped(&clean.replace('"', "'"), max.saturating_sub(2))
+        )
+    } else {
+        clipped(&clean, max)
+    }
+}
+
+/// `text` for a native prompt: control, format and line-separator characters become
+/// `?`, and a longer text keeps the whole graphemes that fit in `max - 1` characters
+/// and ends with "…". A clip never splits a combining sequence.
 fn clipped(text: &str, max: usize) -> String {
     let clean = super::shown_path(text, usize::MAX);
     if clean.chars().count() <= max {
         return clean;
     }
-    let mut out: String = clean.chars().take(max.saturating_sub(1)).collect();
+    let mut out = first_graphemes(&clean, max.saturating_sub(1));
     out.push('…');
     out
 }
 
+/// The longest start of `text` of whole graphemes in at most `max` characters.
+fn first_graphemes(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    for grapheme in text.graphemes(true) {
+        let length = grapheme.chars().count();
+        if count + length > max {
+            break;
+        }
+        out.push_str(grapheme);
+        count += length;
+    }
+    out
+}
+
+/// Agent name for the prompt: printable characters only, at most 40 characters, whole
+/// graphemes.
 fn short_name(run: &PendingRun) -> String {
     let name: String = run
         .agent
         .chars()
         .filter(|c| !c.is_control() && *c != '"')
-        .take(MAX_AGENT_NAME_CHARS)
         .collect();
+    let name = first_graphemes(&name, MAX_AGENT_NAME_CHARS);
     if name.trim().is_empty() {
         "unknown".to_owned()
     } else {
@@ -1757,8 +1826,8 @@ fn short_device_name(name: &str) -> String {
     let name: String = name
         .chars()
         .filter(|c| !crate::browser::wire::hides_text(*c) && *c != '"')
-        .take(MAX_AGENT_NAME_CHARS)
         .collect();
+    let name = first_graphemes(&name, MAX_AGENT_NAME_CHARS);
     if name.trim().is_empty() {
         "unknown".to_owned()
     } else {
@@ -2093,6 +2162,14 @@ impl OwnerProof {
             local_generation: None,
             seed: None,
         }
+    }
+
+    /// The proof with a proof of the owner window, as a reuse makes it, for the tests of
+    /// the approval queue.
+    #[cfg(test)]
+    pub(crate) fn with_window_for_test(mut self, window: super::owner_window::WindowProof) -> Self {
+        self.window = Some(window);
+        self
     }
 
     /// Read-only delivery fence, never an authorization proof. It cannot mint or
@@ -3820,6 +3897,72 @@ mod touch_id_title_tests {
             quoted.touch_id_reason()
         );
 
+        // A clipped argument is clipped before it is quoted: its quote is closed.
+        for command in [
+            vec!["sh".to_owned(), "-c".to_owned(), "make deploy ".repeat(40)],
+            vec!["echo".to_owned(), "it's a long argument ".repeat(20)],
+        ] {
+            let text = OwnerAction::ApproveRun(run("Codex", vec![item("Key")], command.clone()))
+                .touch_id_reason();
+            let shown = text.split_once(": ").expect("a command").1;
+            assert!(shown.ends_with("…'"), "{shown}");
+            // A shell reads it to the end: every quote it opens is closed.
+            let mut open = false;
+            let mut chars = shown.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\'' {
+                    open = !open;
+                } else if c == '\\' && !open {
+                    chars.next();
+                }
+            }
+            assert!(!open, "{shown}");
+        }
+
+        // A name with a comma, a quote or a plus is quoted: the list reads one way.
+        let names = OwnerAction::ApproveRun(run(
+            "Codex",
+            vec![
+                item("Stripe, live"),
+                item("Key \"A\""),
+                item("Deploy +2"),
+                item("Plain"),
+            ],
+            vec!["true".into()],
+        ));
+        assert!(
+            names
+                .touch_id_reason()
+                .contains(" with \"Stripe, live\", \"Key 'A'\", \"Deploy +2\" +1: true"),
+            "{}",
+            names.touch_id_reason()
+        );
+
+        // A clip keeps whole graphemes: a combining mark stays with its letter.
+        let accents = "e\u{301}".repeat(30);
+        let accented = OwnerAction::ApproveRun(run(
+            &accents,
+            vec![item(&accents)],
+            vec!["echo".into(), accents.clone()],
+        ));
+        let text = accented.touch_id_reason();
+        assert!(
+            text.starts_with(&format!(
+                "approve a run of agent \"{}\"",
+                "e\u{301}".repeat(20)
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(" with {}… ", "e\u{301}".repeat(19)))
+                || text.contains(&format!(" with {}…:", "e\u{301}".repeat(19))),
+            "{text}"
+        );
+        assert!(
+            !text.contains("e…") && !text.contains("\u{301}\u{301}"),
+            "{text}"
+        );
+
         // The credentials that do not fit count.
         let many = OwnerAction::ApproveRun(run(
             "Codex",
@@ -3876,7 +4019,7 @@ mod touch_id_title_tests {
             "{text}"
         );
         assert!(text.contains(" +2: "), "{text}");
-        assert!(text.ends_with('…'), "{text}");
+        assert!(text.ends_with("…'"), "{text}");
         assert_eq!(
             text.chars().count(),
             crate::native::MAX_REASON_CHARS,

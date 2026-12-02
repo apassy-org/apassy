@@ -3201,6 +3201,20 @@ impl DesktopApp {
         self.owner.check.is_some()
     }
 
+    /// The owner acted on the check of the question window (typed or confirmed the
+    /// passphrase, chose Touch ID, system authentication or "Use Passphrase"): it is no
+    /// longer automatic, so a browser request is busy instead of ending it.
+    pub(crate) fn mark_window_check_manual(&mut self) {
+        if let Some(question) = self
+            .owner
+            .check
+            .as_mut()
+            .and_then(|dialog| dialog.question.as_mut())
+        {
+            question.automatic = false;
+        }
+    }
+
     /// Called only after the owner clicks Allow once for this exact pending run.
     pub(crate) fn allow_once_clicked(&mut self, request: OwnerRequest, ctx: &egui::Context) {
         self.prepare_owner(request, Some(ctx), false);
@@ -3756,8 +3770,11 @@ impl DesktopApp {
             OwnerRequest::AnswerRemoteQuestion {
                 remote_id, choice, ..
             } => {
-                let seed = self.owner.deferred_seed.take();
-                self.answer_remote_question(remote_id, choice, Some(proof), seed);
+                // The relay taking the answer does not mean that the asking computer took
+                // it: an answer of the question window to another computer never seeds the
+                // owner window (ADR 0030, amendment 2026-12-02).
+                drop(self.owner.deferred_seed.take());
+                self.answer_remote_question(remote_id, choice, Some(proof));
             }
             OwnerRequest::SaveRemoteCredential { remote_id, .. } => self.send_remote_credential(
                 remote_id,
@@ -4246,10 +4263,16 @@ impl DesktopApp {
                 Err(err @ (OwnerAuthError::WrongPassphrase | OwnerAuthError::EmptyPassphrase)) => {
                     dialog.message = Some(err.message());
                 }
-                // "Use Passphrase", or no Touch ID: the passphrase field of the window.
-                Err(
-                    OwnerAuthError::PassphraseRequested | OwnerAuthError::TouchIdUnavailable { .. },
-                ) => {
+                // "Use Passphrase" in the Touch ID panel: the owner chose the passphrase
+                // field of the window, and the check is theirs now.
+                Err(OwnerAuthError::PassphraseRequested) => {
+                    dialog.message = None;
+                    if let Some(question) = dialog.question.as_mut() {
+                        question.automatic = false;
+                    }
+                }
+                // No Touch ID: the passphrase field of the window.
+                Err(OwnerAuthError::TouchIdUnavailable { .. }) => {
                     dialog.message = None;
                 }
                 Err(err) => {

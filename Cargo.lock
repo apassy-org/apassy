@@ -191,6 +191,7 @@ dependencies = [
  "time",
  "toml_edit",
  "tracing",
+ "unicode-segmentation",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",

@@ -450,10 +450,15 @@ impl Card {
     }
 
     /// The kind of reason that the asking computer gave, from the owner prompt of a card
-    /// v2 (`reason_headline`, inside the sealed card). `None` for a card v1, which has
-    /// none, and for a headline that this version does not know: nothing then says that
-    /// the run is not a cloud run (ADR 0030, amendment 2026-12-02).
+    /// v2 (`reason_headline`, inside the sealed card). `None` for a card v1, also one
+    /// that carries an owner prompt, and for a headline that this version does not know:
+    /// nothing then says that the run is not a cloud run (ADR 0030, amendment
+    /// 2026-12-02). The asking computer is trusted for it: the devices of the account
+    /// share the question key.
     pub fn reason_kind(&self) -> Option<crate::broker::route_diagnostics::ReasonKind> {
+        if self.v < 2 {
+            return None;
+        }
         let headline = &self.owner_prompt.as_ref()?.reason_headline;
         crate::broker::route_diagnostics::ReasonKind::ALL
             .into_iter()
@@ -1493,6 +1498,36 @@ mod tests {
             answer_string("by", "t_7k2m5q4x3c", "qid", &Choice::Deny, "d", 1).as_deref(),
             Some("apassy-question-answer-v1\nby\nt_7k2m5q4x3c\nqid\ndeny\nd\n1")
         );
+    }
+
+    /// A card names the kind of reason of its run only as a card v2 with an owner
+    /// prompt whose headline this version knows: a card v1, also with an owner prompt,
+    /// and an unknown headline name none (ADR 0030, amendment 2026-12-02).
+    #[test]
+    fn only_a_card_v2_names_the_reason_of_its_run() {
+        use crate::broker::route_diagnostics::ReasonKind;
+        let card = r#"{"v":1,"qid":"q","asker":{"device":"d","name":"n"},"created_at":1,"run":{"id":"1","agent":"a","command":[],"cwd":"/","env_names":[],"purpose":"","risk":"","user_request":"","request_source":"","agent_request":"","remember":null},"question":{"id":"1","item_ids":[],"items":[],"project":null,"action":"read","production":false,"why":"","valid_answers":["once"]},"digest":"x"}"#;
+        let mut run = Card::parse(card.as_bytes()).unwrap().to_run().unwrap();
+        assert_eq!(
+            Card::from_run_with_version("q", "d", "n", 1, &run, 1).reason_kind(),
+            None
+        );
+        for kind in [
+            ReasonKind::Other,
+            ReasonKind::CloudAgent,
+            ReasonKind::Production,
+        ] {
+            run.question.reason = kind;
+            let v2 = Card::from_run_with_version("q", "d", "n", 1, &run, 2);
+            assert_eq!(v2.reason_kind(), Some(kind));
+            // The same prompt in a card v1 names nothing.
+            let mut v1 = v2.clone();
+            v1.v = 1;
+            assert_eq!(v1.reason_kind(), None);
+        }
+        let mut unknown = Card::from_run_with_version("q", "d", "n", 1, &run, 2);
+        unknown.owner_prompt.as_mut().unwrap().reason_headline = "Something new.".into();
+        assert_eq!(unknown.reason_kind(), None);
     }
 
     #[test]

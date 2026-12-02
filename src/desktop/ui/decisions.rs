@@ -83,7 +83,6 @@ use crate::broker::approvals::{
     AnswerKind, ApprovalQueue, CheckMethod, EvaluationOffer, LocalWindowSource, PendingRun,
     QuestionInfo, QuestionItem, StricterAnswer, shown_path,
 };
-use crate::broker::server::QUESTION_WAIT;
 use crate::contracts::CredentialKind;
 use crate::desktop::owner_check::{OwnerRequest, QuestionTarget, Task, TaskPoll, WindowQuestion};
 use crate::desktop::owner_store::{OwnerSession, OwnerSummary};
@@ -214,10 +213,21 @@ pub(crate) struct State {
     also_on: Option<(Key, Option<String>)>,
     /// The questions of the floating window whose owner check started by itself, or
     /// that the owner answered there: the check never starts by itself again for them
-    /// (ADR 0030, amendment 2026-12-02). Only questions that still wait stay here.
-    started: std::collections::HashSet<Key>,
+    /// (ADR 0030, amendment 2026-12-02). Only questions that still wait stay here. The
+    /// app keeps them in memory: a restart or a new vault session forgets them.
+    started: std::collections::HashSet<Attempt>,
     /// The order in which the floating window first saw each question that waits.
     arrivals: Arrivals,
+}
+
+/// A question as the window remembers that its check began: a run of this computer by
+/// its number, a question of another computer by the asking computer and the digest of
+/// its run, so that the same run posted again under a new relay `qid` is the same
+/// question.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Attempt {
+    Run(u64),
+    Remote { asker: String, digest: String },
 }
 
 /// The order in which the floating window first saw each question that waits (ADR 0030,
@@ -428,6 +438,7 @@ pub(super) enum Answer {
 // ---- Pure parts, for the tests. ----
 
 /// The time left of a wait of `timeout` that started `age` ago.
+#[cfg(test)]
 pub(super) fn time_left(timeout: Duration, age: Duration) -> Duration {
     timeout.saturating_sub(age)
 }
@@ -822,23 +833,23 @@ fn queue(app: &DesktopApp) -> Option<(Arc<ApprovalQueue>, Duration)> {
     }
 }
 
-/// The questions that wait, the least time left first.
+/// The questions that wait, the least time left first. The time left is each run's own
+/// deadline in the queue, which can be shorter than the broker's wait (a mail send ends
+/// with its task); a run that no longer waits there has none left.
 pub(super) fn waiting(app: &DesktopApp, pending: &[PendingRun]) -> Vec<Waiting> {
-    let (ages, timeout) = match queue(app) {
-        Some((queue, timeout)) => (
+    let left: BTreeMap<u64, Duration> = queue(app)
+        .map(|(queue, _)| {
             queue
-                .pending_with_age()
+                .pending_with_left()
                 .into_iter()
-                .map(|(run, age)| (run.id, age))
-                .collect::<BTreeMap<_, _>>(),
-            timeout,
-        ),
-        None => (BTreeMap::new(), QUESTION_WAIT),
-    };
+                .map(|(run, left)| (run.id, left))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut waiting: Vec<Waiting> = pending
         .iter()
         .map(|run| Waiting {
-            left: time_left(timeout, ages.get(&run.id).copied().unwrap_or_default()),
+            left: left.get(&run.id).copied().unwrap_or_default(),
             run: run.clone(),
         })
         .collect();
@@ -2870,21 +2881,18 @@ pub(super) fn apply_remote(
             Some(ctx),
         );
     } else {
-        app.answer_remote_question(remote.id, choice, None, None);
+        app.answer_remote_question(remote.id, choice, None);
     }
 }
 
 impl DesktopApp {
     /// Send `choice` to the question `remote_id` of another Mac on a thread of its own:
     /// signed with the relay key of this Mac, with `proof` for an approving answer.
-    /// `seed`: the window seed of a check of the question window, applied only when the
-    /// relay took the answer.
     pub(crate) fn answer_remote_question(
         &mut self,
         remote_id: u64,
         choice: Choice,
         proof: Option<crate::broker::approvals::OwnerProof>,
-        seed: Option<crate::broker::approvals::owner_window::WindowSeed>,
     ) {
         let Some(questions) = &self.owner.questions else {
             self.set_err("Questions through the relay are not running. Nothing was sent.");
@@ -2903,11 +2911,6 @@ impl DesktopApp {
             .tasks
             .push(Task::spawn(sending.repaint.clone(), move || {
                 let result = answering.send(choice, proof);
-                if let Some(seed) = seed
-                    && result.is_ok()
-                {
-                    seed.apply();
-                }
                 (asker, result)
             }));
     }
@@ -3020,7 +3023,7 @@ fn disconnect_sheet(app: &mut DesktopApp, ctx: &egui::Context) {
         let run_id = match key {
             Key::Run(run_id) => run_id,
             Key::Remote(remote_id) => {
-                app.answer_remote_question(remote_id, Choice::Disconnect, None, None);
+                app.answer_remote_question(remote_id, Choice::Disconnect, None);
                 return;
             }
             _ => return,
@@ -3902,6 +3905,14 @@ impl Prompt {
         }
     }
 
+    /// The question as the window remembers its check ([`Attempt`]).
+    fn attempt(&self) -> Attempt {
+        match self {
+            Self::Local(waiting) => Attempt::Run(waiting.run.id),
+            Self::Remote(remote) => remote_attempt(remote),
+        }
+    }
+
     /// The question as an owner check names it.
     fn target(&self) -> QuestionTarget {
         match self {
@@ -3968,6 +3979,15 @@ impl Prompt {
     }
 }
 
+/// The [`Attempt`] of a question of another computer.
+fn remote_attempt(remote: &RemoteWaiting) -> Attempt {
+    let card = &remote.question.question.card;
+    Attempt::Remote {
+        asker: card.asker.device.clone(),
+        digest: card.digest.clone(),
+    }
+}
+
 /// The question that an owner request answers, for a request that an answer of the
 /// floating window opens.
 fn request_target(request: &OwnerRequest) -> Option<QuestionTarget> {
@@ -4002,8 +4022,21 @@ enum Checking {
 }
 
 /// The answer that an owner check of the floating window gives, in a few words: "Allow
-/// once", "Allow Read in acme-billing", "Allow as dev".
+/// once", "Allow Read in acme-billing", "Allow as dev: Stripe key" (the credential that
+/// it labels).
 fn pending_answer(request: &OwnerRequest, run: &PendingRun) -> String {
+    let label = |production: bool, name: &str| {
+        let answer = if production {
+            "Allow as prod"
+        } else {
+            "Allow as dev"
+        };
+        if name.is_empty() {
+            answer.to_owned()
+        } else {
+            format!("{answer}: {name}")
+        }
+    };
     let project = || {
         run.question
             .project
@@ -4022,17 +4055,18 @@ fn pending_answer(request: &OwnerRequest, run: &PendingRun) -> String {
     match request {
         OwnerRequest::ApproveInProject { action, .. } => in_project(*action),
         OwnerRequest::AllowProduction { action, .. } => production(*action),
-        OwnerRequest::CorrectEnvironment { environment, .. }
-            if *environment == Environment::Production =>
-        {
-            "Allow as prod".to_owned()
-        }
-        OwnerRequest::CorrectEnvironment { .. } => "Allow as dev".to_owned(),
+        OwnerRequest::CorrectEnvironment {
+            environment, name, ..
+        } => label(*environment == Environment::Production, name),
         OwnerRequest::AnswerRemoteQuestion { choice, .. } => match choice {
             Choice::ApproveInProject { action, .. } => in_project(*action),
             Choice::AllowProduction { action, .. } => production(*action),
-            Choice::ApproveAsDevelopment => "Allow as dev".to_owned(),
-            Choice::ApproveAsProduction => "Allow as prod".to_owned(),
+            Choice::ApproveAsDevelopment | Choice::ApproveAsProduction => label(
+                matches!(choice, Choice::ApproveAsProduction),
+                run.question
+                    .classifiable_item()
+                    .map_or("", |item| item.name.as_str()),
+            ),
             _ => "Allow once".to_owned(),
         },
         _ => "Allow once".to_owned(),
@@ -4048,6 +4082,8 @@ struct CheckInput {
     confirm: bool,
     /// "Use Touch ID", or "Use system authentication" on Linux.
     system: bool,
+    /// The owner typed in the passphrase field.
+    typed: bool,
 }
 
 /// The owner check of `prompt` that the window shows: a check whose question is this
@@ -4090,11 +4126,15 @@ fn follow_window_check(
     remote: &[RemoteWaiting],
     shown: Option<&Prompt>,
 ) {
-    app.ui.decisions.started.retain(|key| match key {
-        Key::Run(id) => waiting.iter().any(|waiting| waiting.run.id == *id),
-        Key::Remote(id) => remote.iter().any(|remote| remote.question.id == *id),
-        _ => false,
-    });
+    let present: std::collections::HashSet<Attempt> = waiting
+        .iter()
+        .map(|waiting| Attempt::Run(waiting.run.id))
+        .chain(remote.iter().map(remote_attempt))
+        .collect();
+    app.ui
+        .decisions
+        .started
+        .retain(|attempt| present.contains(attempt));
     let Some(question) = app
         .owner
         .check
@@ -4143,18 +4183,18 @@ fn owner_busy(app: &DesktopApp) -> bool {
 /// would cover a click on Allow, nothing starts: no approval ever comes without an owner
 /// action, and one click answers.
 fn start_window_check(app: &mut DesktopApp, ctx: &egui::Context, prompt: &Prompt) {
-    let key = prompt.key();
-    if app.ui.decisions.started.contains(&key) || owner_busy(app) {
+    let attempt = prompt.attempt();
+    if app.ui.decisions.started.contains(&attempt) || owner_busy(app) {
         return;
     }
     let Some((request, click)) = prompt.automatic_check() else {
-        app.ui.decisions.started.insert(key);
+        app.ui.decisions.started.insert(attempt);
         return;
     };
     if app.owner_gate().window_covers(&request.action(), click) {
         return;
     }
-    app.ui.decisions.started.insert(key);
+    app.ui.decisions.started.insert(attempt);
     app.prepare_owner(request, Some(ctx), false);
     if let Some(dialog) = app.owner.check.as_mut() {
         dialog.question = Some(WindowQuestion {
@@ -4291,6 +4331,10 @@ pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending
                 return;
             }
             native = class != egui::ViewportClass::EmbeddedWindow;
+            // The close button of the window ends its check as Cancel does.
+            if ui.input(|input| input.viewport().close_requested()) {
+                input.cancel = true;
+            }
             ui.ctx().request_repaint_after(Duration::from_secs(1));
             prompt_frame(ui, |ui| {
                 prompt_body(
@@ -4311,6 +4355,11 @@ pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending
         crate::desktop::question_window::lift();
     }
     if checking.is_some() {
+        // The owner acted on the check: it is theirs now, and a browser request no longer
+        // ends it.
+        if input.typed || input.confirm || input.system {
+            app.mark_window_check_manual();
+        }
         if input.cancel {
             app.close_owner_check(Some(ctx));
         } else if input.confirm {
@@ -4334,7 +4383,7 @@ pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending
         if checking.is_some() {
             app.close_owner_check(Some(ctx));
         }
-        app.ui.decisions.started.insert(key);
+        app.ui.decisions.started.insert(prompt.attempt());
         let before = app.owner.check.as_ref().map(|dialog| dialog.identity);
         match &prompt {
             Prompt::Local(_) => apply(app, ctx, run, answer),
@@ -4574,6 +4623,9 @@ fn check_bar(
                     && ui.memory(|memory| memory.focused()).is_none()
                 {
                     field.request_focus();
+                }
+                if field.changed() {
+                    input.typed = true;
                 }
                 if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                     input.confirm = true;
