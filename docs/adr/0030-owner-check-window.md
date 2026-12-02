@@ -238,3 +238,73 @@ uses os_log and Rust emits tracing events.
 F. Settings copy and the Unreleased changelog describe the covered actions and
 lock/sleep boundary. Added synthetic regression tests are not physical Touch ID,
 App Nap, or real lock-after-display-sleep timing acceptance.
+
+## Amendment — 2026-12-02: the question window starts the check
+
+Owner decision: the owner check of a question starts when the floating question
+window shows it, and the window shows above every app.
+
+- Order: the window shows the questions in the order it first saw them (oldest
+  first; questions seen in the same frame by time left). A question keeps its
+  place while it waits, so a question of another computer never swaps places with
+  one of this computer. The time left of a question of this computer is its own
+  deadline in the queue (a mail send ends with its task).
+- What starts: for the question that the window shows, the fresh check of
+  **Allow once** for exactly that run: Touch ID, or a focused passphrase field in
+  the window when Touch ID is not available. It starts once per question: a run of
+  this computer by its number, a question of another computer by its asking
+  computer and the digest of its run, so the same run posted again under a new
+  relay `qid` does not start it again. The app keeps this in memory only; a
+  restart, a vault lock or a new session forgets it, and the check can then start
+  once more (accepted).
+- A question of another computer starts only when its card is v2 and names a kind
+  of reason other than a cloud run. A card v1, also one with an owner prompt, keeps
+  its buttons. The asking computer is trusted for that kind: the devices of the
+  account share the question key, so a trusted device that labels a cloud run as
+  another kind is accepted.
+- What does not start: a cloud run, a question that labels an unknown credential
+  (Allow as dev / prod), connect cards, credential requests and browser debugging.
+  Nothing starts while another owner check, a Touch ID unlock or setup, or
+  "Disconnect AGENT…" is open; the check of the question then starts when they end.
+- Reuse: when the global window would cover a click on Allow, nothing starts, and
+  one click answers. The automatic start has its own source
+  (`LocalWindowSource::QuestionShown`) that the window covers for no action, so a
+  reused proof never answers by itself.
+- A passed check answers only if the window still shows that question, unexpired
+  and unchanged, when its result arrives; otherwise its proof is dropped. The queue
+  refuses an approval past the run's deadline under its lock, also when checking
+  the proof took that long. For a question of another computer, the asking
+  computer's own deadline decides; the relay's time can differ from it.
+- Seeds: a check of the question window keeps its window seed until its answer
+  took effect, and then starts the global window from the time of the check, never
+  over a newer verification. An answer to a question of another computer never
+  seeds the window: the relay taking it does not mean that the asking computer did.
+- Cancellation: when the window no longer shows that question (answered elsewhere,
+  expired, or replaced under the same number), the check is cancelled through its
+  `AuthCancel`. Cancel, the close button of the window, a cancelled or failed
+  Touch ID, or an answer of the window answers nothing; the window shows its
+  answers again, and the check never starts by itself again for that question. A
+  wrong passphrase leaves the field open for another try. The bar names the answer
+  that the check gives, with the credential of Allow as dev / prod, and keeps "Use
+  Touch ID" (Linux: "Use system authentication").
+- A browser fill, save, create or update, a browser debugging request, or a macOS
+  AutoFill or passkey request ends an automatic check and gets its own check. Once
+  the owner acts on the check (types or confirms the passphrase, chooses Touch ID,
+  system authentication or "Use Passphrase"), it is theirs, and such a request is
+  busy, as for a check that the owner started from the window.
+- Text: the Touch ID text of Allow once names the agent, the credentials and the
+  start of the command. A name with a comma, a quote or a plus is in double quotes;
+  credentials that do not fit count as "+N". Each argument of the command is
+  clipped first and quoted after, as the window shows it, so every quote is
+  closed. Clips keep whole graphemes. For a question of another computer the text
+  starts with that computer and the title names the remote answer. Control, format
+  and line-separator characters become `?` (Rust), and the helper turns line
+  separators into `?` too. The Touch ID panel shows the whole text, up to 200
+  characters, without a clip of its own. The vault still records the old text,
+  without the command. Right-to-left text, look-alike letters and combining marks
+  in the owner's own device names are accepted.
+- Windows: on macOS the question windows move to the status window level, on every
+  Space and beside full-screen apps, without taking keyboard focus; the Touch ID
+  panel moves above them (pop-up menu level, every Space). Linux keeps always on top.
+- Not established by tests: physical Touch ID, the window over another app's
+  full-screen Space, and Spaces behavior need a run on a signed app.

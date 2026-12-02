@@ -116,6 +116,10 @@ pub(super) fn draw(app: &mut DesktopApp, ctx: &egui::Context) {
     let Some(dialog) = app.owner.check.as_ref() else {
         return;
     };
+    // The floating question window shows the check of its question.
+    if dialog.question.is_some() {
+        return;
+    }
     let action = dialog.request.describe();
     let debugging = matches!(dialog.request, OwnerRequest::BrowserDebugging { .. });
     let copy_item_name = match &dialog.request {
