@@ -36,7 +36,7 @@ use tempfile::TempDir;
 const PASS: &str = "synthetic-upgrade-pass";
 const NEW_PASS: &str = "synthetic-upgrade-new-pass";
 const WRONG: &str = "synthetic-upgrade-wrong";
-const CURRENT: i64 = 35;
+const CURRENT: i64 = 36;
 /// Schema 18: folders, before trusted devices. Never released.
 const MID: i64 = 18;
 const OLD: i64 = 17;
@@ -211,6 +211,15 @@ fn set_schema(path: &Path, passphrase: &str, version: i64, digest: bool) {
         content_digest(&conn),
         "the test digest is the algorithm of the app"
     );
+    if version < 36 {
+        // Schema 36: the programs that the owner allowed (`src/vault/schema36.rs`).
+        conn.execute_batch(
+            "DROP TRIGGER program_approval_agent_revoke;
+             DROP TRIGGER program_approval_agent_delete;
+             DROP TABLE program_approval;",
+        )
+        .unwrap();
+    }
     if version < 35 {
         // Schema 35: several folders per credential and public links.
         conn.execute_batch(SCHEMA35_ONLY).unwrap();
