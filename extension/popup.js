@@ -204,7 +204,11 @@ async function createStrong(event, account) {
   const login = { title: "New account", username: account };
   const result = await ownerAction(event, { type: "create_strong" }, login);
   if (!result) return;
-  if (result.ok || Number.isInteger(result.item)) {
+  if (result.code === "partial") {
+    // Saved, but a re-rendered form lost its confirmation: Back lists the saved login,
+    // whose Fill fills both new-password fields of a sign-up form.
+    show(element("h2", "", "Saved in Apassy"), accountContext(login), note("Confirmation not filled. Go back to fill it from the saved login.", true), backLink(true));
+  } else if (result.ok || Number.isInteger(result.item)) {
     // The login is in Apassy, even when the page did not get it: do not offer it again.
     show(
       element("h2", result.ok ? "success" : "", result.ok ? "Saved in Apassy" : "Login saved, page not filled"),
@@ -743,7 +747,7 @@ async function submitNew(page, values, event) {
       element(
         "h2",
         result.ok ? "success" : "",
-        result.ok ? "Login created" : "Login saved, page not filled",
+        result.ok ? "Login created" : result.code === "partial" ? "Saved in Apassy" : "Login saved, page not filled",
       ),
       accountContext(values),
       note(result.message, !result.ok),

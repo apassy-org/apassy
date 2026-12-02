@@ -191,6 +191,8 @@ const CREATED_BUT = {
   no_fields: "Apassy found no field for a new password. The new login is in Apassy.",
   fill_failed: "Apassy could not fill this page. The new login is in Apassy.",
   host_failed: "Apassy did not answer as expected. Check the new login in Apassy.",
+  account_changed: "The account on the page changed. Nothing was filled. The new login is in Apassy.",
+  partial: "Saved in Apassy. Confirmation not filled.",
 };
 
 // The answer of a create was lost: the app may have added the login before.
@@ -567,7 +569,10 @@ async function save(tabId, url, title, username, suppliedTarget, trustedGesture 
 // Asks Apassy to make a new password and add the login, then fills it into
 // each new password field of the page, as fill() does. The reply has a code
 // and a message, never a value.
-async function create(tabId, url, fields, suppliedTarget, trustedGesture = false) {
+// With bindAccount (Use Strong Password), the page must still show the approved
+// account when the password arrives. Every new-password field must be filled for a
+// plain success; otherwise the reply says that the confirmation was not filled.
+async function create(tabId, url, fields, suppliedTarget, trustedGesture = false, bindAccount = false) {
   const target = await resolveLoginTarget(tabId, url, suppliedTarget);
   return boundLoginAction(target, async () => {
     const tab = await tabOn(tabId, url);
@@ -593,10 +598,12 @@ async function create(tabId, url, fields, suppliedTarget, trustedGesture = false
       const failed = (code) => ({ ...failure(code, CREATED_BUT[code]), item });
       // The tab may have gone to another site while the owner check waited.
       if (origin !== startOrigin || (await pageOrigin(tabId)) !== origin) return failed("page_changed");
-      const result = await targetCall(target, "fill", [origin, username, password, "new"]) || { ok: false, reason: "target" };
+      const result = await targetCall(target, "fill", [origin, username, password, "new", bindAccount]) || { ok: false, reason: "target" };
       if (result.reason === "target") return failed("page_changed");
       if (result.reason === "origin") return failed("page_changed");
+      if (result.reason === "account_changed") return failed("account_changed");
       if (!result.ok || !result.password) return failed("no_fields");
+      if (Number.isInteger(result.fields) && count(result.passwords) < result.fields) return failed("partial");
       return {
         ok: true,
         code: "ok",

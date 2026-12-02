@@ -4,7 +4,7 @@
 // fills nothing.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadBackground, senderFor } from "../passkey-bridge/mock-chrome.mjs";
+import { loadBackground, senderFor, waitFor } from "../passkey-bridge/mock-chrome.mjs";
 
 const ORIGIN = "https://login.example.com";
 const TOKEN = "11111111-1111-4111-8111-111111111111";
@@ -13,7 +13,7 @@ const MADE = "made-by-apassy-not-in-replies";
 const ok = (data) => ({ ok: true, code: "ok", message: "", data });
 const fail = (code, message) => ({ ok: false, code, message, data: { type: "none" } });
 
-function setup({ page = {}, rule = { ok: true, length: 20, symbols: true } } = {}) {
+function setup({ page = {}, rule = { ok: true, length: 20, symbols: true }, filled = { ok: true, username: true, password: true, passwords: 2, fields: 2 } } = {}) {
   const bg = loadBackground({ permissions: [`${ORIGIN}/*`] });
   const local = {};
   bg.chrome.storage = { local: {
@@ -28,8 +28,7 @@ function setup({ page = {}, rule = { ok: true, length: 20, symbols: true } } = {
   bg.chrome.scripting.executeScript = async (details) => {
     calls.push(structuredClone({ target: details.target, args: details.args }));
     const op = details.args?.[2];
-    return [{ documentId: details.target.documentIds[0], result: op === "fill"
-      ? { ok: true, username: true, password: true, passwords: 2 }
+    return [{ documentId: details.target.documentIds[0], result: op === "fill" ? filled
       : op === "newPassword" ? rule
         : { ok: true, username: "new@example.com", hasPassword: false, passwordFields: 2, newPasswordFields: 2, ...page } }];
   };
@@ -42,10 +41,20 @@ function setup({ page = {}, rule = { ok: true, length: 20, symbols: true } } = {
 const answer = (createReply) => (request, { port }) => port.postMessage(request.cmd === "status"
   ? ok({ type: "status", version: "0.5.22" }) : createReply(request));
 
-test("the app makes and saves the login after its owner check; then both new password fields are filled", async () => {
+test("nothing is filled before the app answers create after its owner check; then both new password fields are", async () => {
   const { bg, create, fills } = setup();
-  bg.setHost(answer((request) => ok({ type: "fill", item: 13, origin: ORIGIN, username: request.username, password: MADE })));
-  const result = await create();
+  // The app holds its answer while the owner check is open.
+  let held = null;
+  bg.setHost((request, record) => {
+    if (request.cmd === "status") record.port.postMessage(ok({ type: "status", version: "0.5.22" }));
+    else held = { request, record };
+  });
+  const pending = create();
+  await waitFor(() => held);
+  assert.equal(held.request.cmd, "create");
+  assert.equal(fills().length, 0, "no fill while the owner check is open");
+  held.record.port.postMessage(ok({ type: "fill", item: 13, origin: ORIGIN, username: held.request.username, password: MADE }));
+  const result = await pending;
   assert.equal(result.ok, true);
   assert.deepEqual(bg.natives.map((n) => n.sent[0].cmd), ["status", "create"]);
   assert.deepEqual(bg.natives[1].sent[0], {
@@ -53,8 +62,9 @@ test("the app makes and saves the login after its owner check; then both new pas
   });
   // One delivery, to the bound document and form, in mode "new" (password and confirmation).
   assert.equal(fills().length, 1);
-  const [origin, token, , [fillOrigin, username, password, mode], inline] = fills()[0].args;
-  assert.deepEqual([origin, token, fillOrigin, username, password, mode, inline], [ORIGIN, TOKEN, ORIGIN, "new@example.com", MADE, "new", true]);
+  // The page must still show the approved account (bindAccount).
+  const [origin, token, , [fillOrigin, username, password, mode, bindAccount], inline] = fills()[0].args;
+  assert.deepEqual([origin, token, fillOrigin, username, password, mode, bindAccount, inline], [ORIGIN, TOKEN, ORIGIN, "new@example.com", MADE, "new", true, true]);
   assert.deepEqual(fills()[0].target.documentIds, ["DOC-1"]);
   assert.equal(JSON.stringify(result).includes(MADE), false);
 });
@@ -121,4 +131,30 @@ test("login_create from another extension or a cached document is refused", asyn
     assert.equal(result.ok, false);
     assert.equal(bg.natives.length, 0);
   }
+});
+
+test("a press the panel could not confirm still creates, but the app asks the owner again", async () => {
+  const { bg, create, fills } = setup();
+  bg.setHost(answer((request) => ok({ type: "fill", item: 13, origin: ORIGIN, username: request.username, password: MADE })));
+  assert.equal((await create({ trustedGesture: false })).ok, true);
+  // No trusted_gesture: no reuse of a recent owner check, and no version probe for it.
+  assert.deepEqual(bg.natives.map((n) => n.sent[0]), [
+    { v: 1, cmd: "create", url: URL, title: "login.example.com", username: "new@example.com", length: 20, symbols: true },
+  ]);
+  assert.equal(fills().length, 1);
+});
+
+test("a confirmation that the page replaced is reported: saved, not a plain success", async () => {
+  const { bg, create } = setup({ filled: { ok: true, username: false, password: true, passwords: 1, fields: 2 } });
+  bg.setHost(answer((request) => ok({ type: "fill", item: 13, origin: ORIGIN, username: request.username, password: MADE })));
+  const result = await create();
+  assert.deepEqual([result.ok, result.code, result.item, result.message], [false, "partial", 13, "Saved in Apassy. Confirmation not filled."]);
+});
+
+test("an account that changed on the page during the owner check gets nothing; the reply says so", async () => {
+  const { bg, create } = setup({ filled: { ok: false, reason: "account_changed", username: false, password: false, passwords: 0, fields: 2 } });
+  bg.setHost(answer((request) => ok({ type: "fill", item: 13, origin: ORIGIN, username: request.username, password: MADE })));
+  const result = await create();
+  assert.deepEqual([result.ok, result.code, result.item], [false, "account_changed", 13]);
+  assert.match(result.message, /account on the page changed/);
 });

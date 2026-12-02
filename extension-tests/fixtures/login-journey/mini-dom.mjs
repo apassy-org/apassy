@@ -82,7 +82,10 @@ export class Input extends Element {
   get labels() { const label = this.closest("label"); return label ? [label] : []; }
   get textContent() { return ""; }
   getBoundingClientRect() { return this.attrs.hidden ? { width: 0, height: 0 } : { width: 200, height: 32 }; }
-  checkVisibility() { return !this.attrs.hidden; }
+  // `transparent`: opacity 0 on the field, seen only with the opacity check.
+  checkVisibility(options = {}) {
+    return !this.attrs.hidden && !((options.opacityProperty || options.checkOpacity) && this.attrs.transparent);
+  }
   focus() { this.getRootNode().activeElement = this; }
   dispatchEvent(event) { this.events.push(event.type); }
 }
@@ -111,10 +114,14 @@ export function page(children, { title = "", path = "/", focus = null, extra = {
   document.append(...children);
   const location = { origin: "https://site.example", href: `https://site.example${path}`, pathname: path, hash: "", hostname: "site.example" };
   document.baseURI = location.href;
+  // Window events (popstate, hashchange, pagehide) and the Navigation API's navigate.
+  const listeners = new Map();
+  const on = (name, fn) => listeners.set(name, [...(listeners.get(name) || []), fn]);
+  const navigation = { addEventListener: (name, fn) => on(`navigation:${name}`, fn) };
   const context = vm.createContext({
     document, location, origin: location.origin, HTMLInputElement: Input, crypto: webcrypto, URL, Date,
     Event: class { constructor(type) { this.type = type; } },
-    setTimeout, clearTimeout, queueMicrotask, addEventListener() {},
+    setTimeout, clearTimeout, queueMicrotask, addEventListener: on, navigation,
     chrome: { runtime: { id: "extension", sendMessage: async () => ({ ok: false }), onMessage: { addListener() {} },
       getURL: (file) => `chrome-extension://extension/${file}` } },
     ...extra,
@@ -127,5 +134,6 @@ export function page(children, { title = "", path = "/", focus = null, extra = {
     field.focus();
     for (const fn of document.listeners.get("focusin") || []) fn({ isTrusted, composedPath: () => [field] });
   };
-  return { context, document, location, run, focusIn };
+  const fire = (name, event = {}) => { for (const fn of listeners.get(name) || []) fn(event); };
+  return { context, document, location, run, focusIn, fire };
 }

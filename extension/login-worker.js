@@ -266,10 +266,12 @@ async function handleLoginField(message, sender) {
 // after its owner check, and only then does the extension fill the new-password fields
 // of this form. The username, and the length and symbols that the fields allow, come
 // from the bound form, never from a message.
+// `trustedGesture` is false when the panel could not confirm that the owner saw it
+// (hidden, covered, moved or new): Apassy then asks the owner again.
 async function createFromField(message, target) {
   if (Object.keys(message).some((key) => !["type", "token", "trustedGesture"].includes(key)) ||
-      message.trustedGesture !== true) return failure("bad_request");
-  return createStrong(target, true);
+      typeof message.trustedGesture !== "boolean") return failure("bad_request");
+  return createStrong(target, message.trustedGesture);
 }
 async function createStrong(target, trustedGesture) {
   const changed = () => failure("page_changed", "The page changed. Nothing was saved.");
@@ -283,7 +285,7 @@ async function createStrong(target, trustedGesture) {
   if (rule.ok !== true || !Number.isInteger(rule.length) || rule.length < NEW_LENGTH.min || rule.length > NEW_LENGTH.max ||
       typeof rule.symbols !== "boolean") return failure("no_rule", "Apassy cannot make a password that this site takes.");
   const fields = { title: new URL(target.origin).hostname, username, length: rule.length, symbols: rule.symbols };
-  return withBadge(() => create(target.tabId, target.url, fields, target, trustedGesture));
+  return withBadge(() => create(target.tabId, target.url, fields, target, trustedGesture, true));
 }
 
 chrome.permissions.onAdded.addListener(() => { reconcileLoginScripts().catch(() => {}); });

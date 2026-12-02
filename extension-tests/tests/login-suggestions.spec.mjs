@@ -1,9 +1,19 @@
 import { test, expect, LOGINS, NEW_PASSWORD, PASSWORD, USERNAME } from "../support/fixtures.mjs";
 import { goto } from "../support/helium.mjs";
+import { shadowButton } from "../cdp/closed-shadow.mjs";
 // A temporary extension copy grants localhost, as the existing passkey fixture
 // does. The production manifest and all real browser profiles remain untouched.
 test.use({ loginSiteAccess: true });
 const selector = "[data-apassy-login-suggestions]";
+// A press reuses a recent owner check only after the panel was fully visible and in
+// place for 500 ms (its guard against clickjacking). This leaves room for a busy runner.
+const STEADY_WAIT = 1200;
+// The page puts its own top-layer box over everything, which clicks pass through.
+const coverPage = (page) => page.evaluate(() => {
+  const cover = document.createElement("div"); cover.id = "attack-cover"; cover.popover = "manual";
+  cover.style.cssText = "position:fixed;inset:0;margin:0;width:100vw;height:100vh;background:white;pointer-events:none";
+  document.body.append(cover); cover.showPopover();
+});
 async function setup(h, path = "/typed") {
   h.setScenario({ vault: "unlocked", logins: LOGINS.map((l) => ({ ...l, site: l.site === "127.0.0.1" ? "localhost" : l.site })) });
   const page = await h.openGranted(path, "localhost");
@@ -13,6 +23,7 @@ async function setup(h, path = "/typed") {
 async function choose(page, frame = page) {
   await expect(frame.locator(selector)).toHaveAttribute("data-state", "list");
   await expect(frame.locator(selector)).toBeVisible();
+  await page.waitForTimeout(STEADY_WAIT);
   await frame.locator("#username").press("Alt+ArrowDown");
   await expect(frame.locator(selector)).toBeFocused();
   await page.keyboard.press("Enter");
@@ -167,6 +178,7 @@ async function signupPage(h, path, create = {}) {
 }
 async function useStrongPassword(page, field) {
   await expect(page.locator(selector)).toHaveAttribute("data-state", "signup");
+  await page.waitForTimeout(STEADY_WAIT);
   // The first button of a sign-up panel is Use Strong Password, above the accounts.
   await page.locator(field).press("Alt+ArrowDown");
   await expect(page.locator(selector)).toBeFocused();
@@ -250,3 +262,71 @@ test("popup after the field lost focus: a page with two forms still leads with U
   await expect(page.locator("#username")).toHaveValue("");
   expect(h.requests("create")).toEqual([createRequest(page, "new@example.com")]);
 });
+
+// The guard of the inline actions: a press on a panel that the page covers still
+// works, but without the trusted gesture, so Apassy asks the owner again.
+test("inline press: a mouse press on a steady, uncovered panel reuses the owner check", async ({ h }) => {
+  const page = await signupPage(h, "/signup-readonly");
+  const cdp = await h.context.newCDPSession(page);
+  await page.focus("#password");
+  await expect(page.locator(selector)).toHaveAttribute("data-state", "signup");
+  await page.waitForTimeout(STEADY_WAIT);
+  await shadowButton(cdp, "data-apassy-login-suggestions", "Use Strong Password");
+  await expect(page.locator(selector)).toHaveAttribute("data-state", "success");
+  expect(h.requests("create")).toEqual([createRequest(page, "owner@example.com")]);
+});
+
+test("inline press: Use Strong Password under a page cover asks the owner again", async ({ h }) => {
+  const page = await signupPage(h, "/signup-readonly");
+  const cdp = await h.context.newCDPSession(page);
+  await page.focus("#password");
+  await expect(page.locator(selector)).toHaveAttribute("data-state", "signup");
+  await page.waitForTimeout(STEADY_WAIT);
+  await coverPage(page);
+  await page.waitForTimeout(400);
+  await shadowButton(cdp, "data-apassy-login-suggestions", "Use Strong Password");
+  await expect.poll(() => h.requests("create").length).toBe(1);
+  const { trusted_gesture: _gesture, ...fresh } = createRequest(page, "owner@example.com");
+  expect(h.requests("create")).toEqual([fresh]);
+});
+
+test("inline press: Fill under a page cover asks the owner again", async ({ h }) => {
+  const page = await setup(h);
+  await page.focus("#username");
+  await expect(page.locator(selector)).toHaveAttribute("data-state", "list");
+  await page.waitForTimeout(STEADY_WAIT);
+  await coverPage(page);
+  await page.waitForTimeout(400);
+  await page.locator("#username").press("Alt+ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => h.requests("fill").length).toBe(1);
+  expect(Object.hasOwn(h.requests("fill")[0], "trusted_gesture")).toBe(false);
+});
+
+// After Use Strong Password the login is in Apassy: submitting the form offers nothing,
+// also after the owner typed into the password field and deleted it again.
+for (const edit of [false, true]) {
+  test(`sign-up submit after Use Strong Password offers no save or update${edit ? ", also after a type-then-delete edit" : ""}`, async ({ h }) => {
+    const page = await signupPage(h, "/offer/signup");
+    await page.locator("#username").pressSequentially("new@example.test");
+    await page.focus("#password");
+    await useStrongPassword(page, "#password");
+    await expect(page.locator(selector)).toHaveAttribute("data-state", "success");
+    await expect(page.locator("#password")).toHaveValue(NEW_PASSWORD);
+    await expect(page.locator("#confirm")).toHaveValue(NEW_PASSWORD);
+    await expect(page.locator(selector)).toHaveCount(0);
+    if (edit) {
+      await page.locator("#password").press("End");
+      await page.locator("#password").press("x");
+      await page.locator("#password").press("Backspace");
+      await expect(page.locator("#password")).toHaveValue(NEW_PASSWORD);
+    }
+    await page.locator("#submit").click();
+    await page.waitForURL(/\/offer\/done/);
+    await page.waitForTimeout(2500);
+    await expect(page.locator("[data-apassy-save-offer]")).toHaveCount(0);
+    expect(h.requests("save")).toEqual([]);
+    expect(h.requests("update")).toEqual([]);
+    expect(h.requests("create")).toHaveLength(1);
+  });
+}

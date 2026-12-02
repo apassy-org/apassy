@@ -25,29 +25,33 @@ const pick = (value, theme) => {
 const rules = (css) => [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, selector, body]) => [selector.trim(), body]);
 const declaration = (body, name) => new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([^;]+)`).exec(body)?.[1];
 // Specificity of the few selectors these sheets use: classes and pseudo-classes, then tags.
-const specificity = (selector) => [
-  (selector.match(/[.:][\w-]+/g) || []).length,
-  (selector.match(/(?:^|[\s>+~])[a-z]+/gi) || []).length,
-];
-// The value of `name` for a button with `classes`, hovered or not: the most specific
-// matching rule wins, then the later one.
-function computed(css, name, { classes, hover }) {
-  let best = null, bestRank = [-1, -1], index = 0;
+// The pseudo-classes these sheets use on buttons, for a button state.
+const PSEUDO = {
+  ":hover": (s) => s.hover, ":disabled": (s) => s.disabled, ":not(:disabled)": (s) => !s.disabled, ":focus-visible": (s) => s.focus,
+};
+// The value of `name` for a button with `classes` in a state (hover, disabled, focus):
+// the most specific matching rule wins, then the later one. Specificity: classes and
+// pseudo-classes (`:not(x)` counts as x), then the type selector.
+function computed(css, name, { classes, hover = false, disabled = false, focus = false }) {
+  const state = { hover, disabled, focus };
+  let best = null, bestRank = [-1, -1];
   for (const [list, body] of rules(css)) {
-    index++;
     const value = declaration(body, name);
     if (!value) continue;
     for (const selector of list.split(",").map((s) => s.trim())) {
-      const m = /^(button)?((?:\.[\w-]+)*)((?::hover)?)$/.exec(selector);
+      const m = /^(button)?((?:\.[\w-]+)*)((?::not\(:[\w-]+\)|:[\w-]+)*)$/.exec(selector);
       if (!m || (!m[1] && !m[2])) continue;
       const needs = (m[2].match(/\.[\w-]+/g) || []).map((c) => c.slice(1));
-      if (!needs.every((c) => classes.includes(c)) || (m[3] && !hover)) continue;
-      const rank = specificity(selector);
+      const pseudos = m[3].match(/:not\(:[\w-]+\)|:[\w-]+/g) || [];
+      if (!needs.every((c) => classes.includes(c)) || !pseudos.every((p) => PSEUDO[p]?.(state))) continue;
+      const rank = [needs.length + pseudos.length, m[1] ? 1 : 0];
       if (rank[0] > bestRank[0] || (rank[0] === bestRank[0] && rank[1] >= bestRank[1])) { best = value; bestRank = rank; }
     }
   }
   return best;
 }
+// The background of the panel's or banner's own surface.
+const surface = (sheet) => declaration(/(?:^|\})section\{([^}]*)\}/.exec(sheet)[1], "background");
 const panelCss = () => /const css = `([^`]*)`/.exec(extensionSource("login-suggestions.js"))[1];
 const bannerCss = () => /el\("style", `([^`]*)`\)/.exec(extensionSource("login-save.js"))[1];
 
@@ -65,6 +69,45 @@ for (const [name, css] of [["field panel", panelCss], ["save banner", bannerCss]
     }
   }
 }
+
+for (const [name, css] of [["field panel", panelCss], ["save banner", bannerCss]]) {
+  test(`${name}: hovering a disabled primary keeps its fill`, () => {
+    for (const theme of ["light", "dark"]) {
+      const fill = (state) => pick(computed(css(), "background", { classes: ["primary"], ...state }), theme);
+      assert.equal(fill({ disabled: true, hover: true }), fill({ disabled: true }), theme);
+      assert.equal(fill({ disabled: true }), "#0066d6", theme);
+    }
+  });
+  test(`${name}: the focus ring of the primary is offset and contrasts with its fill and the surface`, () => {
+    const sheet = css(), state = { classes: ["primary"], focus: true };
+    const offset = parseFloat(computed(sheet, "outline-offset", state));
+    assert.ok(offset > 0, `outline-offset ${offset}`);
+    for (const theme of ["light", "dark"]) {
+      const ring = pick(computed(sheet, "outline-color", state) || computed(sheet, "outline", state), theme);
+      const fill = pick(computed(sheet, "background", state), theme), page = pick(surface(sheet), theme);
+      // WCAG 1.4.11: 3:1 for a focus indicator against what is next to it.
+      for (const [what, against] of [["fill", fill], ["surface", page]]) {
+        assert.ok(contrast(ring, against) >= 3, `${theme}: ring ${ring} on ${what} ${against}: ${contrast(ring, against).toFixed(2)}:1`);
+      }
+    }
+  });
+}
+
+test("popup: the .action focus ring is offset and contrasts with the fill and the surface", () => {
+  const css = extensionSource("popup.css");
+  const vars = (block) => Object.fromEntries([...block.matchAll(/(--[\w-]+)\s*:\s*(#[0-9a-f]{3,6})/gi)].map((m) => [m[1], m[2]]));
+  const light = vars(/:root\s*\{([^}]*)\}/.exec(css)[1]);
+  const dark = { ...light, ...vars(/prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{([^}]*)\}/.exec(css)[1]) };
+  const block = (selector) => new RegExp(`(?:^|\\n)${selector.replace(/[.:()]/g, "\\$&")}\\s*\\{([^}]*)\\}`).exec(css)?.[1]?.replace(/\n/g, "") || "";
+  assert.ok(parseFloat(/outline-offset:\s*([\d.]+)px/.exec(block("button:focus-visible,\ninput:focus-visible") || css)[1]) > 0);
+  const ring = /outline-color:\s*var\((--[\w-]+)\)/.exec(block(".action:focus-visible"))?.[1];
+  assert.ok(ring, "the .action focus ring has its own colour");
+  for (const theme of [light, dark]) {
+    for (const against of [theme["--action"], theme["--surface"]]) {
+      assert.ok(contrast(theme[ring], against) >= 3, `${theme[ring]} on ${against}`);
+    }
+  }
+});
 
 test("popup: the .action button text on its fill, light, dark and hover", () => {
   const css = extensionSource("popup.css");

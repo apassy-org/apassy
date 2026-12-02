@@ -27,41 +27,49 @@
   };
   // A prefilled account field that the page shows but does not let the owner edit
   // (a sign-up step after "enter your email"). Read for its value only, never filled.
+  // It must belong to the form (or, without a form, to the same group) and be really
+  // visible: no zero size, no hidden or transparent field or ancestor.
   const shownUser = (el) => el instanceof HTMLInputElement && (el.readOnly || el.disabled) &&
     ["text", "email", "tel"].includes(el.type) && Boolean(el.value.trim()) &&
     el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0 &&
-    (typeof el.checkVisibility !== "function" || el.checkVisibility({ visibilityProperty: true })) &&
+    (typeof el.checkVisibility !== "function" || el.checkVisibility({ opacityProperty: true, checkOpacity: true,
+      visibilityProperty: true, checkVisibilityCSS: true })) &&
     !passwordWords.test(signals(el)) && !negative.test(signals(el)) &&
     (el.type === "email" || tokens(el).includes("username") || tokens(el).includes("email") || words.test(signals(el)));
-  const shownUsername = (scope) => [...(scope?.querySelectorAll?.("input") || [])].find(shownUser) || null;
+  function shownUsername(scope) {
+    const list = scope?.tagName === "FORM" && scope.elements ? [...scope.elements] : [...(scope?.querySelectorAll?.("input") || [])];
+    return list.find((el) => shownUser(el) && (el.form ? el.form === scope : group(el) === scope)) || null;
+  }
 
   // Sign-up detection (pure: it reads only the facts below, so it is unit-tested).
-  // Intent words in the submit button, the nearest heading, the form, the title, then
-  // the URL path: the first source that says only one of sign-up or sign-in decides.
-  // Without such words, a marked new-password field or a password-plus-confirmation
-  // pair decides. A current-password field, a third password field, or change/reset
-  // words mean "not a sign-up".
-  const SIGNUP_WORDS = /\bsign[\s_-]?up\b|\bcreate\s+(?:\S+\s+){0,2}account\b|\bregist(?:er|ration)\b|\bjoin\b|\bget\s+started\b|\bnew\s+account\b|\bopen\s+(?:an?\s+)?account\b|za[łl][óo][żz]\s+(?:\S+\s+)?konto|\bzarejestruj|\brejestracja|utw[óo]rz\s+(?:\S+\s+)?konto|\bnowe\s+konto|\bregistrier(?:en|ung)\b|\bkonto\s+(?:erstellen|anlegen|er[öo]ffnen)|\bneues\s+konto/iu;
-  const SIGNIN_WORDS = /\bsign[\s_-]?in\b|\blog[\s_-]?(?:in|on)\b|\banmeld(?:en|ung)\b|\beinloggen\b|\bzaloguj|\blogowanie/iu;
-  const CHANGE_WORDS = /\b(?:change|reset|update|forgot(?:ten)?|recover|renew)\b[^.]{0,20}\bpassword|\bpassword\s+(?:reset|change|recovery)\b|\bnew\s+password\b|\bpasswort\s+(?:[äa]ndern|zur[üu]cksetzen|vergessen)|\bneues\s+passwort|(?:zmie[ńn]|zmiana|resetuj|odzyskaj|przypomnij|nie\s+pami[ęe]tasz)\s+has[łl]|\bnowe\s+has[łl]o/iu;
+  // A current-password field, a third password field, or reset/forgot/change-password
+  // words mean "not a sign-up". Then intent words in the submit button, the nearest
+  // heading, the form, the title and the URL path: the first source that says only one
+  // of sign-up or sign-in decides. "Get started" is weak: it counts only when no source
+  // says sign-in. "New password" without sign-up words is a reset page. Without words,
+  // a marked new-password field or a password-plus-confirmation pair decides.
+  const SIGNUP_WORDS = /\bsign[\s_-]?up\b|\bcreate\s+(?:\S+\s+){0,2}account\b|\bregist(?:er|ration)\b|\bjoin\b|\bnew\s+account\b|\bopen\s+(?:an?\s+)?account\b|za[łl][óo][żz]\s+(?:\S+\s+)?konto|\bzarejestruj|\brejestracja|utw[óo]rz\s+(?:\S+\s+)?konto|\bnowe\s+konto|\bregistrier(?:en|ung)\b|\bkonto\s+(?:erstellen|anlegen|er[öo]ffnen)|\bneues\s+konto|\bcr[ée]e[rz]\s+(?:\S+\s+){0,2}compte\b|\binscri(?:re|ption|vez)\b|\bcrear\s+(?:\S+\s+){0,2}cuenta\b|\breg[ií]str(?:arse|arte|ate)\b/iu;
+  const WEAK_SIGNUP_WORDS = /\bget\s+started\b/i;
+  const SIGNIN_WORDS = /\bsign[\s_-]?in\b|\blog[\s_-]?(?:in|on)\b|\banmeld(?:en|ung)\b|\beinloggen\b|\bzaloguj|\blogowanie|\bse\s+connecter\b|\bconnexion\b|\bidentifiez[\s-]vous\b|\binicia(?:r)?\s+sesi[óo]n\b/iu;
+  const RESET_WORDS = /\b(?:change|reset|update|forgot(?:ten)?|recover|renew)\b[^.]{0,20}\bpassword|\bpassword\s+(?:reset|change|recovery)\b|\bpasswort\s+(?:[äa]ndern|zur[üu]cksetzen|vergessen)|(?:zmie[ńn]|zmiana|resetuj|odzyskaj|przypomnij|nie\s+pami[ęe]tasz)\s+has[łl]|\bmot\s+de\s+passe\s+oubli|\b(?:r[ée]initialiser|changer)\s+(?:\S+\s+){0,2}mot\s+de\s+passe|\bolvidaste\s+(?:\S+\s+)?contrase|\b(?:restablecer|cambiar)\s+(?:\S+\s+){0,2}contrase/iu;
+  const NEW_PASSWORD_WORDS = /\bnew\s+password\b|\bneues\s+passwort|\bnowe\s+has[łl]o|\bnouveau\s+mot\s+de\s+passe|\bnueva\s+contrase/iu;
   const CHANGE_PATH = /reset|forgot|recover|change[-_]?password|password[-_/]?(?:reset|change)/i;
   const CURRENT_WORDS = /current|\bold|existing|aktuell|bisherig|obecne|\bstare\b|dotychczas/i;
   const CONFIRM_WORDS = /confirm|repeat|again|verify|retype|re-?enter|wiederhol|best[äa]tig|powt[óo]rz|potwierd/i;
-  function signupIntent(text) {
-    const up = SIGNUP_WORDS.test(text || ""), down = SIGNIN_WORDS.test(text || "");
-    return up === down ? null : up ? "up" : "in";
-  }
   function signup(facts) {
     const passwords = facts?.passwords || [];
     if (!passwords.length || passwords.length > 2) return false;
     if (passwords.some((p) => p.tokens.includes("current-password") || CURRENT_WORDS.test(p.hint || ""))) return false;
-    const sources = [facts.submit, facts.heading, facts.form, facts.title];
-    if (sources.some((text) => CHANGE_WORDS.test(text || "")) || CHANGE_PATH.test(facts.path || "")) return false;
-    for (const text of [...sources, (facts.path || "").replace(/[/_.#-]+/g, " ")]) {
-      const intent = signupIntent(text);
-      if (intent) return intent === "up";
+    const sources = [facts.submit, facts.heading, facts.form, facts.title, (facts.path || "").replace(/[/_.#-]+/g, " ")].map((t) => t || "");
+    if (sources.some((text) => RESET_WORDS.test(text)) || CHANGE_PATH.test(facts.path || "")) return false;
+    let weak = false;
+    for (const text of sources) {
+      const up = SIGNUP_WORDS.test(text), down = SIGNIN_WORDS.test(text);
+      if (up !== down) return up;
+      if (!down && WEAK_SIGNUP_WORDS.test(text)) weak = true;
     }
-    if (passwords.some((p) => p.tokens.includes("new-password"))) return true;
+    if (sources.some((text) => NEW_PASSWORD_WORDS.test(text))) return false;
+    if (weak || passwords.some((p) => p.tokens.includes("new-password"))) return true;
     return passwords.length === 2 && CONFIRM_WORDS.test(passwords[1].hint || "");
   }
   const SUBMIT = 'button[type=submit], button:not([type]), input[type=submit]';
@@ -96,31 +104,79 @@
       title: String(document.title || ""), path: `${location.pathname || ""}${location.hash || ""}` };
   }
 
-  // The length and the symbols of a password that Apassy makes for these fields
-  // (wire: 12 to 64 characters, letters and digits, symbols when wanted). The field's
-  // maxlength and minlength set the length. A pattern that refuses a password with
-  // the app's symbols gets letters and digits only.
+  // The length and the symbols of a password that Apassy makes for these fields. The
+  // app's generator (src/browser/password.rs) makes 12 to 64 characters from lowercase,
+  // uppercase and digits, plus SYMBOLS when asked, with at least one of each class. A
+  // rule is given only when every such password fits every field: its maxlength,
+  // minlength and pattern. A pattern is used only in a shape whose answer is certain:
+  // optional ^ and $, lookaheads (?=.*X) and (?!.*X), then one atom (., \d, \w, \S, or
+  // a [class]) with +, *, {n}, {n,} or {n,m}. Its quantifier bounds the length. Any
+  // other pattern gets no rule, so Use Strong Password is not offered for that field.
   const NEW = { min: 12, standard: 20, max: 64 };
+  const LOWER = "abcdefghijklmnopqrstuvwxyz", UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ", DIGITS = "0123456789";
   const SYMBOLS = "!#$%&*+-.:;=?@^_~";
-  function compilePattern(pattern) {
-    if (!pattern) return null;
-    try { return new RegExp(`^(?:${pattern})$`, "v"); } catch (_) { return null; }
+  const MAX_PATTERN = 256;
+  const regex = (source) => { try { return new RegExp(source, "v"); } catch (_) { return null; } };
+  const ATOM = String.raw`\[(?:\\.|[^\]\\])*\]|\\[dDwWsS]|\.`;
+  const LOOKAHEAD = new RegExp(String.raw`^\(\?([=!])\.\*\??(${ATOM}|[^\\()[\]{}|*+?.^$])\)`);
+  const BODY = new RegExp(String.raw`^(${ATOM})(?:\{(\d{1,3})(?:(,)(\d{1,3})?)?\}|([+*]))$`);
+  function patternShape(source) {
+    let rest = source;
+    if (rest.startsWith("^")) rest = rest.slice(1);
+    if (rest.endsWith("$") && !rest.endsWith("\\$")) rest = rest.slice(0, -1);
+    const needs = [], bans = [];
+    for (let m = LOOKAHEAD.exec(rest); m; m = LOOKAHEAD.exec(rest)) {
+      const re = regex(`^${m[2]}$`);
+      if (!re) return null;
+      (m[1] === "=" ? needs : bans).push(re);
+      rest = rest.slice(m[0].length);
+    }
+    const body = BODY.exec(rest), atom = body && regex(`^${body[1]}$`);
+    if (!atom) return null;
+    const [, , n, comma, m, sign] = body;
+    const min = sign ? (sign === "+" ? 1 : 0) : Number(n);
+    const max = sign || (comma && m === undefined) ? Infinity : comma ? Number(m) : Number(n);
+    return min <= max ? { atom, min, max, needs, bans } : null;
+  }
+  // Representative passwords of the generator, to check a pattern once more as a whole.
+  function samples(length, classes) {
+    const alphabet = classes.join(""), out = [];
+    for (let seed = 1; out.length < 8; seed++) {
+      let x = seed * 2654435761 >>> 0, text = "";
+      for (let i = 0; i < length; i++) { x = (x * 1103515245 + 12345) >>> 0; text += alphabet[x % alphabet.length]; }
+      const chars = [...text];
+      classes.forEach((cls, i) => { chars[(seed + i * 3) % length] = cls[(seed * 7 + i) % cls.length]; });
+      out.push(chars.join(""));
+    }
+    return out;
   }
   function passwordRule(fields) {
-    let length = NEW.standard;
-    for (const f of fields) if (f.minLength > 0) length = Math.max(length, f.minLength);
-    for (const f of fields) if (f.maxLength > 0) length = Math.min(length, f.maxLength);
-    if (length < NEW.min) return { ok: false, reason: "max_length" };
-    if (length > NEW.max) return { ok: false, reason: "min_length" };
-    const patterns = fields.map((f) => compilePattern(f.pattern)).filter(Boolean);
-    // Each probe has a lowercase and an uppercase letter, a digit, and symbols; together
-    // they hold every symbol, as the passwords of the app can.
-    const probes = [];
-    for (let at = 0; at < SYMBOLS.length; at += length - 3) {
-      probes.push(`aB3${SYMBOLS.slice(at, at + length - 3)}cD4eF5gH6iJ7kL8mN9pQ2rS`.slice(0, length));
+    let low = NEW.min, high = NEW.max;
+    const shapes = [];
+    for (const f of fields) {
+      if (f.minLength > 0) low = Math.max(low, f.minLength);
+      if (f.maxLength >= 0) high = Math.min(high, f.maxLength);
+      if (!f.pattern) continue;
+      if (String(f.pattern).length > MAX_PATTERN) return { ok: false, reason: "pattern" };
+      // A pattern that does not compile is ignored by the browser, so it is here too.
+      const whole = regex(`^(?:${f.pattern})$`);
+      if (!whole) continue;
+      const shape = patternShape(String(f.pattern));
+      if (!shape) return { ok: false, reason: "pattern" };
+      low = Math.max(low, shape.min);
+      high = Math.min(high, shape.max);
+      shapes.push({ ...shape, whole });
     }
-    const symbols = patterns.every((re) => probes.every((probe) => re.test(probe)));
-    return { ok: true, length, symbols };
+    if (low > high) return { ok: false, reason: "length" };
+    const length = Math.min(Math.max(NEW.standard, low), high);
+    for (const symbols of [true, false]) {
+      const classes = [LOWER, UPPER, DIGITS, ...(symbols ? [SYMBOLS] : [])], alphabet = [...classes.join("")];
+      const fits = (s) => alphabet.every((c) => s.atom.test(c)) &&
+        s.needs.every((re) => classes.some((cls) => [...cls].every((c) => re.test(c)))) &&
+        s.bans.every((re) => !alphabet.some((c) => re.test(c)));
+      if (shapes.every(fits) && samples(length, classes).every((text) => shapes.every((s) => s.whole.test(text)))) return { ok: true, length, symbols };
+    }
+    return { ok: false, reason: "pattern" };
   }
 
   function inputs(root = document) {
@@ -153,6 +209,15 @@
     if (event.isTrusted && eligible(field)) last = { field, href: location.href, at: Date.now() };
   }, true);
   self.addEventListener("pagehide", () => { last = null; });
+  // A navigation inside the document (an SPA that leaves its URL and comes back, a
+  // history step, a hash change) ends every target of the document: each token keeps
+  // the count of them at its capture.
+  let navigations = 0;
+  const navigated = () => { navigations++; last = null; };
+  self.navigation?.addEventListener?.("navigate", (event) => { if (event.destination?.url !== location.href) navigated(); });
+  self.addEventListener("popstate", navigated);
+  self.addEventListener("hashchange", navigated);
+  const fieldRules = (list) => list.map((el) => ({ maxLength: el.maxLength, minLength: el.minLength, pattern: el.getAttribute("pattern") || "" }));
   function remembered() {
     const age = last ? Date.now() - last.at : Infinity;
     if (last && (!last.field.isConnected || !eligible(last.field) || last.href !== location.href || age < 0 || age > REMEMBER)) last = null;
@@ -194,11 +259,14 @@
     const shown = username ? null : shownUsername(scope);
     let isSignup = false;
     try { isSignup = signup(signupFacts(scope, field, passwords)); } catch (_) { /* unknown page shape: not a sign-up */ }
-    targets.set(token, { at: Date.now(), href: location.href, scope, field, username, shown, current,
-      passwords, all, signatures: all.map(signature), action: form ? form.action : null });
+    // Use Strong Password is offered only where a password of the app surely fits.
+    const fresh = passwords.filter((el) => !tokens(el).includes("current-password"));
+    const offer = isSignup && passwordRule(fieldRules(fresh)).ok;
+    targets.set(token, { at: Date.now(), href: location.href, nav: navigations, scope, field, username, shown, current,
+      passwords, all, signatures: all.map(signature), action: form ? form.action : null, signup: isSignup });
     return { ok: true, token, username: username ? username.value : shown ? shown.value.trim() : "", hasPassword: Boolean(current && current.value),
       passwordFields: passwords.length, newPasswordFields: passwords.filter((el) => !tokens(el).includes("current-password")).length,
-      signup: isSignup, source, focusAt };
+      signup: offer, source, focusAt };
   }
   // The rule for a new password in the new-password fields of a captured form.
   function newPassword(token) {
@@ -206,11 +274,11 @@
     if (!t) return { ok: false, reason: "target" };
     const fields = t.passwords.filter((el) => !tokens(el).includes("current-password"));
     if (!fields.length) return { ok: false, reason: "no_fields" };
-    return passwordRule(fields.map((el) => ({ maxLength: el.maxLength, minLength: el.minLength, pattern: el.getAttribute("pattern") || "" })));
+    return passwordRule(fieldRules(fields));
   }
   function valid(token) {
     const t = targets.get(token);
-    if (!t || Date.now() - t.at > TTL || location.href !== t.href || !t.field.isConnected) return null;
+    if (!t || Date.now() - t.at > TTL || location.href !== t.href || t.nav !== navigations || !t.field.isConnected) return null;
     if (t.action !== null && (!t.field.form || t.field.form !== t.scope || t.field.form.action !== t.action)) return null;
     const all = members(t.scope);
     if (all.length !== t.all.length || all.some((el, i) => el !== t.all[i] || signature(el) !== t.signatures[i])) return null;
@@ -242,7 +310,11 @@
       ...(secret ? { password: source ? source.value : "" } : {}) };
   }
 
-  function fill(token, origin, username, password, mode) {
+  // mode "new" fills each new-password field (a password and its confirmation); so does
+  // a saved login on a sign-up form. With bindAccount, the page must still show the
+  // account that the owner approved (the editable or the read-only username): else
+  // nothing is filled. `fields` counts the password fields meant, `passwords` those filled.
+  function fill(token, origin, username, password, mode, bindAccount = false) {
     const t = self.origin === origin && valid(token);
     if (!t) return { ok: false, reason: "target" };
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
@@ -257,9 +329,14 @@
       el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
       return true;
     };
-    const result = { ok: false, reason: "no_fields", username: false, password: false, passwords: 0 };
-    const passwords = mode === "new" ? t.passwords.filter((el) => !tokens(el).includes("current-password")) : [t.current].filter(Boolean);
+    const fresh = t.passwords.filter((el) => !tokens(el).includes("current-password"));
+    const passwords = mode === "new" || (t.signup && fresh.length) ? fresh : [t.current].filter(Boolean);
+    const result = { ok: false, reason: "no_fields", username: false, password: false, passwords: 0, fields: passwords.length };
     if (mode === "new" && !passwords.length) return result;
+    if (bindAccount) {
+      const shown = t.username ? t.username.value : t.shown?.isConnected && shownUser(t.shown) ? t.shown.value : "";
+      if (!username || shown.trim().toLowerCase() !== String(username).trim().toLowerCase()) return { ...result, reason: "account_changed" };
+    }
     if (t.username && username) result.username = put(t.username, username);
     for (const el of passwords) if (password && put(el, password)) { result.password = true; result.passwords++; }
     if (passwords.length && password && !result.password && !valid(token)) return { ...result, reason: "target" };
@@ -308,8 +385,11 @@
     if (height < 80) return null;
     return { left, top: flip ? field.top - gap - height : field.bottom + gap, height, width };
   }
+  // Typed password values, for the save offer. A value that Apassy itself filled in this
+  // document never counts as typed, also after an edit that comes back to it.
   function typedTracker({ now = () => Date.now(), schedule = setTimeout, cancel = clearTimeout } = {}) {
     const records = new Map();
+    const made = new Map();
     function clear(field) {
       const record = records.get(field);
       if (record) { record.value = ""; cancel(record.timer); records.delete(field); }
@@ -323,9 +403,19 @@
         record.timer = schedule(() => clear(field), 180000);
         records.set(field, record);
       },
-      has(field) { const r = records.get(field); return Boolean(r && r.until > now() && r.value === field.value); },
+      has(field) {
+        const r = records.get(field);
+        return Boolean(r && r.until > now() && r.value === field.value && ![...made.values()].includes(field.value));
+      },
+      filled(field) {
+        clear(field);
+        if (field.type !== "password" || !field.value) return;
+        if (made.size >= 32) made.delete(made.keys().next().value);
+        made.set(field, field.value);
+      },
       clear,
       clearAll() { for (const field of records.keys()) clear(field); },
+      forget() { made.clear(); },
     });
   }
   self.apassyLoginTarget = Object.freeze({ capture, read, fill, eligible, active, submission, submissionAllowed, group, placement, typedTracker,

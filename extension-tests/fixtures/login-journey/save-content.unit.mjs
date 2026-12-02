@@ -16,7 +16,7 @@ test("only the worker stop message clears typed references and stops further tra
       onMessage: { addListener: (fn) => messages.push(fn) } } },
     apassyLoginTarget: { typedTracker: () => ({
       input: (el, trusted) => { if (trusted) tracked.set(el, el.value); },
-      clearAll: () => tracked.clear(), clear: (el) => tracked.delete(el),
+      clearAll: () => tracked.clear(), clear: (el) => tracked.delete(el), filled: (el) => tracked.delete(el), forget() {},
     }) },
   });
   context.self = context.top = context;
@@ -63,7 +63,7 @@ function savePage() {
         page.offers += 1;
         return { ok: true, offer: { site: "localhost", username: "new@example.test", mode: "save", until: Date.now() + 60_000, ...page.offer } };
       } } },
-    apassyLoginTarget: { typedTracker: () => ({ input() {}, clearAll() {}, clear() {} }) },
+    apassyLoginTarget: { typedTracker: () => ({ input() {}, clearAll() {}, clear() {}, filled() {}, forget() {} }) },
   });
   context.self = context.top = context;
   page.context = context;

@@ -126,6 +126,10 @@ button {
   background: var(--action-hover);
   border-color: var(--action-hover);
 }
+/* An offset ring in the text colour: it contrasts with the surface and the fill. */
+.action:focus-visible {
+  outline-color: var(--text);
+}
 .secondary,
 .code {
   background: var(--surface);

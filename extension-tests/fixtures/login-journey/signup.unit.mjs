@@ -34,6 +34,14 @@ const SIGNUPS = {
   "German: Konto erstellen": facts({ heading: "Konto erstellen" }),
   "sign-up submit beats a sign-in title": facts({ submit: "Create account", title: "Sign in | Example" }),
   "new-password field, title says both": facts({ passwords: [pw(["new-password"])], title: "Sign up or log in" }),
+  // Review cases and more languages.
+  "a new-password heading with a Create account button": facts({ passwords: [pw(["new-password"])], heading: "Choose a new password", submit: "Create account" }),
+  "Get started with a new-password field and no sign-in words": facts({ passwords: [pw(["new-password"])], submit: "Get started" }),
+  "French: créer un compte": facts({ submit: "Créer un compte" }),
+  "French: s'inscrire": facts({ heading: "S'inscrire" }),
+  "French: /inscription": facts({ path: "/fr/inscription" }),
+  "Spanish: crear cuenta": facts({ submit: "Crear cuenta" }),
+  "Spanish: registrarse": facts({ heading: "Registrarse" }),
 };
 const NOT_SIGNUPS = {
   "plain sign-in": facts({ passwords: [pw(["current-password"])], submit: "Sign in" }),
@@ -57,6 +65,14 @@ const NOT_SIGNUPS = {
   "German: anmelden": facts({ submit: "Anmelden" }),
   "German: Passwort ändern": facts({ passwords: [pw(["new-password"])], heading: "Passwort ändern" }),
   "registered users sign in": facts({ heading: "Registered users", submit: "Sign in" }),
+  // Review cases and more languages.
+  "a sign-in heading beats a Get started button": facts({ passwords: [pw(["new-password"])], heading: "Sign in to Example", submit: "Get started" }),
+  "a current-password field beats a Get started button": facts({ passwords: [pw(["current-password"])], submit: "Get started" }),
+  "a sign-in path beats a Get started button": facts({ submit: "Get started", path: "/login" }),
+  "French: se connecter": facts({ submit: "Se connecter" }),
+  "French: mot de passe oublié": facts({ passwords: [pw(["new-password"])], heading: "Mot de passe oublié ?" }),
+  "Spanish: iniciar sesión": facts({ submit: "Iniciar sesión" }),
+  "Spanish: restablecer la contraseña": facts({ passwords: [pw(["new-password"])], heading: "Restablecer la contraseña" }),
 };
 for (const [name, value] of Object.entries(SIGNUPS)) test(`sign-up: ${name}`, () => assert.equal(signup(value), true));
 for (const [name, value] of Object.entries(NOT_SIGNUPS)) test(`not a sign-up: ${name}`, () => assert.equal(signup(value), false));
@@ -74,21 +90,35 @@ test("password rule: the default, maxlength, minlength and the 12 to 64 range of
   assert.equal(passwordRule([{ maxLength: 64, minLength: 64 }]).length, 64);
 });
 
-test("password rule: a pattern that refuses the app's symbols gets letters and digits only", () => {
-  const symbols = (pattern, length = -1) => passwordRule([{ maxLength: length, minLength: -1, pattern }]).symbols;
-  assert.equal(symbols(".{8,}"), true);
-  assert.equal(symbols("(?=.*[A-Z])(?=.*[a-z])(?=.*\\d).{12,}"), true);
-  assert.equal(symbols("(?=.*[!#$%&*+\\-.:;=?@\\^_~]).{8,64}"), true);
-  assert.equal(symbols("[A-Za-z0-9]{8,32}"), false);
-  // Refuses only some of the app's symbols (~ and ^): every symbol is probed.
-  assert.equal(symbols("[A-Za-z0-9!@#$%&*]+"), false);
-  // No password of the app can match; letters and digits are the fallback.
-  assert.equal(symbols("\\d{6}"), false);
-  // Every probe is checked at the final length, also when maxlength shortens it.
-  assert.equal(symbols(".{12,14}", 14), true);
-  assert.equal(symbols(".{20}", 14), false);
-  // An invalid pattern is ignored, as the browser ignores it.
-  assert.equal(symbols("(unclosed"), true);
+test("password rule: a pattern bounds the length and the alphabet of the app's password", () => {
+  const rule = (pattern, maxLength = -1) => ({ ...passwordRule([{ maxLength, minLength: -1, pattern }]) });
+  assert.deepEqual(rule(".{8,}"), { ok: true, length: 20, symbols: true });
+  assert.deepEqual(rule("(?=.*[A-Z])(?=.*[a-z])(?=.*\\d).{12,}"), { ok: true, length: 20, symbols: true });
+  assert.deepEqual(rule("(?=.*[!#$%&*+\\-.:;=?@\\^_~]).{8,64}"), { ok: true, length: 20, symbols: true });
+  assert.deepEqual(rule("(?!.*\\s).{12,40}"), { ok: true, length: 20, symbols: true });
+  // Exactly 16 letters and digits: the quantifier sets the length.
+  assert.deepEqual(rule("[A-Za-z0-9]{16}"), { ok: true, length: 16, symbols: false });
+  assert.deepEqual(rule("[A-Za-z0-9]{8,32}"), { ok: true, length: 20, symbols: false });
+  assert.deepEqual(rule("^[A-Za-z0-9]{8,14}$"), { ok: true, length: 14, symbols: false });
+  // Refuses only some of the app's symbols (~ and ^): letters and digits only.
+  assert.deepEqual(rule("[A-Za-z0-9!@#$%&*]+"), { ok: true, length: 20, symbols: false });
+  assert.deepEqual(rule("^(?=.*[A-Za-z])(?=.*\\d)[A-Za-z\\d@$!%*#?&]{8,}$"), { ok: true, length: 20, symbols: false });
+  assert.deepEqual(rule(".{12,14}", 14), { ok: true, length: 14, symbols: true });
+  // A pattern that does not compile is ignored, as the browser ignores it.
+  assert.deepEqual(rule("(unclosed"), { ok: true, length: 20, symbols: true });
+});
+
+test("password rule: no rule when a password of the app could fail the field", () => {
+  for (const [pattern, maxLength = -1] of [
+    ["\\d{6}"], // digits only
+    [".{20}", 14], // the pattern wants 20, maxlength allows 14
+    ["[A-Za-z0-9]{8}"], // shorter than the app makes
+    ["[A-Za-z0-9]{70}"], // longer than the app makes
+    ["(?=.*[!@#$]).{8,}"], // a random password may lack all four
+    ["[a-z]+|[A-Z]+"], // a shape Apassy does not reason about
+    ["(\\w)+\\1"],
+    ["x".repeat(300)], // too long to evaluate
+  ]) assert.equal(passwordRule([{ maxLength, minLength: -1, pattern }]).ok, false, pattern);
 });
 
 // Pages for capture(): the facts come from the real DOM walk of login-target.js.
@@ -139,6 +169,15 @@ test("capture reads the DOM: a sign-in form and a change-password form are not s
   assert.equal(a.context.apassyLoginTarget.capture(a.password).signup, false);
   const b = changePassword();
   assert.equal(b.context.apassyLoginTarget.capture(b.fresh).signup, false);
+});
+
+test("a sign-up field that no password of the app surely fits is not offered Use Strong Password", () => {
+  for (const pattern of ["\\d{6}", "(?=.*[!@#$]).{8,}"]) {
+    const password = input({ type: "password", name: "password", autocomplete: "new-password", pattern });
+    const p = page([form({}, input({ type: "email", name: "email", value: "new@example.com" }), password, el("button", {}, "Sign up"))]);
+    p.run("login-target.js");
+    assert.equal(p.context.apassyLoginTarget.capture(password).signup, false, pattern);
+  }
 });
 
 test("the new-password rule reads maxlength, minlength and pattern of the bound fields", () => {
