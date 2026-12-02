@@ -143,7 +143,11 @@ fail() { printf '\nbuild-app: FAILED: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'build-app: WARNING: %s\n' "$*" >&2; }
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/apassy-build.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+# Each other scratch folder goes into CLEANUP right after its mktemp, so a failure
+# or a signal removes it too.
+CLEANUP=()
+cleanup() { rm -rf "$TMP" ${CLEANUP[@]+"${CLEANUP[@]}"}; }
+trap cleanup EXIT
 
 # ---------------------------------------------------------------- checks
 step "Check the host and tools"
@@ -428,6 +432,12 @@ xcrun --sdk macosx swiftc -sdk "$SDK" -O -swift-version 6 -warnings-as-errors \
 if LC_ALL=C grep -aq "selftest-" "$NATIVE_OUT/apassy-browser-guard"; then
   fail "the browser guard contains self-test code; build it without APASSY_BROWSER_GUARD_SELFTEST"
 fi
+# No `-D APASSY_BROWSER_GUARD_TEST_REQUIREMENT`: a release guard does not contain the
+# test requirement that lets ad hoc code pass its signature checks.
+if LC_ALL=C grep -aq "APASSY_BROWSER_GUARD_TEST_" "$NATIVE_OUT/apassy-browser-guard"; then
+  fail "the browser guard contains the test requirement; build it without APASSY_BROWSER_GUARD_TEST_REQUIREMENT"
+fi
+echo "ok: the browser guard has no self-test code and no test requirement"
 # The caller probe starts a helper as its child. It never goes into the bundle.
 xcrun --sdk macosx swiftc -sdk "$SDK" -O -swift-version 5 -warnings-as-errors \
   -target "arm64-apple-macos$DEPLOYMENT_TARGET" \
@@ -890,6 +900,7 @@ check_output "apassy-browser-host without this bundle's app" "$(bh_answer status
 # The socket override and the fixture hook of debug builds, both on a fake app in a
 # folder of this user: the release host ignores them, and the fake app gets nothing.
 BH_FAKE_DIR="$(mktemp -d /tmp/apassy-bh.XXXXXX)"
+CLEANUP+=("$BH_FAKE_DIR")
 chmod 700 "$BH_FAKE_DIR"
 BH_FAKE="$(bh_answer status "$BH_FAKE_DIR/b.sock")"
 rm -rf "$BH_FAKE_DIR"
@@ -899,6 +910,12 @@ check_output "the fake app of the override got nothing" \
   "$(sed -n 2p <<<"$BH_FAKE")" '^fake-app connections=0 bytes=0$'
 check_output "apassy-browser-host refuses a shell passkey request" \
   "$(bh_answer passkey_get)" '"code":"unsupported"'
+# Not checked here: that the signed host accepts the signed app of this bundle as its
+# socket peer (the guard's socket-server check, src/browser/caller.rs). A release host
+# connects only to the fixed socket above, and only the running window or
+# `apassy owner serve` (a terminal and an unlocked vault) listens there. This build
+# starts neither: they would use the owner's data folder, and an installed Apassy may
+# hold that socket. Check it with the browser extension after the install.
 
 H_EXE="$APP/Contents/MacOS/apassy-helper"
 KC_EXE="$KC_APP/Contents/MacOS/$KEYCHAIN_EXE"
@@ -1027,6 +1044,25 @@ check_output "notifier refuses a parent with another identifier" \
 APP_NOTIFY="$("$APP/Contents/MacOS/apassy" --notify-check status 2>&1)" \
   || fail "the app refused its own notifier: $APP_NOTIFY"
 check_output "the app accepts the running notifier of its bundle" "$APP_NOTIFY" '^status authorization='
+# The same path for the Touch ID helper and the unlock helper. `ping` needs no owner and
+# reads no vault and no Keychain item. These runs need the signed build of this script
+# (it refuses ad hoc signing); an Apple Development identity is enough, and no window
+# opens. The app expects the keychain helper's identifier that its cargo build compiled
+# in (APASSY_KEYCHAIN_BUNDLE_ID, src/native/child_trust.rs), so an app from prebuilt
+# binaries with another ID fails here, not on the owner's Mac.
+APP_HELPER="$("$APP/Contents/MacOS/apassy" --notify-check helper 2>&1)" \
+  || fail "the app refused its own apassy-helper (Touch ID): $APP_HELPER"
+check_output "the app accepts the running apassy-helper of its bundle" "$APP_HELPER" \
+  "^helper protocol=1 bundle_id=$APP_ID keychain_access_group=none$"
+if [ "$KEYCHAIN_MODE" = "enabled" ]; then
+  KC_GROUP="$TEAM_ID\\.$APP_ID"
+else
+  KC_GROUP="none"
+fi
+APP_KEYCHAIN="$("$APP/Contents/MacOS/apassy" --notify-check keychain 2>&1)" \
+  || fail "the app refused its own keychain helper (unlock): $APP_KEYCHAIN. This script signed it as $KEYCHAIN_APP_ID; the app expects the ID of APASSY_KEYCHAIN_BUNDLE_ID at its cargo build."
+check_output "the app accepts the running keychain helper of its bundle" "$APP_KEYCHAIN" \
+  "^keychain protocol=1 bundle_id=$KEYCHAIN_APP_ID keychain_access_group=$KC_GROUP$"
 
 if [ "$PROVIDER_MODE" = "included" ]; then
   # Each run ends before the bridge opens a socket: the parent is refused, or the copy has

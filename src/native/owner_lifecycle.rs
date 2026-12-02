@@ -99,8 +99,7 @@ impl OwnerLifecycle {
         let stdout = match setup {
             Ok(o) => o,
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                super::stop(child);
                 return Err(e);
             }
         };
@@ -219,9 +218,9 @@ impl OwnerLifecycle {
                     pending.request = None;
                 }
                 {
-                    let mut child = restart_child.lock().unwrap();
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    // Bounded: a helper that does not end stays in place until the
+                    // next start replaces it.
+                    let _ = restart_child.lock().unwrap().kill_and_reap();
                 }
                 loop {
                     let delay = restarts.fail(Instant::now());
@@ -247,8 +246,7 @@ impl OwnerLifecycle {
                             break;
                         }
                     }
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    super::stop(child);
                 }
             }
         });
@@ -266,10 +264,7 @@ impl Drop for OwnerLifecycle {
         self.window.observe(false);
         self.stopped.store(true, Ordering::Relaxed);
         let _ = self.wake.send(());
-        let mut child = self.child.lock().unwrap();
-        let _ = child.kill();
-        let _ = child.wait();
-        drop(child);
+        let _ = self.child.lock().unwrap().kill_and_reap();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }

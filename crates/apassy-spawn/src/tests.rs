@@ -193,16 +193,64 @@ fn a_pause_before_the_watch_alone_is_not_refused() {
     assert_eq!(canary(&exe), "");
 }
 
+/// The bounded wait of a stop returns after its limit when the process does not end,
+/// so a stuck child never blocks its caller. The process stays unreaped (its pid still
+/// names it), and a later stop ends and reaps it.
+#[test]
+fn a_bounded_wait_gives_up_on_a_process_that_does_not_end() {
+    let dir = Scratch::new("bounded");
+    let exe = program(&dir.0, "planted", FORK_AND_EXEC);
+    let child = Process::spawn(&exe, &env()).unwrap();
+    let pid = child.pid;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut child = child;
+        let started = Instant::now();
+        // No kill: a suspended process never ends by itself.
+        let result = child.reap_until(started + Duration::from_millis(200));
+        let _ = sender.send((result.map_err(|err| err.kind()), started.elapsed(), child));
+    });
+    let (result, took, mut child) = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the bounded wait blocked its caller");
+    assert_eq!(result.unwrap_err(), std::io::ErrorKind::TimedOut);
+    assert!(took >= Duration::from_millis(200), "{took:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(child.status.is_none());
+    assert!(alive(pid), "the process was reaped or ended");
+    let status = child.kill_and_reap(Duration::from_secs(5)).unwrap();
+    assert!(!status.success());
+    // Reaped: a second stop returns the same status at once.
+    assert_eq!(child.kill_and_reap(Duration::ZERO).unwrap(), status);
+    assert_eq!(canary(&exe), "");
+}
+
+/// The open descriptors that `probe` reports for a plain `std` child of this process.
+fn descriptors_of(probe: &Path) -> String {
+    let out = Command::new(probe).output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    out.split('|').next().unwrap_or_default().to_owned()
+}
+
 /// Many starts at once, while other threads start plain children with `std`, as the
 /// app does: every new start is pristine (no false refusal of the checks), and no
 /// child of another thread gets a pipe end of a start, when `pipe2` exists. Needs a
 /// process of its own (nextest, or `--test-threads 1`): other tests' `std` pipes are not
-/// atomic either.
+/// atomic either. The runner itself can pass this process descriptors without
+/// close-on-exec (a lock of a job queue, for example); a plain child inherits those
+/// from the start, so only a descriptor beyond that baseline counts.
 #[test]
 fn concurrent_starts_are_pristine_and_keep_their_pipes() {
     let dir = Scratch::new("concurrent");
     let target = program(&dir.0, "planted", FORK_AND_EXEC);
     let probe = program(&dir.0, "fds", DESCRIPTORS);
+    let baseline = descriptors_of(&probe);
+    assert!(baseline.starts_with("0 1 2 "), "{baseline}");
+    assert_eq!(
+        descriptors_of(&probe),
+        baseline,
+        "the baseline is not stable"
+    );
     let atomic = super::atomic_close_on_exec();
     if atomic {
         let (read, write) = pipe().unwrap();
@@ -233,10 +281,7 @@ fn concurrent_starts_are_pristine_and_keep_their_pipes() {
             let mut inherited = 0_u32;
             let mut runs = 0_u32;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let out = Command::new(&probe).output().unwrap();
-                let out = String::from_utf8_lossy(&out.stdout).into_owned();
-                let fds = out.split('|').next().unwrap_or_default().to_owned();
-                inherited += u32::from(fds != "0 1 2 ");
+                inherited += u32::from(descriptors_of(&probe) != baseline);
                 runs += 1;
             }
             (inherited, runs)

@@ -44,8 +44,10 @@
 //! [`atomic_close_on_exec`].
 //!
 //! A [`Process`] is never reaped behind the caller's back: only [`Process::wait`],
-//! [`Process::try_wait`] and the drop reap it, so its pid names it while the caller
-//! holds it. The drop kills and reaps a process that is still there.
+//! [`Process::try_wait`], [`Process::kill_and_reap`] and the drop reap it, so its pid
+//! names it while the caller holds it. [`Process::kill_and_reap`] and the drop wait a
+//! bounded time: a process that does not end in that time (for example one that
+//! another tracer holds stopped) stays unreaped, and the call returns.
 //!
 //! Every `unsafe` block has a `SAFETY` note. The crate is empty on other systems.
 
@@ -342,8 +344,14 @@ impl Process {
     }
 
     /// Kill the process (`SIGKILL`, which also ends a stopped process). Does nothing
-    /// after the process is reaped.
+    /// after the process is reaped. The kill of a child that this process traces waits
+    /// for its stop and its exit, at most five seconds each.
     pub fn kill(&mut self) -> io::Result<()> {
+        self.kill_by(None)
+    }
+
+    /// [`Process::kill`] whose waits end at `cap` at the latest.
+    fn kill_by(&mut self, cap: Option<Instant>) -> io::Result<()> {
         if self.status.is_some() {
             return Ok(());
         }
@@ -358,17 +366,17 @@ impl Process {
             // consume that non-terminal status first. macOS can briefly answer
             // `ECHILD` while it transfers the trace stop to the parent; keep waiting
             // for the actual event instead of returning from `Drop` without reaping.
-            if self.consume_trace_stop()?.is_some() {
+            if self.consume_trace_stop(cap)?.is_some() {
                 return Ok(());
             }
             // SAFETY: this process is the tracee's parent and tracer, `self.pid` is an
             // unreaped child, and `PT_KILL` ignores the address and data arguments.
             if unsafe { libc::ptrace(libc::PT_KILL, self.pid, std::ptr::null_mut(), 0) } == 0 {
-                return self.reap_traced_exit();
+                return self.reap_traced_exit(cap);
             }
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ESRCH) {
-                return self.reap_traced_exit();
+                return self.reap_traced_exit(cap);
             }
             return Err(err);
         }
@@ -380,8 +388,8 @@ impl Process {
 
     /// Wait for and consume the trace stop that makes `PT_KILL` legal. Returns an
     /// exit status if the process ended before the stop became waitable.
-    fn consume_trace_stop(&mut self) -> io::Result<Option<ExitStatus>> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+    fn consume_trace_stop(&mut self, cap: Option<Instant>) -> io::Result<Option<ExitStatus>> {
+        let deadline = phase_deadline(cap);
         loop {
             let mut raw = 0;
             // SAFETY: `raw` is a valid place for the status; `self.pid` is the
@@ -421,8 +429,8 @@ impl Process {
     /// `ECHILD` before it posts the terminal status, and can expose that status once to
     /// the tracer and once to the parent. The process is reaped only after a terminal
     /// status has been followed by `ECHILD`.
-    fn reap_traced_exit(&mut self) -> io::Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+    fn reap_traced_exit(&mut self, cap: Option<Instant>) -> io::Result<()> {
+        let deadline = phase_deadline(cap);
         let mut terminal = None;
         loop {
             let mut raw = 0;
@@ -457,7 +465,48 @@ impl Process {
         }
     }
 
-    /// Close stdin and wait for the process to exit; reap it.
+    /// Kill the process and reap it, waiting at most `limit`. When [`Process::kill`]
+    /// fails, a plain `SIGKILL` follows. A process that is not reaped within `limit`
+    /// (for example one that another tracer holds stopped) gives
+    /// [`io::ErrorKind::TimedOut`] and stays unreaped, so its pid still names it: the
+    /// caller can hand it to a thread that calls [`Process::wait`].
+    pub fn kill_and_reap(&mut self, limit: Duration) -> io::Result<ExitStatus> {
+        let deadline = Instant::now() + limit;
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        drop(self.stdin.take());
+        if self.kill_by(Some(deadline)).is_err() && self.status.is_none() {
+            let _ = self.signal(libc::SIGKILL);
+        }
+        self.reap_until(deadline)
+    }
+
+    /// Poll for the exit status until `deadline`. A traced child can briefly have no
+    /// waitable status while macOS transfers its `PT_KILL` result, so `ECHILD` and
+    /// `EINTR` are not final here.
+    fn reap_until(&mut self, deadline: Instant) -> io::Result<ExitStatus> {
+        loop {
+            match self.reap(libc::WNOHANG | libc::WUNTRACED) {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {}
+                Err(err)
+                    if err.kind() == io::ErrorKind::Interrupted
+                        || err.raw_os_error() == Some(libc::ECHILD) => {}
+                Err(err) => return Err(err),
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the helper was not reaped in time",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Close stdin and wait for the process to exit; reap it. This blocks until the
+    /// process ends: to stop a process, use [`Process::kill_and_reap`].
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         drop(self.stdin.take());
         loop {
@@ -511,26 +560,16 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if self.status.is_none() {
-            let _ = self.kill();
-            drop(self.stdin.take());
-            // A traced child can briefly have no waitable parent status while macOS
-            // transfers its `PT_KILL` result. Do not treat that transient `ECHILD` as
-            // proof that the child was reaped: keep polling for the terminal status.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while self.status.is_none() && Instant::now() < deadline {
-                match self.reap(libc::WNOHANG | libc::WUNTRACED) {
-                    Ok(Some(_)) => break,
-                    Ok(None) => {}
-                    Err(err)
-                        if err.kind() == io::ErrorKind::Interrupted
-                            || err.raw_os_error() == Some(libc::ECHILD) => {}
-                    Err(_) => break,
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
+        // At most five seconds: a process that is still not reaped then stays a child
+        // of this process, and the drop returns.
+        let _ = self.kill_and_reap(Duration::from_secs(5));
     }
+}
+
+/// The end of one wait of a traced kill: five seconds from now, or `cap` when sooner.
+fn phase_deadline(cap: Option<Instant>) -> Instant {
+    let phase = Instant::now() + Duration::from_secs(5);
+    cap.map_or(phase, |cap| cap.min(phase))
 }
 
 /// The kernel's code directory hash of this process.

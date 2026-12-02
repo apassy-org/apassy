@@ -29,7 +29,8 @@
 //!
 //! An owner check with Touch ID can stop early: [`NativeHelper::authenticate_cancellable`]
 //! takes an [`AuthCancel`] handle. A cancel kills the helper of that one check and
-//! waits for its exit, so the Touch ID prompt of the helper closes with it.
+//! waits a short, bounded time for its exit, so the Touch ID prompt of the helper
+//! closes with it.
 //!
 //! Secret handling: [`KeychainSecret`] has a redacted `Debug` and no
 //! `Clone`. The client overwrites its own request and response buffers after
@@ -709,15 +710,17 @@ impl AuthCancel {
 
     /// Stop the check. When a helper runs, it is killed and reaped before this
     /// returns, and its worker thread returns [`NativeError::Cancelled`] at once. The
-    /// call never waits for the owner. A cancel after the check ended does nothing.
+    /// call never waits for the owner, and waits at most [`REAP_LIMIT`] for the reap: a
+    /// helper that does not end by then goes to a reaper thread. A cancel after the
+    /// check ended does nothing.
     pub fn cancel(&self) {
         let (child, wake) = {
             let mut state = self.lock();
             state.cancelled = true;
             (state.child.take(), state.wake.take())
         };
-        if let Some(mut child) = child {
-            stop(&mut child);
+        if let Some(child) = child {
+            stop(child);
         }
         if let Some(wake) = wake {
             let _ = wake.send(Wake::Cancel);
@@ -929,7 +932,7 @@ impl NativeHelper {
             trust: &self.trust,
         })?;
         if let Err(err) = child.resume() {
-            stop(&mut child);
+            stop(child);
             return Err(err);
         }
         Ok(child)
@@ -1776,6 +1779,7 @@ impl HelperChild {
         }
     }
 
+    #[cfg(all(feature = "vault", feature = "desktop"))]
     pub(crate) fn kill(&mut self) -> std::io::Result<()> {
         match self {
             #[cfg(target_os = "macos")]
@@ -1785,7 +1789,31 @@ impl HelperChild {
         }
     }
 
-    pub(crate) fn wait(&mut self) -> std::io::Result<ExitStatus> {
+    /// Kill the helper and reap it, waiting at most [`REAP_LIMIT`]. False when the
+    /// helper was not reaped in that time (for example a child that another tracer holds
+    /// stopped): it then stays an unreaped child, and its pid still names it.
+    pub(crate) fn kill_and_reap(&mut self) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Checked(process) => process.kill_and_reap(REAP_LIMIT).is_ok(),
+            #[cfg(any(debug_assertions, not(target_os = "macos")))]
+            Self::Unchecked(child) => {
+                let _ = child.kill();
+                let deadline = Instant::now() + REAP_LIMIT;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => return true,
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
         match self {
             #[cfg(target_os = "macos")]
             Self::Checked(process) => process.wait(),
@@ -1881,11 +1909,11 @@ fn launch(target: Target<'_>) -> Result<HelperChild, NativeError> {
 
 #[cfg(target_os = "macos")]
 fn start_checked(program: &Path, role: Role, anchor: &Anchor) -> Result<HelperChild, NativeError> {
-    let mut process = apassy_spawn::Process::spawn(program, &helper_environment())
+    let process = apassy_spawn::Process::spawn(program, &helper_environment())
         .map_err(|err| NativeError::Io(format!("cannot start {}: {err}", program.display())))?;
     if let Err(reason) = anchor.check_suspended(role, &process) {
-        let _ = process.kill();
-        let _ = process.wait();
+        // Bounded: a child that another tracer holds stopped must not block this thread.
+        stop(HelperChild::Checked(process));
         return Err(NativeError::Untrusted(reason));
     }
     Ok(HelperChild::Checked(process))
@@ -1932,17 +1960,17 @@ fn exchange(
     let mut state = cancel.map(AuthCancel::lock);
     if state.as_ref().is_some_and(|state| state.cancelled) {
         wipe(&mut line);
-        stop(&mut child);
+        stop(child);
         return Err(NativeError::Cancelled);
     }
     if let Err(err) = child.resume() {
         wipe(&mut line);
-        stop(&mut child);
+        stop(child);
         return Err(err);
     }
     let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
         wipe(&mut line);
-        stop(&mut child);
+        stop(child);
         return Err(NativeError::Io("the helper pipes are missing".into()));
     };
     let (sender, receiver) = mpsc::channel();
@@ -2021,8 +2049,8 @@ impl RunningHelper<'_> {
             Self::Own(child) => child.take(),
             Self::Shared(cancel) => cancel.lock().child.take(),
         };
-        if let Some(mut child) = child {
-            stop(&mut child);
+        if let Some(child) = child {
+            stop(child);
         }
     }
 
@@ -2086,9 +2114,26 @@ fn read_line(stdout: impl Read) -> Result<Vec<u8>, NativeError> {
     Ok(buffer)
 }
 
-fn stop(child: &mut HelperChild) {
-    let _ = child.kill();
-    let _ = child.wait();
+/// How long a stop waits for a killed helper to be reaped.
+const REAP_LIMIT: Duration = Duration::from_secs(2);
+
+/// Kill and reap the helper. The caller waits at most [`REAP_LIMIT`]: a helper that is
+/// not reaped by then goes to a reaper thread, which waits for its end.
+fn stop(mut child: HelperChild) {
+    if child.kill_and_reap() {
+        return;
+    }
+    tracing::warn!(
+        event = "helper_not_reaped",
+        "a killed native helper did not end in time; a reaper thread waits for it"
+    );
+    let reaper = std::thread::Builder::new()
+        .name("apassy-helper-reaper".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    // Without a thread the child drops here: the drop tries once more, also bounded.
+    drop(reaper);
 }
 
 #[cfg(test)]
@@ -2518,8 +2563,8 @@ mod child_trust_tests {
         ));
         let checked = NativeHelper::with_paths(&program, &program)
             .with_anchor(Anchor::for_tests(&app, identifier_only(Role::Helper)));
-        let mut child = checked.start_checked_helper().expect("a checked child");
-        stop(&mut child);
+        let child = checked.start_checked_helper().expect("a checked child");
+        stop(child);
         assert!(received(&program).is_empty());
     }
 

@@ -73,6 +73,9 @@ impl Role {
         match self {
             Self::Helper => "com.wydrox.apassy.helper",
             // `scripts/build-app.sh` reads the same variable; empty means the default.
+            // The ID is fixed at compile time, not read from the bundle, so the expected
+            // identity stays in the signed program. A bundle signed with another ID fails
+            // the script's `apassy --notify-check keychain` run.
             Self::Keychain => match option_env!("APASSY_KEYCHAIN_BUNDLE_ID") {
                 Some(id) if !id.is_empty() => id,
                 _ => DEFAULT_KEYCHAIN_IDENTIFIER,
