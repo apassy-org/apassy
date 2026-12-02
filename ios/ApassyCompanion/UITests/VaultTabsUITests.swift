@@ -77,10 +77,14 @@ final class VaultTabsUITests: XCTestCase {
         let folder = app.buttons.matching(
             NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "Folder", "Acme › Billing")
         ).firstMatch
-        for _ in 0..<4 where !folder.isHittable { app.swipeUp() }
-        XCTAssertTrue(folder.exists, "The saved credential must retain its inherited Billing destination")
+        // The folder row is on the first screen of the detail. No swipe: scrolling down minimizes
+        // the tab bar (`tabBarMinimizeBehavior(.onScrollDown)`), and Search is tapped next.
+        XCTAssertTrue(
+            folder.waitForExistence(timeout: 5), "The saved credential must retain its inherited Billing destination")
 
-        app.tabBars.buttons["Search"].tap()
+        let searchTab = app.tabBars.buttons["Search"]
+        dismissSystemSavePasswordPrompt(app, covering: searchTab)
+        searchTab.tap()
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
@@ -91,6 +95,39 @@ final class VaultTabsUITests: XCTestCase {
         result.firstMatch.tap()
         XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts[username].waitForExistence(timeout: 5))
+    }
+
+    /// A saved login closes a form with a user name and a password, and iOS then offers to keep it
+    /// in Apple Passwords: "Save Password?", a system prompt outside the app's accessibility tree,
+    /// a few seconds after Save (Xcode Cloud, iPhone 17 Simulator). It covers the tab bar, so a tap
+    /// on a tab hits nothing. Answer Not Now when it shows; a Simulator without it waits the window.
+    private func dismissSystemSavePasswordPrompt(_ app: XCUIApplication, covering element: XCUIElement) {
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let candidates = [springboard.buttons["Not Now"], app.buttons["Not Now"]]
+        let deadline = Date().addingTimeInterval(12)
+        while Date() < deadline {
+            if let notNow = candidates.first(where: { $0.exists }) {
+                notNow.tap()
+                _ = notNow.waitForNonExistence(timeout: 5)
+                break
+            }
+            _ = candidates[0].waitForExistence(timeout: 1)
+        }
+        if !element.isHittable {
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = "covered-after-save"
+            shot.lifetime = .keepAlways
+            add(shot)
+            let tree = XCTAttachment(string: springboard.debugDescription)
+            tree.name = "springboard-after-save"
+            tree.lifetime = .keepAlways
+            add(tree)
+            // Last resort for a prompt in another process: it belongs to this app's scene.
+            XCUIDevice.shared.press(.home)
+            app.activate()
+        }
+        // A scroll may have minimized the tab bar; a swipe down brings the full bar back.
+        if !element.isHittable { app.swipeDown() }
     }
 
     private func enter(_ text: String, into field: XCUIElement, in app: XCUIApplication) {
@@ -139,7 +176,7 @@ final class VaultTabsUITests: XCTestCase {
     func testRequestsWithoutConnectionOffersConnect() {
         let app = launch(["-ApassyOpen", "decisions"])
         XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 15))
-        XCTAssertTrue(app.buttons["Connect Mac"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Connect this iPhone"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["Suggestions"].exists)
         XCTAssertTrue(app.segmentedControls.buttons["History"].exists)
     }
