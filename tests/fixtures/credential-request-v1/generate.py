@@ -171,6 +171,13 @@ settle = {"protocol": "apassy-credential-request", "v": 1, "part": "settle", "bo
     "dismiss_message_hex": dismiss_message.hex(),
 }, indent=2).encode() + b"\n")
 
+def pad(plain):
+    """Spaces after the JSON up to the bucket: 1024 bytes, then powers of two to 8192."""
+    bucket = 1 << (max(len(plain), 1024) - 1).bit_length()
+    assert bucket <= 8192
+    return plain + b" " * (bucket - len(plain))
+
+
 question_key = bytes(range(32))
 team, qid, kid = card["team_id"], card["qid"], card["key_id"]
 outer = {}
@@ -181,8 +188,13 @@ for index, (name, parts, filename) in enumerate([
         ("settle", ["apassy-question-v1", "settle", team, qid, kid], "settle.json")]):
     aad = "\0".join(parts).encode()
     nonce = bytes(range(index * 12, index * 12 + 12))
+    plain = (ROOT / filename).read_bytes()
+    # The answers and the settle are padded (contract sections 4 and 6); the card is not.
+    if name != "card":
+        plain = pad(plain)
+        assert len(plain) == 1024
     outer[name] = {"key_id": kid, "nonce": b64(nonce),
-                   "ciphertext": b64(seal(question_key, nonce, aad, (ROOT / filename).read_bytes())),
+                   "ciphertext": b64(seal(question_key, nonce, aad, plain)),
                    "aad_hex": aad.hex()}
 (ROOT / "carrier.json").write_bytes(json.dumps(outer, indent=2).encode() + b"\n")
 print("ok", len(body), len(save))

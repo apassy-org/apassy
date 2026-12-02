@@ -32,6 +32,8 @@ use crate::vault::request_fields::RequestField;
 
 /// The salt of the input of field N: `decision-request-field-N`.
 const FIELD_SALT: &str = "decision-request-field";
+/// A secret under the floor of a run: its output masking would break.
+const TOO_SHORT: &str = "A secret needs at least 4 characters. Nothing was saved.";
 
 /// Whose fields the form holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +76,15 @@ impl Form {
             self.values = (0..count).map(|_| String::new()).collect();
         }
         &mut self.values
+    }
+
+    /// A secret field of `owner` has a value under the floor of a run
+    /// (`MIN_SECRET_BYTES`). A field that is not secret may be short.
+    fn short_secret(&self, owner: Owner, fields: &[CardField]) -> bool {
+        self.owner == Some(owner)
+            && self.values.iter().zip(fields).any(|(value, field)| {
+                field.secret && value.trim().len() < crate::vault::request_fields::MIN_SECRET_BYTES
+            })
     }
 
     /// Every field of `owner` has a value.
@@ -294,6 +305,11 @@ pub(super) fn apply_local(
                 app.set_err("Fill every field. Nothing was saved.");
                 return;
             }
+            let shown: Vec<CardField> = fields.iter().map(CardField::of).collect();
+            if app.ui.decisions.fields.short_secret(owner, &shown) {
+                app.set_err(TOO_SHORT);
+                return;
+            }
             let values: Vec<SecretValue> = app
                 .ui
                 .decisions
@@ -404,6 +420,15 @@ pub(super) fn apply_remote(
                 app.set_err("Fill every field. Nothing was sent.");
                 return;
             }
+            if app
+                .ui
+                .decisions
+                .fields
+                .short_secret(Owner::Remote(remote.id), &remote.card.card.fields)
+            {
+                app.set_err(TOO_SHORT);
+                return;
+            }
             let Some(questions) = &app.owner.questions else {
                 app.set_err("Questions through the relay are not running. Nothing was sent.");
                 return;
@@ -493,5 +518,30 @@ mod tests {
         values[0].push_str("FAKE-form-canary-2");
         form.keep_only(None);
         assert!(form.values.is_empty() && form.owner.is_none());
+    }
+
+    /// A secret under four bytes is refused; a short value that is not secret is not.
+    #[test]
+    fn a_short_secret_is_refused_and_a_short_plain_value_is_not() {
+        use crate::agent::wire::RequestFieldKind;
+        let field = |name: &str, secret: bool| CardField {
+            name: name.to_owned(),
+            env_name: None,
+            secret,
+            kind: if secret {
+                RequestFieldKind::Secret
+            } else {
+                RequestFieldKind::Text
+            },
+        };
+        let fields = [field("Port", false), field("Password", true)];
+        let mut form = Form::default();
+        let owner = Owner::Local(3);
+        let values = form.values_for(owner, 2);
+        values[0].push_str("587");
+        values[1].push_str(" abc ");
+        assert!(form.short_secret(owner, &fields));
+        form.values_for(owner, 2)[1].push_str("d");
+        assert!(!form.short_secret(owner, &fields), "abc d is five bytes");
     }
 }

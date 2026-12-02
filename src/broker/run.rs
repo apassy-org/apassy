@@ -2403,6 +2403,10 @@ fn run_inner(
         network.map_or_else(Network::default, Network::from),
         ctx.run_timeout,
         |cmd, prepare| {
+            // The fields that are not secret go in as they are (ADR 0049).
+            for plain in &secrets.plain {
+                cmd.env(&plain.name, plain.value.as_str());
+            }
             if let Some(a) = &access_admission {
                 let guard = lock(&ctx.vault);
                 let Some(vault) = guard.as_ref().filter(|v| a.live_in(v)) else {
@@ -2685,6 +2689,13 @@ fn check_inner(
                 ));
             }
         }
+        // Each extra variable in placeholder mode is a placeholder too (ADR 0049).
+        placeholder_names.extend(
+            extra
+                .iter()
+                .filter(|extra| matches!(extra.delivery, EnvDelivery::Placeholder(_)))
+                .map(|extra| extra.env_name.clone()),
+        );
         env_names.extend(extra.into_iter().map(|extra| extra.env_name));
         if includes_code && request.items.contains(item_id) {
             if !unique_env_names.insert(code_name.clone()) {
@@ -3115,6 +3126,9 @@ pub(super) fn spawn_in_session(
 /// `masks` has the real value behind each placeholder, so the output never shows it.
 struct RunSecrets {
     env: Vec<SecretEnv>,
+    /// The fields that are not secret of an item with several fields (ADR 0049): in the
+    /// environment as they are, not masked, and with no length floor.
+    plain: Vec<SecretEnv>,
     masks: Vec<SecretEnv>,
     proxied: Vec<ProxySecret>,
     codes: Vec<(String, crate::otp::Totp)>,
@@ -3137,6 +3151,7 @@ fn read_secrets(
 fn read_secret_values(vault: &Vault, items: &[u64], codes: &[u64]) -> Result<RunSecrets, String> {
     let mut secrets = RunSecrets {
         env: Vec::new(),
+        plain: Vec::new(),
         masks: Vec::new(),
         proxied: Vec::new(),
         codes: Vec::new(),
@@ -3163,11 +3178,28 @@ fn read_secret_values(vault: &Vault, items: &[u64], codes: &[u64]) -> Result<Run
         let extra = vault
             .run_extra_bindings(*item_id)
             .map_err(|error| error.message(*item_id))?;
+        // ADR 0049: the fields that are not secret of an item with several fields.
+        let plain_fields: Vec<String> = vault
+            .field_envs(*item_id)
+            .map_err(|_| format!("The broker cannot read the fields of item {item_id}."))?
+            .into_iter()
+            .filter(|field| !field.secret)
+            .map(|field| field.field)
+            .collect();
         for binding in std::iter::once(binding).chain(extra) {
             let value = vault
                 .reveal(*item_id, &binding.field)
                 .map_err(|_| format!("Item {item_id} has no value in field {}.", binding.field))?
                 .into_zeroizing();
+            if matches!(binding.delivery, EnvDelivery::Value)
+                && plain_fields.contains(&binding.field)
+            {
+                secrets.plain.push(SecretEnv {
+                    name: binding.env_name,
+                    value,
+                });
+                continue;
+            }
             let EnvDelivery::Placeholder(hosts) = &binding.delivery else {
                 secrets.env.push(SecretEnv {
                     name: binding.env_name,

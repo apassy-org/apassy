@@ -1737,3 +1737,65 @@ fn several_fields_save_one_item_with_a_variable_for_each() {
         assert_nowhere(&fx, &[&answer, &listed], value);
     }
 }
+
+/// A secret under four bytes is refused in the owner form: a run masks each secret in
+/// its output and refuses a shorter one. A short value of a field that is not secret is
+/// saved and given to runs as it is.
+#[test]
+fn a_short_secret_is_refused_and_a_short_plain_value_is_kept() {
+    let fx = fixture(Duration::from_millis(200));
+    let fields = apassy::vault::request_fields::normalize_fields(&[
+        field("Port", Some("SMTP_PORT"), false),
+        field("Password", Some("SMTP_PASSWORD"), true),
+    ])
+    .unwrap();
+    with_vault(&fx, |vault| {
+        let request = vault
+            .open_credential_request(&NewCredentialRequest {
+                agent_id: fx.agent_id,
+                agent_name: "Tool agent".to_owned(),
+                project_key: String::new(),
+                project_label: String::new(),
+                name: "Synthetic SMTP".to_owned(),
+                purpose: "Send mail.".to_owned(),
+                where_to_get: String::new(),
+                folder: None,
+            })
+            .unwrap();
+        let short = vault.save_fields_for_request(
+            request,
+            &fields,
+            &[
+                SecretValue::new("587".into()),
+                SecretValue::new(" abc ".into()),
+            ],
+            None,
+        );
+        assert_eq!(short.unwrap_err().kind(), VaultErrorKind::InvalidInput);
+        assert_eq!(
+            vault.credential_request(request).unwrap().state,
+            CredentialRequestState::Open
+        );
+        let saved = vault
+            .save_fields_for_request(
+                request,
+                &fields,
+                &[
+                    SecretValue::new("587".into()),
+                    SecretValue::new("FAKE-smtp-password-canary".into()),
+                ],
+                None,
+            )
+            .unwrap();
+        let extra = vault.run_extra_bindings(saved.item.id).unwrap();
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].env_name, "SMTP_PORT");
+        assert_eq!(
+            vault
+                .reveal(saved.item.id, &extra[0].field)
+                .unwrap()
+                .expose(),
+            "587"
+        );
+    });
+}

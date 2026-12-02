@@ -764,7 +764,7 @@ impl CredentialAnswering {
         let mut answer = Answer::prepare(card, &self.by, choice, values, unix_now()).map_err(
             |error| match error {
                 Error::Expired => AnswerError::Expired,
-                Error::Bounds => AnswerError::Unbuildable,
+                Error::Bounds | Error::Short => AnswerError::Unbuildable,
                 _ => AnswerError::NotOffered,
             },
         )?;
@@ -774,10 +774,14 @@ impl CredentialAnswering {
         let key = super::answer::key_named(&self.keys, &card.card.key_id)
             .ok_or(AnswerError::Unbuildable)?;
         let device_id = self.client.device_id().ok_or(AnswerError::Unbuildable)?;
-        let plaintext = zeroize::Zeroizing::new(
+        let json = zeroize::Zeroizing::new(
             serde_json::to_vec(&answer).map_err(|_| AnswerError::Unbuildable)?,
         );
         drop(answer);
+        // One size for a dismissal and a small save (contract section 4).
+        let plaintext =
+            super::credential_request::padded(&json).map_err(|_| AnswerError::Unbuildable)?;
+        drop(json);
         let sealed = Sealed::new(
             key,
             &answer_aad(

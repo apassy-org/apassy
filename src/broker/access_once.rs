@@ -95,7 +95,15 @@ fn create_with_source(
         if !wire::hosts_valid(&hosts) || hosts.len() != scope.hosts.len() {
             return Err(VaultErrorKind::InvalidInput);
         }
-        if let EnvDelivery::Placeholder(allowed) = &binding.delivery {
+        // ADR 0049: the run gets every variable of the item; the card names them all.
+        let extra = vault
+            .run_extra_bindings(item)
+            .map_err(|_| VaultErrorKind::InvalidInput)?;
+        let delivery = vault.access_delivery(item).map_err(|e| e.kind())?;
+        for binding in std::iter::once(&binding).chain(&extra) {
+            let EnvDelivery::Placeholder(allowed) = &binding.delivery else {
+                continue;
+            };
             for h in &hosts {
                 let actual =
                     super::proxy::HostRule::parse(h).map_err(|_| VaultErrorKind::InvalidInput)?;
@@ -116,7 +124,8 @@ fn create_with_source(
             .map_err(|e| e.kind())?
             .flatten();
         let key = vault.question_key().map_err(|e| e.kind())?;
-        let complete = !legacy && project.is_some() && !cwd.is_empty() && !hosts.is_empty();
+        let scoped = !legacy && project.is_some() && !cwd.is_empty() && !hosts.is_empty();
+        let complete = scoped && delivery.complete;
         let created_at = crate::vault::access_once::now();
         let ids: Vec<_> = vault
             .item_uuids()
@@ -167,12 +176,16 @@ fn create_with_source(
                 relay_device_id:membership.as_ref().map_or(1,|m|m.device_id),name:device.as_ref().map_or_else(||concat!("this ", crate::computer!()).into(),|d|short(&d.name,64))},
             vault_name:"Vault".into(),agent:wire::Agent{id:agent.id.to_string(),name:short(&agent.name,64),host:None,host_source:wire::HostSource::Unknown},
             item:wire::Item{local_id:item.to_string(),uuid,revision:details.summary.revision.to_string(),name:short(&details.summary.title,128),
-                environment,delivery:if matches!(binding.delivery,EnvDelivery::Value){wire::Delivery::RealValue}else{wire::Delivery::Placeholder},
-                binding_name:binding.env_name},
+                environment,delivery:delivery.delivery,
+                binding_name:delivery.binding_name},
             project,cwd:cwd.into(),action:Some(scope.action),hosts,scope_source:if legacy{wire::ScopeSource::LegacyIncomplete}else{wire::ScopeSource::AgentRequestedMacChecked},
             reason:short(&reason,500),policy_digest,created_at,expires_at:created_at+300,
             valid_answers:if complete{vec![Choice::Deny,Choice::AllowOnce]}else{vec![Choice::Deny]},
-            local_review_reason:(!complete).then(||"This request does not specify a lossless canonical project, folder and destination hosts.".into()),
+            local_review_reason:(!complete).then(||if scoped {
+                concat!("This credential gives a run more variables than this card can name. Review it on this ", crate::computer!(), ".").into()
+            } else {
+                "This request does not specify a lossless canonical project, folder and destination hosts.".into()
+            }),
         };
         vault
             .create_scoped_access_request(card)

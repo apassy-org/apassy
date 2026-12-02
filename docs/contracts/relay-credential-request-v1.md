@@ -22,6 +22,12 @@ a feed part. MUST and MUST NOT are implementation requirements.
 - The outer `v` stays `1`. A card post has exactly `v,qid,to,expires_at,key_id,nonce,ciphertext`;
   an answer and a settle have `v,key_id,nonce,ciphertext`. No agent, credential name, field,
   project, choice, or value is in clear outer metadata.
+- **Padding.** A sender pads each answer and settle plaintext with ASCII spaces after its JSON
+  (whitespace that every JSON parser skips) to the next bucket: 1024 bytes, then 2048, 4096, and
+  8192 (`padded`). A dismissal, a settle, and a save of a few short values have the same size, so
+  the relay learns neither the choice nor the length of the values, only the bucket of a long
+  save. A reader takes trailing whitespace and nothing else after the JSON. The card is not
+  padded: it holds no value.
 - The AAD is the questions AAD: card `apassy-question-v1\0card\0<team>\0<qid>\0<key_id>\0member\0<expires_at>`,
   answer with the stamped relay device number of the answering device, settle as in questions.
 - `to` is `member` only.
@@ -48,7 +54,7 @@ The agent names 1 to 8 fields (broker-v0 section 4c). Each has:
 | --- | --- |
 | `name` | The label the owner sees, 1 to 31 bytes after control characters become spaces and runs of whitespace one space. Unique without regard to case. Not a one-time-password label. |
 | `env_name` | Optional. `[A-Z_][A-Z0-9_]*`, at most 64 bytes, not reserved (`APASSY_*`, `LD_*`, `DYLD_*`, `__CF*` and the reserved names). Unique in the request. |
-| `secret` | Boolean. At least one field is secret. |
+| `secret` | Boolean. At least one field is secret. A secret value has at least 4 bytes (`MIN_SECRET_BYTES`): a run masks each secret in its output and refuses a shorter one. A value of a field that is not secret has no floor; a run gives it as it is, without masking. |
 | `kind` | `text`, `secret`, `url`, or `username`. Default: `secret` for a secret field, else `text`. `secret` needs `secret: true`. |
 
 The list is canonical (`vault::request_fields::normalize_fields`); a card carries it in that form.
@@ -120,10 +126,14 @@ The sealed plaintext is exactly (the vector `save.json`, values synthetic):
 ```
 
 - `kind` is `save` or `dismiss`. A save has one value for each field of the card, in its order, with
-  the field's name; a dismissal has `values: []`. A value is 1 to 4096 bytes and not only whitespace.
+  the field's name; a dismissal has `values: []`. A value is 1 to 4096 bytes and not only whitespace;
+  the value of a secret field has at least 4 bytes after trimming. Each device refuses a shorter
+  secret in its form, before Face ID or the owner check, with "A secret needs at least 4
+  characters."
 - `item_name` equals the card's `name` in v1.
-- The answer plaintext is at most 8192 bytes (the relay takes 8208 bytes of ciphertext). A device
-  checks the size before it asks for Face ID or Touch ID; too long: "paste it on the Mac".
+- The answer plaintext is at most 8192 bytes after padding (the relay takes 8208 bytes of
+  ciphertext). A device checks the size before it asks for Face ID or Touch ID; too long: "paste it
+  on the Mac".
 
 ```text
 V = H("apassy-credential-request-values-v1\0" || u32_be(count) || for each value: F(name) || H(value))
@@ -173,8 +183,10 @@ form are erased (`Zeroizing`; Swift strings are cleared but cannot be wiped reli
   paste on this Mac, so the agent's waiting call returns the item. A dismissal settles the request
   as dismissed. An answer to an answered or other card fails step 5 or 6: a replay never counts.
 - Each answer that does not count gets an Activity line ("An answer from DEVICE to the request for
-  "NAME" did not count: REASON."), each that counts one too, operation `answer credential request`.
-  No line, log, or question has a value.
+  "NAME" did not count: REASON."), also one sealed with another key, one too large, one that does
+  not open, and one that does not parse; each that counts gets one too. Operation `answer
+  credential request`; DEVICE comes from the stamped relay number. No line, log, or question has a
+  value.
 - When the request ends on this Mac (answered here or remotely, dismissed, or the agent's operation
   cancelled), the Mac posts the signed settle while the card is still open on the relay. The relay
   expires the card on its own.
@@ -192,6 +204,7 @@ The sealed wrapper is the card's shape with `part: "settle"`. Its body (the vect
 
 `outcome` is `saved` or `dismissed`. `device_kind` is `mac` or `iphone`; an answer on the asking Mac
 names that Mac. At most 512 body bytes and 1024 wrapper bytes: the device name is shortened to fit.
+The sealed settle is padded to exactly 1024 bytes (section 1).
 
 ```text
 S = H("apassy-credential-request-settle-v1\0" || F(settle_body_bytes))
@@ -214,8 +227,9 @@ still waits.
 
 - `tests/fixtures/credential-request-v1/`: exact card body and wrapper, the card digest, the save
   (iPhone answer key) and dismiss (iPhone relay key) answers with their signed bytes and values
-  digests, the signed settle, and the unchanged outer AAD and ciphertexts, made by `generate.py`
-  (Python stdlib and OpenSSL, synthetic keys only), independent of the Rust code.
+  digests, the signed settle, and the unchanged outer AAD and ciphertexts of the padded answers
+  and settle (1024 bytes each), made by `generate.py` (Python stdlib and OpenSSL, synthetic keys
+  only, its own padding), independent of the Rust code.
 - `src/questions/credential_request.rs` tests: the vectors, every body byte authenticated, strict
   JSON (duplicate, unknown, and missing fields; a wrong protocol, version, or part), no run or access
   parser takes the card, changed values or names, other context, choice, or sender, and the time

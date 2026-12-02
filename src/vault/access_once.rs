@@ -207,7 +207,57 @@ fn terminal_receipt(r: &AccessRecord, outcome: wire::Outcome) -> Receipt {
     }
 }
 
+/// What a run of an item puts in the process environment, as an access card names it
+/// (ADR 0049): see [`Vault::access_delivery`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AccessDelivery {
+    /// Every variable of the run, the bound one first, joined with ", "; only the bound
+    /// variable when the list does not fit the 128 bytes of the card.
+    pub binding_name: String,
+    /// `RealValue` when any variable gets the value; `Placeholder` only when each gets a
+    /// placeholder.
+    pub delivery: wire::Delivery,
+    /// `binding_name` names every variable: without it the card offers only Deny.
+    pub complete: bool,
+}
+
 impl Vault {
+    /// The variables and the delivery of a run of `item` for an access card and for its
+    /// admission, from the bound variable and every extra one (`run_extra_bindings`: the
+    /// other fields of an item with several fields, the static form of a source).
+    /// `InvalidInput`: the item has no process variable, or its extras refuse a run.
+    pub(crate) fn access_delivery(&self, item: u64) -> VaultResult<AccessDelivery> {
+        let binding = self
+            .process_binding(item)?
+            .ok_or_else(|| err(VaultErrorKind::InvalidInput))?;
+        let extra = self.run_extra_bindings(item).map_err(|error| match error {
+            super::RunBindingError::Vault(kind) => err(kind),
+            _ => err(VaultErrorKind::InvalidInput),
+        })?;
+        let value = std::iter::once(&binding)
+            .chain(&extra)
+            .any(|binding| matches!(binding.delivery, super::EnvDelivery::Value));
+        let names: Vec<&str> = std::iter::once(&binding)
+            .chain(&extra)
+            .map(|binding| binding.env_name.as_str())
+            .collect();
+        let all = names.join(", ");
+        let complete = all.len() <= 128;
+        Ok(AccessDelivery {
+            binding_name: if complete {
+                all
+            } else {
+                binding.env_name.clone()
+            },
+            delivery: if value {
+                wire::Delivery::RealValue
+            } else {
+                wire::Delivery::Placeholder
+            },
+            complete,
+        })
+    }
+
     /// Versioned, typed field encoding over an explicit list of authorization columns.
     /// See the contract's policy serializer appendix. Tokens enter only the local hash.
     pub fn access_policy_digest(
@@ -503,6 +553,16 @@ impl Vault {
                     a.id.to_string() == c.agent.id && !a.revoked && !a.token_expired_at(now())
                 })
             })
+            // ADR 0049: the run gets exactly the variables and the delivery the owner saw.
+            && c
+                .item
+                .local_id
+                .parse::<u64>()
+                .ok()
+                .and_then(|item| self.access_delivery(item).ok())
+                .is_some_and(|current| {
+                    current.binding_name == c.item.binding_name && current.delivery == c.item.delivery
+                })
             && record.epoch == self.epoch
             && !record.cancelled
             && now() < c.expires_at

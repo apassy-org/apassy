@@ -283,6 +283,9 @@ impl Core {
                     credential::Answer::prepare(&card, &own.uuid, input.kind, input.values, now())
                         .map_err(|error| match error {
                             credential::Error::Bounds => too_long(),
+                            credential::Error::Short => {
+                                CoreError::invalid("A secret needs at least 4 characters.")
+                            }
                             _ => unavailable(),
                         })?;
                 let bytes = answer.message(&card).map_err(|_| unavailable())?;
@@ -384,9 +387,11 @@ impl Core {
                 let (key_id, question_key) = using.keys.key.as_ref().ok_or_else(unavailable)?;
                 let mut nonce = [0; 12];
                 getrandom::fill(&mut nonce).map_err(|_| CoreError::io())?;
-                let plaintext =
-                    Zeroizing::new(serde_json::to_vec(&answer).map_err(|_| unavailable())?);
+                let json = Zeroizing::new(serde_json::to_vec(&answer).map_err(|_| unavailable())?);
                 drop(answer);
+                // One size for a dismissal and a small save (relay-credential-request-v1 §4).
+                let plaintext = credential::padded(&json).map_err(|_| too_long())?;
+                drop(json);
                 let aad = envelope::answer_aad(
                     &using.keys.team_id,
                     &record.qid,

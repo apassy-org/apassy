@@ -53,6 +53,7 @@ struct AccessRequestDetailView: View {
         LabeledContent("Asked on", value: escaped(c.asker.name))
         LabeledContent("Environment", value: escaped(c.item.environment))
         LabeledContent("Action", value: escaped(c.action ?? "Incomplete"))
+        LabeledContent("Variables", value: escaped(c.item.binding_name))
         if c.project == nil { LabeledContent("Project", value: "Incomplete") }
       }
       Section {

@@ -549,6 +549,8 @@ fn a_credential_request_with_several_fields_gives_a_run_every_field() {
         "synthetic-run-client-id-42",
         "FAKE-run-client-secret-canary-91",
         "FAKE-run-signing-secret-canary-93",
+        // F2: a short value of a field that is not secret goes in as it is.
+        "587",
     ];
     let item = with_vault(&fx, |vault| {
         let request = vault
@@ -574,6 +576,7 @@ fn a_credential_request_with_several_fields_gives_a_run_every_field() {
             spec("Client ID", "RUN_CLIENT_ID", false),
             spec("Client secret", "RUN_CLIENT_SECRET", true),
             spec("Signing secret", "RUN_SIGNING_SECRET", true),
+            spec("Port", "RUN_PORT", false),
         ])
         .expect("fields");
         let secrets: Vec<SecretValue> = values
@@ -604,7 +607,12 @@ fn a_credential_request_with_several_fields_gives_a_run_every_field() {
                     asked.sort();
                     assert_eq!(
                         asked,
-                        ["RUN_CLIENT_ID", "RUN_CLIENT_SECRET", "RUN_SIGNING_SECRET"]
+                        [
+                            "RUN_CLIENT_ID",
+                            "RUN_CLIENT_SECRET",
+                            "RUN_PORT",
+                            "RUN_SIGNING_SECRET"
+                        ]
                     );
                     let _ = approvals.approve(owner_check(&vault, run));
                     return;
@@ -618,18 +626,26 @@ fn a_credential_request_with_several_fields_gives_a_run_every_field() {
         &fx.token,
         item,
         &fx.project,
-        "echo id=${#RUN_CLIENT_ID} secret=${#RUN_CLIENT_SECRET} signing=${#RUN_SIGNING_SECRET}",
+        "echo id=${#RUN_CLIENT_ID} secret=${#RUN_CLIENT_SECRET} signing=${#RUN_SIGNING_SECRET} port=$RUN_PORT",
     );
     assert!(response.ok, "{response:?}");
     let result = response.result.clone().expect("result");
     let stdout = result["stdout"].as_str().unwrap_or_default();
-    assert!(stdout.contains("id=26 secret=32 signing=33"), "{stdout}");
+    assert!(
+        stdout.contains("id=26 secret=32 signing=33 port=587"),
+        "{stdout}"
+    );
     let mut names: Vec<String> =
         serde_json::from_value(result["secrets_in_environment"].clone()).unwrap();
     names.sort();
     assert_eq!(
         names,
-        ["RUN_CLIENT_ID", "RUN_CLIENT_SECRET", "RUN_SIGNING_SECRET"]
+        [
+            "RUN_CLIENT_ID",
+            "RUN_CLIENT_SECRET",
+            "RUN_PORT",
+            "RUN_SIGNING_SECRET"
+        ]
     );
     for value in &values[1..] {
         assert!(!format!("{response:?}").contains(value));

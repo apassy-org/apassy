@@ -3613,6 +3613,11 @@ fn access_detail(
             ));
         }
         ui.label(format!("Environment: {:?}", c.item.environment));
+        // ADR 0049: every variable that the run gets.
+        ui.label(format!(
+            "Variables: {}",
+            crate::questions::access_request::display_text(&c.item.binding_name)
+        ));
         if c.item.delivery == Delivery::RealValue {
             ui.label("Real value reaches the process. Reviewed destinations do not confine its networking.");
         } else {

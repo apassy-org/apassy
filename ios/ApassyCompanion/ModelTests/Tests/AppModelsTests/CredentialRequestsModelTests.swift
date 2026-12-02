@@ -175,6 +175,19 @@ struct CredentialRequestsModelTests {
         == "Too long to send from this iPhone. Paste it on Synthetic Mac mini.")
   }
 
+  @Test func aShortSecretIsRefusedBeforeFaceID() async {
+    let (service, signer, model, row) = await fixture()
+    model.setValue("587", for: row, at: 0)
+    model.setValue(" abc ", for: row, at: 1)
+    await model.save(row)
+    #expect(signer.count == 0)
+    #expect(await service.credentialPosts().isEmpty)
+    #expect(model.statusText(row, at: .now) == "A secret needs at least 4 characters.")
+    // A short value of a field that is not secret is fine.
+    model.setValue(Self.secret, for: row, at: 1)
+    #expect(!model.hasShortSecret(row))
+  }
+
   @Test func faceIDFailureSendsNothing() async {
     let (service, signer, model, row) = await fixture()
     signer.state.withLock { $0.failure = .cancelled }

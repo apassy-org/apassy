@@ -13,6 +13,10 @@ import Observation
 @MainActor @Observable
 final class CredentialRequestsModel {
   static let tooLong = "Too long to send from this iPhone."
+  static let tooShort = "A secret needs at least 4 characters."
+  /// The shortest secret value: a run masks each secret in its output, which a shorter
+  /// value would break.
+  static let minimumSecretBytes = 4
 
   private(set) var requests: [RelayCredentialRequest] = []
   /// The typed values of each request, one per field of its card, in its order.
@@ -109,6 +113,15 @@ final class CredentialRequestsModel {
     return form.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
   }
 
+  /// A secret field holds fewer than `minimumSecretBytes` bytes.
+  func hasShortSecret(_ request: RelayCredentialRequest) -> Bool {
+    guard let form = forms[request.id], form.count == request.card.fields.count else { return false }
+    return zip(request.card.fields, form).contains { field, value in
+      field.secret
+        && value.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count < Self.minimumSecretBytes
+    }
+  }
+
   /// The answer key of this iPhone for the team can sign a save with Face ID.
   func canSign(_ request: RelayCredentialRequest) -> Bool {
     guard let key = request.answer_key.flatMap(Base64URL.decode),
@@ -153,6 +166,10 @@ final class CredentialRequestsModel {
   /// Save: the values go into the core, then Face ID signs the exact answer, then it is sent.
   func save(_ request: RelayCredentialRequest) async {
     guard busy == nil, actionable(request), isFilled(request) else { return }
+    guard !hasShortSecret(request) else {
+      messages[request.id] = Self.tooShort
+      return
+    }
     guard canSign(request) else {
       messages[request.id] = "Save needs Face ID on this iPhone. Paste it on \(request.card.asker.name)."
       return

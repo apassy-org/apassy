@@ -3472,7 +3472,7 @@ mod credential_requests {
             let sealed = Sealed::new(
                 key,
                 &answer_aad(&self.team, &card.card.qid, &key.key_id(), device_id),
-                &serde_json::to_vec(answer).expect("answer"),
+                &credential::padded(&serde_json::to_vec(answer).expect("answer")).expect("pad"),
             )
             .expect("seal");
             self.client.post_answer(&card.card.qid, &sealed)
@@ -3564,6 +3564,23 @@ mod credential_requests {
         watch
             .post_credential(&card, &from_watch)
             .expect("relay takes it");
+        // 4b. An answer sealed for another team does not open, and still gets a line.
+        let key = &watch.keys[0];
+        let sealed = Sealed::new(
+            key,
+            &answer_aad(
+                "t_other_team",
+                &card.card.qid,
+                &key.key_id(),
+                watch.client.device_id().unwrap(),
+            ),
+            &credential::padded(&serde_json::to_vec(&from_watch).unwrap()).unwrap(),
+        )
+        .unwrap();
+        watch
+            .client
+            .post_answer(&card.card.qid, &sealed)
+            .expect("relay takes it");
         // 5. A removed iPhone.
         world.with_a(|vault| assert!(vault.remove_trusted_device(REMOVED_UUID).unwrap()));
         let from_removed = signed(
@@ -3601,13 +3618,17 @@ mod credential_requests {
         other
             .post_credential(&card, &early)
             .expect("relay takes it");
-        let lines = world.wait_credential_lines(7);
+        let lines = world.wait_credential_lines(8);
         assert!(
             lines.iter().all(|line| line.contains("did not count")),
             "{lines:?}"
         );
         assert!(
             lines.iter().any(|line| line.contains("Apple Watch")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("does not open")),
             "{lines:?}"
         );
         assert_eq!(world.request_state(request), CredentialRequestState::Open);

@@ -348,16 +348,40 @@ fn read_answers(shared: &Shared, active: &Active, qid: &str, entry: &mut Publish
     let card = &entry.card.card;
     for record in list.answers {
         entry.after = entry.after.max(record.id);
-        if record.key_id != card.key_id
-            || record.sealed().ciphertext_len() > protocol::MAX_ANSWER_BYTES + 16
-        {
+        // Contract section 5: every answer that does not count gets an Activity line.
+        if record.key_id != card.key_id {
+            skipped(
+                shared,
+                active,
+                card,
+                record.device_id,
+                "it is sealed with another key",
+            );
+            continue;
+        }
+        if record.sealed().ciphertext_len() > protocol::MAX_ANSWER_BYTES + 16 {
+            skipped(shared, active, card, record.device_id, "it is too large");
             continue;
         }
         let aad = answer_aad(&card.team_id, qid, &card.key_id, record.device_id);
         let Some(plaintext) = record.sealed().open(&entry.key, &aad) else {
+            skipped(
+                shared,
+                active,
+                card,
+                record.device_id,
+                "it does not open with the key of this request",
+            );
             continue;
         };
         let Ok(answer) = Answer::parse(&plaintext) else {
+            skipped(
+                shared,
+                active,
+                card,
+                record.device_id,
+                "it is not a credential answer",
+            );
             continue;
         };
         drop(plaintext);
@@ -376,6 +400,37 @@ fn read_answers(shared: &Shared, active: &Active, qid: &str, entry: &mut Publish
             Err(_) => shared.changed(),
         }
     }
+}
+
+/// One Activity line for an answer that does not reach the checks of [`apply`]: the
+/// device of the stamped relay number and the reason, never a value.
+fn skipped(shared: &Shared, active: &Active, card: &Card, device_id: u64, why: &str) {
+    let mut guard = lock(&shared.vault);
+    let Some(vault) = Shared::vault_of(&mut guard, active) else {
+        return;
+    };
+    let device = vault
+        .trusted_devices()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|device| device.relay_devices.get(&active.team_id) == Some(&device_id))
+        .map_or_else(
+            || "an unknown device".to_owned(),
+            |device| super::worker::answered_on_label(&device),
+        );
+    let _ = vault.record_activity(&NewActivity {
+        agent_id: card.agent.id.parse().ok(),
+        agent_name: card.agent.name.clone(),
+        item_id: None,
+        operation: OPERATION.to_owned(),
+        decision: ActivityDecision::Deny,
+        reason: format!(
+            "An answer from {device} to the request for \"{}\" did not count: {why}.",
+            card.name
+        ),
+    });
+    drop(guard);
+    shared.changed();
 }
 
 /// Check one answer and apply it: the save of every value, or the dismissal. Each
@@ -545,7 +600,7 @@ fn settle(active: &Active, qid: &str, entry: &mut Published, state: CredentialRe
                     Sealed::new(
                         &key,
                         &settle_aad(&c.team_id, qid, &c.key_id),
-                        &serde_json::to_vec(&wrapper).ok()?,
+                        &protocol::padded(&serde_json::to_vec(&wrapper).ok()?).ok()?,
                     )
                 })();
                 break;

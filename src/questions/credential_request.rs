@@ -253,6 +253,8 @@ pub struct VerifiedCard {
 pub enum Error {
     Malformed,
     Bounds,
+    /// A secret value under the floor of a run (`MIN_SECRET_BYTES`).
+    Short,
     Identity,
     Signature,
     Expired,
@@ -401,6 +403,25 @@ impl SignedBody {
         }
         Ok(body)
     }
+}
+
+/// The smallest padded answer or settle plaintext: a dismissal, a settle, and a save of a
+/// few short values all have this size.
+pub const PAD_MIN: usize = 1024;
+
+/// Pad an answer or a settle plaintext with ASCII spaces after its JSON (whitespace that
+/// every parser skips) to the next bucket: [`PAD_MIN`], then powers of two up to
+/// [`MAX_ANSWER_BYTES`]. So the relay learns neither the choice nor the length of the
+/// values, only the bucket of a long save. `Bounds`: longer than the largest bucket.
+pub fn padded(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let bucket = plaintext.len().max(PAD_MIN).next_power_of_two();
+    if bucket > MAX_ANSWER_BYTES {
+        return Err(Error::Bounds);
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(bucket));
+    out.extend_from_slice(plaintext);
+    out.resize(bucket, b' ');
+    Ok(out)
 }
 
 /// Whether a decrypted card plaintext names this protocol: the dispatch before any
@@ -636,6 +657,13 @@ impl Answer {
                 }) {
                     return Err(Error::Bounds);
                 }
+                if self.values.iter().zip(&c.fields).any(|(value, field)| {
+                    field.secret
+                        && value.value.expose().trim().len()
+                            < crate::vault::request_fields::MIN_SECRET_BYTES
+                }) {
+                    return Err(Error::Short);
+                }
             }
         }
         if hex(&values_digest(&self.values)?) != self.values_digest {
@@ -812,10 +840,11 @@ mod tests {
         let question_key = crate::vault::QuestionKey::from_bytes(std::array::from_fn(|i| i as u8));
         let c = &card.card;
         for (name, plaintext) in [
-            ("card", WIRE),
-            ("save", SAVE),
-            ("dismiss", DISMISS),
-            ("settle", SETTLE),
+            ("card", WIRE.to_vec()),
+            // The answers and the settle are padded with spaces to 1024 bytes.
+            ("save", padded(SAVE).unwrap().to_vec()),
+            ("dismiss", padded(DISMISS).unwrap().to_vec()),
+            ("settle", padded(SETTLE).unwrap().to_vec()),
         ] {
             let row = &carrier[name];
             let sealed = super::super::envelope::Sealed {
@@ -835,14 +864,27 @@ mod tests {
                 _ => super::super::envelope::answer_aad(&c.team_id, &c.qid, &c.key_id, 3),
             };
             assert_eq!(hex(&aad), row["aad_hex"].as_str().unwrap());
-            assert_eq!(
-                sealed.open(&question_key, &aad).unwrap().as_slice(),
-                plaintext
-            );
+            let opened = sealed.open(&question_key, &aad).unwrap();
+            assert_eq!(opened.as_slice(), plaintext.as_slice());
+            if name != "card" {
+                assert_eq!(opened.len(), PAD_MIN, "{name}: one size for each part");
+            }
             let mut wrong = aad.clone();
             wrong.push(0);
             assert!(sealed.open(&question_key, &wrong).is_none());
         }
+        // A padded answer and a padded settle still parse.
+        assert_eq!(
+            Answer::parse(&padded(SAVE).unwrap()).unwrap(),
+            Answer::parse(SAVE).unwrap()
+        );
+        assert!(verify_receipt(&padded(SETTLE).unwrap(), &key("mac_public_key"), &card).is_ok());
+        assert_eq!(padded(&[b'{'; 1025]).unwrap().len(), 2048);
+        assert_eq!(
+            padded(&[b'{'; MAX_ANSWER_BYTES]).unwrap().len(),
+            MAX_ANSWER_BYTES
+        );
+        assert_eq!(padded(&[b'{'; MAX_ANSWER_BYTES + 1]), Err(Error::Bounds));
         assert!(is_credential_card(WIRE));
         assert!(!is_credential_card(include_bytes!(
             "../../tests/fixtures/access-request-v1/card.json"
@@ -1024,6 +1066,17 @@ mod tests {
             Answer::prepare(&card, &saved.by, Choice::Save, long, saved.time),
             Err(Error::Bounds)
         );
+        // A secret under four bytes would break the masking of a run; a short value of a
+        // field that is not secret is fine.
+        let mut short = saved.values.clone();
+        short[1].value = SecretText::new("abc".into());
+        assert_eq!(
+            Answer::prepare(&card, &saved.by, Choice::Save, short, saved.time),
+            Err(Error::Short)
+        );
+        let mut plain = saved.values.clone();
+        plain[0].value = SecretText::new("587".into());
+        assert!(Answer::prepare(&card, &saved.by, Choice::Save, plain, saved.time).is_ok());
         // A dismissal has no values; a save has all of them.
         assert!(
             Answer::prepare(

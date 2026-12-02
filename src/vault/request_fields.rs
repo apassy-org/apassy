@@ -55,6 +55,10 @@ pub const MAX_FIELD_LABEL_BYTES: usize = 31;
 /// The `vault_secret` rows of the variables of the other fields: this prefix and the
 /// item UUID.
 pub const FIELD_ENV_PREFIX: &str = "field-env-v1:";
+/// The shortest secret value, in bytes: a run masks each secret in its output, and the
+/// broker refuses a shorter one (`MIN_MASK_BYTES` of `broker::exec`). A field that is not
+/// secret has no floor: a run gives it as it is, without masking.
+pub const MIN_SECRET_BYTES: usize = 4;
 /// The longest variable name that a suffix may extend.
 const MAX_DERIVED_BYTES: usize = 60;
 
@@ -420,7 +424,7 @@ impl Vault {
     /// - `NotFound`: no such request, or the folder is gone.
     /// - `Conflict`: the request is not open.
     /// - `InvalidInput`: a list that is not valid, an empty value, a value that is too
-    ///   long, or a one-time password link.
+    ///   long, a secret shorter than [`MIN_SECRET_BYTES`], or a one-time password link.
     pub fn save_fields_for_request(
         &mut self,
         request_id: u64,
@@ -438,9 +442,10 @@ impl Vault {
             .iter()
             .map(|value| Zeroizing::new(value.expose().trim().to_owned()))
             .collect();
-        if values.iter().any(|value| {
+        if values.iter().zip(fields).any(|(value, field)| {
             value.is_empty()
                 || value.len() > MAX_FIELD_VALUE_BYTES
+                || (field.secret && value.len() < MIN_SECRET_BYTES)
                 || crate::otp::is_totp_uri(value)
         }) {
             return Err(err(VaultErrorKind::InvalidInput));
@@ -685,7 +690,7 @@ impl Vault {
                 || super::is_setup_key_field(&entry.field, "")
             {
                 return Err(RunBindingError::NeedsField(
-                    "a field that a variable of this credential names is gone or empty. The owner can fill it in Apassy, or the agent can ask again.",
+                    "a field that one of its variables names is gone or empty. The owner must fill that field of this item in Apassy; asking again for the same name returns this item.",
                 ));
             }
             let delivery = if entry.hosts.is_empty() {
