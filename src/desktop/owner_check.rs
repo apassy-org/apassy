@@ -3210,6 +3210,17 @@ impl DesktopApp {
         self.owner.check.is_some()
     }
 
+    /// An owner check shows over the main window, so its keys belong to the check: Escape
+    /// does not close the sheet below it, and the shortcuts and ⌘S wait. The check of a
+    /// question that the question window shows is in that window only
+    /// (`ui::owner_check_view::draw`): the main window keeps its keyboard and menus.
+    pub(crate) fn owner_check_in_main_window(&self) -> bool {
+        self.owner
+            .check
+            .as_ref()
+            .is_some_and(|dialog| dialog.question.is_none())
+    }
+
     /// The owner acted on the check of the question window (typed or confirmed the
     /// passphrase, chose Touch ID, system authentication or "Use Passphrase"): it is no
     /// longer automatic, so a browser request is busy instead of ending it.

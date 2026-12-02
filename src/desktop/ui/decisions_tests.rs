@@ -3699,10 +3699,42 @@ mod window_check {
         /// One frame; `events` go to the question window. Returns the texts of the main
         /// window. The question window's are in [`Self::window`].
         fn frame(&self, app: &mut DesktopApp, events: Vec<egui::Event>) -> String {
-            *self.events.borrow_mut() = events;
+            self.pass(app, events, Vec::new())
+        }
+
+        /// `key` with `modifiers` in the main window: the press, the release, then two
+        /// frames. Returns the texts of the main window.
+        fn press_in_main(
+            &self,
+            app: &mut DesktopApp,
+            key: egui::Key,
+            modifiers: egui::Modifiers,
+        ) -> String {
+            let event = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            self.pass(app, Vec::new(), vec![event(true)]);
+            self.pass(app, Vec::new(), vec![event(false)]);
+            self.frame(app, Vec::new());
+            self.frame(app, Vec::new())
+        }
+
+        /// One frame: `window` goes to the question window, `main` to the main window.
+        fn pass(
+            &self,
+            app: &mut DesktopApp,
+            window: Vec<egui::Event>,
+            main: Vec<egui::Event>,
+        ) -> String {
+            *self.events.borrow_mut() = window;
             *self.window.borrow_mut() = Shown::default();
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DEFAULT)),
+                events: main,
                 ..Default::default()
             };
             let output = self.ctx.run_ui(input, |ui| draw(app, ui));
@@ -4194,6 +4226,49 @@ mod window_check {
             assert!(queue.deny(pending.id));
             waiter.join().unwrap().unwrap();
         }
+    }
+
+    /// The check that the window started by itself shows in the window only, so the
+    /// main window keeps its keys: Escape closes its sheet and ⌘3 opens Decisions, and
+    /// the check and its question still wait. A check over the main window keeps them.
+    #[test]
+    fn the_main_window_keeps_its_keys_beside_the_check_of_the_window() {
+        use egui::{Key, Modifiers};
+        let dir = TempDir::new().unwrap();
+        let (mut app, item_id) = unlocked_app_with_item(&dir);
+        let queue = queue_of(&mut app, &dir);
+        let (waiter, pending) = guarded(&app, &queue, item_id, 1, "Codex");
+        let screen = WindowScreen::new();
+        screen.frames(&mut app, 3);
+        let automatic = Some((OwnerAction::ApproveRun(pending.clone()), Some(true)));
+        assert_eq!(open_check(&app), automatic);
+
+        app.ui.sheet = Some(super::super::Sheet::MoveToFolder { item_id });
+        screen.frame(&mut app, Vec::new());
+        let main = screen.frame(&mut app, Vec::new());
+        assert!(main.contains("Move “"), "{main}");
+        screen.press_in_main(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(app.ui.sheet.is_none(), "Escape closes the sheet");
+        app.place = Place::CREDENTIALS;
+        screen.press_in_main(&mut app, Key::Num3, Modifiers::COMMAND);
+        assert_eq!(app.place, Place::Decisions, "⌘3 opens Decisions");
+        assert_eq!(open_check(&app), automatic, "the check of the window stays");
+        assert!(waits(&queue, &pending), "a key answers nothing");
+
+        app.prepare_owner(OwnerRequest::Reveal { item_id }, None, false);
+        screen.press_in_main(&mut app, Key::Num1, Modifiers::COMMAND);
+        assert_eq!(
+            open_check(&app),
+            Some((OwnerAction::Reveal { item_id }, None))
+        );
+        assert_eq!(
+            app.place,
+            Place::Decisions,
+            "the check over the main window"
+        );
+        app.close_owner_check(None);
+        assert!(queue.deny(pending.id));
+        waiter.join().unwrap().unwrap();
     }
 
     /// A passed check whose question went before the next frame (answered on another
