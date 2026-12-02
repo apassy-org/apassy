@@ -20,6 +20,7 @@ class Node {
   hasAttribute(name) { return this[name] !== undefined; }
   closest() { return null; }
   getRootNode() { return this.parent ? this.parent.getRootNode() : this; }
+  addEventListener() {}
 }
 class Input extends Node {
   constructor(name, type = "text", autocomplete = "") { super("INPUT"); Object.assign(this, { name, type, autocomplete, id: name, disabled: false, readOnly: false, placeholder: "", _value: "", form: null }); }
@@ -49,7 +50,7 @@ function setup({ two = false, shadow = false, firstOnly = false } = {}) {
   }
   const location = { origin: "https://example.com", href: "https://example.com/login" };
   document.baseURI = location.href;
-  const context = vm.createContext({ document, location, origin: location.origin, HTMLInputElement: Input, crypto: webcrypto, URL, Date, Event: class { constructor(type) { this.type = type; } } });
+  const context = vm.createContext({ document, location, origin: location.origin, HTMLInputElement: Input, crypto: webcrypto, URL, Date, Event: class { constructor(type) { this.type = type; } }, addEventListener() {} });
   context.self = context; vm.runInContext(source, context);
   return { api: context.apassyLoginTarget, document, form, username, password, location, other };
 }

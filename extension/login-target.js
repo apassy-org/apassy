@@ -143,20 +143,41 @@
   function members(scope) {
     return inputs().filter((el) => el.form ? el.form === scope : group(el) === scope);
   }
+  // The login field of this document that last had a trusted focus. Opening the
+  // toolbar popup can take the focus from the page (and a page may blur its field
+  // then), so capture() falls back to it. Kept in this isolated world only.
+  const REMEMBER = 5 * 60 * 1000;
+  let last = null;
+  document.addEventListener("focusin", (event) => {
+    const field = event.composedPath()[0];
+    if (event.isTrusted && eligible(field)) last = { field, href: location.href, at: Date.now() };
+  }, true);
+  self.addEventListener("pagehide", () => { last = null; });
+  function remembered() {
+    const age = last ? Date.now() - last.at : Infinity;
+    if (last && (!last.field.isConnected || !eligible(last.field) || last.href !== location.href || age < 0 || age > REMEMBER)) last = null;
+    return last;
+  }
+  // `source` says how the field was found ("focus", "remembered", or "single": the only
+  // login form of the document), and `focusAt` when it last had a trusted focus (0 when
+  // unknown), so the worker can choose among the frames of a tab.
   function capture(preferred) {
     for (const [key, t] of targets) if (Date.now() - t.at > TTL) targets.delete(key);
     while (targets.size >= 32) targets.delete(targets.keys().next().value);
-    let field = eligible(preferred) ? preferred : active();
-    if (field && /^(IFRAME|FRAME)$/.test(field.tagName)) return { ok: false, reason: "frame" };
+    let field = eligible(preferred) ? preferred : active(), source = "focus";
+    if (field && /^(IFRAME|FRAME)$/.test(field.tagName)) return { ok: false, reason: "frame", source };
+    if (!eligible(field) && remembered()) { field = last.field; source = "remembered"; }
     if (!eligible(field)) {
+      source = "single";
       const candidates = inputs().filter(eligible);
       const groups = [...new Set(candidates.map(group))];
       // Never infer one of two forms from document order. Prefer login over newsletter.
       const passwordGroups = groups.filter((scope) => members(scope).some((el) => el.type === "password"));
       const choices = passwordGroups.length ? passwordGroups : groups;
-      if (choices.length !== 1) return { ok: false, reason: choices.length ? "ambiguous" : "no_fields" };
+      if (choices.length !== 1) return { ok: false, reason: choices.length ? "ambiguous" : "no_fields", source };
       field = candidates.find((el) => group(el) === choices[0]);
     }
+    const focusAt = source !== "single" && last?.field === field ? last.at : 0;
     const scope = group(field);
     const all = members(scope);
     const passwords = all.filter((el) => el.type === "password" && !tokens(el).includes("one-time-code"));
@@ -166,10 +187,10 @@
     const current = field.type === "password" ? field : passwords.find((el) => tokens(el).includes("current-password")) ||
       passwords.find((el) => !tokens(el).includes("new-password")) || passwords[0] || null;
     // Multiple password fields without a real form/group need an explicit focused password.
-    if (!field.form && passwords.length > 1 && field.type !== "password") return { ok: false, reason: "ambiguous" };
+    if (!field.form && passwords.length > 1 && field.type !== "password") return { ok: false, reason: "ambiguous", source };
     const token = crypto.randomUUID();
     const form = field.form;
-    if (form && form.hasAttribute("action") && new URL(form.action, document.baseURI).origin !== self.origin) return { ok: false, reason: "form_origin" };
+    if (form && form.hasAttribute("action") && new URL(form.action, document.baseURI).origin !== self.origin) return { ok: false, reason: "form_origin", source, focusAt };
     const shown = username ? null : shownUsername(scope);
     let isSignup = false;
     try { isSignup = signup(signupFacts(scope, field, passwords)); } catch (_) { /* unknown page shape: not a sign-up */ }
@@ -177,7 +198,7 @@
       passwords, all, signatures: all.map(signature), action: form ? form.action : null });
     return { ok: true, token, username: username ? username.value : shown ? shown.value.trim() : "", hasPassword: Boolean(current && current.value),
       passwordFields: passwords.length, newPasswordFields: passwords.filter((el) => !tokens(el).includes("current-password")).length,
-      signup: isSignup };
+      signup: isSignup, source, focusAt };
   }
   // The rule for a new password in the new-password fields of a captured form.
   function newPassword(token) {

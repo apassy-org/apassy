@@ -399,13 +399,8 @@
     selected = { title: TEXT.signup, username };
     const mine = generation;
     draw("Confirm in Apassy", [], "waiting");
-    const reply = await send({
-      type: "login_create",
-      trustedGesture: true,
-      token: target.token,
-      length: rule.length,
-      symbols: rule.symbols,
-    });
+    // The worker reads the account and the password rule from the bound form again.
+    const reply = await send({ type: "login_create", trustedGesture: true, token: target.token });
     busy = false;
     if (mine !== generation || !root) return;
     // A lost answer may have saved the login, and a login can be saved but not filled:

@@ -170,6 +170,20 @@ const MESSAGES = {
 
 const CODE_PAGE_CHANGED = "The page changed. No code was filled.";
 
+// Why the popup found no form to act on: one short message for each reason of a
+// page target (captureLoginTarget). The field panel says the same for form_origin.
+const TARGET_FAILURES = {
+  ambiguous: "Click the password field you want, then open Apassy.",
+  no_fields: "No login form on this page.",
+  frame: MESSAGES.frame,
+  form_origin: "This form sends your login to another origin. Open the sign-in site in its own tab.",
+  page_changed: "The page changed. Open Apassy again.",
+};
+function targetFailure(target) {
+  const code = Object.hasOwn(TARGET_FAILURES, target?.failure) ? target.failure : "page_changed";
+  return failure(code, TARGET_FAILURES[code]);
+}
+
 // After "create", the new login is in Apassy even when the page did not get
 // the password. The owner must know that.
 const CREATED_BUT = {
@@ -340,9 +354,11 @@ function hostOf(url) {
 async function state() {
   const tab = await targetTab();
   const url = tab && tab.url ? tab.url : "";
-  const target = tab && isWebPage(url) ? await captureLoginTarget(tab.id, url) : null;
+  const captured = tab && isWebPage(url) ? await captureLoginTarget(tab.id, url) : null;
+  // The sign-up flag and the account of the form go to the popup beside the target.
+  const { page: form = null, ...target } = captured || {};
   const recent = await recentLoginResult(tab);
-  const base = { tabId: tab ? tab.id : null, url, host: hostOf(url), logins: [], target, recent };
+  const base = { tabId: tab ? tab.id : null, url, host: hostOf(url), logins: [], target: captured ? target : null, recent };
   const reply = (fields) => ({ ...base, ...fields, message: fields.message || MESSAGES[fields.state] || "" });
 
   const status = await ask({ cmd: "status" });
@@ -382,6 +398,8 @@ async function state() {
     host: answer.data.host || base.host,
     origin: answer.data.origin || originOf(url),
     logins,
+    signup: form?.signup === true,
+    account: form?.account || "",
   });
 }
 
@@ -490,7 +508,7 @@ const count = (value) => (Number.isInteger(value) && value > 0 ? value : 0);
 // username and whether a password was typed. Never the password.
 async function peek(tabId, url, suppliedTarget, purpose = "login") {
   const target = await resolveLoginTarget(tabId, url, suppliedTarget);
-  if (!target || target.failure) return failure(target?.failure || "page_changed", "Focus the login field, then open Apassy again.");
+  if (!target || target.failure) return targetFailure(target);
   const changed = "The page changed. Open Apassy again.";
   const tab = await tabOn(tabId, url);
   if (!tab) return failure("page_changed", changed);
@@ -801,6 +819,13 @@ async function handleMessage(message) {
         return bad();
       }
       return withBadge(() => create(message.tabId, message.url, { title, username, length, symbols }, message.target, message.trustedGesture === true));
+    }
+    case "create_strong": {
+      // "Use Strong Password" on a sign-up form: the same create as the field panel.
+      if (!onPage) return bad();
+      const target = await resolveLoginTarget(message.tabId, message.url, message.target);
+      if (!target || target.failure) return targetFailure(target);
+      return createStrong(target, message.trustedGesture === true);
     }
     case "fill_code": {
       if (!onPage || !Number.isInteger(message.item)) return bad();

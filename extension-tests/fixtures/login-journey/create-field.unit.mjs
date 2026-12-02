@@ -13,7 +13,7 @@ const MADE = "made-by-apassy-not-in-replies";
 const ok = (data) => ({ ok: true, code: "ok", message: "", data });
 const fail = (code, message) => ({ ok: false, code, message, data: { type: "none" } });
 
-function setup({ page = {} } = {}) {
+function setup({ page = {}, rule = { ok: true, length: 20, symbols: true } } = {}) {
   const bg = loadBackground({ permissions: [`${ORIGIN}/*`] });
   const local = {};
   bg.chrome.storage = { local: {
@@ -30,11 +30,12 @@ function setup({ page = {} } = {}) {
     const op = details.args?.[2];
     return [{ documentId: details.target.documentIds[0], result: op === "fill"
       ? { ok: true, username: true, password: true, passwords: 2 }
-      : { ok: true, username: "new@example.com", hasPassword: false, passwordFields: 2, newPasswordFields: 2, ...page } }];
+      : op === "newPassword" ? rule
+        : { ok: true, username: "new@example.com", hasPassword: false, passwordFields: 2, newPasswordFields: 2, ...page } }];
   };
   const api = bg.context.apassyLoginTest;
   const create = (message = {}, sender = senderFor(ORIGIN, { url: URL, tab: { id: 5, url: URL } })) =>
-    api.handleLoginField({ type: "login_create", token: TOKEN, length: 20, symbols: true, trustedGesture: true, ...message }, sender);
+    api.handleLoginField({ type: "login_create", token: TOKEN, trustedGesture: true, ...message }, sender);
   const fills = () => calls.filter((c) => c.args?.[2] === "fill");
   return { bg, create, fills };
 }
@@ -58,10 +59,10 @@ test("the app makes and saves the login after its owner check; then both new pas
   assert.equal(JSON.stringify(result).includes(MADE), false);
 });
 
-test("the length and symbols of the panel go to the app; the username comes from the form", async () => {
-  const { bg, create } = setup({ page: { username: " owner@example.com " } });
+test("the username and the rule of the fields (length, symbols) come from the bound form", async () => {
+  const { bg, create } = setup({ page: { username: " owner@example.com " }, rule: { ok: true, length: 16, symbols: false } });
   bg.setHost(answer((request) => ok({ type: "fill", item: 13, origin: ORIGIN, username: request.username, password: MADE })));
-  assert.equal((await create({ length: 16, symbols: false })).ok, true);
+  assert.equal((await create()).ok, true);
   const sent = bg.natives[1].sent[0];
   assert.equal(sent.length, 16);
   assert.equal(sent.symbols, false);
@@ -88,10 +89,8 @@ for (const [name, reply, message] of [
 
 for (const [name, message] of [
   ["no trusted gesture", { trustedGesture: undefined }],
-  ["a length under 12", { length: 11 }],
-  ["a length over 64", { length: 65 }],
-  ["a fractional length", { length: 20.5 }],
-  ["symbols that are not a boolean", { symbols: "yes" }],
+  ["a length in the message (it comes from the form)", { length: 64 }],
+  ["symbols in the message (they come from the form)", { symbols: false }],
   ["a password in the message", { password: "from-the-page" }],
   ["a username in the message (it comes from the form)", { username: "attacker@example.com" }],
 ]) {
@@ -104,9 +103,11 @@ for (const [name, message] of [
   });
 }
 
-test("login_create needs a username and a new-password field on the bound form", async () => {
-  for (const [page, code] of [[{ username: "  " }, "no_username"], [{ newPasswordFields: 0 }, "no_fields"], [{ ok: false }, "page_changed"]]) {
-    const { bg, create } = setup({ page });
+test("login_create needs a username, a new-password field and a rule that the app can meet", async () => {
+  for (const [options, code] of [[{ page: { username: "  " } }, "no_username"], [{ page: { newPasswordFields: 0 } }, "no_fields"],
+    [{ page: { ok: false } }, "page_changed"], [{ rule: { ok: false, reason: "max_length" } }, "no_rule"],
+    [{ rule: { ok: true, length: 65, symbols: true } }, "no_rule"], [{ rule: { ok: false, reason: "target" } }, "page_changed"]]) {
+    const { bg, create } = setup(options);
     const result = await create();
     assert.equal(result.code, code);
     assert.equal(bg.natives.length, 0);

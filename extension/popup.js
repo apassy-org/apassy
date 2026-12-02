@@ -145,14 +145,17 @@ function renderState(reply) {
       break;
     }
     case "empty":
-      show(
-        element("h2", "", `No logins for ${reply.host}`),
-        actions(),
-        element("p", "hint", "Saved already? Add this site in Apassy."),
-      );
+      if (reply.signup) renderSignup();
+      else
+        show(
+          element("h2", "", `No logins for ${reply.host}`),
+          actions(),
+          element("p", "hint", "Saved already? Add this site in Apassy."),
+        );
       break;
     case "list":
-      renderList();
+      if (reply.signup) renderSignup();
+      else renderList();
       break;
     case "host_failed":
     case "timeout": {
@@ -175,11 +178,51 @@ function renderState(reply) {
   }
 }
 
-function renderList(message, isError) {
-  if (!message && current.recent) {
-    message = current.recent.message;
-    isError = !current.recent.ok;
+// A sign-up form on the page: lead with the same "Use Strong Password" as the field
+// panel. Apassy makes the password, saves the login, then fills the form. Without an
+// account on the page, "New password" (which asks for one) stays the way to go.
+function renderSignup(message, isError) {
+  const account = String(current.account || "").trim();
+  const nodes = [element("h2", "", "New account")];
+  if (message) nodes.push(note(message, isError));
+  let strong = null;
+  if (account) {
+    strong = element("button", "action", "Use Strong Password");
+    strong.type = "button";
+    strong.id = "strong";
+    strong.addEventListener("click", (event) => createStrong(event, account));
+    nodes.push(element("p", "hint account", `${account} · ${current.host || ""}`), strong);
+  } else if (!message) nodes.push(note("Enter your email on the page first."));
+  if (current.logins.length) nodes.push(loginRows());
+  nodes.push(actions(!account));
+  onEscape = null;
+  show(...nodes);
+  (strong || main.querySelector("button"))?.focus();
+}
+
+async function createStrong(event, account) {
+  const login = { title: "New account", username: account };
+  const result = await ownerAction(event, { type: "create_strong" }, login);
+  if (!result) return;
+  if (result.ok || Number.isInteger(result.item)) {
+    // The login is in Apassy, even when the page did not get it: do not offer it again.
+    show(
+      element("h2", result.ok ? "success" : "", result.ok ? "Saved in Apassy" : "Login saved, page not filled"),
+      accountContext(login),
+      ...(result.ok ? [] : [note(result.message, true)]),
+      backLink(true),
+    );
+  } else if (["timeout", "host_failed"].includes(result.code)) {
+    show(element("h2", "", "Check Apassy"), accountContext(login), note(result.message, true), backLink(true));
+  } else {
+    show(element("h2", "", "Not saved"), accountContext(login), note(result.message, true), backLink(true));
   }
+  onEscape = () => goBack(true);
+  document.getElementById("back").focus();
+}
+
+// The saved logins of the page, each with Fill and its details.
+function loginRows() {
   const list = element("ul");
   list.id = "logins";
   list.setAttribute("aria-label", "Logins");
@@ -208,6 +251,16 @@ function renderList(message, isError) {
     row.append(details);
     list.append(row);
   }
+  list.addEventListener("keydown", moveFocus);
+  return list;
+}
+
+function renderList(message, isError) {
+  if (!message && current.recent) {
+    message = current.recent.message;
+    isError = !current.recent.ok;
+  }
+  const list = loginRows();
   const search = element("input");
   search.type = "search";
   search.placeholder = "Find an account for this site";
@@ -230,7 +283,6 @@ function renderList(message, isError) {
       ? `${visible} accounts for this site`
       : "No account matches your search";
   });
-  list.addEventListener("keydown", moveFocus);
   onEscape = null;
   show(
     ...(message ? [note(message, isError)] : []),
@@ -344,8 +396,9 @@ async function fillCode(login, event) {
   else renderList(result.message || "Apassy could not fill the code.", true);
 }
 
-// "Save this login" and "New password", under the list.
-function actions() {
+// "Save this login" and "New password", under the list. A sign-up form with an account
+// has "Use Strong Password" instead of "New password".
+function actions(withNew = true) {
   const row = element("div", "actions");
   const save = element("button", "secondary", "Save this login");
   save.type = "button";
@@ -355,7 +408,7 @@ function actions() {
   create.type = "button";
   create.id = "new-open";
   create.addEventListener("click", () => openForm(renderNew));
-  row.append(save, create);
+  row.append(save, ...(withNew ? [create] : []));
   return row;
 }
 

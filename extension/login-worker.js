@@ -78,15 +78,49 @@ async function loginSiteChange(url, on) {
   return { ok: true, on };
 }
 
+// The popup's page target: the login field that the owner was in, found in the top
+// frame or in a frame of the same origin (a frame of another origin is refused, as the
+// field panel refuses it). Each frame reports how it found its field; the latest
+// trusted focus wins, the top frame wins a tie, and the only login form of the tab is
+// the fallback. `page` carries the sign-up flag and account of the chosen form.
 async function captureLoginTarget(tabId, url) {
   if (!(await tabOn(tabId, url))) return null;
-  try {
-    await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ["login-target.js"] });
-    const [result] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: () => self.apassyLoginTarget.capture() });
-    if (!result || !result.documentId || !result.result) return null;
-    if (!result.result.ok) return { failure: ["no_fields", "form_origin", "frame"].includes(result.result.reason) ? result.result.reason : "page_changed" };
-    return { tabId, url, origin: originOf(url), frameId: 0, documentId: result.documentId, token: result.result.token };
-  } catch (_) { return null; }
+  const origin = originOf(url);
+  const run = async (target) => {
+    await chrome.scripting.executeScript({ target, files: ["login-target.js"] });
+    return chrome.scripting.executeScript({ target, args: [origin],
+      func: (origin) => self.origin === origin && self.apassyLoginTarget ? self.apassyLoginTarget.capture() : null });
+  };
+  let results;
+  try { results = await run({ tabId, allFrames: true }); } catch (_) {
+    // A frame the browser does not let the extension read must not hide the top frame.
+    try { results = await run({ tabId, frameIds: [0] }); } catch (_) { return null; }
+  }
+  return chooseLoginFrame(results, tabId, url, origin);
+}
+
+function chooseLoginFrame(results, tabId, url, origin) {
+  const frames = (Array.isArray(results) ? results : []).filter((r) => r && Number.isInteger(r.frameId) && r.frameId >= 0 &&
+    typeof r.documentId === "string" && r.documentId && r.result && typeof r.result === "object");
+  const top = frames.find((r) => r.frameId === 0);
+  if (!top) return null;
+  const at = (r) => (Number.isFinite(r.result.focusAt) ? r.result.focusAt : 0);
+  const explicit = frames.filter((r) => ["focus", "remembered"].includes(r.result.source) && (r.result.ok || r.result.reason === "form_origin"))
+    .sort((a, b) => at(b) - at(a) || (a.frameId === 0 ? -1 : b.frameId === 0 ? 1 : 0));
+  let chosen = explicit[0];
+  // Two frames that both claim the latest focus: never guess.
+  if (chosen && explicit[1] && at(explicit[1]) === at(chosen) && chosen.frameId !== 0) return { failure: "ambiguous" };
+  if (!chosen) {
+    if (["frame", "ambiguous"].includes(top.result.reason)) return { failure: top.result.reason };
+    const singles = frames.filter((r) => r.result.ok);
+    if (singles.length > 1) return { failure: "ambiguous" };
+    chosen = singles[0];
+    if (!chosen) return { failure: ["no_fields", "form_origin"].includes(top.result.reason) ? top.result.reason : "page_changed" };
+  }
+  if (!chosen.result.ok) return { failure: chosen.result.reason === "form_origin" ? "form_origin" : "page_changed" };
+  if (typeof chosen.result.token !== "string") return null;
+  return { tabId, url, origin, frameId: chosen.frameId, documentId: chosen.documentId, token: chosen.result.token,
+    page: { signup: chosen.result.signup === true, account: typeof chosen.result.username === "string" ? chosen.result.username.trim() : "" } };
 }
 
 function validLoginTarget(target, tabId, url) {
@@ -145,8 +179,7 @@ async function recentLoginResult(tab) {
 }
 
 async function boundLoginAction(target, action) {
-  if (target?.failure) return failure(target.failure, MESSAGES[target.failure] || "Focus the intended login field, then open Apassy. Frames can be opened in their own tab.");
-  if (!target) return failure("page_changed", "Focus the login field, then choose the account again. The page or form may have changed.");
+  if (!target || target.failure) return targetFailure(target);
   const key = `${target.tabId}:${target.documentId}`;
   if (loginBusy.has(key)) return failure("busy", "Finish the current Apassy check before trying again.");
   loginBusy.add(key);
@@ -193,7 +226,7 @@ async function handleLoginField(message, sender) {
   const active = await targetTab();
   if (!active || active.id !== sender.tab.id || originOf(active.url) !== sender.origin) return failure("page_changed");
   if (!message || !["login_suggestions", "login_fill", "login_show", "login_create"].includes(message.type) ||
-      Object.keys(message).some((key) => !["type", "token", "username", "item", "trustedGesture", "length", "symbols"].includes(key))) return failure("bad_request");
+      Object.keys(message).some((key) => !["type", "token", "username", "item", "trustedGesture"].includes(key))) return failure("bad_request");
   const target = { tabId: sender.tab.id, frameId: sender.frameId, documentId: sender.documentId,
     origin: sender.origin, url: sender.tab.url, token: message.token, inline: true, generation: loginFeatureGeneration };
   if (!validLoginTarget(target, sender.tab.id, sender.tab.url) || !(await targetCall(target, "read"))?.ok) return failure("page_changed");
@@ -221,29 +254,36 @@ async function handleLoginField(message, sender) {
     }
     return { ok: true, logins, emptyReason };
   }
-  if (message.type === "login_create") return createFromField(message, target, sender);
+  if (message.type === "login_create") return createFromField(message, target);
   const offer = loginOffers.get(key);
   if (!Number.isInteger(message.item) || !offer || Date.now() - offer.at > LOGIN_RESULT_TTL || !offer.items.includes(message.item)) return failure("bad_request");
   loginOffers.delete(key);
   return withBadge(() => fill(target.tabId, target.url, message.item, target, message.trustedGesture === true));
 }
 
-// "Use Strong Password" in the field panel of a sign-up form: the existing "create"
-// (ADR 0021 section 7). The app makes the password, adds the login after its owner
-// check, and only then does the extension fill the new-password fields of this form.
-// The username comes from the bound form, never from the message.
-async function createFromField(message, target, sender) {
-  const { length, symbols } = message;
-  if (Object.keys(message).some((key) => !["type", "token", "length", "symbols", "trustedGesture"].includes(key)) ||
-      message.trustedGesture !== true || typeof symbols !== "boolean" || !Number.isInteger(length) ||
-      length < NEW_LENGTH.min || length > NEW_LENGTH.max) return failure("bad_request");
+// "Use Strong Password" in the field panel and in the popup on a sign-up form: the
+// existing "create" (ADR 0021 section 7). The app makes the password, adds the login
+// after its owner check, and only then does the extension fill the new-password fields
+// of this form. The username, and the length and symbols that the fields allow, come
+// from the bound form, never from a message.
+async function createFromField(message, target) {
+  if (Object.keys(message).some((key) => !["type", "token", "trustedGesture"].includes(key)) ||
+      message.trustedGesture !== true) return failure("bad_request");
+  return createStrong(target, true);
+}
+async function createStrong(target, trustedGesture) {
+  const changed = () => failure("page_changed", "The page changed. Nothing was saved.");
   const page = await targetCall(target, "read");
-  if (!page?.ok) return failure("page_changed", "The page changed. Nothing was saved.");
+  if (!page?.ok) return changed();
   if (!count(page.newPasswordFields)) return failure("no_fields", "Apassy found no field for a new password.");
   const username = field(page.username, 1024);
   if (!username) return failure("no_username", "Enter an email or username first.");
-  const title = new URL(sender.origin).hostname;
-  return withBadge(() => create(target.tabId, target.url, { title, username, length, symbols }, target, true));
+  const rule = await targetCall(target, "newPassword");
+  if (!rule || rule.reason === "target") return changed();
+  if (rule.ok !== true || !Number.isInteger(rule.length) || rule.length < NEW_LENGTH.min || rule.length > NEW_LENGTH.max ||
+      typeof rule.symbols !== "boolean") return failure("no_rule", "Apassy cannot make a password that this site takes.");
+  const fields = { title: new URL(target.origin).hostname, username, length: rule.length, symbols: rule.symbols };
+  return withBadge(() => create(target.tabId, target.url, fields, target, trustedGesture));
 }
 
 chrome.permissions.onAdded.addListener(() => { reconcileLoginScripts().catch(() => {}); });

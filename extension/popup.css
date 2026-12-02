@@ -352,3 +352,6 @@ aside section + section {
     border: 1px solid CanvasText;
   }
 }
+.account {
+  overflow-wrap: anywhere;
+}

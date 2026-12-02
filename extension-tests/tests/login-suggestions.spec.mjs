@@ -228,3 +228,25 @@ test("sign-in and change-password forms keep the account list; only the sign-up 
   await expect(page.locator(selector)).toHaveAttribute("data-state", "list");
   expect(h.requests("create")).toEqual([]);
 });
+
+test("popup after the field lost focus: a page with two forms still leads with Use Strong Password", async ({ h }) => {
+  const page = await signupPage(h, "/new-and-current");
+  await page.fill("#join-email", "new@example.com");
+  await page.focus("#new-password");
+  await expect(page.locator(selector)).toHaveAttribute("data-state", "signup");
+  // Opening the popup can take the focus from the page; a page may also blur its field.
+  await page.evaluate(() => document.activeElement.blur());
+  expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+  const popup = await h.openPopupPage();
+  await expect(popup.locator("main h2")).toHaveText("New account");
+  await expect(popup.locator("main .account")).toHaveText(/^new@example\.com · /);
+  await expect(popup.locator("#strong")).toHaveText("Use Strong Password");
+  await expect(popup.locator("#new-open")).toHaveCount(0);
+  await popup.locator("#strong").click();
+  await expect(popup.locator("main h2")).toHaveText("Saved in Apassy");
+  await expect(page.locator("#new-password")).toHaveValue(NEW_PASSWORD);
+  await expect(page.locator("#join-email")).toHaveValue("new@example.com");
+  await expect(page.locator("#password")).toHaveValue("");
+  await expect(page.locator("#username")).toHaveValue("");
+  expect(h.requests("create")).toEqual([createRequest(page, "new@example.com")]);
+});

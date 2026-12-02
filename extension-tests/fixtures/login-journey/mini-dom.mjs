@@ -107,7 +107,7 @@ export function page(children, { title = "", path = "/", focus = null, extra = {
   document.title = title;
   document.activeElement = null;
   document.listeners = new Map();
-  document.addEventListener = (name, fn) => document.listeners.set(name, fn);
+  document.addEventListener = (name, fn) => document.listeners.set(name, [...(document.listeners.get(name) || []), fn]);
   document.append(...children);
   const location = { origin: "https://site.example", href: `https://site.example${path}`, pathname: path, hash: "", hostname: "site.example" };
   document.baseURI = location.href;
@@ -122,5 +122,10 @@ export function page(children, { title = "", path = "/", focus = null, extra = {
   context.self = context;
   const run = (name) => vm.runInContext(extensionSource(name), context, { filename: name });
   if (focus) focus.focus();
-  return { context, document, location, run };
+  // A focus of the owner (trusted) or of a page script (isTrusted false) on `field`.
+  const focusIn = (field, isTrusted = true) => {
+    field.focus();
+    for (const fn of document.listeners.get("focusin") || []) fn({ isTrusted, composedPath: () => [field] });
+  };
+  return { context, document, location, run, focusIn };
 }
