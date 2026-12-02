@@ -146,6 +146,13 @@ pub(super) fn every_row_text() -> Vec<String> {
     texts
 }
 
+/// The line of the section when Settings found the Chromium manifest of an older
+/// Apassy (macOS), deleted or not: [`install::CHROMIUM_UNSUPPORTED`].
+#[cfg(not(target_os = "linux"))]
+fn chromium_note(checked: &Option<Option<install::OldChromium>>) -> Option<&'static str> {
+    matches!(checked, Some(Some(_))).then_some(install::CHROMIUM_UNSUPPORTED)
+}
+
 /// When the extension last talked to the app.
 fn last_seen_text(seen: Option<Instant>) -> String {
     let Some(seen) = seen else {
@@ -254,6 +261,13 @@ pub(super) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
         debugging_group(app, ui);
     }
     let home = install::home();
+    // macOS: an older Apassy also connected Chromium. Its manifest goes, once per run.
+    #[cfg(not(target_os = "linux"))]
+    if let (Some(_), Some(home)) = (&bundle, &home)
+        && app.browser.old_chromium.is_none()
+    {
+        app.browser.old_chromium = Some(install::retire_chromium_manifest(home));
+    }
     let mut action: Option<(Action, &'static Browser)> = None;
     rows::group_label_with_help(
         ui,
@@ -315,6 +329,10 @@ pub(super) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
                 crate::computer!(),
                 "."
             ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Some(line) = chromium_note(&app.browser.old_chromium) {
+            g.tone_row(line, Tone::Warning.text());
         }
         g.line(
             "Extension",
@@ -415,6 +433,36 @@ mod tests {
                 .unwrap()
                 .buttons,
             vec![Action::Connect]
+        );
+    }
+
+    /// macOS: the section deletes the Chromium manifest of an older Apassy and shows
+    /// one line; with no such manifest it shows none.
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn an_old_chromium_manifest_shows_one_line() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(chromium_note(&None), None, "not checked yet");
+        let none = install::retire_chromium_manifest(home.path());
+        assert_eq!(chromium_note(&Some(none)), None);
+        let file = home.path().join(
+            "Library/Application Support/Chromium/NativeMessagingHosts/com.wydrox.apassy.json",
+        );
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            install::manifest(std::path::Path::new(
+                "/Applications/Apassy.app/Contents/MacOS/apassy-browser-host",
+            )),
+        )
+        .unwrap();
+        let found = install::retire_chromium_manifest(home.path());
+        assert!(!file.exists());
+        assert_eq!(
+            chromium_note(&Some(found)),
+            Some(
+                "Chromium isn't supported on macOS; use Chrome, Brave, Edge, Arc, Vivaldi or Helium."
+            )
         );
     }
 

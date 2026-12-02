@@ -307,6 +307,10 @@ pub(crate) struct BrowserHost {
     pub(crate) passkey: Option<Result<PasskeyDone, ModelError>>,
     /// When the extension last sent a request. Settings shows it.
     pub(crate) last_seen: Option<Instant>,
+    /// macOS: the Chromium manifest of an older Apassy that Settings found and deleted,
+    /// checked once per run of the app; `Some(None)` when there was none.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) old_chromium: Option<Option<crate::browser::install::OldChromium>>,
 }
 
 impl BrowserHost {

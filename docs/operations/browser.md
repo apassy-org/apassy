@@ -3,7 +3,7 @@
 Updated: 2026-12-02.
 Decision: [ADR 0021](../adr/0021-browser-extension.md). Wire: [browser-v1](../contracts/browser-v1.md). Code: `extension/` (the extension), `src/bin/apassy-browser-host.rs` and `src/browser/` (the host, the wire, the site match, the new passwords, and the install), `src/desktop/browser.rs` (the app side), `src/desktop/ui/browser_settings.rs` (Settings), `src/cli/browser.rs` (`apassy setup browser`).
 
-The Apassy extension fills a login on a website in Helium, Google Chrome, Brave, Microsoft Edge, Arc, or Vivaldi on a Mac, and in Google Chrome or Chromium (from a .deb) on Linux. Chromium on a Mac is not supported: its builds are not signed by a known developer, so Apassy cannot check them. It also saves a login that you type on a page, and makes a new password for a sign-up. Each fill and each save asks for Touch ID or the passphrase in Apassy. Agents never get the password: it needs you, every time.
+The Apassy extension fills a login on a website in Helium, Google Chrome, Brave, Microsoft Edge, Arc, or Vivaldi on a Mac, and in Google Chrome or Chromium (from a .deb) on Linux. Chromium on a Mac is not supported: its builds are not signed by a known developer, so Apassy cannot check them. It also saves a login that you type on a page, and makes a new password for a sign-up. Each fill and each save asks for Touch ID or the passphrase in Apassy. Agents never get the password: it needs you, every time. On a Mac, `apassy setup browser` and Settings › Tools › Browser extension delete the Chromium manifest that an older Apassy wrote, and say so in one line.
 
 ## Owner-check frequency (ADR 0030)
 
