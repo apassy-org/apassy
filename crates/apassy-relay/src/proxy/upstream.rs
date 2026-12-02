@@ -431,6 +431,9 @@ fn header_text<'a>(headers: &'a [(String, Zeroizing<Vec<u8>>)], name: &str) -> V
         .collect()
 }
 
+/// The coding that a `Transfer-Encoding` value of bytes that are not UTF-8 stands for.
+const UNREADABLE_CODING: &str = "\u{fffd}";
+
 fn framing(
     status: u16,
     headers: Vec<(String, Zeroizing<Vec<u8>>)>,
@@ -453,10 +456,18 @@ fn framing(
             content_length = Some(parsed);
         }
     }
-    let codings: Vec<String> = header_text(&headers, "transfer-encoding")
-        .into_iter()
-        .flat_map(|value| value.split(','))
-        .map(|coding| coding.trim().to_ascii_lowercase())
+    // A value that is not UTF-8 counts as a coding other than `chunked`, as an unreadable
+    // `Content-Encoding` counts as a coding other than `identity`: it is never left out.
+    let codings: Vec<String> = headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("transfer-encoding"))
+        .flat_map(|(_, value)| match std::str::from_utf8(value) {
+            Ok(text) => text
+                .split(',')
+                .map(|coding| coding.trim().to_ascii_lowercase())
+                .collect::<Vec<_>>(),
+            Err(_) => vec![UNREADABLE_CODING.to_owned()],
+        })
         .filter(|coding| !coding.is_empty())
         .collect();
     let body = if method.eq_ignore_ascii_case("HEAD")
@@ -597,6 +608,50 @@ mod tests {
             head_of("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "GET").body,
             BodyLen::None
         );
+    }
+
+    /// The framing of a raw head, whose header values may be bytes that are not UTF-8.
+    fn head_of_bytes(raw: &[u8], method: &str) -> ResponseHead {
+        let mut slots = [httparse::EMPTY_HEADER; 100];
+        let mut response = httparse::Response::new(&mut slots);
+        assert!(matches!(
+            response.parse(raw),
+            Ok(httparse::Status::Complete(_))
+        ));
+        let headers = response
+            .headers
+            .iter()
+            .map(|h| (h.name.to_owned(), Zeroizing::new(h.value.to_vec())))
+            .collect();
+        framing(response.code.unwrap(), headers, method).expect("framing")
+    }
+
+    /// A `Transfer-Encoding` value that is not UTF-8 is a coding other than `chunked`,
+    /// as a `Content-Encoding` value that is not UTF-8 is a coding other than
+    /// `identity`: never read as no coding, which would frame the body by its length.
+    #[test]
+    fn a_transfer_coding_that_is_not_utf8_is_unreadable() {
+        for raw in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \xff\r\nContent-Length: 3\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\xff\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \xfe\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: \xfe\r\n\r\n"[..],
+        ] {
+            let head = head_of_bytes(raw, "GET");
+            let text = String::from_utf8_lossy(raw);
+            assert!(head.transfer_coded && head.unreadable(), "{text}");
+            assert!(!head.encoded, "{text}");
+            assert_ne!(head.body, BodyLen::Length(3), "{text}");
+        }
+        // Without a body there is nothing to search, as for any transfer coding.
+        let head = head_of_bytes(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \xff\r\n\r\n",
+            "HEAD",
+        );
+        assert_eq!(head.body, BodyLen::None);
+        assert!(!head.unreadable());
+        // A `Content-Encoding` that is not UTF-8 stays refused.
+        assert!(head_of_bytes(b"HTTP/1.1 200 OK\r\nContent-Encoding: \xff\r\n\r\n", "GET").encoded);
     }
 
     #[test]
@@ -992,5 +1047,153 @@ mod tests {
         // No addresses, or no time: no attempt.
         assert_eq!(run_attempts(0, budget, None).1.len(), 0);
         assert_eq!(run_attempts(3, Duration::ZERO, None).1.len(), 0);
+    }
+
+    /// The host name of the slow peers below.
+    const SLOW_HOST: &str = "slow-upstream.test";
+    /// The deadline of the slow-peer tests: short, so the tests are fast.
+    const SLOW_DEADLINE: Duration = Duration::from_millis(500);
+    /// A slow peer sends one byte this often, well within [`SLOW_DEADLINE`] each, for
+    /// [`TRICKLE_STEPS`] steps (4 s in all), then closes.
+    const TRICKLE_EVERY: Duration = Duration::from_millis(50);
+    const TRICKLE_STEPS: usize = 80;
+    /// A wait that ends at its deadline ends well before the trickle does.
+    const ENDS_BY: Duration = Duration::from_millis(2_500);
+
+    /// A test root and a server configuration with a leaf for [`SLOW_HOST`] that it
+    /// signed, valid around today (macOS refuses a long validity).
+    fn slow_tls() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType,
+            ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+        };
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let year = 1970 + i32::try_from(secs / 31_556_952).unwrap_or(56);
+        let validity = |params: &mut CertificateParams| {
+            params.not_before = rcgen::date_time_ymd(year - 1, 12, 1);
+            params.not_after = rcgen::date_time_ymd(year + 1, 1, 5);
+        };
+        let mut root = CertificateParams::default();
+        let mut name = DistinguishedName::new();
+        name.push(DnType::CommonName, "Apassy relay slow peer root");
+        root.distinguished_name = name;
+        root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        root.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        validity(&mut root);
+        let root_key = KeyPair::generate().expect("root key");
+        let root_cert = root.self_signed(&root_key).expect("root");
+        let issuer = Issuer::new(root, root_key);
+        let mut leaf = CertificateParams::new(vec![SLOW_HOST.to_owned()]).expect("leaf");
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        leaf.use_authority_key_identifier_extension = true;
+        validity(&mut leaf);
+        let leaf_key = KeyPair::generate().expect("leaf key");
+        let leaf_cert = leaf.signed_by(&leaf_key, &issuer).expect("leaf cert");
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf_cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+        )
+        .expect("server config");
+        (root_cert.der().to_vec(), Arc::new(config))
+    }
+
+    /// The relay's client for [`SLOW_HOST`] at `addr`, with the deadline [`SLOW_DEADLINE`].
+    fn slow_upstream(addr: SocketAddr, root: Vec<u8>) -> Upstream {
+        Upstream::new(&UpstreamOptions {
+            extra_roots_der: vec![root],
+            resolve: vec![(SLOW_HOST.to_owned(), 443, addr)],
+            blocked: Vec::new(),
+            connect_timeout: Duration::from_secs(5),
+            io_timeout: SLOW_DEADLINE,
+        })
+        .expect("upstream")
+    }
+
+    /// Write `first`, then one byte each [`TRICKLE_EVERY`], until the steps end or the
+    /// relay is gone.
+    fn trickle(out: &mut impl Write, first: &[u8]) {
+        if out.write_all(first).and_then(|()| out.flush()).is_err() {
+            return;
+        }
+        for _ in 0..TRICKLE_STEPS {
+            std::thread::sleep(TRICKLE_EVERY);
+            if out.write_all(b"a").and_then(|()| out.flush()).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// A host that starts the TLS handshake and then sends its first record one byte at
+    /// a time, each byte well within `io_timeout`: `Upstream::connect` gives up at the
+    /// handshake deadline, not when the host stops.
+    #[test]
+    fn a_trickling_handshake_ends_at_its_deadline() {
+        let (root, _) = slow_tls();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            // A handshake record of 16 KiB, which the relay waits for.
+            trickle(&mut socket, &[0x16, 0x03, 0x03, 0x40, 0x00]);
+        });
+        let upstream = slow_upstream(addr, root);
+        let started = Instant::now();
+        let error = upstream
+            .connect(SLOW_HOST, 443)
+            .err()
+            .expect("no handshake");
+        let elapsed = started.elapsed();
+        assert_eq!(error.0, "The TLS handshake with the upstream host failed.");
+        assert!(elapsed >= SLOW_DEADLINE && elapsed < ENDS_BY, "{elapsed:?}");
+        server.join().expect("server");
+    }
+
+    /// A host that finishes the handshake and then sends the response head one byte at a
+    /// time: `Upstream::read_response_head` gives up at the head deadline.
+    #[test]
+    fn a_trickling_response_head_ends_at_its_deadline() {
+        let (root, config) = slow_tls();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().expect("accept");
+            let conn = rustls::ServerConnection::new(config).expect("server");
+            let mut tls = StreamOwned::new(conn, socket);
+            while tls.conn.is_handshaking() {
+                if tls.conn.complete_io(&mut tls.sock).is_err() {
+                    return;
+                }
+            }
+            trickle(&mut tls, b"HTTP/1.1 200 OK\r\nX-Slow: ");
+        });
+        let upstream = slow_upstream(addr, root);
+        let mut conn = upstream
+            .connect(SLOW_HOST, 443)
+            .map_err(|e| e.0)
+            .expect("handshake");
+        let started = Instant::now();
+        let error = upstream
+            .read_response_head(&mut conn, "GET")
+            .err()
+            .expect("no head");
+        let elapsed = started.elapsed();
+        assert_eq!(error.0, "The upstream response head could not be read.");
+        assert!(elapsed >= SLOW_DEADLINE && elapsed < ENDS_BY, "{elapsed:?}");
+        drop(conn);
+        server.join().expect("server");
     }
 }
