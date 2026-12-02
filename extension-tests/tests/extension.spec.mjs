@@ -32,7 +32,9 @@ test("the extension folder holds only extension files", () => {
     .map((file) => fs.readFileSync(path.join(EXTENSION_DIR, file), "utf8"));
   for (const source of sources) {
     // Literal Chrome permission/registration patterns are not remote requests.
-    const withoutMatchPatterns = source.replace(/https?:\/\/(?:\*|localhost|\$\{host\})\/\*/g, "");
+    // Nor is the SVG namespace name.
+    const withoutMatchPatterns = source.replace(/https?:\/\/(?:\*|localhost|\$\{host\})\/\*/g, "")
+      .replaceAll('"http://www.w3.org/2000/svg"', "");
     expect(withoutMatchPatterns).not.toMatch(/console\.|eval\(|new Function|clipboard|fetch\(|XMLHttpRequest|https?:\/\/(?!127\.0\.0\.1)/);
   }
 });

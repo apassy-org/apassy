@@ -213,3 +213,16 @@ test("Fill Again: the login that Use Strong Password saved can be filled in the 
   const wrong = await bg.context.apassyLoginTest.handleLoginField({ type: "login_fill", token: NEW_TOKEN, item: 14, trustedGesture: false }, sender("DOC-1"));
   assert.equal(wrong.code, "bad_request");
 });
+
+test("the worker routes every field message of a content script to the field handler", async () => {
+  for (const type of ["login_suggestions", "login_fill", "login_show", "login_create", "login_remote"]) {
+    const { bg } = setup();
+    bg.setHost((request, { port }) => port.postMessage(ok({ type: "bypass", identity: null, remaining: null })));
+    const reply = await new Promise((resolve) => {
+      const handled = bg.chrome.runtime.onMessage.fire({ type, token: TOKEN }, senderFor(ORIGIN, { url: URL, tab: { id: 5, url: URL } }), resolve);
+      // A message that no listener takes resolves at once with nothing.
+      if (!handled.includes(true)) resolve(undefined);
+    });
+    assert.ok(reply && typeof reply.ok === "boolean", `${type}: ${JSON.stringify(reply)}`);
+  }
+});

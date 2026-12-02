@@ -1810,7 +1810,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleLoginSave(message, sender).then(sendResponse, () => sendResponse(localError("host_failed")));
     return true;
   }
-  if (message && ["login_suggestions", "login_fill", "login_show", "login_create"].includes(message.type)) {
+  if (message && ["login_suggestions", "login_fill", "login_show", "login_create", "login_remote"].includes(message.type)) {
     handleLoginField(message, sender).then(sendResponse, () => sendResponse(localError("host_failed")));
     return true;
   }
