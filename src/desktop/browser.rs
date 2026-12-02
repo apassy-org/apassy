@@ -79,6 +79,11 @@ const AGENT_WAIT: Duration = Duration::from_secs(50);
 /// The note in the owner check dialog for a request of the browser.
 pub(crate) const BROWSER_ORIGIN_NOTE: &str = "Your browser asked for this (the Apassy extension). If you did not ask for it in your browser just now, click Cancel.";
 
+/// The note in the owner check dialog for a password `fill`, `save`, `create` or
+/// `update` from a verified unsafe browser instance. The extension shows the same text.
+pub(crate) const REMOTE_CONTROL_NOTE: &str =
+    "This browser allows remote control, so Apassy asks each time.";
+
 /// The ES256 algorithm of COSE: the only passkey type that Apassy makes.
 const ES256: i64 = -7;
 
@@ -415,6 +420,9 @@ pub(crate) struct BrowserTicket {
     gone: Option<PeerGone>,
     /// The request ID and the client data of a passkey request.
     echo: Option<PasskeyEcho>,
+    /// A password command from a verified unsafe instance: it always asks
+    /// ([`REMOTE_CONTROL_NOTE`]).
+    remote_control: bool,
 }
 
 impl BrowserTicket {
@@ -427,11 +435,18 @@ impl BrowserTicket {
             secret: None,
             gone,
             echo: None,
+            remote_control: false,
         }
     }
 
     pub(crate) fn allows_window(&self) -> bool {
         self.trusted_gesture && self.is_live()
+    }
+
+    /// The note of a password command from a verified unsafe instance, which asks each
+    /// time. `None` for every other request.
+    pub(crate) fn remote_control_note(&self) -> Option<&'static str> {
+        self.remote_control.then_some(REMOTE_CONTROL_NOTE)
     }
 
     /// True when the browser hung up.
@@ -649,6 +664,7 @@ impl DesktopApp {
         let unsafe_password =
             identity.is_some() && crate::browser::bypass::password_operation(&request);
         ticket.trusted_gesture = trusted_gesture && !unsafe_password;
+        ticket.remote_control = unsafe_password;
         match request {
             Command::AgentWait { instance } => {
                 if self.browser.agent_epochs.len() >= 16
@@ -707,11 +723,14 @@ impl DesktopApp {
                         .as_ref()
                         .and_then(|g| g.remaining(id, Instant::now()))
                 });
+                // A verified unsafe instance asks a fresh check for each password command.
+                let asks_each_time = identity.is_some();
                 ticket.send(Response::ok(
                     "Browser debugging status",
                     Data::Bypass {
                         identity,
                         remaining,
+                        asks_each_time,
                     },
                 ));
             }

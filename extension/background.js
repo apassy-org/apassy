@@ -182,6 +182,9 @@ const CREATED_BUT = {
 const MAYBE_CREATED = "Apassy did not answer in time. The new login may be in Apassy: look for it before you try again.";
 
 const READ_FAILED = "Apassy could not read this page.";
+// The waiting state of a fill, save, create or update when the app asks each time in
+// this browser (docs/contracts/browser-v1.md, bypass_status).
+const REMOTE_CONTROL = "This browser allows remote control, so Apassy asks each time.";
 const CREATED = "Filled. The new login is in Apassy. Submit the form on the page.";
 const NEW_LENGTH = { min: 12, max: 64 };
 
@@ -323,6 +326,14 @@ function askNative(request) {
     timer = setTimeout(() => finish(localError("timeout")), ANSWER_TIMEOUT_MS);
     port.postMessage({ v: WIRE_VERSION, ...request });
   });
+}
+
+// The note for a waiting state: the app sets `asks_each_time` in its bypass_status
+// answer for a verified unsafe instance. An older app sends nothing, and the note is empty.
+async function remoteControlNote() {
+  const answer = await askNative({ cmd: "bypass_status" });
+  return answer?.ok === true && answer.data?.type === "bypass" && answer.data.asks_each_time === true
+    ? REMOTE_CONTROL : "";
 }
 
 function localError(code) {
@@ -1989,6 +2000,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message && ["login_suggestions", "login_fill", "login_show"].includes(message.type)) {
     handleLoginField(message, sender).then(sendResponse, () => sendResponse(localError("host_failed")));
+    return true;
+  }
+  if (message?.type === "login_wait_note") {
+    if (sender.id !== chrome.runtime.id || !sender.tab) return false;
+    remoteControlNote().then((note) => sendResponse({ ok: true, note }), () => sendResponse({ ok: true, note: "" }));
     return true;
   }
   if (sender.id !== chrome.runtime.id || !sender.url || sender.url !== chrome.runtime.getURL("popup.html")) {

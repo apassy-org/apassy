@@ -12,12 +12,21 @@ const site = document.getElementById("site");
 
 // These controls only request a native owner question. Browser clicks cannot approve.
 let refreshingBypass = false;
+// The app asks each time in this browser (remote control): `asks_each_time` of bypass_status.
+const REMOTE_CONTROL = "This browser allows remote control, so Apassy asks each time.";
+let asksEachTime = false;
+// The note of an open "Confirm in Apassy" view of a password fill, save, create or
+// update, or null. A code fill is not one of them.
+let waitNote = null;
+const PASSWORD_ACTIONS = ["fill", "save", "create", "update"];
 async function refreshBypass() {
   if (refreshingBypass) return;
   refreshingBypass = true;
   const result = await send({ type: "bypass_status" });
   refreshingBypass = false;
   const data = result?.ok && result.data?.type === "bypass" ? result.data : null;
+  asksEachTime = data?.asks_each_time === true;
+  if (asksEachTime && waitNote?.isConnected) waitNote.textContent = REMOTE_CONTROL;
   document.getElementById("debugging").hidden = !data?.identity;
   if (!data?.identity) return;
   const active = data.remaining !== null && data.remaining !== undefined;
@@ -297,10 +306,13 @@ async function ownerAction(event, message, login) {
   main.dataset.busy = "1";
   const open = element("button", "secondary", "Show Apassy");
   open.addEventListener("click", () => send({ type: "show" }));
+  const password = PASSWORD_ACTIONS.includes(message.type);
+  const wait = note(password && asksEachTime ? REMOTE_CONTROL : "Approve in Apassy, or use your vault passphrase if asked.");
+  waitNote = password ? wait : null;
   show(
     element("h2", "", "Confirm in Apassy"),
     accountContext(login),
-    note("Approve in Apassy, or use your vault passphrase if asked."),
+    wait,
     element("p", "hint", "Nothing has been filled yet."),
     open,
   );
@@ -313,6 +325,7 @@ async function ownerAction(event, message, login) {
       trustedGesture: true,
     });
   } finally {
+    waitNote = null;
     delete main.dataset.busy;
   }
 }

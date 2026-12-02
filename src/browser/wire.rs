@@ -1322,6 +1322,11 @@ pub enum Data {
     Bypass {
         identity: Option<super::trust::InstanceIdentity>,
         remaining: Option<u64>,
+        /// True when the asking browser is a verified unsafe instance: each password
+        /// `fill`, `save`, `create` and `update` asks for a fresh owner check. Absent
+        /// when false, so older readers see the same answer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        asks_each_time: bool,
     },
     #[default]
     None,
@@ -1410,10 +1415,12 @@ impl std::fmt::Debug for Data {
             Self::Bypass {
                 identity,
                 remaining,
+                asks_each_time,
             } => f
                 .debug_struct("Bypass")
                 .field("identity", identity)
                 .field("remaining", remaining)
+                .field("asks_each_time", asks_each_time)
                 .finish(),
             Self::None => f.write_str("None"),
             Self::Status { vault, version } => f
@@ -1945,6 +1952,31 @@ mod tests {
         assert!(json.contains(r#""type":"fill""#), "{json}");
         assert!(json.contains(r#""password":"pw-canary""#), "{json}");
         assert!(!format!("{response:?}").contains("pw-canary"));
+    }
+
+    #[test]
+    fn asks_each_time_is_absent_when_false_and_optional_to_read() {
+        let bypass = |asks_each_time| Data::Bypass {
+            identity: None,
+            remaining: None,
+            asks_each_time,
+        };
+        let json = serde_json::to_value(bypass(false)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "type": "bypass", "identity": null, "remaining": null })
+        );
+        let json = serde_json::to_value(bypass(true)).unwrap();
+        assert_eq!(json["asks_each_time"], true);
+        let old: Data =
+            serde_json::from_str(r#"{"type":"bypass","identity":null,"remaining":null}"#).unwrap();
+        assert!(matches!(
+            old,
+            Data::Bypass {
+                asks_each_time: false,
+                ..
+            }
+        ));
     }
 
     #[test]

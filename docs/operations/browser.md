@@ -29,6 +29,13 @@ allowlist, residual browser-automation exposure and native acceptance limits.
 This section supersedes unqualified per-fill/per-sign-in freshness wording below;
 historical device acceptance remains historical.
 
+In a browser started with remote debugging, every fill, save, create and update
+asks for Touch ID or the passphrase; "How often to ask" does not cover them. Apassy
+and the extension say: "This browser allows remote control, so Apassy asks each
+time." A separate browser profile (its own user data folder) started without remote
+debugging keeps the window. On Linux, Apassy refuses a browser with remote debugging
+or a switch that weakens site isolation: that browser handles logins itself.
+
 
 ## 1. Set up
 
@@ -139,13 +146,14 @@ The app checks the site when the popup opens, before the owner check, and again 
 | Another owner check is open in Apassy. | Finish the other check in Apassy, then try again. |
 | The page changed. Nothing was filled. | The tab went to another site. Open the login page again. |
 | A red "!" on the Apassy button | The fill failed after the popup closed. Hover over the button for the reason. |
+| This browser allows remote control, so Apassy asks each time. | The browser runs with remote debugging. Confirm in Apassy each time, or use a separate browser profile without remote debugging. |
 
 ## 7. Agents and the sandbox
 
 - An agent in `apassy-sandbox` cannot connect to `browser.sock` and cannot start `apassy-browser-host`. Both are in places that the profile denies.
 - The profile denies a write to every `NativeMessagingHosts` folder. A browser starts the program of a host manifest outside the sandbox, so a planted manifest could replace the Apassy host ([isolation](isolation.md), section 7).
 - The profile denies a change of `Preferences`, `Secure Preferences`, and `Local State` of the browsers in section 1, and a new or renamed profile folder. So an agent cannot point the Apassy extension at its own code. A browser that an agent starts with your real profile folder cannot start in the sandbox; a temporary profile works.
-- With Every time, each fill waits for fresh local verification. Opt-in windows permit covered gestures without another Apassy sheet; browser automation can generate trusted browser events. See ADR 0030 above. A browser that Apassy finds started with remote debugging or a test extension (an unsafe instance) never uses the window for a password fill, save, create, or update: each one asks for Touch ID or the passphrase again, for that exact login and site.
+- With Every time, each fill waits for fresh local verification. Opt-in windows permit covered gestures without another Apassy sheet; browser automation can generate trusted browser events. See ADR 0030 above. A browser that Apassy finds started with remote debugging or a test extension (an unsafe instance) never uses the window for a password fill, save, create, or update: each one asks for Touch ID or the passphrase again, for that exact login and site (see "Owner-check frequency" above).
 - After a fill, the page has the password. A program that controls the browser (DevTools Protocol, Playwright, an AI browser extension) can read it there. Do not fill in a browser window that an agent controls.
 
 ## 8. Limits

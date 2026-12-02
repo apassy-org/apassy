@@ -12,7 +12,7 @@ use crate::browser::site::Page;
 use crate::browser::wire::{Command, Data, EXTENSION_ORIGIN, Response, VaultState};
 use crate::contracts::CredentialKind;
 use crate::desktop::DesktopApp;
-use crate::desktop::browser::{BROWSER_ORIGIN_NOTE, BrowserWire};
+use crate::desktop::browser::{BROWSER_ORIGIN_NOTE, BrowserWire, REMOTE_CONTROL_NOTE};
 use crate::desktop::model::{DetailDraft, ItemDraft};
 use crate::desktop::owner_check::OwnerRequest;
 use crate::desktop::owner_socket::Envelope;
@@ -286,6 +286,10 @@ fn each_fill_waits_for_its_own_owner_check() {
         "{text}"
     );
     assert!(text.contains(BROWSER_ORIGIN_NOTE), "{text}");
+    assert!(
+        !text.contains(REMOTE_CONTROL_NOTE),
+        "a normal browser shows no remote-control note: {text}"
+    );
     assert!(!text.contains(PASSWORD));
 
     // A wrong passphrase keeps the dialog and the request open.
@@ -821,6 +825,11 @@ fn an_unsafe_browser_password_command_needs_a_fresh_exact_check() {
             !ticket.unwrap().allows_window(),
             "{label}: the gesture of an unsafe browser is ignored"
         );
+        let text = app_frame(&ctx, &mut app);
+        assert!(
+            text.contains(REMOTE_CONTROL_NOTE),
+            "{label}: the dialog says why it asks: {text}"
+        );
         assert!(
             answer.try_recv().is_err(),
             "{label}: nothing without a check"
@@ -844,6 +853,63 @@ fn an_unsafe_browser_password_command_needs_a_fresh_exact_check() {
     );
     let filled = answer.try_recv().expect("an answer inside the window");
     assert!(filled.ok, "{filled:?}");
+}
+
+/// The extension shows the same sentence as the owner check.
+#[test]
+fn the_extension_shows_the_remote_control_note_of_the_app() {
+    for (file, text) in [
+        (
+            "background.js",
+            include_str!("../../../extension/background.js"),
+        ),
+        ("popup.js", include_str!("../../../extension/popup.js")),
+    ] {
+        assert!(text.contains(REMOTE_CONTROL_NOTE), "{file}");
+    }
+}
+
+/// `bypass_status` tells the extension whether its browser instance asks each time: true
+/// only for a verified unsafe instance, and absent from the JSON for a normal browser.
+#[test]
+fn bypass_status_says_when_a_remote_controlled_browser_asks_each_time() {
+    use crate::desktop::owner_socket::LineWire;
+    let dir = TempDir::new().unwrap();
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    let ctx = egui::Context::default();
+    let inbox = app.browser_test_inbox();
+    let unsafe_identity = crate::browser::trust::InstanceIdentity {
+        bundle_id: "net.imput.helium".into(),
+        team_id: "S4Q33XPHB4".into(),
+        user_data_root: "/tmp/synthetic-unsafe".into(),
+        debugging: "9223".into(),
+        unsafe_switches: vec!["remote-debugging-port".into()],
+    };
+    for (identity, expected) in [(Some(unsafe_identity), true), (None, false)] {
+        let Ok(request) = BrowserWire::parse(br#"{"v":1,"cmd":"bypass_status"}"#) else {
+            panic!("not a request");
+        };
+        *request.identity.lock().unwrap() = identity;
+        request
+            .peer_checked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (reply, answer) = mpsc::channel();
+        inbox.send(Envelope { request, reply }).unwrap();
+        app.poll_browser(&ctx);
+        let answer = now(&answer);
+        assert!(answer.ok, "{answer:?}");
+        let text = json(&answer);
+        assert_eq!(
+            text.contains(r#""asks_each_time":true"#),
+            expected,
+            "{text}"
+        );
+        assert_eq!(text.contains("asks_each_time"), expected, "{text}");
+        let Data::Bypass { asks_each_time, .. } = answer.data else {
+            panic!("no bypass answer");
+        };
+        assert_eq!(asks_each_time, expected);
+    }
 }
 
 #[test]
