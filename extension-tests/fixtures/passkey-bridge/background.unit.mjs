@@ -755,6 +755,24 @@ test("removing the site access in the browser turns passkeys off", async () => {
   assert.equal(bg.registered.size, 0);
 });
 
+test("a failed read after a removal in the browser does not turn passkeys off", async () => {
+  const bg = loadBackground({ permissions: ["https://*/*"] });
+  assert.equal((await bg.handle({ type: "passkeys", on: true })).on, true);
+  const stored = bg.storage.get("passkeySwitch");
+  bg.apiFaults.permissions = 1_000;
+  bg.chrome.permissions.onRemoved.fire({ origins: ["https://example.com/*"] });
+  await flush();
+  assert.equal(bg.registered.size, 2, "the scripts stay registered");
+  assert.deepEqual(bg.storage.get("passkeySwitch"), stored, "no off was stored from an error");
+  // The browser answers again: a real removal still turns passkeys off.
+  bg.apiFaults.permissions = 0;
+  bg.granted.clear();
+  bg.chrome.permissions.onRemoved.fire({ origins: ["https://*/*"] });
+  await flush();
+  assert.equal(bg.registered.size, 0);
+  assert.equal(bg.storage.get("passkeySwitch").on, false);
+});
+
 test("turning off ends an open passkey request", async () => {
   const bg = setup({ permissions: ["https://*/*"] });
   await bg.handle({ type: "passkeys", on: true });

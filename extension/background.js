@@ -1231,10 +1231,26 @@ chrome.permissions.onAdded.addListener(() => {
   if (passkeyIntent && Date.now() - passkeyIntent < PASSKEY_INTENT_MS) turnOnPasskeys().catch(() => {});
 });
 
-// The owner removed the site access in the browser: follow it.
+// The granted passkey origins, or null when the browser could not answer.
+async function grantedPasskeyOriginsOrNull() {
+  const granted = [];
+  for (const origin of PASSKEY_ORIGINS) {
+    try {
+      if (await chrome.permissions.contains({ origins: [origin] })) granted.push(origin);
+    } catch (_) {
+      return null;
+    }
+  }
+  return granted;
+}
+
+// The owner removed the site access in the browser: follow it. A failed read
+// changes nothing: the browser runs no script on a site without access anyway,
+// and "off" is stored only from an answer of the browser.
 chrome.permissions.onRemoved.addListener(async () => {
   if (!(await registeredPasskeyScripts()).length) return;
-  const granted = await grantedPasskeyOrigins();
+  const granted = await grantedPasskeyOriginsOrNull();
+  if (granted === null) return;
   if (granted.length) await registerPasskeyScripts(granted).catch(() => {});
   else await turnOffPasskeys();
 });
