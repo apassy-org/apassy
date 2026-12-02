@@ -598,6 +598,37 @@ func realPath(_ path: String) -> String? {
 // has these modes. They check one part of the guard and answer `allowed` or
 // `refused`, never `ok`, and they run before and without the checks of the
 // guard. scripts/build-app.sh does not define the flag.
+func runSelfTestListener(_ path: String) throws {
+    var address = sockaddr_un()
+    let bytes = Array(path.utf8)
+    let capacity = MemoryLayout.size(ofValue: address.sun_path)
+    guard !bytes.isEmpty, bytes.count < capacity else {
+        throw Refused(reason: "invalid socket path")
+    }
+    address.sun_family = sa_family_t(AF_UNIX)
+    address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    withUnsafeMutableBytes(of: &address.sun_path) { raw in
+        raw.copyBytes(from: bytes)
+        raw[bytes.count] = 0
+    }
+    _ = unlink(path)
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw Refused(reason: "cannot make the test socket") }
+    defer { close(fd) }
+    let bound = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard bound == 0, listen(fd, 1) == 0 else {
+        throw Refused(reason: "cannot listen on the test socket")
+    }
+    let peer = accept(fd, nil, nil)
+    guard peer >= 0 else { throw Refused(reason: "cannot accept the test socket") }
+    defer { close(peer) }
+    _ = FileHandle.standardInput.readDataToEndOfFile()
+}
+
 func runSelfTest(_ arguments: [String]) -> Int32? {
     guard arguments.count == 3, arguments[1].hasPrefix("selftest-") else {
         return nil
@@ -680,6 +711,10 @@ func runSelfTest(_ arguments: [String]) -> Int32? {
                 throw Refused(reason: "no team and app")
             }
             _ = try checkServer(STDIN_FILENO, app: app, team: team, host: getppid())
+        case "selftest-listen":
+            // A signed test process that owns a real Unix listener. The Rust test
+            // copies this binary to each synthetic app path before signing it.
+            try runSelfTestListener(arguments[2])
         case "selftest-browser":
             // The browser check of a real process: signature and arguments.
             guard let target = pid_t(arguments[2]), target > 1 else {

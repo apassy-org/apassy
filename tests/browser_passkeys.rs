@@ -1061,9 +1061,6 @@ fn the_debug_host_sends_nothing_to_a_fake_app_without_the_fixture_hook() {
         listener.set_nonblocking(true).unwrap();
         while let Ok((mut stream, _)) = listener.accept() {
             stream.set_nonblocking(false).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
             let mut seen = Vec::new();
             let _ = stream.read_to_end(&mut seen);
             assert!(seen.is_empty(), "the fake app got {seen:?}");
@@ -1319,19 +1316,35 @@ fn the_swift_guard_refuses_a_wrong_parent_and_an_unsigned_self() {
     assert_eq!(run_guard(&copy, "socket-server", server), (1, Vec::new()));
 }
 
-/// A listener on `socket` in another process: `program`, a copy of nc, with `-lU`.
-/// It accepts one connection and keeps it while its input stays open.
-fn nc_listener(program: &Path, socket: &Path) -> std::process::Child {
-    let child = Command::new(program)
-        .arg("-lU")
+/// A listener on `socket` in another process. The system `nc` covers Apple-signed
+/// code; copied guard fixtures use their self-test listener so re-signing a platform
+/// binary cannot change whether the harness starts.
+fn socket_listener(program: &Path, socket: &Path, selftest: bool) -> std::process::Child {
+    let mut command = Command::new(program);
+    if selftest {
+        command.arg("selftest-listen");
+    } else {
+        command.arg("-lU");
+    }
+    let mut child = command
         .arg(socket)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !socket.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut error = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut error)
+                .unwrap();
+            panic!("listener {program:?} ended with {status}: {error}");
+        }
         assert!(Instant::now() < deadline, "nc did not listen on {socket:?}");
         thread::sleep(Duration::from_millis(20));
     }
@@ -1371,7 +1384,7 @@ fn the_guard_server_check_refuses_every_app_that_is_not_signed_apassy() {
         let macos = dir.path().join(name).join("Contents/MacOS");
         std::fs::create_dir_all(&macos).unwrap();
         let program = macos.join("apassy");
-        std::fs::copy("/usr/bin/nc", &program).unwrap();
+        std::fs::copy(guard, &program).unwrap();
         let signed = Command::new("/usr/bin/codesign")
             .args([
                 "--force",
@@ -1391,17 +1404,17 @@ fn the_guard_server_check_refuses_every_app_that_is_not_signed_apassy() {
     let in_app = fake("Apassy.app");
     let elsewhere = fake("Other.app");
     let team_app = |team: &str| format!("{team}:{}", app.display());
-    for (index, (program, team)) in [
-        (PathBuf::from("/usr/bin/nc"), caller::APASSY_TEAM),
-        (in_app.clone(), caller::APASSY_TEAM),
-        (in_app.clone(), "ABCDE12345"),
-        (elsewhere.clone(), caller::APASSY_TEAM),
+    for (index, (program, team, selftest)) in [
+        (PathBuf::from("/usr/bin/nc"), caller::APASSY_TEAM, false),
+        (in_app.clone(), caller::APASSY_TEAM, true),
+        (in_app.clone(), "ABCDE12345", true),
+        (elsewhere.clone(), caller::APASSY_TEAM, true),
     ]
     .into_iter()
     .enumerate()
     {
         let socket = dir.path().join(format!("s{index}.sock"));
-        let mut listener = nc_listener(&program, &socket);
+        let mut listener = socket_listener(&program, &socket, selftest);
         let stream = UnixStream::connect(&socket).unwrap();
         let (status, verdict) = server_verdict(guard, stream, &team_app(team));
         assert_eq!(status, 1, "{program:?} {team}: {verdict}");
@@ -1442,7 +1455,7 @@ fn the_guard_server_check_refuses_an_app_that_ended() {
     };
     let dir = TempDir::new("ended");
     let socket = dir.path().join("s.sock");
-    let mut listener = nc_listener(Path::new("/usr/bin/nc"), &socket);
+    let mut listener = socket_listener(Path::new("/usr/bin/nc"), &socket, false);
     let stream = UnixStream::connect(&socket).unwrap();
     // nc accepts the connection, then ends.
     thread::sleep(Duration::from_millis(200));
