@@ -596,8 +596,7 @@ fn a_denied_path_that_cannot_be_checked_in_the_hidden_home_does_not_stop_a_run()
         .cwd(&layout.project)
         .init_program(init_program())
         .build()
-        .err()
-        .expect("a loop in the read-only home stops the build");
+        .expect_err("a loop in the read-only home stops the build");
     assert!(
         matches!(err, linux::SandboxError::Unreachable { .. }),
         "{err:?}"
