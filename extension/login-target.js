@@ -466,7 +466,8 @@
       r.top < field.bottom + gap + panel.height && r.bottom > field.bottom + gap);
     const flip = (coversSubmit && above >= panel.height) || (below < panel.height && above > below);
     const height = Math.min(panel.height, flip ? above : below);
-    if (height < 80) return null;
+    // A short menu (one row) fits where it fits; a long one needs room for a few rows.
+    if (height < Math.min(80, panel.height)) return null;
     return { left, top: flip ? field.top - gap - height : field.bottom + gap, height, width };
   }
   // Typed password values, for the save offer. A value that Apassy itself filled in this

@@ -181,23 +181,66 @@ function renderState(reply) {
 // A sign-up form on the page: lead with the same "Use Strong Password" as the field
 // panel. Apassy makes the password, saves the login, then fills the form. Without an
 // account on the page, "New password" (which asks for one) stays the way to go.
+// Rows in the style of the field menu: an icon, a title, and a secondary line.
+const SVG_NS = "http://www.w3.org/2000/svg";
+// White on each of these keeps 4.5:1.
+const AVATARS = ["#5856d6", "#0066d6", "#1e7f38", "#b4235a", "#8e4ec6", "#9a5b00"];
+function keyIcon() {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 20 20");
+  for (const [tag, attrs] of [["circle", { cx: "7", cy: "10", r: "3.6" }], ["path", { d: "M10.6 10H17M14.5 10v2.6M16.6 10v1.8" }]]) {
+    const shape = document.createElementNS(SVG_NS, tag);
+    for (const [key, value] of Object.entries({ ...attrs, fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round" })) {
+      shape.setAttribute(key, value);
+    }
+    svg.append(shape);
+  }
+  return svg;
+}
+function avatar(name) {
+  const text = String(name || "?");
+  const node = element("span", "av", text.trim().slice(0, 1).toUpperCase() || "?");
+  node.style.background = AVATARS[[...text].reduce((sum, c) => sum + c.charCodeAt(0), 0) % AVATARS.length];
+  return node;
+}
+function rowButton({ icon, tone, title, sub, cls }) {
+  const button = element("button", ["row", sub ? "two" : "", cls || ""].filter(Boolean).join(" "));
+  button.type = "button";
+  button.setAttribute("aria-label", [title, sub].filter(Boolean).join(", "));
+  const ic = element("span", tone ? `ic ${tone}` : "ic");
+  ic.setAttribute("aria-hidden", "true");
+  ic.append(icon === "key" ? keyIcon() : avatar(title));
+  const tx = element("span", "tx");
+  tx.append(element("span", "t", title));
+  if (sub) tx.append(element("span", "s", sub));
+  const key = element("span", "k", "↵");
+  key.setAttribute("aria-hidden", "true");
+  button.append(ic, tx, key);
+  return button;
+}
+
+// A sign-up form on the page: lead with the same "Use Strong Password" row as the field
+// menu. Apassy makes the password, saves the login, then fills the form. Without an
+// account on the page, "New password" (which asks for one) stays the way to go.
 function renderSignup(message, isError) {
   const account = String(current.account || "").trim();
-  const nodes = [element("h2", "", "New account")];
-  if (message) nodes.push(note(message, isError));
-  let strong = null;
-  if (account) {
-    strong = element("button", "action", "Use Strong Password");
-    strong.type = "button";
-    strong.id = "strong";
-    strong.addEventListener("click", (event) => createStrong(event, account));
-    nodes.push(element("p", "hint account", `${account} · ${current.host || ""}`), strong);
-  } else if (!message) nodes.push(note("Enter your email on the page first."));
+  const nodes = message ? [note(message, isError)] : [];
+  const rows = element("div", "rows");
+  rows.setAttribute("role", "menu");
+  rows.setAttribute("aria-label", "New account");
+  const strong = rowButton({ icon: "key", tone: "accent", title: "Use Strong Password",
+    sub: account ? `Saves ${account}` : "Enter an email first" });
+  strong.id = "strong";
+  strong.setAttribute("role", "menuitem");
+  if (account) strong.addEventListener("click", (event) => createStrong(event, account));
+  else strong.disabled = true;
+  rows.append(strong);
+  nodes.push(rows);
   if (current.logins.length) nodes.push(loginRows());
   nodes.push(actions(!account));
   onEscape = null;
   show(...nodes);
-  (strong || main.querySelector("button"))?.focus();
+  (account ? strong : main.querySelector("button:not(:disabled)"))?.focus();
 }
 
 async function createStrong(event, account) {
@@ -226,25 +269,14 @@ async function createStrong(event, account) {
   document.getElementById("back").focus();
 }
 
-// The saved logins of the page, each with Fill and its details.
+// The saved logins of the page, as rows (avatar, username, title), each with its details.
 function loginRows() {
   const list = element("ul");
   list.id = "logins";
   list.setAttribute("aria-label", "Logins");
   for (const login of current.logins) {
-    const button = element("button", "login");
-    button.type = "button";
+    const button = rowButton({ icon: "avatar", title: login.username || login.title || "Login", sub: login.title || "Login", cls: "login" });
     button.dataset.item = String(login.item);
-    const identity = element("span", "identity");
-    identity.append(
-      element("span", "title", login.title || "Login"),
-      element("span", "username", login.username),
-    );
-    button.append(
-      element("span", "mark", (login.title || "L").slice(0, 1).toUpperCase()),
-      identity,
-      element("span", "fill-label", "Fill"),
-    );
     button.title = `${login.title || "Login"} · ${login.username}`;
     button.addEventListener("click", (event) => fill(login, event));
     const row = element("li");
@@ -294,7 +326,6 @@ function renderList(message, isError) {
     search,
     count,
     list,
-    element("p", "hint", "Choose an account, then approve in Apassy."),
     actions(),
   );
   const first = list.querySelector("button");

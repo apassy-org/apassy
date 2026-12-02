@@ -3,6 +3,8 @@ const LOGIN_SCRIPT = "apassy-login-suggestions";
 const LOGIN_RESULT_TTL = 5 * 60 * 1000;
 const LOGIN_ORIGINS = ["https://*/*", "http://localhost/*"];
 const loginOffers = new Map();
+// The login that Use Strong Password saved in a document, which "Fill Again" may fill.
+const createdLogins = new Map();
 const loginBusy = new Set();
 let loginFeatureGeneration = 0;
 let loginAccessWrites = Promise.resolve();
@@ -59,7 +61,7 @@ async function writeLoginScripts() {
   }
 }
 async function loginAccessChange(_url, on) {
-  loginFeatureGeneration++; loginOffers.clear();
+  loginFeatureGeneration++; loginOffers.clear(); createdLogins.clear();
   self.apassyClearSaveOffers?.();
   await chrome.storage.local.set({ loginSuggestionsEnabled: on });
   await reconcileLoginScripts();
@@ -67,7 +69,7 @@ async function loginAccessChange(_url, on) {
 }
 async function loginSiteChange(url, on) {
   if (!loginMatch(url)) return failure("unsupported_page");
-  loginFeatureGeneration++; loginOffers.clear();
+  loginFeatureGeneration++; loginOffers.clear(); createdLogins.clear();
   self.apassyClearSaveOffers?.();
   const prefs = await loginPreferences();
   const excluded = new Set(prefs.excluded);
@@ -244,7 +246,7 @@ async function handleLoginField(message, sender) {
   if (!(await loginAccess(sender.tab.url))) return failure("site_access", "Enable login suggestions for this site from the Apassy toolbar.");
   const active = await targetTab();
   if (!active || active.id !== sender.tab.id || originOf(active.url) !== sender.origin) return failure("page_changed");
-  if (!message || !["login_suggestions", "login_fill", "login_show", "login_create"].includes(message.type) ||
+  if (!message || !["login_suggestions", "login_fill", "login_show", "login_create", "login_remote"].includes(message.type) ||
       Object.keys(message).some((key) => !["type", "token", "username", "item", "trustedGesture"].includes(key))) return failure("bad_request");
   const target = { tabId: sender.tab.id, frameId: sender.frameId, documentId: sender.documentId,
     origin: sender.origin, url: sender.tab.url, token: message.token, inline: true, generation: loginFeatureGeneration,
@@ -255,10 +257,15 @@ async function handleLoginField(message, sender) {
     const answer = await ask({ cmd: "show" });
     return { ok: answer?.ok === true, code: answer?.code || "host_failed", message: messageOf(answer) };
   }
+  // Metadata only: whether this browser allows remote control, so Apassy asks each time.
+  if (message.type === "login_remote") {
+    const answer = await ask({ cmd: "bypass_status" });
+    return { ok: true, remote: Boolean(answer?.ok && answer.data?.type === "bypass" && answer.data.identity) };
+  }
   if (message.type === "login_suggestions") {
     if (typeof message.username !== "string" || bytes(message.username) > 1024) return failure("bad_request");
     const answer = await ask({ cmd: "suggestions", url: sender.tab.url, username: message.username });
-    if (!answer?.ok) { loginOffers.clear(); return failure(answer?.code || "host_failed", messageOf(answer)); }
+    if (!answer?.ok) { loginOffers.clear(); createdLogins.clear(); return failure(answer?.code || "host_failed", messageOf(answer)); }
     if (answer.data?.type !== "logins" || answer.data.origin !== sender.origin || !(await targetCall(target, "read"))?.ok) return failure("page_changed");
     const logins = (answer.data.logins || []).filter((l) => Number.isInteger(l.item) && typeof l.title === "string" && typeof l.username === "string")
       .map(({ item, title, username }) => ({ item, title, username }));
@@ -274,9 +281,18 @@ async function handleLoginField(message, sender) {
     }
     return { ok: true, logins, emptyReason };
   }
-  if (message.type === "login_create") return createFromField(message, target);
+  if (message.type === "login_create") {
+    const result = await createFromField(message, target);
+    // A login that Use Strong Password saved here may be filled again in this document
+    // ("Fill Again"), also with a new token after the page re-rendered its form.
+    if (Number.isInteger(result?.item)) createdLogins.set(`${target.tabId}:${target.documentId}`, { at: Date.now(), item: result.item });
+    return result;
+  }
   const offer = loginOffers.get(key);
-  if (!Number.isInteger(message.item) || !offer || Date.now() - offer.at > LOGIN_RESULT_TTL || !offer.items.includes(message.item)) return failure("bad_request");
+  const created = createdLogins.get(`${target.tabId}:${target.documentId}`);
+  const offered = Number.isInteger(message.item) && ((offer && Date.now() - offer.at <= LOGIN_RESULT_TTL && offer.items.includes(message.item)) ||
+    (created && Date.now() - created.at <= LOGIN_RESULT_TTL && created.item === message.item));
+  if (!offered) return failure("bad_request");
   loginOffers.delete(key);
   return withBadge(() => fill(target.tabId, target.url, message.item, target, message.trustedGesture === true));
 }
@@ -312,7 +328,7 @@ async function createStrong(target, trustedGesture, shown) {
 
 chrome.permissions.onAdded.addListener(() => { reconcileLoginScripts().catch(() => {}); });
 chrome.permissions.onRemoved.addListener(() => {
-  loginFeatureGeneration++; loginOffers.clear();
+  loginFeatureGeneration++; loginOffers.clear(); createdLogins.clear();
   self.apassyClearSaveOffers?.();
   // No host grant is needed to stop content scripts already injected in a tab.
   chrome.tabs.query({}).then(async (tabs) => {

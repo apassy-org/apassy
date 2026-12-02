@@ -1,6 +1,6 @@
 import { test, expect, LOGINS, NEW_PASSWORD, PASSWORD, USERNAME } from "../support/fixtures.mjs";
 import { goto } from "../support/helium.mjs";
-import { shadowButton, shadowNodes } from "../cdp/closed-shadow.mjs";
+import { shadowNodes } from "../cdp/closed-shadow.mjs";
 // A temporary extension copy grants localhost, as the existing passkey fixture
 // does. The production manifest and all real browser profiles remain untouched.
 test.use({ loginSiteAccess: true });
@@ -40,7 +40,8 @@ test("menu aligns to the field, flips over Submit and follows scroll/resize", as
     const field = await page.locator("#password").boundingBox();
     const menu = await page.locator(selector).boundingBox();
     expect(menu.x).toBeCloseTo(field.x, 0);
-    expect(menu.width).toBeGreaterThanOrEqual(field.width);
+    // An autofill-style menu: as wide as the field, at most 248 px.
+    expect(menu.width).toBeLessThanOrEqual(248);
     expect(menu.y + menu.height).toBeLessThanOrEqual(field.y);
   }).toPass({ timeout: 5000 });
   await checkGeometry();
@@ -143,10 +144,11 @@ test("unlock alone never fills; the field still needs an explicit account choice
   await page.waitForTimeout(200);
   expect(h.requests("fill")).toEqual([]);
   await expect(page.locator("#password")).toHaveValue("");
-  // Recovery menu: Open Apassy, Show all accounts, Dismiss.
-  await page.locator("#username").press("Alt+ArrowDown");
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("Enter");
+  // The recovery menu offers Open Apassy only. After unlocking, the owner closes it and
+  // opens the menu again from the field.
+  await page.locator("#username").press("Escape");
+  await expect(page.locator(selector)).toHaveCount(0);
+  await page.locator("#username").press("ArrowDown");
   await choose(page);
   await expect(page.locator("#password")).toHaveValue(PASSWORD);
 });
@@ -257,9 +259,8 @@ test("popup after the field lost focus: a page with two forms still leads with U
   await page.evaluate(() => document.activeElement.blur());
   expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
   const popup = await h.openPopupPage();
-  await expect(popup.locator("main h2")).toHaveText("New account");
-  await expect(popup.locator("main .account")).toHaveText(/^new@example\.com · /);
-  await expect(popup.locator("#strong")).toHaveText("Use Strong Password");
+  await expect(popup.locator("#strong")).toContainText("Use Strong Password");
+  await expect(popup.locator("#strong")).toContainText("Saves new@example.com");
   await expect(popup.locator("#new-open")).toHaveCount(0);
   await popup.locator("#strong").click();
   await expect(popup.locator("main h2")).toHaveText("Saved in Apassy");
@@ -278,7 +279,7 @@ test("inline press: a mouse press on a steady, uncovered panel reuses the owner 
   await page.focus("#password");
   await expect(page.locator(selector)).toHaveAttribute("data-state", "signup");
   await page.waitForTimeout(STEADY_WAIT);
-  await shadowButton(cdp, "data-apassy-login-suggestions", "Use Strong Password");
+  await pressRow(cdp, "Use Strong Password");
   await expect(page.locator(selector)).toHaveAttribute("data-state", "success");
   expect(h.requests("create")).toEqual([createRequest(page, "owner@example.com", REUSE)]);
 });
@@ -291,7 +292,7 @@ test("inline press: Use Strong Password under a page cover asks the owner again"
   await page.waitForTimeout(STEADY_WAIT);
   await coverPage(page);
   await page.waitForTimeout(400);
-  await shadowButton(cdp, "data-apassy-login-suggestions", "Use Strong Password");
+  await pressRow(cdp, "Use Strong Password");
   await expect.poll(() => h.requests("create").length).toBe(1);
   expect(h.requests("create")).toEqual([createRequest(page, "owner@example.com")]);
 });
@@ -315,7 +316,7 @@ for (const covered of [false, true]) {
     await expect(page.locator(selector)).toHaveAttribute("data-state", "list");
     await page.waitForTimeout(STEADY_WAIT);
     if (covered) { await coverPage(page); await page.waitForTimeout(400); }
-    await pressRow(cdp, LOGINS[0].title);
+    await pressRow(cdp, LOGINS[0].username);
     await expect.poll(() => h.requests("fill").length).toBe(1);
     expect(Object.hasOwn(h.requests("fill")[0], "trusted_gesture")).toBe(!covered);
     if (!covered) expect(h.requests("fill")[0].trusted_gesture).toBe(true);
@@ -338,15 +339,16 @@ test("page CSS on the panel's host and on html and body cannot make the panel un
   expect(host.fontSize).toBe("13px");
   expect(host.letterSpacing).toBe("normal");
   expect(host.color).not.toBe("rgba(0, 0, 0, 0)");
-  // Inside the closed shadow root, through CDP: the section and the primary button.
+  // Inside the closed shadow root, through CDP: the menu and the Use Strong Password row.
   const cdp = await h.context.newCDPSession(page);
   const nodes = await shadowNodes(cdp, "data-apassy-login-suggestions");
   await cdp.send("CSS.enable");
   const computed = async (node) => Object.fromEntries((await cdp.send("CSS.getComputedStyleForNode", { nodeId: node.nodeId }))
     .computedStyle.map((p) => [p.name, p.value]));
-  const section = await computed(nodes.find((n) => n.nodeName === "SECTION"));
-  const button = await computed(nodes.find((n) => n.nodeName === "BUTTON" && n.children?.some((c) => c.nodeValue === "Use Strong Password")));
-  for (const [name, style, size, color] of [["section", section, "13px", null], ["button", button, "13px", "rgb(255, 255, 255)"]]) {
+  const texts = (n) => [n.nodeType === 3 ? n.nodeValue : "", ...(n.children || []).flatMap(texts)];
+  const menu = await computed(nodes.find((n) => n.nodeName === "DIV" && (n.attributes || []).join(" ").includes("class menu")));
+  const button = await computed(nodes.find((n) => n.nodeName === "BUTTON" && texts(n).includes("Use Strong Password")));
+  for (const [name, style, size, color] of [["menu", menu, "13px", null], ["row", button, "13px", "rgb(29, 29, 31)"]]) {
     expect(style["font-size"], name).toBe(size);
     expect(style["letter-spacing"], name).toBe("normal");
     expect(style["text-indent"], name).toBe("0px");

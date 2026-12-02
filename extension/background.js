@@ -380,12 +380,12 @@ async function state() {
   }
   const vault = status.data && status.data.vault;
   if (vault === "locked") {
-    loginOffers.clear();
+    loginOffers.clear(); createdLogins.clear();
     if (tab && chrome.storage?.session) await chrome.storage.session.remove(`login-result-${tab.id}`);
     return reply({ state: "vault_locked", recent: null });
   }
   if (vault !== "unlocked") {
-    loginOffers.clear();
+    loginOffers.clear(); createdLogins.clear();
     if (tab && chrome.storage?.session) await chrome.storage.session.remove(`login-result-${tab.id}`);
     return reply({ state: "none_open", recent: null });
   }

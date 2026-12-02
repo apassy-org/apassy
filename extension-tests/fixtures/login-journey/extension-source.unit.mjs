@@ -11,7 +11,9 @@ test("all extension sources pass the forbidden API and remote request scan", () 
     return entry.isDirectory() ? walk(full) : [full];
   });
   for (const file of walk(EXTENSION_DIR).filter(file => /\.(js|html)$/.test(file))) {
-    const source = fs.readFileSync(file, "utf8").replace(/https?:\/\/(?:\*|localhost|\$\{host\})\/\*/g, "");
+    // Match patterns and the SVG namespace name are not requests.
+    const source = fs.readFileSync(file, "utf8").replace(/https?:\/\/(?:\*|localhost|\$\{host\})\/\*/g, "")
+      .replaceAll('"http://www.w3.org/2000/svg"', "");
     assert.doesNotMatch(source, /console\.|eval\(|new Function|clipboard|fetch\(|XMLHttpRequest|https?:\/\/(?!127\.0\.0\.1)/, file);
   }
 });

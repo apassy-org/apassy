@@ -55,6 +55,7 @@ const FIELDS = {
   agent_wait: { instance: true },
   status: {},
   show: {},
+  bypass_status: {},
   logins: { url: true },
   suggestions: { url: true, username: false },
   update: { url: true, item: true, username: true, password: true, trusted_gesture: false },
@@ -174,6 +175,9 @@ async function answer(request) {
       };
     case "show":
       return { ok: true, code: "ok", message: "Apassy is in front.", data: { type: "none" } };
+    // `remote`: this browser allows remote control, so Apassy asks each time.
+    case "bypass_status":
+      return { ok: true, code: "ok", message: "", data: { type: "bypass", identity: s.remote ? { browser: "Helium" } : null, remaining: null } };
     case "suggestions":
     case "logins": {
       if (vault === "locked") return error("vault_locked");

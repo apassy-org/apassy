@@ -225,47 +225,80 @@ function panel(p) {
 const ok = (logins = [], emptyReason = null) => ({ ok: true, logins, emptyReason });
 const LOGIN = { item: 7, title: "Example", username: "saved@example.com" };
 
-test("panel: a sign-up leads with Use Strong Password, also when the site has saved logins", () => {
+// A menu model as the owner reads it: each row's visible texts, and "—" for a separator.
+const read = (model) => [...model.rows].map((row) => (row.sep ? "—" : [row.title, row.sub].filter(Boolean).join(" / ")));
+const words = (model) => read(model).filter((r) => r !== "—").join(" ").split(/\s+/).filter((w) => /[\w@]/.test(w)).length;
+
+test("menu: a sign-up leads with Use Strong Password, then Other Accounts…", () => {
   const p = backblaze();
-  const { view, TEXT } = panel(p);
+  const { view } = panel(p);
   const capture = p.context.apassyLoginTarget.capture(p.password);
   for (const reply of [ok(), ok([], "username"), ok([LOGIN])]) {
-    const next = view(capture.signup, reply);
+    const next = view(capture.signup, reply, { account: capture.username, page: "site.example" });
     assert.equal(next.state, "signup");
-    assert.equal(next.message, "New account");
-    assert.deepEqual([...next.logins], [...reply.logins]);
+    assert.deepEqual(read(next), ["Use Strong Password / Saves owner@example.com", "—", "Other Accounts…"]);
+    assert.deepEqual([next.rows[0].action, next.rows[0].sel, next.rows[2].action], ["strong", true, "accounts"]);
   }
-  assert.equal(TEXT.strong, "Use Strong Password");
+  // Without an account on the page the row says so and does nothing.
+  const none = view(true, ok(), { account: "" });
+  assert.deepEqual([read(none)[0], none.rows[0].action], ["Use Strong Password / Enter an email first", null]);
 });
 
-test("panel: sign-in and change-password forms keep the list and the empty states", () => {
+test("menu: sign-in and change-password forms list the saved accounts; nothing saved means no menu", () => {
   for (const p of [signIn(), changePassword()]) {
     const { view } = panel(p);
-    const field = p.password || p.fresh;
-    const capture = p.context.apassyLoginTarget.capture(field);
-    assert.equal(view(capture.signup, ok([LOGIN])).state, "list");
-    assert.equal(view(capture.signup, ok([], "username")).state, "filtered");
-    assert.equal(view(capture.signup, ok()).state, "empty");
+    const capture = p.context.apassyLoginTarget.capture(p.password || p.fresh);
+    const list = view(capture.signup, ok([LOGIN, { item: 8, title: "Work", username: "work@example.com" }]), { page: "site.example" });
+    assert.equal(list.state, "list");
+    assert.deepEqual(read(list), ["saved@example.com / site.example", "work@example.com / site.example", "—", "Other Accounts…"]);
+    assert.deepEqual([...list.rows].map((r) => Boolean(r.sel)), [true, false, false, false]);
+    assert.deepEqual(read(view(capture.signup, ok([], "username"))), ["Other Accounts…"]);
+    const empty = view(capture.signup, ok());
+    assert.deepEqual([empty.state, empty.rows.length], ["empty", 0]);
   }
 });
 
-test("panel: a failure is the same on every form", () => {
-  const { view } = panel(backblaze());
-  const locked = view(true, { ok: false, code: "vault_locked", message: "x" });
-  assert.equal(locked.state, "failure");
-  assert.equal(locked.message, "Your vault is locked");
-  assert.equal(locked.logins.length, 0);
-  assert.equal(locked.recovery, true);
-  assert.equal(view(false, { ok: false, code: "host_failed", message: "Apassy did not answer." }).recovery, false);
+test("menu: every state, with its exact rows", () => {
+  const { view, waiting, outcome, TEXT } = panel(backblaze());
+  const states = {
+    waiting: [waiting(), ["Confirm in Apassy… / Nothing filled yet"]],
+    "waiting, remote control": [waiting(true), ["Confirm in Apassy… / Asks each time: this browser allows remote control"]],
+    saved: [outcome("create", { ok: true }), ["Saved in Apassy"]],
+    filled: [outcome("fill", { ok: true }), ["Filled"]],
+    "not saved": [outcome("create", { ok: false, code: "cancelled" }), ["Not saved / Declined in Apassy", "—", "Try Again"]],
+    "partly filled": [outcome("create", { ok: false, code: "partial", item: 13 }), ["Confirmation not filled / Saved in Apassy", "—", "Fill Again"]],
+    "rules changed": [outcome("create", { ok: false, code: "rules_changed", item: 13 }), ["Not filled / Field rules changed", "—", "Fill Again"]],
+    "saved, account changed": [outcome("create", { ok: false, code: "account_changed", item: 13 }), ["Not filled / Account changed", "—", "Other Accounts…"]],
+    "already saved": [outcome("create", { ok: false, code: "exists" }), ["Not saved / Already in Apassy", "—", "Other Accounts…"]],
+    "answer lost": [outcome("create", { ok: false, code: "timeout" }), ["Not confirmed / Check Apassy", "—", "Open Apassy"]],
+    "fill declined": [outcome("fill", { ok: false, code: "cancelled" }, 7), ["Not filled / Declined in Apassy", "—", "Try Again"]],
+    "fill partly": [outcome("fill", { ok: false, code: "partial" }, 7), ["Confirmation not filled / Saved in Apassy", "—", "Fill Again"]],
+    locked: [view(false, { ok: false, code: "vault_locked" }), ["Apassy is locked", "—", "Open Apassy"]],
+    "not running": [view(true, { ok: false, code: "not_running" }), ["Apassy is not running", "—", "Open Apassy"]],
+    "no answer": [view(false, { ok: false, code: "host_failed" }), ["Apassy did not answer", "—", "Try Again"]],
+    "accounts, none": [view(false, ok(), { accounts: true }), ["No logins for this site", "—", "Open Apassy"]],
+  };
+  for (const [name, [model, rows]] of Object.entries(states)) assert.deepEqual(read(model), rows, name);
+  // The way out is the highlighted, accent row; status rows are not actions.
+  const notSaved = states["not saved"][0].rows;
+  assert.deepEqual([notSaved[0].action, notSaved[2].action, notSaved[2].act, notSaved[2].sel], [undefined, "retry", true, true]);
+  assert.equal(states["partly filled"][0].rows[2].item, 13);
+  assert.equal(states["fill partly"][0].rows[2].item, 7);
+  assert.deepEqual([states.locked[0].state, states["no answer"][0].state], ["recovery", "failure"]);
+  assert.doesNotMatch(Object.values(TEXT).join(" "), /Already saved|missing Website|Dismiss|Show all accounts/);
 });
 
-const words = (...texts) => texts.join(" ").split(/\s+/).filter((word) => /\w/.test(word)).length;
-test("panel: the empty state is short and has no Website explanation", () => {
-  const p = backblaze();
-  const { TEXT } = panel(p);
-  // Title, one hint, and the Open Apassy button.
-  assert.ok(words(TEXT.empty, TEXT.emptyHint, "Open Apassy") <= 14, words(TEXT.empty, TEXT.emptyHint, "Open Apassy"));
-  assert.doesNotMatch(Object.values(TEXT).join(" "), /Already saved|missing Website/);
-  // Sign-up: title, the account line (an email and the site), the button.
-  assert.ok(words(TEXT.signup, "owner@example.com · site.example", TEXT.strong) <= 8);
+test("menu: few words in each state", () => {
+  const { view, waiting, outcome } = panel(backblaze());
+  const counts = {
+    signup: [view(true, ok(), { account: "owner@example.com" }), 7],
+    waiting: [waiting(), 6],
+    saved: [outcome("create", { ok: true }), 3],
+    "not saved": [outcome("create", { ok: false, code: "cancelled" }), 7],
+    "partly filled": [outcome("create", { ok: false, code: "partial", item: 13 }), 8],
+    "sign-in, 2 accounts": [view(false, ok([LOGIN, { item: 8, title: "Work", username: "work@example.com" }]), { page: "example.com" }), 6],
+    "sign-in, nothing saved": [view(false, ok()), 0],
+    locked: [view(false, { ok: false, code: "vault_locked" }), 5],
+  };
+  for (const [name, [model, count]] of Object.entries(counts)) assert.equal(words(model), count, name);
 });

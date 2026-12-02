@@ -183,3 +183,33 @@ test("a saved login fill with a confirmation left empty is reported, never as fu
     assert.deepEqual([reply.ok, reply.code], [false, code]);
   }
 });
+
+test("login_remote says whether this browser allows remote control (metadata only)", async () => {
+  for (const [identity, remote] of [[{ browser: "Helium" }, true], [null, false]]) {
+    const { bg } = setup();
+    bg.setHost((request, { port }) => port.postMessage(ok({ type: "bypass", identity, remaining: null })));
+    const sender = senderFor(ORIGIN, { url: URL, tab: { id: 5, url: URL } });
+    const reply = await bg.context.apassyLoginTest.handleLoginField({ type: "login_remote", token: TOKEN }, sender);
+    assert.deepEqual([reply.ok, reply.remote], [true, remote]);
+    assert.deepEqual(bg.natives.map((n) => n.sent[0].cmd), ["bypass_status"]);
+  }
+});
+
+test("Fill Again: the login that Use Strong Password saved can be filled in the same document, not in another", async () => {
+  const { bg, create, fills } = setup({ filled: { ok: true, username: false, password: true, passwords: 1, fields: 2 } });
+  bg.setHost((request, { port }) => port.postMessage(request.cmd === "status" ? ok({ type: "status", version: "0.5.22" })
+    : request.cmd === "create" ? ok({ type: "fill", item: 13, origin: ORIGIN, username: request.username, password: MADE })
+      : ok({ type: "fill", item: 13, origin: ORIGIN, username: "new@example.com", password: MADE })));
+  assert.equal((await create()).code, "partial");
+  const sender = (documentId) => senderFor(ORIGIN, { url: URL, tab: { id: 5, url: URL }, documentId });
+  const NEW_TOKEN = "33333333-3333-4333-8333-333333333333";
+  const other = await bg.context.apassyLoginTest.handleLoginField({ type: "login_fill", token: NEW_TOKEN, item: 13, trustedGesture: false }, sender("DOC-2"));
+  assert.equal(other.code, "bad_request");
+  const again = await bg.context.apassyLoginTest.handleLoginField({ type: "login_fill", token: NEW_TOKEN, item: 13, trustedGesture: false }, sender("DOC-1"));
+  assert.equal(again.code, "partial"); // the same page still misses the confirmation: reported, not a success
+  assert.deepEqual(bg.natives.map((n) => n.sent[0].cmd), ["status", "create", "fill"]);
+  assert.equal(fills().length, 2);
+  // Another item is never filled through it.
+  const wrong = await bg.context.apassyLoginTest.handleLoginField({ type: "login_fill", token: NEW_TOKEN, item: 14, trustedGesture: false }, sender("DOC-1"));
+  assert.equal(wrong.code, "bad_request");
+});

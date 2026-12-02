@@ -56,7 +56,7 @@ const surface = (sheet) => declaration(/(?:^|\})section\{([^}]*)\}/.exec(sheet)[
 const panelCss = () => /const css = `([^`]*)`/.exec(extensionSource("login-suggestions.js"))[1];
 const bannerCss = () => /el\("style", `([^`]*)`\)/.exec(extensionSource("login-save.js"))[1];
 
-for (const [name, css] of [["field panel", panelCss], ["save banner", bannerCss]]) {
+for (const [name, css] of [["save banner", bannerCss]]) {
   for (const theme of ["light", "dark"]) {
     for (const hover of [false, true]) {
       test(`${name}: primary text on its fill, ${theme}${hover ? ", hover" : ""}`, () => {
@@ -71,7 +71,7 @@ for (const [name, css] of [["field panel", panelCss], ["save banner", bannerCss]
   }
 }
 
-for (const [name, css] of [["field panel", panelCss], ["save banner", bannerCss]]) {
+for (const [name, css] of [["save banner", bannerCss]]) {
   test(`${name}: hovering a disabled primary keeps its fill`, () => {
     for (const theme of ["light", "dark"]) {
       const fill = (state) => pick(computed(css(), "background", { classes: ["primary"], ...state }), theme);
@@ -133,18 +133,77 @@ test("the contrast check itself: the old dark hover pair fails, white on the fil
   assert.ok(contrast("#0052ad", "#ffffff") >= 4.5);
 });
 
-test("field panel: the page cannot restyle the host or the text of the section and its buttons", () => {
+// The field menu: the tokens of the approved design (light / dark), and AA for every
+// text on its fill, the highlighted row included; 3:1 for the focus ring and icons.
+function menuTokens() {
+  const block = /\.menu,\.launcher\{([^}]*)\}/.exec(panelCss())[1];
+  return Object.fromEntries([...block.matchAll(/--([\w-]+):light-dark\(([^,()]+(?:\([^)]*\))?),([^,()]+(?:\([^)]*\))?)\)/g)]
+    .map(([, name, light, dark]) => [name, { light: light.trim(), dark: dark.trim() }]));
+}
+test("field menu: the tokens are the approved ones", () => {
+  const tokens = menuTokens();
+  const want = { surface: ["#ffffff", "#2b2b2e"], label: ["#1d1d1f", "#f5f5f7"], secondary: ["#6e6e73", "#a1a1a6"],
+    accent: ["#0066d6", "#4f9dff"], hover: ["#eaf2fd", "#33425c"], sep: ["rgba(0,0,0,.09)", "rgba(255,255,255,.1)"],
+    ok: ["#1e7f38", "#4cd471"], err: ["#c0261c", "#ff7066"], warn: ["#9a5b00", "#ffb340"] };
+  for (const [name, [light, dark]] of Object.entries(want)) assert.deepEqual(tokens[name], { light, dark }, name);
+});
+test("field menu: text, highlighted rows, the focus ring and the icons keep their contrast in both themes", () => {
+  const tokens = menuTokens();
+  for (const theme of ["light", "dark"]) {
+    const t = (name) => tokens[name][theme];
+    const pairs = [
+      ["label on the menu", t("label"), t("surface"), 4.5],
+      ["label on a highlighted row", t("label"), t("hover"), 4.5],
+      ["secondary on the menu", t("secondary"), t("surface"), 4.5],
+      ["secondary on a highlighted row", t("secondary-sel"), t("hover"), 4.5],
+      ["accent row on the menu", t("accent"), t("surface"), 4.5],
+      ["accent row highlighted", t("accent-sel"), t("hover"), 4.5],
+      ["focus ring on a highlighted row", t("accent"), t("hover"), 3],
+      ["focus ring on the menu", t("accent"), t("surface"), 3],
+      ["ok icon", t("ok"), t("surface"), 3],
+      ["error icon", t("err"), t("surface"), 3],
+      ["warning icon", t("warn"), t("surface"), 3],
+    ];
+    for (const [what, fg, bg, min] of pairs) {
+      assert.ok(contrast(fg, bg) >= min, `${theme}: ${what}: ${fg} on ${bg}: ${contrast(fg, bg).toFixed(2)}:1`);
+    }
+  }
+  // Highlighted rows really use the stronger tones, and the focus ring is the accent.
+  const sheet = panelCss();
+  assert.match(sheet, /\.row\.sel \.s,[^{]*\{color:var\(--secondary-sel\)!important\}/);
+  assert.match(sheet, /\.row\.sel\.act \.t,[^{]*\{color:var\(--accent-sel\)!important\}/);
+  assert.match(sheet, /\.row\.sel,button\.row:hover\{background:var\(--hover\)!important\}/);
+  assert.match(sheet, /button\.row:focus-visible\{outline:2px solid var\(--accent\)!important;outline-offset:-2px!important\}/);
+  // Letter avatars: white on each colour.
+  const avatars = JSON.parse(/const AVATARS = (\[[^\]]*\]);/.exec(extensionSource("login-suggestions.js"))[1]);
+  for (const color of avatars) assert.ok(contrast("#ffffff", color) >= 4.5, color);
+});
+test("field menu: the page cannot restyle the host, the menu or the text of its rows", () => {
   const sheet = panelCss();
   const host = /:host\{([^}]*)\}/.exec(sheet)[1];
   assert.match(host, /^all:initial!important;/, "the host resets every property, beating the page's important rules");
   for (const property of ["position", "font", "color"]) assert.match(host, new RegExp(`(^|;)${property}:[^;]*!important`), property);
   const block = (selector) => new RegExp(`(?:^|\\})${selector.replace(/[.*,()]/g, "\\$&")}\\{([^}]*)\\}`).exec(sheet)?.[1] || "";
-  const hardened = block("section,section *,.launcher");
+  const hardened = block(".menu,.menu *,.launcher");
   for (const property of ["opacity:1", "filter:none", "letter-spacing:normal", "text-indent:0", "-webkit-text-fill-color:currentcolor"]) {
     assert.ok(hardened.includes(`${property}!important`), property);
   }
-  assert.match(block("section"), /font:13px[^;]*!important/);
-  assert.match(block("section"), /color:[^;]*!important/);
-  const button = block("button");
-  for (const property of ["font-family", "font-size:13px", "color"]) assert.match(button, new RegExp(`(^|;)${property}[^;]*!important`), property);
+  assert.match(block(".menu"), /font:13px[^;]*!important/);
+  assert.match(block(".menu"), /color:var\(--label\)!important/);
+  assert.match(block(".menu"), /background:var\(--surface\)!important/);
+  const row = block(".row");
+  for (const property of ["font-family", "font-size:13px", "color"]) assert.match(row, new RegExp(`(^|;)${property}[^;]*!important`), property);
+});
+
+test("popup rows: secondary text, highlighted rows and the focus ring keep their contrast", () => {
+  const css = extensionSource("popup.css");
+  const vars = (block) => Object.fromEntries([...block.matchAll(/(--[\w-]+)\s*:\s*(#[0-9a-f]{3,6})/gi)].map((m) => [m[1], m[2]]));
+  const light = vars(/:root\s*\{([^}]*)\}/.exec(css)[1]);
+  const dark = { ...light, ...vars(/prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{([^}]*)\}/.exec(css)[1]) };
+  for (const theme of [light, dark]) {
+    for (const [fg, bg, min] of [["--text", "--row-hover", 4.5], ["--row-secondary", "--surface", 4.5], ["--row-secondary-sel", "--row-hover", 4.5],
+      ["--row-accent", "--row-hover", 3], ["--row-accent", "--surface", 3]]) {
+      assert.ok(contrast(theme[fg], theme[bg]) >= min, `${fg} on ${bg}: ${theme[fg]} on ${theme[bg]}`);
+    }
+  }
 });
