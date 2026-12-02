@@ -278,7 +278,9 @@ impl Vault {
     /// The removed trusted devices whose device in the relay team `team_id` no relay
     /// confirmed revoked yet, by removal time and UUID. A number that a live trusted
     /// device holds in that team, or a removed row with the relay key of a live device,
-    /// is never a pending revocation: revoking it would revoke the live device.
+    /// is never a pending revocation: revoking it would revoke the live device. A removed
+    /// row that cannot be read is left out, and the others stay
+    /// ([`Vault::unreadable_removed_devices`]).
     pub fn pending_relay_revocations(
         &self,
         team_id: &str,
@@ -290,7 +292,7 @@ impl Vault {
             .filter_map(|device| device.relay_devices.get(team_id).copied())
             .collect();
         let live_keys: BTreeSet<&[u8]> = live.iter().map(|d| d.sign_key.as_slice()).collect();
-        let removed = super::trusted_device::removed_devices(conn)?;
+        let (removed, _) = super::trusted_device::removed_devices(conn)?;
         Ok(removed
             .into_iter()
             .filter_map(|device| {
@@ -316,9 +318,17 @@ impl Vault {
     /// holds it. `None`: no removed device `uuid`, or no number of that team left.
     pub fn removed_relay_number(&self, uuid: &str, team_id: &str) -> VaultResult<Option<u64>> {
         Ok(super::trusted_device::removed_devices(self.conn_ref()?)?
+            .0
             .into_iter()
             .find(|device| device.uuid == uuid)
             .and_then(|device| device.relay_devices.get(team_id).copied()))
+    }
+
+    /// How many removed trusted devices cannot be read (a value or a kind of a bad
+    /// shape). They are left out of [`Vault::pending_relay_revocations`]: their relay
+    /// revocation is skipped, and the others still go.
+    pub fn unreadable_removed_devices(&self) -> VaultResult<usize> {
+        Ok(super::trusted_device::removed_devices(self.conn_ref()?)?.1)
     }
 
     /// The relay of the team `team_id` confirmed that the device `relay_device_id` of the
@@ -602,6 +612,44 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("old-2", 8)]
         );
+    }
+
+    /// A removed row that cannot be read is skipped and counted: it never hides the
+    /// pending revocations of the other removed devices.
+    #[test]
+    fn an_unreadable_removed_row_never_hides_the_other_revocations() {
+        const TEAM: &str = "t_7k2m5q4x3c";
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut vault = unlocked(&dir);
+        for (uuid, fill, id) in [("old-1", 5, 7), ("old-2", 6, 8), ("old-3", 7, 9)] {
+            vault
+                .register_trusted_device(
+                    uuid,
+                    "Device",
+                    TrustedDeviceKind::Iphone,
+                    &p256(fill),
+                    None,
+                )
+                .unwrap();
+            vault.set_trusted_device_relay_id(uuid, TEAM, id).unwrap();
+            assert!(vault.remove_trusted_device_and_rotate(uuid).unwrap());
+        }
+        assert_eq!(vault.unreadable_removed_devices().unwrap(), 0);
+        vault.damage_trusted_device_for_test("old-2");
+        assert_eq!(
+            vault
+                .pending_relay_revocations(TEAM)
+                .unwrap()
+                .iter()
+                .map(|p| (p.uuid.as_str(), p.relay_device_id))
+                .collect::<Vec<_>>(),
+            [("old-1", 7), ("old-3", 9)]
+        );
+        assert_eq!(vault.unreadable_removed_devices().unwrap(), 1);
+        assert_eq!(vault.removed_relay_number("old-3", TEAM).unwrap(), Some(9));
+        assert_eq!(vault.removed_relay_number("old-2", TEAM).unwrap(), None);
+        assert!(vault.confirm_relay_revocation("old-3", TEAM, 9).unwrap());
+        assert_eq!(vault.pending_relay_revocations(TEAM).unwrap().len(), 1);
     }
 
     #[test]

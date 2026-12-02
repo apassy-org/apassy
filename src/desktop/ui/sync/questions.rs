@@ -252,6 +252,8 @@ struct RevokeRead {
     epoch: [u8; 32],
     at: Instant,
     pending: Vec<PendingRelayRevocation>,
+    /// How many removed devices cannot be read: their revocation is skipped.
+    unreadable: usize,
 }
 
 /// Why a revocation was not sent or not confirmed, in the words of the end of a revoke.
@@ -359,6 +361,17 @@ impl RemoveRefused {
 
 /// The lead of a revoke of several devices that removed some but stopped at a refusal.
 const REVOKE_PARTLY: &str = "Some devices were removed, but not all.";
+
+/// The notice of Settings > Devices for `count` removed devices that cannot be read.
+fn unreadable_note(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("A removed device cannot be read. Its relay revocation is skipped.".to_owned()),
+        count => Some(format!(
+            "{count} removed devices cannot be read. Their relay revocations are skipped."
+        )),
+    }
+}
 
 fn revoke_key(pending: &PendingRelayRevocation) -> RevokeKey {
     (
@@ -726,6 +739,8 @@ pub(crate) struct QuestionsUi {
     revoke_epoch: Option<[u8; 32]>,
     /// The pending relay revocations as the vault said last.
     revoke_read: Option<RevokeRead>,
+    /// The count of removed devices that could not be read, as the log said last.
+    unreadable_logged: usize,
     /// Test only: how many writes of a relay confirmation to the vault fail next.
     #[cfg(test)]
     revoke_save_fails_for_test: u32,
@@ -2316,6 +2331,36 @@ impl DesktopApp {
             .flatten()
     }
 
+    /// How many removed devices of the open vault cannot be read: their relay revocation
+    /// is skipped, and the others still go
+    /// ([`crate::vault::Vault::unreadable_removed_devices`]). 0 when the vault is locked
+    /// or the questions are off.
+    fn questions_read_unreadable(&self) -> usize {
+        self.owner_ui
+            .session
+            .with_vault(|vault| {
+                if vault.is_locked() || !matches!(questions_membership(vault), Ok(Some(_))) {
+                    return 0;
+                }
+                vault.unreadable_removed_devices().unwrap_or(0)
+            })
+            .unwrap_or(0)
+    }
+
+    /// The words of Settings > Devices when removed devices cannot be read, from the copy
+    /// of the last poll (a frame of a new session, before its first poll, reads the vault).
+    pub(crate) fn questions_unreadable_note(&self) -> Option<String> {
+        let questions = &self.sync.relay.questions;
+        let epoch = self.owner_ui.session.epoch();
+        let current = self.vault_list.current.as_deref();
+        let count = questions
+            .revoke_read
+            .as_ref()
+            .filter(|read| Some(read.vault.as_str()) == current && Some(read.epoch) == epoch)
+            .map_or_else(|| self.questions_read_unreadable(), |read| read.unreadable);
+        unreadable_note(count)
+    }
+
     /// The removed devices of the open vault whose relay revocation no relay confirmed
     /// yet, each with whether a try of it failed in this vault session, for the rows of
     /// Settings > Devices. The frames read the copy of the last poll; only a frame of a
@@ -2375,10 +2420,24 @@ impl DesktopApp {
                     .questions_pending_revocations()
                     .map(|(_, _, pending)| pending)
                     .unwrap_or_default(),
+                unreadable: self.questions_read_unreadable(),
             }),
             _ => None,
         };
-        self.sync.relay.questions.revoke_read = read;
+        let questions = &mut self.sync.relay.questions;
+        if let Some(read) = &read
+            && read.unreadable != questions.unreadable_logged
+        {
+            // The count only: no UUID, name, key, or value of a row.
+            if read.unreadable > 0 {
+                tracing::warn!(
+                    rows = read.unreadable,
+                    "removed trusted devices skipped: their rows cannot be read"
+                );
+            }
+            questions.unreadable_logged = read.unreadable;
+        }
+        questions.revoke_read = read;
     }
 
     fn questions_track_revoke(

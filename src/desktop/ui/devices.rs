@@ -1504,12 +1504,13 @@ impl DeviceEntry {
 }
 
 /// The watches that the revoke sheet of the row `index` offers: for an iPhone, the
-/// watches of its route in the same state. A live iPhone offers its live watches, none
-/// chosen: the vault does not record which iPhone a watch belongs to, so a watch of
-/// another iPhone of the route is never revoked unless the owner chooses it. The row of a
-/// removed iPhone whose relay revocation waits (Try Again) offers only watches that wait
-/// too, each chosen (they are removed already; only their relay revocation goes again),
-/// never a live watch, which that retry must not revoke.
+/// watches of its route in the same state, each chosen; the owner can untick one. A live
+/// iPhone offers its live watches, which go with it unless the owner unticks them. The
+/// vault does not record which iPhone a watch belongs to, so the sheet lists each watch
+/// of the route by name, and a watch of another iPhone of the route goes too unless the
+/// owner unticks it. The row of a removed iPhone whose relay revocation waits (Try Again)
+/// offers only watches that wait too (they are removed already; only their relay
+/// revocation goes again), never a live watch, which that retry must not revoke.
 pub(crate) fn watch_choices(devices: &[DeviceEntry], index: usize) -> Vec<WatchChoice> {
     let Some(device) = devices.get(index) else {
         return Vec::new();
@@ -1528,7 +1529,7 @@ pub(crate) fn watch_choices(devices: &[DeviceEntry], index: usize) -> Vec<WatchC
         .map(|(index, other)| WatchChoice {
             index,
             name: other.name.clone(),
-            revoke: device.revoking(),
+            revoke: true,
         })
         .collect()
 }
@@ -2346,9 +2347,10 @@ pub(crate) struct State {
     /// The vault session in which the Wi-Fi notice was considered last.
     #[cfg(feature = "vault")]
     pub(crate) notice_epoch: Option<[u8; 32]>,
-    /// The names of devices whose last revoke failed.
+    /// The devices whose last revoke failed, by identity, never by name: a new device
+    /// can have the name of one that failed.
     #[cfg(feature = "vault")]
-    pub(crate) failed: std::collections::BTreeSet<String>,
+    pub(crate) failed: std::collections::BTreeSet<RevokeIdentity>,
     /// The watches of the open revoke sheet, bound to their rows when it opened.
     #[cfg(feature = "vault")]
     pub(crate) revoke_binding: Option<RevokeBinding>,
@@ -2380,7 +2382,7 @@ mod live {
     use super::super::sync::SyncSheet;
     use super::{
         Action, Address, Choice, DeviceEntry, DevicesSheet, DevicesView, Kind, NodeProblem,
-        NodeState, Questions, Route, Target,
+        NodeState, Questions, RevokeIdentity, Route, Target,
     };
     use crate::broker::approvals::{OwnerAction, OwnerProof};
     use crate::desktop::DesktopApp;
@@ -2403,6 +2405,10 @@ mod live {
         " is taken"
     );
 
+    /// Why a change of the route or a revoke failed: the device of a failed revoke, and
+    /// the words.
+    type CallFailed = (Option<RevokeIdentity>, String);
+
     /// The node status as the last read on a worker thread saw it. The section draws this
     /// copy; a frame never runs the Tailscale command line.
     #[derive(Default)]
@@ -2420,7 +2426,7 @@ mod live {
         /// The route switch was on in the last unlocked read.
         last_on: bool,
         /// A change of the route or a revoke on its way.
-        call: Option<Task<Result<String, (String, String)>>>,
+        call: Option<Task<Result<String, CallFailed>>>,
         /// Wakes the window when a read or a call ends.
         repaint: Option<egui::Context>,
     }
@@ -2492,9 +2498,9 @@ mod live {
                     self.node_changed();
                     self.set_ok(message);
                 }
-                Some(Err((name, message))) => {
-                    if !name.is_empty() {
-                        self.ui.devices.failed.insert(name);
+                Some(Err((device, message))) => {
+                    if let Some(device) = device {
+                        self.ui.devices.failed.insert(device);
                     }
                     self.node_changed();
                     self.set_err(message);
@@ -2540,7 +2546,7 @@ mod live {
                             .to_owned()
                         }
                     })
-                    .map_err(|error| (String::new(), error.message))
+                    .map_err(|error| (None, error.message))
             }));
             self.ui.devices.cache.starting_since = on.then(Instant::now);
         }
@@ -2557,13 +2563,16 @@ mod live {
                 return self.set_err("The owner check did not match. Nothing was revoked.");
             }
             drop(proof);
-            self.ui.devices.failed.remove(&request.device_name);
+            let identity = request.identity();
+            if let Some(identity) = &identity {
+                self.ui.devices.failed.remove(identity);
+            }
             let name = request.device_name.clone();
             if let Some(vault_id) = &request.linux_vault {
                 return match self.relay_turn_off(vault_id, false, None) {
                     Ok(()) => self.set_ok(format!("{name} revoked")),
                     Err(message) => {
-                        self.ui.devices.failed.insert(name);
+                        self.ui.devices.failed.extend(identity);
                         self.set_err(message);
                     }
                 };
@@ -2579,7 +2588,7 @@ mod live {
                     .collect();
                 self.ui.devices.cache.stale = true;
                 if !self.questions_revoke_devices(&name, &uuids) {
-                    self.ui.devices.failed.insert(name);
+                    self.ui.devices.failed.extend(identity);
                 }
                 return;
             }
@@ -2592,7 +2601,7 @@ mod live {
             self.ui.devices.cache.call = Some(Task::spawn(repaint, move || {
                 for (id, uuid) in devices {
                     node.revoke_device(&vault, id, &uuid)
-                        .map_err(|error| (name.clone(), error.message))?;
+                        .map_err(|error| (identity.clone(), error.message))?;
                 }
                 Ok(format!("{name} revoked"))
             }));
@@ -2614,6 +2623,29 @@ mod live {
     }
 
     impl RevokeRequest {
+        /// The identity of the device that the revoke is for (its first device), as
+        /// [`Target::revoke_identity`] gives it for its row.
+        pub(crate) fn identity(&self) -> Option<RevokeIdentity> {
+            let (id, uuid) = self.devices.first()?;
+            Some(match (&self.linux_vault, self.node) {
+                (Some(vault), _) => RevokeIdentity::Linux {
+                    vault: vault.clone(),
+                    team_id: self.team_id.clone(),
+                    device_id: *id,
+                },
+                (None, true) => RevokeIdentity::Node {
+                    team_id: self.team_id.clone(),
+                    id: *id,
+                    uuid: Some(uuid.clone()).filter(|uuid| !uuid.is_empty()),
+                },
+                (None, false) => RevokeIdentity::Hosted {
+                    team_id: self.team_id.clone(),
+                    id: Some(*id).filter(|id| *id != 0),
+                    uuid: uuid.clone(),
+                },
+            })
+        }
+
         pub fn action(&self) -> OwnerAction {
             OwnerAction::RevokeNodeDevice {
                 team_id: self.team_id.clone(),
@@ -2761,7 +2793,10 @@ mod live {
             devices.push(this_mac_row(false));
         }
         for device in &mut devices {
-            device.failed |= app.ui.devices.failed.contains(&device.name);
+            device.failed |= device
+                .target
+                .revoke_identity()
+                .is_some_and(|identity| app.ui.devices.failed.contains(&identity));
         }
         let notes = notes(app);
         DevicesView {
@@ -2886,6 +2921,10 @@ mod live {
                 crate::net::tailnet::SERVE_WITHOUT_PEER_ADDRESSES.to_owned(),
                 super::Tone::Warning,
             ));
+        }
+        // Removed devices whose rows cannot be read: the others still revoke.
+        if let Some(note) = app.questions_unreadable_note() {
+            notes.push((note, super::Tone::Warning));
         }
         let Some(view) = app
             .owner
@@ -3390,6 +3429,63 @@ mod live {
 
 #[cfg(feature = "vault")]
 pub(crate) use live::RevokeRequest;
+/// Test only: the view of the section now.
+#[cfg(all(test, feature = "vault"))]
+pub(crate) use live::view as view_for_test;
+
+/// The device that a revoke is for, by what it is: its [`Target`] without the address
+/// of a Linux node, which can change while the node stays the same. A failed revoke is
+/// kept by it, so "Not revoked. Try Again" never marks another device of the same name.
+#[cfg(feature = "vault")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RevokeIdentity {
+    Node {
+        team_id: String,
+        id: u64,
+        uuid: Option<String>,
+    },
+    Hosted {
+        team_id: String,
+        id: Option<u64>,
+        uuid: String,
+    },
+    Linux {
+        vault: String,
+        team_id: String,
+        device_id: u64,
+    },
+}
+
+#[cfg(feature = "vault")]
+impl Target {
+    /// The identity of the device of this row; `None` for this Mac. An empty UUID and
+    /// the number 0 are none, as a [`RevokeRequest`] writes them.
+    pub(crate) fn revoke_identity(&self) -> Option<RevokeIdentity> {
+        match self {
+            Self::ThisMac => None,
+            Self::Node { team_id, id, uuid } => Some(RevokeIdentity::Node {
+                team_id: team_id.clone(),
+                id: *id,
+                uuid: uuid.clone().filter(|uuid| !uuid.is_empty()),
+            }),
+            Self::Hosted { team_id, id, uuid } => Some(RevokeIdentity::Hosted {
+                team_id: team_id.clone(),
+                id: id.filter(|id| *id != 0),
+                uuid: uuid.clone(),
+            }),
+            Self::Linux {
+                vault,
+                team_id,
+                device_id,
+                ..
+            } => Some(RevokeIdentity::Linux {
+                vault: vault.clone(),
+                team_id: team_id.clone(),
+                device_id: *device_id,
+            }),
+        }
+    }
+}
 
 #[cfg(test)]
 mod revoke_choice_tests {
@@ -3417,8 +3513,8 @@ mod revoke_choice_tests {
 
     /// Try Again on the row of a removed iPhone whose relay revocation waits never
     /// offers a live watch: only watches whose revocation waits too, chosen. A live iPhone
-    /// offers the live watches of its route, none chosen: no stored link says which
-    /// iPhone a watch belongs to.
+    /// offers the live watches of its route, chosen: they go with it unless the owner
+    /// unticks one.
     #[test]
     fn try_again_of_a_pending_iphone_never_chooses_a_live_watch() {
         let devices = vec![
@@ -3435,22 +3531,41 @@ mod revoke_choice_tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(choices(0), [("Old Watch".to_owned(), true)]);
-        // A live iPhone offers its live watches, never a removed one, and chooses none.
+        // A live iPhone offers its live watches, never a removed one, each chosen.
         assert_eq!(
             choices(2),
             [
-                ("Live Watch".to_owned(), false),
-                ("Other Watch".to_owned(), false)
+                ("Live Watch".to_owned(), true),
+                ("Other Watch".to_owned(), true)
             ]
         );
         assert!(choices(1).is_empty(), "a watch row offers no watches");
         assert!(choices(9).is_empty());
-        // The default revokes no watch of a live iPhone.
-        let watches = watch_choices(&devices, 2);
-        let binding = bind_watches(&devices, &devices[2], &watches);
+    }
+
+    /// Revoke… of a live iPhone removes its live watches too by default, as before this
+    /// change; a watch that the owner unticks stays.
+    #[test]
+    fn a_live_iphone_revokes_its_watches_unless_the_owner_unticks_one() {
+        let devices = vec![
+            entry("iPhone", Kind::Iphone, false, 9),
+            watch("Apple Watch", "watch-a", false, 20),
+            entry("Old Watch", Kind::Watch, true, 10),
+            watch("Second Watch", "watch-b", false, 21),
+        ];
+        let mut watches = watch_choices(&devices, 0);
+        let binding = bind_watches(&devices, &devices[0], &watches);
         assert_eq!(
-            chosen_watches(&devices, &devices[2], &watches, Some(&binding)),
-            Ok(Vec::new())
+            chosen_watches(&devices, &devices[0], &watches, Some(&binding))
+                .map(|rows| names(&rows)),
+            Ok(vec!["watch-a".to_owned(), "watch-b".to_owned()]),
+            "both live watches go by default, never the removed one"
+        );
+        watches[1].revoke = false;
+        assert_eq!(
+            chosen_watches(&devices, &devices[0], &watches, Some(&binding))
+                .map(|rows| names(&rows)),
+            Ok(vec!["watch-a".to_owned()])
         );
     }
 
@@ -3536,8 +3651,9 @@ mod revoke_choice_tests {
         let mut watches = watch_choices(&before, 0);
         assert_eq!(watches.len(), 2);
         let binding = bind_watches(&before, &phone, &watches);
-        // The owner ticks the first "Apple Watch": watch-a.
-        watches[0].revoke = true;
+        // The owner keeps the first "Apple Watch" (watch-a) and unticks the second.
+        assert!(watches.iter().all(|watch| watch.revoke));
+        watches[1].revoke = false;
         let chosen = |devices: &[DeviceEntry]| {
             chosen_watches(devices, &phone, &watches, Some(&binding)).map(|rows| names(&rows))
         };

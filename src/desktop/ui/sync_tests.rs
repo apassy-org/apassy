@@ -5227,6 +5227,175 @@ fn live_on_relay(relay: &fake_relay::FakeRelay, team_id: &str, id: u64) -> bool 
         .any(|(live, _)| *live == id)
 }
 
+/// The UUID and relay number of a row of Settings > Devices for a device of another
+/// relay; `None` for another row.
+fn hosted_target(row: &super::devices::DeviceEntry) -> Option<(String, Option<u64>)> {
+    match &row.target {
+        super::devices::Target::Hosted { uuid, id, .. } => Some((uuid.clone(), *id)),
+        _ => None,
+    }
+}
+
+/// A failed revoke is kept by the device, never by its name. A new iPhone with the name
+/// of an old one whose revoke failed is not marked "Not revoked. Try Again" (its Try
+/// Again would revoke the new one). The row that is marked is the failed device, and its
+/// Try Again revokes only that device, not a new one of the same name.
+#[test]
+fn a_failed_revoke_never_marks_a_new_device_of_the_same_name() {
+    use crate::vault::TrustedDeviceKind;
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    let team = membership.team_id.clone();
+    let (old_phone, phone_number) = devices[0].clone();
+    let (old_watch, watch_number) = devices[1].clone();
+    // The old iPhone is removed; a new iPhone of the same name holds its number now, and
+    // a new watch has the name of the old watch.
+    let phone_key = crate::sync::DeviceKey::generate().expect("key");
+    let watch_key = crate::sync::DeviceKey::generate().expect("key");
+    let new_watch_number = relay.add_store_device(&team, "Synthetic Watch", watch_key.public_key());
+    a.owner_ui
+        .session
+        .with_vault(|vault| {
+            assert!(
+                vault
+                    .remove_trusted_device_and_rotate(&old_phone)
+                    .expect("remove")
+            );
+            for (uuid, name, kind, key, number) in [
+                (
+                    "phone-new-1",
+                    "Synthetic iPhone",
+                    TrustedDeviceKind::Iphone,
+                    &phone_key,
+                    phone_number,
+                ),
+                (
+                    "watch-new-1",
+                    "Synthetic Watch",
+                    TrustedDeviceKind::Watch,
+                    &watch_key,
+                    new_watch_number,
+                ),
+            ] {
+                vault
+                    .register_trusted_device(uuid, name, kind, key.public_key(), None)
+                    .expect("row");
+                vault
+                    .set_trusted_device_relay_id(uuid, &team, number)
+                    .expect("number");
+            }
+        })
+        .expect("open");
+    // A revoke of the old iPhone (its sheet opened before the new one came) cannot go: a
+    // live device holds its number.
+    revoke_hosted(&mut a, &team, &[(old_phone.clone(), phone_number)]);
+    assert!(
+        a.status_text.contains("cannot revoke it on the relay"),
+        "{}",
+        a.status_text
+    );
+    let view = super::devices::view_for_test(&a);
+    let phones: Vec<_> = view
+        .devices
+        .iter()
+        .filter(|row| row.name == "Synthetic iPhone")
+        .collect();
+    assert_eq!(phones.len(), 1, "{:?}", view.devices);
+    assert_eq!(
+        hosted_target(phones[0]),
+        Some(("phone-new-1".to_owned(), Some(phone_number)))
+    );
+    assert!(!phones[0].failed, "the new iPhone is not the failed device");
+    assert_eq!(phones[0].button(), Some("Revoke…"));
+
+    // The old watch: its relay revocation fails. Only its row says Try Again.
+    relay.fail_next("DELETE /v1/devices/", 1, 500);
+    revoke_hosted(&mut a, &team, &[(old_watch.clone(), watch_number)]);
+    a.questions_settle_for_test();
+    let view = super::devices::view_for_test(&a);
+    let marked: Vec<_> = view
+        .devices
+        .iter()
+        .filter(|row| row.button() == Some("Try Again"))
+        .collect();
+    assert_eq!(marked.len(), 1, "{:?}", view.devices);
+    assert_eq!(marked[0].name, "Synthetic Watch");
+    let (uuid, number) = hosted_target(marked[0]).expect("a device of the relay");
+    assert_eq!(
+        (uuid.as_str(), number),
+        (old_watch.as_str(), Some(watch_number))
+    );
+    let new_watch = view
+        .devices
+        .iter()
+        .find(|row| hosted_target(row).is_some_and(|(uuid, _)| uuid == "watch-new-1"))
+        .expect("the new watch");
+    assert!(!new_watch.failed);
+
+    // Try Again of that row revokes the old watch only.
+    revoke_hosted(&mut a, &team, &[(uuid, number.expect("number"))]);
+    a.questions_settle_for_test();
+    assert!(!live_on_relay(&relay, &team, watch_number));
+    assert!(live_on_relay(&relay, &team, new_watch_number));
+    let live = a
+        .owner_ui
+        .session
+        .with_vault(|vault| vault.trusted_device("watch-new-1").expect("read").is_some())
+        .expect("open");
+    assert!(live, "the new watch stays");
+    assert!(
+        super::devices::view_for_test(&a)
+            .devices
+            .iter()
+            .all(|row| !row.failed),
+        "nothing is marked failed any more"
+    );
+}
+
+/// A removed device whose row cannot be read never hides the other pending relay
+/// revocations: it is skipped, Settings > Devices says so, and the others still go.
+#[test]
+fn an_unreadable_removed_device_never_hides_the_other_revocations() {
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    let team = membership.team_id.clone();
+    a.owner_ui
+        .session
+        .with_vault(|vault| {
+            for (uuid, _) in &devices {
+                assert!(
+                    vault
+                        .remove_trusted_device_and_rotate(uuid)
+                        .expect("remove")
+                );
+            }
+            vault.damage_trusted_device_for_test(&devices[1].0);
+        })
+        .expect("open");
+    // The next vault session reads them.
+    lock(&mut a);
+    unlock(&mut a, PASS);
+    let pending: Vec<(String, u64)> = a
+        .questions_unconfirmed_revocations()
+        .into_iter()
+        .map(|(pending, _)| (pending.uuid, pending.relay_device_id))
+        .collect();
+    assert_eq!(pending, [devices[0].clone()]);
+    let note = "A removed device cannot be read. Its relay revocation is skipped.";
+    assert_eq!(a.questions_unreadable_note().as_deref(), Some(note));
+    super::open_settings(&mut a, super::SettingsSection::Devices);
+    let text = frames(&mut a);
+    assert!(text.contains(note), "{text}");
+    // The readable one is still revoked on the relay; the skipped one is not touched.
+    a.questions_settle_for_test();
+    assert!(!live_on_relay(&relay, &team, devices[0].1));
+    assert!(live_on_relay(&relay, &team, devices[1].1));
+    assert!(a.questions_unconfirmed_revocations().is_empty());
+    assert_eq!(a.questions_unreadable_note().as_deref(), Some(note));
+}
+
 /// An iPhone and its watch are one revoke: both are removed at once with a new question
 /// key, each has its own relay revocation, and "revoked" comes only after the relay
 /// confirmed both.

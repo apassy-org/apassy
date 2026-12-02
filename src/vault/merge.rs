@@ -2107,7 +2107,15 @@ fn merge_relay_devices(text: &str) -> Option<BTreeMap<String, u64>> {
 /// neither the removal nor the confirmation) brings the confirmed number back, and the
 /// relay is asked once more to revoke a number it already revoked, which changes nothing
 /// there. Telling it apart from a concurrent number needs a record of the confirmed
-/// `(team, number)` pairs in the schema. `None` also when the removed row cannot be read.
+/// `(team, number)` pairs in the schema.
+///
+/// Known limit, accepted: a race can drop a number that only a joined row holds. A
+/// confirmation written on a copy that has not merged the joined row yet is the later
+/// version, so it wins whole, and that number is no longer a pending revocation. The
+/// device stays removed: it cannot ask or answer (no live row) and cannot read new
+/// questions (the question key changed), but the relay keeps that number until it is
+/// revoked there. A copy that still holds the live row brings the number back at its
+/// next merge. `None` also when the removed row cannot be read.
 fn removed_wins_relay_devices(removed: &DeviceSide, other: &DeviceSide) -> Option<String> {
     use std::cmp::Ordering;
     let order = (other.updated_at, other.updated_by.as_str())
@@ -2132,17 +2140,32 @@ fn removed_wins_relay_devices(removed: &DeviceSide, other: &DeviceSide) -> Optio
     serde_json::to_string(&union).ok()
 }
 
+/// The `updated_at` of a removed row whose relay device numbers a merge joined: 1 ms
+/// after the later of the two rows; `updated_by` stays the device that removed it. It
+/// comes from the two rows only, not from the clock, so each side of a merge writes the
+/// same version, and a confirmation made after the merge
+/// ([`super::trusted_device::clear_removed_relay_id`], at the clock of its device) is
+/// still the later version.
+fn joined_version(removed: &DeviceSide, other: &DeviceSide) -> i64 {
+    removed.updated_at.max(other.updated_at).saturating_add(1)
+}
+
 /// Merge the trusted devices of the other copy (schema 19): [`merge_lww`] with
 /// `removal_wins`, so a removal wins over any edit and the later version decides between
 /// two rows of one state. When a removed row wins over a live row of the same device,
 /// here or in the copy, the removed row keeps the relay device numbers of both rows
-/// ([`removed_wins_relay_devices`]) at its own version: each side of a merge computes the
-/// same rows, so the copies agree without a new version. Two removed rows of different
-/// versions never join their numbers: a confirmation of a relay writes a later version
+/// ([`removed_wins_relay_devices`]). Two removed rows of different versions never join
+/// their numbers: a confirmation of a relay writes a later version
 /// ([`super::trusted_device::clear_removed_relay_id`]), and the number that it took out
-/// never comes back. Two removed rows of one version come from one write, which merges
-/// with live rows gave different numbers: they join, so a copy that took a number from a
-/// live row passes it on. Returns the count of row writes.
+/// never comes back. Two removed rows of one version with different numbers join, so a
+/// copy that took a number from a live row passes it on.
+///
+/// A removed row whose numbers change this way is written as a new version
+/// ([`joined_version`]): one later than both rows, the same on each side of the merge,
+/// so two copies that merge each other agree at once. A device of 0.5.22 takes a row of
+/// another copy only at a later version, never at the same one: it takes the joined row
+/// whole, and the copies do not send each other the vault again and again. Returns the
+/// count of row writes.
 fn merge_trusted_devices(
     tx: &rusqlite::Transaction<'_>,
     lww: &LwwTable,
@@ -2196,13 +2219,20 @@ fn merge_trusted_devices(
         let Some(union) = removed_wins_relay_devices(removed, other) else {
             continue;
         };
-        // The removed row is the one here now, at its own version.
+        // The removed row is the one here now. When its numbers change, it changes as a
+        // new version.
         written += tx
             .execute(
-                "UPDATE main.trusted_device SET relay_devices = ?1
-                 WHERE uuid = ?2 AND deleted_at IS NOT NULL
-                   AND updated_at = ?3 AND updated_by = ?4 AND relay_devices != ?1",
-                rusqlite::params![union, uuid, removed.updated_at, removed.updated_by],
+                "UPDATE main.trusted_device SET relay_devices = ?1, updated_at = ?2
+                 WHERE uuid = ?3 AND deleted_at IS NOT NULL
+                   AND updated_at = ?4 AND updated_by = ?5 AND relay_devices != ?1",
+                rusqlite::params![
+                    union,
+                    joined_version(removed, other),
+                    uuid,
+                    removed.updated_at,
+                    removed.updated_by
+                ],
             )
             .map_err(storage)?;
     }
@@ -5531,8 +5561,8 @@ mod audit_tests {
             let (map, at, by, removed) = device_row(vault, "phone-1");
             assert!(removed);
             assert_eq!(map, both);
-            // The removed row keeps its own version: no device makes a new one.
-            assert_eq!((at, by.as_str()), (removed_at, removed_by.as_str()));
+            // The joined row is a new version, 1 ms after the later row, by the remover.
+            assert_eq!((at, by.as_str()), (removed_at + 1_001, removed_by.as_str()));
             assert_eq!(pending(vault, TEAM), [("phone-1".to_owned(), 7)]);
             assert_eq!(pending(vault, OTHER), [("phone-1".to_owned(), 3)]);
             assert!(vault.trusted_device("phone-1").unwrap().is_none());
@@ -5550,7 +5580,7 @@ mod audit_tests {
             let (map, at, _, removed) = device_row(vault, "phone-1");
             assert!(removed);
             assert_eq!(map, both);
-            assert_eq!(at, removed_at);
+            assert_eq!(at, removed_at + 1);
             assert_eq!(pending(vault, OTHER), [("phone-1".to_owned(), 3)]);
         }
     }
@@ -5615,7 +5645,7 @@ mod audit_tests {
                 let (map, at, _, removed) = device_row(vault, "phone-1");
                 assert!(removed, "{live_later}");
                 assert_eq!(map, expected, "{live_later}");
-                assert_eq!(at, removed_at, "{live_later}");
+                assert_eq!(at, removed_at.max(live_at) + 1, "{live_later}");
             }
         }
     }
@@ -5711,7 +5741,7 @@ mod audit_tests {
                 let (map, at, by, removed) = device_row(vault, "phone-1");
                 assert!(removed, "{a_first}");
                 assert_eq!(map, both, "{a_first}");
-                assert_eq!((at, by.as_str()), (removed_at, removed_by.as_str()));
+                assert_eq!((at, by.as_str()), (removed_at + 1, removed_by.as_str()));
                 assert_eq!(pending(vault, TEAM), [("phone-1".to_owned(), 7)]);
                 assert_eq!(pending(vault, OTHER), [("phone-1".to_owned(), 3)]);
                 assert!(vault.trusted_device("phone-1").unwrap().is_none());
@@ -5740,7 +5770,7 @@ mod audit_tests {
                 let (map, at, by, removed) = device_row(vault, "phone-1");
                 assert!(removed, "{a_first}");
                 assert_eq!(map, both, "{a_first}");
-                assert_eq!((at, by.as_str()), (confirmed_at, confirmed_by.as_str()));
+                assert_eq!((at, by.as_str()), (confirmed_at + 1, confirmed_by.as_str()));
                 assert_eq!(pending(vault, TEAM), [("phone-1".to_owned(), 7)]);
                 assert!(vault.trusted_device("phone-1").unwrap().is_none());
             }
@@ -5780,7 +5810,7 @@ mod audit_tests {
                 let (map, at, _, removed) = device_row(vault, "phone-1");
                 assert!(removed, "{a_first}");
                 assert_eq!(map, joined, "{a_first}");
-                assert_eq!(at, removed_at);
+                assert_eq!(at, removed_at + 1);
             }
         }
     }
@@ -5800,7 +5830,7 @@ mod audit_tests {
                 let (map, at, by, removed) = device_row(vault, "phone-1");
                 assert!(removed, "{a_first}");
                 assert_eq!(map, both, "{a_first}");
-                assert_eq!((at, by.as_str()), (removed_at, removed_by.as_str()));
+                assert_eq!((at, by.as_str()), (removed_at + 1_001, removed_by.as_str()));
                 assert_eq!(pending(vault, TEAM), [("phone-1".to_owned(), 7)]);
                 assert_eq!(pending(vault, OTHER), [("phone-1".to_owned(), 3)]);
             }
@@ -5850,9 +5880,103 @@ mod audit_tests {
                 let (map, row_at, row_by, removed) = device_row(vault, "phone-1");
                 assert!(removed, "{a_first}");
                 assert_eq!(map, joined, "{a_first}");
-                assert_eq!((row_at, row_by.as_str()), (at, by.as_str()));
+                assert_eq!((row_at, row_by.as_str()), (at + 1, by.as_str()));
             }
         }
+    }
+
+    /// The `trusted_device` merge of 0.5.22 (plain [`merge_lww`] with `removal_wins`): a
+    /// row of `from` replaces the row of `into` when it is removed and that one is live,
+    /// or when both are in one state and it is the later version; a row of a new UUID is
+    /// added. It never joins relay numbers and never takes a row of the same version.
+    fn merge_as_0_5_22(from: &Vault, into: &mut Vault) {
+        const COLUMNS: &str = "uuid, name, kind, relay_devices, sign_key, answer_key, \
+                               created_at, updated_at, updated_by, deleted_at";
+        let rows: Vec<Vec<rusqlite::types::Value>> = {
+            let conn = from.conn_ref().unwrap();
+            let mut stmt = conn
+                .prepare(&format!("SELECT {COLUMNS} FROM trusted_device"))
+                .unwrap();
+            stmt.query_map([], |row| {
+                (0..10)
+                    .map(|index| row.get(index))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        let conn = into.conn_ref().unwrap();
+        for row in rows {
+            conn.execute(
+                &format!(
+                    "INSERT INTO trusted_device ({COLUMNS})
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(uuid) DO UPDATE SET name = excluded.name,
+                         kind = excluded.kind, relay_devices = excluded.relay_devices,
+                         sign_key = excluded.sign_key, answer_key = excluded.answer_key,
+                         created_at = excluded.created_at, updated_at = excluded.updated_at,
+                         updated_by = excluded.updated_by, deleted_at = excluded.deleted_at
+                     WHERE (excluded.deleted_at IS NOT NULL
+                            AND trusted_device.deleted_at IS NULL)
+                        OR ((excluded.deleted_at IS NULL) = (trusted_device.deleted_at IS NULL)
+                            AND (excluded.updated_at, excluded.updated_by)
+                                > (trusted_device.updated_at, trusted_device.updated_by))"
+                ),
+                rusqlite::params_from_iter(row),
+            )
+            .unwrap();
+        }
+    }
+
+    /// A device of this version (A) and one of 0.5.22 (O): A removes the iPhone while O,
+    /// before it sees the removal, learns its number in another team. In one round each
+    /// merges the copy that the other had before the round: O, by its rule, takes the
+    /// removed row as it was; A joins the numbers. The joined row is a later version, so
+    /// in the next round O takes it whole; then the copies agree, and a further round
+    /// changes nothing, so neither device sends the vault to the other again.
+    #[test]
+    fn a_joined_removal_reaches_a_0_5_22_device_without_a_sync_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut old) = pair_with_phone(dir.path());
+        assert!(a.remove_trusted_device("phone-1").unwrap());
+        old.set_trusted_device_relay_id("phone-1", OTHER, 3)
+            .unwrap();
+        let (_, removed_at, removed_by, _) = device_row(&a, "phone-1");
+        let (_, live_at, ..) = device_row(&old, "phone-1");
+        let old_copy = dir.path().join("old-copy.db");
+        let round = |a: &mut Vault, old: &mut Vault| {
+            let _ = std::fs::remove_file(&old_copy);
+            old.write_sync_copy(&old_copy, "O").unwrap();
+            merge_as_0_5_22(a, old);
+            a.merge_from(&old_copy, &SyncScope::vault()).unwrap();
+        };
+        round(&mut a, &mut old);
+        let both = BTreeMap::from([(TEAM.to_owned(), 7), (OTHER.to_owned(), 3)]);
+        assert_eq!(device_row(&a, "phone-1").0, both);
+        assert_ne!(
+            a.sync_content(&SyncScope::vault()).unwrap(),
+            old.sync_content(&SyncScope::vault()).unwrap(),
+            "O took the removed row as it was"
+        );
+        round(&mut a, &mut old);
+        let digest = a.sync_content(&SyncScope::vault()).unwrap();
+        assert_eq!(
+            digest,
+            old.sync_content(&SyncScope::vault()).unwrap(),
+            "the 0.5.22 device took the joined row"
+        );
+        let joined_at = removed_at.max(live_at) + 1;
+        for vault in [&a, &old] {
+            assert_eq!(
+                device_row(vault, "phone-1"),
+                (both.clone(), joined_at, removed_by.clone(), true)
+            );
+        }
+        round(&mut a, &mut old);
+        assert_eq!(digest, a.sync_content(&SyncScope::vault()).unwrap());
+        assert_eq!(digest, old.sync_content(&SyncScope::vault()).unwrap());
+        let _ = std::fs::remove_file(&old_copy);
     }
 
     #[test]

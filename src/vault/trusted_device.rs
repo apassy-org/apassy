@@ -541,23 +541,32 @@ pub(super) fn tombstone_device(conn: &Connection, uuid: &str) -> VaultResult<boo
     Ok(true)
 }
 
-/// The removed devices, by removal time and UUID. Each keeps the relay device numbers it
-/// had at its removal until a relay confirms the revocation of that device
+/// The removed devices, by removal time and UUID, and how many removed rows cannot be
+/// read (a value or a kind of a bad shape). Each keeps the relay device numbers it had at
+/// its removal until a relay confirms the revocation of that device
 /// ([`clear_removed_relay_id`]): a number left in a removed row is a relay revocation
-/// that is still to be confirmed (`crate::vault::questions`).
-pub(super) fn removed_devices(conn: &Connection) -> VaultResult<Vec<TrustedDevice>> {
+/// that is still to be confirmed (`crate::vault::questions`). A row that cannot be read is
+/// left out, so it never hides the others; the caller says that it is there.
+pub(super) fn removed_devices(conn: &Connection) -> VaultResult<(Vec<TrustedDevice>, usize)> {
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {DEVICE_COLUMNS} FROM trusted_device WHERE deleted_at IS NOT NULL
              ORDER BY deleted_at, uuid"
         ))
         .map_err(storage)?;
-    let rows = stmt.query_map([], device_from_row).map_err(storage)?;
+    // A value of a bad type is that row's problem; an error of the query stops the read.
+    let rows = stmt
+        .query_map([], |row| Ok(device_from_row(row).ok()))
+        .map_err(storage)?;
     let mut out = Vec::new();
+    let mut unreadable = 0;
     for row in rows {
-        out.push(row.map_err(storage)?.into_device()?);
+        match row.map_err(storage)?.map(RawDevice::into_device) {
+            Some(Ok(device)) => out.push(device),
+            Some(Err(_)) | None => unreadable += 1,
+        }
     }
-    Ok(out)
+    Ok((out, unreadable))
 }
 
 /// The relay confirmed that the device number `relay_device_id` of the removed device
@@ -1009,6 +1018,23 @@ impl Vault {
             .map_err(storage)?;
         tx.commit().map_err(storage)?;
         Ok(removed > 0)
+    }
+}
+
+#[cfg(test)]
+impl Vault {
+    /// Test only: give the row of the device `uuid` relay numbers that cannot be read,
+    /// as a damaged row has.
+    pub(crate) fn damage_trusted_device_for_test(&mut self, uuid: &str) {
+        let changed = self
+            .conn_ref()
+            .expect("open")
+            .execute(
+                "UPDATE trusted_device SET relay_devices = 'not json' WHERE uuid = ?1",
+                [uuid],
+            )
+            .expect("damage");
+        assert_eq!(changed, 1);
     }
 }
 
