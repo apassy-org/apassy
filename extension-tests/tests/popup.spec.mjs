@@ -77,7 +77,8 @@ test("the popup explains an empty list", async ({ h }) => {
   const popup = await h.openPopupPage();
   const host = new URL(page.url()).host;
   await expect(popup.locator("main h2")).toHaveText(`No logins for ${host}`);
-  await expect(popup.locator("main")).toContainText("A missing Website field prevents matching.");
+  await expect(popup.locator("main .hint")).toHaveText("Saved already? Add this site in Apassy.");
+  await expect(popup.locator("main")).not.toContainText("missing Website");
 });
 
 test("the popup asks to open Apassy when it does not run", async ({ h }) => {

@@ -112,6 +112,16 @@ const PAGES = {
       <input type="email" name="newsletter" id="newsletter" placeholder="Your email">
     </form>`),
 
+  // A sign-up step after "enter your email": the email is shown read-only and the
+  // one password field has no autocomplete token; only the heading says sign-up.
+  "/signup-readonly": page("Example", `
+    <h1>Create your account.</h1>
+    <form id="create" onsubmit="return false">
+      <label>Email<input type="email" name="email" id="email" value="owner@example.com" readonly></label>
+      <label>Password<input type="password" name="password" id="password"></label>
+      <button type="submit">Create Account</button>
+    </form>`),
+
   // A sign-in form that the owner fills by hand, then saves to Apassy. No
   // autocomplete tokens: the fields are found by their names.
   "/typed": page("Sign in by hand", `

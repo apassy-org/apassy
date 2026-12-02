@@ -1,4 +1,4 @@
-import { test, expect, LOGINS, PASSWORD, USERNAME } from "../support/fixtures.mjs";
+import { test, expect, LOGINS, NEW_PASSWORD, PASSWORD, USERNAME } from "../support/fixtures.mjs";
 import { goto } from "../support/helium.mjs";
 // A temporary extension copy grants localhost, as the existing passkey fixture
 // does. The production manifest and all real browser profiles remain untouched.
@@ -153,4 +153,78 @@ test("turning off suggestions while approval waits prevents the pending fill", a
   await expect.poll(async () => (await h.actionResult(before.tabId))?.code).toBe("page_changed");
   await expect(page.locator("#password")).toHaveValue("");
   await expect(page.locator(selector)).toHaveCount(0);
+});
+
+// Sign-up forms: the panel leads with "Use Strong Password". Apassy makes the password
+// and saves the login after its owner check (the mock host's "create"); only then are
+// the new-password fields filled. Saved logins of the site stay below the button.
+async function signupPage(h, path, create = {}) {
+  h.setScenario({ vault: "unlocked", logins: LOGINS.map((l) => ({ ...l, site: l.site === "127.0.0.1" ? "localhost" : l.site })),
+    create: { password: NEW_PASSWORD, ...create } });
+  const page = await h.openGranted(path, "localhost");
+  expect((await h.handle({ type: "login_access", url: page.url(), on: true })).on).toBe(true);
+  return page;
+}
+async function useStrongPassword(page, field) {
+  await expect(page.locator(selector)).toHaveAttribute("data-state", "signup");
+  // The first button of a sign-up panel is Use Strong Password, above the accounts.
+  await page.locator(field).press("Alt+ArrowDown");
+  await expect(page.locator(selector)).toBeFocused();
+  await page.keyboard.press("Enter");
+}
+const createRequest = (page, username, fields = {}) => ({
+  v: 1, cmd: "create", url: page.url(), title: "localhost", username, length: 20, symbols: true, trusted_gesture: true, ...fields,
+});
+
+test("sign-up form: Use Strong Password saves in Apassy, then fills the password and its confirmation", async ({ h }) => {
+  const page = await signupPage(h, "/signup");
+  await page.fill("#email", "new@example.com");
+  await expect.poll(() => h.requests("suggestions").some((r) => r.username === "new@example.com")).toBe(true);
+  await page.focus("#new-password");
+  await useStrongPassword(page, "#new-password");
+  await expect(page.locator(selector)).toHaveAttribute("data-state", "success");
+  await expect(page.locator("#new-password")).toHaveValue(NEW_PASSWORD);
+  await expect(page.locator("#confirm-password")).toHaveValue(NEW_PASSWORD);
+  await expect(page.locator("#email")).toHaveValue("new@example.com");
+  await expect(page.locator("#search")).toHaveValue("");
+  await expect(page.locator("#newsletter")).toHaveValue("");
+  expect(h.requests("create")).toEqual([createRequest(page, "new@example.com")]);
+  expect(h.requests("fill")).toEqual([]);
+  expect(h.requests("save")).toEqual([]);
+});
+
+test("sign-up step with a read-only email: the panel saves that email; the field stays as it is", async ({ h }) => {
+  const page = await signupPage(h, "/signup-readonly");
+  await page.focus("#password");
+  await expect(page.locator(selector)).toHaveAttribute("data-state", "signup");
+  await page.screenshot({ path: test.info().outputPath("signup-panel.png") });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.screenshot({ path: test.info().outputPath("signup-panel-dark.png") });
+  await useStrongPassword(page, "#password");
+  await expect(page.locator(selector)).toHaveAttribute("data-state", "success");
+  await expect(page.locator("#password")).toHaveValue(NEW_PASSWORD);
+  await expect(page.locator("#email")).toHaveValue("owner@example.com");
+  expect(h.requests("create")).toEqual([createRequest(page, "owner@example.com")]);
+});
+
+test("sign-up: when the owner declines in Apassy, nothing is filled or saved", async ({ h }) => {
+  const page = await signupPage(h, "/signup-readonly", { code: "cancelled" });
+  await page.focus("#password");
+  await useStrongPassword(page, "#password");
+  await expect(page.locator(selector)).toHaveAttribute("data-state", "failure");
+  await expect(page.locator("#password")).toHaveValue("");
+  expect(h.requests("create")).toHaveLength(1);
+  expect(h.requests("save")).toEqual([]);
+});
+
+test("sign-in and change-password forms keep the account list; only the sign-up form of a page leads with a new password", async ({ h }) => {
+  const page = await signupPage(h, "/new-and-current");
+  await page.focus("#password");
+  await expect(page.locator(selector)).toHaveAttribute("data-state", "list");
+  await page.focus("#new-password");
+  await expect(page.locator(selector)).toHaveAttribute("data-state", "signup");
+  await goto(page, h.url("/journey-password", "localhost"));
+  await page.focus("#password");
+  await expect(page.locator(selector)).toHaveAttribute("data-state", "list");
+  expect(h.requests("create")).toEqual([]);
 });

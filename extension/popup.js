@@ -147,15 +147,8 @@ function renderState(reply) {
     case "empty":
       show(
         element("h2", "", `No logins for ${reply.host}`),
-        note(
-          "Save the login you entered on this page, or create a password for a new account.",
-        ),
         actions(),
-        element(
-          "p",
-          "hint",
-          "Already saved? A missing Website field prevents matching. Open the login in Apassy and add this site's address.",
-        ),
+        element("p", "hint", "Saved already? Add this site in Apassy."),
       );
       break;
     case "list":

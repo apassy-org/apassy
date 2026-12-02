@@ -16,8 +16,41 @@
     generation = 0,
     busy = false,
     suppressFocus = false,
-    inputTimer;
+    inputTimer,
+    account = "",
+    lastLogins = [];
   const api = self.apassyLoginTarget;
+  // What the panel says in each state. Few words: the buttons carry the actions.
+  const TEXT = Object.freeze({
+    finding: "Finding accounts…",
+    list: "Choose an account, then approve in Apassy.",
+    filtered: "No login matches this username. Show all accounts to choose another.",
+    empty: "No logins for this site",
+    emptyHint: "Saved already? Add this site in Apassy.",
+    signup: "New account",
+    strong: "Use Strong Password",
+    noUsername: "Enter an email or username first.",
+    noRule: "Apassy cannot make a password that this site takes.",
+    saved: "Saved in Apassy",
+    notSaved: "Not saved",
+  });
+  // The state of the panel for an answer to "login_suggestions". A detected sign-up
+  // leads with a new password, and keeps any saved logins of the site below it.
+  function view(signup, reply) {
+    if (!reply?.ok)
+      return {
+        state: "failure",
+        message: reply?.code === "vault_locked" ? "Your vault is locked" : reply?.message || "Apassy did not answer. Try again from the toolbar.",
+        logins: [],
+        recovery: ["not_running", "none_open", "vault_locked"].includes(reply?.code),
+      };
+    const logins = Array.isArray(reply.logins) ? reply.logins : [];
+    if (signup) return { state: "signup", message: TEXT.signup, logins };
+    if (logins.length) return { state: "list", message: TEXT.list, logins };
+    if (reply.emptyReason === "username") return { state: "filtered", message: TEXT.filtered, logins };
+    return { state: "empty", message: TEXT.empty, logins };
+  }
+  self.apassyLoginPanelView = Object.freeze({ view, TEXT });
   const send = (message) =>
     chrome.runtime
       .sendMessage(message)
@@ -69,7 +102,7 @@
   chrome.runtime.onMessage.addListener((message, sender) => {
     if (message?.type === "login_features_stop" && sender.id === chrome.runtime.id && !sender.tab) self.apassyStopLoginSuggestions();
   });
-  const css = `:host{all:initial;position:fixed;z-index:2147483647;color-scheme:light dark;font:13px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:light-dark(#1d1d1f,#f5f5f7)}:host([hidden]){display:none!important}*{box-sizing:border-box}section{width:min(328px,calc(100vw - 16px));max-height:min(440px,70vh);display:flex;flex-direction:column;border:1px solid #85858e;border-radius:12px;background:light-dark(#fff,#242426);box-shadow:0 4px 20px #0003;overflow:hidden}header,footer{display:flex;align-items:center;gap:8px;padding:10px 12px;flex-shrink:0}header{border-bottom:1px solid light-dark(#e1e1e5,#424246);font-weight:600}header small{margin-left:auto;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}img{width:20px;height:20px}small,.hint,footer{color:light-dark(#63636b,#b5b5bd);font-size:12px}.body{padding:8px 12px;overflow:auto;min-height:0}.compact .body{display:none}.accounts{overflow:auto;min-height:0;padding:4px 8px}.account{display:flex;align-items:center;gap:10px;width:100%;min-height:58px;text-align:left}.mark{width:30px;height:30px;border-radius:8px;background:light-dark(#f0f0f2,#363639);display:grid;place-items:center;flex-shrink:0}.identity{flex:1;min-width:0}.identity strong,.identity small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fill{color:light-dark(#0066d6,#80b8ff)}button{font:inherit;color:inherit;border:0;border-radius:7px;background:transparent;cursor:pointer;padding:7px 8px}button:hover{background:light-dark(#edf3ff,#303c50)}button:focus-visible{outline:2px solid light-dark(#0066d6,#80b8ff);outline-offset:-2px}button:disabled{opacity:.6;cursor:default}footer{border-top:1px solid light-dark(#e1e1e5,#424246);justify-content:space-between;background:light-dark(#f6f6f7,#19191b)}footer button{font-size:12px;padding:3px}.primary{background:light-dark(#0066d6,#80b8ff);color:light-dark(#fff,#10233a)}h3{font-size:17px;line-height:1.25;margin:6px 0}p{margin:6px 0 10px}.context{border-radius:8px;padding:10px;background:light-dark(#f6f6f7,#19191b);margin:10px 0;overflow-wrap:anywhere}.context small{display:block}.tools{display:flex;gap:8px;flex-wrap:wrap}.launcher{width:24px;height:24px;padding:2px;background:light-dark(#fff,#242426);border:1px solid #85858e;border-radius:6px;display:grid;place-items:center}@media(forced-colors:active){section,.launcher{border:1px solid CanvasText}button:focus-visible{outline:2px solid Highlight}}`;
+  const css = `:host{all:initial;position:fixed;z-index:2147483647;color-scheme:light dark;font:13px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:light-dark(#1d1d1f,#f5f5f7)}:host([hidden]){display:none!important}*{box-sizing:border-box}section{width:min(328px,calc(100vw - 16px));max-height:min(440px,70vh);display:flex;flex-direction:column;border:1px solid #85858e;border-radius:12px;background:light-dark(#fff,#242426);box-shadow:0 4px 20px #0003;overflow:hidden}header,footer{display:flex;align-items:center;gap:8px;padding:10px 12px;flex-shrink:0}header{border-bottom:1px solid light-dark(#e1e1e5,#424246);font-weight:600}header small{margin-left:auto;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}img{width:20px;height:20px}small,.hint,footer{color:light-dark(#63636b,#b5b5bd);font-size:12px}.body{padding:8px 12px;overflow:auto;min-height:0}.compact .body{display:none}.accounts{overflow:auto;min-height:0;padding:4px 8px}.account{display:flex;align-items:center;gap:10px;width:100%;min-height:58px;text-align:left}.mark{width:30px;height:30px;border-radius:8px;background:light-dark(#f0f0f2,#363639);display:grid;place-items:center;flex-shrink:0}.identity{flex:1;min-width:0}.identity strong,.identity small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fill{color:light-dark(#0066d6,#80b8ff)}button{font:inherit;color:inherit;border:0;border-radius:7px;background:transparent;cursor:pointer;padding:7px 8px}button:hover{background:light-dark(#edf3ff,#303c50)}button:focus-visible{outline:2px solid light-dark(#0066d6,#80b8ff);outline-offset:-2px}button:disabled{opacity:.6;cursor:default}footer{border-top:1px solid light-dark(#e1e1e5,#424246);justify-content:space-between;background:light-dark(#f6f6f7,#19191b)}footer button{font-size:12px;padding:3px}.primary{background:#0066d6;color:#fff;font-weight:500;padding:7px 12px}.primary:hover{background:#0052ad}h3{font-size:17px;line-height:1.25;margin:6px 0}p{margin:6px 0 10px}.context{border-radius:8px;padding:10px;background:light-dark(#f6f6f7,#19191b);margin:10px 0;overflow-wrap:anywhere}.context small{display:block}.line{margin:0 0 10px;overflow-wrap:anywhere}.lead{flex-shrink:0}.tools{display:flex;gap:8px;flex-wrap:wrap}.launcher{width:24px;height:24px;padding:2px;background:light-dark(#fff,#242426);border:1px solid #85858e;border-radius:6px;display:grid;place-items:center}@media(forced-colors:active){section,.launcher{border:1px solid CanvasText}button:focus-visible{outline:2px solid Highlight}}`;
   function shadowHost(attribute) {
     const el = node("div");
     el.setAttribute(attribute, "");
@@ -189,9 +222,10 @@
     );
     return el;
   }
-  function draw(message, logins = [], state = "message", recovery = false) {
+  function draw(message, logins = [], state = "message", recovery = false, note = "") {
     if (!root) return;
-    host.dataset.state = logins.length ? "list" : recovery ? "recovery" : state;
+    const signup = state === "signup";
+    host.dataset.state = signup ? "signup" : logins.length ? "list" : recovery ? "recovery" : state;
     root.querySelector("section")?.remove();
     const section = node("section");
     section.setAttribute("role", "region");
@@ -203,8 +237,9 @@
       node("small", location.hostname || new URL(document.baseURI).hostname),
     );
     section.append(header);
+    let menu = null;
     if (logins.length) {
-      const menu = node("div", "", "accounts");
+      menu = node("div", "", "accounts");
       menu.setAttribute("role", "menu");
       menu.setAttribute("aria-label", "Choose an account to fill");
       for (const login of logins) {
@@ -229,16 +264,22 @@
         );
         menu.append(row);
       }
-      section.append(menu);
     }
-    const body = node("div", "", "body"),
+    const body = node("div", "", signup ? "body lead" : "body"),
       status = node(
-        logins.length ? "p" : "h3",
+        logins.length && !signup ? "p" : "h3",
         message,
-        logins.length ? "hint" : "",
+        logins.length && !signup ? "hint" : "",
       );
     status.setAttribute("role", "status");
     body.append(status);
+    if (signup) {
+      const site = location.hostname || new URL(document.baseURI).hostname;
+      body.append(
+        node("p", note || (account ? `${account} · ${site}` : site), note ? "line" : "hint line"),
+        button(TEXT.strong, createLogin, "primary"),
+      );
+    } else if (note) body.append(node("p", note, "line"));
     if (selected && ["waiting", "failure", "success"].includes(state))
       body.append(context(selected));
     if (state === "waiting")
@@ -249,14 +290,7 @@
           "hint",
         ),
       );
-    if (state === "empty")
-      body.append(
-        node(
-          "p",
-          "Already saved? A missing Website field prevents matching. Open the login in Apassy and add this site's address.",
-          "hint",
-        ),
-      );
+    if (state === "empty") body.append(node("p", TEXT.emptyHint, "hint"));
     if (recovery || state === "waiting" || state === "empty")
       body.append(
         button(
@@ -278,7 +312,9 @@
           if (e.isTrusted && !busy) load(true);
         }),
       );
-    section.append(body);
+    // A sign-up leads with the new password; otherwise the accounts come first.
+    if (signup) section.append(body, ...(menu ? [menu] : []));
+    else section.append(...(menu ? [menu] : []), body);
     const footer = node("footer");
     if (!busy)
       footer.append(
@@ -329,8 +365,9 @@
     }
     target = capture;
     selected = null;
+    account = capture.username || "";
     fieldButton();
-    draw("Finding accounts…");
+    draw(TEXT.finding);
     const mine = ++generation;
     const reply = await send({
       type: "login_suggestions",
@@ -338,27 +375,48 @@
       username: all ? "" : capture.username,
     });
     if (mine !== generation || !root) return;
+    const next = view(capture.signup === true, reply);
+    lastLogins = next.logins;
+    draw(next.message, next.logins, next.state, next.recovery);
+  }
+  // "Use Strong Password": Apassy makes the password, saves the new login after the
+  // owner check, and only then fills each new-password field (the existing "create"
+  // of the popup's New password). Nothing is filled or kept when the owner declines.
+  async function createLogin(event) {
+    if (!event.isTrusted || busy || !target) return;
+    const page = api.read(target.token);
+    const rule = api.newPassword(target.token);
+    if (!page.ok || rule.reason === "target" || rule.reason === "no_fields") {
+      draw("The page changed. Nothing was saved.", [], "failure");
+      return;
+    }
+    const username = String(page.username || "").trim();
+    if (!username || !rule.ok) {
+      draw(TEXT.signup, lastLogins, "signup", false, username ? TEXT.noRule : TEXT.noUsername);
+      return;
+    }
+    busy = true;
+    selected = { title: TEXT.signup, username };
+    const mine = generation;
+    draw("Confirm in Apassy", [], "waiting");
+    const reply = await send({
+      type: "login_create",
+      trustedGesture: true,
+      token: target.token,
+      length: rule.length,
+      symbols: rule.symbols,
+    });
+    busy = false;
+    if (mine !== generation || !root) return;
+    // A lost answer may have saved the login, and a login can be saved but not filled:
+    // the worker's message says which. Any other failure saved and filled nothing.
+    if (reply.ok) draw(TEXT.saved, [], "success");
+    else if (Number.isInteger(reply.item) || ["timeout", "host_failed"].includes(reply.code)) draw(reply.message, [], "failure");
+    else draw(TEXT.notSaved, [], "failure", false, reply.message);
     if (reply.ok)
-      draw(
-        reply.logins.length
-          ? "Choose an account, then approve in Apassy."
-          : reply.emptyReason === "username"
-            ? "No login matches this username. Show all accounts to choose another."
-            : "No logins for this site",
-        reply.logins,
-        reply.logins.length
-          ? "list"
-          : reply.emptyReason === "username"
-            ? "filtered"
-            : "empty",
-      );
-    else
-      draw(
-        reply.code === "vault_locked" ? "Your vault is locked" : reply.message,
-        [],
-        "failure",
-        ["not_running", "none_open", "vault_locked"].includes(reply.code),
-      );
+      setTimeout(() => {
+        if (mine === generation) close();
+      }, 2000);
   }
   // Keep all inline fill authority here for the owner-check-window branch.
   async function choose(event, login) {

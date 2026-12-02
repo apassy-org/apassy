@@ -192,8 +192,8 @@ async function handleLoginField(message, sender) {
   if (!(await loginAccess(sender.tab.url))) return failure("site_access", "Enable login suggestions for this site from the Apassy toolbar.");
   const active = await targetTab();
   if (!active || active.id !== sender.tab.id || originOf(active.url) !== sender.origin) return failure("page_changed");
-  if (!message || !["login_suggestions", "login_fill", "login_show"].includes(message.type) ||
-      Object.keys(message).some((key) => !["type", "token", "username", "item", "trustedGesture"].includes(key))) return failure("bad_request");
+  if (!message || !["login_suggestions", "login_fill", "login_show", "login_create"].includes(message.type) ||
+      Object.keys(message).some((key) => !["type", "token", "username", "item", "trustedGesture", "length", "symbols"].includes(key))) return failure("bad_request");
   const target = { tabId: sender.tab.id, frameId: sender.frameId, documentId: sender.documentId,
     origin: sender.origin, url: sender.tab.url, token: message.token, inline: true, generation: loginFeatureGeneration };
   if (!validLoginTarget(target, sender.tab.id, sender.tab.url) || !(await targetCall(target, "read"))?.ok) return failure("page_changed");
@@ -221,10 +221,29 @@ async function handleLoginField(message, sender) {
     }
     return { ok: true, logins, emptyReason };
   }
+  if (message.type === "login_create") return createFromField(message, target, sender);
   const offer = loginOffers.get(key);
   if (!Number.isInteger(message.item) || !offer || Date.now() - offer.at > LOGIN_RESULT_TTL || !offer.items.includes(message.item)) return failure("bad_request");
   loginOffers.delete(key);
   return withBadge(() => fill(target.tabId, target.url, message.item, target, message.trustedGesture === true));
+}
+
+// "Use Strong Password" in the field panel of a sign-up form: the existing "create"
+// (ADR 0021 section 7). The app makes the password, adds the login after its owner
+// check, and only then does the extension fill the new-password fields of this form.
+// The username comes from the bound form, never from the message.
+async function createFromField(message, target, sender) {
+  const { length, symbols } = message;
+  if (Object.keys(message).some((key) => !["type", "token", "length", "symbols", "trustedGesture"].includes(key)) ||
+      message.trustedGesture !== true || typeof symbols !== "boolean" || !Number.isInteger(length) ||
+      length < NEW_LENGTH.min || length > NEW_LENGTH.max) return failure("bad_request");
+  const page = await targetCall(target, "read");
+  if (!page?.ok) return failure("page_changed", "The page changed. Nothing was saved.");
+  if (!count(page.newPasswordFields)) return failure("no_fields", "Apassy found no field for a new password.");
+  const username = field(page.username, 1024);
+  if (!username) return failure("no_username", "Enter an email or username first.");
+  const title = new URL(sender.origin).hostname;
+  return withBadge(() => create(target.tabId, target.url, { title, username, length, symbols }, target, true));
 }
 
 chrome.permissions.onAdded.addListener(() => { reconcileLoginScripts().catch(() => {}); });

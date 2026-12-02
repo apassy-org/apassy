@@ -5,7 +5,8 @@
 // fill function in the page. It is never logged, stored, or sent to the popup.
 // "Save this login" reads the password that the owner typed on the page and
 // sends it straight to the host, the same way. The extension never makes a
-// password: for "New password", Apassy makes it and answers with a fill.
+// password: for "New password" and the field panel's "Use Strong Password",
+// Apassy makes it and answers with a fill.
 // A one-time code goes the same way: from the host straight into the page.
 //
 // Passkeys (the second half of this file): passkey-page.js and
@@ -1751,7 +1752,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleLoginSave(message, sender).then(sendResponse, () => sendResponse(localError("host_failed")));
     return true;
   }
-  if (message && ["login_suggestions", "login_fill", "login_show"].includes(message.type)) {
+  if (message && ["login_suggestions", "login_fill", "login_show", "login_create"].includes(message.type)) {
     handleLoginField(message, sender).then(sendResponse, () => sendResponse(localError("host_failed")));
     return true;
   }

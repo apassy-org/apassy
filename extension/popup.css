@@ -7,7 +7,10 @@
   --edge: #e1e1e5;
   --control: #85858e;
   --blue: #0066d6;
-  --on-blue: #fff;
+  /* The primary button: white on blue in both themes (WCAG AA, 5.4:1 and 7.5:1). */
+  --action: #0066d6;
+  --action-hover: #0052ad;
+  --on-action: #fff;
   --tint: #edf3ff;
   --error: #b42318;
   --good: #25633c;
@@ -25,7 +28,6 @@
     --secondary: #b5b5bd;
     --edge: #424246;
     --blue: #80b8ff;
-    --on-blue: #10233a;
     --tint: #303c50;
     --error: #ffaaa3;
     --good: #9dd5ad;
@@ -115,10 +117,14 @@ button {
   padding: 7px 12px;
 }
 .action {
-  background: var(--blue);
-  color: var(--on-blue);
-  border: 1px solid var(--blue);
+  background: var(--action);
+  color: var(--on-action);
+  border: 1px solid var(--action);
   font-weight: 500;
+}
+.action:hover:not(:disabled) {
+  background: var(--action-hover);
+  border-color: var(--action-hover);
 }
 .secondary,
 .code {
