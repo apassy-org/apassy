@@ -364,7 +364,7 @@ impl Card {
         )
     }
 
-    fn from_run_with_version(
+    pub(crate) fn from_run_with_version(
         qid: &str,
         asker_device: &str,
         asker_name: &str,
@@ -447,6 +447,17 @@ impl Card {
                 allowed_answer_kinds: allowed_answer_kinds(question),
             }),
         }
+    }
+
+    /// The kind of reason that the asking computer gave, from the owner prompt of a card
+    /// v2 (`reason_headline`, inside the sealed card). `None` for a card v1, which has
+    /// none, and for a headline that this version does not know: nothing then says that
+    /// the run is not a cloud run (ADR 0030, amendment 2026-12-02).
+    pub fn reason_kind(&self) -> Option<crate::broker::route_diagnostics::ReasonKind> {
+        let headline = &self.owner_prompt.as_ref()?.reason_headline;
+        crate::broker::route_diagnostics::ReasonKind::ALL
+            .into_iter()
+            .find(|kind| kind.headline() == headline)
     }
 
     /// The counts of section 7.2.

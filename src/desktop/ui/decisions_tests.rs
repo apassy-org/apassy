@@ -38,14 +38,22 @@ const WIDE: Vec2 = Vec2::new(1800.0, 1400.0);
 
 use crate::desktop::fake_relay;
 
-/// Exercise the actual UI send, encrypted relay, signature gate, and asking queue.
-#[test]
-fn remote_classify_and_comment_buttons_settle_the_asking_mac() {
+/// Two Macs of one vault through a fake relay, with the questions on: the asking Mac
+/// with its broker queue, and the answering Mac. The relay and the folders live as long
+/// as the value.
+struct TwoMacs {
+    asker: DesktopApp,
+    sender: DesktopApp,
+    queue: Arc<ApprovalQueue>,
+    item_id: u64,
+    _relay: fake_relay::FakeRelay,
+    _dirs: (TempDir, TempDir),
+}
+
+fn two_macs() -> TwoMacs {
     use crate::questions::{QuestionsConfig, QuestionsWorker};
     use crate::relay::membership::enable_questions;
     use crate::sync::{PendingJoin, RelayConfig, RelaySync};
-    use crate::vault::Environment;
-    use std::time::Instant;
 
     let dir = TempDir::new().unwrap();
     let relay = fake_relay::FakeRelay::start();
@@ -113,6 +121,26 @@ fn remote_classify_and_comment_buttons_settle_the_asking_mac() {
         sender.owner_gate(),
         config,
     ));
+    TwoMacs {
+        asker,
+        sender,
+        queue,
+        item_id,
+        _relay: relay,
+        _dirs: (dir, sender_dir),
+    }
+}
+
+/// Exercise the actual UI send, encrypted relay, signature gate, and asking queue.
+#[test]
+fn remote_classify_and_comment_buttons_settle_the_asking_mac() {
+    use crate::vault::Environment;
+    use std::time::Instant;
+
+    let mut macs = two_macs();
+    let item_id = macs.item_id;
+    let queue = Arc::clone(&macs.queue);
+    let (asker, sender) = (&mut macs.asker, &mut macs.sender);
     let ctx = egui::Context::default();
     for answer in [
         Answer::Development {
@@ -131,7 +159,7 @@ fn remote_classify_and_comment_buttons_settle_the_asking_mac() {
             "Synthetic agent",
             question(vec![unknown], &[AnswerKind::CorrectEnvironment]),
         );
-        let (waiter, pending) = ask(&asker, &queue, 1, template);
+        let (waiter, pending) = ask(asker, &queue, 1, template);
         let start = Instant::now();
         let remote = loop {
             if let Some(remote) = sender
@@ -152,7 +180,7 @@ fn remote_classify_and_comment_buttons_settle_the_asking_mac() {
             );
             std::thread::sleep(Duration::from_millis(10));
         };
-        decisions::apply_remote(&mut sender, &ctx, &remote, answer.clone());
+        decisions::apply_remote(sender, &ctx, &remote, answer.clone());
         if !matches!(answer, Answer::DenyWithComment(_)) {
             assert!(
                 sender.owner.check.is_some(),
@@ -2091,7 +2119,7 @@ fn unlock_prunes_the_previous_values_that_are_no_longer_valid() {
 // ---- Questions of other Macs (relay-questions-v1 section 13). ----
 
 /// A question of the Mac "Synthetic Mac mini" for `run`, as the lister opens it.
-fn remote_opened(pending: &PendingRun) -> crate::questions::OpenedQuestion {
+pub(super) fn remote_opened(pending: &PendingRun) -> crate::questions::OpenedQuestion {
     use crate::questions::{Card, OpenedQuestion, QuestionRecord};
     use crate::vault::{TrustedDevice, TrustedDeviceKind};
     let qid = "oKGio6SlpqeoqaqrrK2urw";
@@ -3787,15 +3815,32 @@ mod window_check {
         assert!(queue.deny(pending.id));
         waiter.join().unwrap().unwrap();
 
-        // A browser or AutoFill request of the owner ends an automatic check.
+        // A fill of the browser ends an automatic check, through the browser socket.
         let (waiter, pending) = guarded(&app, &queue, item_id, 1, "Codex");
         screen.frames(&mut app, 3);
         assert_eq!(
             open_check(&app).and_then(|(_, automatic)| automatic),
             Some(true)
         );
-        app.yield_automatic_question_check(None);
-        assert!(app.owner.check.is_none());
+        let github =
+            super::super::browser_tests::add_login(&mut app, "GitHub", "rafal", &["github.com"]);
+        let ctx = egui::Context::default();
+        let fill = super::super::browser_tests::ask(
+            &mut app,
+            &ctx,
+            crate::browser::wire::Command::Fill {
+                url: "https://github.com/".to_owned(),
+                item: github,
+            },
+        );
+        assert!(fill.try_recv().is_err(), "the fill waits for its own check");
+        assert!(
+            app.owner
+                .check
+                .as_ref()
+                .is_some_and(|dialog| dialog.browser.is_some() && dialog.question.is_none())
+        );
+        app.close_owner_check(Some(&ctx));
         screen.frames(&mut app, 3);
         assert!(app.owner.check.is_none(), "it does not start again");
         assert!(waits(&queue, &pending));
@@ -4076,6 +4121,266 @@ mod window_check {
         }
     }
 
+    /// A passed check whose question went before the next frame (answered on another
+    /// device): its result is ready when the frame starts, and still nothing is
+    /// answered, no other question is approved, and the owner window is not seeded. The
+    /// passed check of the next question, which the queue takes, seeds the window.
+    #[test]
+    fn a_ready_result_counts_only_for_the_shown_question_and_seeds_only_when_taken() {
+        use crate::broker::approvals::OwnerFrequency;
+        let dir = TempDir::new().unwrap();
+        let (mut app, item_id) = unlocked_app_with_item(&dir);
+        let queue = queue_of(&mut app, &dir);
+        let window = app.owner_ui.session.owner_window.clone();
+        window.configure(OwnerFrequency::OneMinute);
+        window.observe(true);
+        window.invalidate();
+        let epoch = app.owner_ui.session.epoch().expect("unlocked");
+        assert!(!window.covers(epoch));
+        let (first_waiter, first) = guarded(&app, &queue, item_id, 1, "Codex");
+        let (second_waiter, second) = guarded(&app, &queue, item_id, 2, "Claude Code");
+        let screen = WindowScreen::new();
+        screen.frames(&mut app, 3);
+        assert_eq!(
+            open_check(&app),
+            Some((OwnerAction::ApproveRun(first.clone()), Some(true)))
+        );
+        // The check of the window passes for the first question and keeps its seed.
+        let proof = app
+            .owner_gate()
+            .authorize_deferred(
+                OwnerAction::ApproveRun(first.clone()),
+                OwnerCheck::passphrase(PASS),
+                &AuthCancel::new(),
+            )
+            .unwrap();
+        assert!(!window.covers(epoch), "a deferred check seeds nothing yet");
+        app.owner.check.as_mut().unwrap().running = Some((
+            CheckMethod::Passphrase,
+            Task::ready(Ok(proof)),
+            AuthCancel::new().cancel_on_drop(),
+        ));
+        assert!(queue.deny(first.id), "answered on another device");
+        assert_eq!(
+            first_waiter.join().unwrap().unwrap().outcome,
+            ApprovalOutcome::Denied
+        );
+        let status = app.status_seq;
+        screen.frames(&mut app, 1);
+        assert_eq!(
+            app.status_seq, status,
+            "the proof was dropped before the queue saw it"
+        );
+        assert!(!window.covers(epoch), "a dropped answer seeds nothing");
+        assert!(waits(&queue, &second), "nothing else is approved");
+        // The next question: its passed check is taken, and only then seeds.
+        screen.frames(&mut app, 2);
+        assert_eq!(
+            open_check(&app),
+            Some((OwnerAction::ApproveRun(second.clone()), Some(true)))
+        );
+        screen.type_and_enter(&mut app, PASS);
+        screen.until(&mut app, "the check ends", |app| app.owner.check.is_none());
+        assert_eq!(
+            second_waiter.join().unwrap().unwrap().outcome,
+            ApprovalOutcome::Approved
+        );
+        assert!(window.covers(epoch), "an answer that took effect seeds");
+    }
+
+    /// The bar of the window's check names the answer it gives, also a remembered
+    /// one, and keeps the other ways to confirm of the owner check sheet.
+    #[test]
+    fn the_check_of_the_window_names_its_answer() {
+        use crate::broker::action_kind::ActionKind;
+        let dir = TempDir::new().unwrap();
+        let (mut app, item_id) = unlocked_app_with_item(&dir);
+        let queue = queue_of(&mut app, &dir);
+        let (waiter, pending) = ask(
+            &app,
+            &queue,
+            1,
+            run(
+                "Codex",
+                question(
+                    vec![item(item_id, "Guarded key")],
+                    &[AnswerKind::InProject(ActionKind::Read)],
+                ),
+            ),
+        );
+        let screen = WindowScreen::new();
+        let window = screen.frames(&mut app, 3);
+        assert!(window.contains("Allow once\n"), "{window}");
+        // No Touch ID helper in a test: system authentication on Linux only.
+        assert_eq!(
+            window.contains(decisions::CHECK_SYSTEM),
+            cfg!(target_os = "linux"),
+            "{window}"
+        );
+        screen.click(&mut app, "Cancel");
+        screen.click(&mut app, "Remember for this project");
+        screen.click(&mut app, "Allow");
+        let window = screen.frames(&mut app, 2);
+        assert!(
+            matches!(
+                app.owner.check.as_ref().map(|dialog| &dialog.request),
+                Some(OwnerRequest::ApproveInProject { .. })
+            ),
+            "{window}"
+        );
+        assert!(window.contains("Allow Read in acme-billing"), "{window}");
+        assert!(window.contains("Passphrase"), "{window}");
+        app.close_owner_check(None);
+        assert!(queue.deny(pending.id));
+        waiter.join().unwrap().unwrap();
+    }
+
+    /// The whole path of a question of another Mac: the window of the answering Mac
+    /// starts the check by itself, the passphrase of the window confirms it, the answer
+    /// is signed and goes through the relay, and the asking Mac approves exactly that run.
+    #[test]
+    fn a_check_of_the_window_answers_a_question_of_another_mac_through_the_relay() {
+        use crate::questions::Card;
+        let mut macs = two_macs();
+        let item_id = macs.item_id;
+        let queue = Arc::clone(&macs.queue);
+        let (waiter, pending) = ask(
+            &macs.asker,
+            &queue,
+            1,
+            run(
+                "Synthetic agent",
+                question(vec![item(item_id, "Guarded key")], &[]),
+            ),
+        );
+        let sender = &mut macs.sender;
+        let start = Instant::now();
+        let remote = loop {
+            if let Some(remote) = sender
+                .owner
+                .questions
+                .as_ref()
+                .unwrap()
+                .view()
+                .remote
+                .into_iter()
+                .find(|remote| remote.question.run.id == pending.id)
+            {
+                break remote;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the question did not arrive"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // Today's asking Mac seals a card v1, which keeps its buttons; a newer one seals
+        // a card v2 that names the reason. The same question, as a card v2.
+        let mut sealed = remote.question.clone();
+        sealed.card = Card::from_run_with_version(
+            &sealed.card.qid,
+            &sealed.card.asker.device,
+            &sealed.card.asker.name,
+            sealed.card.created_at,
+            &sealed.run,
+            2,
+        );
+        let remote_id = sender
+            .owner
+            .questions
+            .as_ref()
+            .unwrap()
+            .insert_remote_for_test(sealed);
+        let screen = WindowScreen::new();
+        screen.frames(sender, 3);
+        assert!(matches!(
+            sender.owner.check.as_ref().map(|dialog| (&dialog.request, dialog.question.as_ref().map(|q| q.automatic))),
+            Some((OwnerRequest::AnswerRemoteQuestion { remote_id: id, .. }, Some(true))) if *id == remote_id
+        ));
+        assert!(
+            queue.pending().contains(&pending),
+            "nothing before the check"
+        );
+        screen.type_and_enter(sender, PASS);
+        screen.until(sender, "the check ends", |app| app.owner.check.is_none());
+        sender.settle_remote_answers_for_test();
+        let settled = waiter.join().unwrap().unwrap();
+        assert_eq!(settled.outcome, ApprovalOutcome::Approved);
+        assert!(!queue.pending().contains(&pending));
+    }
+
+    /// A question of this computer and one of another computer with nearly the same
+    /// time left: the remote one counts whole seconds, so by time left alone the two
+    /// would swap places every second and cancel each other's check. The window keeps
+    /// the order in which it saw them: one check, for the first, for seconds on end.
+    #[test]
+    fn local_and_remote_questions_with_close_deadlines_keep_their_places() {
+        use crate::questions::{QuestionsConfig, QuestionsWorker};
+        let dir = TempDir::new().unwrap();
+        let (mut app, item_id) = unlocked_app_with_item(&dir);
+        let queue = queue_of(&mut app, &dir);
+        let BrokerState::Running(handle) = &app.broker else {
+            panic!("the broker runs");
+        };
+        let timeout = handle.approval_timeout().as_secs();
+        let worker = QuestionsWorker::start(
+            Arc::clone(&queue),
+            app.owner_ui.session.shared_vault(),
+            app.owner_gate(),
+            QuestionsConfig {
+                question_wait: Duration::from_secs(300),
+                tick: Duration::from_millis(50),
+                device_name: "Synthetic MacBook".to_owned(),
+                ..QuestionsConfig::default()
+            },
+        );
+        let (waiter, local) = guarded(&app, &queue, item_id, 1, "Codex");
+        let mut pending = run(
+            "claude-code",
+            question(vec![item(item_id, "Guarded key")], &[]),
+        );
+        pending.id = 41;
+        let mut opened = remote_opened(&pending);
+        let mut asked = opened.run.clone();
+        asked.question.reason = crate::broker::route_diagnostics::ReasonKind::Other;
+        opened.card = crate::questions::Card::from_run_with_version(
+            &opened.card.qid,
+            &opened.card.asker.device,
+            &opened.card.asker.name,
+            opened.card.created_at,
+            &asked,
+            2,
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        opened.record.expires_at = now + timeout;
+        worker.insert_remote_for_test(opened);
+        app.owner.questions = Some(worker);
+        let screen = WindowScreen::new();
+        screen.frames(&mut app, 2);
+        let identity = app.owner.check.as_ref().expect("a check").identity;
+        assert_eq!(
+            open_check(&app).and_then(|(_, automatic)| automatic),
+            Some(true),
+            "one of the two starts its check"
+        );
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(2500) {
+            screen.frame(&mut app, Vec::new());
+            assert_eq!(
+                app.owner.check.as_ref().map(|dialog| dialog.identity),
+                Some(identity),
+                "the first question keeps its place and its check"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        app.close_owner_check(None);
+        assert!(queue.deny(local.id));
+        waiter.join().unwrap().unwrap();
+    }
+
     /// A question that labels an unknown credential, a cloud run, and a question of
     /// another computer: the first two keep their buttons; the last starts the check of
     /// "Allow Once" for exactly that question and answer, as its click does.
@@ -4121,8 +4426,47 @@ mod window_check {
         );
         pending.id = 41;
         let opened = remote_opened(&pending);
-        let remote_id = worker.insert_remote_for_test(opened.clone());
+        // The card as a newer asking computer seals it (v2): its owner prompt names the
+        // kind of reason. The run of a card has no reason on this computer.
+        let v2 = |reason: crate::broker::route_diagnostics::ReasonKind| {
+            let mut asked = opened.run.clone();
+            asked.question.reason = reason;
+            let mut sealed = opened.clone();
+            sealed.card = crate::questions::Card::from_run_with_version(
+                &opened.card.qid,
+                &opened.card.asker.device,
+                &opened.card.asker.name,
+                opened.card.created_at,
+                &asked,
+                2,
+            );
+            sealed
+        };
+        use crate::broker::route_diagnostics::ReasonKind;
         app.owner.questions = Some(worker);
+        let insert = |app: &DesktopApp, card| {
+            app.owner
+                .questions
+                .as_ref()
+                .expect("the worker")
+                .insert_remote_for_test(card)
+        };
+        // A card v1 names no reason, and a cloud run of a card v2 is a cloud run: both
+        // keep their buttons. The same question again replaces the one before.
+        for (label, card) in [
+            ("card v1", opened.clone()),
+            ("cloud run", v2(ReasonKind::CloudAgent)),
+        ] {
+            let remote_id = insert(&app, card);
+            let window = screen.frames(&mut app, 4);
+            assert!(
+                window.contains("from Synthetic Mac mini"),
+                "{label}: {window}"
+            );
+            assert!(app.owner.check.is_none(), "{label} ({remote_id})");
+        }
+        let sealed = v2(ReasonKind::Other);
+        let remote_id = insert(&app, sealed.clone());
         screen.frames(&mut app, 3);
         let dialog = app.owner.check.as_ref().expect("the check starts");
         assert!(matches!(
@@ -4132,7 +4476,7 @@ mod window_check {
         ));
         assert_eq!(
             Some(dialog.request.action()),
-            remote_owner_action(&opened, &Choice::ApproveOnce)
+            remote_owner_action(&sealed, &Choice::ApproveOnce)
         );
         assert_eq!(
             dialog

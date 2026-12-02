@@ -98,8 +98,19 @@ struct Request {
         else {
             throw HelperError(.invalidRequest, "The field \"\(name)\" must have \(min) to \(max) characters and no control characters.")
         }
-        return value
+        return singleLine(value)
     }
+}
+
+/// `value` on one line: a line or paragraph separator (U+2028, U+2029, and the other
+/// newlines that are not control characters) becomes "?", as in the app's own text
+/// (`shown_path`). Control and format characters are refused before.
+func singleLine(_ value: String) -> String {
+    var scalars = String.UnicodeScalarView()
+    for scalar in value.unicodeScalars {
+        scalars.append(CharacterSet.newlines.contains(scalar) ? "?" : scalar)
+    }
+    return String(scalars)
 }
 
 /// Write one response line to stdout and flush it.

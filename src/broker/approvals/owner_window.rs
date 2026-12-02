@@ -336,6 +336,38 @@ impl OwnerWindow {
         ))
     }
 }
+/// The seed of the window from one passed local check, kept back until the action of
+/// the check took effect ([`super::OwnerGate::authorize_deferred`]; ADR 0030, amendment
+/// 2026-12-02). Dropped, it seeds nothing. Only the desktop applies one.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) struct WindowSeed {
+    window: OwnerWindow,
+    epoch: [u8; 32],
+    method: super::CheckMethod,
+    generation: u64,
+}
+impl WindowSeed {
+    pub(crate) fn new(
+        window: OwnerWindow,
+        epoch: [u8; 32],
+        method: super::CheckMethod,
+        generation: u64,
+    ) -> Self {
+        Self {
+            window,
+            epoch,
+            method,
+            generation,
+        }
+    }
+    /// Seed the window as the check would have when it passed: nothing after a lock, a
+    /// sleep or another revocation since the check began.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn apply(self) {
+        self.window.seed(self.epoch, self.method, self.generation);
+    }
+}
 fn healthy(s: &State, _now: Duration) -> bool {
     s.healthy_at.is_some() && s.verified.is_none_or(|v| v.lifecycle == s.lifecycle)
 }

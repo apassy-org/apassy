@@ -268,6 +268,26 @@ pub fn folder_is_broad(folder: &str) -> bool {
     folder_is_broad_with(Path::new(folder), home.as_deref())
 }
 
+/// A command as a shell would read it: an argument with a space or a quote is quoted.
+/// The question window and the Touch ID text of Allow once show it this way.
+pub fn shell_words(command: &[String]) -> String {
+    command
+        .iter()
+        .map(|arg| {
+            let plain = !arg.is_empty()
+                && arg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c));
+            if plain {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// A path for a card or a dialog: control and direction characters become `?`, and a
 /// path longer than `max` characters keeps its start and its end around `…`. Only the
 /// text on screen changes. A proof always names the exact path.
@@ -278,10 +298,13 @@ pub fn shown_path(path: &str, max: usize) -> String {
             // Foundation's controlCharacters also contains Unicode format (Cf)
             // scalars. Keep display text acceptable to the native owner prompt.
             // Unicode 17: ucd/extracted/DerivedGeneralCategory.txt, category Cf.
+            // Line and paragraph separators (Zl, Zp) would break the one line too.
             let hidden = c.is_control()
                 || matches!(
                     c,
                     '\u{00AD}'
+                        | '\u{2028}'
+                        | '\u{2029}'
                         | '\u{0600}'..='\u{0605}'
                         | '\u{061C}'
                         | '\u{06DD}'
@@ -655,6 +678,9 @@ struct QueueState {
     /// When each waiting run started to wait. It is not part of the run, so the
     /// equality of two runs (and an owner proof for one) does not depend on it.
     waiting_since: BTreeMap<u64, Instant>,
+    /// When each waiting run stops waiting. [`ApprovalQueue::approve`] refuses a run past
+    /// it under the queue lock, so a decision that its waiter finds was taken in time.
+    deadlines: BTreeMap<u64, Instant>,
     /// How the latest runs ended, oldest first ([`ApprovalQueue::take_ended`]).
     ended: std::collections::VecDeque<RunEnd>,
     /// The device of an answer through the relay that the questions worker hands to the
@@ -849,6 +875,14 @@ impl ApprovalQueue {
         // Waiting for the queue mutex must not preserve expired/revoked authority.
         if !proof.is_fresh() {
             return Err(ApprovalRefusal::Stale);
+        }
+        // A run past its deadline no longer waits, also before its waiter wakes to end it.
+        if state
+            .deadlines
+            .get(&confirmed.id)
+            .is_some_and(|deadline| Instant::now() >= *deadline)
+        {
+            return Err(ApprovalRefusal::NotWaiting);
         }
         if let Some(question) = state.questions.get(&confirmed.id) {
             proof
@@ -1238,6 +1272,7 @@ impl ApprovalQueue {
         let answered_on = state.answer_devices.remove(&id);
         state.pending.retain(|run| run.id != id);
         state.waiting_since.remove(&id);
+        state.deadlines.remove(&id);
         state.offers.remove(&id);
         state.evaluation_offers.remove(&id);
         state.questions.remove(&id);
@@ -1273,6 +1308,7 @@ impl ApprovalQueue {
         state.answer_devices.remove(&id);
         state.pending.retain(|pending| pending.id != id);
         state.waiting_since.remove(&id);
+        state.deadlines.remove(&id);
         state.offers.remove(&id);
         state.evaluation_offers.remove(&id);
         state.questions.remove(&id);
@@ -1291,6 +1327,7 @@ impl ApprovalQueue {
         }
         state.pending.clear();
         state.waiting_since.clear();
+        state.deadlines.clear();
         state.offers.clear();
         state.evaluation_offers.clear();
         state.questions.clear();
@@ -1477,6 +1514,7 @@ impl ApprovalQueue {
                 run.question.id = id;
                 state.pending.push(run);
                 state.waiting_since.insert(id, Instant::now());
+                state.deadlines.insert(id, deadline);
                 if let Some(offer) = offer {
                     state.offers.insert(id, offer);
                 }
@@ -1525,6 +1563,8 @@ impl ApprovalQueue {
             if superseded(&state) {
                 return Err(QuestionRefusal::Superseded);
             }
+            // An approval is only recorded before the deadline, under this lock
+            // ([`Self::approve`]): a decision found here came in time.
             if let Some(decision) = state.decisions.remove(&id) {
                 let outcome = Self::outcome_of(decision.answer);
                 return Ok(Settled {
@@ -1816,6 +1856,41 @@ mod tests {
             .get(&id)
             .map_or([0; 32], |question| question.session);
         OwnerProof::issue_for_test(OwnerAction::ApproveRun(run), epoch, Instant::now())
+    }
+
+    /// A proof that passed just after the deadline of its run approves nothing, also
+    /// while the waiter of the run has not woken yet to end it; before the deadline the
+    /// same proof approves.
+    #[test]
+    fn an_approval_past_the_deadline_is_refused_under_the_queue_lock() {
+        let queue = Arc::new(ApprovalQueue::new());
+        let waiter = start_waiter(&queue);
+        let id = wait_until_pending(&queue);
+        let deadline = queue
+            .state()
+            .deadlines
+            .get(&id)
+            .copied()
+            .expect("a deadline");
+        assert!(deadline > Instant::now());
+        // The waiter sleeps until its own deadline: only the queue's copy moves.
+        let past = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("a past instant");
+        queue.state().deadlines.insert(id, past);
+        assert_eq!(
+            queue.approve(proof_for(&queue, id)),
+            Err(ApprovalRefusal::NotWaiting)
+        );
+        assert!(queue.state().decisions.is_empty(), "nothing was decided");
+        assert!(queue.pending().iter().any(|run| run.id == id));
+        queue.state().deadlines.insert(id, deadline);
+        assert_eq!(queue.approve(proof_for(&queue, id)), Ok(()));
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Approved);
+        assert!(
+            queue.state().deadlines.is_empty(),
+            "the deadline goes with the run"
+        );
     }
 
     fn start_waiter(queue: &Arc<ApprovalQueue>) -> std::thread::JoinHandle<ApprovalOutcome> {

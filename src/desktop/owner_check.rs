@@ -71,6 +71,14 @@ impl<T: Send + 'static> Task<T> {
         Self { result }
     }
 
+    /// A task whose result is there already, for a test.
+    #[cfg(test)]
+    pub(crate) fn ready(value: T) -> Self {
+        let (sender, result) = mpsc::channel();
+        let _ = sender.send(value);
+        Self { result }
+    }
+
     pub(crate) fn poll(&self) -> TaskPoll<T> {
         match self.result.try_recv() {
             Ok(value) => TaskPoll::Done(value),
@@ -2885,6 +2893,10 @@ pub struct OwnerFlows {
     /// by value, so it works once. A lock drops it; it is bound to the vault session and
     /// lives 60 s.
     pub(crate) connect_proof: Option<OwnerProof>,
+    /// The window seed of the passed check of a question window, while its answer is
+    /// done: only an answer that took effect seeds the owner window (ADR 0030,
+    /// amendment 2026-12-02).
+    pub(crate) deferred_seed: Option<crate::broker::approvals::owner_window::WindowSeed>,
 }
 
 impl OwnerFlows {
@@ -3172,10 +3184,11 @@ impl DesktopApp {
         );
     }
 
-    /// A browser, AutoFill or passkey request of the owner comes before a check that the
-    /// question window started by itself: that check ends, and nothing is answered. The
-    /// window shows the question with its answers, and does not start it again.
-    pub(crate) fn yield_automatic_question_check(&mut self, ctx: Option<&egui::Context>) {
+    /// Whether an owner check is open for a browser, AutoFill or passkey request, which
+    /// then gets `busy`. A check that the question window started by itself gives way
+    /// first: it ends, and nothing is answered. The window shows the question with its
+    /// answers, and does not start it again. One place for every such request.
+    pub(crate) fn owner_check_busy(&mut self, ctx: &egui::Context) -> bool {
         if self
             .owner
             .check
@@ -3183,8 +3196,9 @@ impl DesktopApp {
             .and_then(|dialog| dialog.question.as_ref())
             .is_some_and(|question| question.automatic)
         {
-            self.close_owner_check(ctx);
+            self.close_owner_check(Some(ctx));
         }
+        self.owner.check.is_some()
     }
 
     /// Called only after the owner clicks Allow once for this exact pending run.
@@ -3239,10 +3253,17 @@ impl DesktopApp {
         let cancel = AuthCancel::new();
         let cancel_on_drop = cancel.cancel_on_drop();
         dialog.message = None;
+        // A check of the question window keeps its window seed back until its answer
+        // took effect.
+        let deferred = dialog.question.is_some();
         dialog.running = Some((
             method,
             Task::spawn(ctx, move || {
-                gate.authorize_cancellable(action, check, &cancel)
+                if deferred {
+                    gate.authorize_deferred(action, check, &cancel)
+                } else {
+                    gate.authorize_cancellable(action, check, &cancel)
+                }
             }),
             cancel_on_drop,
         ));
@@ -3261,6 +3282,7 @@ impl DesktopApp {
     /// Close the dialog. The passphrase field and its undo history are erased.
     pub(crate) fn close_owner_check(&mut self, ctx: Option<&egui::Context>) {
         self.owner.check_probe = None;
+        self.owner.deferred_seed = None;
         if let Some(mut dialog) = self.owner.check.take() {
             dialog.passphrase.zeroize();
         }
@@ -3733,7 +3755,10 @@ impl DesktopApp {
             }
             OwnerRequest::AnswerRemoteQuestion {
                 remote_id, choice, ..
-            } => self.answer_remote_question(remote_id, choice, Some(proof)),
+            } => {
+                let seed = self.owner.deferred_seed.take();
+                self.answer_remote_question(remote_id, choice, Some(proof), seed);
+            }
             OwnerRequest::SaveRemoteCredential { remote_id, .. } => self.send_remote_credential(
                 remote_id,
                 crate::questions::credential_request::Choice::Save,
@@ -4067,6 +4092,14 @@ impl DesktopApp {
         }
         let before = self.status_seq;
         self.complete_owner_request(request, proof);
+        // The window seed of a check of the question window: only an answer that took
+        // effect seeds the owner window.
+        if let Some(seed) = self.owner.deferred_seed.take()
+            && self.status_seq != before
+            && self.status_kind == super::StatusKind::Ok
+        {
+            seed.apply();
+        }
         if let Some(ticket) = origin {
             self.answer_cli_ticket(ticket, before);
         }
@@ -4190,15 +4223,34 @@ impl DesktopApp {
         // A check of the question window: a passphrase stays possible in the window,
         // and any other failure ends the check with nothing answered. The window then
         // shows the answers again (ADR 0030, amendment 2026-12-02).
-        if dialog.question.is_some() {
-            match &result {
-                Ok(_) => {}
-                Err(OwnerAuthError::WrongPassphrase | OwnerAuthError::EmptyPassphrase) => {}
+        if let Some(question) = dialog.question.clone() {
+            match result {
+                // The answer of a passed check counts only for the question as the window
+                // shows it now: still first, unexpired and unchanged. Otherwise the proof
+                // and its window seed are dropped, and nothing is answered.
+                Ok(mut proof) => {
+                    let seed = proof.take_window_seed();
+                    if !super::ui::window_shows_question(self, &question) {
+                        drop((proof, seed));
+                        self.close_owner_check(Some(ctx));
+                        return;
+                    }
+                    let Some(dialog) = self.owner.check.take() else {
+                        return;
+                    };
+                    self.owner.deferred_seed = seed;
+                    self.finish_owner_check(dialog, proof);
+                    self.owner.deferred_seed = None;
+                }
+                // A wrong or empty passphrase: the field stays open for another try.
+                Err(err @ (OwnerAuthError::WrongPassphrase | OwnerAuthError::EmptyPassphrase)) => {
+                    dialog.message = Some(err.message());
+                }
+                // "Use Passphrase", or no Touch ID: the passphrase field of the window.
                 Err(
                     OwnerAuthError::PassphraseRequested | OwnerAuthError::TouchIdUnavailable { .. },
                 ) => {
                     dialog.message = None;
-                    return;
                 }
                 Err(err) => {
                     let message = (!matches!(
@@ -4210,9 +4262,9 @@ impl DesktopApp {
                     if let Some(message) = message {
                         self.set_err(message);
                     }
-                    return;
                 }
             }
+            return;
         }
         match result {
             Ok(proof) => {

@@ -906,6 +906,14 @@ impl OwnerAction {
             Self::RemovePasskey { .. } => "Remove a passkey",
             Self::DeleteItem { .. } => "Delete a credential",
             Self::AllowAccessOnce { .. } | Self::ApproveRun(_) => "Allow once",
+            Self::AnswerRemoteQuestion { answer, .. }
+                if matches!(**answer, Self::ApproveRun(_)) =>
+            {
+                concat!("Allow once for another ", crate::computer!())
+            }
+            Self::AnswerRemoteQuestion { .. } => {
+                concat!("Answer for another ", crate::computer!())
+            }
             Self::QuestionDevelopment { .. } => "Allow Development",
             Self::ClassifyRemoteRun { environment, .. } => match environment {
                 crate::vault::Environment::Development => "Allow as Development",
@@ -976,21 +984,27 @@ impl OwnerAction {
     /// so the prompt says what the touch approves. Agent text, cleaned and clipped to the
     /// helper's limit; never a title. The vault records [`Self::reason`], which has no
     /// command.
+    ///
+    /// For a question of another computer the text starts with that computer, so a
+    /// clipped text never loses it, and the title names the remote answer. Control,
+    /// format and line-separator characters become `?` in every text.
     pub fn touch_id_reason(&self) -> String {
-        let text = match self {
-            Self::ApproveRun(run) => run_touch_id_reason(run),
-            Self::AnswerRemoteQuestion { asker, answer, .. }
-                if matches!(**answer, Self::ApproveRun(_)) =>
-            {
-                format!(
-                    "{} on {}",
-                    answer.touch_id_reason(),
-                    short_device_name(asker)
-                )
+        match self {
+            Self::ApproveRun(run) => run_touch_id_reason(run, MAX_REASON_CHARS),
+            Self::AnswerRemoteQuestion { asker, answer, .. } => {
+                let prefix = format!(
+                    "on {}: ",
+                    clipped(&short_device_name(asker), MAX_AGENT_NAME_CHARS)
+                );
+                let room = MAX_REASON_CHARS.saturating_sub(prefix.chars().count());
+                let rest = match &**answer {
+                    Self::ApproveRun(run) => run_touch_id_reason(run, room),
+                    other => clipped(&other.reason(), room),
+                };
+                format!("{prefix}{rest}")
             }
-            _ => return self.reason(),
-        };
-        clipped(&text, MAX_REASON_CHARS)
+            _ => clipped(&self.reason(), MAX_REASON_CHARS),
+        }
     }
 
     /// Supporting purpose text, also used by the system-dialog fallback.
@@ -1628,29 +1642,58 @@ pub fn grant_has_production(offer: &FirstUseOffer, chosen: &[FirstUseDeclaration
 }
 
 /// Agent name for the prompt: printable characters only, at most 40 characters.
-/// "approve a run of agent "NAME" with KEY, KEY: COMMAND…": the Touch ID text of Allow
-/// once. At most 153 characters, so " on MAC" of a remote question still fits in 200.
-fn run_touch_id_reason(run: &PendingRun) -> String {
+/// "approve a run of agent "NAME" with KEY, KEY +2: COMMAND…": the Touch ID text of
+/// Allow once, at most `max` characters. The credentials that do not fit count as "+N",
+/// and the command is quoted as the question window shows it ([`super::shell_words`]),
+/// so its arguments keep their boundaries before it is clipped.
+fn run_touch_id_reason(run: &PendingRun, max: usize) -> String {
     const ITEMS: usize = 44;
-    const COMMAND: usize = 36;
     let mut text = format!("approve a run of agent \"{}\"", short_name(run));
-    let items = run
+    let names: Vec<&str> = run
         .question
         .items
         .iter()
         .map(|item| item.name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    if !items.trim().is_empty() {
+        .collect();
+    if !names.is_empty() {
         text.push_str(" with ");
-        text.push_str(&clipped(&items, ITEMS));
+        text.push_str(&item_list(&names, ITEMS));
     }
-    let command = run.command.join(" ");
-    if !command.trim().is_empty() {
+    let command = super::shell_words(&run.command);
+    let room = max.saturating_sub(text.chars().count() + 2);
+    if !command.trim().is_empty() && room >= 8 {
         text.push_str(": ");
-        text.push_str(&clipped(&command, COMMAND));
+        text.push_str(&clipped(&command, room));
     }
-    text
+    clipped(&text, max)
+}
+
+/// The credential names, as many whole names as fit in `max` characters, and "+N" for
+/// the others: "GitHub token +2". A first name longer than that is clipped.
+fn item_list(names: &[&str], max: usize) -> String {
+    let names: Vec<String> = names
+        .iter()
+        .map(|name| clipped(name, MAX_AGENT_NAME_CHARS))
+        .collect();
+    let more = |shown: usize| {
+        let rest = names.len() - shown;
+        if rest > 0 {
+            format!(" +{rest}")
+        } else {
+            String::new()
+        }
+    };
+    for shown in (1..=names.len()).rev() {
+        let text = format!("{}{}", names[..shown].join(", "), more(shown));
+        if text.chars().count() <= max {
+            return text;
+        }
+    }
+    let suffix = more(1);
+    format!(
+        "{}{suffix}",
+        clipped(&names[0], max.saturating_sub(suffix.chars().count()))
+    )
 }
 
 /// `text` for a native prompt: control and format characters become `?`, and a longer
@@ -1996,6 +2039,9 @@ pub struct OwnerProof {
     issued: Instant,
     window: Option<super::owner_window::WindowProof>,
     local_generation: Option<(super::owner_window::OwnerWindow, u64)>,
+    /// The window seed of a check that keeps it back ([`OwnerGate::authorize_deferred`]).
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    seed: Option<super::owner_window::WindowSeed>,
 }
 
 /// Why a guarded action refused a proof.
@@ -2030,6 +2076,7 @@ impl OwnerProof {
             issued: Instant::now(),
             window: None,
             local_generation: None,
+            seed: None,
         }
     }
 
@@ -2044,6 +2091,7 @@ impl OwnerProof {
             issued,
             window: None,
             local_generation: None,
+            seed: None,
         }
     }
 
@@ -2063,6 +2111,14 @@ impl OwnerProof {
 
     pub fn action(&self) -> &OwnerAction {
         &self.action
+    }
+
+    /// The window seed that the check of this proof kept back
+    /// ([`OwnerGate::authorize_deferred`]): the caller applies it once the action took
+    /// effect, and drops it otherwise. `None` for any other proof.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn take_window_seed(&mut self) -> Option<super::owner_window::WindowSeed> {
+        self.seed.take()
     }
 
     pub fn method(&self) -> CheckMethod {
@@ -2208,7 +2264,7 @@ impl OwnerGate {
         action: OwnerAction,
         check: OwnerCheck,
     ) -> Result<OwnerProof, OwnerAuthError> {
-        self.authorize_with(action, check, None)
+        self.authorize_with(action, check, None, false)
     }
 
     /// [`OwnerGate::authorize`] that `cancel` can stop. Use a new handle for each check.
@@ -2225,7 +2281,22 @@ impl OwnerGate {
         check: OwnerCheck,
         cancel: &AuthCancel,
     ) -> Result<OwnerProof, OwnerAuthError> {
-        self.authorize_with(action, check, Some(cancel))
+        self.authorize_with(action, check, Some(cancel), false)
+    }
+
+    /// [`OwnerGate::authorize_cancellable`] that does not seed the window when the check
+    /// passes: the proof keeps the seed ([`OwnerProof::take_window_seed`]), and the caller
+    /// applies it only after the action took effect. The question window uses it, so a
+    /// check whose answer it drops or the queue refuses never opens the window (ADR 0030,
+    /// amendment 2026-12-02).
+    #[cfg(feature = "desktop")]
+    pub(crate) fn authorize_deferred(
+        &self,
+        action: OwnerAction,
+        check: OwnerCheck,
+        cancel: &AuthCancel,
+    ) -> Result<OwnerProof, OwnerAuthError> {
+        self.authorize_with(action, check, Some(cancel), true)
     }
 
     fn authorize_with(
@@ -2233,6 +2304,7 @@ impl OwnerGate {
         action: OwnerAction,
         check: OwnerCheck,
         cancel: Option<&AuthCancel>,
+        defer_seed: bool,
     ) -> Result<OwnerProof, OwnerAuthError> {
         if self.session().is_err() && action.allowed_without_vault() {
             return self.authorize_without_vault(action, check, cancel);
@@ -2250,8 +2322,17 @@ impl OwnerGate {
                 proof.local_generation = Some((self.window.clone(), generation));
             }
         }
-        if let Ok(proof) = &result {
-            self.window.seed(proof.epoch, proof.method, generation);
+        if let Ok(proof) = &mut result {
+            if defer_seed {
+                proof.seed = Some(super::owner_window::WindowSeed::new(
+                    self.window.clone(),
+                    proof.epoch,
+                    proof.method,
+                    generation,
+                ));
+            } else {
+                self.window.seed(proof.epoch, proof.method, generation);
+            }
         }
         result
     }
@@ -3679,9 +3760,11 @@ mod touch_id_title_tests {
     use super::OwnerAction;
 
     /// Owner 2026-12-02: the Touch ID text of Allow once names the agent, the
-    /// credentials and the start of the command, also for a question of another
-    /// computer; it stays within the helper's limit, has no control character, and the
-    /// title stays fixed. The vault's record keeps the old text, without the command.
+    /// credentials and the start of the command. The command keeps the quoting of the
+    /// question window; credentials that do not fit count as "+N"; a question of another
+    /// computer starts with that computer and has its own title; control, format and
+    /// line-separator characters never reach the helper. The vault's record keeps the
+    /// old text, without the command.
     #[test]
     fn the_touch_id_text_of_allow_once_names_the_agent_the_credentials_and_the_command() {
         use super::super::{PendingRun, QuestionInfo, QuestionItem};
@@ -3706,6 +3789,11 @@ mod touch_id_title_tests {
                 ..QuestionInfo::default()
             },
         };
+        let remote = |asker: &str, run: PendingRun| OwnerAction::AnswerRemoteQuestion {
+            qid: "synthetic-qid".into(),
+            asker: asker.to_owned(),
+            answer: Box::new(OwnerAction::ApproveRun(run)),
+        };
         let short = OwnerAction::ApproveRun(run(
             "Codex",
             vec![item("Stripe key"), item("Deploy token")],
@@ -3713,40 +3801,107 @@ mod touch_id_title_tests {
         ));
         assert_eq!(
             short.touch_id_reason(),
-            "approve a run of agent \"Codex\" with Stripe key, Deploy token: curl https://api.stripe.com/v1/payo…"
+            "approve a run of agent \"Codex\" with Stripe key, Deploy token: curl https://api.stripe.com/v1/payouts"
         );
         assert_eq!(short.reason(), "approve a run of agent \"Codex\"");
         assert_eq!(short.touch_id_title(), "Allow once");
-        let long = run(
-            &"Agent\u{202e}\n".repeat(30),
-            (0..9)
-                .map(|n| item(&format!("Credential\tnumber {n}")))
-                .collect(),
-            vec!["sh".into(), "-c".into(), "make deploy\n".repeat(40)],
+
+        // The arguments keep their boundaries: quoted as the window shows them.
+        let quoted = OwnerAction::ApproveRun(run(
+            "Codex",
+            vec![item("Stripe key")],
+            vec!["sh".into(), "-c".into(), "rm -rf build; make deploy".into()],
+        ));
+        assert!(
+            quoted
+                .touch_id_reason()
+                .ends_with(": sh -c 'rm -rf build; make deploy'"),
+            "{}",
+            quoted.touch_id_reason()
         );
-        let remote = OwnerAction::AnswerRemoteQuestion {
-            qid: "synthetic-qid".into(),
-            asker: "Synthetic Mac mini with a long name".repeat(3),
-            answer: Box::new(OwnerAction::ApproveRun(long.clone())),
-        };
-        for action in [OwnerAction::ApproveRun(long), remote.clone()] {
+
+        // The credentials that do not fit count.
+        let many = OwnerAction::ApproveRun(run(
+            "Codex",
+            (0..9)
+                .map(|n| item(&format!("Credential number {n}")))
+                .collect(),
+            vec!["true".into()],
+        ));
+        assert!(
+            many.touch_id_reason()
+                .contains(" with Credential number 0, Credential number 1 +7: true"),
+            "{}",
+            many.touch_id_reason()
+        );
+
+        // Agent text cannot break the line or turn the text around.
+        let hostile = run(
+            &"Agent\u{202e}\u{2028}\n".repeat(30),
+            (0..9)
+                .map(|n| item(&format!("Key\u{2029}{n}\t\u{2066}")))
+                .collect(),
+            vec!["sh".into(), "-c".into(), "make deploy\u{2028}\n".repeat(40)],
+        );
+        let device = "Synthetic Mac mini";
+        for action in [
+            OwnerAction::ApproveRun(hostile.clone()),
+            remote(device, hostile.clone()),
+            remote(&format!("{device}\u{2028}\u{202e}"), hostile.clone()),
+        ] {
             let text = action.touch_id_reason();
             assert!(
                 text.chars().count() <= crate::native::MAX_REASON_CHARS,
                 "{text}"
             );
-            assert!(!text.chars().any(char::is_control), "{text}");
-            assert!(!text.contains('\u{202e}'), "{text}");
-            assert!(text.contains(" with Credential?number 0"), "{text}");
-            assert!(text.contains(": sh -c make deploy?"), "{text}");
+            assert!(
+                !text.chars().any(|c| c.is_control()
+                    || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202e}' | '\u{2066}')),
+                "{text:?}"
+            );
+            assert!(text.contains(" with Key?0"), "{text}");
+            assert!(text.contains(": sh -c 'make deploy??"), "{text}");
         }
-        assert!(
-            remote
-                .touch_id_reason()
-                .ends_with(" on Synthetic Mac mini with a long nameSynth"),
-            "{}",
-            remote.touch_id_reason()
+
+        // Another computer: first, never clipped, with a title of its own.
+        let long = run(
+            &"A".repeat(40),
+            (0..3).map(|n| item(&format!("{n}").repeat(40))).collect(),
+            vec!["x".repeat(300)],
         );
+        let asked = remote(device, long);
+        let text = asked.touch_id_reason();
+        assert!(
+            text.starts_with("on Synthetic Mac mini: approve a run of agent"),
+            "{text}"
+        );
+        assert!(text.contains(" +2: "), "{text}");
+        assert!(text.ends_with('…'), "{text}");
+        assert_eq!(
+            text.chars().count(),
+            crate::native::MAX_REASON_CHARS,
+            "{text}"
+        );
+        assert_eq!(
+            asked.touch_id_title(),
+            concat!("Allow once for another ", crate::computer!())
+        );
+        assert!(asked.reason().ends_with(" on Synthetic Mac mini"));
+        let other = OwnerAction::AnswerRemoteQuestion {
+            qid: "synthetic-qid".into(),
+            asker: device.into(),
+            answer: Box::new(OwnerAction::Reveal { item_id: 1 }),
+        };
+        assert_eq!(
+            other.touch_id_title(),
+            concat!("Answer for another ", crate::computer!())
+        );
+        assert!(
+            other
+                .touch_id_reason()
+                .starts_with("on Synthetic Mac mini: ")
+        );
+
         // Another action keeps its reason.
         let reveal = OwnerAction::Reveal { item_id: 1 };
         assert_eq!(reveal.touch_id_reason(), reveal.reason());

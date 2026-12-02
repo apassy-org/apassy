@@ -244,24 +244,44 @@ App Nap, or real lock-after-display-sleep timing acceptance.
 Owner decision: the owner check of a question starts when the floating question
 window shows it, and the window shows above every app.
 
-- What starts: for the question that the window shows (oldest first, one at a
-  time), the fresh check of **Allow once** for exactly that run, once per question:
-  Touch ID, or a focused passphrase field in the window when Touch ID is not
-  available. It also applies to a question of another computer of the account. Its
-  Touch ID text names the agent, the credentials and the start of the command; the
-  vault still records the old text, without the command.
+- Order: the window shows the questions in the order it first saw them (oldest
+  first; questions seen in the same frame by time left). A question keeps its
+  place while it waits, so a question of another computer never swaps places with
+  one of this computer.
+- What starts: for the question that the window shows, once per question, the
+  fresh check of **Allow once** for exactly that run: Touch ID, or a focused
+  passphrase field in the window when Touch ID is not available. A question of
+  another computer starts only when its card names a kind of reason other than a
+  cloud run (card v2); a card v1, which names none, keeps its buttons.
 - What does not start: a cloud run, a question that labels an unknown credential
   (Allow as dev / prod), connect cards, credential requests and browser debugging.
-  Nothing starts while another owner check, Touch ID unlock or setup runs.
-- Why it is safe: only a fresh check answers. The automatic start has its own source
+  Nothing starts while another owner check, a Touch ID unlock or setup, or
+  "Disconnect AGENT…" is open; the check of the question then starts when they end.
+- Reuse: when the global window would cover a click on Allow, nothing starts, and
+  one click answers. The automatic start has its own source
   (`LocalWindowSource::QuestionShown`) that the window covers for no action, so a
-  reused proof never answers by itself. When the window would cover a click on
-  Allow, nothing starts and the owner clicks once, as before. The proof names the
-  exact run, as for a click. When the window stops showing that question (answered
-  elsewhere, expired, replaced, or behind an older one), the check is cancelled
-  through its `AuthCancel` and its proof is dropped. Cancel or a failed check answers
-  nothing; the window shows its answers again and does not start the check again.
-  An automatic check gives way to a browser or AutoFill request.
+  reused proof never answers by itself.
+- A passed check answers only if the window still shows that question, unexpired
+  and unchanged, when its result arrives; otherwise its proof is dropped. The queue
+  refuses an approval past the run's deadline under its lock. The check keeps its
+  window seed until the answer took effect: a dropped or refused answer never
+  starts the global window.
+- Cancellation: when the window no longer shows that question (answered elsewhere,
+  expired, or replaced under the same number), the check is cancelled through its
+  `AuthCancel`. Cancel, a cancelled or failed Touch ID, or an answer of the window
+  answers nothing; the window shows its answers again, and the check never starts
+  by itself again for that question. A wrong passphrase leaves the field open for
+  another try. The bar names the answer that the check gives and keeps "Use Touch
+  ID" (Linux: "Use system authentication").
+- A browser fill, save, create or update, a browser debugging request, or a macOS
+  AutoFill or passkey request ends an automatic check and gets its own check; a
+  check that the owner started from the window keeps them busy.
+- Text: the Touch ID text of Allow once names the agent, the credentials ("+N" for
+  those that do not fit) and the start of the command, quoted as the window shows
+  it. For a question of another computer the text starts with that computer and the
+  title names the remote answer. Control, format and line-separator characters
+  become `?` (Rust), and the helper turns line separators into `?` too. The vault
+  still records the old text, without the command.
 - Windows: on macOS the question windows move to the status window level, on every
   Space and beside full-screen apps, without taking keyboard focus; the Touch ID
   panel moves above them (pop-up menu level, every Space). Linux keeps always on top.

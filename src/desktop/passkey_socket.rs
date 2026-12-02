@@ -1231,8 +1231,7 @@ impl DesktopApp {
         ticket: PlatformTicket,
         ctx: &egui::Context,
     ) {
-        self.yield_automatic_question_check(Some(ctx));
-        if self.owner.check.is_some() {
+        if self.owner_check_busy(ctx) {
             ticket.fail(
                 "busy",
                 "Another owner check is open in Apassy. Finish it, then try again.",
