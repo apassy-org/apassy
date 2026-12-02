@@ -272,6 +272,24 @@ impl OwnerWindow {
             .map(|at| self.clock.now().saturating_sub(at).as_millis() as u64)
     }
 
+    /// True when the window looks open for `epoch` from its stored state: the checks of
+    /// [`Self::ticket`] without the lifecycle probe, the log line, or a proof. The
+    /// question window asks it each frame (ADR 0030, amendment 2026-12-02); only
+    /// [`Self::ticket`] can let an action skip the owner check.
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn covers(&self, epoch: [u8; 32]) -> bool {
+        let s = self.state.lock().unwrap();
+        let now = self.clock.now();
+        s.verified.is_some_and(|v| {
+            v.epoch == epoch
+                && s.policy != OwnerFrequency::EveryTime
+                && healthy(&s, now)
+                && s.policy
+                    .duration()
+                    .is_none_or(|d| now.saturating_sub(v.at) < d)
+        })
+    }
+
     #[cfg(any(feature = "desktop", test))]
     pub(crate) fn ticket(&self, epoch: [u8; 32]) -> Option<(WindowProof, super::CheckMethod)> {
         if !self.refresh() {
@@ -385,6 +403,33 @@ mod tests {
             w.observe(true);
             assert!(w.ticket([1; 32]).is_none());
         }
+    }
+    /// The question window asks `covers` each frame: it follows `ticket` for the stored
+    /// state, and it never calls the lifecycle probe.
+    #[test]
+    fn covers_follows_the_ticket_without_the_probe() {
+        let (w, c) = fixture();
+        assert!(!w.covers([1; 32]), "no verification");
+        w.seed([1; 32], super::super::CheckMethod::TouchId, w.generation());
+        assert!(!w.covers([1; 32]), "Every time covers nothing");
+        w.configure(OwnerFrequency::OneMinute);
+        w.seed([1; 32], super::super::CheckMethod::TouchId, w.generation());
+        let probed = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&probed);
+        *w.probe.lock().unwrap() = Some(LifecycleProbe(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            true
+        })));
+        assert!(w.covers([1; 32]));
+        assert!(!w.covers([2; 32]), "another vault session");
+        assert_eq!(probed.load(Ordering::SeqCst), 0, "covers never probes");
+        assert!(w.ticket([1; 32]).is_some());
+        assert_eq!(probed.load(Ordering::SeqCst), 1);
+        c.0.store(60, Ordering::SeqCst);
+        assert!(!w.covers([1; 32]), "expired");
+        c.0.store(30, Ordering::SeqCst);
+        w.invalidate();
+        assert!(!w.covers([1; 32]), "revoked");
     }
     #[test]
     fn unlock_seeds_both_local_methods_and_setting_preserves_absolute_start() {

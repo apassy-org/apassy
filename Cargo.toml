@@ -20,7 +20,7 @@ default-members = ["."]
 # Apple Watch core (ADR 0039 section 4), because openssl-src cannot configure OpenSSL for watchOS.
 default = ["openssl"]
 openssl = ["rusqlite?/bundled-sqlcipher-vendored-openssl"]
-desktop = ["dep:eframe", "dep:rfd", "dep:qrcode", "dep:arboard", "dep:toml_edit", "dep:muda", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "time?/local-offset", "session-bus"]
+desktop = ["dep:eframe", "dep:rfd", "dep:qrcode", "dep:arboard", "dep:toml_edit", "dep:muda", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "time?/local-offset", "session-bus"]
 # Linux: screen lock, sleep and session observation over D-Bus (src/native/linux/session_bus.rs).
 # The desktop turns it on; a headless owner service may name it. No effect on macOS.
 session-bus = ["dep:zbus"]
@@ -84,6 +84,13 @@ rustix = { version = "=1.1.4", default-features = false, features = ["std", "fs"
 [target.'cfg(target_os = "macos")'.dependencies]
 # Main-process native menus through a safe API; no application framework or GTK.
 muda = { version = "=0.21.2", optional = true, default-features = false }
+# The question windows above the windows of every app and on every Space
+# (src/desktop/question_window.rs): the level and the collection behavior of their
+# NSWindow, through safe calls. The versions that eframe, muda and rfd already put in
+# Cargo.lock; no new crate.
+objc2 = { version = "=0.6.4", optional = true, default-features = false, features = ["std"] }
+objc2-app-kit = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "NSApplication", "NSResponder", "NSWindow"] }
+objc2-foundation = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSString"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The Linux clipboard with exact ownership (src/desktop/clipboard/x11.rs, wayland.rs).

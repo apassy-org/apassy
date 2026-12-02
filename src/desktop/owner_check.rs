@@ -2800,6 +2800,29 @@ pub(crate) struct CheckDialog {
     /// The request of the macOS passkey sheet that asked for this check. It gets the
     /// answer.
     pub(crate) platform: Option<super::passkey_socket::PlatformTicket>,
+    /// The question of the floating question window that this check answers. The window
+    /// shows the check, not the sheet of the main window, and ends it when it shows
+    /// another question (ADR 0030, amendment 2026-12-02).
+    pub(crate) question: Option<WindowQuestion>,
+}
+
+/// A question of the floating question window, as the window showed it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WindowQuestion {
+    pub(crate) target: QuestionTarget,
+    /// The run of the question when the check started.
+    pub(crate) run: PendingRun,
+    /// The window started the check when it showed the question, with no click. Only a
+    /// fresh check answers it.
+    pub(crate) automatic: bool,
+}
+
+/// Which question: a run of this computer, or a question of another computer by its
+/// number in the questions waiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum QuestionTarget {
+    Run(u64),
+    Remote(u64),
 }
 
 fn next_check_dialog_identity() -> u64 {
@@ -3066,6 +3089,7 @@ impl DesktopApp {
             origin: None,
             browser: None,
             platform: None,
+            question: None,
         });
         let starts = self
             .owner
@@ -3146,6 +3170,21 @@ impl DesktopApp {
             true,
             ctx,
         );
+    }
+
+    /// A browser, AutoFill or passkey request of the owner comes before a check that the
+    /// question window started by itself: that check ends, and nothing is answered. The
+    /// window shows the question with its answers, and does not start it again.
+    pub(crate) fn yield_automatic_question_check(&mut self, ctx: Option<&egui::Context>) {
+        if self
+            .owner
+            .check
+            .as_ref()
+            .and_then(|dialog| dialog.question.as_ref())
+            .is_some_and(|question| question.automatic)
+        {
+            self.close_owner_check(ctx);
+        }
     }
 
     /// Called only after the owner clicks Allow once for this exact pending run.
@@ -4148,6 +4187,33 @@ impl DesktopApp {
             )),
         };
         dialog.running = None;
+        // A check of the question window: a passphrase stays possible in the window,
+        // and any other failure ends the check with nothing answered. The window then
+        // shows the answers again (ADR 0030, amendment 2026-12-02).
+        if dialog.question.is_some() {
+            match &result {
+                Ok(_) => {}
+                Err(OwnerAuthError::WrongPassphrase | OwnerAuthError::EmptyPassphrase) => {}
+                Err(
+                    OwnerAuthError::PassphraseRequested | OwnerAuthError::TouchIdUnavailable { .. },
+                ) => {
+                    dialog.message = None;
+                    return;
+                }
+                Err(err) => {
+                    let message = (!matches!(
+                        err,
+                        OwnerAuthError::TouchIdCancelled | OwnerAuthError::Cancelled
+                    ))
+                    .then(|| err.message());
+                    self.close_owner_check(Some(ctx));
+                    if let Some(message) = message {
+                        self.set_err(message);
+                    }
+                    return;
+                }
+            }
+        }
         match result {
             Ok(proof) => {
                 let Some(dialog) = self.owner.check.take() else {

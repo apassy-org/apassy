@@ -711,6 +711,7 @@ impl DesktopApp {
                     })
                     .unwrap_or_default();
                 if let Some(identity) = self.browser.unsafe_instance.clone() {
+                    self.yield_automatic_question_check(Some(ctx));
                     if self.owner.check.is_some() {
                         ticket.send(Response::error(
                             "busy",
@@ -1037,6 +1038,7 @@ impl DesktopApp {
         ticket: BrowserTicket,
         ctx: &egui::Context,
     ) {
+        self.yield_automatic_question_check(Some(ctx));
         if self.owner.check.is_some() {
             ticket.send(Response::error(
                 "busy",

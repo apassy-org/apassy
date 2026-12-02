@@ -1231,6 +1231,7 @@ impl DesktopApp {
         ticket: PlatformTicket,
         ctx: &egui::Context,
     ) {
+        self.yield_automatic_question_check(Some(ctx));
         if self.owner.check.is_some() {
             ticket.fail(
                 "busy",

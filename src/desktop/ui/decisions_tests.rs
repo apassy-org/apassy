@@ -3543,3 +3543,601 @@ fn a_next_time_button_acts_and_the_detail_follows() {
         .expect("view");
     assert!(view.always_ask.contains(&item_id));
 }
+
+// ---- The question window starts the owner check (ADR 0030, amendment 2026-12-02). ----
+
+mod window_check {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::broker::approvals::{CheckMethod, OwnerAction, OwnerAuthError, OwnerProof};
+    use crate::desktop::owner_check::{OwnerRequest, QuestionTarget, Task};
+    use crate::native::AuthCancel;
+
+    type Shown = (String, Vec<(String, Pos2)>);
+
+    /// The main window with the floating question window as a window of its own, as
+    /// eframe shows it: a nested pass of the same context, with events of its own.
+    struct WindowScreen {
+        ctx: egui::Context,
+        events: Rc<RefCell<Vec<egui::Event>>>,
+        window: Rc<RefCell<Shown>>,
+    }
+
+    impl WindowScreen {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            ctx.set_embed_viewports(false);
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let window = Rc::new(RefCell::new(Shown::default()));
+            {
+                let (events, window) = (Rc::clone(&events), Rc::clone(&window));
+                egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+                    let input = RawInput {
+                        viewport_id: viewport.ids.this,
+                        viewports: std::iter::once((
+                            viewport.ids.this,
+                            egui::ViewportInfo::default(),
+                        ))
+                        .collect(),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, QUESTION_WINDOW)),
+                        events: std::mem::take(&mut *events.borrow_mut()),
+                        ..Default::default()
+                    };
+                    let output = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
+                    let mut painted = Shown::default();
+                    for clipped in &output.shapes {
+                        collect(&clipped.shape, &mut painted.0);
+                        placed_texts(&clipped.shape, &mut painted.1);
+                    }
+                    *window.borrow_mut() = painted;
+                    output.drop_without_applying_deltas();
+                });
+            }
+            Self {
+                ctx,
+                events,
+                window,
+            }
+        }
+
+        /// One frame; `events` go to the question window. Returns the texts of the main
+        /// window. The question window's are in [`Self::window`].
+        fn frame(&self, app: &mut DesktopApp, events: Vec<egui::Event>) -> String {
+            *self.events.borrow_mut() = events;
+            *self.window.borrow_mut() = Shown::default();
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DEFAULT)),
+                ..Default::default()
+            };
+            let output = self.ctx.run_ui(input, |ui| draw(app, ui));
+            let mut text = String::new();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut text);
+            }
+            output.drop_without_applying_deltas();
+            text
+        }
+
+        /// `count` frames; the texts of the question window in the last one.
+        fn frames(&self, app: &mut DesktopApp, count: usize) -> String {
+            for _ in 0..count {
+                self.frame(app, Vec::new());
+            }
+            self.window()
+        }
+
+        fn window(&self) -> String {
+            self.window.borrow().0.clone()
+        }
+
+        /// Click the last painted text `needle` of the question window.
+        fn click(&self, app: &mut DesktopApp, needle: &str) {
+            self.frame(app, Vec::new());
+            let at = self
+                .window
+                .borrow()
+                .1
+                .iter()
+                .rev()
+                .find(|(text, _)| text == needle)
+                .map(|(_, pos)| *pos + Vec2::new(4.0, 4.0))
+                .unwrap_or_else(|| panic!("{needle} is not in the window: {}", self.window()));
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(app, vec![egui::Event::PointerMoved(at)]);
+            self.frame(app, vec![button(true)]);
+            self.frame(app, vec![button(false)]);
+            self.frames(app, 2);
+        }
+
+        /// Type `text` and Enter in the focused field of the question window.
+        fn type_and_enter(&self, app: &mut DesktopApp, text: &str) {
+            self.frame(app, vec![egui::Event::Text(text.to_owned())]);
+            self.frame(
+                app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+
+        /// Frames until `done`, at most ten seconds.
+        fn until(&self, app: &mut DesktopApp, what: &str, done: impl Fn(&DesktopApp) -> bool) {
+            let start = Instant::now();
+            while !done(app) {
+                assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+                self.frame(app, Vec::new());
+            }
+        }
+    }
+
+    /// The action of the open owner check and whether the window started it by itself.
+    fn open_check(app: &DesktopApp) -> Option<(OwnerAction, Option<bool>)> {
+        app.owner.check.as_ref().map(|dialog| {
+            (
+                dialog.request.action(),
+                dialog.question.as_ref().map(|question| question.automatic),
+            )
+        })
+    }
+
+    fn guarded(
+        app: &DesktopApp,
+        queue: &Arc<ApprovalQueue>,
+        item_id: u64,
+        agent: &str,
+    ) -> (Waiter, PendingRun) {
+        ask(
+            app,
+            queue,
+            1,
+            run(agent, question(vec![item(item_id, "Guarded key")], &[])),
+        )
+    }
+
+    /// The question still waits: nothing answered it.
+    fn waits(queue: &ApprovalQueue, run: &PendingRun) -> bool {
+        queue.pending().iter().any(|pending| pending == run)
+    }
+
+    /// A Touch ID check of the open dialog that the test ends: `result` comes when the
+    /// sender sends, or `Cancelled` when it is dropped. Returns its `AuthCancel`.
+    fn touch_id_running(
+        app: &mut DesktopApp,
+        result: Result<OwnerProof, OwnerAuthError>,
+    ) -> (mpsc::Sender<()>, AuthCancel) {
+        let (send, wait) = mpsc::channel::<()>();
+        let cancel = AuthCancel::new();
+        let task = Task::spawn(None, move || match wait.recv() {
+            Ok(()) => result,
+            Err(_) => Err(OwnerAuthError::Cancelled),
+        });
+        let dialog = app.owner.check.as_mut().expect("an open check");
+        dialog.running = Some((CheckMethod::TouchId, task, cancel.cancel_on_drop()));
+        (send, cancel)
+    }
+
+    /// The window starts the check of Allow once for exactly the question it shows,
+    /// once: in the window, not in the main window's sheet. Cancel answers nothing, and
+    /// the check does not start again; Allow checks again, in the window. A browser or
+    /// AutoFill request of the owner comes before an automatic check.
+    #[test]
+    fn the_window_starts_the_check_of_its_question_once() {
+        let dir = TempDir::new().expect("temp dir");
+        let (mut app, item_id) = unlocked_app_with_item(&dir);
+        let queue = queue_of(&mut app, &dir);
+        let (waiter, pending) = guarded(&app, &queue, item_id, "Codex");
+        let screen = WindowScreen::new();
+        let window = screen.frames(&mut app, 3);
+        assert_eq!(
+            open_check(&app),
+            Some((OwnerAction::ApproveRun(pending.clone()), Some(true))),
+            "the check starts when the window shows the question"
+        );
+        // No Touch ID helper in a test: the passphrase field of the window.
+        for expected in [
+            "Codex · acme-billing",
+            "Passphrase",
+            "Allow",
+            "Cancel",
+            "Dismiss",
+        ] {
+            assert!(window.contains(expected), "{expected}: {window}");
+        }
+        let main = screen.frame(&mut app, Vec::new());
+        assert!(!main.contains("Confirm that it is you"), "{main}");
+        assert!(waits(&queue, &pending), "a started check answers nothing");
+
+        screen.click(&mut app, "Cancel");
+        assert!(app.owner.check.is_none(), "Cancel ends the check");
+        let window = screen.frames(&mut app, 4);
+        assert!(app.owner.check.is_none(), "it does not start again");
+        assert!(waits(&queue, &pending), "Cancel answers nothing");
+        assert!(
+            window.contains("Allow") && !window.contains("Cancel"),
+            "{window}"
+        );
+
+        // Allow checks again, in the window: no check without a click covers it.
+        screen.click(&mut app, "Allow");
+        assert_eq!(
+            open_check(&app),
+            Some((OwnerAction::ApproveRun(pending.clone()), Some(false)))
+        );
+        let window = screen.frames(&mut app, 2);
+        assert!(window.contains("Passphrase"), "{window}");
+        screen.click(&mut app, "Cancel");
+        assert!(app.owner.check.is_none());
+        assert!(queue.deny(pending.id));
+        waiter.join().unwrap().unwrap();
+
+        // A browser or AutoFill request of the owner ends an automatic check.
+        let (waiter, pending) = guarded(&app, &queue, item_id, "Codex");
+        screen.frames(&mut app, 3);
+        assert_eq!(
+            open_check(&app).and_then(|(_, automatic)| automatic),
+            Some(true)
+        );
+        app.yield_automatic_question_check(None);
+        assert!(app.owner.check.is_none());
+        screen.frames(&mut app, 3);
+        assert!(app.owner.check.is_none(), "it does not start again");
+        assert!(waits(&queue, &pending));
+        assert!(queue.deny(pending.id));
+        waiter.join().unwrap().unwrap();
+    }
+
+    /// The passphrase of the window approves exactly the question that it showed, as
+    /// Allow once does. The next question waits for its turn: one check at a time,
+    /// oldest first.
+    #[test]
+    fn a_confirmed_check_approves_exactly_the_shown_question() {
+        let dir = TempDir::new().expect("temp dir");
+        let (mut app, item_id) = unlocked_app_with_item(&dir);
+        let queue = queue_of(&mut app, &dir);
+        let (first_waiter, first) = guarded(&app, &queue, item_id, "Codex");
+        let (second_waiter, second) = guarded(&app, &queue, item_id, "Claude Code");
+        let screen = WindowScreen::new();
+        let window = screen.frames(&mut app, 3);
+        assert_eq!(
+            open_check(&app),
+            Some((OwnerAction::ApproveRun(first.clone()), Some(true)))
+        );
+        assert!(window.contains("1 of 2"), "{window}");
+        // A wrong passphrase keeps the field, and answers nothing.
+        screen.type_and_enter(&mut app, WRONG);
+        screen.until(&mut app, "the wrong passphrase is checked", |app| {
+            app.owner
+                .check
+                .as_ref()
+                .is_some_and(|dialog| dialog.running.is_none() && dialog.message.is_some())
+        });
+        let window = screen.frames(&mut app, 2);
+        assert!(window.contains("The passphrase is incorrect."), "{window}");
+        assert!(waits(&queue, &first) && waits(&queue, &second));
+        // The field takes the focus again: the right passphrase and Enter confirm.
+        screen.type_and_enter(&mut app, PASS);
+        screen.until(&mut app, "the check ends", |app| {
+            app.owner.check.as_ref().is_none_or(|dialog| {
+                dialog.request.action() != OwnerAction::ApproveRun(first.clone())
+            })
+        });
+        assert_eq!(
+            first_waiter.join().unwrap().unwrap().outcome,
+            ApprovalOutcome::Approved
+        );
+        assert!(
+            waits(&queue, &second),
+            "only the shown question is approved"
+        );
+        // Then the next question, by itself.
+        screen.frames(&mut app, 3);
+        assert_eq!(
+            open_check(&app),
+            Some((OwnerAction::ApproveRun(second.clone()), Some(true)))
+        );
+        app.close_owner_check(None);
+        assert!(queue.deny(second.id));
+        assert_eq!(
+            second_waiter.join().unwrap().unwrap().outcome,
+            ApprovalOutcome::Denied
+        );
+    }
+
+    /// Touch ID cancelled or failed: nothing is answered, the window shows its answers
+    /// again, and the check does not start again. "Use Passphrase" keeps the check, with
+    /// the passphrase field of the window.
+    #[test]
+    fn a_cancelled_touch_id_answers_nothing_and_does_not_start_again() {
+        let dir = TempDir::new().expect("temp dir");
+        let (mut app, item_id) = unlocked_app_with_item(&dir);
+        let queue = queue_of(&mut app, &dir);
+        let screen = WindowScreen::new();
+        for (error, toast) in [
+            (OwnerAuthError::TouchIdCancelled, false),
+            (OwnerAuthError::TouchIdFailed, true),
+        ] {
+            let (waiter, pending) = guarded(&app, &queue, item_id, "Codex");
+            screen.frames(&mut app, 3);
+            let status = app.status_seq;
+            let (send, _cancel) = touch_id_running(&mut app, Err(error.clone()));
+            let window = screen.frames(&mut app, 1);
+            assert!(window.contains(decisions::CHECK_WAITING), "{window}");
+            send.send(()).unwrap();
+            screen.until(&mut app, "the check ends", |app| app.owner.check.is_none());
+            let window = screen.frames(&mut app, 4);
+            assert!(
+                app.owner.check.is_none(),
+                "{error:?}: it does not start again"
+            );
+            assert!(waits(&queue, &pending), "{error:?} answers nothing");
+            assert!(window.contains("Allow"), "{window}");
+            assert_eq!(
+                app.status_seq != status,
+                toast,
+                "{error:?}: {}",
+                app.status_text
+            );
+            assert!(queue.deny(pending.id));
+            waiter.join().unwrap().unwrap();
+        }
+        let (waiter, pending) = guarded(&app, &queue, item_id, "Codex");
+        screen.frames(&mut app, 3);
+        let (send, _cancel) = touch_id_running(&mut app, Err(OwnerAuthError::PassphraseRequested));
+        send.send(()).unwrap();
+        screen.until(&mut app, "Touch ID ends", |app| {
+            app.owner
+                .check
+                .as_ref()
+                .is_some_and(|dialog| dialog.running.is_none())
+        });
+        let window = screen.frames(&mut app, 2);
+        assert!(window.contains("Passphrase"), "{window}");
+        assert!(waits(&queue, &pending));
+        app.close_owner_check(None);
+        assert!(queue.deny(pending.id));
+        waiter.join().unwrap().unwrap();
+    }
+
+    /// The question of a running check is answered on another device, or it expires:
+    /// the check is cancelled through its `AuthCancel`, and its proof, when it comes,
+    /// approves nothing. The next question starts its own check.
+    #[test]
+    fn a_check_ends_when_its_question_goes() {
+        let dir = TempDir::new().expect("temp dir");
+        let (mut app, item_id) = unlocked_app_with_item(&dir);
+        let queue = queue_of(&mut app, &dir);
+        let (first_waiter, first) = guarded(&app, &queue, item_id, "Codex");
+        // The second question ends after a few seconds without an answer.
+        let (second_waiter, second) = {
+            let before: Vec<u64> = queue.pending().iter().map(|run| run.id).collect();
+            let epoch = app.owner_ui.session.epoch().expect("unlocked");
+            let pending = run(
+                "Claude Code",
+                question(vec![item(item_id, "Guarded key")], &[]),
+            );
+            let waiter = {
+                let queue = Arc::clone(&queue);
+                std::thread::spawn(move || {
+                    queue.wait_for_evaluation_question(
+                        pending,
+                        1,
+                        epoch,
+                        [0; 32],
+                        None,
+                        Duration::from_secs(6),
+                        || true,
+                    )
+                })
+            };
+            let start = Instant::now();
+            let second = loop {
+                if let Some(run) = queue
+                    .pending()
+                    .into_iter()
+                    .find(|run| !before.contains(&run.id))
+                {
+                    break run;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "the question waits"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            (waiter, second)
+        };
+        let screen = WindowScreen::new();
+        screen.frames(&mut app, 3);
+        // Touch ID passes for the first question, but only after it went.
+        let proof = app
+            .owner_gate()
+            .authorize(
+                OwnerAction::ApproveRun(first.clone()),
+                OwnerCheck::passphrase(PASS),
+            )
+            .unwrap();
+        let (send, cancel) = touch_id_running(&mut app, Ok(proof));
+        assert!(queue.deny(first.id), "answered on another device");
+        assert_eq!(
+            first_waiter.join().unwrap().unwrap().outcome,
+            ApprovalOutcome::Denied
+        );
+        screen.frames(&mut app, 1);
+        assert!(cancel.is_cancelled(), "the check is cancelled");
+        let _ = send.send(());
+        screen.frames(&mut app, 3);
+        assert_eq!(
+            open_check(&app),
+            Some((OwnerAction::ApproveRun(second.clone()), Some(true))),
+            "the next question starts its own check"
+        );
+        assert!(waits(&queue, &second), "the proof approves nothing else");
+
+        // The second question expires while its check runs.
+        let (_send, cancel) = touch_id_running(&mut app, Err(OwnerAuthError::Cancelled));
+        assert_eq!(
+            second_waiter.join().unwrap().unwrap().outcome,
+            ApprovalOutcome::TimedOut
+        );
+        screen.frames(&mut app, 2);
+        assert!(cancel.is_cancelled());
+        assert!(app.owner.check.is_none());
+    }
+
+    /// "How often to ask" covers a click on Allow: the window starts no check, and
+    /// never answers by itself; one click on Allow answers. When the window ends, the
+    /// check starts again by itself.
+    #[test]
+    fn the_global_window_starts_no_check_and_answers_nothing_by_itself() {
+        use crate::broker::approvals::OwnerFrequency;
+        let dir = TempDir::new().unwrap();
+        let (mut app, item_id) = unlocked_app_with_item(&dir);
+        let queue = queue_of(&mut app, &dir);
+        let window = app.owner_ui.session.owner_window.clone();
+        window.configure(OwnerFrequency::OneMinute);
+        window.observe(true);
+        app.owner_ui.session.lock().unwrap();
+        app.owner_ui.session.unlock(PASS).unwrap();
+        window.observe(true);
+        let (waiter, pending) = guarded(&app, &queue, item_id, "Codex");
+        let screen = WindowScreen::new();
+        screen.frames(&mut app, 5);
+        assert!(app.owner.check.is_none(), "no check starts");
+        assert!(waits(&queue, &pending), "a window never answers by itself");
+        screen.click(&mut app, "Allow");
+        assert!(app.owner.check.is_none(), "the click reuses the window");
+        assert_eq!(
+            waiter.join().unwrap().unwrap().outcome,
+            ApprovalOutcome::Approved
+        );
+        window.invalidate();
+        let (waiter, pending) = guarded(&app, &queue, item_id, "Codex");
+        screen.frames(&mut app, 3);
+        assert_eq!(
+            open_check(&app),
+            Some((OwnerAction::ApproveRun(pending.clone()), Some(true))),
+            "outside the window, the check starts"
+        );
+        app.close_owner_check(None);
+        assert!(queue.deny(pending.id));
+        waiter.join().unwrap().unwrap();
+    }
+
+    /// Nothing starts while another owner check is open; then the oldest question
+    /// starts, one at a time.
+    #[test]
+    fn the_window_waits_for_another_check() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, item_id) = unlocked_app_with_item(&dir);
+        let queue = queue_of(&mut app, &dir);
+        let (first_waiter, first) = guarded(&app, &queue, item_id, "Codex");
+        let (second_waiter, second) = guarded(&app, &queue, item_id, "Claude Code");
+        let screen = WindowScreen::new();
+        let ctx = egui::Context::default();
+        app.prepare_owner(OwnerRequest::Reveal { item_id }, Some(&ctx), false);
+        screen.frames(&mut app, 4);
+        assert_eq!(
+            open_check(&app),
+            Some((OwnerAction::Reveal { item_id }, None)),
+            "the other check stays"
+        );
+        app.close_owner_check(None);
+        screen.frames(&mut app, 3);
+        assert_eq!(
+            open_check(&app),
+            Some((OwnerAction::ApproveRun(first.clone()), Some(true)))
+        );
+        screen.frames(&mut app, 3);
+        assert_eq!(
+            open_check(&app).map(|(action, _)| action),
+            Some(OwnerAction::ApproveRun(first.clone())),
+            "one check at a time"
+        );
+        for (pending, waiter) in [(first, first_waiter), (second, second_waiter)] {
+            assert!(queue.deny(pending.id));
+            waiter.join().unwrap().unwrap();
+        }
+    }
+
+    /// A question that labels an unknown credential, a cloud run, and a question of
+    /// another computer: the first two keep their buttons; the last starts the check of
+    /// "Allow Once" for exactly that question and answer, as its click does.
+    #[test]
+    fn which_questions_start_the_check() {
+        use crate::questions::{Choice, QuestionsConfig, QuestionsWorker, remote_owner_action};
+        let dir = TempDir::new().unwrap();
+        let (mut app, item_id) = unlocked_app_with_item(&dir);
+        let queue = queue_of(&mut app, &dir);
+        let screen = WindowScreen::new();
+        let mut unknown = item(item_id, "Guarded key");
+        unknown.unconfirmed = true;
+        let mut cloud = question(vec![item(item_id, "Guarded key")], &[]);
+        cloud.reason = crate::broker::route_diagnostics::ReasonKind::CloudAgent;
+        for (label, question) in [
+            (
+                "unknown credential",
+                question(vec![unknown], &[AnswerKind::CorrectEnvironment]),
+            ),
+            ("cloud run", cloud),
+        ] {
+            let (waiter, pending) = ask(&app, &queue, 1, run("Codex", question));
+            screen.frames(&mut app, 4);
+            assert!(app.owner.check.is_none(), "{label}");
+            assert!(queue.deny(pending.id));
+            waiter.join().unwrap().unwrap();
+        }
+
+        let worker = QuestionsWorker::start(
+            Arc::clone(&queue),
+            app.owner_ui.session.shared_vault(),
+            app.owner_gate(),
+            QuestionsConfig {
+                question_wait: Duration::from_secs(300),
+                tick: Duration::from_millis(50),
+                device_name: "Synthetic MacBook".to_owned(),
+                ..QuestionsConfig::default()
+            },
+        );
+        let mut pending = run(
+            "claude-code",
+            question(vec![item(item_id, "Guarded key")], &[]),
+        );
+        pending.id = 41;
+        let opened = remote_opened(&pending);
+        let remote_id = worker.insert_remote_for_test(opened.clone());
+        app.owner.questions = Some(worker);
+        screen.frames(&mut app, 3);
+        let dialog = app.owner.check.as_ref().expect("the check starts");
+        assert!(matches!(
+            &dialog.request,
+            OwnerRequest::AnswerRemoteQuestion { remote_id: id, choice: Choice::ApproveOnce, .. }
+                if *id == remote_id
+        ));
+        assert_eq!(
+            Some(dialog.request.action()),
+            remote_owner_action(&opened, &Choice::ApproveOnce)
+        );
+        assert_eq!(
+            dialog
+                .question
+                .as_ref()
+                .map(|question| (question.target, question.automatic)),
+            Some((QuestionTarget::Remote(remote_id), true))
+        );
+        app.close_owner_check(None);
+    }
+}

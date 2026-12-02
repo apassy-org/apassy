@@ -238,3 +238,32 @@ uses os_log and Rust emits tracing events.
 F. Settings copy and the Unreleased changelog describe the covered actions and
 lock/sleep boundary. Added synthetic regression tests are not physical Touch ID,
 App Nap, or real lock-after-display-sleep timing acceptance.
+
+## Amendment — 2026-12-02: the question window starts the check
+
+Owner decision: the owner check of a question starts when the floating question
+window shows it, and the window shows above every app.
+
+- What starts: for the question that the window shows (oldest first, one at a
+  time), the fresh check of **Allow once** for exactly that run, once per question:
+  Touch ID, or a focused passphrase field in the window when Touch ID is not
+  available. It also applies to a question of another computer of the account. Its
+  Touch ID text names the agent, the credentials and the start of the command; the
+  vault still records the old text, without the command.
+- What does not start: a cloud run, a question that labels an unknown credential
+  (Allow as dev / prod), connect cards, credential requests and browser debugging.
+  Nothing starts while another owner check, Touch ID unlock or setup runs.
+- Why it is safe: only a fresh check answers. The automatic start has its own source
+  (`LocalWindowSource::QuestionShown`) that the window covers for no action, so a
+  reused proof never answers by itself. When the window would cover a click on
+  Allow, nothing starts and the owner clicks once, as before. The proof names the
+  exact run, as for a click. When the window stops showing that question (answered
+  elsewhere, expired, replaced, or behind an older one), the check is cancelled
+  through its `AuthCancel` and its proof is dropped. Cancel or a failed check answers
+  nothing; the window shows its answers again and does not start the check again.
+  An automatic check gives way to a browser or AutoFill request.
+- Windows: on macOS the question windows move to the status window level, on every
+  Space and beside full-screen apps, without taking keyboard focus; the Touch ID
+  panel moves above them (pop-up menu level, every Space). Linux keeps always on top.
+- Not established by tests: physical Touch ID, the window over another app's
+  full-screen Space, and Spaces behavior need a run on a signed app.

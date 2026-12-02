@@ -970,6 +970,29 @@ impl OwnerAction {
         }
     }
 
+    /// The text under the trusted title of the Touch ID prompt. For Allow once on a run
+    /// (also of another computer) it names the agent, the credentials and the start of
+    /// the command (owner 2026-12-02): the question window starts this check by itself,
+    /// so the prompt says what the touch approves. Agent text, cleaned and clipped to the
+    /// helper's limit; never a title. The vault records [`Self::reason`], which has no
+    /// command.
+    pub fn touch_id_reason(&self) -> String {
+        let text = match self {
+            Self::ApproveRun(run) => run_touch_id_reason(run),
+            Self::AnswerRemoteQuestion { asker, answer, .. }
+                if matches!(**answer, Self::ApproveRun(_)) =>
+            {
+                format!(
+                    "{} on {}",
+                    answer.touch_id_reason(),
+                    short_device_name(asker)
+                )
+            }
+            _ => return self.reason(),
+        };
+        clipped(&text, MAX_REASON_CHARS)
+    }
+
     /// Supporting purpose text, also used by the system-dialog fallback.
     /// It has no secret value and no command.
     pub fn reason(&self) -> String {
@@ -1605,6 +1628,43 @@ pub fn grant_has_production(offer: &FirstUseOffer, chosen: &[FirstUseDeclaration
 }
 
 /// Agent name for the prompt: printable characters only, at most 40 characters.
+/// "approve a run of agent "NAME" with KEY, KEY: COMMAND…": the Touch ID text of Allow
+/// once. At most 153 characters, so " on MAC" of a remote question still fits in 200.
+fn run_touch_id_reason(run: &PendingRun) -> String {
+    const ITEMS: usize = 44;
+    const COMMAND: usize = 36;
+    let mut text = format!("approve a run of agent \"{}\"", short_name(run));
+    let items = run
+        .question
+        .items
+        .iter()
+        .map(|item| item.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !items.trim().is_empty() {
+        text.push_str(" with ");
+        text.push_str(&clipped(&items, ITEMS));
+    }
+    let command = run.command.join(" ");
+    if !command.trim().is_empty() {
+        text.push_str(": ");
+        text.push_str(&clipped(&command, COMMAND));
+    }
+    text
+}
+
+/// `text` for a native prompt: control and format characters become `?`, and a longer
+/// text keeps its first `max - 1` characters and ends with "…".
+fn clipped(text: &str, max: usize) -> String {
+    let clean = super::shown_path(text, usize::MAX);
+    if clean.chars().count() <= max {
+        return clean;
+    }
+    let mut out: String = clean.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 fn short_name(run: &PendingRun) -> String {
     let name: String = run
         .agent
@@ -2094,6 +2154,20 @@ impl OwnerGate {
         self
     }
 
+    /// True when [`Self::reuse_local`] would most likely give a proof for `action` from
+    /// `source` now. It probes nothing, issues nothing and logs nothing, so the question
+    /// window can ask it each frame before it starts a check by itself (ADR 0030,
+    /// amendment 2026-12-02). A wrong guess grants nothing: a false `true` leaves a click
+    /// that still checks, a false `false` starts a fresh check.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn window_covers(&self, action: &OwnerAction, source: LocalWindowSource) -> bool {
+        source.permits(action)
+            && !action.needs_fresh_local_check()
+            && self
+                .session()
+                .is_ok_and(|(_, epoch)| self.window.covers(epoch))
+    }
+
     /// Called only by the local controller after checking a live, signed browser or
     /// AutoFill ticket, or an explicit Allow once click. Never by remote/agent APIs.
     #[cfg(feature = "desktop")]
@@ -2263,7 +2337,7 @@ impl OwnerGate {
                         detail: "this build has no Touch ID helper.".to_owned(),
                     });
                 };
-                let reason = action.reason();
+                let reason = action.touch_id_reason();
                 helper
                     .authenticate_titled(&reason, action.touch_id_title(), cancel)
                     .map_err(from_native)?;
@@ -3533,11 +3607,16 @@ pub(crate) enum LocalWindowSource {
     AutoFill,
     AllowOnceClick,
     DevelopmentClick,
+    /// The floating question window started the check of Allow once by itself, with no
+    /// owner action (ADR 0030, amendment 2026-12-02). The window covers nothing for it:
+    /// only a fresh Touch ID or passphrase check answers the question.
+    QuestionShown,
 }
 #[cfg(feature = "desktop")]
 impl LocalWindowSource {
     fn permits(self, action: &OwnerAction) -> bool {
         match self {
+            Self::QuestionShown => false,
             // An action of `needs_fresh_local_check` always asks again.
             Self::LocalOwner => !action.needs_fresh_local_check(),
             Self::BrowserDebuggingClick => matches!(action, OwnerAction::BrowserDebugging { .. }),
@@ -3598,6 +3677,133 @@ impl OwnerDeliveryFence {
 #[cfg(test)]
 mod touch_id_title_tests {
     use super::OwnerAction;
+
+    /// Owner 2026-12-02: the Touch ID text of Allow once names the agent, the
+    /// credentials and the start of the command, also for a question of another
+    /// computer; it stays within the helper's limit, has no control character, and the
+    /// title stays fixed. The vault's record keeps the old text, without the command.
+    #[test]
+    fn the_touch_id_text_of_allow_once_names_the_agent_the_credentials_and_the_command() {
+        use super::super::{PendingRun, QuestionInfo, QuestionItem};
+        let item = |name: &str| QuestionItem {
+            name: name.to_owned(),
+            ..QuestionItem::default()
+        };
+        let run = |agent: &str, items: Vec<QuestionItem>, command: Vec<String>| PendingRun {
+            id: 7,
+            agent: agent.to_owned(),
+            command,
+            cwd: "/synthetic/acme-billing".to_owned(),
+            env_names: Vec::new(),
+            purpose: String::new(),
+            risk: String::new(),
+            user_request: String::new(),
+            request_source: String::new(),
+            agent_request: String::new(),
+            remember: None,
+            question: QuestionInfo {
+                items,
+                ..QuestionInfo::default()
+            },
+        };
+        let short = OwnerAction::ApproveRun(run(
+            "Codex",
+            vec![item("Stripe key"), item("Deploy token")],
+            vec!["curl".into(), "https://api.stripe.com/v1/payouts".into()],
+        ));
+        assert_eq!(
+            short.touch_id_reason(),
+            "approve a run of agent \"Codex\" with Stripe key, Deploy token: curl https://api.stripe.com/v1/payo…"
+        );
+        assert_eq!(short.reason(), "approve a run of agent \"Codex\"");
+        assert_eq!(short.touch_id_title(), "Allow once");
+        let long = run(
+            &"Agent\u{202e}\n".repeat(30),
+            (0..9)
+                .map(|n| item(&format!("Credential\tnumber {n}")))
+                .collect(),
+            vec!["sh".into(), "-c".into(), "make deploy\n".repeat(40)],
+        );
+        let remote = OwnerAction::AnswerRemoteQuestion {
+            qid: "synthetic-qid".into(),
+            asker: "Synthetic Mac mini with a long name".repeat(3),
+            answer: Box::new(OwnerAction::ApproveRun(long.clone())),
+        };
+        for action in [OwnerAction::ApproveRun(long), remote.clone()] {
+            let text = action.touch_id_reason();
+            assert!(
+                text.chars().count() <= crate::native::MAX_REASON_CHARS,
+                "{text}"
+            );
+            assert!(!text.chars().any(char::is_control), "{text}");
+            assert!(!text.contains('\u{202e}'), "{text}");
+            assert!(text.contains(" with Credential?number 0"), "{text}");
+            assert!(text.contains(": sh -c make deploy?"), "{text}");
+        }
+        assert!(
+            remote
+                .touch_id_reason()
+                .ends_with(" on Synthetic Mac mini with a long nameSynth"),
+            "{}",
+            remote.touch_id_reason()
+        );
+        // Another action keeps its reason.
+        let reveal = OwnerAction::Reveal { item_id: 1 };
+        assert_eq!(reveal.touch_id_reason(), reveal.reason());
+    }
+
+    /// The automatic start of the question window has its own source, and the window
+    /// covers nothing for it: a reused proof never answers a question by itself.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn the_automatic_question_check_never_reuses_the_window() {
+        use super::super::owner_window::{OwnerFrequency, OwnerWindow};
+        use super::super::{CheckMethod, OwnerGate, PendingRun, QuestionInfo};
+        use super::LocalWindowSource;
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault =
+            crate::vault::Vault::create(&dir.path().join("synthetic.db"), "synthetic-auto-pass")
+                .unwrap();
+        vault.unlock("synthetic-auto-pass").unwrap();
+        let epoch = vault.epoch();
+        let window = OwnerWindow::default();
+        window.observe(true);
+        window.configure(OwnerFrequency::UntilLock);
+        window.seed(epoch, CheckMethod::TouchId, window.generation());
+        let gate = OwnerGate::new(Arc::new(Mutex::new(Some(vault))), None).with_window(window);
+        let run = PendingRun {
+            id: 3,
+            agent: "Synthetic agent".to_owned(),
+            command: vec!["true".to_owned()],
+            cwd: "/synthetic".to_owned(),
+            env_names: Vec::new(),
+            purpose: String::new(),
+            risk: String::new(),
+            user_request: String::new(),
+            request_source: String::new(),
+            agent_request: String::new(),
+            remember: None,
+            question: QuestionInfo::default(),
+        };
+        let approve = OwnerAction::ApproveRun(run);
+        let remote = OwnerAction::AnswerRemoteQuestion {
+            qid: "synthetic-qid".into(),
+            asker: "Synthetic Mac".into(),
+            answer: Box::new(approve.clone()),
+        };
+        // The window is open: a click would reuse it.
+        assert!(gate.window_covers(&approve, LocalWindowSource::AllowOnceClick));
+        assert!(gate.window_covers(&remote, LocalWindowSource::LocalOwner));
+        for action in [&approve, &remote] {
+            assert!(!LocalWindowSource::QuestionShown.permits(action));
+            assert!(!gate.window_covers(action, LocalWindowSource::QuestionShown));
+            assert!(
+                gate.reuse_local(action.clone(), LocalWindowSource::QuestionShown)
+                    .is_none()
+            );
+        }
+    }
 
     /// Review 0.5.16: the Touch ID text of a connect says where the code goes back.
     #[test]
