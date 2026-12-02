@@ -122,6 +122,23 @@ const PAGES = {
       <button type="submit">Create Account</button>
     </form>`),
 
+  // The same sign-up step with a confirmation field that the page re-renders on the
+  // first input: a fill then misses the confirmation (review screenshots).
+  "/signup-rerender": page("Example", `
+    <h1>Create your account.</h1>
+    <form id="create" onsubmit="return false">
+      <label>Email<input type="email" name="email" id="email" value="owner@example.com" readonly></label>
+      <label>Password<input type="password" name="password" id="password" autocomplete="new-password"></label>
+      <label>Repeat password<input type="password" name="confirm" id="confirm" autocomplete="new-password"></label>
+      <button type="submit">Create Account</button>
+    </form>
+    <script>
+      document.querySelector("#password").addEventListener("input", () => {
+        const old = document.querySelector("#confirm"), fresh = old.cloneNode();
+        fresh.value = ""; old.replaceWith(fresh);
+      }, { once: true });
+    </script>`),
+
   // A sign-in form that the owner fills by hand, then saves to Apassy. No
   // autocomplete tokens: the fields are found by their names.
   "/typed": page("Sign in by hand", `
