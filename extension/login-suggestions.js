@@ -260,11 +260,19 @@
     )].map((el) => el.getBoundingClientRect()).filter((r) => r.width && r.height);
     const placement = api.placement(box, { width, height: section.getBoundingClientRect().height },
       { width: innerWidth, height: innerHeight }, submits);
-    if (!placement) { section.style.visibility = "hidden"; placed = ""; return; }
+    if (!placement) {
+      section.style.visibility = host.style.visibility = "hidden";
+      placed = "";
+      return;
+    }
     section.style.maxHeight = `${placement.height}px`;
     section.style.left = `${placement.left}px`;
     section.style.top = `${placement.top}px`;
     section.style.visibility = "visible";
+    // The host in the page keeps the panel's box (the panel itself is in the top layer),
+    // so the page-level element of the panel reports where the panel is.
+    Object.assign(host.style, { left: `${placement.left}px`, top: `${placement.top}px`, width: `${width}px`,
+      height: `${section.getBoundingClientRect().height}px`, visibility: "visible" });
     // A panel that moved is not steady: its buttons wait STEADY ms again.
     const spot = `${placement.left},${placement.top},${width},${placement.height}`;
     if (spot !== placed) {
