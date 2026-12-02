@@ -379,14 +379,6 @@
     } else if (note) body.append(node("p", note, "line"));
     if (selected && ["waiting", "failure", "success", "partial"].includes(state))
       body.append(context(selected));
-    if (state === "waiting")
-      body.append(
-        node(
-          "p",
-          "Approve in Apassy, or use your vault passphrase if asked. Nothing has been filled yet.",
-          "hint",
-        ),
-      );
     if (state === "empty") body.append(node("p", TEXT.emptyHint, "hint"));
     if (recovery || state === "waiting" || state === "empty")
       body.append(
