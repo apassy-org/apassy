@@ -654,6 +654,109 @@ fn a_credential_request_with_several_fields_gives_a_run_every_field() {
     let _ = approver.join();
 }
 
+/// The agent sets `secret` on its fields, so the flag protects nothing: a value of four
+/// bytes or more is masked in the output whatever its flag (`printenv` shows the mask), a
+/// shorter one (a port) shows as it is, and a value that the detection knows as a
+/// credential (a database URL) is stored secret.
+#[test]
+fn a_field_marked_not_secret_is_still_masked_in_the_output() {
+    let fx = fixture(ExecMode::Bouncer, Duration::from_secs(5));
+    let password = "FAKE-plain-password-canary-31";
+    let url = "postgres://synthetic:FAKE-db-pass-canary-33@db.example.test/app";
+    let item = with_vault(&fx, |vault| {
+        let request = vault
+            .open_credential_request(&apassy::vault::agent_items::NewCredentialRequest {
+                agent_id: fx.agent_id,
+                agent_name: "Run agent".to_owned(),
+                project_key: String::new(),
+                project_label: String::new(),
+                name: "Synthetic mail".to_owned(),
+                purpose: "Send mail.".to_owned(),
+                where_to_get: String::new(),
+                folder: None,
+            })
+            .expect("request");
+        let spec =
+            |name: &str, env_name: &str, secret: bool| apassy::agent::wire::RequestFieldSpec {
+                name: name.to_owned(),
+                env_name: Some(env_name.to_owned()),
+                secret,
+                kind: None,
+            };
+        let fields = apassy::vault::request_fields::normalize_fields(&[
+            spec("Token", "MAIL_TOKEN", true),
+            spec("Password", "MAIL_PASSWORD", false),
+            spec("Port", "MAIL_PORT", false),
+            spec("Database URL", "MAIL_DB_URL", false),
+        ])
+        .expect("fields");
+        let values = [
+            SecretValue::new("FAKE-mail-token-canary-30".to_owned()),
+            SecretValue::new(password.to_owned()),
+            SecretValue::new("587".to_owned()),
+            SecretValue::new(url.to_owned()),
+        ];
+        let saved = vault
+            .save_fields_for_request(request, &fields, &values, None)
+            .expect("save");
+        // The detection knows the URL as a credential: it is stored secret.
+        assert_eq!(
+            saved
+                .fields
+                .iter()
+                .map(|field| (field.name.as_str(), field.secret))
+                .collect::<Vec<_>>(),
+            [
+                ("Token", true),
+                ("Password", false),
+                ("Port", false),
+                ("Database URL", true)
+            ]
+        );
+        vault
+            .set_exec_grant(
+                fx.agent_id,
+                saved.item.id,
+                &fx.project.display().to_string(),
+                ExecMode::Bouncer,
+            )
+            .expect("exec grant");
+        saved.item.id
+    });
+    let approver = {
+        let approvals = Arc::clone(fx.broker.approvals());
+        let vault = Arc::clone(&fx.vault);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Some(run) = approvals.pending().into_iter().next() {
+                    let _ = approvals.approve(owner_check(&vault, run));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+    let response = send_run(
+        &fx.socket,
+        &fx.token,
+        item,
+        &fx.project,
+        "printenv MAIL_PASSWORD; printenv MAIL_PORT; printenv MAIL_DB_URL",
+    );
+    assert!(response.ok, "{response:?}");
+    let stdout = response.result.clone().expect("result")["stdout"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(stdout.contains("[apassy:MAIL_PASSWORD]"), "{stdout}");
+    assert!(stdout.contains("587"), "{stdout}");
+    for value in [password, url, "FAKE-db-pass-canary-33"] {
+        assert!(!format!("{response:?}").contains(value), "{value} leaks");
+    }
+    let _ = approver.join();
+}
+
 #[test]
 fn a_placeholder_variable_gets_a_placeholder_and_the_run_proxy() {
     let fx = fixture(ExecMode::Bouncer, Duration::from_secs(5));

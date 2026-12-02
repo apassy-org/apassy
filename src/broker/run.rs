@@ -3127,7 +3127,8 @@ pub(super) fn spawn_in_session(
 struct RunSecrets {
     env: Vec<SecretEnv>,
     /// The fields that are not secret of an item with several fields (ADR 0049): in the
-    /// environment as they are, not masked, and with no length floor.
+    /// environment as they are, with no length floor. A value of four bytes or more is
+    /// also in `masks`, so the output never shows it.
     plain: Vec<SecretEnv>,
     masks: Vec<SecretEnv>,
     proxied: Vec<ProxySecret>,
@@ -3194,6 +3195,15 @@ fn read_secret_values(vault: &Vault, items: &[u64], codes: &[u64]) -> Result<Run
             if matches!(binding.delivery, EnvDelivery::Value)
                 && plain_fields.contains(&binding.field)
             {
+                // The agent chose `secret: false`, so the flag is no protection: every value
+                // of four bytes or more is masked in the output as a secret is. Only a
+                // shorter value (a port) has no floor and stays as it is.
+                if value.len() >= crate::vault::request_fields::MIN_SECRET_BYTES {
+                    secrets.masks.push(SecretEnv {
+                        name: binding.env_name.clone(),
+                        value: value.clone(),
+                    });
+                }
                 secrets.plain.push(SecretEnv {
                     name: binding.env_name,
                     value,

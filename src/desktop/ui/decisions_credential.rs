@@ -268,7 +268,7 @@ fn footnote(ui: &mut egui::Ui, agent: &str, note: Option<String>) {
         ui.add_space(6.0);
         kit::paragraph(
             ui,
-            format!("{agent} never sees a value. The bouncer decides each use."),
+            format!("{agent} never sees a secret value. The bouncer decides each use."),
             Font::Callout,
             kit::palette().secondary,
         );

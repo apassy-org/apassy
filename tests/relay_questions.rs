@@ -3734,6 +3734,56 @@ mod credential_requests {
         assert!(!format!("{:?}", world.worker.view()).contains(CLIENT_SECRET));
     }
 
+    /// The relay is untrusted and can post any number of answers that do not open: the
+    /// first three get a line each, then one line says that more came, and no more.
+    #[test]
+    fn junk_answers_get_a_bounded_number_of_lines() {
+        let world = world(true);
+        let vault_id = world.vault_id();
+        let phone = world.iphone();
+        let other = world.device_named(
+            OTHER_UUID,
+            "Other iPhone",
+            TrustedDeviceKind::Iphone,
+            &decode_b64u(ANSWER_PUBLIC).unwrap(),
+        );
+        let request = world.credential_request("Synthetic junk target");
+        let card = phone.next_credential(&vault_id, &[]);
+        let junk = |device: &Answerer| {
+            let key = &device.keys[0];
+            let sealed = Sealed::new(
+                key,
+                &answer_aad(
+                    "t_other_team",
+                    &card.card.qid,
+                    &key.key_id(),
+                    device.client.device_id().unwrap(),
+                ),
+                &[b' '; 1024],
+            )
+            .unwrap();
+            device
+                .client
+                .post_answer(&card.card.qid, &sealed)
+                .expect("relay takes it");
+        };
+        for _ in 0..3 {
+            junk(&phone);
+        }
+        for _ in 0..2 {
+            junk(&other);
+        }
+        let lines = world.wait_credential_lines(4);
+        assert!(lines[0].contains("logs no more"), "{lines:?}");
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(
+            world.credential_lines().len(),
+            4,
+            "the fifth writes nothing"
+        );
+        assert_eq!(world.request_state(request), CredentialRequestState::Open);
+    }
+
     /// A credential request of Mac B shows on Mac A with its fields; Mac A answers with
     /// its relay key only after the owner check, and B opens the values from the answer.
     #[test]

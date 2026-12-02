@@ -59,6 +59,8 @@ struct Published {
     tries: usize,
     /// The device whose answer counted: (UUID, name, kind).
     answered: Option<(String, String, DeviceKind)>,
+    /// The answers that did not open or parse ([`skipped`]): the relay can make any number.
+    skipped: u32,
     settle: Option<Sealed>,
     settled: bool,
 }
@@ -335,6 +337,7 @@ fn build(
         next: Instant::now(),
         tries: 0,
         answered: None,
+        skipped: 0,
         settle: None,
         settled: false,
     })
@@ -355,12 +358,20 @@ fn read_answers(shared: &Shared, active: &Active, qid: &str, entry: &mut Publish
                 active,
                 card,
                 record.device_id,
+                &mut entry.skipped,
                 "it is sealed with another key",
             );
             continue;
         }
         if record.sealed().ciphertext_len() > protocol::MAX_ANSWER_BYTES + 16 {
-            skipped(shared, active, card, record.device_id, "it is too large");
+            skipped(
+                shared,
+                active,
+                card,
+                record.device_id,
+                &mut entry.skipped,
+                "it is too large",
+            );
             continue;
         }
         let aad = answer_aad(&card.team_id, qid, &card.key_id, record.device_id);
@@ -370,6 +381,7 @@ fn read_answers(shared: &Shared, active: &Active, qid: &str, entry: &mut Publish
                 active,
                 card,
                 record.device_id,
+                &mut entry.skipped,
                 "it does not open with the key of this request",
             );
             continue;
@@ -380,6 +392,7 @@ fn read_answers(shared: &Shared, active: &Active, qid: &str, entry: &mut Publish
                 active,
                 card,
                 record.device_id,
+                &mut entry.skipped,
                 "it is not a credential answer",
             );
             continue;
@@ -402,9 +415,25 @@ fn read_answers(shared: &Shared, active: &Active, qid: &str, entry: &mut Publish
     }
 }
 
+/// At most this many answers of one card that do not open or parse get a line each, then
+/// one line says that more came: the relay is untrusted and can post any number.
+const MAX_SKIPPED_LINES: u32 = 3;
+
 /// One Activity line for an answer that does not reach the checks of [`apply`]: the
-/// device of the stamped relay number and the reason, never a value.
-fn skipped(shared: &Shared, active: &Active, card: &Card, device_id: u64, why: &str) {
+/// device of the stamped relay number and the reason, never a value. `count` counts them
+/// for the card ([`MAX_SKIPPED_LINES`]).
+fn skipped(
+    shared: &Shared,
+    active: &Active,
+    card: &Card,
+    device_id: u64,
+    count: &mut u32,
+    why: &str,
+) {
+    *count = count.saturating_add(1);
+    if *count > MAX_SKIPPED_LINES + 1 {
+        return;
+    }
     let mut guard = lock(&shared.vault);
     let Some(vault) = Shared::vault_of(&mut guard, active) else {
         return;
@@ -424,10 +453,17 @@ fn skipped(shared: &Shared, active: &Active, card: &Card, device_id: u64, why: &
         item_id: None,
         operation: OPERATION.to_owned(),
         decision: ActivityDecision::Deny,
-        reason: format!(
-            "An answer from {device} to the request for \"{}\" did not count: {why}.",
-            card.name
-        ),
+        reason: if *count > MAX_SKIPPED_LINES {
+            format!(
+                "More answers to the request for \"{}\" did not open or parse. Apassy logs no more of them for this request.",
+                card.name
+            )
+        } else {
+            format!(
+                "An answer from {device} to the request for \"{}\" did not count: {why}.",
+                card.name
+            )
+        },
     });
     drop(guard);
     shared.changed();

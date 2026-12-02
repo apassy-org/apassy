@@ -460,15 +460,21 @@ impl Vault {
             .iter()
             .position(|field| field.secret)
             .ok_or_else(|| err(VaultErrorKind::InvalidInput))?;
-        let found: Vec<Option<Detected>> = fields
+        let found: Vec<Option<Detected>> = values
             .iter()
-            .zip(&values)
-            .map(|(field, value)| {
-                if field.secret {
-                    detect::detect_one(value)
-                } else {
-                    None
-                }
+            .map(|value| detect::detect_one(value))
+            .collect();
+        // The agent sets `secret`: a value that the detection knows as a credential (a
+        // provider, or a kind such as a key or a database URL) is stored secret anyway.
+        let effective: Vec<RequestField> = fields
+            .iter()
+            .zip(&found)
+            .map(|(field, found)| RequestField {
+                secret: field.secret
+                    || found.as_ref().is_some_and(|found| {
+                        found.provider.is_some() || found.kind != CredentialKind::Custom
+                    }),
+                ..field.clone()
             })
             .collect();
         let single = fields.len() == 1;
@@ -498,10 +504,11 @@ impl Vault {
             custom_item(
                 &request.name,
                 &stored,
-                fields,
+                &effective,
                 &values,
                 base,
                 &envs[primary],
+                primary,
             )
         };
         let item = super::add::add_all_in(
@@ -529,7 +536,7 @@ impl Vault {
                 .map(|(index, field)| FieldEnvEntry {
                     field: stored[index].clone(),
                     env_name: envs[index].clone(),
-                    hosts: if field.secret {
+                    hosts: if effective[index].secret {
                         placeholder_lines(found[index].as_ref(), &values[index])
                     } else {
                         Vec::new()
@@ -573,7 +580,7 @@ impl Vault {
                 secret: true,
             }]
         } else {
-            fields
+            effective
                 .iter()
                 .zip(&envs)
                 .map(|(field, env_name)| SavedField {
@@ -719,7 +726,8 @@ impl Vault {
 }
 
 /// One Custom item with a custom detail for each field, for [`Vault::save_fields_for_request`].
-/// `base`: the detection of the bound field's value (provider, hosts, declaration).
+/// `base`: the detection of the bound field's value (provider, hosts, declaration);
+/// `primary`: the index of the bound field.
 fn custom_item(
     title: &str,
     stored: &[String],
@@ -727,6 +735,7 @@ fn custom_item(
     values: &[Zeroizing<String>],
     base: Detected,
     env_name: &str,
+    primary: usize,
 ) -> Detected {
     let item_fields: Vec<Field> = fields
         .iter()
@@ -738,7 +747,6 @@ fn custom_item(
             secret: field.secret,
         })
         .collect();
-    let primary = fields.iter().position(|field| field.secret).unwrap_or(0);
     Detected {
         title: title.to_owned(),
         kind: CredentialKind::Custom,

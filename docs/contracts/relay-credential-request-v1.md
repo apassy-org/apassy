@@ -54,7 +54,7 @@ The agent names 1 to 8 fields (broker-v0 section 4c). Each has:
 | --- | --- |
 | `name` | The label the owner sees, 1 to 31 bytes after control characters become spaces and runs of whitespace one space. Unique without regard to case. Not a one-time-password label. |
 | `env_name` | Optional. `[A-Z_][A-Z0-9_]*`, at most 64 bytes, not reserved (`APASSY_*`, `LD_*`, `DYLD_*`, `__CF*` and the reserved names). Unique in the request. |
-| `secret` | Boolean. At least one field is secret. A secret value has at least 4 bytes (`MIN_SECRET_BYTES`): a run masks each secret in its output and refuses a shorter one. A value of a field that is not secret has no floor; a run gives it as it is, without masking. |
+| `secret` | Boolean. At least one field is secret. A secret value has at least 4 bytes (`MIN_SECRET_BYTES`): a run masks each secret in its output and refuses a shorter one. The agent sets this flag, so it protects nothing by itself: a value that the detection knows as a credential (a provider, or a kind such as a key or a database URL) is stored secret whatever the flag, and a run masks every field value of 4 bytes or more in its output whatever the flag. Only a shorter value of a field that is not secret (a port) has no floor and shows as it is. |
 | `kind` | `text`, `secret`, `url`, or `username`. Default: `secret` for a secret field, else `text`. `secret` needs `secret: true`. |
 
 The list is canonical (`vault::request_fields::normalize_fields`); a card carries it in that form.
@@ -184,7 +184,9 @@ form are erased (`Zeroizing`; Swift strings are cleared but cannot be wiped reli
   as dismissed. An answer to an answered or other card fails step 5 or 6: a replay never counts.
 - Each answer that does not count gets an Activity line ("An answer from DEVICE to the request for
   "NAME" did not count: REASON."), also one sealed with another key, one too large, one that does
-  not open, and one that does not parse; each that counts gets one too. Operation `answer
+  not open, and one that does not parse. The relay can post any number of those: the first three
+  of a card get a line each, then one line says that more came, and no more. Each answer that
+  counts gets a line too. Operation `answer
   credential request`; DEVICE comes from the stamped relay number. No line, log, or question has a
   value.
 - When the request ends on this Mac (answered here or remotely, dismissed, or the agent's operation
