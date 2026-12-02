@@ -25,6 +25,41 @@ pub struct AccessScope {
     pub hosts: Vec<String>,
 }
 
+/// The kind of a field of a credential request (ADR 0049): how the owner's form shows
+/// it. A secret field is masked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestFieldKind {
+    Text,
+    Secret,
+    Url,
+    Username,
+}
+
+impl RequestFieldKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Secret => "secret",
+            Self::Url => "url",
+            Self::Username => "username",
+        }
+    }
+}
+
+/// One field that an agent expects in `ask_owner_for_credential` (ADR 0049): the label
+/// that the owner sees, an optional variable name, and whether the value is secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestFieldSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_name: Option<String>,
+    pub secret: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RequestFieldKind>,
+}
+
 pub const WIRE_VERSION: u32 = 0;
 /// Code-bearing requests require a new version: older brokers must reject them,
 /// rather than silently ignoring a selector and running without code approval.
@@ -359,9 +394,13 @@ pub enum Action {
         folder: Option<String>,
     },
     /// ADR 0025 §6: ask the owner to paste a credential. The call waits like a question.
+    /// ADR 0049: `fields` names what the owner fills; a call without it is refused with
+    /// `invalid_request` (it stays optional here so the broker can say why).
     AskOwnerForCredential {
         name: String,
         purpose: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fields: Option<Vec<RequestFieldSpec>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         where_to_get: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

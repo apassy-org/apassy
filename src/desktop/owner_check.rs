@@ -869,6 +869,13 @@ pub enum OwnerRequest {
         choice: Choice,
         action: OwnerAction,
     },
+    /// Send the typed values of the credential request `remote_id` of another Mac (ADR
+    /// 0049): `action` is the [`OwnerAction::SaveRemoteCredential`] of its card as shown.
+    /// The values stay in the form of Decisions until the proof comes.
+    SaveRemoteCredential {
+        remote_id: u64,
+        action: OwnerAction,
+    },
     /// Add a device to the Apassy Connect account (connect-account-v1 section 7.1): the
     /// join exactly as "Add a Device…" showed it, with the six safety words. The proof
     /// goes to [`OwnerFlows::take_connect_proof`] for the Connect view (unit M2), which passes it
@@ -1640,6 +1647,7 @@ impl OwnerRequest {
                 }
             }
             Self::AnswerRemoteQuestion { action, .. } => action.clone(),
+            Self::SaveRemoteCredential { action, .. } => action.clone(),
             Self::ConfirmConnectDevice {
                 account_id,
                 join_id,
@@ -2198,6 +2206,14 @@ impl OwnerRequest {
                 ),
                 relay_url = relay_url
             ),
+            Self::SaveRemoteCredential { action, .. } => match action {
+                OwnerAction::SaveRemoteCredential { asker, name, .. } => format!(
+                    "Send \u{201c}{}\u{201d} to {}? It goes end-to-end encrypted through the relay.",
+                    page_text(name),
+                    page_text(asker)
+                ),
+                _ => "Send the credential?".to_owned(),
+            },
             Self::AnswerRemoteQuestion { choice, action, .. } => {
                 let (agent, asker) = match action {
                     OwnerAction::AnswerRemoteQuestion { asker, answer, .. } => (
@@ -2968,11 +2984,19 @@ impl DesktopApp {
                 center.set_question_hook(worker.waker());
                 // ALERT-01: the questions of the other computers notify here too.
                 let remote = worker.remote_source();
+                // ADR 0049: a credential request of another Mac notifies the same way.
+                let credentials = worker.remote_credential_source();
                 center.set_remote_source(move || {
                     remote().map(|questions| {
                         questions
                             .iter()
                             .map(crate::desktop::question_alerts::open_remote)
+                            .chain(
+                                credentials()
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .map(crate::desktop::question_alerts::open_remote_credential),
+                            )
                             .collect()
                     })
                 });
@@ -3671,6 +3695,11 @@ impl DesktopApp {
             OwnerRequest::AnswerRemoteQuestion {
                 remote_id, choice, ..
             } => self.answer_remote_question(remote_id, choice, Some(proof)),
+            OwnerRequest::SaveRemoteCredential { remote_id, .. } => self.send_remote_credential(
+                remote_id,
+                crate::questions::credential_request::Choice::Save,
+                Some(proof),
+            ),
             // The Connect view takes the proof and runs the step (plan s7 M1/M2); the
             // account checks it again against the exact action before it calls Connect.
             OwnerRequest::ConfirmConnectDevice { .. }

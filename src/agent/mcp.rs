@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use super::client;
-use super::wire::{Action, AgentSecret, Extract, GenerateSpec, MAX_LINE_BYTES, WireResponse};
+use super::wire::{
+    Action, AgentSecret, Extract, GenerateSpec, MAX_LINE_BYTES, RequestFieldSpec, WireResponse,
+};
 
 pub const TOOL_LIST_ACCESS: &str = "apassy_list_access";
 pub const TOOL_USE_CREDENTIAL: &str = "apassy_use_credential";
@@ -515,17 +517,34 @@ pub fn tool_list() -> Value {
         {
             "name": TOOL_ASK_OWNER_FOR_CREDENTIAL,
             "title": "Ask the owner to add a credential",
-            "description": "Ask the owner to paste a credential into Apassy. The call waits up to 5 minutes. When the owner saves it, you get item_id and env_name, never the value. On waiting, call again with the same name: the same name in the same project is the same request. On dismissed, tell the user. On question_waiting, another question of yours waits: wait for it first. At most 5 open or new requests per hour.",
+            "description": "Ask the owner to paste a credential into Apassy. State every field you expect in fields: one entry for a single key, or several for a credential with parts (such as Client ID and Client secret). The owner fills exactly these fields, on this computer or on another device, and Apassy saves one item. The call waits up to 5 minutes. When the owner saves it, you get item_id and the env_name of each field, never a value; apassy_run_with_secrets with that item_id gives your command every field under its env_name. On waiting, call again with the same name: the same name in the same project is the same request. On dismissed, tell the user. On question_waiting, another question of yours waits: wait for it first. At most 5 open or new requests per hour.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Name of the credential, such as \"Sentry auth token\"." },
                     "purpose": { "type": "string", "description": "Why you need it. The owner reads it. At most 500 characters." },
+                    "fields": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "description": "The fields you expect, in order. At least one is secret.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "description": "Label the owner sees, such as \"Client ID\". 1 to 31 bytes." },
+                                "env_name": { "type": "string", "description": "Variable for this field in runs, such as GOOGLE_CLIENT_ID. Optional: Apassy makes one from the credential and field names. Must be A-Z, 0-9, _, not reserved, and not the variable of another credential." },
+                                "secret": { "type": "boolean", "description": "True for a value to mask, such as a key or a password." },
+                                "kind": { "type": "string", "enum": ["text", "secret", "url", "username"], "description": "How the form shows the field. Optional: secret for a secret field, else text." }
+                            },
+                            "required": ["name", "secret"],
+                            "additionalProperties": false
+                        }
+                    },
                     "where_to_get": { "type": "string", "description": "Where the owner gets it, as plain text, such as \"https://resend.com/api-keys\". Optional." },
                     "cwd": { "type": "string", "description": "Absolute project folder. Default: the folder of this MCP server." },
                     "folder": { "type": "string", "description": "Folder path as the catalog shows it. Optional." }
                 },
-                "required": ["name", "purpose"],
+                "required": ["name", "purpose", "fields"],
                 "additionalProperties": false
             }
         },
@@ -1359,11 +1378,22 @@ fn save_action(arguments: &Value) -> Result<Action, String> {
 fn ask_owner_action(arguments: &Value) -> Result<Action, String> {
     let object = arguments_object(
         arguments,
-        &["name", "purpose", "where_to_get", "cwd", "folder"],
+        &["name", "purpose", "fields", "where_to_get", "cwd", "folder"],
     )?;
+    // ADR 0049: a call without `fields` goes on, and the broker refuses it with
+    // `invalid_request` and the one line that says what to send.
+    let fields = match object.get("fields") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            serde_json::from_value::<Vec<RequestFieldSpec>>(value.clone()).map_err(|_| {
+                "fields must be a list of objects with name (text), secret (true or false), and an optional env_name and kind (text, secret, url, or username).".to_owned()
+            })?,
+        ),
+    };
     Ok(Action::AskOwnerForCredential {
         name: required_text(object, "name")?,
         purpose: required_text(object, "purpose")?,
+        fields,
         where_to_get: optional_text(object, "where_to_get")?,
         cwd: cwd_or_here(object)?,
         folder: optional_text(object, "folder")?,
@@ -2385,9 +2415,13 @@ mod tests {
             })
         ));
         assert!(
-            ask_owner_action(&json!({"name": "Sentry token", "purpose": "Upload maps."}))
-                .expect("ask")
-                .waits()
+            ask_owner_action(&json!({
+                "name": "Sentry token",
+                "purpose": "Upload maps.",
+                "fields": [{"name": "Token", "secret": true}]
+            }))
+            .expect("ask")
+            .waits()
         );
         let update =
             update_action(&json!({"item_id": 3, "generate": {"length": 40}})).expect("update");
@@ -2441,6 +2475,11 @@ mod tests {
             generate_action(&json!({"length": 32})),
             generate_action(&json!({"name": "x", "length": -1})),
             ask_owner_action(&json!({"name": "x"})),
+            ask_owner_action(&json!({"name": "x", "purpose": "y", "fields": "Token"})),
+            ask_owner_action(&json!({"name": "x", "purpose": "y", "fields": [{"name": "Token"}]})),
+            ask_owner_action(
+                &json!({"name": "x", "purpose": "y", "fields": [{"name": "T", "secret": true, "value": "v"}]}),
+            ),
             update_action(&json!({"item_id": 0, "file": "/tmp/x"})),
             update_action(&json!({"item_id": 1, "generate": {"length": 32, "seed": 1}})),
             describe_action(&json!({"item_id": 1, "hosts": "api.example.com"})),

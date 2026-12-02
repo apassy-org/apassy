@@ -43,7 +43,7 @@ The helper calls run on worker threads only. The UI thread never calls the helpe
 | The owner denied a run, the owner did not decide in time, or a lock ended the run | Activity entry with decision `deny` | None. The owner already knows. |
 | A run that the bouncer allowed | Activity entry with decision `allow` | None |
 | The open vault has not synced for 5 minutes (10 while iCloud downloads) | The sync worker ([sync.md](sync.md), section 7.3) | "Sync stopped", one for each streak of failures. It is not an inbox event. |
-| A question of another computer of the account waits | The questions waiter (`QuestionsWorker::remote_source`) | "Approval waiting", once per question on this computer |
+| A question or a credential request of another computer of the account waits | The questions waiter (`QuestionsWorker::remote_source`, `remote_credential_source`, [ADR 0049](../adr/0049-credential-requests-everywhere.md)) | "Approval waiting", once per question or request on this computer, with the agent name only |
 | A question has about one minute left | The approval queue, the questions waiter | The reminder, once per question. It replaces the first notification. |
 | Questions ended with no answer: a timeout of this computer, or a question of another computer that left the list at its end | The approval queue (`timed_out_total`), the questions waiter | "N questions expired", at most one every 10 minutes. It is not an inbox event. |
 | A request found the vault locked | The approval queue (`locked_requests_total`), counted by the broker | "Apassy is locked", at most one every 5 minutes while the vault stays locked |

@@ -266,3 +266,126 @@ fn an_identical_inflight_retry_cannot_join_and_cancellation_fences_the_waiting_r
     );
     assert_eq!(f.status()["state"], "allowed_once");
 }
+
+/// ADR 0049: an item saved with several fields gives a run every field. Its access card
+/// names every variable and says "real value" when any of them gets the value; a list
+/// longer than the card can name makes the card Deny only.
+#[test]
+fn an_access_card_names_every_variable_that_the_run_gets() {
+    use apassy::agent::wire::RequestFieldSpec;
+    use apassy::questions::access_request::{Choice, Delivery};
+    use apassy::vault::agent_items::NewCredentialRequest;
+    use apassy::vault::request_fields::normalize_fields;
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = Vault::create(&dir.path().join("vault.db"), PASS).unwrap();
+    v.unlock(PASS).unwrap();
+    let (first, first_token) = v.register_agent("Synthetic agent").unwrap();
+    let (second, second_token) = v.register_agent("Second synthetic agent").unwrap();
+    for agent in [first.id, second.id] {
+        v.set_agent_sees_all(agent, true).unwrap();
+    }
+    let saved = |v: &mut Vault, name: &str, fields: Vec<(String, String, bool)>| -> u64 {
+        let request = v
+            .open_credential_request(&NewCredentialRequest {
+                agent_id: first.id,
+                agent_name: "Synthetic agent".into(),
+                project_key: String::new(),
+                project_label: String::new(),
+                name: name.into(),
+                purpose: "Synthetic.".into(),
+                where_to_get: String::new(),
+                folder: None,
+            })
+            .unwrap();
+        let spec: Vec<RequestFieldSpec> = fields
+            .into_iter()
+            .map(|(name, env_name, secret)| RequestFieldSpec {
+                name,
+                env_name: Some(env_name),
+                secret,
+                kind: None,
+            })
+            .collect();
+        let fields = normalize_fields(&spec).unwrap();
+        let values: Vec<SecretValue> = (0..fields.len())
+            .map(|index| SecretValue::new(format!("SYNTHETIC-access-value-{index:04}")))
+            .collect();
+        v.save_fields_for_request(request, &fields, &values, None)
+            .unwrap()
+            .item
+            .id
+    };
+    let two = saved(
+        &mut v,
+        "Synthetic OAuth client",
+        vec![
+            ("Client ID".into(), "SYNTH_ID".into(), false),
+            ("Client secret".into(), "SYNTH_SECRET".into(), true),
+        ],
+    );
+    let many = saved(
+        &mut v,
+        "Synthetic many fields",
+        (0..4)
+            .map(|index| {
+                (
+                    format!("Field {index}"),
+                    format!("SYNTH_{}_{index}", "LONG".repeat(12)),
+                    true,
+                )
+            })
+            .collect(),
+    );
+    let ctx = BrokerContext {
+        vault: Arc::new(Mutex::new(Some(v))),
+        tls: apassy::broker::http::TlsClient::platform().unwrap(),
+        approvals: Arc::new(ApprovalQueue::new()),
+        approval_timeout: Duration::from_secs(3),
+        run_timeout: Duration::from_secs(1),
+        bouncer: None,
+        model_gate: None,
+        prompts: Arc::new(PromptStore::new(vec![])),
+    };
+    let ask = |token: &str, item: u64| {
+        let response = handle(
+            &ctx,
+            &WireRequest {
+                v: 0,
+                token: token.into(),
+                host_session: None,
+                action: Action::RequestAccess {
+                    item_id: item,
+                    reason: "Read synthetic status.".into(),
+                    cwd: Some(dir.path().to_str().unwrap().into()),
+                    scope: Some(AccessScope {
+                        action: AccessAction::Read,
+                        hosts: vec!["api.example.test".into()],
+                    }),
+                },
+            },
+        );
+        assert!(response.ok, "{response:?}");
+        let id = response.result.unwrap()["request_id"].as_u64().unwrap();
+        ctx.vault
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .scoped_access_request(id)
+            .unwrap()
+            .card
+            .card
+    };
+    let card = ask(first_token.expose(), two);
+    assert_eq!(card.item.binding_name, "SYNTH_SECRET, SYNTH_ID");
+    assert_eq!(card.item.delivery, Delivery::RealValue);
+    assert_eq!(card.valid_answers, [Choice::Deny, Choice::AllowOnce]);
+    let card = ask(second_token.expose(), many);
+    assert_eq!(card.valid_answers, [Choice::Deny], "the list does not fit");
+    assert!(
+        card.local_review_reason
+            .as_deref()
+            .is_some_and(|why| why.contains("more variables")),
+        "{card:?}"
+    );
+}

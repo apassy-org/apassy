@@ -276,6 +276,14 @@ pub struct QuestionsView {
     pub local_only: BTreeMap<u64, String>,
     /// Access cards use a distinct id namespace from run questions.
     pub access_local_only: BTreeMap<u64, String>,
+    /// The credential requests of this Mac that stay here, by request ID, with the reason
+    /// (ADR 0049).
+    pub credential_local_only: BTreeMap<u64, String>,
+    /// The credential requests of this Mac on the relay, by request ID, with their `qid`.
+    pub credential_posted: BTreeMap<u64, String>,
+    /// The open credential requests of the other Macs of the vault, opened and checked,
+    /// the soonest end first (ADR 0049).
+    pub remote_credentials: Vec<RemoteCredential>,
     /// The latest answers through the relay that took effect, oldest first.
     pub answered: Vec<RemoteAnswered>,
     /// The latest answers that did not count, oldest first.
@@ -336,6 +344,37 @@ impl RemoteQuestion {
     }
 }
 
+/// A credential request of another Mac of the vault, opened and checked (ADR 0049): it
+/// shows in Decisions › Requests with the same form as a request of this Mac.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCredential {
+    /// The number of the request in the view of this Mac.
+    pub id: u64,
+    pub team_id: String,
+    pub card: super::credential_request::VerifiedCard,
+    /// After an answer of this Mac: [`SENT_CREDENTIAL`].
+    pub sent: Option<String>,
+}
+
+impl RemoteCredential {
+    /// The name of the asking Mac, as its card names it.
+    pub fn asker(&self) -> &str {
+        &self.card.card.asker.name
+    }
+
+    /// When the card ends on the relay (Unix seconds).
+    pub fn expires_at(&self) -> u64 {
+        self.card.card.expires_at
+    }
+
+    pub fn qid(&self) -> &str {
+        &self.card.card.qid
+    }
+}
+
+/// What this Mac shows after the relay took its answer to a credential request.
+pub const SENT_CREDENTIAL: &str = "Sent. The other computer checks it and saves the credential.";
+
 /// The questions of the other devices, as the lister keeps them.
 #[derive(Default)]
 struct Remote {
@@ -354,6 +393,12 @@ struct Remote {
     /// Only sealed cards are retained until the vault data needed to verify them arrives.
     pending: BTreeMap<String, PendingRemote>,
     receive_problem: Option<String>,
+    /// The open credential requests of the other Macs, by `qid` (ADR 0049).
+    credentials: BTreeMap<String, RemoteCredential>,
+    /// The sync identity of the vault of the session and this Mac's trusted device UUID:
+    /// a credential card names both.
+    vault_id: Option<String>,
+    me: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -389,11 +434,47 @@ impl Remote {
         self.pending
             .retain(|_, pending| pending.record.expires_at > now);
         self.open.retain(|_, question| question.expires_at() > now);
+        self.credentials
+            .retain(|_, request| request.expires_at() > now);
         let retry: Vec<_> = self.pending.keys().cloned().collect();
         for qid in retry {
             let Some(mut pending) = self.pending.remove(&qid) else {
                 continue;
             };
+            // ADR 0049: a credential card goes to its own parser, never to the run one.
+            if let (Some(vault_id), Some(me)) = (self.vault_id.clone(), self.me.clone())
+                && let Some(opened) =
+                    open_credential(&pending.record, team_id, &vault_id, &me, keys, devices, now)
+            {
+                match opened {
+                    Ok(card) => {
+                        if let Some(known) = self.credentials.get_mut(&qid) {
+                            known.card = card;
+                        } else {
+                            self.next_id += 1;
+                            let id = self.next_id;
+                            self.credentials.insert(
+                                qid,
+                                RemoteCredential {
+                                    id,
+                                    team_id: team_id.to_owned(),
+                                    card,
+                                    sent: None,
+                                },
+                            );
+                        }
+                    }
+                    Err(Unreadable::Expired) => {
+                        self.credentials.remove(&qid);
+                    }
+                    Err(reason) => {
+                        self.credentials.remove(&qid);
+                        pending.reason = reason;
+                        self.pending.insert(qid, pending);
+                    }
+                }
+                continue;
+            }
             match open_question(&pending.record, team_id, keys, devices, now) {
                 Ok(question) => {
                     if let Some(known) = self.open.get_mut(&qid) {
@@ -449,6 +530,7 @@ impl Remote {
             if record.state != "open" || record.expires_at <= now {
                 self.pending.remove(&record.qid);
                 self.open.remove(&record.qid);
+                self.credentials.remove(&record.qid);
             }
         }
         // Key/trust sync or terminal updates can release slots before admitting a page.
@@ -490,6 +572,58 @@ impl Remote {
         self.retry_pending(team_id, keys, devices, now);
         invalid || deferred.is_some()
     }
+}
+
+/// Open and check a credential card of another Mac (ADR 0049, relay-credential-request-v1
+/// section 4): `None` when the record is not one (the run parser takes it), else the
+/// verified card or why it shows no form. The asker must be a live trusted Mac with the
+/// exact relay number of the record in this team, and never this Mac.
+fn open_credential(
+    record: &QuestionRecord,
+    team_id: &str,
+    vault_id: &str,
+    me: &str,
+    keys: &[QuestionKey],
+    devices: &[TrustedDevice],
+    now: u64,
+) -> Option<Result<super::credential_request::VerifiedCard, Unreadable>> {
+    use super::credential_request as protocol;
+    let key = super::answer::key_named(keys, &record.key_id)?;
+    let aad = card_aad(
+        team_id,
+        &record.qid,
+        &record.key_id,
+        &record.to,
+        record.expires_at,
+    );
+    let plaintext = record.card().open(key, &aad)?;
+    if !protocol::is_credential_card(&plaintext) {
+        return None;
+    }
+    if record.to != TO_MEMBER {
+        return Some(Err(Unreadable::CouldNotRead));
+    }
+    for mac in devices.iter().filter(|device| {
+        device.kind == TrustedDeviceKind::Mac
+            && device.uuid != me
+            && device.relay_devices.get(team_id) == Some(&record.from_device_id)
+    }) {
+        let context = protocol::Context {
+            vault_id,
+            team_id,
+            qid: &record.qid,
+            key_id: &record.key_id,
+            asker: &mac.uuid,
+            relay_device_id: record.from_device_id,
+            expires_at: record.expires_at,
+        };
+        match protocol::verify_card(&plaintext, &mac.sign_key, &context, now) {
+            Ok(card) => return Some(Ok(card)),
+            Err(protocol::Error::Expired) => return Some(Err(Unreadable::Expired)),
+            Err(_) => {}
+        }
+    }
+    Some(Err(Unreadable::CouldNotRead))
 }
 
 /// The relay is untrusted: bound every variable-size field before retaining a record.
@@ -565,6 +699,117 @@ impl RemoteAnswering {
                 ) => {
                     shared.remote_gone(&self.question.record.qid);
                 }
+                Err(_) => {}
+            }
+        }
+        result
+    }
+}
+
+/// An answer of this Mac to a credential request of another Mac (ADR 0049), ready to
+/// send on a thread of its own ([`QuestionsWorker::credential_answering`]).
+pub struct CredentialAnswering {
+    client: QuestionsClient,
+    remote: RemoteCredential,
+    /// The trusted device UUID of this Mac.
+    by: String,
+    keys: Vec<QuestionKey>,
+    epoch: [u8; 32],
+    shared: Weak<Shared>,
+}
+
+impl std::fmt::Debug for CredentialAnswering {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialAnswering")
+            .field("id", &self.remote.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CredentialAnswering {
+    /// The request as this Mac opened and checked it.
+    pub fn request(&self) -> &RemoteCredential {
+        &self.remote
+    }
+
+    /// The owner check that a save needs on this Mac: the card exactly as shown.
+    pub fn owner_action(&self) -> OwnerAction {
+        let card = &self.remote.card;
+        OwnerAction::SaveRemoteCredential {
+            qid: card.card.qid.clone(),
+            digest: card.digest.clone(),
+            asker: card.card.asker.name.clone(),
+            name: card.card.name.clone(),
+        }
+    }
+
+    /// Sign, seal, and post the answer. A save carries `values` (one for each field of the
+    /// card, in its order) and needs `proof` for [`Self::owner_action`] in the vault session
+    /// of this Mac; a dismissal needs none. The values live only in the sealed answer and
+    /// are erased when this returns. It calls the relay: run it on a thread of its own.
+    pub fn send(
+        &self,
+        choice: super::credential_request::Choice,
+        values: Vec<super::credential_request::AnswerValue>,
+        proof: Option<OwnerProof>,
+    ) -> Result<AnswerReceipt, AnswerError> {
+        use super::credential_request::{Answer, Choice, Error};
+        if choice == Choice::Save {
+            proof
+                .ok_or(AnswerError::NeedsOwnerCheck)?
+                .check(&self.owner_action(), &self.epoch)
+                .map_err(|_| AnswerError::NeedsOwnerCheck)?;
+        }
+        let card = &self.remote.card;
+        let mut answer = Answer::prepare(card, &self.by, choice, values, unix_now()).map_err(
+            |error| match error {
+                Error::Expired => AnswerError::Expired,
+                Error::Bounds | Error::Short => AnswerError::Unbuildable,
+                _ => AnswerError::NotOffered,
+            },
+        )?;
+        let message = answer.message(card).map_err(|_| AnswerError::Unbuildable)?;
+        let signature = self.client.sign(&message).map_err(|_| AnswerError::Sign)?;
+        answer.signature = crate::sync::encode_b64u(&signature);
+        let key = super::answer::key_named(&self.keys, &card.card.key_id)
+            .ok_or(AnswerError::Unbuildable)?;
+        let device_id = self.client.device_id().ok_or(AnswerError::Unbuildable)?;
+        let json = zeroize::Zeroizing::new(
+            serde_json::to_vec(&answer).map_err(|_| AnswerError::Unbuildable)?,
+        );
+        drop(answer);
+        // One size for a dismissal and a small save (contract section 4).
+        let plaintext =
+            super::credential_request::padded(&json).map_err(|_| AnswerError::Unbuildable)?;
+        drop(json);
+        let sealed = Sealed::new(
+            key,
+            &answer_aad(
+                &card.card.team_id,
+                &card.card.qid,
+                &card.card.key_id,
+                device_id,
+            ),
+            &plaintext,
+        )
+        .ok_or(AnswerError::Unbuildable)?;
+        drop(plaintext);
+        let result = self
+            .client
+            .post_answer(&card.card.qid, &sealed)
+            .map_err(|error| match error.code() {
+                Some("question_settled") => AnswerError::AlreadyAnswered,
+                Some("question_expired") => AnswerError::Expired,
+                Some("not_routed") => AnswerError::NotRouted,
+                Some("too_many_answers") => AnswerError::TooManyAnswers,
+                _ => AnswerError::Relay(error),
+            });
+        if let Some(shared) = self.shared.upgrade() {
+            match &result {
+                Ok(_) => shared.credential_sent(&card.card.qid),
+                Err(
+                    AnswerError::AlreadyAnswered | AnswerError::Expired | AnswerError::NotRouted,
+                ) => shared.credential_gone(&card.card.qid),
                 Err(_) => {}
             }
         }
@@ -730,6 +975,10 @@ impl QuestionsWorker {
                 "apassy-access-requests",
                 super::access_worker::run as fn(&Shared),
             ),
+            (
+                "apassy-credential-requests",
+                super::credential_worker::run as fn(&Shared),
+            ),
             ("apassy-feed-publish", feed_publisher as fn(&Shared)),
             ("apassy-feed-actions", feed_actions as fn(&Shared)),
             ("apassy-feed-read", feed_reading as fn(&Shared)),
@@ -774,6 +1023,25 @@ impl QuestionsWorker {
             let view = lock(&shared.view);
             (view.on && view.remote_listed).then(|| view.remote.clone())
         }
+    }
+
+    /// [`Self::remote_source`] for the credential requests of the other Macs (ADR 0049):
+    /// `None` without a questions session or a list.
+    pub fn remote_credential_source(
+        &self,
+    ) -> impl Fn() -> Option<Vec<RemoteCredential>> + Send + Sync + 'static {
+        let shared = Arc::downgrade(&self.shared);
+        move || {
+            let shared = shared.upgrade()?;
+            let view = lock(&shared.view);
+            (view.on && view.remote_listed).then(|| view.remote_credentials.clone())
+        }
+    }
+
+    /// What it takes to answer the credential request `id` of another Mac from this Mac
+    /// (ADR 0049). It reads the vault for a moment, with no network.
+    pub fn credential_answering(&self, id: u64) -> Result<CredentialAnswering, AnswerError> {
+        self.shared.credential_answering(&self.shared, id)
     }
 
     /// Run `on_change` when the view changes, so the window can repaint.
@@ -2224,12 +2492,16 @@ impl Shared {
         let remote = lock(&self.remote);
         let mut list: Vec<RemoteQuestion> = remote.open.values().cloned().collect();
         list.sort_by_key(|question| (question.expires_at(), question.id));
+        let mut credentials: Vec<RemoteCredential> = remote.credentials.values().cloned().collect();
+        credentials.sort_by_key(|request| (request.expires_at(), request.id));
         let mut view = lock(&self.view);
         let listed = remote.listed && remote.session.is_some();
         let changed = view.remote != list
+            || view.remote_credentials != credentials
             || view.receive_problem != remote.receive_problem
             || view.remote_listed != listed;
         view.remote = list;
+        view.remote_credentials = credentials;
         view.remote_listed = listed;
         view.receive_problem = remote.receive_problem.clone();
         drop(view);
@@ -2245,6 +2517,49 @@ impl Shared {
             question.sent = Some(text);
         }
         self.publish_remote();
+    }
+
+    /// An answer of this Mac to the credential request `qid` went to the relay.
+    fn credential_sent(&self, qid: &str) {
+        if let Some(request) = lock(&self.remote).credentials.get_mut(qid) {
+            request.sent = Some(SENT_CREDENTIAL.to_owned());
+        }
+        self.publish_remote();
+    }
+
+    /// The relay says that the credential request `qid` takes no more answers.
+    fn credential_gone(&self, qid: &str) {
+        lock(&self.remote).credentials.remove(qid);
+        self.publish_remote();
+    }
+
+    /// See [`QuestionsWorker::credential_answering`].
+    fn credential_answering(
+        &self,
+        me: &Arc<Self>,
+        id: u64,
+    ) -> Result<CredentialAnswering, AnswerError> {
+        let active = lock(&self.state).active.clone().ok_or(AnswerError::Gone)?;
+        let remote = lock(&self.remote)
+            .credentials
+            .values()
+            .find(|request| request.id == id)
+            .cloned()
+            .filter(|request| request.team_id == active.team_id)
+            .ok_or(AnswerError::Gone)?;
+        let key = {
+            let mut guard = lock(&self.vault);
+            let vault = Self::vault_of(&mut guard, &active).ok_or(AnswerError::Gone)?;
+            vault.question_key().ok().flatten()
+        };
+        Ok(CredentialAnswering {
+            client: active.client.clone(),
+            remote,
+            by: active.me.uuid.clone(),
+            keys: key.into_iter().collect(),
+            epoch: active.epoch,
+            shared: Arc::downgrade(me),
+        })
     }
 
     /// The relay says that `qid` takes no more answers.
@@ -2347,11 +2662,14 @@ impl Shared {
             };
             let keys: Vec<_> = vault.question_key().ok().flatten().into_iter().collect();
             let devices = vault.trusted_devices().unwrap_or_default();
+            let vault_id = vault.sync_identity().ok().map(|identity| identity.vault_id);
             let now = unix_now();
             let mut remote = lock(&self.remote);
             if remote.session.as_ref() != Some(&session) || remote.generation != generation {
                 return;
             }
+            remote.vault_id = vault_id;
+            remote.me = Some(active.me.uuid.clone());
             if fetched.is_ok() {
                 remote.listed = true;
             }

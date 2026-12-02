@@ -22,6 +22,9 @@
 //!   section 7.4, a Mac as a reader).
 //! - [`worker`]: the asker, a waiter of its own next to the sync waiter (section 12), and
 //!   the lister of the questions of the other devices (section 13).
+//! - [`credential_request`]: the credential requests of agents (ADR 0049, contract
+//!   relay-credential-request-v1): the card, the answer with the values, and the settle;
+//!   `credential_worker` posts them and applies the answers on the asking Mac.
 //! - [`connect`]: the connect requests of remote agents as connect cards (card v2, section
 //!   7.4) for the iPhones, and their checked answers for the node (section 12.7).
 //!
@@ -33,6 +36,8 @@ mod access_worker;
 pub mod answer;
 pub mod client;
 pub mod connect;
+pub mod credential_request;
+mod credential_worker;
 pub mod device_link;
 pub mod envelope;
 pub mod feed;
@@ -58,6 +63,7 @@ pub use envelope::{
 };
 pub use feed_reader::{OtherFeed, OtherMac};
 pub use worker::{
-    QUESTION_WAIT, QuestionsConfig, QuestionsView, QuestionsWorker, RemoteAnswered,
-    RemoteAnswering, RemoteQuestion, RemoteRefused,
+    CredentialAnswering, QUESTION_WAIT, QuestionsConfig, QuestionsView, QuestionsWorker,
+    RemoteAnswered, RemoteAnswering, RemoteCredential, RemoteQuestion, RemoteRefused,
+    SENT_CREDENTIAL,
 };

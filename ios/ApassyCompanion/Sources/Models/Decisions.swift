@@ -150,10 +150,13 @@ enum Decisions {
     }
 
     /// The number on the Decisions tab: the rows of Waiting (a run that a question shows counts
-    /// once) and the requests of the Mac.
+    /// once), the requests of the Mac, and the open credential requests (ADR 0049).
     @MainActor
-    static func badge(questions: [RemoteQuestion], session: SessionModel?, now: Date) -> Int {
+    static func badge(
+        questions: [RemoteQuestion], session: SessionModel?, credentialRequests: Int = 0, now: Date
+    ) -> Int {
         waiting(questions: questions, session: session, now: now).count + (session?.accessRequests.count ?? 0)
+            + credentialRequests
     }
 
     /// Whether `question` is the same run as `run`: the asking Mac sends each waiting run to the

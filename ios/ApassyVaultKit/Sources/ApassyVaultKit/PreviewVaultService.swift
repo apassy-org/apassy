@@ -42,6 +42,13 @@ public actor PreviewVaultService: VaultService {
     var accessPreviewPosts: [AccessPost] = []
     var accessPreviewAttempts: [String:Int] = [:]
     var accessPreviewFailures: [VaultError] = []
+    /// Credential requests (`PreviewVaultService+CredentialRequests.swift`).
+    var credentialPreviewRows: [RelayCredentialRequest] = []
+    var credentialPreviewPosts: [CredentialPost] = []
+    var credentialPreviewAttempts: [String: Int] = [:]
+    var credentialPreviewFailures: [VaultError] = []
+    var credentialPreviewPrepared: [String: [CredentialValue]] = [:]
+    var credentialPreviewHoldsSettle = false
     /// Folders and the options of each credential (`PreviewVaultService+Organize.swift`).
     var organizeState = PreviewOrganize()
     /// The agents of the Macs (`PreviewVaultService+Feed.swift`).

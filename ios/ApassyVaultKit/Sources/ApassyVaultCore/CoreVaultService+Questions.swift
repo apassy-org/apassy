@@ -16,6 +16,21 @@ extension CoreVaultService {
         return try await call("access_request_answer", input)
     }
     public func accessRequestCancelPrepared() async { try? await call("access_request_cancel_prepared") }
+    // ADR 0049 credential requests: the core keeps the values of a prepared answer in erasing
+    // buffers; the request JSON here is a Swift string and cannot be wiped.
+    public func credentialRequestsList() async throws -> CredentialRequestsSnapshot { try await call("credential_requests_list") }
+    public func credentialRequestPrepare(_ request: RelayCredentialRequest, choice: CredentialChoice, values: [CredentialValue]) async throws -> CredentialPrepared {
+        try await call("credential_request_prepare", [
+            "vault_id": request.vault_id, "qid": request.card.qid, "digest": request.digest, "kind": choice.rawValue,
+            "values": values.map { ["name": $0.name, "value": $0.value] },
+        ])
+    }
+    public func credentialRequestAnswer(_ request: RelayCredentialRequest, choice: CredentialChoice, prepared: CredentialPrepared, signature: Data?) async throws -> SentCredentialAnswer {
+        var input: [String: Any] = ["vault_id": request.vault_id, "qid": request.card.qid, "digest": request.digest, "kind": choice.rawValue, "time": prepared.time]
+        if let signature { input["signature"] = Base64URL.encode(signature) }
+        return try await call("credential_request_answer", input)
+    }
+    public func credentialRequestCancelPrepared() async { try? await call("credential_request_cancel_prepared") }
     public func requestHistory() async throws -> RequestHistorySnapshot {
         try await call("request_history")
     }

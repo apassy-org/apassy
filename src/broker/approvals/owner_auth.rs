@@ -465,6 +465,16 @@ pub enum OwnerAction {
         asker: String,
         answer: Box<OwnerAction>,
     },
+    /// Send the values of a credential request of another Mac through the relay (ADR
+    /// 0049): the owner check on this Mac before it signs the answer with its relay key.
+    /// `qid` and `digest` name the card exactly as the owner saw it, `asker` the asking
+    /// Mac, and `name` the requested credential. No value is in the action.
+    SaveRemoteCredential {
+        qid: String,
+        digest: String,
+        asker: String,
+        name: String,
+    },
     /// Turn "Send questions through the relay" on for the open vault on this Mac
     /// (relay-questions-v1 section 12): a relay membership, the question key, and this
     /// Mac as a trusted device. It opens a new channel that can approve runs. The proof
@@ -955,6 +965,7 @@ impl OwnerAction {
             Self::SetTailnetRoute { on: false } => "Stop the tailnet route",
             Self::RevokeNodeDevice { .. } => "Revoke a device",
             Self::RememberAnswer { .. } => "Allow without asking",
+            Self::SaveRemoteCredential { .. } => "Send a credential",
             _ => "Confirm with Touch ID",
         }
     }
@@ -1160,6 +1171,11 @@ impl OwnerAction {
             Self::AnswerRemoteQuestion { asker, answer, .. } => {
                 format!("{} on {}", answer.reason(), short_device_name(asker))
             }
+            Self::SaveRemoteCredential { asker, name, .. } => format!(
+                "send \"{}\" to {}",
+                short_device_name(name),
+                short_device_name(asker)
+            ),
             Self::EnableRelayQuestions { .. } => {
                 "send the questions of this vault through the relay".to_owned()
             }
@@ -2318,7 +2334,12 @@ impl OwnerGate {
     /// A failure to count changes nothing.
     fn count_check(&self, action: &OwnerAction, path: &std::path::Path, epoch: [u8; 32]) {
         // The answer of another Mac counts on the asking Mac, as one question.
-        if action.run().is_some() || matches!(action, OwnerAction::AnswerRemoteQuestion { .. }) {
+        if action.run().is_some()
+            || matches!(
+                action,
+                OwnerAction::AnswerRemoteQuestion { .. } | OwnerAction::SaveRemoteCredential { .. }
+            )
+        {
             return;
         }
         let mut guard = self.vault.lock().unwrap_or_else(PoisonError::into_inner);

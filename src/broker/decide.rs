@@ -287,6 +287,7 @@ pub fn handle(ctx: &BrokerContext, request: &WireRequest) -> WireResponse {
         Action::AskOwnerForCredential {
             name,
             purpose,
+            fields,
             where_to_get,
             cwd,
             folder,
@@ -296,6 +297,7 @@ pub fn handle(ctx: &BrokerContext, request: &WireRequest) -> WireResponse {
             &super::agent_items::AskRequest {
                 name,
                 purpose,
+                fields: fields.as_deref(),
                 where_to_get: where_to_get.as_deref(),
                 cwd: cwd.as_deref(),
                 folder: folder.as_deref(),
@@ -583,6 +585,16 @@ fn catalog(vault: &Vault, agent_id: u64) -> Value {
                 && let Ok(Some(binding)) = vault.process_binding(entry.item_id)
             {
                 entry_json["env_name"] = json!(binding.env_name);
+                // ADR 0049: an item with several fields gives each its own variable.
+                let fields = vault.field_envs(entry.item_id).unwrap_or_default();
+                if !fields.is_empty() {
+                    entry_json["fields"] = json!(
+                        fields
+                            .iter()
+                            .map(|field| json!({"name": field.label, "env_name": field.env_name, "secret": field.secret}))
+                            .collect::<Vec<_>>()
+                    );
+                }
             }
             entry_json
         })
