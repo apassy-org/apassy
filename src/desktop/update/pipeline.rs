@@ -190,16 +190,23 @@ pub(crate) fn run(
         && staged.commit == manifest.commit
         && staged_present(check.dir, staged)
     {
-        match revalidate_staged(check.sys, check.dir, staged) {
-            Ok(_) => return Ok(Outcome::Ready(staged.clone())),
-            // A checked image is not checked again here: it is downloaded again, as
-            // before, and an install never starts from an image.
-            Err(StagedCheck::Mismatch(_)) if staged.kind != StagedKind::App => {}
-            Err(StagedCheck::Mismatch(err)) => (check.forget_staged)(staged, err.as_str()),
-            Err(StagedCheck::Unavailable(err)) => {
-                (check.unchecked_staged)(staged);
-                return Err(err);
+        match staged.kind {
+            // Apassy never installs from an image: the owner opens it. An image whose
+            // size and SHA-256 still match `latest.json` stays ready, also with
+            // automatic install off; another one is downloaded again.
+            StagedKind::Image => {
+                if image_matches(check.dir, staged, &manifest) {
+                    return Ok(Outcome::Ready(staged.clone()));
+                }
             }
+            StagedKind::App => match revalidate_staged(check.sys, check.dir, staged) {
+                Ok(_) => return Ok(Outcome::Ready(staged.clone())),
+                Err(StagedCheck::Mismatch(err)) => (check.forget_staged)(staged, err.as_str()),
+                Err(StagedCheck::Unavailable(err)) => {
+                    (check.unchecked_staged)(staged);
+                    return Err(err);
+                }
+            },
         }
     }
     let writable = match check.sys.location() {
@@ -231,6 +238,14 @@ pub(crate) fn run(
         kind,
         team,
     }))
+}
+
+/// True when the staged image of `staged` has the size and the SHA-256 that
+/// `manifest` gives.
+fn image_matches(dir: &Path, staged: &Staged, manifest: &Manifest) -> bool {
+    let image = staged_image(dir, &staged.version);
+    fs::metadata(&image).is_ok_and(|meta| meta.len() == manifest.size)
+        && sha256_file(&image).is_ok_and(|digest| digest == manifest.sha256)
 }
 
 /// Remove what an earlier check left in the update folder: each image and partial
@@ -406,13 +421,9 @@ pub(crate) enum StagedCheck {
 }
 
 /// Check a staged app in full: the background thread runs it for a stage restored
-/// from `update.json` and before it reuses a stage. It runs `codesign` and `plutil`,
-/// which can take minutes, so the window's thread never calls it. It gives the team
-/// that the installer must require: the team of the running app's own signature,
-/// never `update.json`; a restored or edited `staged.team` that differs is a
-/// mismatch. The staged bundle must still be a real folder with the bundle ID,
-/// version, and build of `staged`, signed by that team, and pass `codesign --verify`
-/// for it.
+/// from `update.json` and before it reuses a stage. It reads the team of the running
+/// app's own signature with `codesign`, and then runs [`revalidate_staged_for_team`].
+/// It gives the team that the installer must require.
 pub(crate) fn revalidate_staged(
     sys: &dyn UpdateSystem,
     dir: &Path,
@@ -427,7 +438,29 @@ pub(crate) fn revalidate_staged(
     let Some(team) = sys.running_team().map_err(Unavailable)? else {
         return Err(Unavailable(NO_TEAM.to_owned()));
     };
-    check_staged_team(staged, &team).map_err(Mismatch)?;
+    revalidate_staged_for_team(sys, dir, staged, &team)?;
+    Ok(team)
+}
+
+/// Check a staged app in full against `team`, the team of the running app's own
+/// signature, never `update.json`: a restored or edited `staged.team` that differs
+/// is a mismatch. The staged bundle must still be a real folder with the bundle ID,
+/// version, and build of `staged`, signed by that team, and pass `codesign --verify`
+/// for it. It runs `codesign` and `plutil`, which can take minutes when a tool hangs.
+/// The install job runs it too, right before the installer starts.
+pub(crate) fn revalidate_staged_for_team(
+    sys: &dyn UpdateSystem,
+    dir: &Path,
+    staged: &Staged,
+    team: &str,
+) -> Result<(), StagedCheck> {
+    use StagedCheck::{Mismatch, Unavailable};
+    if staged.kind != StagedKind::App {
+        return Err(Mismatch(
+            "The new version is not ready to install. Check again.".to_owned(),
+        ));
+    }
+    check_staged_team(staged, team).map_err(Mismatch)?;
     let app = staged_app(dir);
     let is_dir = fs::symlink_metadata(&app).is_ok_and(|meta| meta.is_dir());
     let has_plist = fs::symlink_metadata(app.join("Contents").join("Info.plist"))
@@ -484,14 +517,14 @@ pub(crate) fn revalidate_staged(
     }
     // A refusal by `codesign --verify` stays so for this bundle: a mismatch. Only a
     // `codesign` that gave no answer leaves the stage for a later check.
-    sys.verify_signature(&app, &team).map_err(|err| match err {
+    sys.verify_signature(&app, team).map_err(|err| match err {
         ToolError::Invalid(text) => Mismatch(format!(
             "{}. Apassy does not install it.",
             text.trim_end_matches('.')
         )),
         ToolError::Unavailable(text) => Unavailable(text),
     })?;
-    Ok(team)
+    Ok(())
 }
 
 /// The saved `staged.team` must be `team`, the team of the running app. Cheap: the
@@ -1463,6 +1496,44 @@ pub(crate) mod tests {
         assert!(staged_present(&dir, &staged));
         assert!(!fake.calls().contains(&"copy".to_owned()));
         assert!(fake.calls().contains(&"assess".to_owned()), "checked first");
+    }
+
+    /// A checked image stage that still matches `latest.json` is ready again at the
+    /// next check, without a download, also when the check only reports versions
+    /// (automatic install off). An image whose bytes changed is downloaded again.
+    #[test]
+    fn a_checked_image_stage_is_reused_without_a_download() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let dir = temp.path().join("update");
+        let mut fake = Fake::new(temp.path());
+        fake.location = Location::Bundle {
+            bundle: PathBuf::from("/Applications/Apassy.app"),
+            writable: false,
+        };
+        let (result, _) = check_with(&fake, &dir, true, None);
+        let Ok(Outcome::Ready(staged)) = result else {
+            panic!("ready: {result:?}");
+        };
+        assert_eq!(staged.kind, StagedKind::Image);
+        for download in [true, false] {
+            let (result, phases) = check_with(&fake, &dir, download, Some(&staged));
+            assert_eq!(result, Ok(Outcome::Ready(staged.clone())), "{download}");
+            assert_eq!(names(&phases), ["checking"], "{download}");
+        }
+        assert_eq!(fake.downloads().len(), 1, "one download");
+        let calls = fake.calls();
+        assert!(!calls.contains(&"forget".to_owned()), "{calls:?}");
+        assert!(!calls.contains(&"uncheck".to_owned()), "{calls:?}");
+
+        // Changed bytes: downloaded and checked again.
+        fs::write(staged_image(&dir, "0.3.1"), b"synthetic disk imagX").expect("write");
+        let (result, _) = check_with(&fake, &dir, true, Some(&staged));
+        assert_eq!(result, Ok(Outcome::Ready(staged.clone())));
+        assert_eq!(fake.downloads().len(), 2, "downloaded again");
+        assert_eq!(
+            fs::read(staged_image(&dir, "0.3.1")).expect("image"),
+            fake.image
+        );
     }
 
     /// A `latest.json` with the versioned name: the app downloads that file and keeps

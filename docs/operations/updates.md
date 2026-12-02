@@ -12,7 +12,7 @@ Scope: the macOS app from <https://apassy.wyderka.cc>. Decision: [ADR 0015](../a
 - Without "Restart now", the new version installs when you quit Apassy. It opens at your next start.
 - The next start shows the result of the install in a message and in Settings > Updates.
 
-The app never installs an older version.
+The app never installs an older version, or another build of the same version. The install job and the installer each refuse it (section 5).
 
 ## 2. Settings > Updates
 
@@ -60,19 +60,30 @@ When the running app has no Developer ID signature (an ad hoc build, or a build 
 
 ## 5. The install
 
-Before it starts the installer, the app checks the staged copy again (`pipeline::revalidate_staged`, hardening of 2026-12-01): the team is the team of the running app's own signature, never the team that `update.json` names; a staged update that names another team is not installed. `update/Apassy.app` must be a real folder with bundle ID `com.wydrox.apassy`, the staged version and build commit, a Developer ID signature of that team, and a passing signature check. A stage restored from `update.json` is kept only when its team is a valid team ID, and it is reused for a new check only when that team is the running app's team. A failed check forgets the stage, shows "The new version was not installed: …", and the next check downloads again. The installer gets the team from this check.
+The team comes from the running app's own signature: `codesign -d` on the running bundle. It is not a constant in the code, and `latest.json` and `update.json` never choose it. The background thread reads it after the start, and again at each check until it has a team. When that read failed, or found no team, the next install try reads it again, once per try.
+
+Each path that installs runs the same full check of the staged copy right before it starts the installer: the install at quit, "Restart now", and the click on the notification (`pipeline::revalidate_staged_for_team`, hardening of 2026-12-01). `update/Apassy.app` must be a real folder with bundle ID `com.wydrox.apassy`. Its `Info.plist` must have the staged version, which must be higher than the running version, and the staged build commit (`ApassyBuildCommit`) when it has one. It must have a Developer ID signature of the running app's team and pass `codesign --verify`. The `staged.team` in `update.json` must be that team too. The check runs `plutil` and `codesign` on the window's thread, usually for a few seconds, and the window closes next.
+
+- A proven mismatch forgets the stage, shows "The new version was not installed: …", and the next check downloads again. At quit, the reason also goes to `update/install.log`.
+- A tool that gives no answer, or a team that cannot be read now, refuses for now and keeps the stage. Try again, or let the next check pass it.
+- The install at quit also waits for a passed check of the stage in this run of the app. A quit before the check at the start ends installs nothing, writes no failure, and logs why. A later quit installs it.
+- When `update.json` cannot be saved, the app logs the error and drops the stage in memory. The next start checks the saved copy again in full.
+
+A stage restored from `update.json` is kept at the start only when its version is higher than the running one, its team is a valid team ID, and its files are present. The background thread then checks it in full.
+
+The installer gets the team and the version from this check. Before it starts the script, the app refuses a job whose version is not higher than the running version. The script then requires that the version in the staged `Info.plist` is that version. It does not compare versions itself.
 
 The installer is a constant `/bin/sh` script (`src/desktop/update/install.rs`). The app passes the paths as arguments. The script:
 
 1. waits until the app has quit (at most 2 minutes),
-2. checks `update/Apassy.app` again with `codesign --verify --deep --strict` and the same requirement,
+2. checks `update/Apassy.app` again with `codesign --verify --deep --strict` and the same requirement, and that its `Info.plist` has the checked version,
 3. moves the installed bundle aside, moves the new one into place (`ditto` when it is on another volume), checks it again, and removes the old one. A failure puts the old bundle back.
 4. writes the result to `update/install.log`,
 5. opens the new app after "Restart now". An install at quit does not open it.
 
 The next start reads the log. After a failure, the log stays as `update/install-failed.log`, and the next check downloads the version again.
 
-When Apassy cannot replace itself (the folder is not writable, the bundle belongs to another user, or macOS runs the app from a translocated or read-only place), the app keeps the checked disk image in `update/Apassy-<version>.dmg`, whatever name `latest.json` gives. The banner says "Apassy X is downloaded", names the image, and has "Open the disk image". Quit Apassy and drag the new app to Applications.
+When Apassy cannot replace itself (the folder is not writable, the bundle belongs to another user, or macOS runs the app from a translocated or read-only place), the app keeps the checked disk image in `update/Apassy-<version>.dmg`, whatever name `latest.json` gives. The banner says "Apassy X is downloaded", names the image, and has "Open the disk image". Quit Apassy and drag the new app to Applications. The next checks keep the image without a download while its size and SHA-256 match `latest.json`, also with automatic install off.
 
 ## 6. Files
 
@@ -113,8 +124,8 @@ APASSY_UPDATE_PROBE_APP=/Applications/<an app>.app \
 | `update/manifest.rs` | Each field of `latest.json` that is not valid refuses it. The newer-build rule. |
 | `update/pipeline.rs` | Check, download, and staging. A SHA-256 or size mismatch, and each failed check of the app, delete the image. Only a higher version downloads. A copy without a team only reports the version. A folder that Apassy cannot write keeps the image. |
 | `update/store.rs` | `update.json` defaults, atomic write, mode `0600`. |
-| `update/install.rs` | The installer body with test doubles: it waits for the process, replaces the bundle, refuses a bad staged app or bad arguments, and treats paths as data. |
-| `update/mod.rs` | The state: idle, checking, downloading, verifying, then ready or error. The install result at the next start. |
+| `update/install.rs` | The installer body with test doubles: it waits for the process, replaces the bundle, refuses a bad staged app, a staged app of another version, a version that is not higher, or bad arguments, and treats paths as data. |
+| `update/mod.rs` | The state: idle, checking, downloading, verifying, then ready or error. The install result at the next start. Each path that installs checks the stage again. |
 | `ui/updates.rs` | Settings > Updates in each phase, and the banner. |
 
 ## 8. Limits
