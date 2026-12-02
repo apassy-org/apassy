@@ -3261,6 +3261,11 @@ impl DesktopApp {
             return;
         }
         let action = dialog.request.action();
+        // Shown in the Touch ID prompt only; the proof is of the action.
+        let note = dialog
+            .browser
+            .as_ref()
+            .and_then(crate::desktop::browser::BrowserTicket::remote_control_note);
         let method = check.method();
         // Stop a previous helper before a retry starts another prompt.
         dialog.running = None;
@@ -3276,7 +3281,7 @@ impl DesktopApp {
                 if deferred {
                     gate.authorize_deferred(action, check, &cancel)
                 } else {
-                    gate.authorize_cancellable(action, check, &cancel)
+                    gate.authorize_cancellable_noted(action, check, &cancel, note)
                 }
             }),
             cancel_on_drop,
