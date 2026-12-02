@@ -6,13 +6,18 @@
 //! of the notifier. The agent name is the fixed text `n1-check`, so a check never
 //! shows other text (goal item N2).
 //!
+//! The steps `helper` and `keychain` send `ping` to `apassy-helper` (Touch ID) and to
+//! `ApassyKeychain.app` (unlock) the same way. `scripts/build-app.sh` runs them, so a
+//! signed build fails when the app refuses its own helper (`child_trust.rs`). `ping`
+//! needs no owner and reads no vault and no Keychain item.
+//!
 //! Each output line is `KEY=VALUE` pairs after a step name. Times are Unix seconds
 //! with millisecond precision.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{
-    AlertStyle, NativeError, NativeHelper, Notification, NotificationAuthorization,
+    AlertStyle, HelperInfo, NativeError, NativeHelper, Notification, NotificationAuthorization,
     NotificationEvent, NotificationSetting, NotificationStatus,
 };
 
@@ -73,8 +78,22 @@ pub fn run_notify_check(step: &str) -> i32 {
             }
             code
         }
+        "helper" => match helper.ping() {
+            Ok(info) => {
+                println!("helper {}", info_pairs(&info));
+                0
+            }
+            Err(err) => fail("helper", &err),
+        },
+        "keychain" => match helper.ping_keychain() {
+            Ok(info) => {
+                println!("keychain {}", info_pairs(&info));
+                0
+            }
+            Err(err) => fail("keychain", &err),
+        },
         _ => {
-            eprintln!("apassy --notify-check takes status, authorize, or post.");
+            eprintln!("apassy --notify-check takes status, authorize, post, helper, or keychain.");
             2
         }
     }
@@ -114,6 +133,16 @@ fn status_pairs(status: &NotificationStatus) -> String {
     )
 }
 
+/// The fields of a `ping` answer that `scripts/build-app.sh` checks.
+fn info_pairs(info: &HelperInfo) -> String {
+    format!(
+        "protocol={} bundle_id={} keychain_access_group={}",
+        info.protocol,
+        info.bundle_id.as_deref().unwrap_or("none"),
+        info.keychain_access_group.as_deref().unwrap_or("none")
+    )
+}
+
 fn setting(value: NotificationSetting) -> &'static str {
     match value {
         NotificationSetting::NotSupported => "not_supported",
@@ -148,6 +177,21 @@ mod tests {
                 NotificationEvent::ApprovalWaiting
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn info_pairs_name_the_identity_of_the_helper() {
+        let info = HelperInfo {
+            protocol: 1,
+            helper_version: "1".to_owned(),
+            bundle_id: Some("com.wydrox.apassy.keychain".to_owned()),
+            keychain_access_group: None,
+            biometry: super::super::Biometry::Available,
+        };
+        assert_eq!(
+            info_pairs(&info),
+            "protocol=1 bundle_id=com.wydrox.apassy.keychain keychain_access_group=none"
         );
     }
 }

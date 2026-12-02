@@ -12,7 +12,7 @@ use crate::browser::site::Page;
 use crate::browser::wire::{Command, Data, EXTENSION_ORIGIN, Response, VaultState};
 use crate::contracts::CredentialKind;
 use crate::desktop::DesktopApp;
-use crate::desktop::browser::BROWSER_ORIGIN_NOTE;
+use crate::desktop::browser::{BROWSER_ORIGIN_NOTE, BrowserWire, REMOTE_CONTROL_NOTE};
 use crate::desktop::model::{DetailDraft, ItemDraft};
 use crate::desktop::owner_check::OwnerRequest;
 use crate::desktop::owner_socket::Envelope;
@@ -286,6 +286,10 @@ fn each_fill_waits_for_its_own_owner_check() {
         "{text}"
     );
     assert!(text.contains(BROWSER_ORIGIN_NOTE), "{text}");
+    assert!(
+        !text.contains(REMOTE_CONTROL_NOTE),
+        "a normal browser shows no remote-control note: {text}"
+    );
     assert!(!text.contains(PASSWORD));
 
     // A wrong passphrase keeps the dialog and the request open.
@@ -502,13 +506,15 @@ fn a_proof_for_one_site_does_not_fill_another() {
     assert_eq!(err.code, "owner_check_required");
 }
 
-/// The whole path without the browser: the host relay, the socket, and the app.
+/// The whole path without the browser: the host relay, the socket, and the app. This
+/// test program is not the signed host of a known browser, so `status` passes and
+/// `logins` is refused by the peer check before the UI thread sees it.
 #[test]
 fn the_host_reaches_the_app_through_the_socket() {
     use std::ffi::OsString;
     use std::io::Cursor;
 
-    use crate::browser::relay::{read_frame, run, write_frame};
+    use crate::browser::relay::{read_frame, run_fixture, write_frame};
 
     let dir = TempDir::new().unwrap();
     let (mut app, _) = unlocked_app_with_item(&dir);
@@ -528,7 +534,7 @@ fn the_host_reaches_the_app_through_the_socket() {
     let host_socket = socket.clone();
     let host = std::thread::spawn(move || {
         let mut out = Vec::new();
-        let status = run(
+        let status = run_fixture(
             [
                 OsString::from("apassy-browser-host"),
                 OsString::from(EXTENSION_ORIGIN),
@@ -553,9 +559,357 @@ fn the_host_reaches_the_app_through_the_socket() {
     assert_eq!(first["data"]["vault"], "unlocked", "{first}");
     let second: serde_json::Value =
         serde_json::from_slice(&read_frame(&mut out).unwrap().unwrap()).unwrap();
-    assert_eq!(second["data"]["logins"][0]["item"], github, "{second}");
+    assert_eq!(second["code"], "unsupported", "{second}");
+    assert!(second["data"].get("logins").is_none(), "{second}");
+    assert!(
+        !second.to_string().contains(&github.to_string()),
+        "{second}"
+    );
     app.browser.stop();
     assert!(!socket.exists(), "the socket file goes when the app stops");
+}
+
+/// One request line from a direct client of `browser.sock`, and the answer line.
+fn raw_request(socket: &std::path::Path, line: &str) -> serde_json::Value {
+    use std::io::{BufRead, BufReader, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream.write_all(line.as_bytes()).unwrap();
+    stream.write_all(b"\n").unwrap();
+    let mut answer = Vec::new();
+    BufReader::new(stream)
+        .read_until(b'\n', &mut answer)
+        .unwrap();
+    serde_json::from_slice(&answer).unwrap()
+}
+
+/// A program of the same user that connects to `browser.sock` itself is not the signed
+/// host of a known browser: it cannot list logins, fill, save, create, or update, also
+/// with a forged gesture marker, and the UI thread never sees the request.
+#[test]
+fn a_direct_socket_client_gets_no_login_list_fill_or_write() {
+    let dir = TempDir::new().unwrap();
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    let ctx = egui::Context::default();
+    let github = add_login(&mut app, "GitHub", "rafal", &["github.com"]);
+    let socket = dir.path().join("raw").join("browser.sock");
+    app.start_browser(&socket, &ctx);
+    let url = "https://github.com/login";
+    let packets = [
+        format!(r#"{{"v":1,"cmd":"logins","url":"{url}"}}"#),
+        format!(r#"{{"v":1,"cmd":"suggestions","url":"{url}","username":"ra"}}"#),
+        format!(r#"{{"v":1,"cmd":"fill","url":"{url}","item":{github}}}"#),
+        format!(
+            r#"{{"v":1,"cmd":"fill","url":"{url}","item":{github},"trusted_gesture":true,"owner_window_host":1}}"#
+        ),
+        format!(
+            r#"{{"v":1,"cmd":"save","url":"{url}","title":"Raw","username":"raw","password":"{OTHER_PASSWORD}"}}"#
+        ),
+        format!(r#"{{"v":1,"cmd":"create","url":"{url}","title":"Raw","username":"raw"}}"#),
+        format!(
+            r#"{{"v":1,"cmd":"update","url":"{url}","item":{github},"username":"rafal","password":"{OTHER_PASSWORD}"}}"#
+        ),
+        r#"{"v":1,"cmd":"bypass_status"}"#.to_owned(),
+    ];
+    for packet in &packets {
+        let answer = raw_request(&socket, packet);
+        assert_eq!(answer["ok"], false, "{packet}: {answer}");
+        assert_eq!(answer["code"], "unsupported", "{packet}: {answer}");
+        let text = answer.to_string();
+        assert!(
+            !text.contains(PASSWORD) && !text.contains("GitHub"),
+            "{text}"
+        );
+    }
+    // Nothing reached the UI thread: no dialog, no request seen, no login added.
+    app.poll_browser(&ctx);
+    assert!(app.owner.check.is_none());
+    assert!(app.browser.last_seen.is_none());
+    assert!(app.browser_pending_is_empty());
+    let Data::Logins { logins: rows, .. } = logins(&mut app, &ctx, url).data else {
+        panic!("no logins");
+    };
+    assert_eq!(rows.len(), 1, "the save and the create added nothing");
+    // `status` stays open to any client of this user: it has no vault data.
+    let status = std::thread::spawn({
+        let socket = socket.clone();
+        move || raw_request(&socket, r#"{"v":1,"cmd":"status"}"#)
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !status.is_finished() {
+        assert!(Instant::now() < deadline, "no status answer");
+        app.poll_browser(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let status = status.join().unwrap();
+    assert_eq!(status["ok"], true, "{status}");
+    app.browser.stop();
+}
+
+/// A user without a home in the user database gets the path where no socket can be.
+/// Settings then names that cause, not a path and an error number.
+#[test]
+fn a_user_without_a_home_sees_why_the_browser_socket_did_not_start() {
+    use crate::browser::wire::{NO_HOME_MESSAGE, NO_SOCKET};
+    let mut app = DesktopApp::new();
+    app.start_browser(std::path::Path::new(NO_SOCKET), &egui::Context::default());
+    assert_eq!(app.browser.problem.as_deref(), Some(NO_HOME_MESSAGE));
+    assert!(app.browser.socket_path().is_none());
+}
+
+/// One request line in the inbox of the window, as the socket thread passes it on, with
+/// or without the mark of its peer check.
+fn inbox_request(
+    inbox: &mpsc::Sender<crate::desktop::owner_socket::WireEnvelope<BrowserWire>>,
+    line: &str,
+    peer_checked: bool,
+) -> Receiver<Response> {
+    use crate::desktop::owner_socket::LineWire;
+    let Ok(request) = BrowserWire::parse(line.as_bytes()) else {
+        panic!("not a request: {line}");
+    };
+    request
+        .peer_checked
+        .store(peer_checked, std::sync::atomic::Ordering::SeqCst);
+    let (reply, answer) = mpsc::channel();
+    inbox.send(Envelope { request, reply }).unwrap();
+    answer
+}
+
+/// The window checks the mark of the peer check again (defense in depth): a request of
+/// `needs_peer` without it is refused before any vault access, and opens no dialog. The
+/// same request with the mark goes on. `status` and `show` need no mark.
+#[test]
+fn the_window_refuses_a_request_without_a_checked_peer() {
+    let dir = TempDir::new().unwrap();
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    let ctx = egui::Context::default();
+    let github = add_login(&mut app, "GitHub", "rafal", &["github.com"]);
+    let inbox = app.browser_test_inbox();
+    let url = "https://github.com/login";
+    let logins_line = format!(r#"{{"v":1,"cmd":"logins","url":"{url}"}}"#);
+    let fill_line = format!(r#"{{"v":1,"cmd":"fill","url":"{url}","item":{github}}}"#);
+    let unchecked = [
+        logins_line.clone(),
+        format!(r#"{{"v":1,"cmd":"suggestions","url":"{url}","username":"ra"}}"#),
+        fill_line.clone(),
+        format!(
+            r#"{{"v":1,"cmd":"save","url":"{url}","title":"Raw","username":"raw","password":"{OTHER_PASSWORD}"}}"#
+        ),
+        format!(r#"{{"v":1,"cmd":"create","url":"{url}","title":"Raw","username":"raw"}}"#),
+        format!(
+            r#"{{"v":1,"cmd":"update","url":"{url}","item":{github},"username":"rafal","password":"{OTHER_PASSWORD}"}}"#
+        ),
+        r#"{"v":1,"cmd":"bypass_status"}"#.to_owned(),
+    ];
+    for line in &unchecked {
+        let answer = inbox_request(&inbox, line, false);
+        app.poll_browser(&ctx);
+        let answer = now(&answer);
+        assert!(!answer.ok, "{line}");
+        assert_eq!(answer.code, "unsupported", "{line}");
+        let text = json(&answer);
+        assert!(
+            !text.contains(PASSWORD) && !text.contains("GitHub"),
+            "{text}"
+        );
+    }
+    assert!(app.owner.check.is_none(), "no dialog opened");
+    assert!(app.browser.last_seen.is_none(), "no request was handled");
+    assert!(app.browser_pending_is_empty());
+
+    // `status` and `show` carry no vault data and need no mark.
+    for line in [r#"{"v":1,"cmd":"status"}"#, r#"{"v":1,"cmd":"show"}"#] {
+        let answer = inbox_request(&inbox, line, false);
+        app.poll_browser(&ctx);
+        assert!(now(&answer).ok, "{line}");
+    }
+
+    // With the mark the same requests go on: the list, then a fill that waits for its
+    // owner check.
+    let answer = inbox_request(&inbox, &logins_line, true);
+    app.poll_browser(&ctx);
+    let Data::Logins { logins: rows, .. } = now(&answer).data else {
+        panic!("no logins");
+    };
+    assert_eq!(rows.len(), 1, "the save and the create added nothing");
+    assert_eq!(rows[0].item, github);
+    let answer = inbox_request(&inbox, &fill_line, true);
+    app.poll_browser(&ctx);
+    assert!(answer.try_recv().is_err(), "the fill waits for the owner");
+    assert!(app.owner.check.is_some(), "the fill opened its owner check");
+}
+
+/// Another program can drive a verified unsafe browser instance (remote debugging), and
+/// with it the extension's gesture. Its password commands never reuse the owner window:
+/// each waits for a fresh owner check of the exact request. The same gesture from a
+/// normal browser inside the window fills at once.
+#[test]
+fn an_unsafe_browser_password_command_needs_a_fresh_exact_check() {
+    use crate::broker::approvals::OwnerFrequency;
+    use crate::desktop::owner_socket::PeerGone;
+    let dir = TempDir::new().unwrap();
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    let ctx = egui::Context::default();
+    let github = add_login(&mut app, "GitHub", "rafal", &["github.com"]);
+    let window = app.owner_ui.session.owner_window.clone();
+    window.configure(OwnerFrequency::FiveMinutes);
+    window.observe(true);
+    app.owner_ui.session.lock().unwrap();
+    app.owner_ui.session.unlock(PASS).unwrap();
+    window.observe(true);
+    let unsafe_identity = crate::browser::trust::InstanceIdentity {
+        bundle_id: "net.imput.helium".into(),
+        team_id: "S4Q33XPHB4".into(),
+        user_data_root: "/tmp/synthetic-unsafe".into(),
+        debugging: "9223".into(),
+        unsafe_switches: vec!["remote-debugging-port".into()],
+    };
+    let url = "https://github.com/login";
+    let gesture = |app: &mut DesktopApp, command: Command, identity| {
+        let (reply, answer) = mpsc::channel();
+        app.handle_browser_verified(
+            Envelope {
+                request: command,
+                reply,
+            },
+            Some(PeerGone::default()),
+            true,
+            identity,
+            &ctx,
+        );
+        answer
+    };
+    let commands = || {
+        [
+            Command::Fill {
+                url: url.to_owned(),
+                item: github,
+            },
+            Command::Save {
+                url: url.to_owned(),
+                title: "Unsafe".to_owned(),
+                username: "unsafe".to_owned(),
+                password: crate::owner::wire::SecretText::new(OTHER_PASSWORD.to_owned()),
+            },
+            Command::Create {
+                url: url.to_owned(),
+                title: "Unsafe".to_owned(),
+                username: "unsafe-new".to_owned(),
+                length: 20,
+                symbols: true,
+            },
+            Command::Update {
+                url: url.to_owned(),
+                item: github,
+                username: "rafal".to_owned(),
+                password: crate::owner::wire::SecretText::new(OTHER_PASSWORD.to_owned()),
+            },
+        ]
+    };
+    for command in commands() {
+        let label = format!("{command:?}");
+        let answer = gesture(&mut app, command, Some(unsafe_identity.clone()));
+        let ticket = app
+            .owner
+            .check
+            .as_ref()
+            .and_then(|dialog| dialog.browser.as_ref());
+        assert!(
+            ticket.is_some(),
+            "{label}: the exact request asks the owner"
+        );
+        assert!(
+            !ticket.unwrap().allows_window(),
+            "{label}: the gesture of an unsafe browser is ignored"
+        );
+        let text = app_frame(&ctx, &mut app);
+        assert!(
+            text.contains(REMOTE_CONTROL_NOTE),
+            "{label}: the dialog says why it asks: {text}"
+        );
+        assert!(
+            answer.try_recv().is_err(),
+            "{label}: nothing without a check"
+        );
+        assert!(app.browser_filled_is_empty());
+        app.close_owner_check(Some(&ctx));
+        assert_eq!(answer.try_recv().unwrap().code, "cancelled", "{label}");
+    }
+    // The same gesture from a verified normal browser fills inside the window.
+    let answer = gesture(
+        &mut app,
+        Command::Fill {
+            url: url.to_owned(),
+            item: github,
+        },
+        None,
+    );
+    assert!(
+        app.owner.check.is_none(),
+        "the window covers a normal gesture"
+    );
+    let filled = answer.try_recv().expect("an answer inside the window");
+    assert!(filled.ok, "{filled:?}");
+}
+
+/// The extension shows the same sentence as the owner check.
+#[test]
+fn the_extension_shows_the_remote_control_note_of_the_app() {
+    for (file, text) in [
+        (
+            "background.js",
+            include_str!("../../../extension/background.js"),
+        ),
+        ("popup.js", include_str!("../../../extension/popup.js")),
+    ] {
+        assert!(text.contains(REMOTE_CONTROL_NOTE), "{file}");
+    }
+}
+
+/// `bypass_status` tells the extension whether its browser instance asks each time: true
+/// only for a verified unsafe instance, and absent from the JSON for a normal browser.
+#[test]
+fn bypass_status_says_when_a_remote_controlled_browser_asks_each_time() {
+    use crate::desktop::owner_socket::LineWire;
+    let dir = TempDir::new().unwrap();
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    let ctx = egui::Context::default();
+    let inbox = app.browser_test_inbox();
+    let unsafe_identity = crate::browser::trust::InstanceIdentity {
+        bundle_id: "net.imput.helium".into(),
+        team_id: "S4Q33XPHB4".into(),
+        user_data_root: "/tmp/synthetic-unsafe".into(),
+        debugging: "9223".into(),
+        unsafe_switches: vec!["remote-debugging-port".into()],
+    };
+    for (identity, expected) in [(Some(unsafe_identity), true), (None, false)] {
+        let Ok(request) = BrowserWire::parse(br#"{"v":1,"cmd":"bypass_status"}"#) else {
+            panic!("not a request");
+        };
+        *request.identity.lock().unwrap() = identity;
+        request
+            .peer_checked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (reply, answer) = mpsc::channel();
+        inbox.send(Envelope { request, reply }).unwrap();
+        app.poll_browser(&ctx);
+        let answer = now(&answer);
+        assert!(answer.ok, "{answer:?}");
+        let text = json(&answer);
+        assert_eq!(
+            text.contains(r#""asks_each_time":true"#),
+            expected,
+            "{text}"
+        );
+        assert_eq!(text.contains("asks_each_time"), expected, "{text}");
+        let Data::Bypass { asks_each_time, .. } = answer.data else {
+            panic!("no bypass answer");
+        };
+        assert_eq!(asks_each_time, expected);
+    }
 }
 
 #[test]

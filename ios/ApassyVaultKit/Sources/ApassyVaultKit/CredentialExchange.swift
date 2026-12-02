@@ -135,6 +135,9 @@ public enum CredentialExchangeImport {
         public var failed = 0
         public var unsupported = 0
         public var invalid = 0
+        /// The import stopped before its end: the vault closed, or the task was cancelled. The
+        /// counts say what was saved before.
+        public var stopped = false
 
         public init() {}
 
@@ -777,37 +780,65 @@ public enum CredentialExchangeImport {
 
     // MARK: Saving
 
+    /// The import must stop: the vault closed, or the task was cancelled.
+    struct Stopped: Error {}
+
+    /// The check before each call to the vault. On the main actor, with no await between it and
+    /// the call that it lets go: once the vault starts to close, no later call starts.
+    @MainActor
+    private static func check(_ mayGoOn: () -> Bool) throws {
+        if Task.isCancelled || !mayGoOn() { throw Stopped() }
+    }
+
     /// Save the plan in the vault. The caller checked the owner just before.
-    public static func run(_ plan: Plan, service: any VaultService) async -> Report {
+    ///
+    /// `mayGoOn` says whether the vault session of the import is still open. It is asked before
+    /// each call to the vault, the reads and each of the several writes of one entry included, so
+    /// a lock, the background, or a removal stops the import at the next call, even when the
+    /// vault opens again in another session before it. A cancel of the task does the same.
+    @MainActor
+    public static func run(_ plan: Plan, service: any VaultService, mayGoOn: () -> Bool = { true }) async -> Report {
         var report = Report()
         report.unsupported = plan.unsupported
         report.invalid = plan.invalid
         /// The active items, for the attach of a passkey; read again after a change.
         var rows: [ItemRow]?
         for entry in plan.entries {
-            if Task.isCancelled { break }
             do {
+                try check(mayGoOn)
                 if let passkey = entry.passkey {
-                    try await importPasskey(entry, passkey, service: service, rows: &rows, report: &report)
+                    try await importPasskey(
+                        entry, passkey, service: service, rows: &rows, report: &report, mayGoOn: mayGoOn)
                 } else {
                     let made = draft(entry, keeping: nil)
+                    try check(mayGoOn)
                     _ = try await service.save(id: nil, revision: nil, draft: made.draft)
                     rows = nil
                     report.imported += 1
-                    await save(made.rest, title: entry.title, tags: entry.tags, service: service, report: &report)
+                    try await save(
+                        made.rest, title: entry.title, tags: entry.tags, service: service, report: &report,
+                        mayGoOn: mayGoOn)
                 }
+            } catch is Stopped {
+                report.stopped = true
+                break
             } catch {
                 report.failed += 1
             }
         }
+        // A write that ran when the vault closed ended; the import ended with it.
+        if !report.stopped, Task.isCancelled || !mayGoOn() { report.stopped = true }
         return report
     }
 
     /// Values that did not fit on an item: Custom items with its title.
+    @MainActor
     private static func save(
-        _ values: [Value], title: String, tags: [String], service: any VaultService, report: inout Report
-    ) async {
+        _ values: [Value], title: String, tags: [String], service: any VaultService, report: inout Report,
+        mayGoOn: () -> Bool
+    ) async throws {
         for entry in customEntries(title: title, notes: "", tags: tags, values: values) {
+            try check(mayGoOn)
             do {
                 _ = try await service.save(id: nil, revision: nil, draft: draft(entry, keeping: nil).draft)
                 report.imported += 1
@@ -817,13 +848,18 @@ public enum CredentialExchangeImport {
         }
     }
 
+    @MainActor
     private static func importPasskey(
         _ entry: Entry, _ passkey: PasskeyImportAccount, service: any VaultService, rows: inout [ItemRow]?,
-        report: inout Report
+        report: inout Report, mayGoOn: () -> Bool
     ) async throws {
-        if rows == nil { rows = try? await service.items(archived: .no) }
+        if rows == nil {
+            try check(mayGoOn)
+            rows = try? await service.items(archived: .no)
+        }
         var account = passkey
         account.attachID = attachTarget(for: entry, passkey: passkey, rows: rows ?? [])?.id
+        try check(mayGoOn)
         var result = try await service.passkeyImport([account])
         if account.attachID != nil {
             // The login changed since the list (it got another passkey, or the core did not take
@@ -833,12 +869,14 @@ public enum CredentialExchangeImport {
             if result.imported == 0, result.skippedExisting == 0 {
                 retry = true
             } else if result.skippedExisting > 0 {
+                try check(mayGoOn)
                 retry = try await service.passkeys(rpID: passkey.rpID, allowed: [passkey.credentialID]).isEmpty
             } else {
                 retry = false
             }
             if retry {
                 account.attachID = nil
+                try check(mayGoOn)
                 result = try await service.passkeyImport([account])
             }
         }
@@ -847,10 +885,13 @@ public enum CredentialExchangeImport {
             report.existing += 1
             // The passkey is in a login already: that login still takes the password, the code,
             // the website, and the details that it lacks.
-            guard entry.hasLoginData,
-                let id = try await service.passkeys(rpID: passkey.rpID, allowed: [passkey.credentialID]).first?.id
+            guard entry.hasLoginData else { return }
+            try check(mayGoOn)
+            guard let id = try await service.passkeys(rpID: passkey.rpID, allowed: [passkey.credentialID]).first?.id
             else { return }
-            if try await complete(id, with: entry, service: service, report: &report) { report.completed += 1 }
+            if try await complete(id, with: entry, service: service, report: &report, mayGoOn: mayGoOn) {
+                report.completed += 1
+            }
             return
         }
         guard result.imported > 0 else {
@@ -870,27 +911,32 @@ public enum CredentialExchangeImport {
         if let attachID = account.attachID {
             id = attachID
         } else {
+            try check(mayGoOn)
             guard let found = try await service.passkeys(rpID: passkey.rpID, allowed: [passkey.credentialID]).first?.id
             else { return }
             id = found
         }
-        _ = try await complete(id, with: entry, service: service, report: &report)
+        _ = try await complete(id, with: entry, service: service, report: &report, mayGoOn: mayGoOn)
     }
 
     /// Add what the login `id` lacks from `entry`, and save what does not fit as Custom items.
     /// A stored password or one-time password stays; a different imported one becomes a hidden
     /// detail. True when the login changed.
+    @MainActor
     private static func complete(
-        _ id: UInt64, with entry: Entry, service: any VaultService, report: inout Report
+        _ id: UInt64, with entry: Entry, service: any VaultService, report: inout Report, mayGoOn: () -> Bool
     ) async throws -> Bool {
+        try check(mayGoOn)
         let detail = try await service.item(id: id)
         // The stored values, only to compare them with the imported ones. A value that cannot be
         // read counts as different, so the imported one is kept.
         var stored = Stored()
         if entry.password != nil, detail.fields.contains(where: { $0.name == "password" && !$0.custom }) {
+            try check(mayGoOn)
             stored.password = try? await service.reveal(id: id, field: "password")
         }
         if entry.otp != nil, let field = detail.field(.totp) {
+            try check(mayGoOn)
             stored.otp = try? await service.reveal(id: id, field: field.name)
         }
         // A hidden detail with the label of an imported value: read it, so the same value is not
@@ -900,6 +946,7 @@ public enum CredentialExchangeImport {
                 $0.lowercased()
             })
         for field in detail.fields where field.custom && field.secret && labels.contains(field.label.lowercased()) {
+            try check(mayGoOn)
             if let value = try? await service.reveal(id: id, field: field.name) {
                 stored.details[field.label.lowercased()] = value
             }
@@ -907,6 +954,7 @@ public enum CredentialExchangeImport {
         let made = draft(entry, keeping: detail, stored: stored)
         var changed = false
         if made.changed {
+            try check(mayGoOn)
             do {
                 _ = try await service.save(id: id, revision: detail.row.revision, draft: made.draft)
                 changed = true
@@ -915,7 +963,8 @@ public enum CredentialExchangeImport {
                 report.failed += 1
             }
         }
-        await save(made.rest, title: detail.row.title, tags: entry.tags, service: service, report: &report)
+        try await save(
+            made.rest, title: detail.row.title, tags: entry.tags, service: service, report: &report, mayGoOn: mayGoOn)
         return changed || !made.rest.isEmpty
     }
 

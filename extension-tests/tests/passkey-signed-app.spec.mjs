@@ -5,15 +5,24 @@
 // so Helium gives the host the expected origin. That is the forgery that the
 // guard refuses (docs/contracts/browser-v1.md, section 9.4): the signed host
 // must answer `unsupported` to every passkey and code request, and the app must
-// never see one. A legacy `status` still reaches the app, so the host runs.
+// never see one.
+//
+// A release host reads no socket override and no HOME: it uses the fixed
+// browser.sock in the data folder of the home that the user database names. The
+// test starts the browser (and so the host) with a temporary HOME and plants a
+// fake app of this user at the socket path of that HOME; the host must never
+// reach it. The real data folder is only looked at, never changed: when an
+// Apassy app listens there, the test leaves it alone and only checks that the
+// host answers.
 //
 // This test cannot accept anything: a browser that Playwright starts is never a
 // normal browser for the guard. The positive check is manual, in Helium started
 // from the Finder or the Dock, with the extension from the Chrome Web Store.
 //
 // Set APASSY_NATIVE_TEST_BUNDLE to an Apassy.app whose host and guard carry the
-// Developer ID signature of the Apassy team. A fake app on a temporary socket
-// answers `status`; no vault, no desktop app, and no real profile is used.
+// Developer ID signature of the Apassy team. The fake app answers `status`; no
+// vault and no real browser profile is used, and nothing is written to the real
+// Apassy data folder.
 
 import { test, expect, chromium } from "@playwright/test";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -100,10 +109,21 @@ test("the signed host refuses passkeys and codes from a browser started with tes
   }));
   const extension = path.resolve(HERE, "../../extension");
   const requests = [];
-  const app = await startApp(path.join(root, "b.sock"), requests);
+  // The fixed socket of a release build (src/browser/wire.rs, release_socket_path):
+  // os.userInfo() reads the user database, not HOME.
+  const socket = path.join(os.userInfo().homedir, "Library/Application Support/Apassy/browser.sock");
+  const occupied = fs.existsSync(socket);
+  // The temporary HOME, short: a socket path has at most 104 bytes.
+  const home = fs.mkdtempSync("/tmp/aph-");
+  const fakeData = path.join(home, "Library/Application Support/Apassy");
+  fs.mkdirSync(fakeData, { recursive: true, mode: 0o700 });
+  let app;
   let context;
   try {
-    const env = { ...process.env, APASSY_BROWSER_SOCKET: path.join(root, "b.sock") };
+    app = await startApp(path.join(fakeData, "browser.sock"), requests);
+    const env = { ...process.env, HOME: home };
+    delete env.APASSY_BROWSER_SOCKET;
+    delete env.APASSY_BROWSER_FIXTURE_APP;
     delete env.APASSY_BROWSER_GUARD;
     context = await chromium.launchPersistentContext(profile, {
       executablePath: HELIUM, headless: true, env,
@@ -113,9 +133,15 @@ test("the signed host refuses passkeys and codes from a browser started with tes
     let worker = context.serviceWorkers().find((w) => w.url().startsWith(ORIGIN));
     if (!worker) worker = await context.waitForEvent("serviceworker");
 
-    // The host runs and reaches the app for a command without a caller check.
-    expect(await ask(worker, { v: 1, cmd: "status" })).toMatchObject({ ok: true, code: "ok" });
-    expect(requests).toEqual(["status"]);
+    // The host runs. It ignores HOME, so the fake app under the temporary HOME
+    // gets no request; with nothing at the fixed socket, Apassy is not running.
+    const status = await ask(worker, { v: 1, cmd: "status" });
+    if (occupied) {
+      expect(["ok", "unsupported", "not_running"], JSON.stringify(status)).toContain(status.code);
+    } else {
+      expect(status).toMatchObject({ ok: false, code: "not_running" });
+    }
+    expect(requests).toEqual([]);
 
     const client = JSON.stringify({
       type: "webauthn.get", challenge: b64url(new Uint8Array(32).fill(1)),
@@ -134,11 +160,12 @@ test("the signed host refuses passkeys and codes from a browser started with tes
       expect(answer, request.cmd).toMatchObject({ ok: false, code: "unsupported" });
       expect(answer.message, request.cmd).toContain("cannot verify");
     }
-    // The guard refused in the host: the app saw no guarded request.
-    expect(requests).toEqual(["status"]);
+    // The guard refused in the host: the app saw no request.
+    expect(requests).toEqual([]);
   } finally {
     await context?.close();
-    app.close();
+    if (app) await new Promise((resolve) => app.close(resolve));
+    fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

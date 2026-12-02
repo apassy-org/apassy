@@ -862,6 +862,7 @@ impl Mac {
             bouncer: None,
             model_gate: None,
             prompts: Arc::new(PromptStore::new(Vec::new())),
+            program_dir: std::path::PathBuf::new(),
         };
         let callback = TcpListener::bind("127.0.0.1:0").expect("bind the callback");
         let callback_url = format!(

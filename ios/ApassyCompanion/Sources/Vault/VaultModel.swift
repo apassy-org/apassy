@@ -16,7 +16,9 @@ final class VaultModel {
         /// Replace the AutoFill identities of a vault: logins, passkeys, and one-time passwords
         /// (`CredentialIdentitySync.replace`).
         var replaceIdentities: @MainActor (IdentitySet, String) async -> Void = { _, _ in }
-        /// Remove every QuickType identity (`CredentialIdentitySync.removeAll`).
+        /// Remove every QuickType identity (`CredentialIdentitySync.removeAll`). Returns once iOS
+        /// holds none of the removed vault (the removal, or a later replacement, was written), or
+        /// after the time limit of the store; the removal then stays owed and goes on.
         var removeAllIdentities: @MainActor () async -> Void = {}
         /// Ask iOS for time to finish a vault write in the background; returns the end of it.
         var beginBackgroundWork: @MainActor (String) -> @MainActor () -> Void = { _ in {} }
@@ -58,6 +60,9 @@ final class VaultModel {
     private(set) var hasFolders = false
     /// Bumped when revealed values must go: the app left the screen, or the vault locked.
     private(set) var revealEpoch = 0
+    /// Bumped when the open vault session ends: a lock, the background, a removal. A short
+    /// inactive moment bumps `revealEpoch` only, so a sync or an export goes on through it.
+    @ObservationIgnored private(set) var sessionEpoch = 0
 
     // The lock screen.
     private(set) var isUnlocking = false
@@ -387,6 +392,7 @@ final class VaultModel {
         debounceTask = nil
         gate.cancel()
         revealEpoch += 1
+        endSession()
         isUnlocked = false
         isSuspended = false
         leftAt = nil
@@ -413,6 +419,7 @@ final class VaultModel {
         agents?.vaultWillLeave()
         gate.cancel()
         revealEpoch += 1
+        endSession()
         stopSync()
         debounceTask?.cancel()
         debounceTask = nil
@@ -515,6 +522,76 @@ final class VaultModel {
         revealEpoch += 1
     }
 
+    /// The scene became inactive. A prompt of the app itself (its Face ID prompt, the camera
+    /// permission dialog) needs the screen and the values behind it, so it changes nothing. Any
+    /// other inactive moment (the app switcher, the notification shade, Control Center, a call)
+    /// drops revealed values, codes, and the paste of "New Credential" (`CoverPolicy`). Typed
+    /// values of an edit stay: they are the owner's own and a SecureField keeps them masked.
+    func enterInactive(appPrompt: Bool) {
+        guard !isInBackground, CoverPolicy.dropsRevealed(phase: .inactive, systemPromptDepth: appPrompt ? 1 : 0)
+        else { return }
+        dropRevealed()
+    }
+
+    // MARK: The open session
+
+    /// One open vault session at a moment: the vault, the session, and the reveals. Work that
+    /// awaits captures one first and checks it after each await (`isOpen`, `holdsSecret`).
+    struct Session: Equatable {
+        let vaultID: String
+        let epoch: Int
+        let reveal: Int
+    }
+
+    /// The session now, when the vault is open in the foreground.
+    var currentSession: Session? {
+        guard let vault, isUnlocked, !isSuspended, !isInBackground else { return nil }
+        return Session(vaultID: vault.id, epoch: sessionEpoch, reveal: revealEpoch)
+    }
+
+    /// The same vault is still open in the foreground, in the same session, and the task runs.
+    func isOpen(_ session: Session) -> Bool {
+        isCurrentSession(vaultID: session.vaultID, epoch: session.epoch)
+    }
+
+    /// `isOpen`, and no revealed value was dropped since: a secret may still reach the owner.
+    func holdsSecret(_ session: Session) -> Bool {
+        isOpen(session) && revealEpoch == session.reveal
+    }
+
+    /// Work bound to one session, cancelled the moment it ends (`endSession`).
+    @ObservationIgnored private var sessionWork: [Int: @MainActor () -> Void] = [:]
+    @ObservationIgnored private var nextSessionWork = 0
+
+    /// Run `cancel` when `session` ends: a lock, the background, or a removal. It runs at once
+    /// when the session is over already, and then nil is returned. Hand the answer to
+    /// `endSessionWork` when the work ends first.
+    @discardableResult
+    func whenSessionEnds(_ session: Session, _ cancel: @escaping @MainActor () -> Void) -> Int? {
+        guard isOpen(session) else {
+            cancel()
+            return nil
+        }
+        nextSessionWork += 1
+        sessionWork[nextSessionWork] = cancel
+        return nextSessionWork
+    }
+
+    /// The work ended by itself: it no longer needs the cancel of `whenSessionEnds`.
+    func endSessionWork(_ id: Int?) {
+        guard let id else { return }
+        sessionWork[id] = nil
+    }
+
+    /// The open session ends. Synchronous, before anything awaits: a check of `isOpen` after this
+    /// fails, and the work bound to the session is cancelled.
+    private func endSession() {
+        sessionEpoch += 1
+        let work = sessionWork
+        sessionWork = [:]
+        for cancel in work.values { cancel() }
+    }
+
     // MARK: Items
 
     /// Read the rows and the folders again, then Watchtower.
@@ -556,11 +633,16 @@ final class VaultModel {
         await publishIdentities()
     }
 
+    /// Give iOS the identities of the open vault. A lock, the background, a removal, or another
+    /// vault during the read drops them: a removed vault must never come back in QuickType.
     private func publishIdentities() async {
-        guard isUnlocked, let vault else { return }
-        if let identities = try? await service.identitySet() {
-            await hooks.replaceIdentities(identities, vault.id)
-        }
+        guard isUnlocked, !isSuspended, let vault else { return }
+        let vaultID = vault.id
+        let epoch = sessionEpoch
+        guard let identities = try? await service.identitySet(),
+            self.vault?.id == vaultID, sessionEpoch == epoch, isUnlocked, !isSuspended
+        else { return }
+        await hooks.replaceIdentities(identities, vaultID)
     }
 
     func refreshWatchtower() async {
@@ -758,25 +840,50 @@ final class VaultModel {
 
     /// The value of a secret field, after the owner check. nil when the owner did not confirm or
     /// the core refused; the core's message goes to `alert`.
+    /// The value is nil, too, when the vault locked, went to the background, changed, or dropped
+    /// its revealed values during the check or the call: such a value never reaches the screen.
     func releaseSecret(itemID: UInt64, field: String, reason: String) async -> String? {
-        guard await gate.confirm(reason: reason) else { return nil }
+        guard let session = currentSession else { return nil }
+        return await releaseSecret(itemID: itemID, field: field, reason: reason, in: session)
+    }
+
+    private func releaseSecret(itemID: UInt64, field: String, reason: String, in session: Session) async -> String? {
+        guard holdsSecret(session), await gate.confirm(reason: reason), holdsSecret(session) else { return nil }
         do {
-            return try await service.reveal(id: itemID, field: field)
+            let value = try await service.reveal(id: itemID, field: field)
+            return holdsSecret(session) ? value : nil
         } catch {
-            report(error)
+            if holdsSecret(session) { report(error) }
             return nil
         }
     }
 
-    /// Copy a field. A plain one at once; a secret one after the owner check.
+    /// Copy a field. A plain one at once; a secret one after the owner check, and only while the
+    /// session that asked holds it: a lock, the background, another vault, or a drop of revealed
+    /// values during the check or the read leaves the pasteboard alone.
     func copy(_ field: FieldView, of title: String, itemID: UInt64) async {
         guard field.secret else {
             hooks.copy(field.value ?? "", false)
             return
         }
+        guard let session = currentSession else { return }
+        await copySecretField(field, of: title, itemID: itemID, in: session)
+    }
+
+    private func copySecretField(_ field: FieldView, of title: String, itemID: UInt64, in session: Session) async {
         let reason = "Copy the \(VaultText.phrase(field.label)) of “\(title)”"
-        guard let value = await releaseSecret(itemID: itemID, field: field.name, reason: reason) else { return }
+        guard let value = await releaseSecret(itemID: itemID, field: field.name, reason: reason, in: session)
+        else { return }
+        copySecret(value, in: session)
+    }
+
+    /// Put a secret read in `session` on the pasteboard, if the session still holds it. The last
+    /// check before the pasteboard changes. True when it was copied.
+    @discardableResult
+    func copySecret(_ value: String, in session: Session) -> Bool {
+        guard holdsSecret(session) else { return false }
         hooks.copy(value, true)
+        return true
     }
 
     /// Copy a value that is not in the vault, for example a generated password. It is marked
@@ -798,15 +905,16 @@ final class VaultModel {
 
     /// Copy the main secret of an item (its password, token, or key), after the owner check.
     func copyMainSecret(_ item: ItemRow) async {
+        guard let session = currentSession else { return }
         let detail: ItemDetail
         do {
             detail = try await service.item(id: item.id)
         } catch {
-            report(error)
+            if holdsSecret(session) { report(error) }
             return
         }
-        guard let field = Self.mainSecret(of: detail) else { return }
-        await copy(field, of: item.title, itemID: item.id)
+        guard holdsSecret(session), let field = Self.mainSecret(of: detail) else { return }
+        await copySecretField(field, of: item.title, itemID: item.id, in: session)
     }
 
     /// The secret that a swipe or a context menu copies.
@@ -896,7 +1004,7 @@ final class VaultModel {
     private func runSync() async throws {
         guard let target = vault, isUnlocked, !isSuspended, !isInBackground else { return }
         let targetID = target.id
-        let epoch = revealEpoch
+        let epoch = sessionEpoch
         let end = hooks.beginBackgroundWork("Sync the vault")
         isSyncing = true
         defer {
@@ -967,7 +1075,7 @@ final class VaultModel {
             throw VaultError(.locked, "Unlock the vault before you change its passphrase.")
         }
         let targetID = target.id
-        let epoch = revealEpoch
+        let epoch = sessionEpoch
         let end = hooks.beginBackgroundWork("Take the new passphrase")
         defer { end() }
         let change = try await service.takeNewPassphrase(passphrase)
@@ -986,7 +1094,7 @@ final class VaultModel {
     }
 
     private func isCurrentSession(vaultID: String, epoch: Int) -> Bool {
-        vault?.id == vaultID && revealEpoch == epoch && isUnlocked && !isSuspended && !isInBackground && !Task.isCancelled
+        vault?.id == vaultID && sessionEpoch == epoch && isUnlocked && !isSuspended && !isInBackground && !Task.isCancelled
     }
 
     /// Each read belongs to the captured vault session.
@@ -1068,20 +1176,28 @@ final class VaultModel {
         let end = hooks.beginBackgroundWork("Remove the vault")
         defer { end() }
         stopSync()
+        debounceTask?.cancel()
+        debounceTask = nil
+        // A publish, a sync, or a reveal that runs now belongs to a vault that may be gone when it
+        // ends: none of them may reach QuickType or the screen after the removal.
+        endSession()
+        revealEpoch += 1
         _ = try await service.removeVault(id: vault.id, force: force)
         // The core dropped the questions of every vault.
         questions?.vaultDidLock()
         agents?.vaultDidLock()
         passphraseStore.remove(vaultID: vault.id)
         settings.forget(vaultID: vault.id)
-        await hooks.removeAllIdentities()
         isUnlocked = false
         items = []
         watchtower = nil
         folders = []
         syncStatus = nil
+        endSession()
         revealEpoch += 1
         itemsVersion += 1
+        // After the state is closed, so no publish of the removed vault can queue behind it.
+        await hooks.removeAllIdentities()
         await start()
     }
 
@@ -1100,4 +1216,280 @@ private final class CapturedAlerts: @unchecked Sendable {
 /// The capture of the current task, if it runs in `VaultModel.capturingAlert`.
 private enum AlertCapture {
     @TaskLocal static var current: CapturedAlerts?
+}
+
+// MARK: - AutoFill identities
+
+/// The AutoFill identities of iOS as one wanted state, written one call at a time.
+///
+/// Each `replace` and `removeAll` sets the state that iOS should hold, in the order of the calls.
+/// One worker writes the newest wanted state: a request that a newer one overtook before its write
+/// is never written, and a write that ran when a newer request came is followed by the newer one.
+///
+/// A removal is an obligation (`isClearPending`): iOS may still hold the identities of a vault
+/// that left this iPhone. It ends only when the store answers that an empty state, or a full
+/// replacement asked for after the removal, was written. A replacement that fails while the
+/// obligation is open (busy, refused, no answer) is not given up: the empty state is written
+/// instead, then the replacement once more. A busy store is tried again; a removal that is owed
+/// is tried while the store is busy or refuses it, until it is written or a newer request
+/// overtakes it.
+///
+/// The store of iOS can take long to answer, or not answer at all (seen in the Simulator). A write
+/// without an answer after `Store.timeout` no longer holds up the next one, but it may still land
+/// later: when it does, the newest state is written again, and a late replacement from before a
+/// removal opens the obligation again. At most `maxStrays` such writes wait at a time.
+@MainActor
+final class AutoFillIdentityPublisher {
+    /// The identity store of iOS (`CredentialIdentitySync`), so tests can pass their own.
+    struct Store: Sendable {
+        var replace: @Sendable (IdentitySet, String) async throws -> Void
+        var removeAll: @Sendable () async throws -> Void
+        /// Whether an error says that the store is busy, so the same write may be tried again.
+        var isBusy: @Sendable (any Error) -> Bool
+        /// The wait before try `attempt` + 1 of a busy or refused write: 0.2 s, doubled up to 3.2 s.
+        var pause: @Sendable (_ attempt: Int) async -> Void = { attempt in
+            try? await Task.sleep(for: .milliseconds(200 << min(max(attempt - 1, 0), 4)))
+        }
+        /// How long one write, and the wait of one `removeAll`, may take. Ends early when cancelled.
+        var timeout: @Sendable () async -> Void = { try? await Task.sleep(for: .seconds(10)) }
+    }
+
+    enum Wanted: Equatable, Sendable {
+        case identities(IdentitySet, vaultID: String)
+        case empty
+    }
+
+    /// The failed tries after which a waiting `removeAll` hears that the store is not empty yet,
+    /// and a busy replacement is given up.
+    static let quickTries = 4
+    /// The writes without an answer that may wait at a time. With as many, no write starts until
+    /// one of them answers: a store that never answers does not gather calls.
+    static let maxStrays = 3
+
+    private enum Attempt {
+        case written, refused, busy, timedOut
+    }
+
+    /// One call to the store: what it writes, and the generation that it was started for.
+    private struct Write {
+        let generation: Int
+        let target: Wanted
+    }
+
+    private let store: Store
+    private var wanted: Wanted?
+    /// Bumped by each request, and by each write again after a late write landed.
+    private(set) var generation = 0
+    /// The newest generation that is done: its state was written, or given up.
+    private var settled = 0
+    /// The generation of the newest removal.
+    private var removal = 0
+    /// iOS may still hold identities that a removal took away: no empty state, and no full
+    /// replacement asked for after the removal, was written since, or an older one landed late.
+    private(set) var isClearPending = false
+    /// The calls started so far, which numbers them.
+    private var calls = 0
+    /// The calls without an answer yet, by number; `strays` holds those that ran out of time.
+    private var unanswered: [Int: Write] = [:]
+    private var strays: Set<Int> = []
+    private var worker: Task<Void, Never>?
+    private var waiters: [FirstAnswer<Bool>] = []
+
+    init(store: Store) {
+        self.store = store
+    }
+
+    /// No write runs, waits, or may still land.
+    var isIdle: Bool { worker == nil && strays.isEmpty }
+
+    /// Replace every identity of Apassy with those of `vaultID`. Returns at once: the write runs
+    /// in the order of the requests.
+    func replace(_ identities: IdentitySet, vaultID: String) {
+        submit(.identities(identities, vaultID: vaultID))
+    }
+
+    /// Remove every identity of Apassy. True once iOS holds none of the identities that were
+    /// wanted before: this removal, or a newer full replacement, was written, and no older write
+    /// can still land. False when the store refused or was busy `quickTries` times, or did not
+    /// answer within `Store.timeout`; the removal stays owed and goes on in the background.
+    @discardableResult
+    func removeAll() async -> Bool {
+        submit(.empty)
+        let answer = FirstAnswer<Bool>()
+        waiters.append(answer)
+        let timeout = store.timeout
+        let deadline = Task { [weak self, answer] in
+            await timeout()
+            guard !Task.isCancelled else { return }
+            self?.answer(answer, false)
+        }
+        let removed = await answer.wait()
+        deadline.cancel()
+        return removed
+    }
+
+    private func submit(_ state: Wanted) {
+        generation += 1
+        wanted = state
+        if state == .empty {
+            removal = generation
+            isClearPending = true
+        }
+        startWorker()
+    }
+
+    /// A state waits for its write, or a removal is owed.
+    private var hasWork: Bool {
+        wanted != nil && (settled < generation || isClearPending)
+    }
+
+    private func startWorker() {
+        guard worker == nil, hasWork, strays.count < Self.maxStrays else { return }
+        worker = Task { [weak self] in await self?.run() }
+    }
+
+    private func run() async {
+        // The newest replacement failed while a removal is owed: the empty state goes first.
+        var fallback = false
+        while hasWork, strays.count < Self.maxStrays, let newest = wanted {
+            let mine = generation
+            let target: Wanted = isClearPending && fallback ? .empty : newest
+            guard let attempt = await write(target, generation: mine) else {
+                // A newer request overtook it while it waited to try again.
+                fallback = false
+                continue
+            }
+            switch attempt {
+            case .written:
+                fallback = false
+                // After the empty state of a fallback, the replacement is tried once more.
+                if target == newest { settled = max(settled, mine) }
+            case .refused, .busy, .timedOut:
+                if isClearPending {
+                    // Never give up while a removal is owed: a failed replacement falls back to
+                    // the empty state, a removal without an answer is written again.
+                    fallback = target != .empty
+                } else {
+                    // A replacement is a hint list: the next change writes it again.
+                    settled = max(settled, mine)
+                }
+            }
+        }
+        worker = nil
+    }
+
+    /// Write `target`. A replacement is tried again while the store is busy, up to `quickTries`
+    /// times; a removal that is owed while the store is busy or refuses it, without end. nil when
+    /// a newer request overtook it while it waited to try again.
+    private func write(_ target: Wanted, generation mine: Int) async -> Attempt? {
+        var tries = 0
+        while true {
+            let attempt = await call(target, generation: mine)
+            guard attempt == .busy || attempt == .refused else { return attempt }
+            tries += 1
+            if target == .empty && isClearPending {
+                // The caller hears it; the removal goes on.
+                if tries == Self.quickTries { answerWaiters(false) }
+            } else if attempt == .refused || tries >= Self.quickTries {
+                return attempt
+            }
+            await store.pause(tries)
+            if generation != mine { return nil }
+        }
+    }
+
+    /// One call to the store, or `timedOut` when it does not answer in time. The call goes on
+    /// then, and its answer still counts (`answered`).
+    private func call(_ target: Wanted, generation mine: Int) async -> Attempt {
+        calls += 1
+        let number = calls
+        unanswered[number] = Write(generation: mine, target: target)
+        let store = store
+        let answer = FirstAnswer<Attempt>()
+        Task { [weak self] in
+            let attempt: Attempt
+            do {
+                switch target {
+                case .identities(let identities, let vaultID): try await store.replace(identities, vaultID)
+                case .empty: try await store.removeAll()
+                }
+                attempt = .written
+            } catch {
+                attempt = store.isBusy(error) ? .busy : .refused
+            }
+            answer.give(attempt)
+            self?.answered(number, attempt)
+        }
+        let timer = Task { [weak self] in
+            await store.timeout()
+            guard !Task.isCancelled, answer.give(.timedOut) else { return }
+            self?.strays.insert(number)
+        }
+        let attempt = await answer.wait()
+        timer.cancel()
+        return attempt
+    }
+
+    /// The store answered call `number`, in time or late. What it wrote is what iOS holds now.
+    private func answered(_ number: Int, _ attempt: Attempt) {
+        guard let write = unanswered.removeValue(forKey: number) else { return }
+        let late = strays.remove(number) != nil
+        if attempt == .written {
+            switch write.target {
+            case .empty:
+                isClearPending = false
+            case .identities:
+                // A full replacement: it clears a removal asked for before it, and brings back
+                // the identities of a removal asked for after it.
+                isClearPending = write.generation < removal
+            }
+            // A newer call started after this late one, which may have replaced what it wrote:
+            // write the newest state again.
+            if late, calls > number { generation += 1 }
+        }
+        answerIfClear()
+        startWorker()
+    }
+
+    /// Answer the waiting removals once iOS holds none of the removed identities, and no older
+    /// replacement can still land.
+    private func answerIfClear() {
+        guard !waiters.isEmpty, !isClearPending,
+            !unanswered.values.contains(where: { $0.target != .empty && $0.generation < removal })
+        else { return }
+        answerWaiters(true)
+    }
+
+    private func answerWaiters(_ removed: Bool) {
+        let all = waiters
+        waiters = []
+        for waiter in all { waiter.give(removed) }
+    }
+
+    private func answer(_ waiter: FirstAnswer<Bool>, _ removed: Bool) {
+        waiters.removeAll { $0 === waiter }
+        waiter.give(removed)
+    }
+}
+
+/// The first of several answers; the later ones are dropped.
+@MainActor
+private final class FirstAnswer<Value: Sendable> {
+    private var value: Value?
+    private var continuation: CheckedContinuation<Value, Never>?
+
+    /// True when this was the first answer.
+    @discardableResult
+    func give(_ answer: Value) -> Bool {
+        guard value == nil else { return false }
+        value = answer
+        continuation?.resume(returning: answer)
+        continuation = nil
+        return true
+    }
+
+    func wait() async -> Value {
+        if let value { return value }
+        return await withCheckedContinuation { continuation = $0 }
+    }
 }

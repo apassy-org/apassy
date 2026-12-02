@@ -3,7 +3,8 @@
 // the browser starts the host with the extension origin as its first argument,
 // and that the framing of the Rust host matches the browser.
 //
-// Build the host first: cargo build --bin apassy-browser-host. Set
+// Build the host first: cargo build --bin apassy-browser-host (a debug build: only
+// it has the socket override and the fixture hook for the fake app). Set
 // APASSY_BROWSER_HOST to its path when the target directory is not ../target.
 
 import { test as base, expect, chromium } from "@playwright/test";
@@ -102,7 +103,9 @@ const test = base.extend({
         `--load-extension=${EXTENSION_DIR}`,
         "--enable-unsafe-extension-debugging",
       ],
-      env: { ...process.env, APASSY_BROWSER_SOCKET: socket },
+      // A debug host reaches a fake app only on the socket of its override and with
+      // the explicit fixture hook; a release host reads neither (src/browser/relay.rs).
+      env: { ...process.env, APASSY_BROWSER_SOCKET: socket, APASSY_BROWSER_FIXTURE_APP: "1" },
     });
     const session = await context.browser().newBrowserCDPSession();
     let [worker] = context.serviceWorkers().filter((w) => w.url().startsWith(EXTENSION_ORIGIN));

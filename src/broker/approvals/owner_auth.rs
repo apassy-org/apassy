@@ -274,6 +274,10 @@ pub enum OwnerAction {
     },
     /// Approve one waiting run and remember a narrow pattern for later runs (ADR 0010).
     ApproveAndRemember(PendingRun),
+    /// Approve one waiting capture and keep its program by its content for the agent in
+    /// the project ("Allow This Program", owner decision D2). The question must offer
+    /// it. Local owner check only.
+    ApproveProgram(PendingRun),
     /// Approve this run once and authorize future model evaluation in this exact
     /// scope. Future requests still require their own evaluation. Local owner check only.
     ApproveAndEvaluate {
@@ -422,7 +426,10 @@ pub enum OwnerAction {
         settings_sha256: String,
     },
     /// Open a command-line session (ADR 0017). The session can read and change the vault
-    /// like the views, but every action in this list still needs its own check.
+    /// like the views, but every action in this list still needs its own check. A session
+    /// is a bearer token for up to 12 hours, so it always needs a fresh check on this
+    /// computer: the global owner window never covers it
+    /// ([`OwnerAction::needs_fresh_local_check`]).
     OpenCliSession,
     /// Bind the environment variables of several items with one check (ADR 0017, D1).
     /// The proof names each item and its variable, in the order of the dialog.
@@ -907,6 +914,7 @@ impl OwnerAction {
             Self::RemovePasskey { .. } => "Remove a passkey",
             Self::DeleteItem { .. } => "Delete a credential",
             Self::AllowAccessOnce { .. } | Self::ApproveRun(_) => "Allow once",
+            Self::ApproveProgram(_) => "Allow this program until it changes",
             Self::AnswerRemoteQuestion { answer, .. }
                 if matches!(**answer, Self::ApproveRun(_)) =>
             {
@@ -991,7 +999,9 @@ impl OwnerAction {
     /// format and line-separator characters become `?` in every text.
     pub fn touch_id_reason(&self) -> String {
         match self {
-            Self::ApproveRun(run) => run_touch_id_reason(run, MAX_REASON_CHARS),
+            Self::ApproveRun(run) | Self::ApproveProgram(run) => {
+                run_touch_id_reason(run, MAX_REASON_CHARS)
+            }
             Self::AnswerRemoteQuestion { asker, answer, .. } => {
                 let prefix = format!(
                     "on {}: ",
@@ -1006,6 +1016,16 @@ impl OwnerAction {
             }
             _ => clipped(&self.reason(), MAX_REASON_CHARS),
         }
+    }
+
+    /// [`OwnerAction::touch_id_reason`] with `note` after it: the reason is clipped so that
+    /// the note fits.
+    pub fn touch_id_reason_noted(&self, note: Option<&str>) -> String {
+        let Some(note) = note.map(|note| note.trim_end_matches('.')) else {
+            return self.touch_id_reason();
+        };
+        let room = MAX_REASON_CHARS.saturating_sub(note.chars().count() + 2);
+        format!("{}. {note}", clipped(&self.touch_id_reason(), room))
     }
 
     /// Supporting purpose text, also used by the system-dialog fallback.
@@ -1095,6 +1115,10 @@ impl OwnerAction {
                     short_name(run)
                 )
             }
+            Self::ApproveProgram(run) => format!(
+                "allow a program for agent \"{}\" until it changes",
+                short_name(run)
+            ),
             Self::ApproveAndEvaluate { run, offer, .. } => format!(
                 "approve this run of agent \"{}\" once and allow future model evaluation of {} in \"{}\"",
                 short_name(run),
@@ -1484,6 +1508,7 @@ impl OwnerAction {
                 | Self::ClaimConnectStore { .. }
                 | Self::TakeCopyWithoutHistory { .. }
                 | Self::RememberAnswer { .. }
+                | Self::OpenCliSession
         )
     }
 
@@ -1492,6 +1517,7 @@ impl OwnerAction {
         match self {
             Self::ApproveRun(run)
             | Self::ApproveAndRemember(run)
+            | Self::ApproveProgram(run)
             | Self::ApproveAndEvaluate { run, .. }
             | Self::ApproveAndGrant { run, .. }
             | Self::ApproveInProject { run, .. }
@@ -2341,7 +2367,7 @@ impl OwnerGate {
         action: OwnerAction,
         check: OwnerCheck,
     ) -> Result<OwnerProof, OwnerAuthError> {
-        self.authorize_with(action, check, None, false)
+        self.authorize_with(action, check, None, false, None)
     }
 
     /// [`OwnerGate::authorize`] that `cancel` can stop. Use a new handle for each check.
@@ -2358,7 +2384,20 @@ impl OwnerGate {
         check: OwnerCheck,
         cancel: &AuthCancel,
     ) -> Result<OwnerProof, OwnerAuthError> {
-        self.authorize_with(action, check, Some(cancel), false)
+        self.authorize_with(action, check, Some(cancel), false, None)
+    }
+
+    /// [`OwnerGate::authorize_cancellable`] whose Touch ID prompt adds `note` to the
+    /// reason, for example why this request asks each time. The note is shown only: the
+    /// proof is of `action`, as without it.
+    pub fn authorize_cancellable_noted(
+        &self,
+        action: OwnerAction,
+        check: OwnerCheck,
+        cancel: &AuthCancel,
+        note: Option<&'static str>,
+    ) -> Result<OwnerProof, OwnerAuthError> {
+        self.authorize_with(action, check, Some(cancel), false, note)
     }
 
     /// [`OwnerGate::authorize_cancellable`] that does not seed the window when the check
@@ -2373,7 +2412,7 @@ impl OwnerGate {
         check: OwnerCheck,
         cancel: &AuthCancel,
     ) -> Result<OwnerProof, OwnerAuthError> {
-        self.authorize_with(action, check, Some(cancel), true)
+        self.authorize_with(action, check, Some(cancel), true, None)
     }
 
     fn authorize_with(
@@ -2382,6 +2421,7 @@ impl OwnerGate {
         check: OwnerCheck,
         cancel: Option<&AuthCancel>,
         defer_seed: bool,
+        note: Option<&'static str>,
     ) -> Result<OwnerProof, OwnerAuthError> {
         if self.session().is_err() && action.allowed_without_vault() {
             return self.authorize_without_vault(action, check, cancel);
@@ -2391,7 +2431,7 @@ impl OwnerGate {
             check.method(),
             CheckMethod::TouchId | CheckMethod::Passphrase | CheckMethod::Polkit
         );
-        let mut result = self.authorize_fresh(action.clone(), check, cancel);
+        let mut result = self.authorize_fresh(action.clone(), check, cancel, note);
         if local && result.is_ok() {
             if self.window.generation() != generation {
                 result = Err(OwnerAuthError::SessionChanged);
@@ -2419,6 +2459,7 @@ impl OwnerGate {
         action: OwnerAction,
         check: OwnerCheck,
         cancel: Option<&AuthCancel>,
+        note: Option<&'static str>,
     ) -> Result<OwnerProof, OwnerAuthError> {
         let cancelled = || cancel.is_some_and(AuthCancel::is_cancelled);
         if cancelled() {
@@ -2495,7 +2536,7 @@ impl OwnerGate {
                         detail: "this build has no Touch ID helper.".to_owned(),
                     });
                 };
-                let reason = action.touch_id_reason();
+                let reason = action.touch_id_reason_noted(note);
                 helper
                     .authenticate_titled(&reason, action.touch_id_title(), cancel)
                     .map_err(from_native)?;
@@ -2843,7 +2884,9 @@ fn remote_choice<'a>(
 ) -> Result<(Choice, &'a PendingRun), OwnerAuthError> {
     match action {
         OwnerAction::ApproveRun(run) => Ok((Choice::ApproveOnce, run)),
-        OwnerAction::ApproveAndEvaluate { .. } => Err(OwnerAuthError::RemoteUnsupported),
+        OwnerAction::ApproveAndEvaluate { .. } | OwnerAction::ApproveProgram(_) => {
+            Err(OwnerAuthError::RemoteUnsupported)
+        }
         OwnerAction::ApproveInProject {
             run,
             project,
@@ -3082,7 +3125,6 @@ mod evaluation_tests {
                 version: "synthetic".into(),
             },
             OwnerAction::RollbackModel { activation_id: 1 },
-            OwnerAction::OpenCliSession,
             OwnerAction::BindVariables {
                 variables: vec![(1, "KEY".into())],
             },
@@ -3117,6 +3159,18 @@ mod evaluation_tests {
             days: 90,
         };
         assert!(!LocalWindowSource::LocalOwner.permits(&remote));
+        // A command-line session is a bearer token: always a fresh local check.
+        assert!(OwnerAction::OpenCliSession.needs_fresh_local_check());
+        for source in [
+            LocalWindowSource::LocalOwner,
+            LocalWindowSource::BrowserDebuggingClick,
+            LocalWindowSource::BrowserGesture,
+            LocalWindowSource::AutoFill,
+            LocalWindowSource::AllowOnceClick,
+            LocalWindowSource::DevelopmentClick,
+        ] {
+            assert!(!source.permits(&OwnerAction::OpenCliSession));
+        }
     }
 
     /// A member's own leave reads as a leave in the Touch ID prompt and the activity log;
@@ -3617,6 +3671,36 @@ mod evaluation_tests {
         }
         assert_eq!(action.touch_id_title(), "Change temporary credentials");
         assert!(!action.reason().contains("attacker"));
+    }
+
+    /// Owner decision D1: a password command from a browser with remote control asks each
+    /// time, and the Touch ID prompt says why after the action. A long name is clipped,
+    /// never the note.
+    #[test]
+    fn a_noted_touch_id_reason_ends_with_the_note() {
+        const NOTE: &str = "This browser allows remote control, so Apassy asks each time.";
+        let fill = |login: &str| OwnerAction::FillLogin {
+            item_id: 1,
+            login: login.to_owned(),
+            origin: "https://github.com".into(),
+        };
+        let action = fill("GitHub");
+        assert_eq!(action.touch_id_reason_noted(None), action.touch_id_reason());
+        assert_eq!(
+            action.touch_id_reason_noted(Some(NOTE)),
+            format!(
+                "{}. This browser allows remote control, so Apassy asks each time",
+                action.touch_id_reason()
+            )
+        );
+        let long = fill(&"Long login name ".repeat(30));
+        let text = long.touch_id_reason_noted(Some(NOTE));
+        assert!(text.chars().count() <= MAX_REASON_CHARS, "{text}");
+        assert!(
+            text.ends_with("… This browser allows remote control, so Apassy asks each time")
+                || text.ends_with(". This browser allows remote control, so Apassy asks each time"),
+            "{text}"
+        );
     }
 
     /// ADR 0035 (panel L4): the Touch ID reason of a hosting change names the host, and a

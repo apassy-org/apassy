@@ -184,6 +184,7 @@ fn broker_context(vault: &SharedVault) -> BrokerContext {
         bouncer: None,
         model_gate: None,
         prompts: Arc::new(PromptStore::new(Vec::new())),
+        program_dir: std::path::PathBuf::new(),
     }
 }
 

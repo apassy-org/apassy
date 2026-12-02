@@ -16,7 +16,9 @@
     generation = 0,
     busy = false,
     suppressFocus = false,
-    inputTimer;
+    inputTimer,
+    waitNote = "",
+    waitHint;
   const api = self.apassyLoginTarget;
   const send = (message) =>
     chrome.runtime
@@ -243,11 +245,12 @@
       body.append(context(selected));
     if (state === "waiting")
       body.append(
-        node(
+        (waitHint = node(
           "p",
-          "Approve in Apassy, or use your vault passphrase if asked. Nothing has been filled yet.",
+          waitNote ||
+            "Approve in Apassy, or use your vault passphrase if asked. Nothing has been filled yet.",
           "hint",
-        ),
+        )),
       );
     if (state === "empty")
       body.append(
@@ -366,13 +369,21 @@
     busy = true;
     selected = login;
     const mine = generation;
+    waitNote = "";
     draw("Confirm in Apassy", [], "waiting");
-    const reply = await send({
+    const filling = send({
       type: "login_fill",
       trustedGesture: true,
       token: target.token,
       item: login.item,
     });
+    // A browser with remote control: the app asks each time, and says so.
+    send({ type: "login_wait_note" }).then((note) => {
+      if (!busy || mine !== generation || !root || typeof note?.note !== "string" || !note.note) return;
+      waitNote = note.note;
+      if (waitHint?.isConnected) waitHint.textContent = waitNote;
+    });
+    const reply = await filling;
     busy = false;
     if (mine !== generation || !root) return;
     draw(

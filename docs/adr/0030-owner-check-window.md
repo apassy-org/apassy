@@ -89,7 +89,10 @@ it. Remote and iPhone answers neither use nor seed it.
 
 Covered actions:
 
-- Browser password and one-time-code fill, save, create and password update.
+- Browser password and one-time-code fill, save, create and password update,
+  except from a verified unsafe (remote-debugging) browser instance: there a
+  password `fill`, `save`, `create` or `update` never reuses the window (see
+  Always fresh).
 - macOS AutoFill password and code fill.
 - Passkey sign-in/assertion through the extension or macOS AutoFill. Its signed
   authenticator data sets UP and UV, as after a fresh check: the owner verified
@@ -107,7 +110,15 @@ Always fresh: vault unlock; CLI code; app UI reveal/show/copy/large type, includ
 export, backup and restore; Allow production, Allow in project and all durable
 grants; Allow once and let the bouncer evaluate; rule and environment relaxations;
 agent connect and token issue/rotate; devices and pairing; remote/iPhone answers;
-passkey creation/removal; and this setting. Backup (window and CLI), CLI decision export and CLI agent registration/token
+passkey creation/removal; and this setting. Since the hardening of 2026-12-01 also:
+`apassy login` (`OwnerAction::OpenCliSession`, in `needs_fresh_local_check`: a CLI
+session is a bearer token for up to 12 hours, so no `LocalWindowSource` permits it);
+and a browser password `fill`, `save`, `create` or `update` (`bypass::password_operation`)
+whose guard reports a verified unsafe instance (`unsafe-switch`): the app drops its
+trusted gesture, so it needs a new `OwnerGate::authorize` check whose proof is
+issued for that exact `FillLogin`, `UpdateLogin`, `SaveLogin` or `CreateLogin`
+action (item, login, origin, revision as applicable) and vault epoch. A remote-debugging
+bypass grant (once or five minutes) covers only passkey and code actions, never these. The owner check and the extension's waiting state say "This browser allows remote control, so Apassy asks each time." (owner 2026-12-02); a separate browser profile started without remote debugging keeps the window. Backup (window and CLI), CLI decision export and CLI agent registration/token
 issuance now also take fresh exact-action proofs; the final owner decision
 overrides the audit's earlier exemptions. Restore verifies the typed backup
 passphrase afresh, and retains its locked result. Existing passphrase-change and

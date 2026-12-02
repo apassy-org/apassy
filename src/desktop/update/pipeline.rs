@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use super::manifest::{BuildIdentity, IMAGE_FILE, Manifest, image_file, is_newer};
 use super::store::{Staged, StagedKind, private_dir};
-use super::system::{BUNDLE_ID, Location, UpdateSystem};
+use super::system::{BUNDLE_ID, Location, ToolError, UpdateSystem};
 
 /// The site of Apassy.
 pub(crate) const SITE: &str = "https://apassy.wyderka.cc";
@@ -153,6 +153,17 @@ pub(crate) struct Check<'a> {
     pub(crate) download: bool,
     /// The version that is staged already, if any.
     pub(crate) staged: Option<&'a Staged>,
+    /// Gets the staged app and the reason as soon as the check proves that the app
+    /// no longer matches ([`StagedCheck::Mismatch`]), before the check goes on to a
+    /// result, a download, or a stop. The caller forgets the stage and its checked
+    /// mark for good there, so that no install, at quit or by a restart, starts
+    /// from it. A check that cannot run ([`StagedCheck::Unavailable`]) does not call
+    /// it.
+    pub(crate) forget_staged: &'a dyn Fn(&Staged, &str),
+    /// Gets the staged app when its check cannot run now
+    /// ([`StagedCheck::Unavailable`]). The stage stays, but the caller drops its
+    /// checked mark: no automatic install starts from it until a later check passes.
+    pub(crate) unchecked_staged: &'a dyn Fn(&Staged),
 }
 
 /// Run one check. `report` gets each phase. It returns false to stop a download:
@@ -168,12 +179,35 @@ pub(crate) fn run(
     if !is_newer(&manifest, check.build) {
         return Ok(Outcome::UpToDate);
     }
+    // `update.json` is not a source of trust: the staged app is checked again here, off
+    // the window's thread. One that no longer matches (another team than the running
+    // app's, bundle ID, version, build, signer) is forgotten at once, through
+    // `forget_staged`, and then downloaded and checked again. A check that cannot run
+    // now keeps it for the next check, without its checked mark (`unchecked_staged`),
+    // and downloads nothing.
     if let Some(staged) = check.staged
         && staged.version == manifest.version
         && staged.commit == manifest.commit
         && staged_present(check.dir, staged)
     {
-        return Ok(Outcome::Ready(staged.clone()));
+        match staged.kind {
+            // Apassy never installs from an image: the owner opens it. An image whose
+            // size and SHA-256 still match `latest.json` stays ready, also with
+            // automatic install off; another one is downloaded again.
+            StagedKind::Image => {
+                if image_matches(check.dir, staged, &manifest) {
+                    return Ok(Outcome::Ready(staged.clone()));
+                }
+            }
+            StagedKind::App => match revalidate_staged(check.sys, check.dir, staged) {
+                Ok(_) => return Ok(Outcome::Ready(staged.clone())),
+                Err(StagedCheck::Mismatch(err)) => (check.forget_staged)(staged, err.as_str()),
+                Err(StagedCheck::Unavailable(err)) => {
+                    (check.unchecked_staged)(staged);
+                    return Err(err);
+                }
+            },
+        }
     }
     let writable = match check.sys.location() {
         Location::NotBundle => {
@@ -204,6 +238,14 @@ pub(crate) fn run(
         kind,
         team,
     }))
+}
+
+/// True when the staged image of `staged` has the size and the SHA-256 that
+/// `manifest` gives.
+fn image_matches(dir: &Path, staged: &Staged, manifest: &Manifest) -> bool {
+    let image = staged_image(dir, &staged.version);
+    fs::metadata(&image).is_ok_and(|meta| meta.len() == manifest.size)
+        && sha256_file(&image).is_ok_and(|digest| digest == manifest.sha256)
 }
 
 /// Remove what an earlier check left in the update folder: each image and partial
@@ -360,6 +402,157 @@ fn check_build(manifest: &Manifest, info: &super::system::BundleInfo) -> Result<
     Ok(())
 }
 
+/// Why [`revalidate_staged`] did not pass a staged app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StagedCheck {
+    /// The saved stage and the staged bundle do not agree with this copy or with each
+    /// other: another team than the running app's, no bundle folder or
+    /// `Info.plist`, an `Info.plist` that `plutil` refuses (malformed, or without the
+    /// bundle ID or version), another bundle ID, version, build, or signing team, no
+    /// team at all, or a signature that `codesign --verify` refuses. It stays so: the stage
+    /// is dropped, and the next check downloads a new copy.
+    Mismatch(String),
+    /// A tool (`codesign`, `plutil`) did not start, did not finish in time, or was
+    /// killed, or this copy has no Developer ID team: nothing is proven about the
+    /// stage, so it stays, but nothing installs it automatically until a later check
+    /// passes. The installer checks the signature again against the running app's
+    /// team.
+    Unavailable(String),
+}
+
+/// Check a staged app in full: the background thread runs it for a stage restored
+/// from `update.json` and before it reuses a stage. It reads the team of the running
+/// app's own signature with `codesign`, and then runs [`revalidate_staged_for_team`].
+/// It gives the team that the installer must require.
+pub(crate) fn revalidate_staged(
+    sys: &dyn UpdateSystem,
+    dir: &Path,
+    staged: &Staged,
+) -> Result<String, StagedCheck> {
+    use StagedCheck::{Mismatch, Unavailable};
+    if staged.kind != StagedKind::App {
+        return Err(Mismatch(
+            "The new version is not ready to install. Check again.".to_owned(),
+        ));
+    }
+    let Some(team) = sys.running_team().map_err(Unavailable)? else {
+        return Err(Unavailable(NO_TEAM.to_owned()));
+    };
+    revalidate_staged_for_team(sys, dir, staged, &team)?;
+    Ok(team)
+}
+
+/// Check a staged app in full against `team`, the team of the running app's own
+/// signature, never `update.json`: a restored or edited `staged.team` that differs
+/// is a mismatch. The staged bundle must still be a real folder with the bundle ID,
+/// version, and build of `staged`, signed by that team, and pass `codesign --verify`
+/// for it. It runs `codesign` and `plutil`, which can take minutes when a tool hangs.
+/// The install job runs it too, right before the installer starts.
+pub(crate) fn revalidate_staged_for_team(
+    sys: &dyn UpdateSystem,
+    dir: &Path,
+    staged: &Staged,
+    team: &str,
+) -> Result<(), StagedCheck> {
+    use StagedCheck::{Mismatch, Unavailable};
+    if staged.kind != StagedKind::App {
+        return Err(Mismatch(
+            "The new version is not ready to install. Check again.".to_owned(),
+        ));
+    }
+    check_staged_team(staged, team).map_err(Mismatch)?;
+    let app = staged_app(dir);
+    let is_dir = fs::symlink_metadata(&app).is_ok_and(|meta| meta.is_dir());
+    let has_plist = fs::symlink_metadata(app.join("Contents").join("Info.plist"))
+        .is_ok_and(|meta| meta.is_file());
+    if !is_dir || !has_plist {
+        return Err(Mismatch(
+            "The new version is not ready to install. Check again.".to_owned(),
+        ));
+    }
+    // A malformed `Info.plist`, or one without the bundle ID or version, stays so: a
+    // mismatch. Only a `plutil` that gave no answer leaves the stage for later.
+    let info = sys.bundle_info(&app).map_err(|err| match err {
+        ToolError::Invalid(text) => Mismatch(format!(
+            "{}. Apassy does not install it.",
+            text.trim_end_matches('.')
+        )),
+        ToolError::Unavailable(text) => Unavailable(text),
+    })?;
+    if info.identifier != BUNDLE_ID {
+        return Err(Mismatch(format!(
+            "The staged app has the bundle ID {}, not {BUNDLE_ID}. Apassy does not install it.",
+            info.identifier
+        )));
+    }
+    if info.version != staged.version {
+        return Err(Mismatch(format!(
+            "The staged app has version {}, not {}. Apassy does not install it. Check again.",
+            info.version, staged.version
+        )));
+    }
+    if let Some(commit) = &info.build_commit
+        && *commit != staged.commit
+    {
+        return Err(Mismatch(format!(
+            "The staged app is build {}, not {}. Apassy does not install it. Check again.",
+            commit.get(..7).unwrap_or(commit),
+            staged.build
+        )));
+    }
+    // An error here is a `codesign` that gave no answer; `None` is its answer.
+    match sys.signing_team(&app).map_err(Unavailable)? {
+        Some(signed) if signed == team => {}
+        Some(signed) => {
+            return Err(Mismatch(format!(
+                "The staged app is signed by team {signed}, not by team {team} of this copy. Apassy does not install it."
+            )));
+        }
+        None => {
+            return Err(Mismatch(
+                "The staged app has no Developer ID signature. Apassy does not install it."
+                    .to_owned(),
+            ));
+        }
+    }
+    // A refusal by `codesign --verify` stays so for this bundle: a mismatch. Only a
+    // `codesign` that gave no answer leaves the stage for a later check.
+    sys.verify_signature(&app, team).map_err(|err| match err {
+        ToolError::Invalid(text) => Mismatch(format!(
+            "{}. Apassy does not install it.",
+            text.trim_end_matches('.')
+        )),
+        ToolError::Unavailable(text) => Unavailable(text),
+    })?;
+    Ok(())
+}
+
+/// The saved `staged.team` must be `team`, the team of the running app. Cheap: the
+/// window's thread uses it before an install.
+pub(crate) fn check_staged_team(staged: &Staged, team: &str) -> Result<(), String> {
+    if staged.team == team {
+        return Ok(());
+    }
+    Err(format!(
+        "The saved update names team {}, not team {team} of this copy. Apassy does not install it. Check again.",
+        printable_team(&staged.team)
+    ))
+}
+
+/// A team text from `update.json` for a message: at most 10 letters and digits.
+fn printable_team(team: &str) -> String {
+    let text: String = team
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(10)
+        .collect();
+    if text.is_empty() {
+        "(none)".to_owned()
+    } else {
+        text
+    }
+}
+
 fn check_app(
     check: &Check<'_>,
     manifest: &Manifest,
@@ -372,7 +565,7 @@ fn check_app(
     if !is_dir {
         return Err("The disk image has no Apassy.app.".to_owned());
     }
-    let info = sys.bundle_info(app)?;
+    let info = sys.bundle_info(app).map_err(String::from)?;
     if info.identifier != BUNDLE_ID {
         return Err(format!(
             "The app in the disk image has the bundle ID {}, not {BUNDLE_ID}.",
@@ -397,7 +590,7 @@ fn check_app(
             return Err("The new version has no Developer ID signature.".to_owned());
         }
     }
-    sys.verify_signature(app, team)?;
+    sys.verify_signature(app, team).map_err(String::from)?;
     sys.assess(app)?;
     if !writable {
         return Ok(StagedKind::Image);
@@ -407,7 +600,7 @@ fn check_app(
     sys.copy_app(app, &part)?;
     if let Err(err) = sys.verify_signature(&part, team) {
         let _ = fs::remove_dir_all(&part);
-        return Err(err);
+        return Err(err.into());
     }
     let staged = staged_app(check.dir);
     let _ = fs::remove_dir_all(&staged);
@@ -423,6 +616,7 @@ pub(crate) mod tests {
     use super::super::manifest::tests::{COMMIT, OTHER_COMMIT, manifest_json};
     use super::super::system::BundleInfo;
     use super::*;
+    use std::collections::VecDeque;
     use std::sync::Mutex;
 
     pub(crate) const TEAM: &str = "ABCDE12345";
@@ -441,6 +635,24 @@ pub(crate) mod tests {
         pub(crate) signature_ok: bool,
         pub(crate) gatekeeper_ok: bool,
         pub(crate) fetch_error: Option<String>,
+        /// `running_team` fails with this, as a `codesign` that did not finish.
+        pub(crate) running_team_error: Option<String>,
+        /// The next answers of `running_team`, in order, before `running_team_error`
+        /// and `running_team`: a `codesign` that fails once and then works.
+        pub(crate) running_team_answers: Mutex<VecDeque<Result<Option<String>, String>>>,
+        /// `bundle_info`, `signing_team`, and `verify_signature` fail with this, as
+        /// tools that did not finish.
+        pub(crate) tool_error: Option<String>,
+        /// The next answers of `signing_team`, in order, before the others: a
+        /// staged bundle that is broken once, or a `codesign` that times out once.
+        pub(crate) signing_team_answers: Mutex<VecDeque<Result<Option<String>, String>>>,
+        /// The next answers of `bundle_info`, in order, before the others: a staged
+        /// `Info.plist` that is corrupt once, or a `plutil` that times out once.
+        pub(crate) bundle_info_answers: Mutex<VecDeque<Result<BundleInfo, ToolError>>>,
+        /// `bundle_info` runs the real `plutil` on the file, after the answers.
+        pub(crate) real_plist: bool,
+        /// The next answers of `verify_signature`, in order, before the others.
+        pub(crate) verify_answers: Mutex<VecDeque<Result<(), ToolError>>>,
         pub(crate) calls: Mutex<Vec<String>>,
         /// The address of each download.
         pub(crate) downloads: Mutex<Vec<String>>,
@@ -474,12 +686,19 @@ pub(crate) mod tests {
                 signature_ok: true,
                 gatekeeper_ok: true,
                 fetch_error: None,
+                running_team_error: None,
+                running_team_answers: Mutex::new(VecDeque::new()),
+                tool_error: None,
+                signing_team_answers: Mutex::new(VecDeque::new()),
+                bundle_info_answers: Mutex::new(VecDeque::new()),
+                real_plist: false,
+                verify_answers: Mutex::new(VecDeque::new()),
                 calls: Mutex::new(Vec::new()),
                 downloads: Mutex::new(Vec::new()),
             }
         }
 
-        fn call(&self, name: &str) {
+        pub(crate) fn call(&self, name: &str) {
             self.calls.lock().expect("calls").push(name.to_owned());
         }
 
@@ -536,6 +755,17 @@ pub(crate) mod tests {
 
         fn running_team(&self) -> Result<Option<String>, String> {
             self.call("running_team");
+            if let Some(answer) = self
+                .running_team_answers
+                .lock()
+                .expect("answers")
+                .pop_front()
+            {
+                return answer;
+            }
+            if let Some(err) = &self.running_team_error {
+                return Err(err.clone());
+            }
             Ok(self.running_team.clone())
         }
 
@@ -558,7 +788,21 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn bundle_info(&self, _app: &Path) -> Result<BundleInfo, String> {
+        fn bundle_info(&self, app: &Path) -> Result<BundleInfo, ToolError> {
+            if let Some(answer) = self
+                .bundle_info_answers
+                .lock()
+                .expect("answers")
+                .pop_front()
+            {
+                return answer;
+            }
+            if self.real_plist {
+                return super::super::system::Commands.bundle_info(app);
+            }
+            if let Some(err) = &self.tool_error {
+                return Err(ToolError::Unavailable(err.clone()));
+            }
             Ok(BundleInfo {
                 identifier: self.app_id.clone(),
                 version: self.app_version.clone(),
@@ -567,15 +811,34 @@ pub(crate) mod tests {
         }
 
         fn signing_team(&self, _app: &Path) -> Result<Option<String>, String> {
+            if let Some(answer) = self
+                .signing_team_answers
+                .lock()
+                .expect("answers")
+                .pop_front()
+            {
+                return answer;
+            }
+            if let Some(err) = &self.tool_error {
+                return Err(err.clone());
+            }
             Ok(self.app_team.clone())
         }
 
-        fn verify_signature(&self, _app: &Path, team: &str) -> Result<(), String> {
+        fn verify_signature(&self, _app: &Path, team: &str) -> Result<(), ToolError> {
             self.call("verify");
+            if let Some(answer) = self.verify_answers.lock().expect("answers").pop_front() {
+                return answer;
+            }
+            if let Some(err) = &self.tool_error {
+                return Err(ToolError::Unavailable(err.clone()));
+            }
             if self.signature_ok && self.app_team.as_deref() == Some(team) {
                 Ok(())
             } else {
-                Err("The signature of the new version is not valid (synthetic).".to_owned())
+                Err(ToolError::Invalid(
+                    "The signature of the new version is not valid (synthetic)".to_owned(),
+                ))
             }
         }
 
@@ -612,6 +875,8 @@ pub(crate) mod tests {
     ) -> (Result<Outcome, String>, Vec<Phase>) {
         let build = running();
         let urls = Urls::for_base(SITE);
+        let forget = |_: &Staged, _: &str| fake.call("forget");
+        let uncheck = |_: &Staged| fake.call("uncheck");
         let check = Check {
             sys: fake,
             build: &build,
@@ -619,6 +884,8 @@ pub(crate) mod tests {
             urls: &urls,
             download,
             staged,
+            forget_staged: &forget,
+            unchecked_staged: &uncheck,
         };
         let mut phases = Vec::new();
         let result = run(&check, &mut |phase| {
@@ -768,6 +1035,8 @@ pub(crate) mod tests {
             urls: &urls,
             download: true,
             staged: None,
+            forget_staged: &|_, _| panic!("nothing is staged"),
+            unchecked_staged: &|_| panic!("nothing is staged"),
         };
         let result = run(&check, &mut |phase| {
             !matches!(phase, Phase::Downloading { .. })
@@ -775,6 +1044,297 @@ pub(crate) mod tests {
         assert_eq!(result, Err("The download stopped.".to_owned()));
         assert_eq!(files(&dir), ["Apassy.app"]);
         assert!(!fake.calls().contains(&"download".to_owned()));
+    }
+
+    /// A staged app that is proven not to match is handed to `forget_staged` before
+    /// the check reports a result, downloads, or stops; one that cannot be checked
+    /// now is not.
+    #[test]
+    fn a_stale_stage_is_forgotten_before_anything_else() {
+        type Change = fn(&mut Fake);
+        let mismatches: [Change; 8] = [
+            |f| f.app_id = "com.example.other".to_owned(),
+            |f| f.app_version = "0.3.2".to_owned(),
+            |f| f.app_commit = Some(OTHER_COMMIT.to_owned()),
+            |f| f.app_team = Some("ZZZZZ99999".to_owned()),
+            |f| {
+                f.running_team_answers
+                    .lock()
+                    .expect("answers")
+                    .push_back(Ok(Some("YYYYY88888".to_owned())));
+            },
+            // `codesign` refuses the staged bundle, or finds no team in it.
+            |f| {
+                f.verify_answers
+                    .lock()
+                    .expect("answers")
+                    .push_back(Err(ToolError::Invalid("invalid (synthetic)".to_owned())));
+            },
+            |f| {
+                f.signing_team_answers
+                    .lock()
+                    .expect("answers")
+                    .push_back(Ok(None));
+            },
+            // `plutil` refuses a corrupt staged Info.plist.
+            |f| {
+                f.bundle_info_answers
+                    .lock()
+                    .expect("answers")
+                    .push_back(Err(ToolError::Invalid(
+                        "The Info.plist of the app is not valid (synthetic)".to_owned(),
+                    )));
+            },
+        ];
+        for (index, change) in mismatches.into_iter().enumerate() {
+            for download in [false, true] {
+                let temp = tempfile::TempDir::new().expect("temp dir");
+                let dir = temp.path().join("update");
+                let fake = Fake::new(temp.path());
+                let (result, _) = check_with(&fake, &dir, true, None);
+                let Ok(Outcome::Ready(staged)) = result else {
+                    panic!("ready: {result:?}");
+                };
+                let mut later = Fake::new(temp.path());
+                change(&mut later);
+                let (result, _) = check_with(&later, &dir, download, Some(&staged));
+                let calls = later.calls();
+                let forgot = calls.iter().position(|c| c == "forget");
+                let forgot = forgot.unwrap_or_else(|| panic!("{index}/{download}: {calls:?}"));
+                assert_eq!(
+                    calls.iter().filter(|c| *c == "forget").count(),
+                    1,
+                    "{index}/{download}"
+                );
+                assert!(!calls.contains(&"uncheck".to_owned()), "{index}");
+                if download {
+                    let downloaded = calls.iter().position(|c| c == "download");
+                    assert!(
+                        downloaded.is_some_and(|at| forgot < at),
+                        "{index}: forgotten before the download: {calls:?}"
+                    );
+                    // When only the stage was broken (a one-time answer), the fresh
+                    // copy passes its checks and is staged again.
+                    if index >= 4 {
+                        assert!(
+                            matches!(&result, Ok(Outcome::Ready(fresh)) if *fresh == staged),
+                            "{index}: {result:?}"
+                        );
+                        assert!(staged_present(&dir, &staged), "{index}");
+                    }
+                } else {
+                    assert!(
+                        matches!(result, Ok(Outcome::Available { .. })),
+                        "{index}: {result:?}"
+                    );
+                    assert!(!calls.contains(&"download".to_owned()), "{index}");
+                }
+            }
+        }
+
+        // A stop at the start of the replacement download: forgotten first.
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let dir = temp.path().join("update");
+        let (result, _) = check_with(&Fake::new(temp.path()), &dir, true, None);
+        let Ok(Outcome::Ready(staged)) = result else {
+            panic!("ready: {result:?}");
+        };
+        let mut later = Fake::new(temp.path());
+        later.app_version = "0.3.2".to_owned();
+        let build = running();
+        let urls = Urls::for_base(SITE);
+        let forgotten = Mutex::new(Vec::new());
+        let forget = |stale: &Staged, err: &str| {
+            forgotten
+                .lock()
+                .expect("forgotten")
+                .push((stale.clone(), err.to_owned()));
+        };
+        let check = Check {
+            sys: &later,
+            build: &build,
+            dir: &dir,
+            urls: &urls,
+            download: true,
+            staged: Some(&staged),
+            forget_staged: &forget,
+            unchecked_staged: &|_| panic!("the stage is stale"),
+        };
+        let result = run(&check, &mut |phase| {
+            !matches!(phase, Phase::Downloading { .. })
+        });
+        assert_eq!(result, Err("The download stopped.".to_owned()));
+        let forgotten = forgotten.into_inner().expect("forgotten");
+        assert_eq!(forgotten.len(), 1);
+        assert_eq!(forgotten[0].0, staged);
+        assert!(
+            forgotten[0].1.contains("version 0.3.2"),
+            "{}",
+            forgotten[0].1
+        );
+
+        // A check that cannot run now forgets nothing, drops the checked mark, and
+        // stops with an error.
+        let unavailable: [Change; 5] =
+            [
+                |f| f.tool_error = Some("codesign timed out".to_owned()),
+                |f| f.running_team_error = Some("codesign timed out".to_owned()),
+                |f| {
+                    f.verify_answers.lock().expect("answers").push_back(Err(
+                        ToolError::Unavailable("codesign did not finish in time".to_owned()),
+                    ));
+                },
+                |f| {
+                    f.signing_team_answers
+                        .lock()
+                        .expect("answers")
+                        .push_back(Err("codesign did not finish in time".to_owned()));
+                },
+                |f| {
+                    f.bundle_info_answers
+                        .lock()
+                        .expect("answers")
+                        .push_back(Err(ToolError::Unavailable(
+                            "plutil did not finish in time".to_owned(),
+                        )));
+                },
+            ];
+        let (result, _) = check_with(&Fake::new(temp.path()), &dir, true, None);
+        let Ok(Outcome::Ready(staged)) = result else {
+            panic!("ready: {result:?}");
+        };
+        for (index, change) in unavailable.into_iter().enumerate() {
+            let mut later = Fake::new(temp.path());
+            change(&mut later);
+            let (result, _) = check_with(&later, &dir, true, Some(&staged));
+            assert!(result.is_err(), "{index}: {result:?}");
+            let calls = later.calls();
+            assert!(!calls.contains(&"forget".to_owned()), "{index}: {calls:?}");
+            assert!(
+                !calls.contains(&"download".to_owned()),
+                "{index}: {calls:?}"
+            );
+            assert_eq!(
+                calls.iter().filter(|c| *c == "uncheck").count(),
+                1,
+                "{index}: {calls:?}"
+            );
+            assert!(staged_present(&dir, &staged), "{index}: kept");
+        }
+        // Once the tools answer again, the kept stage passes without a download.
+        let fixed = Fake::new(temp.path());
+        let (result, _) = check_with(&fixed, &dir, true, Some(&staged));
+        assert_eq!(result, Ok(Outcome::Ready(staged)));
+        assert!(!fixed.calls().contains(&"download".to_owned()));
+        assert!(!fixed.calls().contains(&"uncheck".to_owned()));
+    }
+
+    /// `revalidate_staged` maps each answer: a refusal or a missing team of the staged
+    /// bundle is a mismatch, a tool that gave no answer is unavailable.
+    #[test]
+    fn a_broken_staged_signature_is_a_mismatch_and_a_silent_tool_is_not() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let dir = temp.path().join("update");
+        let (result, _) = check_with(&Fake::new(temp.path()), &dir, true, None);
+        let Ok(Outcome::Ready(staged)) = result else {
+            panic!("ready: {result:?}");
+        };
+        assert_eq!(
+            revalidate_staged(&Fake::new(temp.path()), &dir, &staged),
+            Ok(TEAM.to_owned())
+        );
+        type Change = fn(&mut Fake);
+        let cases: [(Change, bool, &str); 9] = [
+            (|f| f.signature_ok = false, true, "not valid"),
+            (|f| f.app_team = None, true, "no Developer ID"),
+            (
+                |f| {
+                    f.verify_answers
+                        .lock()
+                        .expect("answers")
+                        .push_back(Err(ToolError::Invalid(
+                            "The signature of the new version is not valid (exit 3)".to_owned(),
+                        )));
+                },
+                true,
+                "exit 3",
+            ),
+            (
+                |f| f.app_team = Some("ZZZZZ99999".to_owned()),
+                true,
+                "team ZZZZZ99999",
+            ),
+            (
+                |f| {
+                    f.verify_answers.lock().expect("answers").push_back(Err(
+                        ToolError::Unavailable("codesign did not finish in time".to_owned()),
+                    ));
+                },
+                false,
+                "in time",
+            ),
+            (
+                |f| {
+                    f.signing_team_answers
+                        .lock()
+                        .expect("answers")
+                        .push_back(Err("codesign did not start".to_owned()));
+                },
+                false,
+                "did not start",
+            ),
+            (
+                |f| f.tool_error = Some("plutil did not finish in time".to_owned()),
+                false,
+                "plutil",
+            ),
+            // A corrupt Info.plist that is present: `plutil` refuses it for good.
+            (
+                |f| {
+                    f.bundle_info_answers
+                        .lock()
+                        .expect("answers")
+                        .push_back(Err(ToolError::Invalid(
+                            "The Info.plist of the app is not valid or has no CFBundleIdentifier (exit 1)"
+                                .to_owned(),
+                        )));
+                },
+                true,
+                "Info.plist",
+            ),
+            (
+                |f| {
+                    f.bundle_info_answers
+                        .lock()
+                        .expect("answers")
+                        .push_back(Err(ToolError::Unavailable(
+                            "plutil gave no answer (killed)".to_owned(),
+                        )));
+                },
+                false,
+                "killed",
+            ),
+        ];
+        for (change, mismatch, expected) in cases {
+            let mut fake = Fake::new(temp.path());
+            change(&mut fake);
+            let result = revalidate_staged(&fake, &dir, &staged);
+            match result {
+                Err(StagedCheck::Mismatch(text)) if mismatch => {
+                    assert!(text.contains(expected), "{expected}: {text}");
+                }
+                Err(StagedCheck::Unavailable(text)) if !mismatch => {
+                    assert!(text.contains(expected), "{expected}: {text}");
+                }
+                other => panic!("{expected}: {other:?}"),
+            }
+        }
+        // A staged bundle without its Info.plist is broken for good.
+        fs::remove_file(staged_app(&dir).join("Contents").join("Info.plist")).expect("plist");
+        assert!(matches!(
+            revalidate_staged(&Fake::new(temp.path()), &dir, &staged),
+            Err(StagedCheck::Mismatch(_))
+        ));
     }
 
     #[test]
@@ -936,6 +1496,44 @@ pub(crate) mod tests {
         assert!(staged_present(&dir, &staged));
         assert!(!fake.calls().contains(&"copy".to_owned()));
         assert!(fake.calls().contains(&"assess".to_owned()), "checked first");
+    }
+
+    /// A checked image stage that still matches `latest.json` is ready again at the
+    /// next check, without a download, also when the check only reports versions
+    /// (automatic install off). An image whose bytes changed is downloaded again.
+    #[test]
+    fn a_checked_image_stage_is_reused_without_a_download() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let dir = temp.path().join("update");
+        let mut fake = Fake::new(temp.path());
+        fake.location = Location::Bundle {
+            bundle: PathBuf::from("/Applications/Apassy.app"),
+            writable: false,
+        };
+        let (result, _) = check_with(&fake, &dir, true, None);
+        let Ok(Outcome::Ready(staged)) = result else {
+            panic!("ready: {result:?}");
+        };
+        assert_eq!(staged.kind, StagedKind::Image);
+        for download in [true, false] {
+            let (result, phases) = check_with(&fake, &dir, download, Some(&staged));
+            assert_eq!(result, Ok(Outcome::Ready(staged.clone())), "{download}");
+            assert_eq!(names(&phases), ["checking"], "{download}");
+        }
+        assert_eq!(fake.downloads().len(), 1, "one download");
+        let calls = fake.calls();
+        assert!(!calls.contains(&"forget".to_owned()), "{calls:?}");
+        assert!(!calls.contains(&"uncheck".to_owned()), "{calls:?}");
+
+        // Changed bytes: downloaded and checked again.
+        fs::write(staged_image(&dir, "0.3.1"), b"synthetic disk imagX").expect("write");
+        let (result, _) = check_with(&fake, &dir, true, Some(&staged));
+        assert_eq!(result, Ok(Outcome::Ready(staged.clone())));
+        assert_eq!(fake.downloads().len(), 2, "downloaded again");
+        assert_eq!(
+            fs::read(staged_image(&dir, "0.3.1")).expect("image"),
+            fake.image
+        );
     }
 
     /// A `latest.json` with the versioned name: the app downloads that file and keeps

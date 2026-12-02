@@ -501,6 +501,12 @@ pub(crate) enum Action {
     },
     EditNote(u64),
     Reconnect(u64),
+    /// Forget a program that the owner allowed for the captures of the agent. It takes
+    /// authority away: no owner check.
+    ForgetProgram {
+        agent: u64,
+        id: u64,
+    },
 }
 
 /// The columns of a table of agents.
@@ -1015,6 +1021,20 @@ pub(crate) struct LocalFacts {
     pub(crate) oauth: bool,
     pub(crate) can_see: CanSee,
     pub(crate) note: String,
+    /// The programs of the user that the owner allowed for its captures (owner decision
+    /// D2), by project and path.
+    pub(crate) programs: Vec<ProgramRow>,
+}
+
+/// One program that the owner allowed for one command of an agent in one project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProgramRow {
+    pub(crate) id: u64,
+    /// The absolute path, as the question showed it.
+    pub(crate) path: String,
+    /// The command that the approval covers, such as `gh auth token`.
+    pub(crate) command: String,
+    pub(crate) project: String,
 }
 
 /// One of the newest runs of the agent.
@@ -1094,6 +1114,8 @@ pub(crate) struct AgentPage {
     pub(crate) token_expired: bool,
     /// The note for the bouncer of an agent of another Mac, read-only.
     pub(crate) note: String,
+    /// The programs that the owner allowed for its captures, for an agent of this Mac.
+    pub(crate) programs: Vec<ProgramRow>,
 }
 
 impl AgentPage {
@@ -1250,6 +1272,9 @@ impl AgentPage {
             disconnected,
             token_expired,
             note: String::new(),
+            programs: local
+                .map(|local| local.programs.clone())
+                .unwrap_or_default(),
         })
     }
 
@@ -1361,6 +1386,12 @@ pub(crate) fn draw_agent(ui: &mut Ui, page: &AgentPage, now: u64) -> Option<Acti
     if let (Some(see), Some(id)) = (&page.can_see, page.local_id())
         && (!nothing || !see.rows.is_empty())
         && let Some(chosen) = can_see(ui, id, see, page.disconnected)
+    {
+        action = Some(chosen);
+    }
+    if let Some(id) = page.local_id()
+        && !page.programs.is_empty()
+        && let Some(chosen) = programs(ui, id, &page.programs)
     {
         action = Some(chosen);
     }
@@ -1503,6 +1534,53 @@ fn can_see(ui: &mut Ui, agent: u64, see: &CanSee, disconnected: bool) -> Option<
             if response.clicked() {
                 action = Some(Action::ChooseCredentials(agent));
             }
+        }
+    });
+    action
+}
+
+/// "Allowed programs": each program of the user that the owner allowed for the captures
+/// of the agent, with its project and "Forget".
+fn programs(ui: &mut Ui, agent: u64, rows: &[ProgramRow]) -> Option<Action> {
+    let mut action = None;
+    kit::group_heading(ui, "Allowed programs", None, "");
+    kit::section(ui, None, None, |s| {
+        for row in rows {
+            s.row(|ui| {
+                egui::Sides::new().shrink_left().truncate().show(
+                    ui,
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(
+                                Label::new(
+                                    kit::text(&row.path, Font::Mono).color(kit::palette().label),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                Label::new(
+                                    kit::text(
+                                        format!("{} in {}", row.command, row.project),
+                                        Font::Callout,
+                                    )
+                                    .color(kit::palette().secondary),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    },
+                    |ui| {
+                        let button = kit::small_button(ui, "Forget", Style::Bordered);
+                        let label = format!("Forget {}", row.path);
+                        ui.ctx()
+                            .accesskit_node_builder(button.id, |node| node.set_label(label));
+                        if button.clicked() {
+                            action = Some(Action::ForgetProgram { agent, id: row.id });
+                        }
+                    },
+                );
+            });
         }
     });
     action

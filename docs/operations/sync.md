@@ -20,7 +20,7 @@ Stays on each Mac and never merges:
 
 - agents and their tokens, grants, rules, and the token lifetime,
 - the activity log, the decision log, remembered patterns, calibrations, candidate models and shadow answers,
-- access requests, runs that wait for you, and the review marks after a restore,
+- access requests, runs that wait for you, the programs that you allowed for captures, and the review marks after a restore,
 - the history events about agents and reveals,
 - the Touch ID unlock, the vault list, and the sync bookkeeping.
 

@@ -183,7 +183,8 @@ when the run ends its namespace ends with every descendant. Why not the others:
   rule for UDP, for an address, or for a namespace, so it cannot give "no route except the proxy". Not used.
 - **seccomp** cannot read the address of a `connect` (a pointer), and it needs a BPF compiler crate. The
   properties above come from the namespaces, `--disable-userns`, and `--new-session` (TIOCSTI). Not used;
-  reconsider only when a measured escape needs it.
+  reconsider only when a measured escape needs it. (Current state, 2026-12-01: judge finding L5 was such
+  an escape, so a narrow filter for `AF_VSOCK` and io_uring is used, `seccompiler`; not an allow list.)
 - **`unshare` alone** gives the namespaces but not the mount plan and the bridge setup; bubblewrap does
   both in one tested program.
 
@@ -355,7 +356,8 @@ the validation commands for the top-level agent, deviations, open questions, ris
   namespaces are restricted, else `netns`.
 - Known limit (judge finding L5): no seccomp filter, so a run can open an `AF_VSOCK` socket, which a
   network namespace does not cover; on a virtual machine with vsock it reaches the hypervisor host.
-  The run holds only placeholders. Follow-up: a seccomp filter for `socket(AF_VSOCK)`.
+  The run holds only placeholders. Follow-up: a seccomp filter for `socket(AF_VSOCK)`. (Current state,
+  2026-12-01: done, a narrow filter for `AF_VSOCK` and io_uring; `docs/operations/isolation-linux.md` §1a.)
 - Acceptance (Linux): `netns_reaches_only_the_bridged_port` (a direct TCP connection to a listener of the
   host, also on 127.0.0.1, fails); `netns_has_no_udp` (UDP to 1.1.1.1:53 fails); `netns_abstract_socket_of_the_host_is_unreachable`;
   `netns_cannot_see_outside_processes`; `netns_run_ends_with_its_descendants` (a `setsid` grandchild does not

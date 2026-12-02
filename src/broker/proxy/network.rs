@@ -6,7 +6,8 @@
 //! in a bubblewrap sandbox with its own network namespace (unit X2 of the s5 plan,
 //! `crate::isolation::linux`): its only way out is a bridge to the proxy port. When
 //! bubblewrap cannot run there, the run starts without a rule and its answer says
-//! why ([`RunNetwork::report`]). On other systems the run has no rule. A program
+//! why ([`RunNetwork::report`]). When seccomp filters do not work there, the run does
+//! not start ([`NoRule::refusal`]). On other systems the run has no rule. A program
 //! that goes around the proxy still holds only placeholders.
 
 use std::io;
@@ -66,10 +67,39 @@ impl NetworkRule {
 /// `fix` of the run answer. It holds no value and no placeholder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoRule {
-    /// `bwrap_missing`, `bwrap_too_old`, `userns_blocked`, or `sandbox_program_missing`.
+    /// `bwrap_missing`, `bwrap_too_old`, `userns_blocked`, `seccomp_missing`, or
+    /// `sandbox_program_missing`.
     pub reason: &'static str,
     pub detail: String,
     pub fix: &'static str,
+}
+
+/// The reason of [`NoRule`] when the system call filter of the sandbox does not work.
+const SECCOMP_MISSING: &str = "seccomp_missing";
+
+impl NoRule {
+    /// The answer of a run that asked for the rule and must not start without it:
+    /// only for `seccomp_missing`. Before the probe tested the filter, such a run
+    /// stopped at its start there, because the init program of every sandbox installs
+    /// the filter. It stays refused, with the cause and the fix. For the other
+    /// reasons the run starts without the rule and its answer says why.
+    pub fn refusal(&self) -> Option<String> {
+        if self.reason != SECCOMP_MISSING {
+            return None;
+        }
+        let mut text =
+            String::from("The sandbox of the run cannot start: seccomp filters do not work here");
+        if !self.detail.is_empty() {
+            text.push_str(&format!(" ({})", self.detail));
+        }
+        text.push('.');
+        if !self.fix.is_empty() {
+            text.push(' ');
+            text.push_str(self.fix);
+        }
+        text.push_str(" The command did not run.");
+        Some(text)
+    }
 }
 
 /// What the process needs: environment variables and, on macOS, a Seatbelt profile;
@@ -82,7 +112,8 @@ pub struct RunNetwork {
     pub sandbox_profile: Option<String>,
     /// The bubblewrap sandbox of the run (Linux).
     pub linux: Option<LinuxNet>,
-    /// Why the run has no rule although it asked for one (Linux).
+    /// Why the run has no rule although it asked for one (Linux). A run whose reason
+    /// has a [`NoRule::refusal`] does not start.
     pub no_rule: Option<NoRule>,
     pub ca_file: PathBuf,
     _dir: tempfile::TempDir,
@@ -210,6 +241,11 @@ impl LinuxNet {
     /// `PATH`. The caller sets the standard streams and the process group, and
     /// starts and waits for it from one thread: `--die-with-parent` follows the
     /// thread that started bubblewrap.
+    ///
+    /// SECURITY (bind sources, TOCTOU): this value keeps the pins of the sandbox
+    /// (`crate::isolation::linux::SandboxPins`) until it is dropped, as it keeps the
+    /// bridge, so keep it until the child has ended. bubblewrap mounts the checked
+    /// objects after it starts.
     pub(crate) fn command(
         &self,
         program: &str,
@@ -259,7 +295,7 @@ mod linux {
     use std::process::Command;
 
     use crate::isolation::linux::{
-        Availability, HostPaths, HostRelay, INTERNAL_DIR, NetPlan, Sandbox,
+        Availability, HostPaths, HostRelay, INTERNAL_DIR, NetPlan, PinKeeper, Sandbox,
     };
     use crate::isolation::run_paths;
 
@@ -279,6 +315,10 @@ mod linux {
         trust_dir: PathBuf,
         /// The host end of the bridge. Dropping it closes the bridge.
         relay: HostRelay,
+        /// The pins of each sandbox that [`Plan::command`] made. The caller gets a
+        /// plain `Command`, so the run keeps them: bubblewrap mounts the checked
+        /// objects after it starts, and the run ends after the child.
+        pub(super) pins: PinKeeper,
     }
 
     impl std::fmt::Debug for Plan {
@@ -288,6 +328,7 @@ mod linux {
                 .field("init", &self.init)
                 .field("port", &self.port)
                 .field("relay", &self.relay)
+                .field("pins", &self.pins.len())
                 .finish()
         }
     }
@@ -363,6 +404,7 @@ mod linux {
                     port,
                     trust_dir: trust_dir.to_owned(),
                     relay,
+                    pins: PinKeeper::new(),
                 },
             }),
             None,
@@ -394,7 +436,9 @@ mod linux {
                 .envs(env)
                 .build()
                 .map_err(refused)?;
-            Ok(sandbox.command(program, args))
+            Ok(sandbox
+                .command(program, args)
+                .into_command_kept_by(&self.pins))
         }
     }
 
@@ -536,6 +580,36 @@ mod tests {
         assert_eq!(NetworkRule::Netns.as_str(), "netns");
     }
 
+    /// Only `seccomp_missing` refuses a run that asked for the rule, with the cause,
+    /// the detail, and the fix. Each other reason starts the run without the rule. A
+    /// run that does not ask for the rule has no reason, so nothing refuses it.
+    #[test]
+    fn only_missing_seccomp_filters_refuse_a_run_that_needs_the_rule() {
+        let why = |reason| NoRule {
+            reason,
+            detail: "bwrap: prctl(PR_SET_SECCOMP): Invalid argument".to_owned(),
+            fix: "Use a Linux kernel with seccomp filters.",
+        };
+        assert_eq!(
+            why("seccomp_missing").refusal().as_deref(),
+            Some(concat!(
+                "The sandbox of the run cannot start: seccomp filters do not work here ",
+                "(bwrap: prctl(PR_SET_SECCOMP): Invalid argument). ",
+                "Use a Linux kernel with seccomp filters. The command did not run."
+            ))
+        );
+        for reason in [
+            "bwrap_missing",
+            "bwrap_too_old",
+            "userns_blocked",
+            "sandbox_program_missing",
+        ] {
+            assert_eq!(why(reason).refusal(), None, "{reason}");
+        }
+        let open = network_for(PEM, URL, 4100, false).expect("network");
+        assert_eq!(open.no_rule.as_ref().and_then(NoRule::refusal), None);
+    }
+
     #[cfg(target_os = "linux")]
     mod on_linux {
         use super::super::linux::{plan, programs_to_show};
@@ -589,6 +663,62 @@ mod tests {
                 plan(&missing, Ok(dir.path().join("x")), 4100, dir.path()).expect("plan");
             assert!(linux.is_none());
             assert_eq!(no_rule.expect("why").reason, "bwrap_missing");
+        }
+
+        /// Without seccomp filters the rule is `none` with `seccomp_missing`, as the
+        /// probe says, and a run that asked for the rule does not start: the answer
+        /// names the cause and the fix of the probe.
+        #[test]
+        fn missing_seccomp_filters_refuse_a_run_that_needs_the_rule() {
+            let dir = TestDir::new("x2-seccomp");
+            let init = dir.file("apassy-sandbox", "");
+            let missing = Availability::SeccompMissing {
+                program: PathBuf::from("/usr/bin/bwrap"),
+                version: MIN_VERSION,
+                detail: "bwrap: prctl(PR_SET_SECCOMP): Invalid argument".to_owned(),
+            };
+            let (linux, no_rule) = plan(&missing, Ok(init), 4100, dir.path()).expect("plan");
+            assert!(linux.is_none());
+            let network = with(NetworkRule::None, None, no_rule);
+            let report = network.report();
+            assert_eq!(report["rule"], "none");
+            assert_eq!(report["reason"], "seccomp_missing");
+            let refusal = network
+                .no_rule
+                .as_ref()
+                .and_then(NoRule::refusal)
+                .expect("refused");
+            assert!(
+                refusal.contains("(bwrap: prctl(PR_SET_SECCOMP): Invalid argument)"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains(missing.report().fix.expect("fix")),
+                "{refusal}"
+            );
+            let marker = dir.path().join("started");
+            let command = [
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "touch \"$1\"".to_owned(),
+                "sh".to_owned(),
+                marker.display().to_string(),
+            ];
+            let err = crate::broker::exec::run_with(
+                &command,
+                dir.path(),
+                None,
+                &[],
+                &[],
+                crate::broker::exec::Network::from(&network),
+                std::time::Duration::from_secs(5),
+            )
+            .expect_err("refused");
+            assert_eq!(
+                crate::broker::exec::sandbox_refusal(&err).as_deref(),
+                Some(refusal.as_str())
+            );
+            assert!(!marker.exists(), "the command never starts");
         }
 
         #[test]
@@ -681,6 +811,40 @@ mod tests {
             );
             let shown = format!("{linux:?}");
             assert!(shown.contains("4100"), "{shown}");
+        }
+
+        /// SECURITY (bind sources, TOCTOU): the caller gets a plain `Command` and the
+        /// `Sandbox` of the run is gone when it returns, yet bubblewrap mounts the
+        /// checked objects only after it starts. The run (`LinuxNet`) keeps the pins
+        /// of each command until it is dropped; a command that drops them before the
+        /// spawn fails here.
+        #[test]
+        fn the_run_keeps_the_pins_of_its_command_until_it_ends() {
+            use crate::isolation::linux::test_dir::held;
+            let dir = TestDir::outside_tmp("x2-pins");
+            let init = dir.file("bin/apassy-sandbox", "");
+            let trust = dir.mkdir("trust");
+            let project = dir.mkdir("project");
+            let ready = Availability::Ready {
+                program: PathBuf::from("/usr/bin/bwrap"),
+                version: MIN_VERSION,
+            };
+            let (linux, _) = plan(&ready, Ok(init.clone()), 4101, &trust).expect("plan");
+            let linux = linux.expect("sandbox");
+            assert!(!held(&project) && !held(&trust) && !held(&init));
+            let command = linux
+                .command("true", &[], &project, "/usr/bin:/bin", Vec::new())
+                .expect("command");
+            for path in [&project, &trust, &init] {
+                assert!(held(path), "{} is not pinned at the spawn", path.display());
+            }
+            drop(command);
+            assert!(held(&project), "the pins last until the run ends");
+            assert_eq!(linux.inner.pins.len(), 1);
+            drop(linux);
+            for path in [&project, &trust, &init] {
+                assert!(!held(path), "{} is still pinned", path.display());
+            }
         }
 
         #[test]

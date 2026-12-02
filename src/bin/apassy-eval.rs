@@ -292,6 +292,7 @@ fn main() {
         model_gate: None,
         // No host hook in the evaluation: each case gives its user request directly.
         prompts: Arc::new(PromptStore::new(Vec::new())),
+        program_dir: std::path::PathBuf::new(),
     };
 
     let mut runs: Vec<RunResult> = Vec::new();

@@ -150,6 +150,10 @@ pub(super) fn draw(app: &mut DesktopApp, ctx: &egui::Context) {
     let message = dialog.message.clone();
     let from_cli = dialog.origin.is_some();
     let from_browser = dialog.browser.is_some();
+    let remote_control = dialog
+        .browser
+        .as_ref()
+        .and_then(crate::desktop::browser::BrowserTicket::remote_control_note);
     let note = app.owner.touch_id_note();
     let has_helper = app.owner.helper.is_some();
     let mut touch_id = false;
@@ -194,6 +198,10 @@ pub(super) fn draw(app: &mut DesktopApp, ctx: &egui::Context) {
                 crate::desktop::browser::BROWSER_ORIGIN_NOTE,
                 Tone::Warning,
             );
+        }
+        if let Some(note) = remote_control {
+            ui.add_space(4.0);
+            kit::tone_note(ui, note, Tone::Warning);
         }
         if let Some(choice) = &choice {
             ui.add_space(4.0);

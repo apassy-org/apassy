@@ -671,6 +671,7 @@ mod tests {
             bouncer: None,
             model_gate: None,
             prompts: Arc::new(super::super::prompts::PromptStore::new(vec![])),
+            program_dir: std::path::PathBuf::new(),
         };
         let operations = Operations::new().unwrap();
         let request = WireRequest {
@@ -762,6 +763,7 @@ mod tests {
             bouncer: None,
             model_gate: None,
             prompts: Arc::new(super::super::prompts::PromptStore::new(vec![])),
+            program_dir: std::path::PathBuf::new(),
         };
         let operations = Operations::new().unwrap();
         let request = WireRequest {
@@ -941,6 +943,7 @@ mod tests {
             bouncer: None,
             model_gate: None,
             prompts: Arc::new(super::super::prompts::PromptStore::new(vec![])),
+            program_dir: std::path::PathBuf::new(),
         };
         let operations = Operations::new().unwrap();
         let request = WireRequest {

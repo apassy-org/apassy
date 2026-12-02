@@ -627,6 +627,9 @@ pub enum OwnerRequest {
     /// Approve one run and add one approval to its pattern (ADR 0010). Only the command
     /// line asks for it.
     ApproveAndRemember(PendingRun),
+    /// "Allow This Program": approve one capture and keep its program by its content for
+    /// the agent in the project (owner decision D2).
+    ApproveProgram(PendingRun),
     /// Allow one run and authorize later matching model evaluation, with explicit
     /// classification. This is never a standing execution allowance.
     ApproveAndEvaluate {
@@ -1455,6 +1458,7 @@ impl OwnerRequest {
             },
             Self::ApproveRun(run) => OwnerAction::ApproveRun(run.clone()),
             Self::ApproveAndRemember(run) => OwnerAction::ApproveAndRemember(run.clone()),
+            Self::ApproveProgram(run) => OwnerAction::ApproveProgram(run.clone()),
             Self::ApproveAndEvaluate {
                 run,
                 offer,
@@ -1988,6 +1992,11 @@ impl OwnerRequest {
                 run.agent,
                 run.command.join(" "),
                 question_items(run)
+            ),
+            Self::ApproveProgram(run) => format!(
+                "Allow this capture of agent \"{}\": {}. The agent can run this command shape with this program again without asking until the program changes.",
+                run.agent,
+                run.command.join(" ")
             ),
             Self::ApproveAndRemember(run) => format!(
                 "Approve one run of agent \"{}\" and remember its pattern{}: {}. This adds one command-line teaching approval. Repeated approvals can activate this pattern in the bouncer gate; this is separate from a project allowance or evaluation permission. Hard checks still apply.",
@@ -3261,6 +3270,11 @@ impl DesktopApp {
             return;
         }
         let action = dialog.request.action();
+        // Shown in the Touch ID prompt only; the proof is of the action.
+        let note = dialog
+            .browser
+            .as_ref()
+            .and_then(crate::desktop::browser::BrowserTicket::remote_control_note);
         let method = check.method();
         // Stop a previous helper before a retry starts another prompt.
         dialog.running = None;
@@ -3276,7 +3290,7 @@ impl DesktopApp {
                 if deferred {
                     gate.authorize_deferred(action, check, &cancel)
                 } else {
-                    gate.authorize_cancellable(action, check, &cancel)
+                    gate.authorize_cancellable_noted(action, check, &cancel, note)
                 }
             }),
             cancel_on_drop,
@@ -3496,6 +3510,20 @@ impl DesktopApp {
                 Ok(_) => self.set_ok(format!("{name} is {}.", environment.as_str())),
                 Err(err) => self.set_err(err.message),
             },
+            OwnerRequest::ApproveProgram(run) => {
+                // The same queue path as "Allow Once". The broker keeps the program.
+                let result = match self.approvals() {
+                    Some(approvals) => approvals.approve(proof).map_err(|r| r.message()),
+                    None => Err("The broker is not running. Nothing was approved."),
+                };
+                match result {
+                    Ok(()) => self.set_ok(format!(
+                        "Allowed. {} runs this program here again without asking until it changes.",
+                        run.agent
+                    )),
+                    Err(message) => self.set_err(message),
+                }
+            }
             OwnerRequest::ApproveAndRemember(run) => {
                 // The same queue path as "Approve once". The proof names this action.
                 let result = match self.approvals() {

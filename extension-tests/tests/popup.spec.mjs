@@ -28,6 +28,18 @@ test("the popup lists the logins and fills one with the keyboard", async ({ h })
   expect(await popup.content()).not.toContain(PASSWORD);
 });
 
+test("the popup says why a browser with remote control asks each time", async ({ h }) => {
+  await h.openGranted("/login");
+  h.setScenario({ vault: "unlocked", logins: LOGINS, remoteControl: true, fill: { delayMs: 3000 } });
+  const popup = await h.openPopupPage();
+  await expect(popup.locator("button.login")).toHaveCount(2);
+  // The popup asks bypass_status when it opens; the app's answer has asks_each_time.
+  await expect.poll(() => h.answers("bypass_status").some((answer) => answer.ok)).toBe(true);
+  await popup.locator("button.login").nth(0).click();
+  await expect(popup.locator("#note")).toHaveText("This browser allows remote control, so Apassy asks each time.");
+  await expect(popup.locator("#note")).toHaveText("Username and password filled. Submit the form on the page.");
+});
+
 test("a legacy app fills from the popup without the unsupported gesture flag", async ({ h }) => {
   const page = await h.openGranted("/login");
   h.setScenario({ legacy: true, vault: "unlocked", logins: LOGINS });

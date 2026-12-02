@@ -2,13 +2,15 @@
 //! Apassy quits.
 //!
 //! The app starts `/bin/sh -c <script> apassy-update PID STAGED INSTALLED TEAM LOG
-//! RELAUNCH`. The paths are arguments only; the script text never contains them.
+//! RELAUNCH VERSION`. The paths are arguments only; the script text never contains
+//! them. [`spawn`] refuses a job whose VERSION is not higher than the running version.
 //! The script:
 //!
 //! 1. checks its arguments,
 //! 2. waits for PID to exit (at most 2 minutes),
 //! 3. checks the staged app with `codesign --verify --deep --strict -R` against the
-//!    Developer ID requirement with TEAM,
+//!    Developer ID requirement with TEAM, and that the version in its `Info.plist` is
+//!    VERSION,
 //! 4. moves the installed bundle aside, moves the staged bundle into place (`ditto`
 //!    when they are on different volumes), checks it again, and removes the old
 //!    bundle. A failure puts the old bundle back.
@@ -20,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::system::{is_team_id, requirement_prefix};
+use super::version::Version;
 
 /// The tools of the real installer. `verify` uses `$TEAM` of the body.
 const REAL_TOOLS: &str = concat!(
@@ -27,16 +30,17 @@ const REAL_TOOLS: &str = concat!(
     requirement_prefix!(),
     "'\n",
     r#"verify() { /usr/bin/codesign --verify --deep --strict -R "=${REQ_PREFIX}\"${TEAM}\"" "$1"; }
+bundle_version() { /usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$1/Contents/Info.plist"; }
 copy_tree() { /usr/bin/ditto "$1" "$2"; }
 launch() { /usr/bin/open "$1"; }
 "#
 );
 
 /// The steps of the installer. [`REAL_TOOLS`] or a test double defines `verify`,
-/// `copy_tree`, and `launch` before it.
+/// `bundle_version`, `copy_tree`, and `launch` before it.
 const BODY: &str = r#"set -u
 umask 077
-PID="${1:-}"; STAGED="${2:-}"; INSTALLED="${3:-}"; TEAM="${4:-}"; LOG="${5:-}"; RELAUNCH="${6:-}"
+PID="${1:-}"; STAGED="${2:-}"; INSTALLED="${3:-}"; TEAM="${4:-}"; LOG="${5:-}"; RELAUNCH="${6:-}"; VERSION="${7:-}"
 case "$LOG" in /*) ;; *) exit 2 ;; esac
 say() { printf '%s\n' "$*" >>"$LOG"; }
 finish() { say "result: $1"; exit "$2"; }
@@ -46,6 +50,7 @@ case "$TEAM" in *[!A-Z0-9]*) finish "failed: the team ID is not valid" 2 ;; esac
 case "$STAGED" in /*.app) ;; *) finish "failed: the path of the new version is not valid" 2 ;; esac
 case "$INSTALLED" in /*.app) ;; *) finish "failed: the path of the installed app is not valid" 2 ;; esac
 case "$RELAUNCH" in 0|1) ;; *) finish "failed: the relaunch flag is not valid" 2 ;; esac
+case "$VERSION" in ''|*[!0-9A-Za-z.+-]*) finish "failed: the version is not valid" 2 ;; esac
 say "Installing $STAGED to $INSTALLED after process $PID quits."
 n=0
 while kill -0 "$PID" 2>/dev/null; do
@@ -55,6 +60,7 @@ while kill -0 "$PID" 2>/dev/null; do
 done
 [ -d "$STAGED" ] && [ ! -L "$STAGED" ] || finish "failed: the new version is missing" 1
 verify "$STAGED" >>"$LOG" 2>&1 || finish "failed: the new version did not pass the signature check" 1
+[ "$(bundle_version "$STAGED" 2>>"$LOG")" = "$VERSION" ] || finish "failed: the new version is not the checked version" 1
 PARENT="$(dirname "$INSTALLED")"
 [ -d "$PARENT" ] || finish "failed: the folder of the app is missing" 1
 OLD="$PARENT/.Apassy-previous-$$.app"
@@ -97,6 +103,11 @@ pub(crate) struct Job {
     pub(crate) staged: PathBuf,
     pub(crate) installed: PathBuf,
     pub(crate) team: String,
+    /// The version of the staged app, as its install job checked it.
+    pub(crate) version: String,
+    /// The version of the running app. [`Job::check`] refuses a `version` that is
+    /// not higher.
+    pub(crate) running_version: String,
     pub(crate) log: PathBuf,
     /// Open the new app after the install ("Restart now"). An install at quit does
     /// not open it.
@@ -104,7 +115,8 @@ pub(crate) struct Job {
 }
 
 impl Job {
-    /// Check the job before the start. The script checks the same again.
+    /// Check the job before the start. The script checks the same again, except the
+    /// order of the versions: it checks that the staged app has `version`.
     fn check(&self) -> Result<(), String> {
         let is_app =
             |path: &Path| path.is_absolute() && path.extension().is_some_and(|ext| ext == "app");
@@ -113,6 +125,18 @@ impl Job {
         }
         if !is_app(&self.staged) || !is_app(&self.installed) || !self.log.is_absolute() {
             return Err("The paths of the update are not valid.".to_owned());
+        }
+        let (Ok(offered), Ok(running)) = (
+            Version::parse(&self.version),
+            Version::parse(&self.running_version),
+        ) else {
+            return Err("The version of the update is not valid.".to_owned());
+        };
+        if offered <= running {
+            return Err(format!(
+                "Apassy {} is not newer than this copy ({}). Apassy does not install it.",
+                self.version, self.running_version
+            ));
         }
         Ok(())
     }
@@ -129,6 +153,7 @@ impl Job {
             .arg(&self.team)
             .arg(&self.log)
             .arg(if self.relaunch { "1" } else { "0" })
+            .arg(&self.version)
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .current_dir("/")
@@ -184,6 +209,7 @@ mod tests {
     /// Test doubles of the tools. `verify` accepts a bundle with the file
     /// `Contents/VALID`. The real script is never changed.
     const TEST_TOOLS: &str = r#"verify() { [ -f "$1/Contents/VALID" ]; }
+bundle_version() { cat "$1/Contents/version"; }
 copy_tree() { cp -R "$1" "$2"; }
 launch() { : >"$1.launched"; }
 "#;
@@ -252,6 +278,8 @@ launch() { : >"$1.launched"; }
             staged: setup.staged.clone(),
             installed: setup.installed.clone(),
             team: "ABCDE12345".to_owned(),
+            version: "0.3.1".to_owned(),
+            running_version: "0.3.0".to_owned(),
             log: setup.log.clone(),
             relaunch,
         }
@@ -328,6 +356,31 @@ launch() { : >"$1.launched"; }
             ))
         );
         assert!(!PathBuf::from(format!("{}.launched", setup.installed.display())).exists());
+    }
+
+    /// The script installs only a staged app of the version that its job checked,
+    /// also when it runs without [`spawn`]: an older or another build left in the
+    /// update folder stays there.
+    #[test]
+    fn a_staged_app_of_another_version_is_not_installed() {
+        for (on_disk, expected) in [("0.2.9", "0.3.1"), ("0.3.0", "0.3.1"), ("0.3.1", "0.3.2")] {
+            let setup = setup(true);
+            fs::write(setup.staged.join("Contents").join("version"), on_disk).expect("version");
+            let job = Job {
+                version: expected.to_owned(),
+                ..job(&setup, ended_pid(), true)
+            };
+            let status = run_with(&job, None);
+            assert!(!status.success(), "{on_disk}");
+            assert_eq!(version_of(&setup.installed).as_deref(), Some("0.3.0"));
+            assert!(setup.staged.exists(), "{on_disk}");
+            assert_eq!(
+                read_result(&setup.log),
+                Some(Err("the new version is not the checked version".to_owned())),
+                "{on_disk}"
+            );
+            assert!(!PathBuf::from(format!("{}.launched", setup.installed.display())).exists());
+        }
     }
 
     #[test]
@@ -428,6 +481,29 @@ launch() { : >"$1.launched"; }
             assert_eq!(version_of(&setup.installed).as_deref(), Some("0.3.0"));
             assert!(setup.staged.exists());
         }
+        // A version with shell syntax, or none, stops the script too.
+        for version in ["", "0.3.1;id", "0.3.1 x", "$(id)"] {
+            let _ = fs::remove_file(&setup.log);
+            let mut args = vec![
+                pid.clone(),
+                staged.clone(),
+                installed.clone(),
+                "ABCDE12345".into(),
+                log.clone(),
+                "1".into(),
+            ];
+            if !version.is_empty() {
+                args.push(version.into());
+            }
+            let status = run_with(&job(&setup, 0, false), Some(args));
+            assert_eq!(status.code(), Some(2), "{version}");
+            assert_eq!(
+                read_result(&setup.log),
+                Some(Err("the version is not valid".to_owned())),
+                "{version}"
+            );
+            assert_eq!(version_of(&setup.installed).as_deref(), Some("0.3.0"));
+        }
         // A relative log path: the script stops without writing anywhere.
         let status = run_with(
             &job(&setup, 0, false),
@@ -489,6 +565,27 @@ launch() { : >"$1.launched"; }
                 log: "install.log".into(),
                 ..valid.clone()
             },
+            // Only a higher version than the running one installs.
+            Job {
+                version: "0.3.0".into(),
+                ..valid.clone()
+            },
+            Job {
+                version: "0.2.9".into(),
+                ..valid.clone()
+            },
+            Job {
+                version: "0.3.0-rc.1".into(),
+                ..valid.clone()
+            },
+            Job {
+                version: "0.3.1;id".into(),
+                ..valid.clone()
+            },
+            Job {
+                running_version: "dev".into(),
+                ..valid.clone()
+            },
         ] {
             assert!(bad.check().is_err(), "{bad:?}");
             assert!(spawn(&bad).is_err());
@@ -505,6 +602,7 @@ launch() { : >"$1.launched"; }
         );
         assert!(script.contains(r#"-R "=${REQ_PREFIX}\"${TEAM}\"""#));
         assert!(script.contains("/usr/bin/ditto"));
+        assert!(script.contains("/usr/bin/plutil -extract CFBundleShortVersionString raw"));
         assert!(script.contains("/usr/bin/open"));
         assert!(script.ends_with(BODY));
         // The script parses.

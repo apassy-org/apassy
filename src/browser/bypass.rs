@@ -45,6 +45,22 @@ pub fn owner_operation(command: &super::wire::Command) -> bool {
     )
 }
 
+/// Password commands: they return a password (`fill`, `create`) or write one into the
+/// vault (`save`, `update`). They are never [`owner_operation`]s, so a memory-only
+/// bypass grant never covers them. A verified unsafe instance (another program can
+/// drive the browser) gets them only after a fresh owner check of that exact request:
+/// the app ignores the browser's `trusted_gesture` and never reuses the owner window
+/// for them (`src/desktop/browser.rs`).
+pub fn password_operation(command: &super::wire::Command) -> bool {
+    matches!(
+        command,
+        super::wire::Command::Fill { .. }
+            | super::wire::Command::Save { .. }
+            | super::wire::Command::Create { .. }
+            | super::wire::Command::Update { .. }
+    )
+}
+
 /// Agent fills have no path to memory-only owner grants.
 pub fn authorize_agent_fill(identity: &InstanceIdentity) -> bool {
     super::trust::trusted_for_agent_fill(identity)
@@ -221,5 +237,66 @@ mod tests {
         ));
         grant = None;
         assert!(!consume(&mut grant, &id, now, &command, Some(&binding)));
+    }
+
+    /// No grant, of either scope, authorizes a password command: they are a separate
+    /// set, and an unsafe instance needs a fresh owner check for each of them.
+    #[test]
+    fn password_commands_are_never_covered_by_a_grant() {
+        use super::super::wire::Command;
+        use crate::owner::wire::SecretText;
+        let now = Instant::now();
+        let id = identity("9223");
+        let binding = RequestBinding {
+            nonce: "3b241101-e2bb-4255-8caf-4136c566a962".into(),
+            connection: "123-456".into(),
+        };
+        let url = || "https://example.com".to_owned();
+        let passwords = [
+            Command::Fill {
+                url: url(),
+                item: 1,
+            },
+            Command::Save {
+                url: url(),
+                title: "Synthetic".into(),
+                username: "synthetic".into(),
+                password: SecretText::new("synthetic-canary".into()),
+            },
+            Command::Create {
+                url: url(),
+                title: "Synthetic".into(),
+                username: "synthetic".into(),
+                length: 20,
+                symbols: true,
+            },
+            Command::Update {
+                url: url(),
+                item: 1,
+                username: "synthetic".into(),
+                password: SecretText::new("synthetic-canary".into()),
+            },
+        ];
+        for command in &passwords {
+            assert!(password_operation(command), "{command:?}");
+            assert!(!owner_operation(command), "{command:?}");
+            for scope in [BypassScope::Once, BypassScope::FiveMinutes] {
+                let mut grant = Some(OwnerPasskeyCodeBypass::approved(id.clone(), scope, now));
+                grant.as_mut().unwrap().binding = Some(binding.clone());
+                assert!(!consume(&mut grant, &id, now, command, Some(&binding)));
+                assert!(grant.is_some(), "a refused command does not use the grant");
+            }
+        }
+        for other in [
+            Command::Status,
+            Command::Logins { url: url() },
+            Command::FillCode {
+                url: url(),
+                item: 1,
+                field: None,
+            },
+        ] {
+            assert!(!password_operation(&other), "{other:?}");
+        }
     }
 }

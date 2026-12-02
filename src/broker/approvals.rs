@@ -207,6 +207,18 @@ pub enum AnswerKind {
     /// "Development" or "Production": the owner corrects the environment of an item whose
     /// production value is only a default (`QuestionItem::unconfirmed`).
     CorrectEnvironment,
+    /// "Allow This Program": a capture of a known token command of a program of the user
+    /// runs once, and its program is kept by its content for the agent in the project
+    /// (owner decision D2). Only on this Mac: a card never names it
+    /// ([`AnswerKind::remote`]).
+    AllowProgram,
+}
+
+impl AnswerKind {
+    /// The answer can be on a card for an iPhone, a Watch, or another Mac.
+    pub fn remote(self) -> bool {
+        self != Self::AllowProgram
+    }
 }
 
 /// What "Allow ACTION in PROJECT" or "Allow production for PROJECT: ACTION" remembers
@@ -503,13 +515,16 @@ enum Answer {
     ApproveInProject,
     /// Approve the run and allow production (ADR 0025 §3b).
     AllowProduction,
+    /// Approve the capture and keep its program ("Allow This Program").
+    ApproveProgram,
     Deny,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalOutcome {
     Approved,
-    /// The owner approved with "Approve and remember".
+    /// The owner approved with "Approve and remember", or a capture with "Allow This
+    /// Program".
     ApprovedAndRemembered,
     /// The owner approved a first use with "Allow in this folder" (ADR 0024).
     ApprovedAndGranted,
@@ -889,6 +904,7 @@ impl ApprovalQueue {
             OwnerAction::ApproveAndGrant { .. } => Answer::ApproveAndGrant,
             OwnerAction::ApproveInProject { .. } => Answer::ApproveInProject,
             OwnerAction::AllowProduction { .. } => Answer::AllowProduction,
+            OwnerAction::ApproveProgram(_) => Answer::ApproveProgram,
             _ => Answer::Approve,
         };
         let method = proof.method();
@@ -910,6 +926,15 @@ impl ApprovalQueue {
             None => Err(ApprovalRefusal::NotWaiting),
             Some(waiting) if waiting != confirmed => Err(ApprovalRefusal::Changed),
             Some(waiting) if answer == Answer::ApproveAndRemember && waiting.remember.is_none() => {
+                Err(ApprovalRefusal::NothingToRemember)
+            }
+            Some(waiting)
+                if answer == Answer::ApproveProgram
+                    && !waiting
+                        .question
+                        .valid_answers
+                        .contains(&AnswerKind::AllowProgram) =>
+            {
                 Err(ApprovalRefusal::NothingToRemember)
             }
             Some(waiting) => {
@@ -1326,7 +1351,9 @@ impl ApprovalQueue {
             Answer::Approve | Answer::ApproveInProject | Answer::AllowProduction => {
                 ApprovalOutcome::Approved
             }
-            Answer::ApproveAndRemember => ApprovalOutcome::ApprovedAndRemembered,
+            Answer::ApproveAndRemember | Answer::ApproveProgram => {
+                ApprovalOutcome::ApprovedAndRemembered
+            }
             Answer::ApproveAndGrant => ApprovalOutcome::ApprovedAndGranted,
             Answer::Deny => ApprovalOutcome::Denied,
         }

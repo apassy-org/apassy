@@ -174,7 +174,7 @@ The device that makes a link keeps it in the vault table `public_link` ([vault-v
 A relay that serves links MUST hold these, on its own listener and at its edge:
 
 - It refuses every request that carries the header `Service-Worker: script`, on every path, with `400 invalid_request`. A browser sends that header only to fetch the script of a service worker; so no service worker is registered at the origin, and none can answer for `/s` or `/share.js`.
-- Every answer of the agent proxy `/p/` (relay SPEC section 12) has no `Service-Worker-Allowed` header (the relay removes one that the upstream sent) and carries `Content-Security-Policy: sandbox` in addition to any policy of the upstream. So a page that the proxy relays runs in an opaque origin, never with the rights of the link's origin.
+- Every answer of the agent proxy `/p/` (relay SPEC section 12) has no `Service-Worker-Allowed` header. It also has no `Set-Cookie` or `Set-Cookie2` header (the relay removes those that the upstream sent, and never forwards a `Cookie` or `Cookie2` of the request), and carries `Content-Security-Policy: sandbox` in addition to any policy of the upstream. So a page that the proxy relays runs in an opaque origin, never with the rights of the link's origin.
 - It serves no other HTML or script at that origin with the origin's rights. The routes of relay-sync-v1 and connect-account-v1 answer JSON or bytes.
 - It writes every text of the snapshot as text, never as markup. It keeps nothing: no storage, no cookie. It never asks for a password, a passphrase, or an account.
 

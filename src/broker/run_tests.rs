@@ -47,6 +47,7 @@ fn an_early_refusal_links_known_item_uses_to_its_decision_and_project() {
         bouncer: None,
         model_gate: None,
         prompts: Arc::new(super::super::prompts::PromptStore::new(vec![])),
+        program_dir: std::path::PathBuf::new(),
     };
     let response = evaluate(&ctx, token.expose(), &request);
     assert!(!response.ok);

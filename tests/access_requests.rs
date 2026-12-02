@@ -145,6 +145,7 @@ fn fixture() -> Fixture {
         bouncer: None,
         model_gate: None,
         prompts: Arc::new(PromptStore::new(vec![])),
+        program_dir: std::path::PathBuf::new(),
     };
     let mut f = Fixture {
         dir,
@@ -345,6 +346,7 @@ fn an_access_card_names_every_variable_that_the_run_gets() {
         bouncer: None,
         model_gate: None,
         prompts: Arc::new(PromptStore::new(vec![])),
+        program_dir: std::path::PathBuf::new(),
     };
     let ask = |token: &str, item: u64| {
         let response = handle(

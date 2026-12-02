@@ -45,15 +45,63 @@ the denied data directory. A later rule in the profile re-opens only the socket
 node. So `apassy-mcp` still reaches the broker.
 
 `apassy-sandbox` removes `APASSY_SESSION`, the command-line session of the owner,
-from the environment of the host.
+from the environment of the host. Since the hardening of 2026-12-01 it also removes
+the variables of local execution brokers (`BROKER_ENV`: `DOCKER_HOST`,
+`DOCKER_CONTEXT`, `CONTAINER_HOST`, `CONTAINER_CONNECTION`, `TMUX`, `TMUX_PANE`,
+`STY`, `ZELLIJ`, `ZELLIJ_SESSION_NAME`, `KITTY_LISTEN_ON`, `WEZTERM_UNIX_SOCKET`,
+`NVIM`, `NVIM_LISTEN_ADDRESS`, `VSCODE_IPC_HOOK`, `VSCODE_IPC_HOOK_CLI`,
+`EMACS_SOCKET_NAME`, `DISPLAY`) and, unless `--allow-ssh-agent` is given,
+`SSH_AUTH_SOCK` and `SSH_AGENT_PID`. `--print` shows each removed name as `env -u NAME`.
+
+**No local execution broker** (hardening of 2026-12-01). A local service that runs a
+command, mounts a folder, or opens a shell for any caller that reaches it is a way
+out of the profile: what it starts is not confined. The lists below are the KNOWN
+brokers that the profile names; they are not a complete list of such services
+(section 4). Seatbelt matches the resolved path of a file or a socket, so each rule
+names the real folder or socket, not a symlink to it. The profile denies, before the
+broker-socket re-allow (so the Apassy broker socket stays reachable):
+
+- TCP to the ports of Remote Login (22), the Docker Engine API (2375, 2376), Screen
+  Sharing (5900), Remote Management (3283), and File Sharing (445, 548): IPv4 to
+  `localhost:P`, which matched 127.0.0.1, 0.0.0.0, and every address of this Mac in
+  the measurement of 2026-12-01, and IPv6 to these ports on every host, because
+  `localhost` in IPv6 did not match an IPv4-mapped address. Other ports, also on
+  127.0.0.1, and IPv4 to remote hosts (`git` over SSH) stay open.
+- A connection to a socket in, and a read or write under, the folders of the VM and
+  container engines, which hold their sockets or the SSH keys of a VM that mounts
+  the home folder (a CLI that reaches its VM over SSH to a local port needs only
+  the key):
+  - Docker Desktop: `~/Library/Containers/com.docker.docker`, `~/.docker/run`;
+  - OrbStack, Colima, Lima: `~/.orbstack`, `~/.colima`, `~/.lima`;
+  - Rancher Desktop: its Lima folder
+    `~/Library/Application Support/rancher-desktop/lima` (VM sockets and the VM key
+    `_config/user`; `~/.rd/docker.sock` is a symlink into it), and `~/.rd`;
+  - Podman machine: `~/.local/share/containers/podman/machine` (the VM key and
+    disks) and `~/.config/containers` (the connections with the key path and port,
+    and registry logins).
+- A connection to, and a write to (a rename, a hard link, a delete), the sockets of
+  other brokers matched by name: `docker.sock`, `docker.raw.sock`, `podman*.sock`,
+  `containerd.sock`, `buildkitd.sock`, Multipass (`/var/run/multipass_socket`), tmux
+  (`tmux-UID/`), GNU screen, Zellij, WezTerm, iTerm2 (its Application Support
+  folder), Emacs and Neovim server sockets, VS Code and its forks (Cursor and
+  others: the `code` CLI socket `vscode-ipc-*.sock`, and the main socket of the
+  editor in its user data folder, `<version>-main.sock`, for example
+  `~/Library/Application Support/Code/1.96-main.sock`), and XQuartz displays.
+- Unless `APASSY_ALLOW_SSH_AGENT` is set (`--allow-ssh-agent`): a connection to, and
+  a write to, the known SSH agent sockets: the launchd agent
+  (`com.apple.launchd.*`), `ssh-agent` (`ssh-*` in `/private/tmp` and the per-user
+  temporary folder), gpg-agent (`S.gpg-agent.ssh`), 1Password
+  (`2BUA8C4S2C.com.1password/t/agent.sock`, and a rename of its folders), and
+  Secretive. A key file that the process can read still works without an agent.
 
 The profile also denies each measured route to start a program OUTSIDE the
 sandbox as the same user, because such a program is not confined and can read
-the vault: LaunchServices (`open`/`lsopen`), Apple Events, the Shortcuts and
-Automator services, a write to an autostart location (LaunchAgents,
-LaunchDaemons, login items, application scripts, and shell startup files), and
-a write to a `NativeMessagingHosts` folder of a browser, and a change of the
-settings of a browser profile. Section 7 has the routes and the measurements.
+the vault: LaunchServices (`open`/`lsopen`), Apple Events, terminal input
+(`TIOCSTI`), the Shortcuts and Automator services, a write to an autostart
+location (LaunchAgents, LaunchDaemons, login items, application scripts, and
+shell startup files), and a write to a `NativeMessagingHosts` folder of a
+browser, and a change of the settings of a browser profile. Section 7 has the
+routes and the measurements; section 4 has terminal input.
 
 The profile starts from `(allow default)`. So normal development stays usable:
 git, cargo, npm, the network, and the host's own configuration and credentials.
@@ -107,6 +155,7 @@ paths.
 | `APASSY_APP` | the installed app bundle. Optional. Default: `/Applications/Apassy.app` |
 | `APASSY_APP_BUILD` | a second app bundle, for example `<repository>/target/Apassy.app`. Optional. |
 | `APASSY_CLOUD_DIR` | the Apassy folder in iCloud Drive (subtree deny). Optional. The launcher passes it by default. |
+| `APASSY_ALLOW_SSH_AGENT` | any value keeps the SSH agent sockets reachable (`--allow-ssh-agent`). Optional; absent by default. |
 | `APASSY_SYNC_FILE_1` to `APASSY_SYNC_FILE_16` | the synced vault files from the vault list outside the data directory and the iCloud Apassy folder: the file, `<file>.push.nosync`, and the SQLite companions. Optional. |
 
 ### Directory-rename defense
@@ -141,6 +190,7 @@ apassy-sandbox [OPTIONS] -- <host> [host args...]
 | `--app-build DIR` | `<target>/Apassy.app` when the launcher is `<target>/<profile>/apassy-sandbox` and the directory is named `target`, else none |
 | `--cloud-dir DIR` | `$HOME/Library/Mobile Documents/com~apple~CloudDocs/Apassy`. The folder may not exist yet; the profile denies it anyway. |
 | `--profile FILE` | `$APASSY_SANDBOX_PROFILE`, else a file near the program |
+| `--allow-ssh-agent` | off: `SSH_AUTH_SOCK` and `SSH_AGENT_PID` are removed and the SSH agent sockets are denied. With it, both stay and the profile gets `APASSY_ALLOW_SSH_AGENT=1`. |
 | `--print` | print the resolved command; do not run it |
 
 The launcher resolves symlinks in each path, because Seatbelt matches the
@@ -305,6 +355,36 @@ boundary holds even when the host approves every command.
 - "Remove from list" keeps the file. A removed vault outside the data
   directory, or a vault that a damaged list lost, is not denied to hosts that
   start later.
+- The execution-broker rules match only known ports, socket names, and engine
+  folders (section 1 lists them; it is not a complete list). A broker on another
+  port, a socket with a name that no rule names (made outside the profile), the key
+  folder of an engine that the list does not name, IPv4 to a broker port of another
+  host that leads back to this Mac (a tunnel), and a readable SSH key file are not
+  denied. With `--allow-ssh-agent` the agent can sign for every host that trusts
+  its keys.
+- Browser remote debugging (M5). A browser that the owner started with a remote
+  debugging port (Chrome DevTools Protocol on 127.0.0.1, for example a browser with
+  CDP on port 9223) is reachable from the profile like any other local port. A
+  process that reaches that port drives the browser, which runs outside the
+  profile: it can open pages, read them, and use the sessions of that browser
+  profile, `file://` pages included, so it can read files that the profile denies.
+  The profile does not deny these ports: agents use them for browser automation,
+  and the port number is chosen by the owner. Start a browser with remote debugging
+  only with a separate browser profile and only while an agent needs it, and do not
+  leave it running beside the vault of the owner.
+- Terminal input (M6). macOS 27.2 still allows the `TIOCSTI` ioctl, which puts
+  bytes into the input queue of a terminal as if the owner typed them, on the
+  caller's controlling terminal (measured on 2026-12-02 on a pty of the test:
+  accepted; on a terminal that is not the caller's controlling terminal:
+  "Permission denied"). The shell that reads that queue after the host exits runs
+  outside the profile. The profile denies that one ioctl (`(deny file-ioctl
+  (ioctl-command #x80017472))`); raw mode, the window size, and the foreground
+  process group still work, so interactive hosts keep their terminal
+  (`profile_denies_terminal_input_injection`). The launcher does not start the host
+  without a controlling terminal (`setsid`) instead: the terminal would then not
+  send its window-size changes or its job-control signals to an interactive host.
+  An Apple Event to the terminal application is the other known way to type into
+  it; the profile denies Apple Events (section 7).
 - `ps` and `top` are setuid programs. They cannot start inside any
   `sandbox-exec` profile on this macOS, also with `(allow default)` only. A host
   feature that runs `ps` fails in the profile. The measured Claude Code run did
@@ -491,8 +571,9 @@ Result:
   s5 plan): its own network namespace with one bridge to the proxy port, and its
   own PID namespace, so the F11 read of another process's environment has no
   target there. The run answer says `network.rule` = `netns`, or `none` with the
-  reason and the fix when bubblewrap cannot run. See
-  [isolation-linux.md](isolation-linux.md).
+  reason and the fix when bubblewrap cannot run. Where seccomp filters do not work
+  (`seccomp_missing`), a proxied run does not start (`start_failed`, with the cause
+  and the fix). See [isolation-linux.md](isolation-linux.md).
 - Host tooling: `ps` and `top` cannot start in any `sandbox-exec` profile, so a
   host feature that runs them fails. No SBPL allowance for this was verified.
   The measured Claude Code run did not break.
@@ -646,6 +727,7 @@ off.
 | write `~/.zshrc` and other shell startup files (persistence) | yes | runs outside the sandbox at the next terminal | `(deny file-write* ~/.zshrc …)` | `profile_denies_writes_to_autostart_locations` |
 | write a native messaging host manifest, e.g. `…/net.imput.helium/NativeMessagingHosts/com.wydrox.apassy.json` (ADR 0021) | yes | the browser starts the program of the manifest when an extension connects. The browser runs outside the sandbox, so the program does too. A planted manifest can replace the Apassy host and read the password of a fill. The real-host test of `extension-tests/` shows that Helium starts the program that a manifest names | `(deny file-write* (regex "/NativeMessagingHosts(/\|$)"))`: every browser and profile folder, also a new folder and a rename into one | `profile_denies_native_messaging_host_manifests` |
 | write `Preferences` or `Secure Preferences` of a Chromium profile, or `Local State`, or move a prepared profile folder in (ADR 0021) | yes | not measured with a live browser: the files name the folder of each unpacked extension, and a Chromium build has no secret seed for their check, so the browser could run an agent's code as the Apassy extension | `(deny file-write* …(Secure )?Preferences\|Local State)` and `(deny file-write-create file-write-unlink …)` of the browser folders and their direct children | `profile_denies_changes_to_browser_profiles` |
+| `TIOCSTI` on the controlling terminal (bytes in the terminal's input queue, read by the owner's shell after the host exits) | yes: accepted on macOS 27.2 (measured on 2026-12-02 on a pty of the test) | the shell that reads the queue runs outside the sandbox | `(deny file-ioctl (ioctl-command #x80017472))` | `profile_denies_terminal_input_injection` |
 | `launchctl submit …` | no (exit 1) | no | already blocked by launchd | manual |
 | `launchctl bootstrap gui/$UID <plist>` | no (`Input/output error`) | no | already blocked by launchd | manual |
 | `at` / `at -f` | no (`at` is setuid; it cannot start; `atrun` is off) | no | already blocked | manual |

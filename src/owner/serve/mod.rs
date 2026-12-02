@@ -230,6 +230,11 @@ fn connect_account_here(data_dir: &std::path::Path) -> bool {
 }
 
 fn socket_error(name: &str, path: &std::path::Path, err: &std::io::Error) -> String {
+    // A user missing from the user database has no fixed socket path: say so, as the
+    // window does, instead of naming the placeholder path.
+    if let Some(problem) = crate::browser::wire::socket_problem(path) {
+        return problem.to_owned();
+    }
     if matches!(
         err.kind(),
         std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AlreadyExists
