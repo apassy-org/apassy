@@ -18,7 +18,8 @@ pub const HOST_NAME: &str = "com.wydrox.apassy";
 pub const EXTENSION_ID: &str = "bbnpgnjnfjlbgggmpnhejpmfjhmmhiih";
 /// The origin of the extension. The browser gives it to the host as the first argument.
 pub const EXTENSION_ORIGIN: &str = "chrome-extension://bbnpgnjnfjlbgggmpnhejpmfjhmmhiih/";
-/// Environment variable that overrides the browser socket path.
+/// Environment variable that overrides the browser socket path. Debug and test builds
+/// only ([`default_socket_path`]); a release build ignores it.
 pub const SOCKET_ENV: &str = "APASSY_BROWSER_SOCKET";
 /// Largest request, in both hops.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -40,13 +41,262 @@ pub const MAX_NEW_PASSWORD: u32 = 64;
 /// The length of a new password when the request names none.
 pub const DEFAULT_NEW_PASSWORD: u32 = 20;
 
-/// The socket path: `APASSY_BROWSER_SOCKET`, or `browser.sock` in the data directory
-/// ([`crate::paths::data_dir`]).
+/// The socket path that both ends use, the app and `apassy-browser-host`.
+///
+/// - Debug and test builds: [`SOCKET_ENV`] ([`socket_override`]), or `browser.sock` in
+///   the data directory ([`crate::paths::data_dir`], with its debug override and, on
+///   Linux, `XDG_DATA_HOME`). These are the hooks of the tests.
+/// - Release builds read no environment for it: [`release_socket_path`], from the home
+///   folder that the user database names for this user (not `HOME`) and the fixed
+///   Apassy data path. When that home cannot be found, the path is one where no socket
+///   can be: the app cannot start the socket and the host cannot reach one, so nothing
+///   is sent to a socket that another program chose.
 pub fn default_socket_path() -> PathBuf {
-    if let Some(path) = std::env::var_os(SOCKET_ENV).filter(|value| !value.is_empty()) {
-        return PathBuf::from(path);
+    #[cfg(any(debug_assertions, test))]
+    {
+        if let Some(path) = socket_override() {
+            return path;
+        }
+        crate::paths::data_dir().join("browser.sock")
     }
-    crate::paths::data_dir().join("browser.sock")
+    #[cfg(not(any(debug_assertions, test)))]
+    {
+        release_socket_path().unwrap_or_else(|_| PathBuf::from(NO_SOCKET))
+    }
+}
+
+/// A path where no socket can be: `/dev/null` is not a folder.
+pub const NO_SOCKET: &str = "/dev/null/apassy/browser.sock";
+
+/// The answer when this user has no home folder in the user database
+/// ([`real_home`] failed), so the socket path is [`NO_SOCKET`].
+pub const NO_HOME_MESSAGE: &str = "Apassy cannot find your user in the user database of this computer, so the browser cannot reach it.";
+
+/// The answer when the app of the version before an update still listens at its old
+/// socket (Linux: under `$XDG_DATA_HOME`), and nothing listens at the fixed path.
+pub const RESTART_MESSAGE: &str = "Restart Apassy to finish its update.";
+
+/// The problem of `socket` that the app shows when it cannot start it, or `None` for
+/// an ordinary path.
+pub fn socket_problem(socket: &std::path::Path) -> Option<&'static str> {
+    (socket == std::path::Path::new(NO_SOCKET)).then_some(NO_HOME_MESSAGE)
+}
+
+/// The answer of the host when it cannot connect to `socket`. Every case is
+/// `not_running`; the message names the cause the host can see.
+///
+/// The host never connects to another path. On Linux it only looks whether a socket of
+/// this user is at the path of the version before (`$XDG_DATA_HOME/apassy/browser.sock`),
+/// to say that the app needs a restart. The environment can change only this text.
+pub fn unreachable(socket: &std::path::Path, err: &std::io::Error) -> WireError {
+    if let Some(problem) = socket_problem(socket) {
+        return WireError::new("not_running", problem);
+    }
+    match err.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+            #[cfg(target_os = "linux")]
+            if old_socket_waits(socket, std::env::var_os("XDG_DATA_HOME").as_deref()) {
+                return WireError::new("not_running", RESTART_MESSAGE);
+            }
+            WireError::new("not_running", "Open Apassy to fill logins.")
+        }
+        _ => WireError::new(
+            "not_running",
+            format!("Apassy cannot be reached: {err}. Open Apassy to fill logins."),
+        ),
+    }
+}
+
+/// True when `data_home` (the value of `XDG_DATA_HOME`) is absolute, its
+/// `apassy/browser.sock` is not `socket`, and it is a socket of this user (not a link).
+/// Older Linux releases listened there. It is never connected to.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn old_socket_waits(socket: &std::path::Path, data_home: Option<&std::ffi::OsStr>) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Some(base) = data_home
+        .map(std::path::Path::new)
+        .filter(|base| base.is_absolute())
+    else {
+        return false;
+    };
+    let old = base.join("apassy").join("browser.sock");
+    old != socket
+        && std::fs::symlink_metadata(&old).is_ok_and(|file| {
+            file.file_type().is_socket() && file.uid() == rustix::process::geteuid().as_raw()
+        })
+}
+
+/// Debug and test builds: the socket that [`SOCKET_ENV`] names, when it is set.
+#[cfg(any(debug_assertions, test))]
+pub fn socket_override() -> Option<PathBuf> {
+    std::env::var_os(SOCKET_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The socket of a release build: `browser.sock` in the fixed Apassy data folder of
+/// [`real_home`] (macOS `~/Library/Application Support/Apassy`, other systems
+/// `~/.local/share/apassy`). Neither `HOME`, `XDG_DATA_HOME` nor [`SOCKET_ENV`] changes it.
+pub fn release_socket_path() -> std::io::Result<PathBuf> {
+    Ok(socket_in_home(&real_home()?))
+}
+
+/// `browser.sock` in the fixed Apassy data folder of `home`.
+fn socket_in_home(home: &std::path::Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let data = home
+        .join("Library")
+        .join("Application Support")
+        .join("Apassy");
+    #[cfg(not(target_os = "macos"))]
+    let data = home.join(".local").join("share").join("apassy");
+    data.join("browser.sock")
+}
+
+/// The home folder of this user from the user database, never from the environment.
+/// The real and the effective user must be the same. Linux and other systems: the entry
+/// of the user in `/etc/passwd`, or else `getent passwd` (directory services such as
+/// LDAP). macOS: `dscacheutil`, which asks the same directory services as
+/// `getpwuid`. Each program runs from its fixed system path with an empty environment.
+pub fn real_home() -> std::io::Result<PathBuf> {
+    let uid = rustix::process::getuid().as_raw();
+    if rustix::process::geteuid().as_raw() != uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the real and the effective user differ",
+        ));
+    }
+    let home = lookup_home(uid)?;
+    checked_home(&home)
+}
+
+#[cfg(target_os = "macos")]
+fn lookup_home(uid: u32) -> std::io::Result<PathBuf> {
+    let output = run_lookup(
+        "/usr/bin/dscacheutil",
+        &["-q", "user", "-a", "uid", &uid.to_string()],
+    )?;
+    home_from_dscacheutil(&output, uid)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn lookup_home(uid: u32) -> std::io::Result<PathBuf> {
+    use std::io::Read;
+    let mut passwd = Vec::new();
+    if let Ok(file) = std::fs::File::open("/etc/passwd") {
+        file.take(PASSWD_LIMIT + 1).read_to_end(&mut passwd)?;
+        if passwd.len() as u64 <= PASSWD_LIMIT
+            && let Some(home) = home_from_passwd(&passwd, uid)
+        {
+            return Ok(home);
+        }
+    }
+    for getent in ["/usr/bin/getent", "/bin/getent"] {
+        if std::path::Path::new(getent).is_file() {
+            let output = run_lookup(getent, &["passwd", &uid.to_string()])?;
+            return home_from_passwd(&output, uid).ok_or_else(no_home);
+        }
+    }
+    Err(no_home())
+}
+
+/// The largest `/etc/passwd` or lookup answer that is read.
+const PASSWD_LIMIT: u64 = 4 << 20;
+
+fn no_home() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::NotFound, "no home folder for this user")
+}
+
+/// Run a lookup program with an empty environment and no input; its standard output,
+/// at most [`PASSWD_LIMIT`] bytes, after it exited with status 0 within 10 seconds.
+fn run_lookup(program: &str, args: &[&str]) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = child.stdout.take().ok_or_else(no_home)?;
+    // A thread reads, so a full pipe cannot stall the child while this one waits.
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let read = (&mut stdout)
+            .take(PASSWD_LIMIT + 1)
+            .read_to_end(&mut output);
+        read.map(|_| output)
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(no_home());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let output = reader.join().map_err(|_| no_home())??;
+    if !status.success() || output.len() as u64 > PASSWD_LIMIT {
+        return Err(no_home());
+    }
+    Ok(output)
+}
+
+/// The home folder of `uid` in lines of the `passwd` format
+/// (`name:password:uid:gid:gecos:home:shell`), from the first line of that user.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn home_from_passwd(text: &[u8], uid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    text.split(|byte| *byte == b'\n').find_map(|line| {
+        let fields: Vec<&[u8]> = line.split(|byte| *byte == b':').collect();
+        (fields.len() == 7 && fields[2] == uid.to_string().as_bytes())
+            .then(|| PathBuf::from(std::ffi::OsStr::from_bytes(fields[5])))
+    })
+}
+
+/// The home folder in the answer of `dscacheutil -q user -a uid UID`: one entry, whose
+/// `uid:` is `uid`, with one `dir:`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn home_from_dscacheutil(text: &[u8], uid: u32) -> std::io::Result<PathBuf> {
+    let text = std::str::from_utf8(text).map_err(|_| no_home())?;
+    let mut dirs = Vec::new();
+    let mut uids = Vec::new();
+    for line in text.lines() {
+        if let Some(dir) = line.strip_prefix("dir: ") {
+            dirs.push(dir);
+        } else if let Some(value) = line.strip_prefix("uid: ") {
+            uids.push(value);
+        }
+    }
+    match (dirs.as_slice(), uids.as_slice()) {
+        ([dir], [value]) if *value == uid.to_string() => Ok(PathBuf::from(dir)),
+        _ => Err(no_home()),
+    }
+}
+
+/// A home folder that a socket path can be built on: absolute, only plain names (no
+/// `.` or `..`), and not too long.
+fn checked_home(home: &std::path::Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // The bytes, not `Path::components`: components drop an inner `.` and a doubled
+    // or trailing `/`, so they would accept `/home/./x`.
+    let bytes = home.as_os_str().as_bytes();
+    let plain = bytes.first() == Some(&b'/')
+        && bytes.len() <= 1024
+        && bytes[1..]
+            .split(|byte| *byte == b'/')
+            .all(|part| !part.is_empty() && part != b"." && part != b"..");
+    if plain {
+        Ok(home.to_path_buf())
+    } else {
+        Err(no_home())
+    }
 }
 
 /// One request, as the extension sends it.
@@ -1072,6 +1322,11 @@ pub enum Data {
     Bypass {
         identity: Option<super::trust::InstanceIdentity>,
         remaining: Option<u64>,
+        /// True when the asking browser is a verified unsafe instance: each password
+        /// `fill`, `save`, `create` and `update` asks for a fresh owner check. Absent
+        /// when false, so older readers see the same answer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        asks_each_time: bool,
     },
     #[default]
     None,
@@ -1160,10 +1415,12 @@ impl std::fmt::Debug for Data {
             Self::Bypass {
                 identity,
                 remaining,
+                asks_each_time,
             } => f
                 .debug_struct("Bypass")
                 .field("identity", identity)
                 .field("remaining", remaining)
+                .field("asks_each_time", asks_each_time)
                 .finish(),
             Self::None => f.write_str("None"),
             Self::Status { vault, version } => f
@@ -1270,6 +1527,206 @@ pub struct LoginRow {
     /// The login has a one-time code (`fill_code`). Never the code or the seed.
     #[serde(default)]
     pub has_totp: bool,
+}
+
+#[cfg(test)]
+mod socket_path_tests {
+    use super::*;
+
+    #[test]
+    fn the_home_comes_from_the_user_database_entry_of_this_user() {
+        let passwd = b"root:x:0:0:root:/root:/bin/sh\nowner:x:1000:1000:Owner,,,:/home/owner:/bin/bash\nother:x:10000:10000::/home/other:/bin/sh\ndup:x:1000:1000::/home/dup:/bin/sh\n";
+        assert_eq!(
+            home_from_passwd(passwd, 1000),
+            Some(PathBuf::from("/home/owner"))
+        );
+        assert_eq!(
+            home_from_passwd(passwd, 10000),
+            Some(PathBuf::from("/home/other"))
+        );
+        assert_eq!(
+            home_from_passwd(passwd, 100),
+            None,
+            "a uid that is only a prefix"
+        );
+        assert_eq!(home_from_passwd(b"short:x:1000:1000:/home/x\n", 1000), None);
+        let ds = b"name: owner\npassword: ********\nuid: 501\ngid: 20\ndir: /Users/owner\nshell: /bin/zsh\ngecos: Owner\n\n";
+        assert_eq!(
+            home_from_dscacheutil(ds, 501).unwrap(),
+            PathBuf::from("/Users/owner")
+        );
+        assert!(home_from_dscacheutil(ds, 502).is_err(), "another user");
+        let two = [&ds[..], &ds[..]].concat();
+        assert!(home_from_dscacheutil(&two, 501).is_err(), "two entries");
+        assert!(home_from_dscacheutil(b"", 501).is_err());
+        for bad in [
+            "relative/home",
+            "/home/../etc",
+            "/home/./x",
+            "",
+            "/",
+            "/home//x",
+            "/home/x/",
+            "/home/..",
+        ] {
+            assert!(checked_home(std::path::Path::new(bad)).is_err(), "{bad}");
+        }
+        assert!(checked_home(std::path::Path::new("/home/owner")).is_ok());
+    }
+
+    /// The release path ignores the environment: `HOME`, `XDG_DATA_HOME` and the socket
+    /// override do not change it. This test program runs with the environment of the
+    /// test, so the database home must match the folder that the release path is in.
+    #[test]
+    fn the_release_socket_path_ignores_the_environment() {
+        let home = real_home().expect("this user has a home in the user database");
+        let path = release_socket_path().unwrap();
+        assert_eq!(path, socket_in_home(&home));
+        assert!(path.starts_with(&home));
+        assert!(path.ends_with("browser.sock"));
+        #[cfg(target_os = "macos")]
+        assert!(path.ends_with("Library/Application Support/Apassy/browser.sock"));
+        #[cfg(not(target_os = "macos"))]
+        assert!(path.ends_with(".local/share/apassy/browser.sock"));
+        // A child program with a hostile environment computes the same path: run this
+        // test binary again with the child filter below.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "browser::wire::socket_path_tests::release_path_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("APASSY_RELEASE_PATH_CHILD", "1")
+            .env("HOME", "/tmp/attacker-home")
+            .env("XDG_DATA_HOME", "/tmp/attacker-data")
+            .env(SOCKET_ENV, "/tmp/attacker.sock")
+            .env("APASSY_DEBUG_DATA_DIR", "/tmp/attacker-debug")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        // libtest prints the name of the test before the output on the same line.
+        let line = text
+            .lines()
+            .find_map(|line| line.split_once("release-path=").map(|(_, path)| path))
+            .unwrap_or_else(|| panic!("no path in {text}"));
+        assert_eq!(PathBuf::from(line), path);
+    }
+
+    #[test]
+    fn release_path_child() {
+        if std::env::var_os("APASSY_RELEASE_PATH_CHILD").is_none() {
+            return;
+        }
+        // The overrides of a debug build are set here; the release path ignores them.
+        assert_eq!(socket_override(), Some(PathBuf::from("/tmp/attacker.sock")));
+        println!("release-path={}", release_socket_path().unwrap().display());
+    }
+
+    #[test]
+    fn a_test_build_keeps_the_socket_override() {
+        // Test builds read the hook; the value of this process is whatever the runner
+        // set, so only the shape is checked here.
+        let path = default_socket_path();
+        assert!(path.ends_with("browser.sock") || socket_override().is_some());
+    }
+
+    /// A user without a home in the user database gets the path where no socket can be.
+    /// The host and the app then say why, not that Apassy is not running.
+    #[test]
+    fn a_user_without_a_home_gets_a_clear_message() {
+        let none = std::path::Path::new(NO_SOCKET);
+        let err = std::os::unix::net::UnixStream::connect(none).unwrap_err();
+        let error = unreachable(none, &err);
+        assert_eq!(error.code, "not_running");
+        assert_eq!(error.message, NO_HOME_MESSAGE);
+        assert_eq!(socket_problem(none), Some(NO_HOME_MESSAGE));
+        let fixed = std::path::Path::new("/home/owner/.local/share/apassy/browser.sock");
+        assert_eq!(socket_problem(fixed), None);
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let error = unreachable(fixed, &missing);
+        assert_eq!(error.code, "not_running");
+        assert_ne!(error.message, NO_HOME_MESSAGE);
+    }
+
+    /// Only a socket of this user, at the path of the version before and not at the
+    /// fixed path, counts as an old app that waits. A link, a file, no socket, a
+    /// relative or missing data home do not.
+    #[test]
+    fn only_an_old_socket_of_this_user_asks_for_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixed = dir.path().join("f").join("browser.sock");
+        let base = dir.path().join("d");
+        std::fs::create_dir_all(base.join("apassy")).unwrap();
+        let old = base.join("apassy").join("browser.sock");
+        let home = Some(base.as_os_str());
+        assert!(!old_socket_waits(&fixed, home), "no socket");
+        std::fs::write(&old, b"").unwrap();
+        assert!(!old_socket_waits(&fixed, home), "a plain file");
+        std::fs::remove_file(&old).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&old).unwrap();
+        assert!(old_socket_waits(&fixed, home));
+        assert!(!old_socket_waits(&old, home), "the fixed path itself");
+        assert!(!old_socket_waits(&fixed, None));
+        assert!(!old_socket_waits(&fixed, Some(std::ffi::OsStr::new("d"))));
+        let linked = dir.path().join("l");
+        std::fs::create_dir_all(linked.join("apassy")).unwrap();
+        std::os::unix::fs::symlink(&old, linked.join("apassy").join("browser.sock")).unwrap();
+        assert!(
+            !old_socket_waits(&fixed, Some(linked.as_os_str())),
+            "a link"
+        );
+    }
+
+    /// The host with `XDG_DATA_HOME` at an old socket and nothing at the fixed path asks
+    /// for a restart on Linux. Other systems never had that path. A child program gets
+    /// the environment, because this crate sets no variable in its own process.
+    #[test]
+    fn an_old_socket_under_the_data_home_asks_for_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("d");
+        std::fs::create_dir_all(base.join("apassy")).unwrap();
+        let _listener =
+            std::os::unix::net::UnixListener::bind(base.join("apassy").join("browser.sock"))
+                .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "browser::wire::socket_path_tests::restart_message_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(
+                "APASSY_RESTART_CHILD",
+                dir.path().join("f").join("browser.sock"),
+            )
+            .env("XDG_DATA_HOME", &base)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        let message = text
+            .lines()
+            .find_map(|line| line.split_once("message=").map(|(_, message)| message))
+            .unwrap_or_else(|| panic!("no message in {text}"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(message, RESTART_MESSAGE);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(message, "Open Apassy to fill logins.");
+    }
+
+    #[test]
+    fn restart_message_child() {
+        let Some(fixed) = std::env::var_os("APASSY_RESTART_CHILD") else {
+            return;
+        };
+        let err = std::os::unix::net::UnixStream::connect(&fixed).unwrap_err();
+        println!(
+            "message={}",
+            unreachable(std::path::Path::new(&fixed), &err).message
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1495,6 +1952,31 @@ mod tests {
         assert!(json.contains(r#""type":"fill""#), "{json}");
         assert!(json.contains(r#""password":"pw-canary""#), "{json}");
         assert!(!format!("{response:?}").contains("pw-canary"));
+    }
+
+    #[test]
+    fn asks_each_time_is_absent_when_false_and_optional_to_read() {
+        let bypass = |asks_each_time| Data::Bypass {
+            identity: None,
+            remaining: None,
+            asks_each_time,
+        };
+        let json = serde_json::to_value(bypass(false)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "type": "bypass", "identity": null, "remaining": null })
+        );
+        let json = serde_json::to_value(bypass(true)).unwrap();
+        assert_eq!(json["asks_each_time"], true);
+        let old: Data =
+            serde_json::from_str(r#"{"type":"bypass","identity":null,"remaining":null}"#).unwrap();
+        assert!(matches!(
+            old,
+            Data::Bypass {
+                asks_each_time: false,
+                ..
+            }
+        ));
     }
 
     #[test]

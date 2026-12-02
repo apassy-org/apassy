@@ -189,12 +189,19 @@ pub fn start_with(
         bouncer: options.bouncer,
         model_gate: options.model_gate,
         prompts: Arc::new(PromptStore::new(options.transcript_roots)),
+        program_dir: socket
+            .parent()
+            .map(|dir| dir.join(super::agent_items::PROGRAM_DIR))
+            .unwrap_or_default(),
     };
     let operations = Arc::new(super::operations::Operations::new()?);
     prepare_directory(socket)?;
     remove_stale_socket(socket)?;
     let listener = UnixListener::bind(socket)?;
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    // This broker owns the socket now, so no other broker of this folder runs: the
+    // program copies of runs that a stop ended go (`agent_items::stage_program`).
+    super::agent_items::clear_programs(&ctx.program_dir);
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let active = Arc::new(AtomicUsize::new(0));

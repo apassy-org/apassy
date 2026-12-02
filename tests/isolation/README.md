@@ -59,6 +59,17 @@ in the product profile and checks the boundary:
   `docs/operations/isolation.md` section 7 has the commands, the results before
   and after, and why there is no automated test for each.
 
+- Known local execution brokers are denied by their resolved paths
+  (`profile_denies_execution_broker_sockets_and_keeps_the_broker_socket`,
+  `profile_denies_vm_engine_keys_and_editor_sockets_by_their_resolved_paths`):
+  the Lima folder of Rancher Desktop (also through `~/.rd/docker.sock` and a link
+  with a neutral name), the Podman machine key and connection folders, the
+  Multipass socket, and the main socket of VS Code and its forks. Controls: each
+  works outside the profile, and the files next to these folders stay usable.
+- `TIOCSTI` on the controlling terminal is denied, and raw mode and the window
+  size still work (`profile_denies_terminal_input_injection`, with
+  `/usr/bin/python3` on a pty that the test makes).
+
 If the host is not macOS, or `sandbox-exec` is absent, the test fails. A skip is
 not a pass (goal I4).
 

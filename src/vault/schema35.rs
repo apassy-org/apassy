@@ -57,7 +57,7 @@
 
 use rusqlite::Transaction;
 
-use super::types::{SCHEMA_VERSION, VaultErrorKind, VaultResult, err};
+use super::types::{VaultErrorKind, VaultResult, err};
 use super::verify_expected_columns_in;
 
 /// The schema version of several folders per credential and of public links.
@@ -65,7 +65,7 @@ pub(super) const MULTI_FOLDER_SCHEMA_VERSION: i64 = 35;
 /// The newest schema before this one in the migration chain.
 pub(super) const PREVIOUS_SCHEMA_VERSION: i64 = super::schema34::ACCOUNT_KEY_SCHEMA_VERSION;
 
-const _: () = assert!(SCHEMA_VERSION == MULTI_FOLDER_SCHEMA_VERSION);
+// Schema 36 (`schema36.rs`) follows this step.
 const _: () = assert!(PREVIOUS_SCHEMA_VERSION < MULTI_FOLDER_SCHEMA_VERSION);
 
 /// The stored `root_kind` of a link that shows one credential.
@@ -261,6 +261,7 @@ mod tests {
     use super::super::merge;
     use super::*;
     use crate::contracts::CredentialKind;
+    use crate::vault::types::SCHEMA_VERSION;
     use crate::vault::{
         Field, ItemDraft, OPEN_EXISTING, SecretValue, Vault, VaultErrorKind, apply_key, close_conn,
     };
@@ -330,6 +331,9 @@ mod tests {
         vault.lock().unwrap();
         drop(vault);
         let conn = raw(&path);
+        // Schema 36 (the programs that the owner allowed, `schema36.rs`) first.
+        conn.execute_batch(&crate::vault::schema36::downgrade_sql())
+            .unwrap();
         conn.execute_batch(&downgrade_sql()).unwrap();
         assert_eq!(version(&conn), PREVIOUS_SCHEMA_VERSION);
         assert_eq!(meta_version(&conn), PREVIOUS_SCHEMA_VERSION);
@@ -455,6 +459,9 @@ mod tests {
         vault.lock().unwrap();
         drop(vault);
         let conn = raw(&path);
+        // Schema 36 (the programs that the owner allowed, `schema36.rs`) first.
+        conn.execute_batch(&crate::vault::schema36::downgrade_sql())
+            .unwrap();
         conn.execute_batch(&downgrade_sql()).unwrap();
         conn.execute(
             "UPDATE item_folder SET folder_uuid = folder_uuid WHERE item_id = ?1",
@@ -545,6 +552,9 @@ mod tests {
         vault.lock().unwrap();
         drop(vault);
         let conn = raw(&path);
+        // Schema 36 (the programs that the owner allowed, `schema36.rs`) first.
+        conn.execute_batch(&crate::vault::schema36::downgrade_sql())
+            .unwrap();
         conn.execute_batch(&downgrade_sql()).unwrap();
         let beta: String = conn
             .query_row(
@@ -916,7 +926,7 @@ mod tests {
         for version in [16, PREVIOUS_SCHEMA_VERSION, MULTI_FOLDER_SCHEMA_VERSION] {
             assert!(merge::is_mergeable_schema(version), "{version}");
         }
-        for version in [30, 31, 33, MULTI_FOLDER_SCHEMA_VERSION + 1] {
+        for version in [30, 31, 33, SCHEMA_VERSION + 1] {
             assert!(!merge::is_mergeable_schema(version), "{version}");
         }
     }

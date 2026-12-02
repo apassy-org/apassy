@@ -136,6 +136,7 @@ impl Fixture {
                 bouncer: None,
                 model_gate: None,
                 prompts: Arc::new(PromptStore::new(vec![])),
+                program_dir: std::path::PathBuf::new(),
             },
         }
     }

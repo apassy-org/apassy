@@ -52,7 +52,7 @@ test('failed status never enables window reuse', async () => {
 });
 for (const version of ['0.5.7', '0.5.8']) {
   test(`actual passkey port negotiates gesture with app ${version}`, async () => {
-    const bg = loadBackground();
+    const bg = loadBackground({ passkeys: true });
     const origin = 'https://login.example.com';
     bg.tabs.set(5, `${origin}/login`);
     bg.documents.set('DOC-1', origin);
@@ -78,7 +78,7 @@ for (const version of ['0.5.7', '0.5.8']) {
 
 for (const ending of ['deadline', 'disconnect', 'replacement', 'navigation']) {
   test(`a stalled passkey status probe is owned by the session: ${ending}`, async () => {
-    const bg = loadBackground();
+    const bg = loadBackground({ passkeys: true });
     const origin = 'https://login.example.com';
     bg.tabs.set(5, `${origin}/login`);
     bg.documents.set('DOC-1', origin);

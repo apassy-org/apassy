@@ -74,7 +74,10 @@ final class AuthPanel: NSPanel {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 340, height: 360),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isReleasedWhenClosed = false
-        level = .floating
+        // Above the question window of the app (status level), on every Space and beside
+        // a full-screen app: the question window can start this check by itself.
+        level = .popUpMenu
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         hidesOnDeactivate = false
         isOpaque = false
         backgroundColor = .clear
@@ -107,8 +110,10 @@ final class AuthPanel: NSPanel {
         detail.font = .systemFont(ofSize: 13)
         detail.textColor = .secondaryLabelColor
         detail.alignment = .center
-        detail.maximumNumberOfLines = 3
-        detail.lineBreakMode = .byTruncatingTail
+        // The whole reason, up to the app's 200 characters: no truncation of its own.
+        detail.maximumNumberOfLines = 0
+        detail.lineBreakMode = .byWordWrapping
+        detail.preferredMaxLayoutWidth = 292
         let authentication = LAAuthenticationView(context: context, controlSize: .large)
         let hint = NSTextField(labelWithString: "Touch the Touch ID sensor")
         hint.font = .systemFont(ofSize: 11)

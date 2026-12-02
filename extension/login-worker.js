@@ -246,7 +246,7 @@ async function handleLoginField(message, sender) {
   if (!(await loginAccess(sender.tab.url))) return failure("site_access", "Enable login suggestions for this site from the Apassy toolbar.");
   const active = await targetTab();
   if (!active || active.id !== sender.tab.id || originOf(active.url) !== sender.origin) return failure("page_changed");
-  if (!message || !["login_suggestions", "login_fill", "login_show", "login_create", "login_remote"].includes(message.type) ||
+  if (!message || !["login_suggestions", "login_fill", "login_show", "login_create"].includes(message.type) ||
       Object.keys(message).some((key) => !["type", "token", "username", "item", "trustedGesture"].includes(key))) return failure("bad_request");
   const target = { tabId: sender.tab.id, frameId: sender.frameId, documentId: sender.documentId,
     origin: sender.origin, url: sender.tab.url, token: message.token, inline: true, generation: loginFeatureGeneration,
@@ -256,11 +256,6 @@ async function handleLoginField(message, sender) {
   if (message.type === "login_show") {
     const answer = await ask({ cmd: "show" });
     return { ok: answer?.ok === true, code: answer?.code || "host_failed", message: messageOf(answer) };
-  }
-  // Metadata only: whether this browser allows remote control, so Apassy asks each time.
-  if (message.type === "login_remote") {
-    const answer = await ask({ cmd: "bypass_status" });
-    return { ok: true, remote: Boolean(answer?.ok && answer.data?.type === "bypass" && answer.data.identity) };
   }
   if (message.type === "login_suggestions") {
     if (typeof message.username !== "string" || bytes(message.username) > 1024) return failure("bad_request");

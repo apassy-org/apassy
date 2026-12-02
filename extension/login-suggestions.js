@@ -102,11 +102,11 @@
     if (reply.emptyReason === "username") return { state: "filtered", rows: [{ ...other, sel: true }] };
     return { state: "empty", rows: [] };
   }
-  // While the owner check is open in Apassy. With a browser that allows remote control,
-  // Apassy asks each time; the line says so.
-  function waiting(remote = false) {
-    return { state: "waiting", rows: [{ icon: "spin", title: TEXT.waiting, sub: remote ? TEXT.remote : TEXT.nothingYet,
-      wrap: remote, action: "show" }] };
+  // While the owner check is open in Apassy. `note`: the worker's note when the app asks
+  // each time (a browser with remote control); it replaces "Nothing filled yet".
+  function waiting(note = "") {
+    return { state: "waiting", rows: [{ icon: "spin", title: TEXT.waiting, sub: note || TEXT.nothingYet,
+      wrap: Boolean(note), action: "show" }] };
   }
   // The menu after Use Strong Password ("create") or a fill. A login that is saved but
   // not (fully) filled can be filled again from Apassy.
@@ -538,11 +538,13 @@
     busy = true;
     const mine = generation;
     draw(waiting());
-    // Metadata only: whether Apassy asks each time because this browser allows remote control.
-    send({ type: "login_remote", token: message.token }).then((reply) => {
-      if (reply?.remote === true && busy && mine === generation && root) draw(waiting(true));
+    const pending = send(message);
+    // A browser with remote control: the app asks each time (`asks_each_time` of its
+    // bypass_status answer), and the waiting row's second line says so.
+    send({ type: "login_wait_note" }).then((note) => {
+      if (busy && mine === generation && root && typeof note?.note === "string" && note.note) draw(waiting(note.note));
     });
-    const reply = await send(message);
+    const reply = await pending;
     busy = false;
     if (mine !== generation || !root) return;
     draw(outcome(kind, reply, item));

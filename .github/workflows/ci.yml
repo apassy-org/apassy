@@ -141,6 +141,19 @@ jobs:
           APASSY_CI_RECEIPT: ${{ runner.temp }}/macos-quality.json
         run: bash scripts/ci-macos-quality.sh
 
+      # The quality checks lint the default member (the root package) and the test
+      # matrix runs it only, so the suspended start of the native helpers
+      # (crates/apassy-spawn, the crate with the `unsafe` system calls) gets its own lint
+      # and real-process tests here. One test at a time: a test counts the descriptors
+      # that other children inherit. The quality step above fetched the dependencies.
+      - name: Install cargo-nextest 0.9.150
+        run: bash scripts/ci-install-nextest.sh
+
+      - name: Lint and test the suspended helper start
+        run: |
+          cargo +1.97.0 clippy --offline --locked -p apassy-spawn --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
+          cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-spawn --test-threads 1
+
   portable:
     needs: reuse-pr
     if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'

@@ -168,6 +168,8 @@ mod tests {
         let conn = raw(&path);
         // Schema 35 (several folders, `schema35.rs`), 34 (the account key source,
         // `schema34.rs`), and 32 (short-lived credentials, `schema32.rs`) first.
+        conn.execute_batch(&crate::vault::schema36::downgrade_sql())
+            .unwrap();
         conn.execute_batch(&crate::vault::schema35::downgrade_sql())
             .unwrap();
         conn.execute_batch(&crate::vault::schema34::downgrade_sql())

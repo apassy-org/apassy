@@ -262,7 +262,7 @@ test("menu: every state, with its exact rows", () => {
   const { view, waiting, outcome, TEXT } = panel(backblaze());
   const states = {
     waiting: [waiting(), ["Confirm in Apassy… / Nothing filled yet"]],
-    "waiting, remote control": [waiting(true), ["Confirm in Apassy… / Asks each time: this browser allows remote control"]],
+    "waiting, remote control": [waiting(TEXT.remote), ["Confirm in Apassy… / Asks each time: this browser allows remote control"]],
     saved: [outcome("create", { ok: true }), ["Saved in Apassy"]],
     filled: [outcome("fill", { ok: true }), ["Filled"]],
     "not saved": [outcome("create", { ok: false, code: "cancelled" }), ["Not saved / Declined in Apassy", "—", "Try Again"]],

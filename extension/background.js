@@ -209,6 +209,9 @@ async function pageShows(target, account) {
 const MAYBE_CREATED = "Apassy did not answer in time. The new login may be in Apassy: look for it before you try again.";
 
 const READ_FAILED = "Apassy could not read this page.";
+// The waiting state of a fill, save, create or update when the app asks each time in
+// this browser (docs/contracts/browser-v1.md, bypass_status).
+const REMOTE_CONTROL = "Asks each time: this browser allows remote control";
 const CREATED = "Filled. The new login is in Apassy. Submit the form on the page.";
 const NEW_LENGTH = { min: 12, max: 64 };
 
@@ -224,22 +227,25 @@ async function requestDebuggingBypass(scope) {
     pending.port.postMessage({ v: WIRE_VERSION, ...pending.wire });
     pending.needsBinding = false;
   }
-  pending.port.postMessage({ v: WIRE_VERSION, cmd: "bypass_request", scope, bypass_nonce: pending.wire.bypass_nonce });
   pending.approving = true;
+  if (!(await postHeld(pending, { v: WIRE_VERSION, cmd: "bypass_request", scope, bypass_nonce: pending.wire.bypass_nonce }))) {
+    return { ok: false, message: "The passkey request ended. Start it again on the page." };
+  }
   return { ok: true, message: "Confirm this exact request in Apassy. It will retry on its original connection." };
 }
 
-function holdRefusedOwnerRequest(port, wire, answer) {
+// `session`: the passkey request that owns `port` (null for a code fill).
+function holdRefusedOwnerRequest(port, wire, answer, session = null) {
   const pending = refusedOwnerRequests.get(wire.bypass_nonce);
   if (pending?.approving) {
     if (answer?.code === "unsafe_browser") return true;
     if (answer?.data?.type === "bypass" && answer.data.remaining != null) {
       pending.approving = false;
-      port.postMessage({ v: WIRE_VERSION, ...wire });
+      postHeld(pending, { v: WIRE_VERSION, ...wire });
     } else {
       pending.timer = setTimeout(() => {
         if (refusedOwnerRequests.get(wire.bypass_nonce) === pending)
-          port.postMessage({ v: WIRE_VERSION, cmd: "bypass_status" });
+          postHeld(pending, { v: WIRE_VERSION, cmd: "bypass_status" });
       }, 500);
     }
     return true;
@@ -248,9 +254,40 @@ function holdRefusedOwnerRequest(port, wire, answer) {
   if (pending) return true;
   const needsBinding = wire.cmd === "fill_code" && !wire.bypass_nonce;
   wire.bypass_nonce ??= wire.rid || crypto.randomUUID();
-  refusedOwnerRequests.set(wire.bypass_nonce, { port, wire, approving: false, needsBinding });
+  refusedOwnerRequests.set(wire.bypass_nonce, { port, wire, approving: false, needsBinding, session });
   showFailure(messageOf(answer));
   return true;
+}
+
+// Sends `message` on the original port of a held request; resolves to true
+// when it was sent. A code fill sends at once, as before. A held passkey
+// request sends only while its session is open on that same native port and
+// the switch allows it at the generation of its port: the switch is read last,
+// and passkeySwitchSteady is checked with nothing awaited before the send. A
+// turn off or a new generation that began meanwhile ends the request with a
+// fallback, so neither the retry, the status poll, nor the approval request
+// reaches the app.
+function postHeld(pending, message) {
+  const { session, port } = pending;
+  if (!session) {
+    port.postMessage(message);
+    return Promise.resolve(true);
+  }
+  const current = () => refusedOwnerRequests.get(pending.wire.bypass_nonce) === pending &&
+    !session.done && session.native === port;
+  if (!current()) return Promise.resolve(false);
+  return passkeyRequestAllowed(session).then((allowed) => {
+    if (!current()) return false;
+    if (!allowed || !passkeySwitchSteady(session)) {
+      endPasskey(session, FALLBACK);
+      return false;
+    }
+    port.postMessage(message);
+    return true;
+  }, () => {
+    endPasskey(session, FALLBACK);
+    return false;
+  });
 }
 
 function forgetRefused(wire) {
@@ -318,6 +355,14 @@ function askNative(request) {
   });
 }
 
+// The note for a waiting state: the app sets `asks_each_time` in its bypass_status
+// answer for a verified unsafe instance. An older app sends nothing, and the note is empty.
+async function remoteControlNote() {
+  const answer = await askNative({ cmd: "bypass_status" });
+  return answer?.ok === true && answer.data?.type === "bypass" && answer.data.asks_each_time === true
+    ? REMOTE_CONTROL : "";
+}
+
 function localError(code) {
   return { ok: false, code, message: MESSAGES[code] || MESSAGES.host_failed, data: { type: "none" } };
 }
@@ -326,6 +371,14 @@ function messageOf(answer) {
   if (answer?.code === "unsafe_browser") return "Other programs can control this browser. Open the Apassy popup and choose Allow once…; confirm in Apassy.";
   return (answer && typeof answer.message === "string" && answer.message) ||
     MESSAGES[answer && answer.code] || MESSAGES.host_failed;
+}
+
+// The text of a failed answer in the popup. For not_running the host names the
+// cause it saw (an app that needs a restart after an update, a user that the
+// system does not know); other codes keep the text of this extension.
+function stateMessage(code, answer) {
+  if (code === "not_running" && typeof answer?.message === "string" && answer.message) return answer.message;
+  return MESSAGES[code] || messageOf(answer);
 }
 
 function originOf(url) {
@@ -376,7 +429,7 @@ async function state() {
   const status = await ask({ cmd: "status" });
   if (!status || !status.ok) {
     const code = (status && status.code) || "host_failed";
-    return reply({ state: code, message: MESSAGES[code] || messageOf(status) });
+    return reply({ state: code, message: stateMessage(code, status) });
   }
   const vault = status.data && status.data.vault;
   if (vault === "locked") {
@@ -396,7 +449,7 @@ async function state() {
   const answer = await ask({ cmd: "logins", url });
   if (!answer || !answer.ok || !answer.data || answer.data.type !== "logins") {
     const code = (answer && answer.code) || "host_failed";
-    return reply({ state: code, message: MESSAGES[code] || messageOf(answer) });
+    return reply({ state: code, message: stateMessage(code, answer) });
   }
   const logins = (answer.data.logins || []).map((login) => ({
     item: login.item,
@@ -1024,8 +1077,126 @@ async function lastPasskeyNotice() {
 }
 
 // --- turning passkeys on and off ---
+//
+// The authority is the switch in chrome.storage.local: { on, generation }. Each
+// turn on or off writes a new generation before anything else changes, so a
+// bridge that a page kept from before (content scripts stay in open tabs after
+// they are unregistered) is refused when it asks: a request needs the switch on,
+// at the generation that its port saw, with the scripts still registered and the
+// origin still granted. The switch survives restarts of this worker. A missing
+// switch (an install from before it) follows the registered scripts once; a
+// switch that cannot be read refuses.
 
 let passkeyIntent = 0;
+const PASSKEY_SWITCH = "passkeySwitch";
+// Every open passkey request, started or not, so that turning off ends each one.
+const passkeySessions = new Set();
+// Writes of the switch, one after the other.
+let passkeySwitchWrite = Promise.resolve();
+// In this worker: a count of turns on and off (taken when a write begins, before
+// anything is awaited), and of those not yet stored. A request goes to the app
+// only when no write was pending at its last read of the switch and none began
+// since (passkeySwitchSteady).
+let passkeySwitchEpoch = 0;
+let passkeySwitchPending = 0;
+
+function validPasskeySwitch(value) {
+  return Boolean(value) && typeof value.on === "boolean" &&
+    Number.isSafeInteger(value.generation) && value.generation >= 0;
+}
+
+async function readPasskeySwitch() {
+  let stored;
+  try {
+    stored = (await chrome.storage.local.get(PASSKEY_SWITCH))[PASSKEY_SWITCH];
+  } catch (_) {
+    return { on: false, generation: -1 };
+  }
+  if (validPasskeySwitch(stored)) return stored;
+  if (stored !== undefined) return { on: false, generation: -1 };
+  const on = await migratedPasskeySwitch();
+  // A read that kept failing stores nothing: this request is refused, and the
+  // next read tries the migration again.
+  if (on === null) return { on: false, generation: -1 };
+  return writePasskeySwitch(on, true);
+}
+
+// The switch of an install from before it: on when both scripts are registered
+// and an origin is granted. Only answers of the browser count: a failed read is
+// tried again a few times, and null when it still fails, never "off".
+const PASSKEY_MIGRATION_TRIES = 3;
+const PASSKEY_MIGRATION_RETRY_MS = 200;
+
+async function migratedPasskeySwitch() {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const scripts = await chrome.scripting.getRegisteredContentScripts({ ids: PASSKEY_SCRIPTS.map((script) => script.id) });
+      if (!Array.isArray(scripts)) throw new Error("no list of scripts");
+      let granted = false;
+      for (const origin of PASSKEY_ORIGINS) {
+        if (await chrome.permissions.contains({ origins: [origin] })) granted = true;
+      }
+      return scripts.length === PASSKEY_SCRIPTS.length && granted;
+    } catch (_) {
+      if (attempt >= PASSKEY_MIGRATION_TRIES) return null;
+      await new Promise((resolve) => setTimeout(resolve, PASSKEY_MIGRATION_RETRY_MS * attempt));
+    }
+  }
+}
+
+// A new generation of the switch. `ifMissing`: only when no switch is stored yet
+// (the first read after an update). A failed write refuses, also for "on".
+function writePasskeySwitch(on, ifMissing = false) {
+  if (!ifMissing) {
+    passkeySwitchEpoch += 1;
+    passkeySwitchPending += 1;
+  }
+  const write = passkeySwitchWrite.then(async () => {
+    const stored = (await chrome.storage.local.get(PASSKEY_SWITCH))[PASSKEY_SWITCH];
+    if (ifMissing && stored !== undefined) {
+      return validPasskeySwitch(stored) ? stored : { on: false, generation: -1 };
+    }
+    const generation = validPasskeySwitch(stored) ? stored.generation + 1 : 1;
+    const next = { on, generation };
+    await chrome.storage.local.set({ [PASSKEY_SWITCH]: next });
+    return next;
+  });
+  passkeySwitchWrite = write.catch(() => {});
+  if (!ifMissing) passkeySwitchWrite.then(() => { passkeySwitchPending -= 1; });
+  return write.catch(() => ({ on: false, generation: -1 }));
+}
+
+// True while the request of `session` may go on: both scripts are registered,
+// the browser still grants the origin of the page, and the switch is on at the
+// generation that its port saw. The switch is read last, after the other
+// checks have awaited, so a turn off during them is seen. A caller that sends
+// to the app must also check passkeySwitchSteady(session) with nothing awaited
+// between that check and the send.
+async function passkeyRequestAllowed(session) {
+  session.switchEpoch = null;
+  if ((await registeredPasskeyScripts()).length !== PASSKEY_SCRIPTS.length) return false;
+  // passkeyOrigin allows secure origins and the local development origin: each has its
+  // own optional host permission.
+  const origin = session.peer && session.peer.origin;
+  if (typeof origin !== "string") return false;
+  const needed = origin.startsWith("https:" + "//") ? "https://*/*" : "http://localhost/*";
+  if (!(await grantedPasskeyOrigins()).includes(needed)) return false;
+  // A write that began before this read may not be stored yet: refuse.
+  if (passkeySwitchPending !== 0) return false;
+  const epoch = passkeySwitchEpoch;
+  const state = await readPasskeySwitch();
+  if (!state.on || state.generation !== session.generation) return false;
+  if (passkeySwitchPending !== 0 || passkeySwitchEpoch !== epoch) return false;
+  session.switchEpoch = epoch;
+  return true;
+}
+
+// Synchronous: no turn on or off began since the last passkeyRequestAllowed of
+// `session` said yes.
+function passkeySwitchSteady(session) {
+  return session.switchEpoch !== null && session.switchEpoch !== undefined &&
+    passkeySwitchPending === 0 && passkeySwitchEpoch === session.switchEpoch;
+}
 
 async function grantedPasskeyOrigins() {
   const granted = [];
@@ -1042,6 +1213,17 @@ async function registeredPasskeyScripts() {
     return await chrome.scripting.getRegisteredContentScripts({ ids: PASSKEY_SCRIPTS.map((script) => script.id) });
   } catch (_) {
     return [];
+  }
+}
+
+// True only when the browser answers that neither passkey script is
+// registered. A failed read is not taken as absent.
+async function passkeyScriptsAbsent() {
+  try {
+    const left = await chrome.scripting.getRegisteredContentScripts({ ids: PASSKEY_SCRIPTS.map((script) => script.id) });
+    return Array.isArray(left) && left.length === 0;
+  } catch (_) {
+    return false;
   }
 }
 
@@ -1065,9 +1247,10 @@ async function registerPasskeyScripts(matches) {
 }
 
 async function passkeyState() {
+  const state = await readPasskeySwitch();
   const scripts = await registeredPasskeyScripts();
   const granted = await grantedPasskeyOrigins();
-  return { ok: true, code: "ok", message: "", on: scripts.length === PASSKEY_SCRIPTS.length && granted.length > 0 };
+  return { ok: true, code: "ok", message: "", on: state.on && scripts.length === PASSKEY_SCRIPTS.length && granted.length > 0 };
 }
 
 // The popup asks the browser for the permission (a click of the owner), and
@@ -1080,20 +1263,37 @@ async function turnOnPasskeys() {
     return { ok: true, code: "ok", message: "", on: false };
   }
   passkeyIntent = 0;
+  // A failed turn on turns off again; `on` says whether that turn off landed.
   try {
     await registerPasskeyScripts(granted);
   } catch (_) {
-    return { ok: false, code: "fill_failed", message: "Apassy could not turn on passkeys in this browser.", on: false };
+    const off = await turnOffPasskeys();
+    return { ok: false, code: "fill_failed", message: "Apassy could not turn on passkeys in this browser.", on: off.on };
+  }
+  // The scripts first, then the switch: a request between the two is refused.
+  if (!(await writePasskeySwitch(true)).on) {
+    const off = await turnOffPasskeys();
+    return { ok: false, code: "fill_failed", message: "Apassy could not turn on passkeys in this browser.", on: off.on };
   }
   return passkeyState();
 }
 
+// The switch goes off first, so a request that comes while the scripts are
+// unregistered, or when unregistering fails, is already refused. Either one
+// is enough: a stored off (a valid new generation) refuses every request, and
+// so do absent scripts. When neither landed, passkeys may still serve pages:
+// the answer says so (ok false, on true). The open requests end either way.
 async function turnOffPasskeys() {
   passkeyIntent = 0;
+  const stored = validPasskeySwitch(await writePasskeySwitch(false));
   try {
     await unregisterPasskeyScripts();
-  } catch (_) { /* nothing registered */ }
-  for (const session of passkeyByTab.values()) endPasskey(session, NOT_ALLOWED);
+  } catch (_) { /* checked below */ }
+  const scriptsGone = await passkeyScriptsAbsent();
+  for (const session of [...passkeySessions]) endPasskey(session, NOT_ALLOWED);
+  if (!stored && !scriptsGone) {
+    return { ok: false, code: "fill_failed", message: "Apassy could not turn off passkeys in this browser.", on: true };
+  }
   return { ok: true, code: "ok", message: "", on: false };
 }
 
@@ -1101,10 +1301,26 @@ chrome.permissions.onAdded.addListener(() => {
   if (passkeyIntent && Date.now() - passkeyIntent < PASSKEY_INTENT_MS) turnOnPasskeys().catch(() => {});
 });
 
-// The owner removed the site access in the browser: follow it.
+// The granted passkey origins, or null when the browser could not answer.
+async function grantedPasskeyOriginsOrNull() {
+  const granted = [];
+  for (const origin of PASSKEY_ORIGINS) {
+    try {
+      if (await chrome.permissions.contains({ origins: [origin] })) granted.push(origin);
+    } catch (_) {
+      return null;
+    }
+  }
+  return granted;
+}
+
+// The owner removed the site access in the browser: follow it. A failed read
+// changes nothing: the browser runs no script on a site without access anyway,
+// and "off" is stored only from an answer of the browser.
 chrome.permissions.onRemoved.addListener(async () => {
   if (!(await registeredPasskeyScripts()).length) return;
-  const granted = await grantedPasskeyOrigins();
+  const granted = await grantedPasskeyOriginsOrNull();
+  if (granted === null) return;
   if (granted.length) await registerPasskeyScripts(granted).catch(() => {});
   else await turnOffPasskeys();
 });
@@ -1610,6 +1826,7 @@ const passkeyByTab = new Map();
 function endPasskey(session, reply) {
   if (session.done) return;
   session.done = true;
+  passkeySessions.delete(session);
   for (const timer of session.timers) clearTimeout(timer);
   session.timers = [];
   closeNative(session);
@@ -1653,8 +1870,14 @@ async function tabStillOn(peer) {
 function acceptPasskeyPort(port) {
   const session = {
     port, peer: passkeyPeer(port.sender), open: true, done: false, started: false,
-    native: null, timers: [], expect: null,
+    native: null, timers: [], expect: null, generation: null,
   };
+  passkeySessions.add(session);
+  // The generation of the switch when the bridge opened the port. A bridge from
+  // before a turn off gets no other one later.
+  session.ready = readPasskeySwitch().then(
+    (state) => { session.generation = state.on ? state.generation : null; },
+    () => { session.generation = null; });
   port.onDisconnect.addListener(() => {
     // The page cancelled, navigated, or closed: end the request in the app too.
     session.open = false;
@@ -1680,6 +1903,13 @@ async function startPasskey(session, message) {
   for (const timer of session.timers) clearTimeout(timer);
   session.timers = [];
   const { peer } = session;
+  await session.ready;
+  // Passkeys are off (or were turned off and on since this port opened): the
+  // browser handles the request, and the app never sees it.
+  if (session.done || session.generation === null || !(await passkeyRequestAllowed(session))) {
+    endPasskey(session, FALLBACK);
+    return;
+  }
   const request = parsePasskeyRequest(message, peer);
   if (!request) {
     endPasskey(session, FALLBACK);
@@ -1718,6 +1948,15 @@ async function startPasskey(session, message) {
     largeBlob: request.largeBlob || null,
   };
 
+  // The checks above awaited: look at the scripts, the grant and the switch
+  // once more. From here to the first message nothing is awaited, so a turn
+  // off or a new generation never reaches the app, not even as a connection.
+  if (!(await passkeyRequestAllowed(session)) || !passkeySwitchSteady(session)) {
+    endPasskey(session, FALLBACK);
+    return;
+  }
+  if (session.done) return;
+
   let native;
   try {
     native = chrome.runtime.connectNative(HOST);
@@ -1736,15 +1975,23 @@ async function startPasskey(session, message) {
     if (awaitingStatus) {
       awaitingStatus = false;
       if (!supportsTrustedGesture(answer)) delete wire.trusted_gesture;
-      // Navigation may have happened while the app answered status.
-      tabStillOn(peer).then((current) => {
+      // Navigation, or a turn off, may have happened while the app answered
+      // status. The switch is read last, and the request is sent with nothing
+      // awaited after that read.
+      tabStillOn(peer).then(async (current) => {
         if (session.done || session.native !== native) return;
-        if (!current) endPasskey(session, null);
+        if (!current) {
+          endPasskey(session, null);
+          return;
+        }
+        const allowed = await passkeyRequestAllowed(session);
+        if (session.done || session.native !== native) return;
+        if (!allowed || !passkeySwitchSteady(session)) endPasskey(session, FALLBACK);
         else native.postMessage(wire);
       }).catch(() => endPasskey(session, NOT_ALLOWED));
       return;
     }
-    if (holdRefusedOwnerRequest(native, wire, answer)) return;
+    if (holdRefusedOwnerRequest(native, wire, answer, session)) return;
     // One answer per passkey request: the host is done.
     closeNative(session);
     for (const timer of session.timers) clearTimeout(timer);
@@ -1810,8 +2057,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleLoginSave(message, sender).then(sendResponse, () => sendResponse(localError("host_failed")));
     return true;
   }
-  if (message && ["login_suggestions", "login_fill", "login_show", "login_create", "login_remote"].includes(message.type)) {
+  if (message && ["login_suggestions", "login_fill", "login_show", "login_create"].includes(message.type)) {
     handleLoginField(message, sender).then(sendResponse, () => sendResponse(localError("host_failed")));
+    return true;
+  }
+  if (message?.type === "login_wait_note") {
+    if (sender.id !== chrome.runtime.id || !sender.tab) return false;
+    remoteControlNote().then((note) => sendResponse({ ok: true, note }), () => sendResponse({ ok: true, note: "" }));
     return true;
   }
   if (sender.id !== chrome.runtime.id || !sender.url || sender.url !== chrome.runtime.getURL("popup.html")) {
@@ -1824,6 +2076,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // The tests drive the same handler that the popup uses.
 self.apassyHandle = handleMessage;
 // The unit checks reach the passkey parts the same way. Nothing secret is in them.
-self.apassyPasskeyTest = { passkeyPeer, passkeyRpId, parsePasskeyRequest, clientDataFor, checkPasskeyAnswer, cleanText };
+self.apassyPasskeyTest = { passkeyPeer, passkeyRpId, parsePasskeyRequest, clientDataFor, checkPasskeyAnswer, cleanText, readPasskeySwitch, passkeyRequestAllowed };
 
 self.apassyLoginTest = { handleLoginField, captureLoginTarget, targetCall, resolveLoginTarget, updateLogin, loginAccessChange, recentLoginResult, rememberLoginResult };

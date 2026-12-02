@@ -23,6 +23,12 @@ enum CoverPolicy {
         }
     }
 
+    /// Whether revealed values go when the app enters `phase`: whenever the cover shows. A prompt
+    /// of the app keeps them, as it keeps the screen; the background always drops them.
+    static func dropsRevealed(phase: AppPhase, systemPromptDepth: Int) -> Bool {
+        isCovered(phase: phase, systemPromptDepth: systemPromptDepth)
+    }
+
     /// Whether the app asks the Mac for the inbox. It stops in the background only: the short
     /// inactive moments (a prompt, the notification shade) do not end the polling.
     static func polls(in phase: AppPhase) -> Bool {

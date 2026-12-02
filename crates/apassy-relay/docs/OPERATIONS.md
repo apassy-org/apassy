@@ -767,7 +767,8 @@ What the alpha does not do:
 - Approvals in an app, on the web, or in Slack. The owner decides at the terminal of the host.
 - Keep-alive to upstream hosts, HTTP/2, WebSocket, `Upgrade`, server-sent events through the tunnel.
 - Rewriting of redirects. A `Location` header passes through. A client that follows it goes to the real host with a placeholder and fails.
-- Compressed upstream responses (a 502), request bodies over 8 MiB (a 413), AWS SigV4 and other signed requests.
+- Compressed upstream responses and bodies with a transfer coding other than `chunked` (a 502), request bodies over 8 MiB (a 413), AWS SigV4 and other signed requests.
+- Cookies. The proxy drops `Cookie`/`Cookie2` from requests and `Set-Cookie`/`Set-Cookie2` from answers (SPEC section 12), so a site that keeps its session in a cookie does not work through `/p/`.
 - Items that are not HTTP API keys, such as a Postgres URL.
 - The `gh` CLI. Only `GITHUB_API_URL` is set.
 - Sessions that survive a restart.

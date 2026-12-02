@@ -40,7 +40,7 @@ The C interface is the only `unsafe` code, in its own crate; the `apassy` crate 
 
 - Each reveal, copy, large-type view, or one-time code of a secret field needs a fresh Face ID match (no reuse window), or the passphrase when Face ID fails or is not set up. Plain fields (a username, a host, a website) need no check.
 - A copy goes to the pasteboard of this iPhone only (`localOnly`), so Universal Clipboard never carries it to a Mac where an agent could read the pasteboard. It expires after 60 seconds by default (30 seconds to 5 minutes in Settings), and a secret is marked concealed.
-- The app covers its content whenever it is not active, as the companion does, and drops revealed values in the background and after 30 seconds on screen.
+- The app covers its content whenever it is not active, as the companion does, and drops revealed values in the background and after 30 seconds on screen. Since the hardening of 2026-12-01 it also drops them at any inactive moment except its own Face ID or camera prompt, and a reveal, copy, one-time code, import, or export that spans an owner check is bound to the vault session (`VaultModel.Session`): a lock, the background, or a vault switch during it shows or copies nothing, and an import stops ("The import stopped: the vault closed.").
 - Each reveal is in the item's history ("Secret values shown"), as on the Mac. The history of reveals is local.
 
 ### 5. Password AutoFill

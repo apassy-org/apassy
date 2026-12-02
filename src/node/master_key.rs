@@ -9,13 +9,19 @@
 //! the key seals, so it protects them only by the file modes (`crate::net::sealed_key`,
 //! "What the seal protects").
 //!
+//! A key file that moved into the Keychain is removed, and a failed removal is an
+//! error, not a Keychain success. A plaintext file left beside a Keychain key (a crash
+//! between the two steps, or a removal that failed) is removed at the next start only
+//! when it holds the same key; any other `master.key` stays, and the node does not start
+//! until the owner moves it away (`key_mixed_state`).
+//!
 //! The node holds metadata only, never a value (decision 2). So a lost key costs nothing
 //! secret: the old node directory moves aside (`node-lost-<time>`), a new empty node
 //! starts, and the owner adds the cloud agents again. A Touch ID that the owner cancels
 //! makes no new key.
 
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -186,47 +192,193 @@ pub(super) fn ensure_private_dir(dir: &Path) -> Result<(), NodeError> {
     }
 }
 
-/// The key file: `None` when there is none. A file that others can read, a link, or a
-/// file of the wrong length is refused: the owner removes it.
-fn read_key_file(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, NodeError> {
+/// The device and inode of a file, to remove only the file that was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileId {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+}
+
+/// A key file as it was read.
+struct PlainKey {
+    /// At most `KEY_BYTES + 1` bytes.
+    bytes: Zeroizing<Vec<u8>>,
+    id: FileId,
+    mode: u32,
+}
+
+/// Why a key file was not read.
+enum PlainError {
+    /// A link, a folder, or another thing that is not a plain file.
+    NotPlain,
+    /// It changed while it was read.
+    Changed,
+    Unreadable,
+}
+
+/// The key file at `path` without following a link: `None` when there is none. The file
+/// that was opened must be the file that `lstat` saw.
+fn read_plain(path: &Path) -> Result<Option<PlainKey>, PlainError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => {
+        Err(_) => return Err(PlainError::Unreadable),
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(PlainError::NotPlain);
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|_| PlainError::Unreadable)?;
+    let opened = file.metadata().map_err(|_| PlainError::Unreadable)?;
+    if !opened.is_file() || FileId::of(&opened) != FileId::of(&meta) {
+        return Err(PlainError::Changed);
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(KEY_BYTES + 1));
+    Read::by_ref(&mut file)
+        .take(KEY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| PlainError::Unreadable)?;
+    Ok(Some(PlainKey {
+        bytes,
+        id: FileId::of(&opened),
+        mode: opened.mode(),
+    }))
+}
+
+/// The key file: `None` when there is none. A file that others can read, a link, or a
+/// file of the wrong length is refused: the owner removes it.
+fn read_key_file(path: &Path) -> Result<Option<PlainKey>, NodeError> {
+    let plain = match read_plain(path) {
+        Ok(Some(plain)) => plain,
+        Ok(None) => return Ok(None),
+        Err(PlainError::NotPlain) => {
+            return Err(node_error(
+                "key_failed",
+                "The node key file is not a plain file.",
+            ));
+        }
+        Err(PlainError::Changed | PlainError::Unreadable) => {
             return Err(node_error(
                 "key_failed",
                 "The node key file cannot be read.",
             ));
         }
     };
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return Err(node_error(
-            "key_failed",
-            "The node key file is not a plain file.",
-        ));
-    }
-    if meta.mode() & 0o077 != 0 {
+    if plain.mode & 0o077 != 0 {
         return Err(node_error(
             "key_failed",
             "Other users can read the node key file. Remove it; Apassy makes a new node.",
         ));
     }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .open(path)
-        .map_err(|_| node_error("key_failed", "The node key file cannot be read."))?;
-    let mut key = Zeroizing::new(Vec::with_capacity(KEY_BYTES + 1));
-    Read::by_ref(&mut file)
-        .take(KEY_BYTES as u64 + 1)
-        .read_to_end(&mut key)
-        .map_err(|_| node_error("key_failed", "The node key file cannot be read."))?;
-    if key.len() != KEY_BYTES {
+    if plain.bytes.len() != KEY_BYTES {
         return Err(node_error(
             "key_failed",
             "The node key file has the wrong length. Remove it; Apassy makes a new node.",
         ));
     }
-    Ok(Some(key))
+    Ok(Some(plain))
+}
+
+/// Compare two keys in a time that does not depend on where they differ.
+fn same_key(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Removes a file. Tests give one that fails.
+type Unlink<'a> = &'a dyn Fn(&Path) -> io::Result<()>;
+
+fn mixed(path: &Path, why: &str) -> NodeError {
+    node_error(
+        "key_mixed_state",
+        format!(
+            "The node key is in the Keychain, but the plaintext key file {} {why}",
+            path.display()
+        ),
+    )
+}
+
+/// Remove the key file `path` that was read as `id`: only when it is still that file. A
+/// file that is gone already is fine; a failed removal is an error.
+fn remove_plain(path: &Path, id: FileId, unlink: Unlink<'_>) -> Result<(), NodeError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && FileId::of(&meta) == id => {}
+        Ok(_) => {
+            return Err(mixed(
+                path,
+                "changed while Apassy removed it. Check it, move it out of the node folder, and start the node again.",
+            ));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => {
+            return Err(mixed(
+                path,
+                "cannot be checked for removal. Remove it, then start the node again.",
+            ));
+        }
+    }
+    match unlink(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(mixed(
+                path,
+                &format!(
+                    "cannot be removed ({}). Remove it, then start the node again.",
+                    error.kind()
+                ),
+            ));
+        }
+    }
+    // The removal survives a crash; if not, the next start finds the same key and
+    // removes the file again.
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// At a start with the key in the Keychain: a `master.key` left beside it is removed
+/// when it holds the same key. Anything else there is refused and left as it is.
+fn clear_leftover(path: &Path, key: &[u8], unlink: Unlink<'_>) -> Result<(), NodeError> {
+    let plain = match read_plain(path) {
+        Ok(None) => return Ok(()),
+        Ok(Some(plain)) => plain,
+        Err(PlainError::NotPlain) => {
+            return Err(mixed(
+                path,
+                "is not a plain file. Apassy leaves it as it is: move it out of the node folder, then start the node again.",
+            ));
+        }
+        Err(PlainError::Changed | PlainError::Unreadable) => {
+            return Err(mixed(
+                path,
+                "cannot be read. Apassy leaves it as it is: move it out of the node folder, then start the node again.",
+            ));
+        }
+    };
+    if !same_key(&plain.bytes, key) {
+        return Err(mixed(
+            path,
+            "holds another key. Apassy leaves it as it is: move it out of the node folder, then start the node again.",
+        ));
+    }
+    remove_plain(path, plain.id, unlink)
 }
 
 /// Write a new key file with mode 0600. An existing file is not replaced.
@@ -270,20 +422,35 @@ fn retire(dir: &Path) -> Result<Option<PathBuf>, NodeError> {
 /// the file when the Keychain is unavailable. A key file of an earlier fallback moves
 /// into the Keychain once the Keychain works.
 pub fn open_key(store: &dyn KeyStore, dir: &Path) -> Result<MasterKey, NodeError> {
+    open_key_with(store, dir, &|path| fs::remove_file(path))
+}
+
+fn open_key_with(
+    store: &dyn KeyStore,
+    dir: &Path,
+    unlink: Unlink<'_>,
+) -> Result<MasterKey, NodeError> {
     ensure_private_dir(dir)?;
     let file = dir.join(KEY_FILE);
     match store.read() {
-        Ok(Some(key)) if key.len() == KEY_BYTES => Ok(MasterKey {
-            secret: NodeSecret::new(hex(&key).to_string()),
-            source: KeySource::Keychain,
-            retired: None,
-        }),
+        Ok(Some(key)) if key.len() == KEY_BYTES => {
+            clear_leftover(&file, &key, unlink)?;
+            Ok(MasterKey {
+                secret: NodeSecret::new(hex(&key).to_string()),
+                source: KeySource::Keychain,
+                retired: None,
+            })
+        }
         Ok(_) => {
-            if let Some(key) = read_key_file(&file)? {
-                store.store(&key).map_err(|error| store_error(&error))?;
-                let _ = fs::remove_file(&file);
+            if let Some(plain) = read_key_file(&file)? {
+                store
+                    .store(&plain.bytes)
+                    .map_err(|error| store_error(&error))?;
+                // The Keychain has the key now. The plaintext copy must go: a failed
+                // removal is no Keychain success, and the next start retries it.
+                remove_plain(&file, plain.id, unlink)?;
                 return Ok(MasterKey {
-                    secret: NodeSecret::new(hex(&key).to_string()),
+                    secret: NodeSecret::new(hex(&plain.bytes).to_string()),
                     source: KeySource::Keychain,
                     retired: None,
                 });
@@ -298,9 +465,9 @@ pub fn open_key(store: &dyn KeyStore, dir: &Path) -> Result<MasterKey, NodeError
             })
         }
         Err(KeyStoreError::Unavailable) => {
-            if let Some(key) = read_key_file(&file)? {
+            if let Some(plain) = read_key_file(&file)? {
                 return Ok(MasterKey {
-                    secret: NodeSecret::new(hex(&key).to_string()),
+                    secret: NodeSecret::new(hex(&plain.bytes).to_string()),
                     source: KeySource::File,
                     retired: None,
                 });
@@ -421,6 +588,125 @@ pub(crate) mod tests {
         assert_eq!(moved.source, KeySource::Keychain);
         assert_eq!(moved.secret.expose(), first.secret.expose());
         assert!(!node.join(KEY_FILE).exists());
+    }
+
+    fn refuse_unlink(_: &Path) -> io::Result<()> {
+        Err(io::Error::from(ErrorKind::PermissionDenied))
+    }
+
+    fn file_key(node: &Path, key: &[u8]) {
+        ensure_private_dir(node).unwrap();
+        write_key_file(&node.join(KEY_FILE), key).unwrap();
+    }
+
+    /// The file key moved into the Keychain, but the file cannot be removed: no
+    /// Keychain success. The next start removes it.
+    #[test]
+    fn a_failed_removal_after_the_move_is_a_mixed_state_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        let key = [7u8; KEY_BYTES];
+        file_key(&node, &key);
+        let keys = FakeKeys::empty();
+        let error = open_key_with(&keys, &node, &refuse_unlink).unwrap_err();
+        assert_eq!(error.code, "key_mixed_state");
+        assert!(
+            error.message.contains("cannot be removed"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains(KEY_FILE), "{}", error.message);
+        assert!(!error.message.contains(&*hex(&key)), "no key in the error");
+        assert_eq!(keys.key.lock().unwrap().as_deref(), Some(&key[..]));
+        assert!(node.join(KEY_FILE).exists(), "the file stays");
+        // A start with the same failing removal fails the same way, from the Keychain.
+        let again = open_key_with(&keys, &node, &refuse_unlink).unwrap_err();
+        assert_eq!(again.code, "key_mixed_state");
+        // A start that can remove it opens the node with the key and removes the file.
+        let opened = open_key(&keys, &node).unwrap();
+        assert_eq!(opened.source, KeySource::Keychain);
+        assert_eq!(opened.secret.expose(), &*hex(&key));
+        assert!(!node.join(KEY_FILE).exists());
+    }
+
+    /// A crash after the Keychain store and before the removal: the next start sees the
+    /// same key in both and removes the file, also one that others could read.
+    #[test]
+    fn an_interrupted_move_is_finished_at_the_next_start() {
+        for mode in [0o600, 0o644] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = dir.path().join("node");
+            let key = [9u8; KEY_BYTES];
+            file_key(&node, &key);
+            fs::set_permissions(node.join(KEY_FILE), fs::Permissions::from_mode(mode)).unwrap();
+            let keys = FakeKeys::empty();
+            *keys.key.lock().unwrap() = Some(key.to_vec());
+            let opened = open_key(&keys, &node).unwrap();
+            assert_eq!(opened.source, KeySource::Keychain);
+            assert_eq!(opened.secret.expose(), &*hex(&key));
+            assert!(!node.join(KEY_FILE).exists(), "mode {mode:o}");
+        }
+    }
+
+    /// A `master.key` beside a Keychain key that is not the same key, not a key, or not
+    /// a plain file is never removed: the node does not start until the owner looks.
+    #[test]
+    fn a_mismatched_leftover_is_kept_and_refused() {
+        let key = [1u8; KEY_BYTES];
+        let keychain = || {
+            let keys = FakeKeys::empty();
+            *keys.key.lock().unwrap() = Some(key.to_vec());
+            keys
+        };
+        // Another key, a short file, a long file.
+        let others: [&[u8]; 3] = [&[2u8; KEY_BYTES], b"short", &[1u8; KEY_BYTES + 1]];
+        for other in others {
+            let dir = tempfile::tempdir().unwrap();
+            let node = dir.path().join("node");
+            ensure_private_dir(&node).unwrap();
+            fs::write(node.join(KEY_FILE), other).unwrap();
+            let error = open_key(&keychain(), &node).unwrap_err();
+            assert_eq!(error.code, "key_mixed_state");
+            assert!(error.message.contains("another key"), "{}", error.message);
+            assert_eq!(fs::read(node.join(KEY_FILE)).unwrap(), other, "kept");
+        }
+        // A link to a file with the same key: neither is removed.
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        ensure_private_dir(&node).unwrap();
+        let target = dir.path().join("elsewhere.key");
+        fs::write(&target, key).unwrap();
+        std::os::unix::fs::symlink(&target, node.join(KEY_FILE)).unwrap();
+        let error = open_key(&keychain(), &node).unwrap_err();
+        assert_eq!(error.code, "key_mixed_state");
+        assert!(
+            error.message.contains("not a plain file"),
+            "{}",
+            error.message
+        );
+        assert!(
+            fs::symlink_metadata(node.join(KEY_FILE))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&target).unwrap(), key);
+        // A folder of that name stays too.
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        fs::create_dir_all(node.join(KEY_FILE)).unwrap();
+        assert_eq!(
+            open_key(&keychain(), &node).unwrap_err().code,
+            "key_mixed_state"
+        );
+        assert!(node.join(KEY_FILE).is_dir());
+        // The same key, but the removal fails: an error, and the file stays.
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        file_key(&node, &key);
+        let error = open_key_with(&keychain(), &node, &refuse_unlink).unwrap_err();
+        assert_eq!(error.code, "key_mixed_state");
+        assert!(node.join(KEY_FILE).exists());
     }
 
     #[test]

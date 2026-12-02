@@ -33,3 +33,8 @@ rejects the pre-evaluated context, a fresh system-context retry preserves unlock
 availability without weakening the ACL. Physical Touch ID, non-activation,
 accessibility, light/dark layout, and keychain context reuse need runtime review.
 No release or runtime acceptance is asserted by this source change.
+
+Amendment 2026-12-02: the panel uses the pop-up menu window level and joins every
+Space and full-screen app, so it stays above the question window, which the app
+now raises to the status level ([ADR 0030](0030-owner-check-window.md), amendment
+2026-12-02).

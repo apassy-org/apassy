@@ -1664,6 +1664,9 @@ pub(super) fn prepare_restored(conn: &mut Connection) -> VaultResult<()> {
     super::answers::forget_all(&tx)?;
     tx.execute("DELETE FROM bouncer_scope", [])
         .map_err(|_| err(VaultErrorKind::Storage))?;
+    // The programs that the owner allowed for a capture: the owner allows them again.
+    tx.execute("DELETE FROM program_approval", [])
+        .map_err(|_| err(VaultErrorKind::Storage))?;
     // A restored device is not trusted either. The owner pairs each iPhone again, and
     // the listener gets a new certificate and starts off (ADR 0020).
     super::companion::prepare_restored(&tx)?;

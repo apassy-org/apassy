@@ -671,6 +671,7 @@ fn fixture() -> Fixture {
         bouncer: None,
         model_gate: None,
         prompts: Arc::new(PromptStore::new(Vec::new())),
+        program_dir: std::path::PathBuf::new(),
     };
     Fixture {
         _dir: dir,

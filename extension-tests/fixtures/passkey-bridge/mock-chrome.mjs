@@ -163,11 +163,44 @@ export function senderFor(origin, extra = {}) {
   };
 }
 
-export function loadBackground({ permissions = [] } = {}) {
+// The two passkey scripts as the extension registers them when passkeys are on.
+export const PASSKEY_SCRIPT_RECORDS = Object.freeze([
+  { id: "apassy-passkey-page", js: ["passkey-page.js"], world: "MAIN" },
+  { id: "apassy-passkey-bridge", js: ["passkey-bridge.js"], world: "ISOLATED" },
+]);
+export const PASSKEY_ORIGINS = Object.freeze(["https://*/*", "http://localhost/*"]);
+
+// passkeys: start as a browser where the owner turned passkeys on: both scripts
+// registered, both optional host permissions granted, and the switch stored on.
+// stored: the initial chrome.storage.local (it wins over `passkeys` for the switch).
+export function loadBackground({ permissions = [], passkeys = false, stored } = {}) {
   const clock = new FakeClock();
   const natives = [];
   const registered = new Map();
   const granted = new Set(permissions);
+  // chrome.storage.local, and the order of the calls that change passkey state.
+  const storage = new Map();
+  const log = [];
+  const storageFaults = { read: false, write: false };
+  // The next N calls of getRegisteredContentScripts (scripts) or of
+  // permissions.contains (permissions) reject, as a transient browser error.
+  const apiFaults = { scripts: 0, permissions: 0 };
+  const fault = (name) => {
+    if (apiFaults[name] <= 0) return;
+    apiFaults[name] -= 1;
+    throw new Error(`${name} read failed`);
+  };
+  if (passkeys) {
+    for (const origin of PASSKEY_ORIGINS) granted.add(origin);
+    for (const script of PASSKEY_SCRIPT_RECORDS) {
+      registered.set(script.id, {
+        ...structuredClone(script), matches: [...PASSKEY_ORIGINS], runAt: "document_start",
+        allFrames: false, matchOriginAsFallback: false, persistAcrossSessions: true,
+      });
+    }
+    storage.set("passkeySwitch", { on: true, generation: 1 });
+  }
+  for (const [key, value] of Object.entries(stored || {})) storage.set(key, structuredClone(value));
   const tabs = new Map();
   // documentId -> the origin of that document. A test sets it for its sender.
   const documents = new Map();
@@ -204,15 +237,53 @@ export function loadBackground({ permissions = [] } = {}) {
   const chrome = {
     runtime,
     permissions: {
-      contains: async ({ origins }) => origins.every((o) => granted.has(o)),
+      contains: async ({ origins }) => {
+        fault("permissions");
+        return origins.every((o) => granted.has(o));
+      },
       onAdded: event(),
       onRemoved: event(),
     },
+    storage: {
+      local: {
+        // Like the browser: a string, an array of keys, an object of defaults, or nothing.
+        get: async (keys) => {
+          if (storageFaults.read) throw new Error("storage read failed");
+          const wanted = keys == null ? [...storage.keys()]
+            : typeof keys === "string" ? [keys]
+            : Array.isArray(keys) ? keys : Object.keys(keys);
+          const out = {};
+          for (const key of wanted) {
+            if (storage.has(key)) out[key] = structuredClone(storage.get(key));
+            else if (keys && typeof keys === "object" && !Array.isArray(keys)) out[key] = structuredClone(keys[key]);
+          }
+          return out;
+        },
+        set: async (items) => {
+          if (storageFaults.write) throw new Error("storage write failed");
+          for (const [key, value] of Object.entries(items)) {
+            storage.set(key, structuredClone(value));
+            log.push({ op: "storage.set", key, value: structuredClone(value) });
+          }
+        },
+        remove: async (keys) => {
+          for (const key of [].concat(keys)) storage.delete(key);
+        },
+      },
+    },
     scripting: {
-      registerContentScripts: async (list) => { for (const s of list) registered.set(s.id, structuredClone(s)); },
-      unregisterContentScripts: async ({ ids }) => { for (const id of ids) registered.delete(id); },
-      getRegisteredContentScripts: async ({ ids } = {}) =>
-        [...registered.values()].filter((s) => !ids || ids.includes(s.id)).map((s) => structuredClone(s)),
+      registerContentScripts: async (list) => {
+        for (const s of list) registered.set(s.id, structuredClone(s));
+        log.push({ op: "register", ids: list.map((s) => s.id) });
+      },
+      unregisterContentScripts: async ({ ids }) => {
+        for (const id of ids) registered.delete(id);
+        log.push({ op: "unregister", ids: [...ids] });
+      },
+      getRegisteredContentScripts: async ({ ids } = {}) => {
+        fault("scripts");
+        return [...registered.values()].filter((s) => !ids || ids.includes(s.id)).map((s) => structuredClone(s));
+      },
       executeScript: async (details) => {
         // The liveness check of a document: like the browser, it fails for a
         // document that is gone, and runs in the frame of that document.
@@ -265,6 +336,12 @@ export function loadBackground({ permissions = [] } = {}) {
     natives,
     registered,
     granted,
+    storage,
+    // Set read or write to true and chrome.storage.local rejects that call.
+    storageFaults,
+    // Set a count and that many reads of the scripts or of the permissions reject.
+    apiFaults,
+    log,
     tabs,
     documents,
     scripts,

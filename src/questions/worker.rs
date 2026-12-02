@@ -1149,6 +1149,14 @@ impl QuestionsWorker {
         id
     }
 
+    /// Take a remote question out of the view as the lister does when it settles, for a
+    /// test of the window.
+    #[cfg(test)]
+    pub(crate) fn remove_remote_for_test(&self, qid: &str) {
+        lock(&self.shared.remote).open.remove(qid);
+        self.shared.publish_remote();
+    }
+
     /// Stop the threads and wait for them.
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);

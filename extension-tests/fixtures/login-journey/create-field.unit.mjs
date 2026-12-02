@@ -184,13 +184,15 @@ test("a saved login fill with a confirmation left empty is reported, never as fu
   }
 });
 
-test("login_remote says whether this browser allows remote control (metadata only)", async () => {
-  for (const [identity, remote] of [[{ browser: "Helium" }, true], [null, false]]) {
+test("the waiting note follows asks_each_time of the app's bypass_status answer (metadata only)", async () => {
+  for (const [asks, note] of [[true, "Asks each time: this browser allows remote control"], [false, ""], [undefined, ""]]) {
     const { bg } = setup();
-    bg.setHost((request, { port }) => port.postMessage(ok({ type: "bypass", identity, remaining: null })));
-    const sender = senderFor(ORIGIN, { url: URL, tab: { id: 5, url: URL } });
-    const reply = await bg.context.apassyLoginTest.handleLoginField({ type: "login_remote", token: TOKEN }, sender);
-    assert.deepEqual([reply.ok, reply.remote], [true, remote]);
+    bg.setHost((request, { port }) => port.postMessage(ok({ type: "bypass", identity: null, remaining: null,
+      ...(asks === undefined ? {} : { asks_each_time: asks }) })));
+    const reply = await new Promise((resolve) => {
+      bg.chrome.runtime.onMessage.fire({ type: "login_wait_note" }, senderFor(ORIGIN, { url: URL, tab: { id: 5, url: URL } }), resolve);
+    });
+    assert.deepEqual([reply.ok, reply.note], [true, note]);
     assert.deepEqual(bg.natives.map((n) => n.sent[0].cmd), ["bypass_status"]);
   }
 });
@@ -215,7 +217,7 @@ test("Fill Again: the login that Use Strong Password saved can be filled in the 
 });
 
 test("the worker routes every field message of a content script to the field handler", async () => {
-  for (const type of ["login_suggestions", "login_fill", "login_show", "login_create", "login_remote"]) {
+  for (const type of ["login_suggestions", "login_fill", "login_show", "login_create", "login_wait_note"]) {
     const { bg } = setup();
     bg.setHost((request, { port }) => port.postMessage(ok({ type: "bypass", identity: null, remaining: null })));
     const reply = await new Promise((resolve) => {

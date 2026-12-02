@@ -47,7 +47,13 @@ impl InstanceIdentity {
         let browser = match self.bundle_id.as_str() {
             "net.imput.helium" => "Helium",
             "com.google.Chrome" => "Google Chrome",
-            other => other,
+            "com.google.Chrome.beta" => "Google Chrome Beta",
+            "com.google.Chrome.dev" => "Google Chrome Dev",
+            "com.google.Chrome.canary" => "Google Chrome Canary",
+            other => super::install::BROWSERS
+                .iter()
+                .find(|browser| browser.bundle_id == other)
+                .map_or(other, |browser| browser.name),
         };
         let transport = match self.debugging.as_str() {
             "pipe" => "remote debugging via pipe".to_owned(),
@@ -171,5 +177,29 @@ mod tests {
         }
         delete(&mut profiles, &id);
         assert!(profiles.is_empty());
+    }
+
+    #[test]
+    fn the_description_names_each_chrome_channel() {
+        let id = InstanceIdentity {
+            bundle_id: "com.google.Chrome.canary".into(),
+            team_id: "EQHXZ8M8AV".into(),
+            user_data_root: "/tmp/owner".into(),
+            debugging: "pipe".into(),
+            unsafe_switches: vec!["remote-debugging-pipe".into()],
+        };
+        assert!(
+            id.description()
+                .starts_with("Google Chrome Canary instance")
+        );
+        let unknown = InstanceIdentity {
+            bundle_id: "org.example.browser".into(),
+            ..id
+        };
+        assert!(
+            unknown
+                .description()
+                .starts_with("org.example.browser instance")
+        );
     }
 }

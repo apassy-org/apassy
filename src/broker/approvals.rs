@@ -207,6 +207,18 @@ pub enum AnswerKind {
     /// "Development" or "Production": the owner corrects the environment of an item whose
     /// production value is only a default (`QuestionItem::unconfirmed`).
     CorrectEnvironment,
+    /// "Allow This Program": a capture of a known token command of a program of the user
+    /// runs once, and its program is kept by its content for the agent in the project
+    /// (owner decision D2). Only on this Mac: a card never names it
+    /// ([`AnswerKind::remote`]).
+    AllowProgram,
+}
+
+impl AnswerKind {
+    /// The answer can be on a card for an iPhone, a Watch, or another Mac.
+    pub fn remote(self) -> bool {
+        self != Self::AllowProgram
+    }
 }
 
 /// What "Allow ACTION in PROJECT" or "Allow production for PROJECT: ACTION" remembers
@@ -268,6 +280,26 @@ pub fn folder_is_broad(folder: &str) -> bool {
     folder_is_broad_with(Path::new(folder), home.as_deref())
 }
 
+/// A command as a shell would read it: an argument with a space or a quote is quoted.
+/// The question window and the Touch ID text of Allow once show it this way.
+pub fn shell_words(command: &[String]) -> String {
+    command
+        .iter()
+        .map(|arg| {
+            let plain = !arg.is_empty()
+                && arg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c));
+            if plain {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// A path for a card or a dialog: control and direction characters become `?`, and a
 /// path longer than `max` characters keeps its start and its end around `…`. Only the
 /// text on screen changes. A proof always names the exact path.
@@ -278,10 +310,13 @@ pub fn shown_path(path: &str, max: usize) -> String {
             // Foundation's controlCharacters also contains Unicode format (Cf)
             // scalars. Keep display text acceptable to the native owner prompt.
             // Unicode 17: ucd/extracted/DerivedGeneralCategory.txt, category Cf.
+            // Line and paragraph separators (Zl, Zp) would break the one line too.
             let hidden = c.is_control()
                 || matches!(
                     c,
                     '\u{00AD}'
+                        | '\u{2028}'
+                        | '\u{2029}'
                         | '\u{0600}'..='\u{0605}'
                         | '\u{061C}'
                         | '\u{06DD}'
@@ -480,13 +515,16 @@ enum Answer {
     ApproveInProject,
     /// Approve the run and allow production (ADR 0025 §3b).
     AllowProduction,
+    /// Approve the capture and keep its program ("Allow This Program").
+    ApproveProgram,
     Deny,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalOutcome {
     Approved,
-    /// The owner approved with "Approve and remember".
+    /// The owner approved with "Approve and remember", or a capture with "Allow This
+    /// Program".
     ApprovedAndRemembered,
     /// The owner approved a first use with "Allow in this folder" (ADR 0024).
     ApprovedAndGranted,
@@ -655,6 +693,9 @@ struct QueueState {
     /// When each waiting run started to wait. It is not part of the run, so the
     /// equality of two runs (and an owner proof for one) does not depend on it.
     waiting_since: BTreeMap<u64, Instant>,
+    /// When each waiting run stops waiting. [`ApprovalQueue::approve`] refuses a run past
+    /// it under the queue lock, so a decision that its waiter finds was taken in time.
+    deadlines: BTreeMap<u64, Instant>,
     /// How the latest runs ended, oldest first ([`ApprovalQueue::take_ended`]).
     ended: std::collections::VecDeque<RunEnd>,
     /// The device of an answer through the relay that the questions worker hands to the
@@ -826,6 +867,27 @@ impl ApprovalQueue {
             .collect()
     }
 
+    /// Runs that wait for a decision, oldest first, with the time left until each one
+    /// stops waiting: its own deadline, which can be shorter than the broker's wait (a
+    /// mail send ends with its task). The question window shows this time.
+    pub fn pending_with_left(&self) -> Vec<(PendingRun, Duration)> {
+        let state = self.state();
+        let now = Instant::now();
+        state
+            .pending
+            .iter()
+            .map(|run| {
+                let left = state
+                    .deadlines
+                    .get(&run.id)
+                    .map_or(Duration::ZERO, |deadline| {
+                        deadline.saturating_duration_since(now)
+                    });
+                (run.clone(), left)
+            })
+            .collect()
+    }
+
     /// Approve a waiting run (goal item A4). `proof` must come from
     /// [`OwnerGate::authorize`] for [`OwnerAction::ApproveRun`] or
     /// [`OwnerAction::ApproveAndRemember`], with the run exactly as it waits now. A
@@ -842,6 +904,7 @@ impl ApprovalQueue {
             OwnerAction::ApproveAndGrant { .. } => Answer::ApproveAndGrant,
             OwnerAction::ApproveInProject { .. } => Answer::ApproveInProject,
             OwnerAction::AllowProduction { .. } => Answer::AllowProduction,
+            OwnerAction::ApproveProgram(_) => Answer::ApproveProgram,
             _ => Answer::Approve,
         };
         let method = proof.method();
@@ -849,6 +912,10 @@ impl ApprovalQueue {
         // Waiting for the queue mutex must not preserve expired/revoked authority.
         if !proof.is_fresh() {
             return Err(ApprovalRefusal::Stale);
+        }
+        // A run past its deadline no longer waits, also before its waiter wakes to end it.
+        if Self::past_deadline(&state, confirmed.id) {
+            return Err(ApprovalRefusal::NotWaiting);
         }
         if let Some(question) = state.questions.get(&confirmed.id) {
             proof
@@ -859,6 +926,15 @@ impl ApprovalQueue {
             None => Err(ApprovalRefusal::NotWaiting),
             Some(waiting) if waiting != confirmed => Err(ApprovalRefusal::Changed),
             Some(waiting) if answer == Answer::ApproveAndRemember && waiting.remember.is_none() => {
+                Err(ApprovalRefusal::NothingToRemember)
+            }
+            Some(waiting)
+                if answer == Answer::ApproveProgram
+                    && !waiting
+                        .question
+                        .valid_answers
+                        .contains(&AnswerKind::AllowProgram) =>
+            {
                 Err(ApprovalRefusal::NothingToRemember)
             }
             Some(waiting) => {
@@ -906,6 +982,11 @@ impl ApprovalQueue {
                     }
                     _ => None,
                 };
+                // Checking the proof can wait on the owner window's lifecycle probe:
+                // the deadline is checked again just before the decision, under the lock.
+                if Self::past_deadline(&state, confirmed.id) {
+                    return Err(ApprovalRefusal::NotWaiting);
+                }
                 Self::settle(
                     &mut state,
                     confirmed.id,
@@ -919,6 +1000,14 @@ impl ApprovalQueue {
                 Ok(())
             }
         }
+    }
+
+    /// True when the run `id` is past its deadline now.
+    fn past_deadline(state: &QueueState, id: u64) -> bool {
+        state
+            .deadlines
+            .get(&id)
+            .is_some_and(|deadline| Instant::now() >= *deadline)
     }
 
     fn evaluation_choice(
@@ -1238,6 +1327,7 @@ impl ApprovalQueue {
         let answered_on = state.answer_devices.remove(&id);
         state.pending.retain(|run| run.id != id);
         state.waiting_since.remove(&id);
+        state.deadlines.remove(&id);
         state.offers.remove(&id);
         state.evaluation_offers.remove(&id);
         state.questions.remove(&id);
@@ -1261,7 +1351,9 @@ impl ApprovalQueue {
             Answer::Approve | Answer::ApproveInProject | Answer::AllowProduction => {
                 ApprovalOutcome::Approved
             }
-            Answer::ApproveAndRemember => ApprovalOutcome::ApprovedAndRemembered,
+            Answer::ApproveAndRemember | Answer::ApproveProgram => {
+                ApprovalOutcome::ApprovedAndRemembered
+            }
             Answer::ApproveAndGrant => ApprovalOutcome::ApprovedAndGranted,
             Answer::Deny => ApprovalOutcome::Denied,
         }
@@ -1273,6 +1365,7 @@ impl ApprovalQueue {
         state.answer_devices.remove(&id);
         state.pending.retain(|pending| pending.id != id);
         state.waiting_since.remove(&id);
+        state.deadlines.remove(&id);
         state.offers.remove(&id);
         state.evaluation_offers.remove(&id);
         state.questions.remove(&id);
@@ -1291,6 +1384,7 @@ impl ApprovalQueue {
         }
         state.pending.clear();
         state.waiting_since.clear();
+        state.deadlines.clear();
         state.offers.clear();
         state.evaluation_offers.clear();
         state.questions.clear();
@@ -1477,6 +1571,7 @@ impl ApprovalQueue {
                 run.question.id = id;
                 state.pending.push(run);
                 state.waiting_since.insert(id, Instant::now());
+                state.deadlines.insert(id, deadline);
                 if let Some(offer) = offer {
                     state.offers.insert(id, offer);
                 }
@@ -1525,6 +1620,8 @@ impl ApprovalQueue {
             if superseded(&state) {
                 return Err(QuestionRefusal::Superseded);
             }
+            // An approval is only recorded before the deadline, under this lock
+            // ([`Self::approve`]): a decision found here came in time.
             if let Some(decision) = state.decisions.remove(&id) {
                 let outcome = Self::outcome_of(decision.answer);
                 return Ok(Settled {
@@ -1816,6 +1913,123 @@ mod tests {
             .get(&id)
             .map_or([0; 32], |question| question.session);
         OwnerProof::issue_for_test(OwnerAction::ApproveRun(run), epoch, Instant::now())
+    }
+
+    /// A proof that passed just after the deadline of its run approves nothing, also
+    /// while the waiter of the run has not woken yet to end it; before the deadline the
+    /// same proof approves.
+    #[test]
+    fn an_approval_past_the_deadline_is_refused_under_the_queue_lock() {
+        let queue = Arc::new(ApprovalQueue::new());
+        let waiter = start_waiter(&queue);
+        let id = wait_until_pending(&queue);
+        let deadline = queue
+            .state()
+            .deadlines
+            .get(&id)
+            .copied()
+            .expect("a deadline");
+        assert!(deadline > Instant::now());
+        // The waiter sleeps until its own deadline: only the queue's copy moves.
+        let past = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("a past instant");
+        queue.state().deadlines.insert(id, past);
+        assert_eq!(
+            queue.approve(proof_for(&queue, id)),
+            Err(ApprovalRefusal::NotWaiting)
+        );
+        assert!(queue.state().decisions.is_empty(), "nothing was decided");
+        assert!(queue.pending().iter().any(|run| run.id == id));
+        queue.state().deadlines.insert(id, deadline);
+        assert_eq!(queue.approve(proof_for(&queue, id)), Ok(()));
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Approved);
+        assert!(
+            queue.state().deadlines.is_empty(),
+            "the deadline goes with the run"
+        );
+    }
+
+    /// The time left of a waiting run is its own deadline, also when its wait is
+    /// shorter than another run's (a mail send ends with its task).
+    #[test]
+    fn the_time_left_of_a_run_is_its_own_deadline() {
+        let queue = Arc::new(ApprovalQueue::new());
+        let long = start_waiter(&queue);
+        let first = wait_until_pending(&queue);
+        let short = {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || queue.wait_for(run(), Duration::from_secs(2), || true))
+        };
+        let second = loop {
+            if let Some(run) = queue.pending().into_iter().find(|run| run.id != first) {
+                break run.id;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let left: BTreeMap<u64, Duration> = queue
+            .pending_with_left()
+            .into_iter()
+            .map(|(run, left)| (run.id, left))
+            .collect();
+        assert!(left[&first] > Duration::from_secs(3), "{left:?}");
+        assert!(left[&second] <= Duration::from_secs(2), "{left:?}");
+        assert_eq!(short.join().unwrap(), ApprovalOutcome::TimedOut);
+        assert!(queue.deny(first));
+        assert_eq!(long.join().unwrap(), ApprovalOutcome::Denied);
+    }
+
+    /// Checking a proof that reuses the owner window can wait on the window's lifecycle
+    /// probe. The deadline passes during that wait, after the first check of the
+    /// deadline: the approval is still refused, because the queue checks the deadline
+    /// again just before the decision. The probe is the seam: it waits past the deadline
+    /// on the second proof check of `approve`.
+    #[test]
+    fn a_deadline_that_passes_while_the_proof_is_checked_refuses_the_approval() {
+        use super::owner_window::{LifecycleProbe, OwnerFrequency, OwnerWindow};
+        let queue = Arc::new(ApprovalQueue::new());
+        // A question of a known agent: `approve` checks its proof a second time.
+        let waiter = {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || {
+                queue
+                    .wait_for_question(run(), 7, [0; 32], [0; 32], Duration::from_secs(30), || true)
+            })
+        };
+        let id = wait_until_pending(&queue);
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed = Arc::new(AtomicBool::new(false));
+        let window = OwnerWindow::default();
+        {
+            let (calls, armed) = (Arc::clone(&calls), Arc::clone(&armed));
+            window.set_probe(LifecycleProbe(Arc::new(move || {
+                if armed.load(Ordering::SeqCst) && calls.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    while Instant::now() <= deadline + Duration::from_millis(5) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                true
+            })));
+        }
+        window.observe(true);
+        window.configure(OwnerFrequency::UntilLock);
+        window.seed([0; 32], CheckMethod::TouchId, window.generation());
+        let (window_proof, _) = window.ticket([0; 32]).expect("the window is open");
+        let proof = proof_for(&queue, id).with_window_for_test(window_proof);
+        queue.state().deadlines.insert(id, deadline);
+        armed.store(true, Ordering::SeqCst);
+        assert_eq!(queue.approve(proof), Err(ApprovalRefusal::NotWaiting));
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2,
+            "the proof was checked twice"
+        );
+        assert!(queue.state().decisions.is_empty(), "nothing was decided");
+        assert!(queue.deny(id));
+        assert_eq!(
+            waiter.join().unwrap().unwrap().outcome,
+            ApprovalOutcome::Denied
+        );
     }
 
     fn start_waiter(queue: &Arc<ApprovalQueue>) -> std::thread::JoinHandle<ApprovalOutcome> {

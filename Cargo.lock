@@ -163,14 +163,20 @@ checksum = "fc7eb209b1518d6bb87b283c20095f5228ecda460da70b44f0802523dea6da04"
 name = "apassy"
 version = "0.5.22"
 dependencies = [
+ "apassy-spawn",
  "arboard",
  "base64",
  "ciborium",
+ "core-foundation 0.10.1",
  "eframe",
  "flate2",
  "getrandom 0.4.3",
  "idna",
+ "libc",
  "muda",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "p256",
  "psl",
  "qrcode",
@@ -181,13 +187,17 @@ dependencies = [
  "rustix 1.1.4",
  "rustls",
  "rustls-platform-verifier",
+ "seccompiler",
+ "security-framework",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "tempfile",
  "time",
  "toml_edit",
  "tracing",
+ "unicode-segmentation",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
@@ -255,6 +265,13 @@ dependencies = [
  "tiny_http",
  "ureq",
  "zeroize",
+]
+
+[[package]]
+name = "apassy-spawn"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -3369,6 +3386,15 @@ dependencies = [
  "hybrid-array",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

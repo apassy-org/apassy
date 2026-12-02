@@ -101,6 +101,15 @@ pub(super) fn dropped_header(name: &str) -> bool {
         )
 }
 
+/// Request headers that the relay never forwards, but still looks at: `Cookie` and
+/// `Cookie2`. Every upstream host of every session shares the relay's one origin, so a
+/// browser sends the cookies of one host (and the relay's own) with the requests to any
+/// other. A placeholder in one still stops the request, as in any header that is not an
+/// auth header.
+pub(super) fn isolated_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("cookie2")
+}
+
 /// Swaps the placeholders of a request for `host:port`. Each placeholder must be in an
 /// auth position and for this host. Otherwise the request stops. Dropped headers are
 /// removed and are not looked at.
@@ -131,6 +140,15 @@ pub(super) fn swap_request(
     let mut out_headers: Vec<(String, Zeroizing<String>)> = Vec::with_capacity(headers.len());
     for (name, value) in headers {
         if dropped_header(name) {
+            continue;
+        }
+        if isolated_header(name) {
+            if let Some(index) = find_placeholder(value, secrets) {
+                return Err(Refusal::Misplaced {
+                    index,
+                    place: "a header that is not an auth header",
+                });
+            }
             continue;
         }
         let lower = name.to_ascii_lowercase();
@@ -671,6 +689,37 @@ mod tests {
         ] {
             assert!(!dropped_header(name), "{name}");
         }
+    }
+
+    /// Cookies do not cross from one upstream host to another through the relay's one
+    /// origin: no request to any host carries a cookie, and a placeholder in one is still
+    /// refused.
+    #[test]
+    fn cookies_go_to_no_upstream_host() {
+        let hosts = [rule("api.example.com"), rule("other.example.net")];
+        let secrets = secrets(&hosts);
+        let request = headers(&[
+            ("Cookie", "session=from-api-example-com; relay_session=abc"),
+            ("cookie2", "$Version=1"),
+            ("COOKIE", "second=line"),
+            ("X-Trace", "1"),
+        ]);
+        for host in ["api.example.com", "other.example.net"] {
+            let swapped = swap_request("/", &request, host, 443, &secrets).expect(host);
+            assert!(header(&swapped, "cookie").is_none(), "{host}");
+            assert!(header(&swapped, "cookie2").is_none(), "{host}");
+            assert_eq!(swapped.headers.len(), 1, "{host}");
+            assert_eq!(header(&swapped, "x-trace"), Some("1"));
+        }
+        for name in ["Cookie", "Cookie2"] {
+            let request = headers(&[(name, "s=ph_AAAAAAAAAAAAAAAAAAAAAA")]);
+            assert!(matches!(
+                swap_request("/", &request, "api.example.com", 443, &secrets),
+                Err(Refusal::Misplaced { index: 0, .. })
+            ));
+        }
+        assert!(isolated_header("Cookie") && isolated_header("COOKIE2"));
+        assert!(!isolated_header("Set-Cookie") && !isolated_header("X-Cookie"));
     }
 
     #[test]

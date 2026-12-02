@@ -20,11 +20,17 @@
 //!   text from fixed templates (goal item N2).
 //!
 //! The app starts each program as its child. Each program checks that its
-//! parent is the signed Apassy app that contains it.
+//! parent is the signed Apassy app that contains it. The app checks the other
+//! direction before the first request byte: the running child must be that helper
+//! of this bundle, signed by the team of the running app (`child_trust.rs`). Release
+//! builds always check; only debug and test builds can turn the check off, through
+//! [`NativeHelper::with_paths`] or the variables [`HELPER_ENV`],
+//! [`KEYCHAIN_HELPER_ENV`] and [`NOTIFIER_ENV`].
 //!
 //! An owner check with Touch ID can stop early: [`NativeHelper::authenticate_cancellable`]
 //! takes an [`AuthCancel`] handle. A cancel kills the helper of that one check and
-//! waits for its exit, so the Touch ID prompt of the helper closes with it.
+//! waits a short, bounded time for its exit, so the Touch ID prompt of the helper
+//! closes with it.
 //!
 //! Secret handling: [`KeychainSecret`] has a redacted `Debug` and no
 //! `Clone`. The client overwrites its own request and response buffers after
@@ -33,6 +39,8 @@
 
 pub(crate) mod base64;
 pub mod check;
+/// The check of a started helper process before the first request byte.
+pub(crate) mod child_trust;
 /// The Linux device settings file (owner-check frequency and auto-lock).
 pub mod device_policy;
 /// Optional Linux system authentication and explicitly enabled keyring storage.
@@ -47,11 +55,17 @@ pub(crate) mod owner_lifecycle;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(any(debug_assertions, not(target_os = "macos")))]
+use std::process::Child;
+use std::process::{ChildStdin, ChildStdout, ExitStatus};
+#[cfg(debug_assertions)]
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
+
+use child_trust::{Anchor, Role};
 
 /// Protocol version that `ping` returns.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -200,6 +214,9 @@ pub enum NativeError {
         code: HelperErrorCode,
         message: String,
     },
+    /// The helper file or the started process is not that helper of this signed
+    /// bundle. The client sent no request byte, and it stopped the process.
+    Untrusted(String),
 }
 
 impl NativeError {
@@ -228,6 +245,9 @@ impl fmt::Display for NativeError {
             Self::Cancelled => f.write_str("the native helper call was cancelled"),
             Self::Protocol(err) => write!(f, "the native helper broke the protocol: {err}"),
             Self::Helper { code, message } => write!(f, "{code}: {message}"),
+            Self::Untrusted(reason) => {
+                write!(f, "the native helper failed its identity check: {reason}")
+            }
         }
     }
 }
@@ -672,7 +692,7 @@ struct CancelState {
     cancelled: bool,
     /// The helper of the running check. `None` before it starts, after it ends, and
     /// after a cancel stopped it.
-    child: Option<Child>,
+    child: Option<HelperChild>,
     /// Wakes the worker thread of the running check.
     wake: Option<mpsc::Sender<Wake>>,
 }
@@ -690,15 +710,17 @@ impl AuthCancel {
 
     /// Stop the check. When a helper runs, it is killed and reaped before this
     /// returns, and its worker thread returns [`NativeError::Cancelled`] at once. The
-    /// call never waits for the owner. A cancel after the check ended does nothing.
+    /// call never waits for the owner, and waits at most [`REAP_LIMIT`] for the reap: a
+    /// helper that does not end by then goes to a reaper thread. A cancel after the
+    /// check ended does nothing.
     pub fn cancel(&self) {
         let (child, wake) = {
             let mut state = self.lock();
             state.cancelled = true;
             (state.child.take(), state.wake.take())
         };
-        if let Some(mut child) = child {
-            stop(&mut child);
+        if let Some(child) = child {
+            stop(child);
         }
         if let Some(wake) = wake {
             let _ = wake.send(Wake::Cancel);
@@ -769,19 +791,51 @@ pub struct NativeHelper {
     keychain_helper: PathBuf,
     notifier: PathBuf,
     timeouts: Timeouts,
+    trust: Trust,
+}
+
+/// How the client checks a helper before it sends a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Trust {
+    /// The helper must be that helper of the running app's bundle, signed by its
+    /// team ([`child_trust`]). Release builds always use this.
+    RunningApp,
+    /// Debug and test builds only: start the program at the given path unchecked.
+    #[cfg(debug_assertions)]
+    Unchecked,
+    /// Unit tests only: check against a fixture bundle.
+    #[cfg(all(test, target_os = "macos"))]
+    Anchored(Anchor),
 }
 
 impl NativeHelper {
-    /// Use explicit helper paths. Tests use this with a fake helper. The
-    /// notifier is `helper` too; [`NativeHelper::with_notifier`] changes it.
+    /// Use explicit helper paths. The notifier is `helper` too;
+    /// [`NativeHelper::with_notifier`] changes it.
+    ///
+    /// The explicit test hook: in a debug or test build the client starts these
+    /// programs without the identity check, so tests can use a fake helper. A release
+    /// build checks them like [`NativeHelper::for_executable`] does, so a path outside
+    /// the signed bundle fails there.
     pub fn with_paths(helper: impl Into<PathBuf>, keychain_helper: impl Into<PathBuf>) -> Self {
         let helper = helper.into();
+        #[cfg(debug_assertions)]
+        let trust = Trust::Unchecked;
+        #[cfg(not(debug_assertions))]
+        let trust = Trust::RunningApp;
         Self {
             notifier: helper.clone(),
             helper,
             keychain_helper: keychain_helper.into(),
             timeouts: Timeouts::default(),
+            trust,
         }
+    }
+
+    /// Unit tests only: check each helper against the fixture bundle of `anchor`.
+    #[cfg(all(test, target_os = "macos"))]
+    fn with_anchor(mut self, anchor: Anchor) -> Self {
+        self.trust = Trust::Anchored(anchor);
+        self
     }
 
     /// Use `notifier` for the notification commands.
@@ -798,9 +852,10 @@ impl NativeHelper {
     /// Find the helpers in the bundle of the running executable.
     ///
     /// Debug builds first read [`HELPER_ENV`], [`KEYCHAIN_HELPER_ENV`], and
-    /// [`NOTIFIER_ENV`]. Release builds ignore them: a process that can set
-    /// the environment of the app must not replace the Touch ID check with a
-    /// fake helper.
+    /// [`NOTIFIER_ENV`]; those programs start without the identity check. Release
+    /// builds ignore them: a process that can set the environment of the app must not
+    /// replace the Touch ID check with a fake helper. Without them, every helper must
+    /// pass the identity check, also in a debug build.
     pub fn locate() -> Result<Self, NativeError> {
         let exe = std::env::current_exe()
             .and_then(std::fs::canonicalize)
@@ -836,11 +891,14 @@ impl NativeHelper {
     pub fn for_executable(exe: &Path) -> Self {
         let macos = exe.parent().unwrap_or_else(|| Path::new("."));
         let contents = macos.parent().unwrap_or(macos);
-        Self::with_paths(
-            macos.join(HELPER_FILE),
-            contents.join(KEYCHAIN_HELPER_FROM_CONTENTS),
-        )
-        .with_notifier(contents.join(NOTIFIER_FROM_CONTENTS))
+        Self {
+            trust: Trust::RunningApp,
+            ..Self::with_paths(
+                macos.join(HELPER_FILE),
+                contents.join(KEYCHAIN_HELPER_FROM_CONTENTS),
+            )
+            .with_notifier(contents.join(NOTIFIER_FROM_CONTENTS))
+        }
     }
 
     pub fn helper_path(&self) -> &Path {
@@ -855,15 +913,40 @@ impl NativeHelper {
         &self.notifier
     }
 
+    fn program(&self, role: Role) -> &Path {
+        match role {
+            Role::Helper => &self.helper,
+            Role::Keychain => &self.keychain_helper,
+            Role::Notifier => &self.notifier,
+        }
+    }
+
+    /// Start the main helper for a long exchange (the owner lifecycle) after the
+    /// identity check of [`child_trust`]: the helper started suspended, passed the
+    /// check, and runs now. Write no byte to it before this returns.
+    #[cfg(any(test, all(feature = "vault", feature = "desktop")))]
+    pub(crate) fn start_checked_helper(&self) -> Result<HelperChild, NativeError> {
+        let mut child = launch(Target {
+            program: self.program(Role::Helper),
+            role: Role::Helper,
+            trust: &self.trust,
+        })?;
+        if let Err(err) = child.resume() {
+            stop(child);
+            return Err(err);
+        }
+        Ok(child)
+    }
+
     /// `ping` on the main helper.
     pub fn ping(&self) -> Result<HelperInfo, NativeError> {
-        parse_info(&self.call(&self.helper, request("ping"), self.timeouts.quick)?)
+        parse_info(&self.call(Role::Helper, request("ping"), self.timeouts.quick)?)
     }
 
     /// `ping` on the keychain helper. `keychain_access_group` tells if Touch
     /// ID unlock is possible in this build.
     pub fn ping_keychain(&self) -> Result<HelperInfo, NativeError> {
-        parse_info(&self.call(&self.keychain_helper, request("ping"), self.timeouts.quick)?)
+        parse_info(&self.call(Role::Keychain, request("ping"), self.timeouts.quick)?)
     }
 
     /// Show the Touch ID prompt with `reason`. `Ok` means that the owner
@@ -908,7 +991,7 @@ impl NativeHelper {
             check_title(title)?;
             req.insert("title".into(), Value::String(title.to_owned()));
         }
-        self.call_with(&self.helper, req, self.timeouts.interactive, cancel)
+        self.call_with(Role::Helper, req, self.timeouts.interactive, cancel)
             .map(drop)
     }
 
@@ -934,7 +1017,7 @@ impl NativeHelper {
         );
         let result = self
             .call(
-                &self.helper,
+                Role::Helper,
                 req,
                 self.timeouts.quick.min(Duration::from_secs(2)),
             )
@@ -960,7 +1043,7 @@ impl NativeHelper {
                 let mut cleanup = request("clipboard_clear");
                 cleanup.insert("owner".into(), Value::String(owner));
                 let _ = self.call(
-                    &self.helper,
+                    Role::Helper,
                     cleanup,
                     self.timeouts.quick.min(Duration::from_secs(1)),
                 );
@@ -983,7 +1066,7 @@ impl NativeHelper {
         req.insert("change_count".into(), Value::from(count));
         req.insert("owner".into(), Value::String(owner.to_owned()));
         self.call(
-            &self.helper,
+            Role::Helper,
             req,
             self.timeouts.quick.min(Duration::from_secs(2)),
         )
@@ -1004,7 +1087,7 @@ impl NativeHelper {
             "secret_b64".into(),
             Value::String(base64::encode(secret.expose())),
         );
-        self.call(&self.keychain_helper, req, self.timeouts.quick)
+        self.call(Role::Keychain, req, self.timeouts.quick)
             .map(drop)
     }
 
@@ -1085,7 +1168,7 @@ impl NativeHelper {
         if let Some(also) = also {
             req.insert("also_account".into(), Value::String(also.to_owned()));
         }
-        self.call(&self.keychain_helper, req, self.timeouts.interactive)
+        self.call(Role::Keychain, req, self.timeouts.interactive)
     }
 
     /// Delete the item. Returns true when an item was deleted.
@@ -1093,7 +1176,7 @@ impl NativeHelper {
         check_identifier(account, ACCOUNT_RULE)?;
         let mut req = request("keychain_delete");
         req.insert("account".into(), Value::String(account.to_owned()));
-        let response = self.call(&self.keychain_helper, req, self.timeouts.quick)?;
+        let response = self.call(Role::Keychain, req, self.timeouts.quick)?;
         bool_field(&response, "deleted")
     }
 
@@ -1102,7 +1185,7 @@ impl NativeHelper {
         check_identifier(account, ACCOUNT_RULE)?;
         let mut req = request("keychain_exists");
         req.insert("account".into(), Value::String(account.to_owned()));
-        let response = self.call(&self.keychain_helper, req, self.timeouts.quick)?;
+        let response = self.call(Role::Keychain, req, self.timeouts.quick)?;
         Ok(KeychainItemState {
             exists: bool_field(&response, "exists")?,
             biometry_changed: bool_field(&response, "biometry_changed")?,
@@ -1131,7 +1214,7 @@ impl NativeHelper {
         let mut req = request("ubiquity_status");
         req.insert("path".into(), Value::String(path.to_owned()));
         req.insert("download".into(), Value::Bool(download));
-        let response = self.call(&self.helper, req, self.timeouts.quick)?;
+        let response = self.call(Role::Helper, req, self.timeouts.quick)?;
         if !bool_field(&response, "ubiquitous")? {
             return Ok(UbiquityStatus {
                 ubiquitous: false,
@@ -1192,7 +1275,7 @@ impl NativeHelper {
         if let Some(count) = notification.count {
             req.insert("count".into(), Value::from(count));
         }
-        let response = self.call(&self.notifier, req, self.timeouts.notify)?;
+        let response = self.call(Role::Notifier, req, self.timeouts.notify)?;
         Ok(NotifyOutcome {
             delivered: bool_field(&response, "delivered")?,
             status: parse_status(&response)?,
@@ -1214,7 +1297,7 @@ impl NativeHelper {
             "ids".into(),
             Value::Array(ids.iter().cloned().map(Value::String).collect()),
         );
-        self.call(&self.notifier, req, self.timeouts.quick)?;
+        self.call(Role::Notifier, req, self.timeouts.quick)?;
         Ok(())
     }
 
@@ -1234,14 +1317,14 @@ impl NativeHelper {
             "waiting_keys".into(),
             Value::Array(waiting_keys.iter().cloned().map(Value::String).collect()),
         );
-        self.call(&self.notifier, req, self.timeouts.quick)?;
+        self.call(Role::Notifier, req, self.timeouts.quick)?;
         Ok(())
     }
 
     /// Read opaque click capabilities through the signed caller-only helper channel.
     pub fn notify_activations(&self) -> Result<Vec<String>, NativeError> {
         let response = self.call(
-            &self.notifier,
+            Role::Notifier,
             request("notify_activations"),
             self.timeouts.quick,
         )?;
@@ -1267,7 +1350,7 @@ impl NativeHelper {
     /// shows a prompt.
     pub fn notify_status(&self) -> Result<NotificationStatus, NativeError> {
         parse_status(&self.call(
-            &self.notifier,
+            Role::Notifier,
             request("notify_status"),
             self.timeouts.quick,
         )?)
@@ -1277,7 +1360,7 @@ impl NativeHelper {
     /// Waits for the owner's answer.
     pub fn notify_authorize(&self) -> Result<NotificationStatus, NativeError> {
         parse_status(&self.call(
-            &self.notifier,
+            Role::Notifier,
             request("notify_authorize"),
             self.timeouts.interactive,
         )?)
@@ -1288,7 +1371,7 @@ impl NativeHelper {
         &self,
     ) -> Result<Vec<crate::browser::trust::InstanceIdentity>, NativeError> {
         let fields = self.call(
-            &self.keychain_helper,
+            Role::Keychain,
             request("browser_trust_read"),
             self.timeouts.quick,
         )?;
@@ -1312,7 +1395,7 @@ impl NativeHelper {
             .map_err(|_| NativeError::Protocol("invalid trust store".into()))?;
         let mut req = request("browser_trust_write");
         req.insert("profiles".into(), Value::String(json.clone()));
-        let fields = self.call(&self.keychain_helper, req, self.timeouts.quick)?;
+        let fields = self.call(Role::Keychain, req, self.timeouts.quick)?;
         if str_field(&fields, "profiles")? != json {
             return Err(NativeError::Protocol(
                 "browser trust readback failed".into(),
@@ -1325,7 +1408,7 @@ impl NativeHelper {
         &self,
     ) -> Result<crate::broker::approvals::OwnerFrequency, NativeError> {
         let fields = self.call(
-            &self.keychain_helper,
+            Role::Keychain,
             request("owner_policy_read"),
             self.timeouts.quick,
         )?;
@@ -1340,7 +1423,7 @@ impl NativeHelper {
     ) -> Result<(), NativeError> {
         let mut req = request("owner_policy_write");
         req.insert("policy".into(), Value::String(policy.code().into()));
-        let fields = self.call(&self.keychain_helper, req, self.timeouts.quick)?;
+        let fields = self.call(Role::Keychain, req, self.timeouts.quick)?;
         if str_field(&fields, "policy")? != policy.code() {
             return Err(NativeError::Protocol("owner policy readback failed".into()));
         }
@@ -1351,7 +1434,7 @@ impl NativeHelper {
         &self,
     ) -> Result<crate::desktop::auto_lock::LockPolicy, NativeError> {
         let fields = self.call(
-            &self.keychain_helper,
+            Role::Keychain,
             request("auto_lock_read"),
             self.timeouts.quick,
         )?;
@@ -1366,7 +1449,7 @@ impl NativeHelper {
     ) -> Result<(), NativeError> {
         let mut req = request("auto_lock_write");
         req.insert("policy".into(), Value::String(policy.code().into()));
-        let fields = self.call(&self.keychain_helper, req, self.timeouts.quick)?;
+        let fields = self.call(Role::Keychain, req, self.timeouts.quick)?;
         if str_field(&fields, "policy")? != policy.code() {
             return Err(NativeError::Protocol("owner policy readback failed".into()));
         }
@@ -1375,16 +1458,16 @@ impl NativeHelper {
     /// Send one request and return the fields of a successful response.
     fn call(
         &self,
-        program: &Path,
+        role: Role,
         req: Map<String, Value>,
         timeout: Duration,
     ) -> Result<Map<String, Value>, NativeError> {
-        self.call_with(program, req, timeout, None)
+        self.call_with(role, req, timeout, None)
     }
 
     fn call_with(
         &self,
-        program: &Path,
+        role: Role,
         mut req: Map<String, Value>,
         timeout: Duration,
         cancel: Option<&AuthCancel>,
@@ -1402,7 +1485,12 @@ impl NativeHelper {
         let mut line =
             line.map_err(|err| NativeError::Protocol(format!("cannot encode: {err}")))?;
         line.push(b'\n');
-        let mut raw = exchange(program, line, timeout, cancel, bounded_exit)?;
+        let target = Target {
+            program: self.program(role),
+            role,
+            trust: &self.trust,
+        };
+        let mut raw = exchange(target, line, timeout, cancel, bounded_exit)?;
         let parsed = serde_json::from_slice::<Value>(&raw);
         wipe(&mut raw);
         let Ok(Value::Object(mut fields)) = parsed else {
@@ -1640,60 +1728,253 @@ fn parse_status(fields: &Map<String, Value>) -> Result<NotificationStatus, Nativ
     })
 }
 
-/// Start `program`, write `line`, and read one response line. The helper
-/// stops after the time limit, or at once when `cancel` is cancelled.
+/// The program of one exchange and how to check it.
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    program: &'a Path,
+    role: Role,
+    trust: &'a Trust,
+}
+
+/// The checks before the start (steps 1 and 2 of [`child_trust`]). `None`: the debug
+/// or test hook turned the check off.
+fn prepare(program: &Path, role: Role, trust: &Trust) -> Result<Option<Anchor>, NativeError> {
+    let anchor = match trust {
+        Trust::RunningApp => Anchor::of_running_app().map_err(NativeError::Untrusted)?,
+        #[cfg(debug_assertions)]
+        Trust::Unchecked => return Ok(None),
+        #[cfg(all(test, target_os = "macos"))]
+        Trust::Anchored(anchor) => anchor.clone(),
+    };
+    anchor
+        .check_program(role, program)
+        .map_err(NativeError::Untrusted)?;
+    Ok(Some(anchor))
+}
+
+/// A started helper process.
+pub(crate) enum HelperChild {
+    /// Started suspended and checked ([`child_trust`]); runs after [`HelperChild::resume`].
+    #[cfg(target_os = "macos")]
+    Checked(apassy_spawn::Process),
+    /// Debug and test builds only: started without the identity check. (Release builds
+    /// on other systems keep the variant so that the type is not empty; nothing makes it.)
+    #[cfg(any(debug_assertions, not(target_os = "macos")))]
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    Unchecked(Child),
+}
+
+impl HelperChild {
+    /// Let a checked helper run. Does nothing for a running one.
+    fn resume(&mut self) -> Result<(), NativeError> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Checked(process) if process.is_suspended() => process
+                .resume()
+                .map_err(|err| NativeError::Io(format!("cannot resume the helper: {err}"))),
+            #[cfg(target_os = "macos")]
+            Self::Checked(_) => Ok(()),
+            #[cfg(any(debug_assertions, not(target_os = "macos")))]
+            Self::Unchecked(_) => Ok(()),
+        }
+    }
+
+    #[cfg(all(feature = "vault", feature = "desktop"))]
+    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Checked(process) => process.kill(),
+            #[cfg(any(debug_assertions, not(target_os = "macos")))]
+            Self::Unchecked(child) => child.kill(),
+        }
+    }
+
+    /// Kill the helper and reap it, waiting at most [`REAP_LIMIT`]. False when the
+    /// helper was not reaped in that time (for example a child that another tracer holds
+    /// stopped): it then stays an unreaped child, and its pid still names it.
+    pub(crate) fn kill_and_reap(&mut self) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Checked(process) => process.kill_and_reap(REAP_LIMIT).is_ok(),
+            #[cfg(any(debug_assertions, not(target_os = "macos")))]
+            Self::Unchecked(child) => {
+                let _ = child.kill();
+                let deadline = Instant::now() + REAP_LIMIT;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => return true,
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Checked(process) => process.wait(),
+            #[cfg(any(debug_assertions, not(target_os = "macos")))]
+            Self::Unchecked(child) => child.wait(),
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Checked(process) => process.try_wait(),
+            #[cfg(any(debug_assertions, not(target_os = "macos")))]
+            Self::Unchecked(child) => child.try_wait(),
+        }
+    }
+
+    #[cfg(all(feature = "vault", feature = "desktop"))]
+    pub(crate) fn stdin_mut(&mut self) -> Option<&mut ChildStdin> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Checked(process) => process.stdin.as_mut(),
+            #[cfg(any(debug_assertions, not(target_os = "macos")))]
+            Self::Unchecked(child) => child.stdin.as_mut(),
+        }
+    }
+
+    fn take_stdin(&mut self) -> Option<ChildStdin> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Checked(process) => process.stdin.take(),
+            #[cfg(any(debug_assertions, not(target_os = "macos")))]
+            Self::Unchecked(child) => child.stdin.take(),
+        }
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Checked(process) => process.stdout.take(),
+            #[cfg(any(debug_assertions, not(target_os = "macos")))]
+            Self::Unchecked(child) => child.stdout.take(),
+        }
+    }
+}
+
+/// The environment of a checked helper: a fixed PATH and the few session variables
+/// that system frameworks read. No loader variable, no development override.
+#[cfg(target_os = "macos")]
+fn helper_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    const KEEP: [&str; 6] = [
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "LANG",
+        "__CF_USER_TEXT_ENCODING",
+    ];
+    let mut env = vec![("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into())];
+    for (name, value) in std::env::vars_os() {
+        let bytes = name.as_encoded_bytes();
+        if KEEP.iter().any(|keep| keep.as_bytes() == bytes) || bytes.starts_with(b"LC_") {
+            env.push((name, value));
+        }
+    }
+    env
+}
+
+/// Start the program of `target`. A checked program starts suspended and passes the
+/// check of its running code ([`child_trust`]) before this returns; it is still
+/// suspended, and the caller resumes it when it holds it. On a failed check the child
+/// is killed and reaped without a resume. An unchecked program (debug and test hook)
+/// runs at once.
+fn launch(target: Target<'_>) -> Result<HelperChild, NativeError> {
+    let program = target.program;
+    if !program.is_file() {
+        return Err(NativeError::HelperMissing(program.to_path_buf()));
+    }
+    match prepare(program, target.role, target.trust)? {
+        Some(anchor) => start_checked(program, target.role, &anchor),
+        #[cfg(debug_assertions)]
+        None => Command::new(program)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(HelperChild::Unchecked)
+            .map_err(|err| NativeError::Io(format!("cannot start {}: {err}", program.display()))),
+        #[cfg(not(debug_assertions))]
+        None => Err(NativeError::Untrusted("the identity check is off".into())),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn start_checked(program: &Path, role: Role, anchor: &Anchor) -> Result<HelperChild, NativeError> {
+    let process = apassy_spawn::Process::spawn(program, &helper_environment())
+        .map_err(|err| NativeError::Io(format!("cannot start {}: {err}", program.display())))?;
+    if let Err(reason) = anchor.check_suspended(role, &process) {
+        // Bounded: a child that another tracer holds stopped must not block this thread.
+        stop(HelperChild::Checked(process));
+        return Err(NativeError::Untrusted(reason));
+    }
+    Ok(HelperChild::Checked(process))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start_checked(
+    _program: &Path,
+    _role: Role,
+    _anchor: &Anchor,
+) -> Result<HelperChild, NativeError> {
+    Err(NativeError::Untrusted(
+        "the native helpers run only in Apassy.app on macOS".into(),
+    ))
+}
+
+/// Start the program, check the running child, write `line`, and read one response
+/// line. No byte of `line` reaches the child before the check of the running code
+/// passed. The helper stops after the time limit, or at once when `cancel` is cancelled.
 fn exchange(
-    program: &Path,
+    target: Target<'_>,
     mut line: Vec<u8>,
     timeout: Duration,
     cancel: Option<&AuthCancel>,
     bounded_exit: bool,
 ) -> Result<Vec<u8>, NativeError> {
     let started = Instant::now();
-    if !program.is_file() {
-        wipe(&mut line);
-        return Err(NativeError::HelperMissing(program.to_path_buf()));
-    }
-    // The handle stays locked from the cancel check until it holds the helper. So a
-    // cancel comes either before the start, and nothing starts, or after it, and
-    // finds the helper to stop.
-    let mut state = cancel.map(AuthCancel::lock);
-    if state.as_ref().is_some_and(|state| state.cancelled) {
+    if cancel.is_some_and(AuthCancel::is_cancelled) {
         wipe(&mut line);
         return Err(NativeError::Cancelled);
     }
-    let spawned = Command::new(program)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let mut child = match spawned {
+    // A checked helper comes back suspended and checked: no byte and no instruction
+    // before here.
+    let mut child = match launch(target) {
         Ok(child) => child,
         Err(err) => {
             wipe(&mut line);
-            return Err(NativeError::Io(format!(
-                "cannot start {}: {err}",
-                program.display()
-            )));
+            return Err(err);
         }
     };
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+    // The handle stays locked from the cancel check until it holds the running helper.
+    // So a cancel during the start or the check is seen here, and the helper never
+    // runs; a later cancel finds the helper to stop.
+    let mut state = cancel.map(AuthCancel::lock);
+    if state.as_ref().is_some_and(|state| state.cancelled) {
         wipe(&mut line);
-        stop(&mut child);
+        stop(child);
+        return Err(NativeError::Cancelled);
+    }
+    if let Err(err) = child.resume() {
+        wipe(&mut line);
+        stop(child);
+        return Err(err);
+    }
+    let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
+        wipe(&mut line);
+        stop(child);
         return Err(NativeError::Io("the helper pipes are missing".into()));
     };
     let (sender, receiver) = mpsc::channel();
     let reader = sender.clone();
-    std::thread::spawn(move || {
-        let written = stdin.write_all(&line).and_then(|()| stdin.flush());
-        wipe(&mut line);
-        drop(stdin);
-        let result = match written {
-            Ok(()) => read_line(stdout),
-            Err(err) => Err(NativeError::Io(format!("cannot write the request: {err}"))),
-        };
-        let _ = reader.send(Wake::Response(result));
-    });
     let mut helper = match (state.as_mut(), cancel) {
         (Some(state), Some(cancel)) => {
             state.child = Some(child);
@@ -1703,6 +1984,17 @@ fn exchange(
         _ => RunningHelper::Own(Some(child)),
     };
     drop(state);
+    std::thread::spawn(move || {
+        let mut stdin = stdin;
+        let written = stdin.write_all(&line).and_then(|()| stdin.flush());
+        wipe(&mut line);
+        drop(stdin);
+        let result = match written {
+            Ok(()) => read_line(stdout),
+            Err(err) => Err(NativeError::Io(format!("cannot write the request: {err}"))),
+        };
+        let _ = reader.send(Wake::Response(result));
+    });
     let wait = if bounded_exit {
         timeout.saturating_sub(started.elapsed())
     } else {
@@ -1746,7 +2038,7 @@ fn exchange(
 /// The helper process of one exchange. With a cancel handle, the handle holds the
 /// process, so that [`AuthCancel::cancel`] can stop it from another thread.
 enum RunningHelper<'a> {
-    Own(Option<Child>),
+    Own(Option<HelperChild>),
     Shared(&'a AuthCancel),
 }
 
@@ -1757,14 +2049,15 @@ impl RunningHelper<'_> {
             Self::Own(child) => child.take(),
             Self::Shared(cancel) => cancel.lock().child.take(),
         };
-        if let Some(mut child) = child {
-            stop(&mut child);
+        if let Some(child) = child {
+            stop(child);
         }
     }
 
     /// True when the helper exited and is reaped, or a cancel stopped it.
     fn exited(&mut self) -> bool {
-        let gone = |child: &mut Option<Child>| match child.as_mut().map(Child::try_wait) {
+        let gone = |child: &mut Option<HelperChild>| match child.as_mut().map(HelperChild::try_wait)
+        {
             None => true,
             Some(Ok(None)) => false,
             Some(_) => {
@@ -1821,9 +2114,26 @@ fn read_line(stdout: impl Read) -> Result<Vec<u8>, NativeError> {
     Ok(buffer)
 }
 
-fn stop(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+/// How long a stop waits for a killed helper to be reaped.
+const REAP_LIMIT: Duration = Duration::from_secs(2);
+
+/// Kill and reap the helper. The caller waits at most [`REAP_LIMIT`]: a helper that is
+/// not reaped by then goes to a reaper thread, which waits for its end.
+fn stop(mut child: HelperChild) {
+    if child.kill_and_reap() {
+        return;
+    }
+    tracing::warn!(
+        event = "helper_not_reaped",
+        "a killed native helper did not end in time; a reaper thread waits for it"
+    );
+    let reaper = std::thread::Builder::new()
+        .name("apassy-helper-reaper".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    // Without a thread the child drops here: the drop tries once more, also bounded.
+    drop(reaper);
 }
 
 #[cfg(test)]
@@ -2099,6 +2409,187 @@ time.sleep(0.8)
         assert!(!status.can_deliver());
         status.authorization = NotificationAuthorization::NotDetermined;
         assert!(!status.can_deliver());
+    }
+}
+
+/// The identity check of a started helper inside the exchange.
+#[cfg(all(test, unix))]
+mod child_trust_tests {
+    #[cfg(target_os = "macos")]
+    use super::child_trust::Signer;
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn roles_match_the_bundle_constants() {
+        assert_eq!(
+            Role::Helper.program(),
+            format!("Contents/MacOS/{HELPER_FILE}")
+        );
+        assert_eq!(
+            Role::Keychain.program(),
+            format!("Contents/{KEYCHAIN_HELPER_FROM_CONTENTS}")
+        );
+        assert_eq!(
+            Role::Notifier.program(),
+            format!("Contents/{NOTIFIER_FROM_CONTENTS}")
+        );
+        assert_eq!(Role::Notifier.identifier(), NOTIFIER_BUNDLE_ID);
+        let bundled =
+            NativeHelper::for_executable(Path::new("/A/Apassy.app/Contents/MacOS/apassy"));
+        for role in [Role::Helper, Role::Keychain, Role::Notifier] {
+            assert_eq!(
+                bundled.program(role),
+                Path::new("/A/Apassy.app").join(role.program())
+            );
+        }
+    }
+
+    #[test]
+    fn the_running_app_trust_starts_no_program_outside_a_signed_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("Apassy.app/Contents/MacOS/apassy");
+        let helper = exe.with_file_name(HELPER_FILE);
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        let marker = dir.path().join("started");
+        std::fs::write(
+            &helper,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The test program is not Apassy.app signed by a team, so the check fails
+        // before the start.
+        let client = NativeHelper::for_executable(&exe);
+        let err = client.authenticate("Synthetic reason").unwrap_err();
+        assert!(matches!(err, NativeError::Untrusted(_)), "{err:?}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!marker.exists(), "the unchecked program started");
+    }
+
+    /// A fixture bundle with the echo program of `child_trust` as the program of
+    /// `role`, signed ad hoc as `identifier`.
+    #[cfg(target_os = "macos")]
+    fn echo_bundle(dir: &Path, role: Role, identifier: &str) -> (PathBuf, PathBuf) {
+        let app = dir.join("Apassy.app");
+        let program = app.join(role.program());
+        super::child_trust::fixtures::echo_program(&program, identifier);
+        super::child_trust::fixtures::seal(&app);
+        (app, program)
+    }
+
+    /// The identifier part of a helper requirement alone: the ad hoc fixture has no
+    /// Apple anchor and no team.
+    #[cfg(target_os = "macos")]
+    fn identifier_only(role: Role) -> Signer {
+        Signer::Requirement(format!("identifier \"{}\"", role.identifier()))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_child_of_another_signer_gets_no_secret_byte() {
+        use super::child_trust::fixtures::received;
+        let dir = tempfile::tempdir().unwrap();
+        let (app, program) = echo_bundle(dir.path(), Role::Keychain, Role::Keychain.identifier());
+        let client = NativeHelper::with_paths(&program, &program).with_anchor(Anchor::for_tests(
+            &app,
+            Signer::Team("ABCDE12345".to_owned()),
+        ));
+        let secret = KeychainSecret::new(b"synthetic-unlock-canary-7731".to_vec()).unwrap();
+        let err = client
+            .keychain_store("vault-unlock-0123456789abcdef", &secret)
+            .unwrap_err();
+        let NativeError::Untrusted(reason) = &err else {
+            panic!("expected an identity failure, got {err:?}");
+        };
+        assert!(reason.contains(Role::Keychain.identifier()), "{reason}");
+        // The program got no byte: the request is written only after the check.
+        assert!(received(&program).is_empty());
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains("synthetic-unlock-canary"));
+        assert!(!shown.contains(&super::base64::encode(b"synthetic-unlock-canary-7731")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_checked_child_gets_the_request_only_after_the_check() {
+        use super::child_trust::fixtures::received;
+        let dir = tempfile::tempdir().unwrap();
+        let (app, program) = echo_bundle(dir.path(), Role::Helper, Role::Helper.identifier());
+        let client = NativeHelper::with_paths(&program, &program)
+            .with_anchor(Anchor::for_tests(&app, identifier_only(Role::Helper)));
+        // The fixture passes the identifier requirement, gets the line, and echoes it.
+        assert_eq!(
+            client.ping(),
+            Err(NativeError::Protocol("the response has no ok flag".into()))
+        );
+        assert_eq!(received(&program), b"{\"cmd\":\"ping\"}\n");
+        // The same file at the path of another role is not that role's program.
+        let err = client.ping_keychain().unwrap_err();
+        assert!(matches!(err, NativeError::Untrusted(_)), "{err:?}");
+        assert_eq!(received(&program), b"{\"cmd\":\"ping\"}\n");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_success_line_from_an_ad_hoc_helper_is_never_read() {
+        use super::child_trust::fixtures::received;
+        let dir = tempfile::tempdir().unwrap();
+        // The right identifier with an ad hoc signature: no Apple anchor, no team. With
+        // the request written, the echo would come back as a protocol error.
+        let (app, program) = echo_bundle(dir.path(), Role::Helper, Role::Helper.identifier());
+        let client = NativeHelper::with_paths(&program, &program).with_anchor(Anchor::for_tests(
+            &app,
+            Signer::Team("ABCDE12345".to_owned()),
+        ));
+        let err = client.authenticate("Synthetic reason").unwrap_err();
+        assert!(matches!(err, NativeError::Untrusted(_)), "{err:?}");
+        assert!(received(&program).is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_lifecycle_start_returns_only_a_checked_child() {
+        use super::child_trust::fixtures::received;
+        let dir = tempfile::tempdir().unwrap();
+        let (app, program) = echo_bundle(dir.path(), Role::Helper, Role::Helper.identifier());
+        let refused = NativeHelper::with_paths(&program, &program).with_anchor(Anchor::for_tests(
+            &app,
+            Signer::Team("ABCDE12345".to_owned()),
+        ));
+        assert!(matches!(
+            refused.start_checked_helper(),
+            Err(NativeError::Untrusted(_))
+        ));
+        let checked = NativeHelper::with_paths(&program, &program)
+            .with_anchor(Anchor::for_tests(&app, identifier_only(Role::Helper)));
+        let child = checked.start_checked_helper().expect("a checked child");
+        stop(child);
+        assert!(received(&program).is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_cancel_during_the_identity_check_refuses_the_call() {
+        use super::child_trust::fixtures::received;
+        let dir = tempfile::tempdir().unwrap();
+        let (app, program) = echo_bundle(dir.path(), Role::Helper, Role::Helper.identifier());
+        let client = NativeHelper::with_paths(&program, &program).with_anchor(
+            Anchor::for_tests(&app, identifier_only(Role::Helper))
+                .with_pause(Duration::from_millis(400)),
+        );
+        let cancel = AuthCancel::new();
+        let stopper = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            stopper.cancel();
+        });
+        // The cancel reaps the child during the check, so its pid could name another
+        // process afterwards: the call must not write.
+        let result = client.authenticate_cancellable("Synthetic reason", &cancel);
+        canceller.join().unwrap();
+        assert_eq!(result, Err(NativeError::Cancelled));
+        assert!(received(&program).is_empty());
     }
 }
 

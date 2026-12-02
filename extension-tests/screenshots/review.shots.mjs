@@ -150,7 +150,7 @@ test("10: sign-in with saved accounts, the first one ready for Enter", async ({ 
 });
 
 test("11: waiting in a browser that allows remote control", async ({ h }) => {
-  const { page, cdp } = await signup(h, {}, "/signup-readonly", { remote: true });
+  const { page, cdp } = await signup(h, {}, "/signup-readonly", { remoteControl: true });
   const barrier = h.holdReply("create");
   try {
     await useStrongPassword(page);

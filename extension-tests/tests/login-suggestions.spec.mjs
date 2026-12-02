@@ -1,6 +1,6 @@
 import { test, expect, LOGINS, NEW_PASSWORD, PASSWORD, USERNAME } from "../support/fixtures.mjs";
 import { goto } from "../support/helium.mjs";
-import { shadowNodes } from "../cdp/closed-shadow.mjs";
+import { shadowNodes, shadowText } from "../cdp/closed-shadow.mjs";
 // A temporary extension copy grants localhost, as the existing passkey fixture
 // does. The production manifest and all real browser profiles remain untouched.
 test.use({ loginSiteAccess: true });
@@ -271,6 +271,21 @@ test("popup after the field lost focus: a page with two forms still leads with U
   expect(h.requests("create")).toEqual([createRequest(page, "new@example.com", REUSE)]);
 });
 
+// The popup's Use Strong Password is a password create: in a browser with remote control
+// its wait says that Apassy asks each time (asks_each_time of bypass_status).
+test("popup Use Strong Password in a browser with remote control says that Apassy asks each time", async ({ h }) => {
+  const page = await signupPage(h, "/signup-readonly", { delayMs: 3000 });
+  h.setScenario({ ...h.scenario(), remoteControl: true });
+  await page.focus("#password");
+  const popup = await h.openPopupPage();
+  await expect(popup.locator("#strong")).toContainText("Use Strong Password");
+  await expect.poll(() => h.answers("bypass_status").some((answer) => answer.ok)).toBe(true);
+  await popup.locator("#strong").click();
+  await expect(popup.locator("#note")).toHaveText("Asks each time: this browser allows remote control");
+  await expect(popup.locator("main h2")).toHaveText("Saved in Apassy");
+  await expect(page.locator("#password")).toHaveValue(NEW_PASSWORD);
+});
+
 // The guard of the inline actions: a press on a panel that the page covers still
 // works, but without the trusted gesture, so Apassy asks the owner again.
 test("inline press: a mouse press on a steady, uncovered panel reuses the owner check", async ({ h }) => {
@@ -401,5 +416,34 @@ for (const edit of [false, true]) {
     expect(h.requests("save")).toEqual([]);
     expect(h.requests("update")).toEqual([]);
     expect(h.requests("create")).toHaveLength(1);
+  });
+}
+
+// The waiting row's second line says why the app asks, only when the app's bypass_status
+// answer has asks_each_time (a browser with remote control); otherwise it says that
+// nothing is filled yet.
+for (const remoteControl of [true, false]) {
+  test(`the waiting state ${remoteControl ? "says" : "does not say"} that a browser with remote control asks each time`, async ({ h }) => {
+    const page = await setup(h);
+    h.setScenario({ ...h.scenario(), ...(remoteControl ? { remoteControl: true } : {}) });
+    const cdp = await h.context.newCDPSession(page);
+    const barrier = h.holdReply("fill");
+    try {
+      await page.focus("#username");
+      await choose(page);
+      await expect.poll(() => h.requests("fill").length).toBe(1);
+      await expect.poll(() => h.answers("bypass_status").some((answer) => answer.ok)).toBe(true);
+      if (remoteControl) {
+        await expect.poll(() => shadowText(cdp, "data-apassy-login-suggestions")).toContain("Asks each time: this browser allows remote control");
+      } else {
+        await expect.poll(() => shadowText(cdp, "data-apassy-login-suggestions")).toContain("Confirm in Apassy");
+        const text = await shadowText(cdp, "data-apassy-login-suggestions");
+        expect(text).toContain("Nothing filled yet");
+        expect(text).not.toContain("remote control");
+      }
+    } finally {
+      h.releaseReply(barrier);
+    }
+    await expect(page.locator("#password")).toHaveValue(PASSWORD);
   });
 }

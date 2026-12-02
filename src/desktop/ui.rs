@@ -1035,6 +1035,16 @@ pub(crate) fn draw(app: &mut DesktopApp, ui: &mut egui::Ui) {
     focus::end_frame(&mut app.ui.focus, &ctx);
 }
 
+/// True when the floating question window shows `question` now, as its owner check
+/// began: first, unexpired and unchanged ([`decisions::window_shows_question`]).
+#[cfg(feature = "vault")]
+pub(crate) fn window_shows_question(
+    app: &crate::desktop::DesktopApp,
+    question: &crate::desktop::owner_check::WindowQuestion,
+) -> bool {
+    decisions::window_shows_question(app, question)
+}
+
 /// Close the sheet. Typed secrets of its form and their undo history are erased.
 pub(crate) fn close_sheet(app: &mut DesktopApp, ctx: &egui::Context) {
     let _ = ctx;

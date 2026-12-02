@@ -5,8 +5,9 @@
 //! check opens the same owner check dialog as the views, with a note that the command
 //! line asked for it, and answers after the owner confirms or cancels it.
 //!
-//! A command-line session starts after the owner check for [`OwnerAction::OpenCliSession`].
-//! The app keeps only a SHA-256 digest of each session token. A session ends after
+//! A command-line session starts after a fresh owner check for
+//! [`OwnerAction::OpenCliSession`]: the owner window never covers it. The app keeps
+//! only a SHA-256 digest of each session token. A session ends after
 //! [`SESSION_IDLE`] without a request, after [`SESSION_MAX`], at a lock or an unlock
 //! (the vault epoch changes), at `apassy logout`, and when the app quits.
 
@@ -414,8 +415,14 @@ impl DesktopApp {
             _ => {}
         }
         // A new remote agent always asks afresh: its token works from the internet,
-        // and a session of the command line proves no owner at the Mac.
-        let eligible = !matches!(request, OwnerRequest::AddRemoteAgent { .. });
+        // and a session of the command line proves no owner at the Mac. A new session
+        // also asks afresh: any program of this user can run `apassy login`, and the
+        // session token it gets is good for hours, so an earlier owner window never
+        // starts one (`OwnerAction::needs_fresh_local_check` refuses it too).
+        let eligible = !matches!(
+            request,
+            OwnerRequest::AddRemoteAgent { .. } | OwnerRequest::OpenCliSession
+        );
         // Attach the reply ticket before the global window can complete the
         // action synchronously. Inherited owner sessions share this policy.
         self.prepare_owner(request, Some(ctx), false);

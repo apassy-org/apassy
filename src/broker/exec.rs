@@ -10,7 +10,8 @@
 //! A proxied run (ADR 0011) also gets the variables of its run proxy, and on macOS
 //! it starts in a Seatbelt profile that lets it connect only to that proxy. On Linux
 //! it starts in a bubblewrap sandbox whose network namespace leads only to that proxy
-//! (`crate::isolation::linux`), when bubblewrap can run there.
+//! (`crate::isolation::linux`), when bubblewrap can run there. Where seccomp filters
+//! do not work, it does not start ([`NoRule::refusal`]).
 
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -25,7 +26,7 @@ use std::os::unix::process::CommandExt;
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::proxy::{LinuxNet, RunNetwork};
+use super::proxy::{LinuxNet, NoRule, RunNetwork};
 
 /// Output bytes kept for each stream. The rest is read and dropped.
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -74,6 +75,9 @@ pub struct Network<'a> {
     pub sandbox_profile: Option<&'a str>,
     /// The bubblewrap sandbox of the process and its children (Linux).
     pub linux: Option<&'a LinuxNet>,
+    /// Why the run has no rule although it asked for one (Linux). A reason with a
+    /// [`NoRule::refusal`] stops the run before its process starts.
+    pub no_rule: Option<&'a NoRule>,
 }
 
 impl<'a> From<&'a RunNetwork> for Network<'a> {
@@ -82,6 +86,7 @@ impl<'a> From<&'a RunNetwork> for Network<'a> {
             env: &network.env,
             sandbox_profile: network.sandbox_profile.as_deref(),
             linux: network.linux.as_ref(),
+            no_rule: network.no_rule.as_ref(),
         }
     }
 }
@@ -266,9 +271,11 @@ impl ZeroizeOnDrop for Captured {}
 
 /// Capture mode (ADR 0025 §6): run `command` in `cwd` with the base environment and
 /// `path` and without a secret, as [`run`] does, and keep the standard output as it
-/// came. The caller validates the command. The output is a secret from now on.
+/// came. The caller validates the command. The output is a secret from now on. `arg0`:
+/// the name that the program sees as `argv[0]` (else its path).
 pub fn capture(
     command: &[String],
+    arg0: Option<&std::ffi::OsStr>,
     cwd: &Path,
     path: Option<&str>,
     timeout: Duration,
@@ -280,7 +287,25 @@ pub fn capture(
         &[],
         Network::default(),
         timeout,
-        |cmd| cmd.spawn(),
+        |cmd| {
+            if let Some(arg0) = arg0 {
+                std::os::unix::process::CommandExt::arg0(cmd, arg0);
+            }
+            // A program copy that was just written (`agent_items::stage_program`) can be
+            // busy for a moment on Linux while another thread of the broker starts a
+            // process: try again a few times.
+            let busy = Some(rustix::io::Errno::TXTBSY.raw_os_error());
+            let mut tries = 0;
+            loop {
+                match cmd.spawn() {
+                    Err(error) if error.raw_os_error() == busy && tries < 5 => {
+                        tries += 1;
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    spawned => return spawned,
+                }
+            }
+        },
     )?;
     raw.stderr.zeroize();
     Ok(Captured {
@@ -331,6 +356,14 @@ fn spawn_collect(
             .filter_map(|name| std::env::var_os(name).map(|value| (OsString::from(*name), value)))
             .chain([(OsString::from("PATH"), OsString::from(path))])
     };
+    // A run that needs the rule and must not start without it (Linux without seccomp
+    // filters) stops here, before any process starts.
+    if let Some(refusal) = network.no_rule.and_then(NoRule::refusal) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            SandboxRefused(refusal),
+        ));
+    }
     let mut cmd = match (network.linux, network.sandbox_profile) {
         // Linux: `bwrap … -- program args` with the base environment; the sandbox
         // drops the session variables and sets its own `TMPDIR`. The secrets and the
@@ -649,6 +682,56 @@ mod tests {
         assert!(!marker.exists());
     }
 
+    /// Linux without seccomp filters: a run that needs the network rule is refused
+    /// before its process starts, with the cause and the fix. A run that has no rule
+    /// for another reason starts without it, as before.
+    #[test]
+    fn a_run_without_seccomp_filters_is_refused_before_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let command = [
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "touch \"$1\"".to_owned(),
+            "sh".to_owned(),
+            marker.to_str().unwrap().to_owned(),
+        ];
+        let run = |no_rule: &NoRule| {
+            let network = Network {
+                no_rule: Some(no_rule),
+                ..Network::default()
+            };
+            run_with(
+                &command,
+                dir.path(),
+                None,
+                &[],
+                &[],
+                network,
+                Duration::from_secs(5),
+            )
+        };
+        let seccomp = NoRule {
+            reason: "seccomp_missing",
+            detail: "bwrap: prctl(PR_SET_SECCOMP): Invalid argument".to_owned(),
+            fix: "Use a Linux kernel with seccomp filters.",
+        };
+        let err = run(&seccomp).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(sandbox_refusal(&err), seccomp.refusal());
+        assert!(!marker.exists(), "the process must never start");
+        let bwrap = NoRule {
+            reason: "bwrap_missing",
+            detail: "bubblewrap is not installed".to_owned(),
+            fix: "Install bubblewrap.",
+        };
+        assert_eq!(run(&bwrap).unwrap().exit_code, Some(0));
+        assert!(
+            marker.exists(),
+            "a run without the rule for another reason starts"
+        );
+    }
+
     #[test]
     fn review_short_secret_runs_are_refused_before_any_process_side_effect() {
         let dir = tempfile::tempdir().unwrap();
@@ -874,8 +957,14 @@ mod tests {
             "-c".to_owned(),
             "printf 'FAKE-captured-4410\\n'; echo FAKE-stderr-4410 >&2; echo \"n=${DEMO_TOKEN:-none}\"".to_owned(),
         ];
-        let out =
-            capture(&command, Path::new("/tmp"), None, Duration::from_secs(10)).expect("capture");
+        let out = capture(
+            &command,
+            None,
+            Path::new("/tmp"),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("capture");
         assert_eq!(out.exit_code, Some(0));
         assert!(!out.truncated && !out.timed_out);
         assert_eq!(&out.stdout[..], b"FAKE-captured-4410\nn=none\n");
@@ -885,7 +974,8 @@ mod tests {
             "-c".to_owned(),
             "head -c 70000 /dev/zero | tr '\\0' 'a'".to_owned(),
         ];
-        let out = capture(&big, Path::new("/tmp"), None, Duration::from_secs(10)).expect("big");
+        let out =
+            capture(&big, None, Path::new("/tmp"), None, Duration::from_secs(10)).expect("big");
         assert!(out.truncated);
         assert_eq!(out.stdout.len(), MAX_OUTPUT_BYTES);
     }

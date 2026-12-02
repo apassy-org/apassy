@@ -27,20 +27,55 @@
 //!
 //! - **A known token command** ([`KNOWN_COMMANDS`], exact argument shapes, such as
 //!   `gh auth token` or `op read op://…`) runs at once. Its program comes only from
-//!   [`KNOWN_DIRS`] (the system and Homebrew folders), never from the `PATH` or the
-//!   working directory of the agent, and it gets [`KNOWN_PATH`]. It may use the network:
-//!   the CLI asks its own service for the token.
+//!   [`KNOWN_DIRS`] (the system folders), never from the `PATH` or the working directory
+//!   of the agent, and it gets [`KNOWN_PATH`]. The program, each symbolic link to it, and
+//!   each folder on the way belong to root, and no other user can write them
+//!   ([`trusted_program`]): a process of the user cannot put a program there. A Homebrew
+//!   folder belongs to the user, so its programs (`gh`, `op`, …) wait for the owner as
+//!   any other command. It may use the network: the CLI asks its own service for the
+//!   token.
 //! - **Any other command** waits for the owner first: a question "AGENT wants to capture
 //!   the output of: ARGV in PROJECT" with the program as the agent's `PATH` finds it
-//!   (absolute). Only "Allow once" or "Deny"; nothing is remembered. It waits like a run
-//!   question (ADR 0025 §3e): up to the question time, the same request again joins it,
-//!   and an agent has one waiting question.
-//! - **A file** inside the project of the agent (the root of `project_of(cwd)`, else
-//!   `cwd`) is read at once. Any other file waits for the owner the same way.
-//! - **Never**, also not after an answer: the Keychain tool `security`, and a path of
-//!   Apassy in an argument or as the file: the data folder, the vault files of the vault
-//!   list and their backups and synced copies, the Apassy folder in iCloud Drive, and the
-//!   Keychain folders (the deny list of `apassy-sandbox`, `docs/operations/isolation.md`).
+//!   (absolute). The question says when the program is not from the system. "Allow
+//!   Once" or "Deny". It waits like a run question (ADR 0025 §3e): up to the question
+//!   time, the same request again joins it when the program has the same content, and
+//!   an agent has one waiting question. The content of the program is hashed before the
+//!   question ([`pin_program`]), and its kind is read from the same bytes
+//!   ([`ProgramKind`]). A native program of the user that names no file relative to
+//!   itself runs from a private copy of exactly that content ([`stage_program`]); a
+//!   change before the copy refuses the run. A system program, a script, any other file,
+//!   and a native program that loads files relative to itself run in place: they are
+//!   hashed again right before the start, and a change refuses the run. A process of the
+//!   user that changes such a program between that hash and the start runs its own
+//!   content once; only a copy closes that gap, and a copy would not find the files next
+//!   to the program.
+//! - **A known token command of a native program of the user** (owner decision D2, for
+//!   example `/opt/homebrew/bin/gh auth token`) also offers "Allow This Program" when
+//!   the program can be kept ([`keeps_program`]): a native file that loads only system
+//!   libraries ([`ProgramKind::can_be_kept`]), outside the working folder and the
+//!   project of the agent, and not a program that runs another program from the
+//!   configuration of the user ([`ALWAYS_ASK_PROGRAMS`]: `aws`, `vault`). That answer
+//!   keeps the path, the command shape that the question showed, the size, and the
+//!   SHA-256 of the program for the agent in its project (`program_approval`, schema
+//!   36). Then the same shape with the same content runs without a question, from a
+//!   copy, with [`KNOWN_PATH`] (never the `PATH` of the request). Another content asks
+//!   again, and the question starts with "This program changed since you approved it."
+//!   Another shape, another command, a script, and any program that cannot be kept ask
+//!   each time. "Allow Once" keeps nothing. The owner forgets a program on the page of
+//!   the agent.
+//! - **A file** inside the git repository of the agent ([`own_tree`]: the root that
+//!   `project_of(cwd)` finds with `.git`, never `cwd` itself or a broad folder) is read
+//!   at once. Any other file waits for the owner the same way. The file is found one
+//!   entry at a time from `/` with an open folder for each step ([`resolve`]), and opened
+//!   once: the checks, the question, and the read are of that one open file, so a folder
+//!   or a link that changes after the check changes nothing. A file with more than one
+//!   hard link always waits for the owner, and the question says that it has other names.
+//! - **Never**, also not after an answer: the Keychain tool `security` (also by a link, a
+//!   copy, a shell with `-c`, or a wrapper such as `env`), and a path of Apassy in an
+//!   argument or as the file: the data folder, the vault files of the vault list and
+//!   their backups and synced copies, the Apassy folder in iCloud Drive, and the Keychain
+//!   folders (the deny list of `apassy-sandbox`, `docs/operations/isolation.md`), also by
+//!   another name (a hard link).
 //!
 //! The output is the standard output, trimmed. It must be UTF-8, at most
 //! [`MAX_CAPTURE_BYTES`], not empty, and the command must end with exit code 0 within
@@ -65,21 +100,26 @@
 //! the placeholder hosts of an own item. Hosts only narrow where the value goes, and only
 //! an API key or a login gets them.
 
-use std::fs::{self, OpenOptions};
+use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use serde_json::{Value, json};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::action_kind::ActionKind;
 use super::approvals::{
-    AnswerKind, ApprovalOutcome, PendingRun, QuestionInfo, QuestionRefusal, Settled,
+    AnswerKind, ApprovalOutcome, PendingRun, QuestionInfo, QuestionRefusal, Settled, baseline_of,
 };
 use super::decide::{BrokerContext, authenticate, lock, locked_response};
 use super::exec;
+use super::program_kind::{Classifier, ProgramKind};
 use super::project::{Project, project_of};
 use super::shell_risk;
 use crate::agent::wire::{Extract, GenerateSpec, RequestFieldSpec, WireResponse, codes};
@@ -90,6 +130,7 @@ use crate::vault::agent_items::{
 };
 use crate::vault::detect::{self, Detected, Sources};
 use crate::vault::exceptions::ExceptionKind;
+use crate::vault::program_approvals::{ProgramCheck, ProgramContent};
 use crate::vault::usage::InteractionKind;
 use crate::vault::{
     ActivityDecision, AgentSummary, EnvDelivery, Field, ItemOrigin, NewActivity, OriginTool,
@@ -101,17 +142,21 @@ pub const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_GENERATED_LENGTH: u32 = 32;
 pub const MIN_GENERATED_LENGTH: u32 = 16;
 pub const MAX_GENERATED_LENGTH: u32 = 128;
-/// The folders of a known token command, in this order. The `PATH` and the working
-/// directory of the agent never change which program runs.
-pub const KNOWN_DIRS: &[&str] = &[
-    "/usr/bin",
-    "/bin",
-    "/usr/sbin",
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-];
-/// The `PATH` of a known token command.
-pub const KNOWN_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
+/// The folders of a known token command, in this order: system folders that only root
+/// changes. The `PATH` and the working directory of the agent never change which program
+/// runs. Not here on purpose: `/opt/homebrew/bin`, which belongs to the user, so a
+/// process of the user (a sandboxed agent too) could put a `gh` there, and
+/// `/usr/local/bin`, which is Homebrew's on an Intel Mac and holds software that the
+/// system does not ship on Apple silicon and Linux.
+pub const KNOWN_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin"];
+/// The programs whose token commands run another program that the configuration of the
+/// user names: AWS `credential_process`, and the Vault `token_helper`. That configuration
+/// is not part of the hash of the program, so their commands ask each time: "Allow This
+/// Program" is never offered for them (owner decision of 2026-12-02).
+pub const ALWAYS_ASK_PROGRAMS: &[&str] = &["aws", "vault"];
+/// The `PATH` of a known token command: system folders only, so that a known program
+/// does not start a program of a folder of the user.
+pub const KNOWN_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 /// The `PATH` of a run without one (`exec`).
 const RUN_DEFAULT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
@@ -344,9 +389,106 @@ const SYMBOLS: &[u8] =
 /// the file does not block, and without a last symbolic link. The values come from the
 /// target (rustix), not from written numbers: `O_NOFOLLOW` differs by architecture. It is
 /// 0o400000 on x86_64 Linux and 0o100000 on aarch64 Linux, where 0o400000 is `O_LARGEFILE`.
-const CAPTURE_OPEN_FLAGS: i32 = rustix::fs::OFlags::NONBLOCK
-    .union(rustix::fs::OFlags::NOFOLLOW)
-    .bits() as i32;
+const CAPTURE_OPEN_FLAGS: OFlags = OFlags::NONBLOCK.union(OFlags::NOFOLLOW);
+
+/// The open flags of one folder of a walk ([`resolve`]): a folder, never a symbolic
+/// link. Linux opens it only as a place (`O_PATH`), so a folder that the user may search
+/// but not list works as with `canonicalize`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const FOLDER_OPEN_FLAGS: OFlags = OFlags::PATH
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const FOLDER_OPEN_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// The open flags of a folder that the user may search but not list, on Apple systems:
+/// `O_SEARCH` (`O_EXEC | O_DIRECTORY`, `<sys/fcntl.h>`; `O_EXEC` is 0x40000000 on arm64
+/// and x86_64). rustix has no name for it. Used only after `O_RDONLY` was refused.
+#[cfg(target_vendor = "apple")]
+const FOLDER_SEARCH_FLAGS: OFlags = OFlags::from_bits_retain(0x4000_0000)
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// The most symbolic links that one walk follows (`SYMLOOP_MAX` of Linux).
+const MAX_LINKS: usize = 40;
+
+/// The most folders that one walk holds open at a time, `/` included. Each folder of the
+/// way stays open until the walk ends, so a path (or the links it follows) with more
+/// parts holds one descriptor for each. [`folder_depth_limit`] keeps the walk well below
+/// the open-file limit of the broker. A deeper path fails before the next folder opens.
+const MAX_FOLDER_DEPTH: usize = 64;
+
+/// The folder limit of one walk: [`MAX_FOLDER_DEPTH`], and at most an eighth of the
+/// open-file limit of the process (32 with the macOS default of 256), at least 16.
+fn folder_depth_limit() -> usize {
+    depth_limit_for(rustix::process::getrlimit(rustix::process::Resource::Nofile).current)
+}
+
+/// [`folder_depth_limit`] for a soft open-file limit (`None`: no limit).
+fn depth_limit_for(soft: Option<u64>) -> usize {
+    let share = soft.map_or(MAX_FOLDER_DEPTH, |soft| {
+        usize::try_from(soft / 8).unwrap_or(MAX_FOLDER_DEPTH)
+    });
+    share.clamp(16, MAX_FOLDER_DEPTH)
+}
+
+/// Open the folder `name` of `dir` for a walk. A folder that the user may search but not
+/// list opens with `O_PATH` on Linux and with `O_SEARCH` on Apple systems.
+fn open_folder<Fd: AsFd, P: rustix::path::Arg + Copy>(
+    dir: Fd,
+    name: P,
+) -> rustix::io::Result<OwnedFd> {
+    let dir = dir.as_fd();
+    let opened = rustix::fs::openat(dir, name, FOLDER_OPEN_FLAGS, Mode::empty());
+    #[cfg(target_vendor = "apple")]
+    if matches!(opened, Err(rustix::io::Errno::ACCESS)) {
+        return rustix::fs::openat(dir, name, FOLDER_SEARCH_FLAGS, Mode::empty());
+    }
+    opened
+}
+
+/// A point between two steps of a file capture where a test changes the filesystem, so
+/// that each check against a change is reached. Nothing happens outside tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Race {
+    /// The identities of the protected paths are known; the walk has not started.
+    BeforeWalk,
+    /// The walk found a folder entry and has not opened it yet.
+    FolderFound,
+    /// The walk found the file and has not opened it yet.
+    BeforeOpen,
+    /// The file is open and has not been checked yet.
+    AfterOpen,
+    /// An allowed program is ready (its copy made, or its hash checked again) and has not
+    /// started yet.
+    BeforeStart,
+}
+
+#[cfg(test)]
+type RaceHook = Box<dyn FnMut(Race, &Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static RACE_HOOK: std::cell::RefCell<Option<RaceHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn race(point: Race, path: &Path) {
+    RACE_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(point, path);
+        }
+    });
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn race(_point: Race, _path: &Path) {}
 
 /// A capture: a command or a file.
 #[derive(Debug, Clone, Copy)]
@@ -456,13 +598,9 @@ impl Caller {
         }
     }
 
-    /// The folder where a file is read without a question: the root of the project, or
-    /// the working directory.
+    /// The folder where a file is read without a question ([`own_tree`]).
     fn own_tree(&self) -> Option<PathBuf> {
-        self.project
-            .as_ref()
-            .and_then(|project| fs::canonicalize(&project.root).ok())
-            .or_else(|| self.cwd.clone())
+        own_tree(self.project.as_ref(), home_dir().as_deref())
     }
 
     /// The place for a question: the project, or the folder.
@@ -473,6 +611,36 @@ impl Caller {
             (None, None) => "no project".to_owned(),
         }
     }
+}
+
+/// Folders that are never the tree of a file capture, also with a `.git` in them.
+const BROAD_FOLDERS: &[&str] = &[
+    "/",
+    "/Users",
+    "/home",
+    "/tmp",
+    "/var",
+    "/private",
+    "/private/tmp",
+    "/private/var",
+];
+
+/// The folder where a file is read without a question: the root of a git repository as
+/// [`project_of`] finds it, canonical. Not the working directory of the agent: a folder
+/// without git is its own project (its key is the folder itself), and the agent chooses
+/// that folder, so a file there waits for the owner. A broad folder ([`BROAD_FOLDERS`],
+/// the home folder, and its parents) is never the tree.
+fn own_tree(project: Option<&Project>, home: Option<&Path>) -> Option<PathBuf> {
+    let project = project?;
+    if project.key == project.root.to_string_lossy() {
+        return None;
+    }
+    let root = fs::canonicalize(&project.root).ok()?;
+    let broad = |folder: &Path| {
+        BROAD_FOLDERS.iter().any(|broad| folder == Path::new(broad))
+            || super::approvals::folder_is_broad_with(folder, home)
+    };
+    (!broad(&project.root) && !broad(&root)).then_some(root)
 }
 
 fn invalid(message: &str) -> WireResponse {
@@ -649,6 +817,280 @@ impl Protected {
         });
         resolved.is_some_and(|path| self.covers_one(&path))
     }
+
+    /// The protected folders and files that exist, as the filesystem identifies them: a
+    /// hard link, a moved folder, or a mount of one has another path but the same
+    /// identity. A file brings its sidecars ([`SIDECARS`]). A path that does not exist
+    /// has no identity; a path that cannot be checked for another reason fails, so the
+    /// capture is refused rather than read without the identity rule.
+    fn marks(&self) -> Result<Marks, String> {
+        let stat = |paths: &mut dyn Iterator<Item = PathBuf>| -> Result<Vec<Stat>, String> {
+            let mut found = Vec::new();
+            for path in paths {
+                match rustix::fs::stat(&path) {
+                    Ok(stat) => found.push(stat),
+                    Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {}
+                    Err(_) => return Err(PROTECTED_UNCHECKED.to_owned()),
+                }
+            }
+            Ok(found)
+        };
+        let files = self.files.iter().flat_map(|file| {
+            std::iter::once(file.clone()).chain(SIDECARS.iter().map(|suffix| {
+                let mut name = file.as_os_str().to_owned();
+                name.push(suffix);
+                PathBuf::from(name)
+            }))
+        });
+        Ok(Marks {
+            folders: stat(&mut self.folders.iter().cloned())?,
+            files: stat(&mut files.into_iter())?,
+        })
+    }
+
+    /// A protected folder holds another name of `file` (a hard link), up to
+    /// [`OTHER_NAME_DEPTH`] levels below it. Only a file with more than one link needs
+    /// this. A folder that cannot be read, or more than [`OTHER_NAME_ENTRIES`] entries,
+    /// fails: the capture is refused.
+    fn holds_other_name(&self, file: &Stat) -> Result<bool, String> {
+        let mut seen = 0usize;
+        let mut pending: Vec<(PathBuf, usize)> = self
+            .folders
+            .iter()
+            .map(|folder| (folder.clone(), 0))
+            .collect();
+        // A folder and its canonical form are both on the list: each is read once.
+        let mut read: Vec<Stat> = Vec::new();
+        while let Some((folder, depth)) = pending.pop() {
+            if let Ok(stat) = rustix::fs::stat(&folder) {
+                if read.iter().any(|done| same(done, &stat)) {
+                    continue;
+                }
+                read.push(stat);
+            }
+            let entries = match fs::read_dir(&folder) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) if depth > 0 => return Err(PROTECTED_UNCHECKED.to_owned()),
+                // A protected path that is not a folder (a file, or a link to one).
+                Err(error)
+                    if error.raw_os_error() == Some(rustix::io::Errno::NOTDIR.raw_os_error()) =>
+                {
+                    continue;
+                }
+                Err(_) => return Err(PROTECTED_UNCHECKED.to_owned()),
+            };
+            for entry in entries {
+                seen += 1;
+                if seen > OTHER_NAME_ENTRIES {
+                    return Err(PROTECTED_UNCHECKED.to_owned());
+                }
+                let entry = entry.map_err(|_| PROTECTED_UNCHECKED.to_owned())?;
+                // Not followed: a link is its own entry.
+                let Ok(stat) = rustix::fs::lstat(entry.path()) else {
+                    continue;
+                };
+                if same(&stat, file) {
+                    return Ok(true);
+                }
+                if FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+                    && depth + 1 < OTHER_NAME_DEPTH
+                {
+                    pending.push((entry.path(), depth + 1));
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The sidecars of a protected file that [`Protected::marks`] identifies too.
+const SIDECARS: &[&str] = &["-wal", "-shm", "-journal", ".lock", ".push.nosync"];
+
+/// How deep below a protected folder [`Protected::holds_other_name`] looks: the vaults,
+/// the Keychain files, and their folders. A deeper hard link is not found; the owner is
+/// still asked, with the note that the file has other names.
+const OTHER_NAME_DEPTH: usize = 3;
+/// The most entries that [`Protected::holds_other_name`] reads for one capture.
+const OTHER_NAME_ENTRIES: usize = 4096;
+
+const PROTECTED_UNCHECKED: &str =
+    "Apassy cannot check its own protected paths against this file, so it does not capture it.";
+
+/// The identities of the protected paths ([`Protected::marks`]).
+struct Marks {
+    folders: Vec<Stat>,
+    files: Vec<Stat>,
+}
+
+/// Two entries are the same object of the filesystem.
+fn same(a: &Stat, b: &Stat) -> bool {
+    a.st_dev == b.st_dev && a.st_ino == b.st_ino
+}
+
+// ---- Paths, one entry at a time ----
+
+/// Why a walk ([`resolve`]) stopped.
+#[derive(Debug, PartialEq, Eq)]
+enum WalkError {
+    /// An entry does not exist, or a part before the end is not a folder.
+    Missing,
+    /// The path ends at a folder: it has `..` at the end.
+    Folder,
+    /// The filesystem refused a step: no permission.
+    Denied,
+    /// The path has more than [`MAX_LINKS`] symbolic links.
+    TooManyLinks,
+    /// The path goes deeper than [`folder_depth_limit`] folders.
+    TooDeep,
+    /// The filesystem refused a step for another reason.
+    Unreadable,
+    /// An entry changed between two steps.
+    Changed,
+    /// The check of the caller refused a step, with this text.
+    Refused(String),
+}
+
+/// One step of a walk, for the check of the caller: the path that the walk resolved for
+/// the entry, and the entry itself (a symbolic link is not followed).
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    /// A folder that the walk goes through, as it is open.
+    Folder(&'a Path, &'a Stat),
+    /// A symbolic link that the walk follows.
+    Link(&'a Path, &'a Stat),
+}
+
+/// The last entry of a walk.
+struct Resolved {
+    /// The folder of the entry, open: the walk checked it.
+    parent: OwnedFd,
+    /// The name of the entry in `parent`.
+    name: OsString,
+    /// The path as the walk resolved it: each link followed, no `.` or `..`.
+    path: PathBuf,
+    /// The entry, never a symbolic link.
+    stat: Stat,
+    /// The folders that hold the entry, `/` first, as the walk opened them.
+    folders: Vec<Stat>,
+}
+
+/// The parts of a path, last first: a stack for [`resolve`].
+fn push_parts(pending: &mut Vec<OsString>, path: &Path) {
+    let parts: Vec<OsString> = path
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_owned()),
+            Component::ParentDir => Some(OsString::from("..")),
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+        })
+        .collect();
+    pending.extend(parts.into_iter().rev());
+}
+
+/// The error of a lookup by name: the entry is not there, or the filesystem refused it.
+fn walk_error(error: rustix::io::Errno) -> WalkError {
+    use rustix::io::Errno;
+    match error {
+        Errno::NOENT | Errno::NOTDIR => WalkError::Missing,
+        Errno::ACCESS | Errno::PERM => WalkError::Denied,
+        _ => WalkError::Unreadable,
+    }
+}
+
+/// The error of a step on an entry that the walk found before: gone or of another type
+/// now is a change.
+fn changed_error(error: rustix::io::Errno) -> WalkError {
+    use rustix::io::Errno;
+    match error {
+        Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::INVAL => WalkError::Changed,
+        other => walk_error(other),
+    }
+}
+
+/// Find the entry of an absolute `path` one part at a time, from `/`, as
+/// `canonicalize` does, but with an open folder for each step: each part is looked up in
+/// the folder that the walk opened and checked before, never again by its path. `check`
+/// sees each folder (`/` too) and each symbolic link. A link goes on from its folder, or
+/// from `/` when it is absolute; `..` goes back to the folder that the walk opened before,
+/// never to the `..` of the filesystem, so a folder that moves cannot lead the walk out.
+fn resolve(
+    path: &Path,
+    mut check: impl FnMut(Step<'_>) -> Result<(), String>,
+) -> Result<Resolved, WalkError> {
+    if !path.is_absolute() {
+        return Err(WalkError::Missing);
+    }
+    let root = Path::new("/");
+    let root_fd = open_folder(rustix::fs::CWD, root).map_err(walk_error)?;
+    let root_stat = rustix::fs::fstat(&root_fd).map_err(|_| WalkError::Unreadable)?;
+    check(Step::Folder(root, &root_stat)).map_err(WalkError::Refused)?;
+    let depth_limit = folder_depth_limit();
+    let mut folders: Vec<(OwnedFd, PathBuf, Stat)> = vec![(root_fd, root.to_path_buf(), root_stat)];
+    let mut pending = Vec::new();
+    push_parts(&mut pending, path);
+    let mut links = 0;
+    while let Some(part) = pending.pop() {
+        if part == ".." {
+            if folders.len() > 1 {
+                folders.pop();
+            }
+            continue;
+        }
+        let top = folders.len() - 1;
+        let entry_path = folders[top].1.join(&part);
+        let stat = rustix::fs::statat(&folders[top].0, part.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(walk_error)?;
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Symlink => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(WalkError::TooManyLinks);
+                }
+                check(Step::Link(&entry_path, &stat)).map_err(WalkError::Refused)?;
+                let target = rustix::fs::readlinkat(&folders[top].0, part.as_os_str(), Vec::new())
+                    .map_err(changed_error)?;
+                let target = PathBuf::from(OsString::from_vec(target.into_bytes()));
+                if target.as_os_str().is_empty() {
+                    return Err(WalkError::Missing);
+                }
+                if target.is_absolute() {
+                    folders.truncate(1);
+                }
+                push_parts(&mut pending, &target);
+            }
+            FileType::Directory if !pending.is_empty() => {
+                // Checked before the open, so the walk never holds more descriptors.
+                if folders.len() >= depth_limit {
+                    return Err(WalkError::TooDeep);
+                }
+                race(Race::FolderFound, &entry_path);
+                let fd = open_folder(&folders[top].0, part.as_os_str()).map_err(changed_error)?;
+                let opened = rustix::fs::fstat(&fd).map_err(|_| WalkError::Unreadable)?;
+                if !same(&stat, &opened) {
+                    return Err(WalkError::Changed);
+                }
+                check(Step::Folder(&entry_path, &opened)).map_err(WalkError::Refused)?;
+                folders.push((fd, entry_path, opened));
+            }
+            // A file before the end of the path: `ENOTDIR`, as `canonicalize` says.
+            _ if !pending.is_empty() => return Err(WalkError::Missing),
+            _ => {
+                let held = folders.iter().map(|(_, _, stat)| *stat).collect();
+                let Some((parent, _, _)) = folders.pop() else {
+                    return Err(WalkError::Unreadable);
+                };
+                return Ok(Resolved {
+                    parent,
+                    name: part,
+                    path: entry_path,
+                    stat,
+                    folders: held,
+                });
+            }
+        }
+    }
+    Err(WalkError::Folder)
 }
 
 /// The canonical working directory. `None` when the request has none.
@@ -804,6 +1246,322 @@ pub fn env_from_name(name: &str) -> Option<String> {
 
 // ---- Commands ----
 
+const KEYCHAIN_REFUSAL: &str =
+    "\"security\" reads the Keychain, so Apassy never captures its output.";
+
+/// The Keychain tool of macOS.
+const KEYCHAIN_TOOL: &str = "/usr/bin/security";
+
+/// Shells that run the text after `-c` as a command.
+const SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "tcsh", "csh",
+];
+
+/// Programs that start another program that an argument names.
+const WRAPPERS: &[&str] = &[
+    "env",
+    "exec",
+    "command",
+    "builtin",
+    "nice",
+    "nohup",
+    "time",
+    "timeout",
+    "xcrun",
+    "sudo",
+    "doas",
+    "arch",
+    "caffeinate",
+    "stdbuf",
+    "xargs",
+    "script",
+];
+
+/// The last part of a path, as text.
+fn base_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The name of the Keychain tool. Case does not count: an APFS volume finds
+/// `/usr/bin/SECURITY` too.
+fn is_keychain_tool_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("security")
+}
+
+/// A shell word, without quotes and backslashes, whose last part is the Keychain tool, or
+/// a pattern (`*`, `?`, `[…]`) that the shell could expand to it.
+fn names_keychain_tool(word: &str) -> bool {
+    let name = word.rsplit('/').next().unwrap_or(word).to_ascii_lowercase();
+    is_keychain_tool_name(&name) || glob_matches(name.as_bytes(), b"security")
+}
+
+/// A shell pattern matches `text`. A bracket expression matches any one character, so
+/// the match errs toward yes.
+fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
+    if !pattern.iter().any(|c| b"*?[".contains(c)) {
+        return false;
+    }
+    fn go(pattern: &[u8], text: &[u8]) -> bool {
+        match pattern.split_first() {
+            None => text.is_empty(),
+            Some((b'*', rest)) => (0..=text.len()).any(|skip| go(rest, &text[skip..])),
+            Some((b'?', rest)) => !text.is_empty() && go(rest, &text[1..]),
+            Some((b'[', rest)) => match rest.iter().position(|&c| c == b']') {
+                Some(end) => !text.is_empty() && go(&rest[end + 1..], &text[1..]),
+                None => text.first() == Some(&b'[') && go(rest, &text[1..]),
+            },
+            Some((c, rest)) => text.first() == Some(c) && go(rest, &text[1..]),
+        }
+    }
+    go(pattern, text)
+}
+
+/// The words of a shell text, roughly: quotes and backslashes removed, split at spaces
+/// and at the characters that end a word or start an expansion. Not a shell parser: a
+/// name that the shell builds at run time (a variable) is not seen.
+fn shell_words(text: &str) -> Vec<String> {
+    let plain: String = text
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect();
+    plain
+        .split(|c: char| c.is_whitespace() || ";&|()<>{}`$=!".contains(c))
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// An option of a shell that has `c`, such as `-c`, `-ec`, or `-lc`.
+fn is_command_option(arg: &str) -> bool {
+    arg.len() > 1
+        && arg.starts_with('-')
+        && !arg.starts_with("--")
+        && arg[1..].chars().all(|c| c.is_ascii_alphabetic())
+        && arg.contains('c')
+}
+
+/// A shell with `-c`, or a wrapper such as `env`, that would start the Keychain tool: a
+/// word of an argument names it. `program` is a name of the program (the typed one, or
+/// the one that its path resolves to). It errs toward yes: any word counts, not only the
+/// first one of a command.
+fn runs_keychain_tool(command: &[String], program: &str) -> bool {
+    let program = program.to_ascii_lowercase();
+    let shell = SHELLS.contains(&program.as_str())
+        && command.iter().skip(1).any(|arg| is_command_option(arg));
+    let wrapper = WRAPPERS.contains(&program.as_str());
+    (shell || wrapper)
+        && command.iter().skip(1).any(|arg| {
+            shell_words(arg)
+                .iter()
+                .any(|word| names_keychain_tool(word))
+        })
+}
+
+/// The program that `path` names is the Keychain tool: by the name of the resolved file,
+/// by its identity (a link or a hard link), or by its content (a copy). `Err` when the
+/// program cannot be checked.
+fn is_keychain_tool(path: &Path) -> Result<bool, String> {
+    let resolved = resolve(path, |_| Ok(())).map_err(|_| PROGRAM_UNCHECKED.to_owned())?;
+    if resolved.name.to_str().is_some_and(is_keychain_tool_name) {
+        return Ok(true);
+    }
+    let Ok(tool) = rustix::fs::stat(KEYCHAIN_TOOL) else {
+        // No Keychain tool on this system (Linux).
+        return Ok(false);
+    };
+    if same(&tool, &resolved.stat) {
+        return Ok(true);
+    }
+    if tool.st_size != resolved.stat.st_size {
+        return Ok(false);
+    }
+    let program = pin_program(path)?;
+    let tool = pin_program(Path::new(KEYCHAIN_TOOL))?;
+    Ok(program == tool)
+}
+
+const PROGRAM_UNCHECKED: &str =
+    "Apassy cannot read the program to check it before it runs. Nothing ran.";
+const PROGRAM_CHANGED: &str = "The program changed before it started, so Apassy did not run it. Nothing was saved. Call again to ask again.";
+/// The first sentence of a question about a program whose content the owner allowed
+/// before, when the program has another content now (owner decision D2).
+const PROGRAM_CHANGED_SINCE: &str = "This program changed since you approved it.";
+/// The largest program that Apassy hashes before a run that the owner allowed.
+const MAX_PROGRAM_BYTES: u64 = 1 << 30;
+
+/// The program of an allowed command, as the owner was asked about it: the size and the
+/// SHA-256 of the file that its path names, and its kind, read from the same bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProgramPin {
+    size: u64,
+    digest: [u8; 32],
+    kind: ProgramKind,
+}
+
+impl ProgramPin {
+    fn content(self) -> ProgramContent {
+        ProgramContent {
+            size: self.size,
+            sha256: self.digest,
+        }
+    }
+}
+
+/// Open the file that `path` names, through one open descriptor of the entry that the
+/// walk found ([`resolve`]): a regular file.
+fn open_program(path: &Path) -> Result<fs::File, String> {
+    let unchecked = || PROGRAM_UNCHECKED.to_owned();
+    let resolved = resolve(path, |_| Ok(())).map_err(|_| unchecked())?;
+    if FileType::from_raw_mode(resolved.stat.st_mode) != FileType::RegularFile {
+        return Err(unchecked());
+    }
+    let file = open_capture_at(&resolved.parent, &resolved.name).map_err(|_| unchecked())?;
+    let opened = rustix::fs::fstat(&file).map_err(|_| unchecked())?;
+    if !same(&resolved.stat, &opened) {
+        return Err(unchecked());
+    }
+    Ok(file)
+}
+
+/// Read `file` to its end, at most [`MAX_PROGRAM_BYTES`], hash it, classify it, and give
+/// each part to `sink` as it comes.
+fn hash_program(
+    file: fs::File,
+    mut sink: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<ProgramPin, String> {
+    let unchecked = || PROGRAM_UNCHECKED.to_owned();
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut classifier = Classifier::default();
+    let mut size = 0u64;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut reader = file.take(MAX_PROGRAM_BYTES + 1);
+    loop {
+        let read = reader.read(&mut buffer).map_err(|_| unchecked())?;
+        if read == 0 {
+            break;
+        }
+        size += read as u64;
+        if size > MAX_PROGRAM_BYTES {
+            return Err(unchecked());
+        }
+        context.update(&buffer[..read]);
+        classifier.feed(&buffer[..read]);
+        sink(&buffer[..read]).map_err(|_| unchecked())?;
+    }
+    let digest = context
+        .finish()
+        .as_ref()
+        .try_into()
+        .map_err(|_| unchecked())?;
+    Ok(ProgramPin {
+        size,
+        digest,
+        kind: classifier.finish(),
+    })
+}
+
+/// Hash the file that `path` names, through one open descriptor of the entry that the
+/// walk found ([`resolve`]).
+fn pin_program(path: &Path) -> Result<ProgramPin, String> {
+    hash_program(open_program(path)?, |_| Ok(()))
+}
+
+/// The folder of the program copies, in the folder of the broker socket (the data
+/// folder, which the agent sandbox denies).
+pub(super) const PROGRAM_DIR: &str = "programs";
+
+/// A private copy of an allowed program of the user: the file that runs. Its folder goes
+/// when the run ends.
+#[derive(Debug)]
+struct StagedProgram {
+    folder: PathBuf,
+    file: PathBuf,
+}
+
+impl Drop for StagedProgram {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// Remove the copies that a broker before this one left (a stop during a run).
+pub(super) fn clear_programs(dir: &Path) {
+    if fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// Copy the program that `path` names into a new private folder in `dir`, hashing what
+/// it writes. The copy runs only when it has the content of `pin`: the program that runs
+/// is exactly the content that the owner allowed, whatever happens to `path` later.
+fn stage_program(path: &Path, pin: &ProgramPin, dir: &Path) -> Result<StagedProgram, String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let unchecked = || PROGRAM_UNCHECKED.to_owned();
+    if dir.as_os_str().is_empty() {
+        return Err(unchecked());
+    }
+    if fs::symlink_metadata(dir).is_err() {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|_| unchecked())?;
+        // The mode does not depend on the umask of the broker.
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| unchecked())?;
+    }
+    // The folder of this user, which no other user can open.
+    let private = fs::symlink_metadata(dir).is_ok_and(|meta| {
+        use std::os::unix::fs::MetadataExt;
+        meta.is_dir()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o077 == 0
+    });
+    if !private {
+        return Err(unchecked());
+    }
+    let mut random = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
+        .map_err(|_| unchecked())?;
+    let folder = dir.join(
+        random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+    );
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&folder)
+        .map_err(|_| unchecked())?;
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).map_err(|_| unchecked())?;
+    let name = path
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(OsStr::new("program"));
+    let staged = StagedProgram {
+        file: folder.join(name),
+        folder,
+    };
+    let source = open_program(path)?;
+    let mut copy = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .open(&staged.file)
+        .map_err(|_| unchecked())?;
+    // The copy can run whatever the umask: read, write, and run for its owner only.
+    copy.set_permissions(fs::Permissions::from_mode(0o700))
+        .map_err(|_| unchecked())?;
+    let copied = hash_program(source, |part| std::io::Write::write_all(&mut copy, part))?;
+    drop(copy);
+    if copied != *pin {
+        return Err(PROGRAM_CHANGED.to_owned());
+    }
+    Ok(staged)
+}
+
 /// The rules that no answer of the owner changes: the shape of the arguments, not the
 /// Keychain tool `security`, and no path of Apassy in an argument. The text names the
 /// rule.
@@ -822,14 +1580,9 @@ fn check_command(command: &[String], cwd: &Path, protected: &Protected) -> Resul
                 .to_owned(),
         );
     }
-    let program = Path::new(&command[0])
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if program == "security" {
-        return Err(
-            "\"security\" reads the Keychain, so Apassy never captures its output.".to_owned(),
-        );
+    let program = base_name(&command[0]);
+    if is_keychain_tool_name(&program) || runs_keychain_tool(command, &program) {
+        return Err(KEYCHAIN_REFUSAL.to_owned());
     }
     for arg in command {
         let candidates = [
@@ -865,6 +1618,65 @@ fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
+/// Who may own each entry of the path of a program that runs without a question.
+#[derive(Debug, Clone, Copy)]
+struct Trust<'a> {
+    owners: &'a [u32],
+}
+
+/// The trust of a known token command: root only. A test adds its own user.
+const ROOT_TRUST: Trust<'static> = Trust { owners: &[0] };
+
+impl Trust<'_> {
+    fn owns(&self, stat: &Stat) -> bool {
+        self.owners.contains(&stat.st_uid)
+    }
+
+    /// No one but the owner can write it.
+    fn closed(stat: &Stat) -> bool {
+        !Mode::from_raw_mode(stat.st_mode).intersects(Mode::WGRP | Mode::WOTH)
+    }
+
+    /// A folder of the walk: a trusted owner, and no one else can change its entries. A
+    /// folder that others can write is allowed only with the sticky bit (as `/tmp`): there
+    /// only the owner of an entry can rename or remove it, and the walk checks the owner
+    /// of each entry that it uses.
+    fn folder(&self, stat: &Stat) -> bool {
+        self.owns(stat)
+            && (Self::closed(stat) || Mode::from_raw_mode(stat.st_mode).contains(Mode::SVTX))
+    }
+
+    /// A symbolic link of the walk: a trusted owner, also in a sticky folder.
+    fn link(&self, stat: &Stat) -> bool {
+        self.owns(stat)
+    }
+
+    /// The program: a regular file of a trusted owner, with an execute bit, that no one
+    /// else can write.
+    fn program(&self, stat: &Stat) -> bool {
+        FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+            && self.owns(stat)
+            && Self::closed(stat)
+            && Mode::from_raw_mode(stat.st_mode).intersects(Mode::XUSR | Mode::XGRP | Mode::XOTH)
+    }
+}
+
+/// A program that may run without a question: the walk from `/` to it ([`resolve`])
+/// goes only through folders and links of `trust`, and the program itself is of `trust`.
+/// No other user can then change the program or what its path names, so the program that
+/// runs later is the program that was checked. A program that the user can write, or a
+/// folder or link on the way that the user can change, fails.
+fn trusted_program(path: &Path, trust: Trust<'_>) -> bool {
+    let resolved = resolve(path, |step| {
+        let trusted = match step {
+            Step::Folder(_, stat) => trust.folder(stat),
+            Step::Link(_, stat) => trust.link(stat),
+        };
+        if trusted { Ok(()) } else { Err(String::new()) }
+    });
+    resolved.is_ok_and(|resolved| trust.program(&resolved.stat))
+}
+
 /// How a capture command runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Plan {
@@ -876,9 +1688,10 @@ enum Plan {
 }
 
 /// The known token command program: a known name in one of `dirs` (in order), or an
-/// absolute path in one of them. The `PATH` and the working directory of the agent play
-/// no part.
-fn known_program(command: &[String], dirs: &[&str]) -> Option<PathBuf> {
+/// absolute path in one of them, that is a [`trusted_program`]. The `PATH` and the
+/// working directory of the agent play no part. A program that is not trusted is not a
+/// known command: it waits for the owner.
+fn known_program(command: &[String], dirs: &[&str], trust: Trust<'_>) -> Option<PathBuf> {
     let (program, args) = command.split_first()?;
     let shape = KNOWN_COMMANDS.iter().find(|known| {
         let name = Path::new(program)
@@ -890,7 +1703,7 @@ fn known_program(command: &[String], dirs: &[&str]) -> Option<PathBuf> {
     if program.contains('/') {
         let path = Path::new(program);
         let parent = path.parent()?.to_str()?;
-        return (dirs.contains(&parent) && path.is_absolute() && executable(path))
+        return (dirs.contains(&parent) && path.is_absolute() && trusted_program(path, trust))
             .then(|| path.to_path_buf());
     }
     if !shape.programs.contains(&program.as_str()) {
@@ -898,7 +1711,60 @@ fn known_program(command: &[String], dirs: &[&str]) -> Option<PathBuf> {
     }
     dirs.iter()
         .map(|dir| Path::new(dir).join(program))
-        .find(|path| executable(path))
+        .find(|path| trusted_program(path, trust))
+}
+
+/// The known token command whose shape `command` has, by the name of its program and its
+/// arguments, wherever the program is.
+fn known_shape(command: &[String]) -> Option<&'static KnownCommand> {
+    let (program, args) = command.split_first()?;
+    let name = base_name(program);
+    KNOWN_COMMANDS
+        .iter()
+        .find(|known| known.programs.contains(&name.as_str()) && known.matches(args))
+}
+
+/// Whether the owner can allow `program` for later runs of the known token command
+/// `shape` ("Allow This Program", owner decision D2 and its review of 2026-12-02): a
+/// program of the user (not of the system), a native file that loads only system
+/// libraries ([`ProgramKind::can_be_kept`]), not one of [`ALWAYS_ASK_PROGRAMS`], and
+/// outside the working folder and the project of the agent, also by its resolved path:
+/// a program there can be the work of the agent.
+fn keeps_program(
+    program: &Path,
+    pin: ProgramPin,
+    system: bool,
+    shape: Option<&KnownCommand>,
+    cwd: &Path,
+    project: Option<&Project>,
+) -> bool {
+    let Some(shape) = shape else {
+        return false;
+    };
+    if system
+        || !pin.kind.can_be_kept()
+        || shape
+            .programs
+            .iter()
+            .any(|name| ALWAYS_ASK_PROGRAMS.contains(name))
+    {
+        return false;
+    }
+    let Ok(resolved) = fs::canonicalize(program) else {
+        return false;
+    };
+    let named = lexical(program);
+    let mut folders = vec![cwd.to_path_buf()];
+    folders.extend(project.map(|project| project.root.clone()));
+    folders.into_iter().all(|folder| {
+        let Ok(canonical) = fs::canonicalize(&folder) else {
+            return false;
+        };
+        let folder = lexical(&folder);
+        [&resolved, &named]
+            .iter()
+            .all(|path| !path.starts_with(&canonical) && !path.starts_with(&folder))
+    })
 }
 
 /// The program as the `PATH` of the agent finds it: an absolute path. A name with `/` is
@@ -922,11 +1788,29 @@ fn plan_command(
     agent_path: Option<&str>,
     cwd: &Path,
     dirs: &[&str],
+    trust: Trust<'_>,
 ) -> Option<Plan> {
-    if let Some(program) = known_program(command, dirs) {
+    if let Some(program) = known_program(command, dirs, trust) {
         return Some(Plan::Known(program));
     }
     path_program(command.first()?, agent_path, cwd).map(Plan::Ask)
+}
+
+/// The rules of [`check_command`] again for the program that will run: the Keychain tool
+/// is refused also by another name (a link, a copy), and a shell or a wrapper by its
+/// resolved name.
+fn check_program(command: &[String], program: &Path) -> Result<(), String> {
+    if is_keychain_tool(program)? {
+        return Err(KEYCHAIN_REFUSAL.to_owned());
+    }
+    let resolved = fs::canonicalize(program).map_err(|_| PROGRAM_UNCHECKED.to_owned())?;
+    for name in [program, resolved.as_path()] {
+        let name = name.to_string_lossy();
+        if runs_keychain_tool(command, &base_name(&name)) {
+            return Err(KEYCHAIN_REFUSAL.to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// An argument list for a person: an argument with a space or a quote is quoted.
@@ -957,9 +1841,74 @@ fn into_text(bytes: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, String> {
     }
 }
 
-/// A file path for a capture: absolute (`~/` is the home folder), not a path of Apassy.
-/// Returns the canonical path.
-fn checked_file(text: &str, protected: &Protected) -> Result<PathBuf, String> {
+const FILE_REFUSAL: &str = "The file is a path of Apassy: its data folder, a vault file or its backup, the Apassy folder in iCloud Drive, or the Keychain. Apassy does not capture it.";
+const NOT_REGULAR: &str =
+    "The path is not a regular file: a folder, a FIFO, a device, or a socket is refused.";
+const FILE_CHANGED: &str = "The file changed while Apassy read it.";
+const FILE_UNREADABLE: &str = "The file cannot be read.";
+const FILE_DENIED: &str = "The file cannot be read: permission denied.";
+const FOLDER_DENIED: &str = "A folder on the path cannot be opened: permission denied.";
+
+/// The text of a walk error of a file capture.
+fn walk_refusal(error: WalkError) -> String {
+    match error {
+        WalkError::Missing => "The file does not exist.".to_owned(),
+        WalkError::Folder => NOT_REGULAR.to_owned(),
+        WalkError::Denied => FOLDER_DENIED.to_owned(),
+        WalkError::TooManyLinks => {
+            format!("The path has more than {MAX_LINKS} symbolic links.")
+        }
+        WalkError::TooDeep => format!(
+            "The path goes through more than {} folders.",
+            folder_depth_limit()
+        ),
+        WalkError::Unreadable => FILE_UNREADABLE.to_owned(),
+        WalkError::Changed => FILE_CHANGED.to_owned(),
+        WalkError::Refused(text) => text,
+    }
+}
+
+/// The file of a capture, open: the checks, the question, and the read are of this one
+/// open file ([`open_file`]).
+#[derive(Debug)]
+struct OpenedFile {
+    file: fs::File,
+    /// The path as the walk resolved it: each link followed, no `.` or `..`. The owner
+    /// sees it. With [`OpenedFile::other_names`] it is one of several names.
+    path: PathBuf,
+    /// The folders that hold the file on [`OpenedFile::path`], `/` first.
+    folders: Vec<Stat>,
+    /// The file has more than one hard link: it is never read without a question.
+    other_names: bool,
+}
+
+impl OpenedFile {
+    /// The file is in `tree`: one of the folders that hold it is `tree`, by identity, so
+    /// a path with other case (APFS) or through a link to the tree counts too.
+    fn inside(&self, tree: Option<&Path>) -> bool {
+        let Some(tree) = tree.and_then(|tree| rustix::fs::stat(tree).ok()) else {
+            return false;
+        };
+        self.folders.iter().any(|folder| same(folder, &tree))
+    }
+}
+
+/// Open `name` in the open folder `dir` for a capture, with [`CAPTURE_OPEN_FLAGS`].
+fn open_capture_at(dir: impl AsFd, name: &OsStr) -> std::io::Result<fs::File> {
+    rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::CLOEXEC | CAPTURE_OPEN_FLAGS,
+        Mode::empty(),
+    )
+    .map(fs::File::from)
+    .map_err(std::io::Error::from)
+}
+
+/// Find and open the file of a capture: an absolute path (`~/` is the home folder), not a
+/// path of Apassy, a regular file of at most [`MAX_CAPTURE_BYTES`]. Checked before a
+/// question too, so the owner is not asked about a file that cannot be captured.
+fn open_file(text: &str, protected: &Protected) -> Result<OpenedFile, String> {
     if text.contains('\0') || text.len() > MAX_PATH_BYTES {
         return Err("The file path is not valid.".to_owned());
     }
@@ -967,61 +1916,98 @@ fn checked_file(text: &str, protected: &Protected) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err("The file must be an absolute path.".to_owned());
     }
-    let refusal = "The file is a path of Apassy: its data folder, a vault file or its backup, the Apassy folder in iCloud Drive, or the Keychain. Apassy does not capture it.";
     if protected.covers(&path) {
-        return Err(refusal.to_owned());
+        return Err(FILE_REFUSAL.to_owned());
     }
-    let canonical = fs::canonicalize(&path).map_err(|_| "The file does not exist.".to_owned())?;
-    if protected.covers(&canonical) {
-        return Err(refusal.to_owned());
-    }
-    Ok(canonical)
+    open_walked(&path, protected)
 }
 
-/// A regular file of at most [`MAX_CAPTURE_BYTES`]. Checked before a question too, so
-/// the owner is not asked about a file that cannot be captured.
-fn file_metadata(canonical: &Path) -> Result<fs::Metadata, String> {
-    let meta = fs::metadata(canonical).map_err(|_| "The file cannot be read.".to_owned())?;
-    if !meta.file_type().is_file() {
-        return Err(
-            "The path is not a regular file: a folder, a FIFO, a device, or a socket is refused."
-                .to_owned(),
-        );
+/// The steps of [`open_file`] after the check of the path text. The walk ([`resolve`])
+/// refuses a protected path on the way, also through a link, and the open file must be
+/// the entry that the walk found. A protected file with another name (a hard link) or a
+/// protected folder with another path is refused by its identity ([`Protected::marks`]).
+/// A file with more than one hard link is refused when a protected folder holds another
+/// name of it ([`Protected::holds_other_name`]); else it opens, and the owner is asked.
+fn open_walked(path: &Path, protected: &Protected) -> Result<OpenedFile, String> {
+    let marks = protected.marks()?;
+    race(Race::BeforeWalk, path);
+    let resolved = resolve(path, |step| {
+        let refused = match step {
+            Step::Folder(place, stat) => {
+                protected.covers_one(place) || marks.folders.iter().any(|mark| same(mark, stat))
+            }
+            Step::Link(place, _) => protected.covers_one(place),
+        };
+        if refused {
+            Err(FILE_REFUSAL.to_owned())
+        } else {
+            Ok(())
+        }
+    })
+    .map_err(walk_refusal)?;
+    if protected.covers(&resolved.path) {
+        return Err(FILE_REFUSAL.to_owned());
     }
+    // Not opened: a FIFO, a device, or a socket.
+    if FileType::from_raw_mode(resolved.stat.st_mode) != FileType::RegularFile {
+        return Err(NOT_REGULAR.to_owned());
+    }
+    race(Race::BeforeOpen, &resolved.path);
+    // A symbolic link that took the place of the file is not followed (`ELOOP`), and a
+    // FIFO does not block; the identity check refuses any other entry.
+    let file = open_capture_at(&resolved.parent, &resolved.name).map_err(|error| {
+        let errno = rustix::io::Errno::from_io_error(&error);
+        match errno.map(changed_error) {
+            Some(WalkError::Changed) => FILE_CHANGED.to_owned(),
+            Some(WalkError::Denied) => FILE_DENIED.to_owned(),
+            _ => FILE_UNREADABLE.to_owned(),
+        }
+    })?;
+    race(Race::AfterOpen, &resolved.path);
+    let opened = rustix::fs::fstat(&file).map_err(|_| FILE_UNREADABLE.to_owned())?;
+    if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
+        || !same(&resolved.stat, &opened)
+    {
+        return Err(FILE_CHANGED.to_owned());
+    }
+    if marks.files.iter().any(|mark| same(mark, &opened)) {
+        return Err(FILE_REFUSAL.to_owned());
+    }
+    // The open file itself, so a link made or removed after the walk counts. No link (the
+    // file was removed after the open) is a change.
+    let other_names = match opened.st_nlink {
+        0 => return Err(FILE_CHANGED.to_owned()),
+        1 => false,
+        _ => {
+            if protected.holds_other_name(&opened)? {
+                return Err(FILE_REFUSAL.to_owned());
+            }
+            true
+        }
+    };
+    let meta = file.metadata().map_err(|_| FILE_UNREADABLE.to_owned())?;
     if meta.len() > MAX_CAPTURE_BYTES as u64 {
         return Err(format!(
             "The file is larger than {} KiB.",
             MAX_CAPTURE_BYTES / 1024
         ));
     }
-    Ok(meta)
+    Ok(OpenedFile {
+        file,
+        path: resolved.path,
+        folders: resolved.folders,
+        other_names,
+    })
 }
 
-/// Open a file for a capture with [`CAPTURE_OPEN_FLAGS`].
-fn open_capture(path: &Path) -> std::io::Result<fs::File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(CAPTURE_OPEN_FLAGS)
-        .open(path)
-}
-
-/// Read one file for a capture (see the module documentation).
-fn read_file(text: &str, protected: &Protected) -> Result<Zeroizing<String>, String> {
-    let canonical = checked_file(text, protected)?;
-    let before = file_metadata(&canonical)?;
-    // A FIFO that took the place of the file does not block, and the identity check below
-    // refuses it. A symbolic link that took its place is not followed.
-    let file = open_capture(&canonical).map_err(|_| "The file cannot be read.".to_owned())?;
-    let after = file
-        .metadata()
-        .map_err(|_| "The file cannot be read.".to_owned())?;
-    if !after.file_type().is_file() || after.dev() != before.dev() || after.ino() != before.ino() {
-        return Err("The file changed while Apassy read it.".to_owned());
-    }
+/// Read the open file of a capture (see the module documentation).
+fn read_opened(opened: OpenedFile) -> Result<Zeroizing<String>, String> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_CAPTURE_BYTES + 1));
-    file.take(MAX_CAPTURE_BYTES as u64 + 1)
+    opened
+        .file
+        .take(MAX_CAPTURE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| "The file cannot be read.".to_owned())?;
+        .map_err(|_| FILE_UNREADABLE.to_owned())?;
     if bytes.len() > MAX_CAPTURE_BYTES {
         return Err(format!(
             "The file is larger than {} KiB.",
@@ -1032,10 +2018,11 @@ fn read_file(text: &str, protected: &Protected) -> Result<Zeroizing<String>, Str
 }
 
 /// Run a capture command without the vault lock: `program` with the arguments of
-/// `command`, in `cwd`, with `path`.
+/// `command`, in `cwd`, with `path`. The program sees `shown` as its name (`argv[0]`).
 fn run_capture(
     ctx: &BrokerContext,
     program: &Path,
+    shown: &Path,
     command: &[String],
     cwd: &Path,
     path: Option<&str>,
@@ -1046,7 +2033,8 @@ fn run_capture(
     let mut argv = Vec::with_capacity(command.len());
     argv.push(program.display().to_string());
     argv.extend(command.iter().skip(1).cloned());
-    let captured = exec::capture(&argv, cwd, path, ctx.run_timeout).map_err(|_| {
+    let shown = shown.as_os_str();
+    let captured = exec::capture(&argv, Some(shown), cwd, path, ctx.run_timeout).map_err(|_| {
         WireResponse::failure(
             "start_failed",
             "The command did not start. Check the program name and PATH.",
@@ -1292,12 +2280,34 @@ fn detected(value: &str, name: Option<&str>) -> Result<Detected, WireResponse> {
 
 // ---- Questions ----
 
+/// What the owner knows of the program of a capture command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgramNote {
+    /// System software that no process of the user can change ([`trusted_program`]).
+    System,
+    /// A program of the user with the content that the owner allowed for this agent and
+    /// project.
+    Allowed,
+    /// A program of the user that the owner has not allowed with this content.
+    /// `changed`: the owner allowed another content of this path.
+    User { changed: bool },
+}
+
 /// What a capture question asks the owner about.
 enum Ask<'a> {
-    /// Run this command, shown with its resolved program.
-    Command(&'a [String]),
-    /// Read this file.
-    File(&'a Path),
+    /// Run this command, shown with its resolved program. `known`: a known token command
+    /// ([`known_shape`]). `pin`: the content of the program; a request joins the waiting
+    /// question only with the same content. `keep`: the question offers "Allow This
+    /// Program" ([`keeps_program`]).
+    Command {
+        argv: &'a [String],
+        known: bool,
+        program: ProgramNote,
+        pin: ProgramPin,
+        keep: bool,
+    },
+    /// Read this file. `other_names`: it has more than one hard link.
+    File { path: &'a Path, other_names: bool },
 }
 
 /// Another question or credential request of the agent waits: the text with the ID of the
@@ -1324,9 +2334,11 @@ fn busy_request(vault: &Vault, ctx: &BrokerContext, agent: &AgentSummary) -> Opt
 
 /// Ask the owner before a capture runs a command or reads a file that is not known
 /// (ADR 0025 §6). The question waits like a run question: up to the question time, the
-/// same request again joins it, and an agent has one waiting question. Only "Allow once"
-/// or "Deny"; nothing is remembered. `Ok` when the owner allowed it in the same vault
-/// session, and the agent is still connected.
+/// same request again joins it (a command only with the same program content), and an
+/// agent has one waiting question. "Allow Once" or "Deny", and "Allow This Program" when
+/// the command can keep its program (owner decision D2); the caller keeps the program.
+/// `Ok(true)` when the owner answered "Allow This Program", `Ok(false)` for "Allow Once",
+/// both in the same vault session and with the agent still connected.
 fn ask_first(
     ctx: &BrokerContext,
     token: &str,
@@ -1334,7 +2346,7 @@ fn ask_first(
     ask: &Ask<'_>,
     purpose: &str,
     operation: &str,
-) -> Result<(), WireResponse> {
+) -> Result<bool, WireResponse> {
     {
         let guard = lock(&ctx.vault);
         if let Some(vault) = guard.as_ref().filter(|vault| !vault.is_locked())
@@ -1345,14 +2357,29 @@ fn ask_first(
     }
     let place = caller.question_place();
     let (command, question, why) = match ask {
-        Ask::Command(argv) => {
+        Ask::Command {
+            argv, known, program, ..
+        } => {
             let refs: Vec<String> = argv
                 .iter()
                 .filter(|arg| !arg.contains("op://"))
                 .cloned()
                 .collect();
             let hosts = shell_risk::command_hosts(&refs);
-            let mut why = "This is not a known token command, so Apassy asks before it runs. It runs outside the sandbox of the agent, without a secret, and can use the network.".to_owned();
+            let mut why = Vec::new();
+            if *program == (ProgramNote::User { changed: true }) {
+                why.push(PROGRAM_CHANGED_SINCE);
+            }
+            if !known {
+                why.push("This is not a known token command, so Apassy asks before it runs.");
+            } else if *program == ProgramNote::System {
+                why.push("The program is outside the system folders, so Apassy asks before it runs.");
+            }
+            if matches!(program, ProgramNote::User { .. }) {
+                why.push("The program is not from the system: any process of this user can change it.");
+            }
+            why.push("It runs outside the sandbox of the agent, without a secret, and can use the network.");
+            let mut why = why.join(" ");
             if !hosts.is_empty() {
                 why.push_str(&format!(" It names: {}.", hosts.join(", ")));
             }
@@ -1366,15 +2393,19 @@ fn ask_first(
                 why,
             )
         }
-        Ask::File(path) => (
+        Ask::File { path, other_names } => (
             vec!["read".to_owned(), path.display().to_string()],
             format!(
                 "{} wants to capture the file: {} in {place}",
                 caller.agent.name,
                 path.display()
             ),
-            "The file is outside the project of the agent, so Apassy asks before it reads it."
-                .to_owned(),
+            if *other_names {
+                "The file has other names (hard links), maybe in other folders, so Apassy asks before it reads it."
+            } else {
+                "The file is outside the project of the agent, so Apassy asks before it reads it."
+            }
+            .to_owned(),
         ),
     };
     let pending = PendingRun {
@@ -1402,21 +2433,30 @@ fn ask_first(
             production: false,
             why,
             items: Vec::new(),
-            valid_answers: vec![AnswerKind::Once],
+            valid_answers: match ask {
+                Ask::Command { keep: true, .. } => {
+                    vec![AnswerKind::Once, AnswerKind::AllowProgram]
+                }
+                _ => vec![AnswerKind::Once],
+            },
         },
+    };
+    // A capture uses no credential. A command joins a waiting question only with the
+    // same content of its program: each caller runs and keeps its own content.
+    let baseline = match ask {
+        Ask::Command { pin, .. } => baseline_of(pin),
+        Ask::File { .. } => [0; 32],
     };
     let same_session = || {
         lock(&ctx.vault)
             .as_ref()
             .is_some_and(|vault| !vault.is_locked() && vault.epoch() == caller.epoch)
     };
-    // A capture uses no credential, so there is nothing to check again but the agent:
-    // every call of the agent has the same baseline.
     let settled = ctx.approvals.wait_for_question(
         pending,
         caller.agent.id,
         caller.epoch,
-        [0; 32],
+        baseline,
         ctx.approval_timeout,
         same_session,
     );
@@ -1461,7 +2501,7 @@ fn ask_first(
                     "The agent changed while the owner answered. Send the request again.",
                 ));
             }
-            Ok(())
+            Ok(outcome == ApprovalOutcome::ApprovedAndRemembered)
         }
         ApprovalOutcome::Denied => Err(WireResponse::failure(
             codes::APPROVAL_DENIED,
@@ -1640,6 +2680,90 @@ fn store(
     WireResponse::success(item_answer(vault, summary.id, true, note))
 }
 
+/// Whether the owner allowed this content of the program at `path` with the known
+/// command `shape` for the agent in its project. A locked vault or another session knows
+/// nothing.
+fn program_check(
+    ctx: &BrokerContext,
+    caller: &Caller,
+    path: &str,
+    shape: &str,
+    pin: ProgramPin,
+) -> ProgramCheck {
+    lock(&ctx.vault)
+        .as_ref()
+        .filter(|vault| !vault.is_locked() && vault.epoch() == caller.epoch)
+        .and_then(|vault| {
+            vault
+                .program_check(
+                    caller.agent.id,
+                    &caller.project_key(),
+                    path,
+                    shape,
+                    pin.content(),
+                )
+                .ok()
+        })
+        .unwrap_or(ProgramCheck::Unknown)
+}
+
+/// Remember that the owner allowed this content of the program at `path` with the known
+/// command `shape` for the agent in its project. A failure only means that the next use
+/// asks again.
+fn remember_program(
+    ctx: &BrokerContext,
+    caller: &Caller,
+    path: &str,
+    shape: &str,
+    pin: ProgramPin,
+) {
+    let mut guard = lock(&ctx.vault);
+    if let Some(vault) = guard
+        .as_mut()
+        .filter(|vault| !vault.is_locked() && vault.epoch() == caller.epoch)
+    {
+        let _ = vault.remember_program(
+            caller.agent.id,
+            &caller.project_key(),
+            &caller.project_label(),
+            path,
+            shape,
+            pin.content(),
+        );
+    }
+}
+
+/// Run the allowed program `program` with the content `pin`. A native program of the user
+/// that names no file relative to itself runs from a private copy of that content
+/// ([`stage_program`], [`ProgramKind::runs_from_copy`]). Any other program runs by its
+/// path after one more hash right before the start: a system program, which no process
+/// of the user can change, and a script or a native program that loads files next to
+/// itself, which a copy would break. Between that hash and the start a process of the
+/// user can still change such a program (the module documentation).
+fn start_pinned(
+    ctx: &BrokerContext,
+    program: &Path,
+    pin: ProgramPin,
+    system: bool,
+    command: &[String],
+    cwd: &Path,
+    path: Option<&str>,
+) -> Result<Zeroizing<String>, WireResponse> {
+    let staged = if system || !pin.kind.runs_from_copy() {
+        if pin_program(program).map_err(refused)? != pin {
+            return Err(refused(PROGRAM_CHANGED));
+        }
+        None
+    } else {
+        Some(stage_program(program, &pin, &ctx.program_dir).map_err(refused)?)
+    };
+    race(Race::BeforeStart, program);
+    let run = staged
+        .as_ref()
+        .map_or(program, |staged| staged.file.as_path());
+    run_capture(ctx, run, program, command, cwd, path)
+}
+
 /// The value of a capture or an update, without the vault lock. A command or a file that
 /// is not known waits for the owner first ([`ask_first`]).
 fn obtain(
@@ -1668,23 +2792,65 @@ fn obtain(
                 ));
             }
             check_command(command, cwd, &caller.protected).map_err(refused)?;
-            match plan_command(command, path, cwd, KNOWN_DIRS) {
+            let plan = plan_command(command, path, cwd, KNOWN_DIRS, ROOT_TRUST);
+            if let Some(Plan::Known(program) | Plan::Ask(program)) = &plan {
+                check_program(command, program).map_err(refused)?;
+            }
+            match plan {
                 Some(Plan::Known(program)) => (
-                    run_capture(ctx, &program, command, cwd, Some(KNOWN_PATH))?,
+                    run_capture(ctx, &program, &program, command, cwd, Some(KNOWN_PATH))?,
                     false,
                 ),
                 Some(Plan::Ask(program)) => {
+                    // Pinned before the question: the content and its kind. What runs has
+                    // this content (a copy, or the program after one more hash).
+                    let pin = pin_program(&program).map_err(refused)?;
                     let mut shown = command.to_vec();
                     shown[0] = program.display().to_string();
-                    ask_first(
-                        ctx,
-                        token,
-                        caller,
-                        &Ask::Command(&shown),
-                        purpose,
-                        operation,
-                    )?;
-                    (run_capture(ctx, &program, command, cwd, path)?, true)
+                    let system = trusted_program(&program, ROOT_TRUST);
+                    let shape = known_shape(command);
+                    let keep =
+                        keeps_program(&program, pin, system, shape, cwd, caller.project.as_ref());
+                    // Owner decision D2: an approval is of one known shape, the one that
+                    // the question showed.
+                    let kept = shape.filter(|_| keep).map(KnownCommand::describe);
+                    let note = match &kept {
+                        _ if system => ProgramNote::System,
+                        Some(kept) => match program_check(ctx, caller, &shown[0], kept, pin) {
+                            ProgramCheck::Allowed => ProgramNote::Allowed,
+                            ProgramCheck::Changed => ProgramNote::User { changed: true },
+                            ProgramCheck::Unknown => ProgramNote::User { changed: false },
+                        },
+                        None => ProgramNote::User { changed: false },
+                    };
+                    // A program that the owner allowed with this content and this shape
+                    // runs without a question, with the system `PATH` only: the `PATH`
+                    // of the request is not part of what the owner allowed.
+                    let silent = note == ProgramNote::Allowed;
+                    if !silent {
+                        let keep_it = ask_first(
+                            ctx,
+                            token,
+                            caller,
+                            &Ask::Command {
+                                argv: &shown,
+                                known: shape.is_some(),
+                                program: note,
+                                pin,
+                                keep,
+                            },
+                            purpose,
+                            operation,
+                        )?;
+                        if let (true, Some(kept)) = (keep_it, &kept) {
+                            remember_program(ctx, caller, &shown[0], kept, pin);
+                        }
+                    }
+                    let path = if silent { Some(KNOWN_PATH) } else { path };
+                    (
+                        start_pinned(ctx, &program, pin, system, command, cwd, path)?,
+                        !silent,
+                    )
                 }
                 None => {
                     return Err(WireResponse::failure(
@@ -1695,27 +2861,26 @@ fn obtain(
             }
         }
         Source::File(file) => {
-            let canonical = checked_file(file, &caller.protected).map_err(refused)?;
-            file_metadata(&canonical).map_err(refused)?;
-            let inside = caller
-                .own_tree()
-                .is_some_and(|tree| canonical.starts_with(tree));
+            // Opened once: the project check, the question, and the read are of this file,
+            // whatever happens to its path meanwhile.
+            let opened = open_file(file, &caller.protected).map_err(refused)?;
+            // A file with another name is never read without a question: that name can
+            // be outside the project.
+            let inside = !opened.other_names && opened.inside(caller.own_tree().as_deref());
             if !inside {
                 ask_first(
                     ctx,
                     token,
                     caller,
-                    &Ask::File(&canonical),
+                    &Ask::File {
+                        path: &opened.path,
+                        other_names: opened.other_names,
+                    },
                     purpose,
                     operation,
                 )?;
             }
-            // The canonical path that the owner saw, checked again.
-            let text = canonical.display().to_string();
-            (
-                read_file(&text, &caller.protected).map_err(refused)?,
-                !inside,
-            )
+            (read_opened(opened).map_err(refused)?, !inside)
         }
         Source::Generate(spec) => {
             if extract.is_some() {
@@ -2310,16 +3475,17 @@ mod tests {
     /// refuses a last symbolic link.
     #[test]
     fn capture_open_flags_are_the_values_of_the_target() {
+        let flags = CAPTURE_OPEN_FLAGS.bits();
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        assert_eq!(CAPTURE_OPEN_FLAGS, 0o4000 | 0o400_000);
+        assert_eq!(flags, 0o4000 | 0o400_000);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            assert_eq!(CAPTURE_OPEN_FLAGS, 0o4000 | 0o100_000);
+            assert_eq!(flags, 0o4000 | 0o100_000);
             // 0o400000 is O_LARGEFILE on arm64: the old written value.
-            assert_eq!(CAPTURE_OPEN_FLAGS & 0o400_000, 0);
+            assert_eq!(flags & 0o400_000, 0);
         }
         #[cfg(target_os = "macos")]
-        assert_eq!(CAPTURE_OPEN_FLAGS, 0x0004 | 0x0100);
+        assert_eq!(flags, 0x0004 | 0x0100);
     }
 
     #[test]
@@ -2329,8 +3495,10 @@ mod tests {
         fs::write(&target, "synthetic-capture-value\n").unwrap();
         let link = dir.path().join("link.txt");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(open_capture(&target).is_ok());
-        let error = open_capture(&link).expect_err("a last symbolic link is refused");
+        let folder = fs::File::open(dir.path()).unwrap();
+        assert!(open_capture_at(&folder, OsStr::new("synthetic-token.txt")).is_ok());
+        let error = open_capture_at(&folder, OsStr::new("link.txt"))
+            .expect_err("a last symbolic link is refused");
         // ELOOP on Linux and macOS.
         assert_eq!(
             error.raw_os_error(),
@@ -2348,7 +3516,9 @@ mod tests {
             .unwrap();
         assert!(status.success());
         // Without O_NONBLOCK this open waits for a writer forever.
-        let file = open_capture(&fifo).expect("a FIFO opens without a wait");
+        let folder = fs::File::open(dir.path()).unwrap();
+        let file = open_capture_at(&folder, OsStr::new("synthetic.fifo"))
+            .expect("a FIFO opens without a wait");
         assert!(!file.metadata().unwrap().file_type().is_file());
     }
 
@@ -2393,12 +3563,35 @@ mod tests {
             argv(&["gh", "auth", "token"]),
             argv(&["op", "read", "op://Private/Stripe/key"]),
             argv(&["sh", "-c", "echo x"]),
+            // Not a shell with -c, not a wrapper: a word "security" is only text.
+            argv(&["git", "log", "--grep", "security"]),
+            argv(&["sh", "security-notes.sh"]),
+            argv(&["bash", "-c", "printf %s secure"]),
         ] {
             assert!(check_command(&good, cwd, &protected).is_ok(), "{good:?}");
         }
         for bad in [
             argv(&["security", "find-generic-password", "-w"]),
             argv(&["/usr/bin/security", "dump-keychain"]),
+            // APFS finds /usr/bin/SECURITY too.
+            argv(&["SECURITY", "dump-keychain"]),
+            argv(&["/usr/bin/Security", "dump-keychain"]),
+            // A shell with -c, and a wrapper.
+            argv(&["sh", "-c", "security find-generic-password -w"]),
+            argv(&[
+                "/bin/bash",
+                "-lc",
+                "cd /tmp && /usr/bin/security dump-keychain",
+            ]),
+            argv(&["zsh", "-c", "echo x; 'sec''urity' dump-keychain"]),
+            argv(&["sh", "-ec", "$(security dump-keychain)"]),
+            argv(&["sh", "-c", "/usr/bin/sec*ty dump-keychain"]),
+            argv(&["sh", "-c", "/usr/bin/s?curity dump-keychain"]),
+            argv(&["SH", "-c", "security dump-keychain"]),
+            argv(&["env", "security", "dump-keychain"]),
+            argv(&["/usr/bin/env", "-S", "security dump-keychain"]),
+            argv(&["xcrun", "security", "dump-keychain"]),
+            argv(&["nice", "-n", "5", "/usr/bin/security", "dump-keychain"]),
             argv(&["cat", "/synthetic/apassy-data/vault.db"]),
             argv(&["cat", "/synthetic/vaults/main.db-wal"]),
             argv(&["cat", "/synthetic/vaults/main.db.backup"]),
@@ -2497,10 +3690,25 @@ mod tests {
     fn script(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, "#!/bin/sh\necho FAKE-not-run\n").expect("script");
-        let mut permissions = fs::metadata(&path).expect("meta").permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).expect("mode");
+        set_mode(&path, 0o755);
         path
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("mode");
+    }
+
+    /// A folder that only its owner can write, whatever the umask.
+    fn closed_dir(path: &Path) -> PathBuf {
+        fs::create_dir_all(path).expect("dir");
+        set_mode(path, 0o755);
+        path.to_path_buf()
+    }
+
+    /// The trust of a test: root and the user that runs the test, so that a temporary
+    /// folder can hold a trusted program.
+    fn test_owners() -> [u32; 2] {
+        [0, rustix::process::geteuid().as_raw()]
     }
 
     /// The program of a known command comes only from the fixed folders: neither the
@@ -2513,14 +3721,17 @@ mod tests {
         let evil = root.join("evil");
         let cwd = root.join("project");
         for dir in [&fixed, &evil, &cwd] {
-            fs::create_dir_all(dir).expect("dir");
+            closed_dir(dir);
         }
         let real = script(&fixed, "gh");
         let fake = script(&evil, "gh");
         script(&cwd, "gh");
         let dirs = [fixed.to_str().expect("utf8")];
+        let owners = test_owners();
+        let trust = Trust { owners: &owners };
         let agent_path = format!("{}:/usr/bin:/bin", evil.display());
-        let plan = |command: &[&str]| plan_command(&argv(command), Some(&agent_path), &cwd, &dirs);
+        let plan =
+            |command: &[&str]| plan_command(&argv(command), Some(&agent_path), &cwd, &dirs, trust);
         assert_eq!(
             plan(&["gh", "auth", "token"]),
             Some(Plan::Known(real.clone()))
@@ -2531,7 +3742,8 @@ mod tests {
                 &argv(&["gh", "auth", "token"]),
                 Some(".:/usr/bin"),
                 &cwd,
-                &dirs
+                &dirs,
+                trust
             ),
             Some(Plan::Known(real.clone()))
         );
@@ -2551,15 +3763,15 @@ mod tests {
         );
         assert_eq!(plan(&["gh", "api", "user"]), Some(Plan::Ask(fake.clone())));
         // Not in the fixed folders: a question, never a known command.
-        let empty = root.join("empty");
-        fs::create_dir_all(&empty).expect("dir");
+        let empty = closed_dir(&root.join("empty"));
         let none = [empty.to_str().expect("utf8")];
         assert_eq!(
             plan_command(
                 &argv(&["gh", "auth", "token"]),
                 Some(&agent_path),
                 &cwd,
-                &none
+                &none,
+                trust
             ),
             Some(Plan::Ask(fake))
         );
@@ -2568,9 +3780,951 @@ mod tests {
                 &argv(&["no-such-program-x"]),
                 Some(&agent_path),
                 &cwd,
-                &dirs
+                &dirs,
+                trust
             ),
             None
+        );
+    }
+
+    /// Only system folders run a known command at once: a Homebrew folder belongs to the
+    /// user, so a sandboxed agent could put a `gh` or a `heroku` there.
+    #[test]
+    fn known_folders_are_system_folders_that_root_owns() {
+        for dir in KNOWN_DIRS
+            .iter()
+            .chain(&KNOWN_PATH.split(':').collect::<Vec<_>>())
+        {
+            assert!(
+                !dir.contains("homebrew") && !dir.starts_with("/usr/local") && !dir.contains('~'),
+                "{dir}"
+            );
+        }
+        // The system shell passes the production trust: root owns each folder, link, and
+        // the program (macOS `/bin/sh`; a merged-/usr Linux `/bin -> usr/bin`).
+        assert!(trusted_program(Path::new("/bin/sh"), ROOT_TRUST));
+        assert!(!trusted_program(Path::new("/bin"), ROOT_TRUST), "a folder");
+        assert!(!trusted_program(
+            Path::new("/no-such-program-x"),
+            ROOT_TRUST
+        ));
+    }
+
+    /// A program that the user can change is never a known command, even with a known
+    /// name and shape in a known folder: a writable program, a writable folder on the
+    /// way, a link to a writable place, or a program of the user under the production
+    /// trust (a planted `/opt/homebrew/bin/heroku`). It waits for the owner, and the
+    /// question shows the program.
+    #[test]
+    fn a_program_that_the_user_can_change_is_never_a_known_command() {
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let fixed = closed_dir(&root.join("fixed"));
+        let cwd = closed_dir(&root.join("project"));
+        let program = script(&fixed, "heroku");
+        let dirs = [fixed.to_str().expect("utf8")];
+        let owners = test_owners();
+        let trust = Trust { owners: &owners };
+        let agent_path = fixed.display().to_string();
+        let plan = |trust: Trust<'_>| {
+            plan_command(
+                &argv(&["heroku", "auth:token"]),
+                Some(&agent_path),
+                &cwd,
+                &dirs,
+                trust,
+            )
+        };
+        let known = Some(Plan::Known(program.clone()));
+        let ask = Some(Plan::Ask(program.clone()));
+        assert_eq!(plan(trust), known);
+        // The production trust: a program of the user, as in a Homebrew folder. (Root
+        // owns everything, so the case does not exist for a test that runs as root.)
+        if !rustix::process::geteuid().is_root() {
+            assert_eq!(plan(ROOT_TRUST), ask);
+        }
+        // The program: writable by the group or by others.
+        for mode in [0o775, 0o757, 0o777] {
+            set_mode(&program, mode);
+            assert_eq!(plan(trust), ask, "program {mode:o}");
+        }
+        set_mode(&program, 0o644);
+        assert_eq!(plan(trust), None, "not executable: no program at all");
+        set_mode(&program, 0o755);
+        assert_eq!(plan(trust), known);
+        // The folder of the program, or a folder above it: writable by others.
+        for dir in [&fixed, &root] {
+            set_mode(dir, 0o777);
+            assert_eq!(plan(trust), ask, "{}", dir.display());
+            // With the sticky bit only the owner renames an entry, so it stays trusted.
+            set_mode(dir, 0o1777);
+            assert_eq!(plan(trust), known, "sticky {}", dir.display());
+            set_mode(dir, if dir == &root { 0o700 } else { 0o755 });
+        }
+        assert_eq!(plan(trust), known);
+        // A link in the trusted folder to a program in a folder that others can write.
+        let open = root.join("open");
+        fs::create_dir_all(&open).expect("dir");
+        set_mode(&open, 0o777);
+        let planted = script(&open, "heroku-real");
+        fs::remove_file(&program).expect("remove");
+        std::os::unix::fs::symlink(&planted, &program).expect("link");
+        assert_eq!(plan(trust), ask, "a link to a writable folder");
+        // The same link to a trusted program is trusted: the path of the link runs.
+        let safe = closed_dir(&root.join("safe"));
+        let target = script(&safe, "heroku-real");
+        fs::remove_file(&program).expect("remove");
+        std::os::unix::fs::symlink(&target, &program).expect("link");
+        assert_eq!(plan(trust), known);
+    }
+
+    fn walk_protected(root: &Path) -> Protected {
+        Protected {
+            folders: vec![root.join("apassy-data")],
+            files: vec![root.join("vaults").join("main.db")],
+        }
+    }
+
+    /// A file of a capture is found one folder at a time and opened once. A folder on the
+    /// way that is replaced after the check (by a link to another place) changes nothing:
+    /// the read is of the file that the checks and the question saw.
+    #[test]
+    fn a_file_capture_reads_the_file_that_was_checked() {
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let protected = walk_protected(&root);
+        let sub = root.join("project").join("sub");
+        fs::create_dir_all(&sub).expect("dir");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).expect("dir");
+        let file = sub.join("token.txt");
+        fs::write(&file, "FAKE-checked-canary-4410\n").expect("file");
+        fs::write(outside.join("token.txt"), "FAKE-outside-canary-4411").expect("file");
+        let tree = root.join("project");
+        let opened = open_file(&file.display().to_string(), &protected).expect("open");
+        assert_eq!(opened.path, file);
+        assert!(opened.inside(Some(&tree)));
+        // After the check: `sub` becomes a link to the folder outside.
+        fs::rename(&sub, root.join("project").join("sub-old")).expect("rename");
+        std::os::unix::fs::symlink(&outside, &sub).expect("link");
+        assert_eq!(
+            *read_opened(opened).expect("read"),
+            "FAKE-checked-canary-4410"
+        );
+        // A new capture of the same path now finds the file outside, by its real path,
+        // so it is not inside the project: the owner is asked about that path.
+        let again = open_file(&file.display().to_string(), &protected).expect("open");
+        assert_eq!(again.path, outside.join("token.txt"));
+        assert_eq!(again.path, fs::canonicalize(&file).expect("canonical"));
+        assert!(!again.inside(Some(&tree)));
+        // The last file replaced by a link after the check: still the checked file.
+        let last = root.join("project").join("last.txt");
+        fs::write(&last, "FAKE-last-canary-4412").expect("file");
+        let opened = open_file(&last.display().to_string(), &protected).expect("open");
+        fs::remove_file(&last).expect("remove");
+        std::os::unix::fs::symlink(outside.join("token.txt"), &last).expect("link");
+        assert_eq!(*read_opened(opened).expect("read"), "FAKE-last-canary-4412");
+    }
+
+    /// The walk resolves links and `..` as `canonicalize` does, and refuses a protected
+    /// path on the way, through a link, or by its identity (a hard link).
+    #[test]
+    fn a_file_capture_walk_resolves_links_and_refuses_protected_paths() {
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let protected = walk_protected(&root);
+        let project = root.join("project");
+        let deep = root.join("outside").join("deep");
+        fs::create_dir_all(&project).expect("dir");
+        fs::create_dir_all(&deep).expect("dir");
+        fs::write(root.join("outside").join("x.txt"), "FAKE-x").expect("file");
+        std::os::unix::fs::symlink(&deep, project.join("link")).expect("link");
+        std::os::unix::fs::symlink("../project/../outside", project.join("relative"))
+            .expect("link");
+        for text in [
+            project.join("link").join("..").join("x.txt"),
+            project.join("relative").join("x.txt"),
+            project
+                .join(".")
+                .join("relative")
+                .join("deep")
+                .join("..")
+                .join("x.txt"),
+        ] {
+            let opened = open_file(&text.display().to_string(), &protected).expect("open");
+            assert_eq!(
+                opened.path,
+                fs::canonicalize(&text).expect("canonical"),
+                "{}",
+                text.display()
+            );
+        }
+        let refuse = |path: &Path| open_file(&path.display().to_string(), &protected);
+        // A loop of links, a missing file, a folder, and a FIFO (without a wait).
+        std::os::unix::fs::symlink(project.join("b"), project.join("a")).expect("link");
+        std::os::unix::fs::symlink(project.join("a"), project.join("b")).expect("link");
+        assert_eq!(
+            refuse(&project.join("a")).unwrap_err(),
+            format!("The path has more than {MAX_LINKS} symbolic links.")
+        );
+        assert_eq!(
+            refuse(&project.join("none.txt")).unwrap_err(),
+            "The file does not exist."
+        );
+        assert_eq!(refuse(&project).unwrap_err(), NOT_REGULAR);
+        assert_eq!(
+            refuse(&project.join("link").join("..")).unwrap_err(),
+            NOT_REGULAR
+        );
+        let fifo = project.join("synthetic.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(refuse(&fifo).unwrap_err(), NOT_REGULAR);
+        // A protected folder: by its path, through a link to it, and through a link
+        // to a folder in it.
+        let data = root.join("apassy-data");
+        fs::create_dir_all(data.join("inner")).expect("dir");
+        fs::write(data.join("inner").join("secret.txt"), "FAKE-protected").expect("file");
+        std::os::unix::fs::symlink(&data, project.join("data")).expect("link");
+        std::os::unix::fs::symlink(data.join("inner"), project.join("inner")).expect("link");
+        for path in [
+            data.join("inner").join("secret.txt"),
+            project.join("data").join("inner").join("secret.txt"),
+            project.join("inner").join("secret.txt"),
+        ] {
+            assert_eq!(
+                refuse(&path).unwrap_err(),
+                FILE_REFUSAL,
+                "{}",
+                path.display()
+            );
+        }
+        // A protected file by a hard link in the project, and its sidecar by a link.
+        fs::create_dir_all(root.join("vaults")).expect("dir");
+        let vault = root.join("vaults").join("main.db");
+        fs::write(&vault, "FAKE-vault").expect("file");
+        fs::write(root.join("vaults").join("main.db-wal"), "FAKE-wal").expect("file");
+        fs::hard_link(&vault, project.join("copy.db")).expect("hard link");
+        std::os::unix::fs::symlink(root.join("vaults").join("main.db-wal"), project.join("wal"))
+            .expect("link");
+        assert_eq!(refuse(&project.join("copy.db")).unwrap_err(), FILE_REFUSAL);
+        assert_eq!(refuse(&project.join("wal")).unwrap_err(), FILE_REFUSAL);
+        // A hard link elsewhere to a sidecar of a protected file, or to a file in a
+        // protected folder: refused by its identity, not asked.
+        fs::hard_link(
+            root.join("vaults").join("main.db-wal"),
+            root.join("outside").join("wal-copy"),
+        )
+        .expect("hard link");
+        assert_eq!(
+            refuse(&root.join("outside").join("wal-copy")).unwrap_err(),
+            FILE_REFUSAL
+        );
+        fs::hard_link(
+            data.join("inner").join("secret.txt"),
+            project.join("secret-copy.txt"),
+        )
+        .expect("hard link");
+        assert_eq!(
+            refuse(&project.join("secret-copy.txt")).unwrap_err(),
+            FILE_REFUSAL
+        );
+        // Any other file with a second hard link opens, by either name, and says that
+        // it has other names: the owner is asked (pnpm, Nix, `cp -al`).
+        let shared = project.join("shared.txt");
+        fs::write(&shared, "FAKE-shared").expect("file");
+        fs::hard_link(&shared, root.join("outside").join("shared.txt")).expect("hard link");
+        for name in [shared.clone(), root.join("outside").join("shared.txt")] {
+            let opened = open_file(&name.display().to_string(), &protected).expect("open");
+            assert!(opened.other_names, "{}", name.display());
+        }
+        // With the other name gone, the file has one name again.
+        fs::remove_file(root.join("outside").join("shared.txt")).expect("remove");
+        let opened = open_file(&shared.display().to_string(), &protected).expect("open");
+        assert!(!opened.other_names);
+        assert!(opened.inside(Some(&project)));
+        // Too large.
+        let big = project.join("big.txt");
+        fs::write(&big, "a".repeat(MAX_CAPTURE_BYTES + 1)).expect("file");
+        assert!(refuse(&big).unwrap_err().contains("larger"));
+    }
+
+    /// A walk holds one open folder per level: a path deeper than [`folder_depth_limit`]
+    /// fails before it opens more, by its own parts and through links, and a path just
+    /// inside the limit still opens. The limit stays well below the open-file limit.
+    #[test]
+    fn a_file_capture_walk_caps_the_folder_depth() {
+        for (soft, expected) in [
+            (Some(256), 32),
+            (Some(1024), 64),
+            (Some(64), 16),
+            (Some(1 << 20), 64),
+            (None, 64),
+        ] {
+            assert_eq!(depth_limit_for(soft), expected, "{soft:?}");
+        }
+        let limit = folder_depth_limit();
+        let too_deep = format!("The path goes through more than {limit} folders.");
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let protected = walk_protected(&root);
+        // Folders of the walk: `/`, each part of `root`, then the new ones.
+        let base = root.components().count();
+        let make = |levels: usize| {
+            let mut dir = root.join("deep");
+            for _ in 1..levels {
+                dir.push("d");
+            }
+            fs::create_dir_all(&dir).expect("dir");
+            let file = dir.join("token.txt");
+            fs::write(&file, "FAKE-depth-canary").expect("file");
+            file
+        };
+        // `/` and the parts of `root` are open, plus `levels` more: at the limit.
+        let fits = make(limit - base);
+        assert!(fits.display().to_string().len() <= MAX_PATH_BYTES);
+        let opened = open_file(&fits.display().to_string(), &protected).expect("open");
+        assert_eq!(opened.path, fits);
+        // One more folder is refused.
+        let deeper = fits.parent().unwrap().join("d").join("token.txt");
+        fs::create_dir_all(deeper.parent().unwrap()).expect("dir");
+        fs::write(&deeper, "FAKE-depth-canary").expect("file");
+        assert_eq!(
+            open_file(&deeper.display().to_string(), &protected).unwrap_err(),
+            too_deep
+        );
+        // The same depth through a short path whose link goes back into the deep folder:
+        // the folders that links add count too.
+        let link = root.join("short");
+        std::os::unix::fs::symlink(deeper.parent().unwrap(), &link).expect("link");
+        assert_eq!(
+            open_file(&link.join("token.txt").display().to_string(), &protected).unwrap_err(),
+            too_deep
+        );
+        // A path of 2000 `a/..` steps never holds more than one extra folder.
+        let mut back = root.join("deep");
+        for _ in 0..600 {
+            back.push("d");
+            back.push("..");
+        }
+        back.push("d");
+        let shallow = root.join("deep").join("d").join("t.txt");
+        fs::write(&shallow, "FAKE-shallow").expect("file");
+        back.push("t.txt");
+        assert!(back.display().to_string().len() <= MAX_PATH_BYTES);
+        assert_eq!(
+            open_file(&back.display().to_string(), &protected)
+                .expect("open")
+                .path,
+            shallow
+        );
+    }
+
+    /// The process does not run as root: root passes every permission check, so a test
+    /// of a refused permission does not apply.
+    fn not_root() -> bool {
+        !rustix::process::geteuid().is_root()
+    }
+
+    /// A file is read without a question only inside a git repository that
+    /// [`project_of`] finds: never in the working directory of the agent, `/`, the home
+    /// folder, a broad folder, or the folder of the file itself.
+    #[test]
+    fn a_file_is_inside_only_the_root_of_a_git_project() {
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let protected = walk_protected(&root);
+        let home = closed_dir(&root.join("home"));
+        let loose = closed_dir(&home.join("loose"));
+        let loose_file = loose.join("token.txt");
+        fs::write(&loose_file, "FAKE-loose-canary").expect("file");
+        let repo = home.join("repo");
+        fs::create_dir_all(repo.join(".git")).expect("git");
+        fs::create_dir_all(repo.join("sub")).expect("dir");
+        let repo_file = repo.join("sub").join("token.txt");
+        fs::write(&repo_file, "FAKE-repo-canary").expect("file");
+        let tree_of = |cwd: &Path| own_tree(project_of(cwd, Some(&home)).as_ref(), Some(&home));
+        let open = |path: &Path| open_file(&path.display().to_string(), &protected).expect("open");
+        let loose_opened = open(&loose_file);
+        // `/`, the home folder, and the folder of the file without git: no tree.
+        for cwd in [Path::new("/"), home.as_path(), loose.as_path()] {
+            let tree = tree_of(cwd);
+            assert_eq!(tree, None, "{}", cwd.display());
+            assert!(!loose_opened.inside(tree.as_deref()), "{}", cwd.display());
+        }
+        // A git repository: its root, also from a folder below it.
+        let tree = tree_of(&repo.join("sub"));
+        assert_eq!(tree.as_deref(), Some(repo.as_path()));
+        assert!(open(&repo_file).inside(tree.as_deref()));
+        assert!(!loose_opened.inside(tree.as_deref()));
+        // A broad folder or the home folder is never a tree, also with `.git`.
+        let broad = BROAD_FOLDERS
+            .iter()
+            .map(PathBuf::from)
+            .chain([home.clone(), root.clone()]);
+        for folder in broad {
+            let project = Project {
+                key: folder.join(".git").display().to_string(),
+                label: "synthetic".to_owned(),
+                root: folder.clone(),
+            };
+            assert_eq!(
+                own_tree(Some(&project), Some(&home)),
+                None,
+                "{}",
+                folder.display()
+            );
+        }
+    }
+
+    /// On a volume that ignores case (APFS), a path with other case than the disk is
+    /// inside its project: the check compares folders by identity, not by text.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_path_with_other_case_is_inside_its_project() {
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let protected = walk_protected(&root);
+        let repo = root.join("CaseRepo");
+        fs::create_dir_all(repo.join(".git")).expect("git");
+        fs::write(repo.join("token.txt"), "FAKE-case-canary").expect("file");
+        let lower = root.join("caserepo");
+        if fs::symlink_metadata(&lower).is_err() {
+            return; // A volume that keeps case apart.
+        }
+        let tree = own_tree(project_of(&lower, None).as_ref(), None);
+        assert_eq!(tree.as_deref(), Some(repo.as_path()));
+        let opened =
+            open_file(&lower.join("TOKEN.txt").display().to_string(), &protected).expect("open");
+        assert!(!opened.path.starts_with(&repo), "the text alone differs");
+        assert!(opened.inside(tree.as_deref()));
+    }
+
+    /// A folder that the user may search but not list is walked through, and a refused
+    /// folder or file says why.
+    #[test]
+    fn a_file_capture_walks_through_a_folder_that_may_only_be_searched() {
+        if !not_root() {
+            return;
+        }
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let protected = walk_protected(&root);
+        let hidden = root.join("hidden");
+        fs::create_dir_all(hidden.join("inner")).expect("dir");
+        let file = hidden.join("inner").join("token.txt");
+        fs::write(&file, "FAKE-search-canary").expect("file");
+        let open = || open_file(&file.display().to_string(), &protected);
+        set_mode(&hidden, 0o111);
+        let searched = open();
+        let listed = fs::read_dir(&hidden).is_ok();
+        set_mode(&hidden, 0o000);
+        let closed = open();
+        set_mode(&hidden, 0o755);
+        assert!(!listed, "the folder cannot be listed");
+        assert_eq!(
+            *read_opened(searched.expect("open")).expect("read"),
+            "FAKE-search-canary"
+        );
+        assert_eq!(closed.unwrap_err(), FOLDER_DENIED);
+        set_mode(&file, 0o000);
+        let unreadable = open();
+        set_mode(&file, 0o600);
+        assert_eq!(unreadable.unwrap_err(), FILE_DENIED);
+    }
+
+    /// A protected path that exists but cannot be checked refuses the capture; a protected
+    /// path that does not exist does not.
+    #[test]
+    fn a_protected_path_that_cannot_be_checked_refuses_the_capture() {
+        if !not_root() {
+            return;
+        }
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let locked = closed_dir(&root.join("locked"));
+        let file = closed_dir(&root.join("project")).join("token.txt");
+        fs::write(&file, "FAKE-unchecked-canary").expect("file");
+        let protected = Protected {
+            folders: vec![locked.join("apassy-data")],
+            files: Vec::new(),
+        };
+        set_mode(&locked, 0o000);
+        let result = open_file(&file.display().to_string(), &protected);
+        set_mode(&locked, 0o755);
+        assert_eq!(result.unwrap_err(), PROTECTED_UNCHECKED);
+        assert!(open_file(&file.display().to_string(), &walk_protected(&root)).is_ok());
+    }
+
+    /// Clears the race hook of this thread when the test step ends.
+    struct RaceHookGuard;
+
+    impl Drop for RaceHookGuard {
+        fn drop(&mut self) {
+            RACE_HOOK.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+
+    /// Run `change` once, when the walk of this thread reaches `point` at `at`.
+    fn on_race(point: Race, at: &Path, change: impl FnOnce() + 'static) -> RaceHookGuard {
+        let at = at.to_path_buf();
+        let mut change = Some(change);
+        RACE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |reached, path| {
+                if reached == point
+                    && path == at
+                    && let Some(change) = change.take()
+                {
+                    change();
+                }
+            }));
+        });
+        RaceHookGuard
+    }
+
+    fn program_ctx(program_dir: PathBuf) -> BrokerContext {
+        BrokerContext {
+            vault: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            tls: super::super::http::TlsClient::platform().expect("TLS"),
+            approvals: std::sync::Arc::new(super::super::approvals::ApprovalQueue::new()),
+            approval_timeout: std::time::Duration::from_secs(1),
+            run_timeout: std::time::Duration::from_secs(10),
+            bouncer: None,
+            model_gate: None,
+            prompts: std::sync::Arc::new(super::super::prompts::PromptStore::new(vec![])),
+            program_dir,
+        }
+    }
+
+    fn write_program(path: &Path, text: &str) {
+        let temporary = path.with_extension("new");
+        fs::write(&temporary, text).expect("program");
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755)).expect("mode");
+        fs::rename(&temporary, path).expect("rename");
+    }
+
+    /// The C source of the native test programs, by `MODE`: 0 prints its arguments, 1
+    /// starts the program that its first argument names from the `PATH`, 2 prints a fixed
+    /// text, 3 prints nothing. (A copy of a system program of macOS does not run from
+    /// another folder.)
+    const NATIVE_SOURCE: &str = concat!(
+        "#include <stdio.h>\n",
+        "#include <unistd.h>\n",
+        "int main(int argc, char **argv) {\n",
+        "#if MODE == 0\n",
+        "    for (int i = 1; i < argc; i++) printf(\"%s%s\", i > 1 ? \" \" : \"\", argv[i]);\n",
+        "    printf(\"\\n\");\n",
+        "    return 0;\n",
+        "#elif MODE == 1\n",
+        "    if (argc < 2) return 2;\n",
+        "    execvp(argv[1], argv + 1);\n",
+        "    return 127;\n",
+        "#elif MODE == 2\n",
+        "    printf(\"FAKE-changed-canary-7070\\n\");\n",
+        "    return 0;\n",
+        "#else\n",
+        "    return 0;\n",
+        "#endif\n",
+        "}\n",
+    );
+
+    /// A native program of the user, built with the C compiler that links Rust, put at
+    /// `path` in one step.
+    fn write_native(path: &Path, mode: u8) {
+        let work = tempfile::TempDir::new().expect("build folder");
+        let source = work.path().join("tool.c");
+        let built = work.path().join("tool");
+        fs::write(&source, NATIVE_SOURCE).expect("source");
+        let compiler = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let status = std::process::Command::new(compiler)
+            .arg(format!("-DMODE={mode}"))
+            .arg("-o")
+            .arg(&built)
+            .arg(&source)
+            .status()
+            .expect("C compiler");
+        assert!(status.success(), "the C compiler failed");
+        let temporary = path.with_extension("new");
+        fs::copy(&built, &temporary).expect("copy");
+        fs::rename(&temporary, path).expect("rename");
+    }
+
+    /// Owner decision D2: a native program of the user runs from a private copy of the
+    /// content that the owner allowed. A program that changes before its copy is made
+    /// does not run; one that changes after it does not run either, and the copy runs.
+    /// The copy goes when the run ends.
+    #[test]
+    fn a_native_program_of_the_user_runs_from_a_copy_of_the_allowed_content() {
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let bin = root.join("bin");
+        fs::create_dir(&bin).expect("bin");
+        let program = bin.join("synthetic-tool");
+        // The allowed program prints its arguments; the other one prints nothing, so a
+        // run of the other one gives no value.
+        write_native(&program, 0);
+        let pin = pin_program(&program).expect("pin");
+        assert_eq!(pin.kind, ProgramKind::Native);
+        let programs = root.join("data").join(PROGRAM_DIR);
+        fs::create_dir(root.join("data")).expect("data");
+        let ctx = program_ctx(programs.clone());
+        let command = argv(&["synthetic-tool", "FAKE-allowed-canary-5150"]);
+        let run = |ctx: &BrokerContext| {
+            start_pinned(
+                ctx,
+                &program,
+                pin,
+                false,
+                &command,
+                &root,
+                Some("/usr/bin:/bin"),
+            )
+        };
+        // Unchanged: the copy runs, and then it is gone.
+        assert_eq!(*run(&ctx).expect("run"), "FAKE-allowed-canary-5150");
+        assert_eq!(fs::read_dir(&programs).expect("programs").count(), 0);
+        // Changed after the question, before the copy: nothing runs.
+        write_native(&program, 3);
+        let refused = run(&ctx).expect_err("refused");
+        assert_eq!(refused.error.expect("error").message, PROGRAM_CHANGED);
+        assert_eq!(fs::read_dir(&programs).expect("programs").count(), 0);
+        // Changed after the copy, before the start: the copy of the allowed content runs.
+        write_native(&program, 0);
+        let at = program.clone();
+        let output = {
+            let _hook = on_race(Race::BeforeStart, &program, move || {
+                write_native(&at, 3);
+            });
+            run(&ctx).expect("run")
+        };
+        assert_eq!(*output, "FAKE-allowed-canary-5150");
+        assert_eq!(pin_program(&program).map(|now| now == pin), Ok(false));
+        // With no folder for the copies, or one that other users can open, nothing runs.
+        write_native(&program, 0);
+        assert!(run(&program_ctx(PathBuf::new())).is_err());
+        fs::set_permissions(&programs, fs::Permissions::from_mode(0o755)).expect("mode");
+        assert!(run(&ctx).is_err());
+        fs::set_permissions(&programs, fs::Permissions::from_mode(0o700)).expect("mode");
+        assert_eq!(*run(&ctx).expect("run"), "FAKE-allowed-canary-5150");
+        // A broker that starts again removes copies that a stop left behind.
+        fs::create_dir_all(programs.join("left")).expect("left");
+        clear_programs(&programs);
+        assert!(!programs.exists());
+    }
+
+    /// A script runs in place, so it finds the files next to it: a copy would not. It is
+    /// hashed again right before the start, and a change refuses the run. No copy is made.
+    #[test]
+    fn a_script_of_the_user_runs_in_place_and_finds_the_files_next_to_it() {
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let bin = root.join("bin");
+        fs::create_dir(&bin).expect("bin");
+        fs::write(
+            bin.join("synthetic-lib.sh"),
+            "CANARY=FAKE-sibling-canary-5152\n",
+        )
+        .expect("library");
+        let program = bin.join("synthetic-tool");
+        let changed = root.join("changed-ran");
+        write_program(
+            &program,
+            "#!/bin/sh\n. \"$(dirname \"$0\")/synthetic-lib.sh\"\nprintf %s \"$CANARY\"\n",
+        );
+        let pin = pin_program(&program).expect("pin");
+        assert_eq!(pin.kind, ProgramKind::Other);
+        let programs = root.join("data").join(PROGRAM_DIR);
+        let ctx = program_ctx(programs.clone());
+        let command = argv(&["synthetic-tool"]);
+        let run = || {
+            start_pinned(
+                &ctx,
+                &program,
+                pin,
+                false,
+                &command,
+                &root,
+                Some("/usr/bin:/bin"),
+            )
+        };
+        assert_eq!(*run().expect("run"), "FAKE-sibling-canary-5152");
+        assert!(!programs.exists(), "a script is not copied");
+        write_program(
+            &program,
+            &format!("#!/bin/sh\ntouch {}\nprintf changed\n", changed.display()),
+        );
+        let refused = run().expect_err("refused");
+        assert_eq!(refused.error.expect("error").message, PROGRAM_CHANGED);
+        assert!(!changed.exists(), "the changed script ran");
+    }
+
+    /// "Allow This Program" (owner decisions of 2026-12-02): only a known shape of a
+    /// native program of the user that loads only system libraries, not `aws` or `vault`,
+    /// and outside the working folder and the project of the agent.
+    #[test]
+    fn only_a_native_program_outside_the_agent_folders_can_be_kept() {
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let (bin, work, project_root) = (root.join("bin"), root.join("work"), root.join("repo"));
+        for folder in [&bin, &work, &project_root.join("tools")] {
+            fs::create_dir_all(folder).expect("folder");
+        }
+        let project = Project {
+            key: "synthetic-key".to_owned(),
+            label: "repo".to_owned(),
+            root: project_root.clone(),
+        };
+        let pin = |kind| ProgramPin {
+            size: 1,
+            digest: [7; 32],
+            kind,
+        };
+        let shape = |line: &[&str]| known_shape(&argv(line));
+        let op = shape(&["op", "read", "op://Synthetic/Item/token"]);
+        let tool = bin.join("op");
+        write_native(&tool, 0);
+        let keeps = |program: &Path, kind, system, shape, cwd: &Path| {
+            keeps_program(program, pin(kind), system, shape, cwd, Some(&project))
+        };
+        assert!(keeps(&tool, ProgramKind::Native, false, op, &work));
+        // Not a known shape, a system program, or not a native program of system
+        // libraries only.
+        assert!(!keeps(&tool, ProgramKind::Native, false, None, &work));
+        assert!(!keeps(&tool, ProgramKind::Native, true, op, &work));
+        for kind in [
+            ProgramKind::NativeLinked,
+            ProgramKind::NativeRelative,
+            ProgramKind::Other,
+        ] {
+            assert!(!keeps(&tool, kind, false, op, &work), "{kind:?}");
+        }
+        // A program that runs a program of the configuration of the user.
+        for line in [
+            &["aws", "configure", "get", "synthetic_key"][..],
+            &["vault", "print", "token"],
+        ] {
+            let program = bin.join(line[0]);
+            write_native(&program, 0);
+            assert!(shape(line).is_some(), "{line:?}");
+            assert!(
+                !keeps(&program, ProgramKind::Native, false, shape(line), &work),
+                "{line:?}"
+            );
+        }
+        // Inside the working folder or the project, also by a link from there.
+        let inside = project_root.join("tools").join("op");
+        write_native(&inside, 0);
+        assert!(!keeps(&inside, ProgramKind::Native, false, op, &work));
+        assert!(!keeps(&tool, ProgramKind::Native, false, op, &bin));
+        let link = work.join("op");
+        std::os::unix::fs::symlink(&tool, &link).expect("link");
+        assert!(!keeps(&link, ProgramKind::Native, false, op, &work));
+        let outside = project_root.join("tools").join("outside");
+        std::os::unix::fs::symlink(&tool, &outside).expect("link");
+        assert!(!keeps(&outside, ProgramKind::Native, false, op, &work));
+        // A working folder that the agent names through a link, and a program named
+        // through that folder.
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&work, &alias).expect("link");
+        assert!(!keeps(
+            &alias.join("op"),
+            ProgramKind::Native,
+            false,
+            op,
+            &alias
+        ));
+    }
+
+    /// Each check against a change between two steps of a file capture is reached: a
+    /// folder of the way replaced between its lookup and its open, the file replaced
+    /// between the walk and its open, and the file removed after its open.
+    #[test]
+    fn a_file_capture_refuses_a_change_between_its_steps() {
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let protected = walk_protected(&root);
+        let sub = root.join("project").join("sub");
+        fs::create_dir_all(&sub).expect("dir");
+        let file = sub.join("token.txt");
+        fs::write(&file, "FAKE-race-checked").expect("file");
+        let open = || open_file(&file.display().to_string(), &protected);
+        assert!(open().is_ok());
+        // The folder: another folder with a file of the same name takes its place.
+        let (from, to) = (sub.clone(), root.join("project").join("sub-old"));
+        let swapped = {
+            let _hook = on_race(Race::FolderFound, &sub, move || {
+                fs::rename(&from, &to).expect("rename");
+                fs::create_dir(&from).expect("dir");
+                fs::write(from.join("token.txt"), "FAKE-race-swapped").expect("file");
+            });
+            open()
+        };
+        assert_eq!(swapped.unwrap_err(), FILE_CHANGED);
+        fs::remove_dir_all(&sub).expect("remove");
+        fs::rename(root.join("project").join("sub-old"), &sub).expect("rename");
+        // The file: another file takes its place after the walk found it.
+        let other = root.join("project").join("other.txt");
+        fs::write(&other, "FAKE-race-other").expect("file");
+        let (from, to) = (other.clone(), file.clone());
+        let replaced = {
+            let _hook = on_race(Race::BeforeOpen, &file, move || {
+                fs::rename(&from, &to).expect("rename");
+            });
+            open()
+        };
+        assert_eq!(replaced.unwrap_err(), FILE_CHANGED);
+        // The file: removed after the open, so it has no name left.
+        let gone = file.clone();
+        let removed = {
+            let _hook = on_race(Race::AfterOpen, &file, move || {
+                fs::remove_file(&gone).expect("remove");
+            });
+            open()
+        };
+        assert_eq!(removed.unwrap_err(), FILE_CHANGED);
+    }
+
+    /// Each protected-path check of a file capture is reached on its own: a link that
+    /// becomes a link to a protected file after the text check (the check after the
+    /// walk), a protected folder that moves after its identity is known (the identity
+    /// check of the walk), a protected folder that the walk passes through and leaves by
+    /// `..` (the path check of the walk), and a protected link on the way (the link
+    /// check of the walk).
+    #[test]
+    fn a_file_capture_reaches_each_protected_path_check() {
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let protected = walk_protected(&root);
+        let project = closed_dir(&root.join("project"));
+        let vaults = closed_dir(&root.join("vaults"));
+        let open = |path: &Path| open_file(&path.display().to_string(), &protected);
+        // After the walk: the path is a protected sidecar (by text, not by identity).
+        let extra = vaults.join("main.db.extra");
+        fs::write(&extra, "FAKE-protected-extra").expect("file");
+        let x = project.join("x.txt");
+        fs::write(&x, "FAKE-plain-x").expect("file");
+        let (link, target) = (x.clone(), extra.clone());
+        let after_walk = {
+            let _hook = on_race(Race::BeforeWalk, &x, move || {
+                fs::remove_file(&link).expect("remove");
+                std::os::unix::fs::symlink(&target, &link).expect("link");
+            });
+            open(&x)
+        };
+        assert_eq!(after_walk.unwrap_err(), FILE_REFUSAL);
+        // The identity of a protected folder: it moves after its identity is known.
+        let data = root.join("apassy-data");
+        fs::create_dir_all(&data).expect("dir");
+        fs::write(data.join("secret.txt"), "FAKE-protected-data").expect("file");
+        let moved = root.join("moved");
+        let path = moved.join("secret.txt");
+        let (from, to) = (data.clone(), moved.clone());
+        let by_identity = {
+            let _hook = on_race(Race::BeforeWalk, &path, move || {
+                fs::rename(&from, &to).expect("rename");
+            });
+            open(&path)
+        };
+        assert_eq!(by_identity.unwrap_err(), FILE_REFUSAL);
+        fs::rename(&moved, &data).expect("rename");
+        // The path of a protected folder on the way, made after the identities are
+        // known; the walk leaves it again by `..`.
+        let later = root.join("later");
+        let later_protected = Protected {
+            folders: vec![later.clone()],
+            files: Vec::new(),
+        };
+        fs::write(project.join("y.txt"), "FAKE-plain-y").expect("file");
+        let through = later.join("..").join("project").join("y.txt");
+        let made = later.clone();
+        let by_path = {
+            let _hook = on_race(Race::BeforeWalk, &through, move || {
+                fs::create_dir(&made).expect("dir");
+            });
+            open_file(&through.display().to_string(), &later_protected)
+        };
+        assert_eq!(by_path.unwrap_err(), FILE_REFUSAL);
+        // A protected link on the way: a link named like a sidecar that leads back out.
+        fs::write(project.join("target.txt"), "FAKE-plain-target").expect("file");
+        std::os::unix::fs::symlink(project.join("target.txt"), vaults.join("main.db.lnk"))
+            .expect("link");
+        std::os::unix::fs::symlink(vaults.join("main.db.lnk"), project.join("z")).expect("link");
+        assert_eq!(open(&project.join("z")).unwrap_err(), FILE_REFUSAL);
+        // Without a protected step, the same target opens.
+        assert!(open(&project.join("target.txt")).is_ok());
+    }
+
+    /// A program that the owner allowed is pinned by its content: the same file, also
+    /// through a link, has the same pin; a change of the content or of what the path
+    /// names gives another pin, and the run is refused.
+    #[test]
+    fn an_allowed_program_is_pinned_by_its_content() {
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let bin = closed_dir(&root.join("bin"));
+        let tool = script(&bin, "tool");
+        let pin = pin_program(&tool).expect("pin");
+        assert_eq!(pin_program(&tool).expect("pin"), pin);
+        let link = bin.join("link");
+        std::os::unix::fs::symlink(&tool, &link).expect("link");
+        assert_eq!(pin_program(&link).expect("pin"), pin);
+        fs::write(&tool, "#!/bin/sh\necho FAKE-changed\n").expect("write");
+        assert_ne!(pin_program(&tool).expect("pin"), pin);
+        let other = script(&bin, "other");
+        fs::write(&other, "#!/bin/sh\necho FAKE-other-program\n").expect("write");
+        fs::remove_file(&link).expect("remove");
+        std::os::unix::fs::symlink(&other, &link).expect("link");
+        assert_ne!(pin_program(&link).expect("pin"), pin);
+        assert_eq!(pin_program(&bin).unwrap_err(), PROGRAM_UNCHECKED);
+        assert_eq!(
+            pin_program(&bin.join("none")).unwrap_err(),
+            PROGRAM_UNCHECKED
+        );
+    }
+
+    /// The Keychain tool is refused by any name: a link, a copy, or a shell that a link
+    /// with another name starts with `-c`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_keychain_tool_is_refused_by_any_name() {
+        let root = tempfile::TempDir::new().expect("temp");
+        let root = fs::canonicalize(root.path()).expect("canonical");
+        let bin = closed_dir(&root.join("bin"));
+        let link = bin.join("kc");
+        std::os::unix::fs::symlink(KEYCHAIN_TOOL, &link).expect("link");
+        let copy = bin.join("kc-copy");
+        fs::copy(KEYCHAIN_TOOL, &copy).expect("copy");
+        let runner = bin.join("runner");
+        std::os::unix::fs::symlink("/bin/sh", &runner).expect("link");
+        for (command, program) in [
+            (argv(&["kc", "dump-keychain"]), &link),
+            (argv(&["kc-copy", "dump-keychain"]), &copy),
+            (argv(&["runner", "-c", "security dump-keychain"]), &runner),
+        ] {
+            assert_eq!(
+                check_program(&command, program).unwrap_err(),
+                KEYCHAIN_REFUSAL,
+                "{command:?}"
+            );
+        }
+        assert!(check_program(&argv(&["runner", "-c", "echo x"]), &runner).is_ok());
+        assert!(!is_keychain_tool(Path::new("/bin/sh")).expect("checked"));
+        let same_size = bin.join("same-size");
+        fs::write(&same_size, vec![b'#'; 1]).expect("file");
+        let size = fs::metadata(KEYCHAIN_TOOL).expect("tool").len();
+        fs::File::options()
+            .write(true)
+            .open(&same_size)
+            .and_then(|file| file.set_len(size))
+            .expect("size");
+        assert!(
+            !is_keychain_tool(&same_size).expect("checked"),
+            "same size, other content"
         );
     }
 

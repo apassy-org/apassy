@@ -16,7 +16,11 @@ these commands, `agent_rotate` and `agent_connect` complete without a
 new check. Exception (review 0.5.16, 2026-11-03): `agent_add_remote` always asks
 for a fresh local Touch ID or passphrase check, also inside an open window,
 because its bearer token works from the internet and the CLI session proves no
-owner at the Mac (`OwnerAction::needs_fresh_local_check`).
+owner at the Mac (`OwnerAction::needs_fresh_local_check`). Exception (hardening of
+2026-12-01): `login` (`OwnerAction::OpenCliSession`) also always asks for a fresh
+local check, also inside an open window: the session it makes is a bearer token for
+up to 12 hours (`needs_fresh_local_check`; the window's `eligible` excludes
+`OwnerRequest::OpenCliSession`).
 
 
 ## Headless owner service: `apassy owner serve` (2026-11-10)
@@ -35,9 +39,10 @@ apassy owner serve VAULT [--idle-minutes N] [--keyring]
   item of the explicit `keyring-enable` opt-in; approvals still ask for the passphrase.
 - After the unlock it hosts the window's services with the window's code and modes:
   the agent broker (`broker.sock`, wire v0) and the browser socket (`browser.sock`,
-  browser-v1) in the data directory (`0700`, sockets `0600`). Guarded browser requests
-  pass the same peer check as in the window (`browser::caller::peer_identity`); on Linux
-  each browser connection must also be the same user by kernel peer credentials. It does
+  browser-v1) in the data directory (`0700`, sockets `0600`). Every browser
+  request but `status` and `show` passes the same peer check as in the window
+  (`browser::caller::peer_identity_seen`, browser-v1 section 1); on Linux each browser
+  connection must also be the same user by kernel peer credentials. It does
   not host `owner.sock`: the owner commands of this document need the window.
 - One owner process for each data directory: the window and `owner serve` hold an
   exclusive lock on `owner.lock` there. A second one exits with "Another Apassy owner
@@ -105,7 +110,7 @@ S: needs a session. C: asks for the owner check in the window, then answers.
 | `cmd` | Fields | S | C | Notes |
 | --- | --- | :-: | :-: | --- |
 | `status` | | | | Counts of waiting runs, open requests, and reviews only with a valid session. |
-| `login` | | | C | `data.session.token`. `vault_locked` when the vault is locked. |
+| `login` | | | C | `data.session.token`. `vault_locked` when the vault is locked. Always a fresh check: an open owner window never covers it. |
 | `logout` | | S | | Ends the session of the request. |
 | `lock` | | | | Ends every session. |
 | `show` | | | | Brings the window to the front. |

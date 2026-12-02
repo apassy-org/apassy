@@ -92,9 +92,11 @@ pub fn question_digest_v2(run: &PendingRun) -> [u8; 32] {
             u8::from(item.always_ask),
         ]);
     }
+    // Only the answers that a card can name: the card has the same list.
     let answers: Vec<String> = question
         .valid_answers
         .iter()
+        .filter(|kind| kind.remote())
         .map(|kind| answer_kind_text(*kind))
         .collect();
     list(&mut hash, &answers);
@@ -121,6 +123,8 @@ pub fn answer_kind_text(kind: AnswerKind) -> String {
         AnswerKind::AlwaysAskForAgent => "always_ask_for_agent".to_owned(),
         AnswerKind::Disconnect => "disconnect".to_owned(),
         AnswerKind::CorrectEnvironment => "correct_environment".to_owned(),
+        // Never on a card ([`AnswerKind::remote`]); [`parse_answer_kind`] does not take it.
+        AnswerKind::AllowProgram => "allow_program".to_owned(),
     }
 }
 
@@ -614,6 +618,22 @@ mod tests {
         d.question.items[0].name = "a".to_owned();
         d.question.items[1].name = "bc".to_owned();
         assert_ne!(question_digest_v2(&c), question_digest_v2(&d));
+    }
+
+    /// "Allow This Program" stays on this Mac: it does not change the digest v2 that a
+    /// card answer signs, and no card text names it.
+    #[test]
+    fn allow_program_is_not_part_of_the_digest_v2() {
+        let mut local = asked();
+        local.question.valid_answers = vec![AnswerKind::Once, AnswerKind::AllowProgram];
+        let mut card = asked();
+        card.question.valid_answers = vec![AnswerKind::Once];
+        assert_eq!(question_digest_v2(&local), question_digest_v2(&card));
+        assert!(!AnswerKind::AllowProgram.remote());
+        assert_eq!(
+            parse_answer_kind(&answer_kind_text(AnswerKind::AllowProgram)),
+            None
+        );
     }
 
     #[test]

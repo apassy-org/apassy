@@ -16,7 +16,9 @@ use apassy::agent::wire::{
 };
 use apassy::broker::action_kind::ActionKind;
 use apassy::broker::agent_items::{KNOWN_COMMANDS, KNOWN_DIRS};
-use apassy::broker::approvals::{AnswerKind, OwnerAction, OwnerCheck, OwnerGate, PendingRun};
+use apassy::broker::approvals::{
+    AnswerKind, ApprovalRefusal, OwnerAction, OwnerCheck, OwnerGate, PendingRun,
+};
 use apassy::broker::http::TlsClient;
 use apassy::broker::{self, BrokerHandle, BrokerOptions, SharedVault};
 use apassy::contracts::CredentialKind;
@@ -182,6 +184,90 @@ fn allow_once(fx: &Fixture, run: PendingRun) {
         .authorize(OwnerAction::ApproveRun(run), OwnerCheck::passphrase(PASS))
         .expect("owner check");
     fx.broker.approvals().approve(proof).expect("approved");
+}
+
+/// "Allow This Program" with the owner check: the queue's answer.
+fn allow_program(fx: &Fixture, run: PendingRun) -> Result<(), ApprovalRefusal> {
+    let proof = OwnerGate::new(Arc::clone(&fx.vault), None)
+        .authorize(
+            OwnerAction::ApproveProgram(run),
+            OwnerCheck::passphrase(PASS),
+        )
+        .expect("owner check");
+    fx.broker.approvals().approve(proof)
+}
+
+/// The C source of the native test programs, by `MODE` (a copy of a system program of
+/// macOS does not run from another folder).
+const NATIVE_SOURCE: &str = concat!(
+    "#include <stdio.h>\n",
+    "#include <unistd.h>\n",
+    "int main(int argc, char **argv) {\n",
+    "#if MODE == 0\n",
+    "    for (int i = 1; i < argc; i++) printf(\"%s%s\", i > 1 ? \" \" : \"\", argv[i]);\n",
+    "    printf(\"\\n\");\n",
+    "    return 0;\n",
+    "#elif MODE == 1\n",
+    "    if (argc < 2) return 2;\n",
+    "    execvp(argv[1], argv + 1);\n",
+    "    return 127;\n",
+    "#elif MODE == 2\n",
+    "    printf(\"FAKE-changed-canary-7070\\n\");\n",
+    "    return 0;\n",
+    "#else\n",
+    "    return 0;\n",
+    "#endif\n",
+    "}\n",
+);
+/// The program prints its arguments.
+const ECHO: u8 = 0;
+/// The program starts the program that its first argument names, from the `PATH`.
+const START: u8 = 1;
+/// The program prints "FAKE-changed-canary-7070".
+const CHANGED: u8 = 2;
+
+/// A native program of the user, `name` in `bin`, built with the C compiler that links
+/// Rust and put in place in one step.
+fn native_tool(bin: &Path, name: &str, mode: u8) -> PathBuf {
+    let tool = bin.join(name);
+    let work = TempDir::new().expect("build folder");
+    let source = work.path().join("tool.c");
+    let built = work.path().join("tool");
+    std::fs::write(&source, NATIVE_SOURCE).expect("source");
+    let compiler = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let status = std::process::Command::new(compiler)
+        .arg(format!("-DMODE={mode}"))
+        .arg("-o")
+        .arg(&built)
+        .arg(&source)
+        .status()
+        .expect("C compiler");
+    assert!(status.success(), "the C compiler failed");
+    let new = bin.join(format!("{name}.new"));
+    std::fs::copy(&built, &new).expect("copy");
+    std::fs::rename(&new, &tool).expect("rename");
+    tool
+}
+
+/// No test runs a real token CLI: true when `name` is in a system folder, so that the
+/// broker would run it as a known command.
+fn installed(name: &str) -> bool {
+    let found = KNOWN_DIRS
+        .iter()
+        .any(|dir| Path::new(dir).join(name).exists());
+    if found {
+        eprintln!("skipped: {name} is installed in a system folder");
+    }
+    found
+}
+
+/// The capture of `command` by the agent in `cwd`, with `path`.
+fn capture_in(fx: &Fixture, cwd: &Path, command: &[&str], path: &str) -> Action {
+    let mut action = capture_action(fx, None, command, path, None);
+    if let Action::CaptureCredential { cwd: place, .. } = &mut action {
+        *place = Some(cwd.display().to_string());
+    }
+    action
 }
 
 fn capture_action(
@@ -396,6 +482,11 @@ fn a_command_that_is_not_known_waits_for_the_owner_before_it_runs() {
     assert_eq!(
         run.purpose,
         format!("Tool agent wants to capture the output of: {sh} -c '{script}' in project")
+    );
+    assert!(
+        !run.risk.contains("not from the system"),
+        "a system shell: {}",
+        run.risk
     );
     assert!(run.question.item_ids.is_empty());
     assert_eq!(run.question.valid_answers, vec![AnswerKind::Once]);
@@ -630,6 +721,439 @@ fn a_file_outside_the_project_waits_for_the_owner() {
     let response = call.join().expect("allowed");
     assert_eq!(reveal(&fx, item_of(&response)), canary);
     assert_nowhere(&fx, &[&response], canary);
+}
+
+/// A file is read at once only inside a git repository: with the working directory `/`,
+/// the home folder, or the folder of the file without git, it waits for the owner.
+#[test]
+fn a_file_outside_a_git_repository_waits_for_the_owner() {
+    let fx = fixture(WAIT);
+    let loose = fx.dir.path().join("loose");
+    std::fs::create_dir_all(&loose).expect("dir");
+    let file = loose.join("token.txt");
+    std::fs::write(&file, "FAKE-loose-canary-3301").expect("file");
+    let mut places = vec![PathBuf::from("/"), loose.clone()];
+    places.extend(std::env::var_os("HOME").map(PathBuf::from));
+    for cwd in places {
+        let mut action = file_action(&fx, &file, None);
+        if let Action::CaptureCredential { cwd: place, .. } = &mut action {
+            *place = Some(cwd.display().to_string());
+        }
+        let call = spawn_send(&fx, action);
+        let run = question(&fx);
+        assert!(
+            run.purpose.contains("wants to capture the file"),
+            "{}",
+            cwd.display()
+        );
+        assert!(fx.broker.approvals().deny(run.id));
+        assert_eq!(code(&call.join().expect("denied")), "approval_denied");
+    }
+    with_vault(&fx, |vault| {
+        assert!(vault.items_created_by(fx.agent_id, 0).unwrap().is_empty());
+    });
+}
+
+/// A file with another name (a hard link) waits for the owner, also in the project, and
+/// the question says that it has other names.
+#[test]
+fn a_file_with_other_names_waits_for_the_owner() {
+    let fx = fixture(WAIT);
+    let canary = "FAKE-linked-canary-3302";
+    let file = project_file(&fx, "linked.txt", canary);
+    std::fs::hard_link(&file, fx.dir.path().join("other-name.txt")).expect("hard link");
+    let call = spawn_send(&fx, file_action(&fx, &file, None));
+    let run = question(&fx);
+    assert!(
+        run.risk.contains("other names (hard links)"),
+        "{}",
+        run.risk
+    );
+    allow_once(&fx, run);
+    let response = call.join().expect("allowed");
+    assert_eq!(reveal(&fx, item_of(&response)), canary);
+    assert_nowhere(&fx, &[&response], canary);
+}
+
+/// An allowed program of the user: the question says that it is not from the system, and
+/// a program that changes before the run does not run.
+#[test]
+fn an_allowed_program_that_changes_before_the_run_does_not_run() {
+    let fx = fixture(WAIT);
+    let bin = fx.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let tool = bin.join("synthetic-tool");
+    let marker = fx.dir.path().join("ran");
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\ntouch {}\nprintf FAKE-tool-canary-3303\n",
+            marker.display()
+        ),
+    )
+    .expect("tool");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let call = spawn_send(
+        &fx,
+        capture_action(&fx, None, &["synthetic-tool"], &path, None),
+    );
+    let run = question(&fx);
+    assert!(run.risk.contains("not from the system"), "{}", run.risk);
+    let mut text = std::fs::read_to_string(&tool).expect("read");
+    text.push_str("# changed\n");
+    std::fs::write(&tool, text).expect("change");
+    allow_once(&fx, run);
+    let response = call.join().expect("refused");
+    assert_eq!(code(&response), "capture_refused");
+    assert!(
+        message(&response).contains("The program changed"),
+        "{response:?}"
+    );
+    assert!(!marker.exists(), "the changed program ran");
+    // The same program, unchanged after the question, runs after the answer.
+    let call = spawn_send(
+        &fx,
+        capture_action(&fx, None, &["synthetic-tool"], &path, None),
+    );
+    allow_once(&fx, question(&fx));
+    let response = call.join().expect("allowed");
+    assert_eq!(reveal(&fx, item_of(&response)), "FAKE-tool-canary-3303");
+    assert!(marker.exists());
+}
+
+/// Owner decision D2 and its review of 2026-12-02: "Allow This Program" keeps a native
+/// program of the user for a known token command. The same shape with the same content
+/// runs again without a question. "Allow Once" keeps nothing; another content asks again
+/// and says so; another agent or project asks; another command of the program asks with
+/// the usual words; a forgotten program asks.
+#[test]
+fn an_allowed_program_of_the_user_is_remembered_by_its_content() {
+    if installed("op") {
+        return;
+    }
+    let fx = fixture(WAIT);
+    let bin = fx.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    // The program prints its arguments: the value is "read op://…".
+    let tool = native_tool(&bin, "op", ECHO);
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let command = ["op", "read", "op://Synthetic/Item/token"];
+    let action = || capture_action(&fx, Some("Synthetic op token"), &command, &path, None);
+    let spawn_as = |token: &str, action: Action| {
+        let (socket, token) = (fx.socket.clone(), token.to_owned());
+        std::thread::spawn(move || {
+            client::send_with(
+                &socket,
+                &token,
+                action,
+                SendOptions {
+                    host_session: None,
+                    timeout: Some(Duration::from_secs(60)),
+                },
+            )
+            .expect("broker answer")
+        })
+    };
+    let rows = |agent: u64| with_vault(&fx, |vault| vault.program_approvals(agent).unwrap());
+    let other_agent = with_vault(&fx, |vault| {
+        vault
+            .list_agents()
+            .unwrap()
+            .into_iter()
+            .find(|agent| agent.name == "Other agent")
+            .expect("other agent")
+            .id
+    });
+    let shape = KNOWN_COMMANDS
+        .iter()
+        .find(|known| known.programs.contains(&"op"))
+        .expect("op shape")
+        .describe();
+
+    // The first use asks and offers both answers. "Allow Once" keeps nothing.
+    let call = spawn_send(&fx, action());
+    let run = question(&fx);
+    assert_eq!(run.command[0], tool.display().to_string());
+    assert!(run.risk.contains("not from the system"), "{}", run.risk);
+    assert!(!run.risk.contains("changed since"), "{}", run.risk);
+    assert_eq!(
+        run.question.valid_answers,
+        vec![AnswerKind::Once, AnswerKind::AllowProgram]
+    );
+    allow_once(&fx, run);
+    let item = item_of(&call.join().expect("capture"));
+    assert_eq!(reveal(&fx, item), "read op://Synthetic/Item/token");
+    assert!(rows(fx.agent_id).is_empty(), "Allow Once kept the program");
+
+    // "Allow This Program" keeps the path, the shape, and the content.
+    let call = spawn_send(&fx, action());
+    allow_program(&fx, question(&fx)).expect("allowed");
+    assert_eq!(item_of(&call.join().expect("capture")), item);
+    let kept = rows(fx.agent_id);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].path, tool.display().to_string());
+    assert_eq!(kept[0].shape, shape);
+    assert_eq!(kept[0].project_label, "project");
+
+    // The same program: no question.
+    assert_eq!(item_of(&send(&fx, action())), item);
+    assert!(fx.broker.approvals().pending().is_empty());
+
+    // Another command of the program asks with the usual words, and offers no answer
+    // that keeps the program.
+    let call = spawn_send(
+        &fx,
+        capture_action(&fx, None, &["op", "whoami"], &path, None),
+    );
+    let run = question(&fx);
+    assert!(
+        run.risk.contains("not a known token command"),
+        "{}",
+        run.risk
+    );
+    assert!(run.risk.contains("not from the system"), "{}", run.risk);
+    assert_eq!(run.question.valid_answers, vec![AnswerKind::Once]);
+    allow_once(&fx, run);
+    assert!(call.join().expect("whoami").ok);
+
+    // Another agent asks, and so does another project.
+    let call = spawn_as(&fx.other_token, action());
+    let run = question(&fx);
+    assert!(run.risk.contains("not from the system"), "{}", run.risk);
+    allow_once(&fx, run);
+    assert!(call.join().expect("other agent").ok);
+    assert!(rows(other_agent).is_empty());
+    let other = fx.dir.path().join("other-project");
+    std::fs::create_dir_all(other.join(".git")).expect("other project");
+    let other = std::fs::canonicalize(other).expect("canonical");
+    let call = spawn_send(&fx, capture_in(&fx, &other, &command, &path));
+    allow_program(&fx, question(&fx)).expect("allowed");
+    assert!(call.join().expect("other project").ok);
+    assert_eq!(rows(fx.agent_id).len(), 2);
+
+    // Another content asks again and says that the program changed.
+    native_tool(&bin, "op", CHANGED);
+    let call = spawn_send(&fx, action());
+    let run = question(&fx);
+    assert!(
+        run.risk
+            .starts_with("This program changed since you approved it."),
+        "{}",
+        run.risk
+    );
+    assert!(run.risk.contains("not from the system"), "{}", run.risk);
+    allow_program(&fx, run).expect("allowed");
+    assert!(call.join().expect("changed").ok);
+    assert!(send(&fx, action()).ok, "the new content is kept");
+
+    // A forgotten program asks again, as a new one.
+    let id = rows(fx.agent_id)
+        .into_iter()
+        .find(|row| row.project_label == "project")
+        .expect("row")
+        .id;
+    assert!(with_vault(&fx, |vault| vault
+        .forget_program(fx.agent_id, id)
+        .unwrap()));
+    let call = spawn_send(&fx, action());
+    let run = question(&fx);
+    assert!(!run.risk.contains("changed since"), "{}", run.risk);
+    allow_once(&fx, run);
+    assert!(call.join().expect("forgotten").ok);
+}
+
+/// An approval is of the one known shape that the question showed: another shape of the
+/// same program asks.
+#[test]
+fn an_allowed_program_runs_without_a_question_only_with_the_allowed_shape() {
+    if installed("gcloud") {
+        return;
+    }
+    let fx = fixture(WAIT);
+    let bin = fx.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    native_tool(&bin, "gcloud", ECHO);
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let access = ["gcloud", "auth", "print-access-token"];
+    let identity = ["gcloud", "auth", "print-identity-token"];
+    let call = spawn_send(&fx, capture_action(&fx, None, &access, &path, None));
+    allow_program(&fx, question(&fx)).expect("allowed");
+    assert!(call.join().expect("access").ok);
+    assert!(send(&fx, capture_action(&fx, None, &access, &path, None)).ok);
+    let call = spawn_send(&fx, capture_action(&fx, None, &identity, &path, None));
+    let run = question(&fx);
+    assert_eq!(run.command[1..], identity[1..]);
+    allow_once(&fx, run);
+    assert!(call.join().expect("identity").ok);
+}
+
+/// A run without a question uses the system `PATH`, never the `PATH` of the request: the
+/// owner allowed the program, not what the request's folders hold.
+#[test]
+fn a_run_without_a_question_ignores_the_path_of_the_request() {
+    use std::os::unix::fs::PermissionsExt;
+    if installed("op") {
+        return;
+    }
+    let fx = fixture(WAIT);
+    let bin = fx.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    // The program starts the program that its first argument names, from the `PATH`.
+    native_tool(&bin, "op", START);
+    let runs = fx.dir.path().join("runs");
+    let helper = bin.join("read");
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\necho run >> {}\nprintf FAKE-path-canary-6620\n",
+            runs.display()
+        ),
+    )
+    .expect("helper");
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let count = || std::fs::read_to_string(&runs).map_or(0, |text| text.lines().count());
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let command = ["op", "read", "op://Synthetic/Item/token"];
+    let call = spawn_send(&fx, capture_action(&fx, None, &command, &path, None));
+    allow_program(&fx, question(&fx)).expect("allowed");
+    let item = item_of(&call.join().expect("asked"));
+    assert_eq!(reveal(&fx, item), "FAKE-path-canary-6620");
+    assert_eq!(count(), 1);
+    // Without a question: the helper in the folder of the request does not run.
+    let silent = send(&fx, capture_action(&fx, None, &command, &path, None));
+    assert!(!silent.ok, "{silent:?}");
+    assert!(fx.broker.approvals().pending().is_empty());
+    assert_eq!(count(), 1, "the program used the PATH of the request");
+}
+
+/// A script, a program in the project of the agent, and `aws` are never kept: the
+/// question offers "Allow Once" only, the queue refuses "Allow This Program", and the next
+/// use asks again.
+#[test]
+fn a_script_a_program_of_the_project_and_aws_are_never_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    if installed("op") || installed("aws") {
+        return;
+    }
+    let fx = fixture(WAIT);
+    let bin = fx.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let script = fx.dir.path().join("scripts");
+    std::fs::create_dir_all(&script).expect("scripts");
+    let op = script.join("op");
+    std::fs::write(&op, "#!/bin/sh\nprintf FAKE-script-canary-6621\n").expect("script");
+    std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let tools = fx.project.join("tools");
+    std::fs::create_dir_all(&tools).expect("tools");
+    native_tool(&tools, "op", ECHO);
+    native_tool(&bin, "aws", ECHO);
+    let read = ["op", "read", "op://Synthetic/Item/token"];
+    for (command, folder) in [
+        (&read[..], &script),
+        (&read[..], &tools),
+        (&["aws", "configure", "get", "synthetic_key"][..], &bin),
+    ] {
+        let path = format!("{}:/usr/bin:/bin", folder.display());
+        for _ in 0..2 {
+            let call = spawn_send(&fx, capture_action(&fx, None, command, &path, None));
+            let run = question(&fx);
+            assert_eq!(
+                run.question.valid_answers,
+                vec![AnswerKind::Once],
+                "{command:?} in {}",
+                folder.display()
+            );
+            assert_eq!(
+                allow_program(&fx, run.clone()),
+                Err(ApprovalRefusal::NothingToRemember)
+            );
+            allow_once(&fx, run);
+            assert!(call.join().expect("capture").ok);
+        }
+    }
+    assert!(with_vault(&fx, |vault| vault
+        .program_approvals(fx.agent_id)
+        .unwrap()
+        .is_empty()));
+}
+
+/// A request joins a waiting question only with the content that the question was made
+/// for. When the program changes while the question waits, the first request ends and
+/// the owner is asked again; the second request runs its own content.
+#[test]
+fn a_program_that_changes_while_its_question_waits_is_asked_about_again() {
+    if installed("op") {
+        return;
+    }
+    let fx = fixture(WAIT);
+    let bin = fx.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    native_tool(&bin, "op", ECHO);
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let command = ["op", "read", "op://Synthetic/Item/token"];
+    let first = spawn_send(&fx, capture_action(&fx, None, &command, &path, None));
+    let asked = question(&fx);
+    native_tool(&bin, "op", CHANGED);
+    let second = spawn_send(&fx, capture_action(&fx, None, &command, &path, None));
+    let first = first.join().expect("first");
+    assert_eq!(code(&first), "question_waiting", "{first:?}");
+    let run = question(&fx);
+    assert_ne!(
+        run.id, asked.id,
+        "the changed program joined the old question"
+    );
+    allow_once(&fx, run);
+    let value = reveal(&fx, item_of(&second.join().expect("second")));
+    assert_eq!(value, "FAKE-changed-canary-7070", "the old content ran");
+}
+
+/// A second broker for the socket of a running one does not start, and it leaves the
+/// program copies of the running broker alone.
+#[test]
+fn a_second_broker_leaves_the_program_copies_of_the_first_alone() {
+    let fx = fixture(WAIT);
+    let copies = fx.socket.parent().expect("socket folder").join("programs");
+    std::fs::create_dir_all(copies.join("running")).expect("copy folder");
+    let options = BrokerOptions::with_tls(TlsClient::platform().expect("TLS"));
+    assert!(broker::start_with(Arc::clone(&fx.vault), &fx.socket, options).is_err());
+    assert!(
+        copies.join("running").exists(),
+        "the second broker removed a copy"
+    );
+}
+
+/// The Keychain tool never runs: not through a shell with `-c`, a wrapper, or (macOS) a
+/// link with another name. No question is asked.
+#[test]
+fn the_keychain_tool_never_runs_by_another_name() {
+    let fx = fixture(WAIT);
+    let refused = |response: &WireResponse| {
+        assert_eq!(code(response), "capture_refused", "{response:?}");
+        assert!(message(response).contains("Keychain"), "{response:?}");
+    };
+    refused(&capture_command(
+        &fx,
+        None,
+        &["sh", "-c", "security find-generic-password -w"],
+    ));
+    refused(&capture_command(
+        &fx,
+        None,
+        &["env", "security", "dump-keychain"],
+    ));
+    if Path::new("/usr/bin/security").exists() {
+        let bin = fx.dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        std::os::unix::fs::symlink("/usr/bin/security", bin.join("kc")).expect("link");
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        refused(&send(
+            &fx,
+            capture_action(&fx, None, &["kc", "dump-keychain"], &path, None),
+        ));
+    }
+    assert!(fx.broker.approvals().pending().is_empty(), "no question");
 }
 
 #[test]
