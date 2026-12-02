@@ -397,6 +397,11 @@ fn a_command_that_is_not_known_waits_for_the_owner_before_it_runs() {
         run.purpose,
         format!("Tool agent wants to capture the output of: {sh} -c '{script}' in project")
     );
+    assert!(
+        !run.risk.contains("not from the system"),
+        "a system shell: {}",
+        run.risk
+    );
     assert!(run.question.item_ids.is_empty());
     assert_eq!(run.question.valid_answers, vec![AnswerKind::Once]);
     assert_eq!(run.question.action, ActionKind::Read);
@@ -630,6 +635,138 @@ fn a_file_outside_the_project_waits_for_the_owner() {
     let response = call.join().expect("allowed");
     assert_eq!(reveal(&fx, item_of(&response)), canary);
     assert_nowhere(&fx, &[&response], canary);
+}
+
+/// A file is read at once only inside a git repository: with the working directory `/`,
+/// the home folder, or the folder of the file without git, it waits for the owner.
+#[test]
+fn a_file_outside_a_git_repository_waits_for_the_owner() {
+    let fx = fixture(WAIT);
+    let loose = fx.dir.path().join("loose");
+    std::fs::create_dir_all(&loose).expect("dir");
+    let file = loose.join("token.txt");
+    std::fs::write(&file, "FAKE-loose-canary-3301").expect("file");
+    let mut places = vec![PathBuf::from("/"), loose.clone()];
+    places.extend(std::env::var_os("HOME").map(PathBuf::from));
+    for cwd in places {
+        let mut action = file_action(&fx, &file, None);
+        if let Action::CaptureCredential { cwd: place, .. } = &mut action {
+            *place = Some(cwd.display().to_string());
+        }
+        let call = spawn_send(&fx, action);
+        let run = question(&fx);
+        assert!(
+            run.purpose.contains("wants to capture the file"),
+            "{}",
+            cwd.display()
+        );
+        assert!(fx.broker.approvals().deny(run.id));
+        assert_eq!(code(&call.join().expect("denied")), "approval_denied");
+    }
+    with_vault(&fx, |vault| {
+        assert!(vault.items_created_by(fx.agent_id, 0).unwrap().is_empty());
+    });
+}
+
+/// A file with another name (a hard link) waits for the owner, also in the project, and
+/// the question says that it has other names.
+#[test]
+fn a_file_with_other_names_waits_for_the_owner() {
+    let fx = fixture(WAIT);
+    let canary = "FAKE-linked-canary-3302";
+    let file = project_file(&fx, "linked.txt", canary);
+    std::fs::hard_link(&file, fx.dir.path().join("other-name.txt")).expect("hard link");
+    let call = spawn_send(&fx, file_action(&fx, &file, None));
+    let run = question(&fx);
+    assert!(
+        run.risk.contains("other names (hard links)"),
+        "{}",
+        run.risk
+    );
+    allow_once(&fx, run);
+    let response = call.join().expect("allowed");
+    assert_eq!(reveal(&fx, item_of(&response)), canary);
+    assert_nowhere(&fx, &[&response], canary);
+}
+
+/// An allowed program of the user: the question says that it is not from the system, and
+/// a program that changes before the run does not run.
+#[test]
+fn an_allowed_program_that_changes_before_the_run_does_not_run() {
+    let fx = fixture(WAIT);
+    let bin = fx.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let tool = bin.join("synthetic-tool");
+    let marker = fx.dir.path().join("ran");
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\ntouch {}\nprintf FAKE-tool-canary-3303\n",
+            marker.display()
+        ),
+    )
+    .expect("tool");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let call = spawn_send(
+        &fx,
+        capture_action(&fx, None, &["synthetic-tool"], &path, None),
+    );
+    let run = question(&fx);
+    assert!(run.risk.contains("not from the system"), "{}", run.risk);
+    let mut text = std::fs::read_to_string(&tool).expect("read");
+    text.push_str("# changed\n");
+    std::fs::write(&tool, text).expect("change");
+    allow_once(&fx, run);
+    let response = call.join().expect("refused");
+    assert_eq!(code(&response), "capture_refused");
+    assert!(
+        message(&response).contains("The program changed"),
+        "{response:?}"
+    );
+    assert!(!marker.exists(), "the changed program ran");
+    // The same program, unchanged after the question, runs after the answer.
+    let call = spawn_send(
+        &fx,
+        capture_action(&fx, None, &["synthetic-tool"], &path, None),
+    );
+    allow_once(&fx, question(&fx));
+    let response = call.join().expect("allowed");
+    assert_eq!(reveal(&fx, item_of(&response)), "FAKE-tool-canary-3303");
+    assert!(marker.exists());
+}
+
+/// The Keychain tool never runs: not through a shell with `-c`, a wrapper, or (macOS) a
+/// link with another name. No question is asked.
+#[test]
+fn the_keychain_tool_never_runs_by_another_name() {
+    let fx = fixture(WAIT);
+    let refused = |response: &WireResponse| {
+        assert_eq!(code(response), "capture_refused", "{response:?}");
+        assert!(message(response).contains("Keychain"), "{response:?}");
+    };
+    refused(&capture_command(
+        &fx,
+        None,
+        &["sh", "-c", "security find-generic-password -w"],
+    ));
+    refused(&capture_command(
+        &fx,
+        None,
+        &["env", "security", "dump-keychain"],
+    ));
+    if Path::new("/usr/bin/security").exists() {
+        let bin = fx.dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        std::os::unix::fs::symlink("/usr/bin/security", bin.join("kc")).expect("link");
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        refused(&send(
+            &fx,
+            capture_action(&fx, None, &["kc", "dump-keychain"], &path, None),
+        ));
+    }
+    assert!(fx.broker.approvals().pending().is_empty(), "no question");
 }
 
 #[test]
