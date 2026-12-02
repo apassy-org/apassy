@@ -182,6 +182,14 @@ export function loadBackground({ permissions = [], passkeys = false, stored } = 
   const storage = new Map();
   const log = [];
   const storageFaults = { read: false, write: false };
+  // The next N calls of getRegisteredContentScripts (scripts) or of
+  // permissions.contains (permissions) reject, as a transient browser error.
+  const apiFaults = { scripts: 0, permissions: 0 };
+  const fault = (name) => {
+    if (apiFaults[name] <= 0) return;
+    apiFaults[name] -= 1;
+    throw new Error(`${name} read failed`);
+  };
   if (passkeys) {
     for (const origin of PASSKEY_ORIGINS) granted.add(origin);
     for (const script of PASSKEY_SCRIPT_RECORDS) {
@@ -229,7 +237,10 @@ export function loadBackground({ permissions = [], passkeys = false, stored } = 
   const chrome = {
     runtime,
     permissions: {
-      contains: async ({ origins }) => origins.every((o) => granted.has(o)),
+      contains: async ({ origins }) => {
+        fault("permissions");
+        return origins.every((o) => granted.has(o));
+      },
       onAdded: event(),
       onRemoved: event(),
     },
@@ -269,8 +280,10 @@ export function loadBackground({ permissions = [], passkeys = false, stored } = 
         for (const id of ids) registered.delete(id);
         log.push({ op: "unregister", ids: [...ids] });
       },
-      getRegisteredContentScripts: async ({ ids } = {}) =>
-        [...registered.values()].filter((s) => !ids || ids.includes(s.id)).map((s) => structuredClone(s)),
+      getRegisteredContentScripts: async ({ ids } = {}) => {
+        fault("scripts");
+        return [...registered.values()].filter((s) => !ids || ids.includes(s.id)).map((s) => structuredClone(s));
+      },
       executeScript: async (details) => {
         // The liveness check of a document: like the browser, it fails for a
         // document that is gone, and runs in the frame of that document.
@@ -326,6 +339,8 @@ export function loadBackground({ permissions = [], passkeys = false, stored } = 
     storage,
     // Set read or write to true and chrome.storage.local rejects that call.
     storageFaults,
+    // Set a count and that many reads of the scripts or of the permissions reject.
+    apiFaults,
     log,
     tabs,
     documents,

@@ -43,9 +43,19 @@ tracer and with a stable start time, and `/usr/bin/apassy` (trusted like the hos
 binary, the running file) when the kernel shows the executable; plus a socket of this
 user in a real `0700` directory of this user. The packaged app is not dumpable, so the
 kernel hides its executable; that case passes on the other properties. This is the
-explicit same-user limit of this ADR: a malicious non-dumpable process of the same
-user that names itself `apassy` and listens on the socket is not excluded. The app is
-checked again after its answer.
+explicit same-user limit of this ADR: any process of the same user can pass the check,
+not only a non-dumpable one named `apassy`, because its name, its dumpable state and
+the file it runs are under that user's control. The check keeps out other users, root,
+traced processes and processes that exit or change during it. The app is checked again
+after its answer. The check of the host by the app has the same limit. macOS has the
+same property for a process of the same user outside the agent sandbox: it can start
+the genuine signed app and pass the signed checks (browser-v1, sections 1 and 9.4).
+
+A release reads no environment for the browser socket: the path is in the fixed data
+folder of the home that the user database names, not under `XDG_DATA_HOME`. An app of
+an older release that still listens under `XDG_DATA_HOME` is never connected to; the
+host answers "Restart Apassy to finish its update." when a socket of this user is
+there. A user without an entry in the user database gets a message that says so.
 
 When the kernel hides the host's executable (a non-dumpable peer), the app still
 verifies, on the kernel's data only: the peer's user (`SO_PEERCRED` and all four user

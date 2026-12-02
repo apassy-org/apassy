@@ -794,6 +794,60 @@ test("switch migration: no stored switch and no registered scripts stores off an
   assert.equal((await bg.handle({ type: "passkeys_state" })).on, false);
 });
 
+test("not_running: the popup shows the cause that the host names", async () => {
+  for (const message of ["Restart Apassy to finish its update.", "Open Apassy to fill logins."]) {
+    const bg = setup();
+    bg.setHost((wire, record) => {
+      record.port.postMessage({ ok: false, code: "not_running", message, data: { type: "none" } });
+    });
+    const reply = await bg.handle({ type: "state" });
+    assert.equal(reply.state, "not_running");
+    assert.equal(reply.message, message);
+  }
+  // Without a message, the text of the extension.
+  const bg = setup();
+  bg.setHost((wire, record) => {
+    record.port.postMessage({ ok: false, code: "not_running", data: { type: "none" } });
+  });
+  assert.equal((await bg.handle({ type: "state" })).message, "Open Apassy to fill logins.");
+});
+
+// The first read after an update migrates; the browser can fail a read then.
+async function migrate(bg) {
+  const read = bg.internals.readPasskeySwitch();
+  await flush();
+  await bg.clock.advance(5_000);
+  return read;
+}
+
+for (const api of ["scripts", "permissions"]) {
+  test(`switch migration: a transient ${api} read error does not turn passkeys off`, async () => {
+    const bg = setup();
+    bg.storage.delete("passkeySwitch");
+    bg.apiFaults[api] = 2;
+    const state = await migrate(bg);
+    assert.equal(bg.apiFaults[api], 0, "both failures were seen");
+    assert.equal(state.on, true);
+    assert.deepEqual(bg.storage.get("passkeySwitch"), { on: true, generation: 1 });
+  });
+
+  test(`switch migration: a ${api} read that keeps failing stores nothing and refuses`, async () => {
+    const bg = setup();
+    bg.storage.delete("passkeySwitch");
+    bg.apiFaults[api] = 1_000;
+    const state = await migrate(bg);
+    assert.equal(state.on, false);
+    assert.equal(bg.storage.has("passkeySwitch"), false, "no off was stored from an error");
+    assert.equal(bg.log.filter((e) => e.op === "storage.set").length, 0);
+    // The browser answers again: the next read migrates to on.
+    bg.apiFaults[api] = 0;
+    const next = await migrate(bg);
+    assert.equal(next.on, true);
+    assert.equal(next.generation, 1);
+    assert.deepEqual(bg.storage.get("passkeySwitch"), { on: true, generation: 1 });
+  });
+}
+
 test("a stored switch that is not valid refuses and is never migrated over", async () => {
   for (const bad of [{ on: "yes", generation: 1 }, { on: true, generation: -3 }, { on: true }, "on", 1]) {
     const bg = setup();

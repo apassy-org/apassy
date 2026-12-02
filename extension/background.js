@@ -335,6 +335,14 @@ function messageOf(answer) {
     MESSAGES[answer && answer.code] || MESSAGES.host_failed;
 }
 
+// The text of a failed answer in the popup. For not_running the host names the
+// cause it saw (an app that needs a restart after an update, a user that the
+// system does not know); other codes keep the text of this extension.
+function stateMessage(code, answer) {
+  if (code === "not_running" && typeof answer?.message === "string" && answer.message) return answer.message;
+  return MESSAGES[code] || messageOf(answer);
+}
+
 function originOf(url) {
   try {
     return new URL(url).origin;
@@ -381,7 +389,7 @@ async function state() {
   const status = await ask({ cmd: "status" });
   if (!status || !status.ok) {
     const code = (status && status.code) || "host_failed";
-    return reply({ state: code, message: MESSAGES[code] || messageOf(status) });
+    return reply({ state: code, message: stateMessage(code, status) });
   }
   const vault = status.data && status.data.vault;
   if (vault === "locked") {
@@ -401,7 +409,7 @@ async function state() {
   const answer = await ask({ cmd: "logins", url });
   if (!answer || !answer.ok || !answer.data || answer.data.type !== "logins") {
     const code = (answer && answer.code) || "host_failed";
-    return reply({ state: code, message: MESSAGES[code] || messageOf(answer) });
+    return reply({ state: code, message: stateMessage(code, answer) });
   }
   const logins = (answer.data.logins || []).map((login) => ({
     item: login.item,
@@ -1036,9 +1044,34 @@ async function readPasskeySwitch() {
   }
   if (validPasskeySwitch(stored)) return stored;
   if (stored !== undefined) return { on: false, generation: -1 };
-  const on = (await registeredPasskeyScripts()).length === PASSKEY_SCRIPTS.length &&
-    (await grantedPasskeyOrigins()).length > 0;
+  const on = await migratedPasskeySwitch();
+  // A read that kept failing stores nothing: this request is refused, and the
+  // next read tries the migration again.
+  if (on === null) return { on: false, generation: -1 };
   return writePasskeySwitch(on, true);
+}
+
+// The switch of an install from before it: on when both scripts are registered
+// and an origin is granted. Only answers of the browser count: a failed read is
+// tried again a few times, and null when it still fails, never "off".
+const PASSKEY_MIGRATION_TRIES = 3;
+const PASSKEY_MIGRATION_RETRY_MS = 200;
+
+async function migratedPasskeySwitch() {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const scripts = await chrome.scripting.getRegisteredContentScripts({ ids: PASSKEY_SCRIPTS.map((script) => script.id) });
+      if (!Array.isArray(scripts)) throw new Error("no list of scripts");
+      let granted = false;
+      for (const origin of PASSKEY_ORIGINS) {
+        if (await chrome.permissions.contains({ origins: [origin] })) granted = true;
+      }
+      return scripts.length === PASSKEY_SCRIPTS.length && granted;
+    } catch (_) {
+      if (attempt >= PASSKEY_MIGRATION_TRIES) return null;
+      await new Promise((resolve) => setTimeout(resolve, PASSKEY_MIGRATION_RETRY_MS * attempt));
+    }
+  }
 }
 
 // A new generation of the switch. `ifMissing`: only when no switch is stored yet

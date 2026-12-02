@@ -490,9 +490,14 @@ impl DesktopApp {
                 )));
             }
             Err(err) => {
-                self.browser.problem = Some(format!(
-                    "The browser socket did not start at {}: {err}",
-                    socket.display()
+                self.browser.problem = Some(wire::socket_problem(socket).map_or_else(
+                    || {
+                        format!(
+                            "The browser socket did not start at {}: {err}",
+                            socket.display()
+                        )
+                    },
+                    str::to_owned,
                 ));
             }
         }
@@ -1540,6 +1545,15 @@ impl DesktopApp {
     #[cfg(test)]
     pub(crate) fn browser_pending_is_empty(&self) -> bool {
         self.browser.pending.is_none() && self.browser.saved.is_none()
+    }
+
+    /// A new inbox of the browser socket. Tests send requests into it as if the socket
+    /// thread had read them, with or without its peer check.
+    #[cfg(test)]
+    pub(crate) fn browser_test_inbox(&mut self) -> Sender<WireEnvelope<BrowserWire>> {
+        let (inbox, requests) = std::sync::mpsc::channel();
+        self.browser.inbox = Some(requests);
+        inbox
     }
 
     /// Answer the browser request of a finished owner check. `before` is the status

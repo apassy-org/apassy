@@ -569,15 +569,8 @@ fn exchange(
     if watch.is_some_and(|watch| watch.closed().is_some()) {
         return Err(cancelled());
     }
-    let mut stream = UnixStream::connect(socket).map_err(|err| match err.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-            WireError::new("not_running", "Open Apassy to fill logins.")
-        }
-        _ => WireError::new(
-            "not_running",
-            format!("Apassy cannot be reached: {err}. Open Apassy to fill logins."),
-        ),
-    })?;
+    let mut stream =
+        UnixStream::connect(socket).map_err(|err| super::wire::unreachable(socket, &err))?;
     // From here the input thread can shut the connection down. Then the read below
     // ends at once, and the app sees the hang-up.
     let _attached = Attached(watch);

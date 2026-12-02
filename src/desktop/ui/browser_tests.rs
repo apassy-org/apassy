@@ -12,7 +12,7 @@ use crate::browser::site::Page;
 use crate::browser::wire::{Command, Data, EXTENSION_ORIGIN, Response, VaultState};
 use crate::contracts::CredentialKind;
 use crate::desktop::DesktopApp;
-use crate::desktop::browser::BROWSER_ORIGIN_NOTE;
+use crate::desktop::browser::{BROWSER_ORIGIN_NOTE, BrowserWire};
 use crate::desktop::model::{DetailDraft, ItemDraft};
 use crate::desktop::owner_check::OwnerRequest;
 use crate::desktop::owner_socket::Envelope;
@@ -642,6 +642,100 @@ fn a_direct_socket_client_gets_no_login_list_fill_or_write() {
     let status = status.join().unwrap();
     assert_eq!(status["ok"], true, "{status}");
     app.browser.stop();
+}
+
+/// A user without a home in the user database gets the path where no socket can be.
+/// Settings then names that cause, not a path and an error number.
+#[test]
+fn a_user_without_a_home_sees_why_the_browser_socket_did_not_start() {
+    use crate::browser::wire::{NO_HOME_MESSAGE, NO_SOCKET};
+    let mut app = DesktopApp::new();
+    app.start_browser(std::path::Path::new(NO_SOCKET), &egui::Context::default());
+    assert_eq!(app.browser.problem.as_deref(), Some(NO_HOME_MESSAGE));
+    assert!(app.browser.socket_path().is_none());
+}
+
+/// One request line in the inbox of the window, as the socket thread passes it on, with
+/// or without the mark of its peer check.
+fn inbox_request(
+    inbox: &mpsc::Sender<crate::desktop::owner_socket::WireEnvelope<BrowserWire>>,
+    line: &str,
+    peer_checked: bool,
+) -> Receiver<Response> {
+    use crate::desktop::owner_socket::LineWire;
+    let Ok(request) = BrowserWire::parse(line.as_bytes()) else {
+        panic!("not a request: {line}");
+    };
+    request
+        .peer_checked
+        .store(peer_checked, std::sync::atomic::Ordering::SeqCst);
+    let (reply, answer) = mpsc::channel();
+    inbox.send(Envelope { request, reply }).unwrap();
+    answer
+}
+
+/// The window checks the mark of the peer check again (defense in depth): a request of
+/// `needs_peer` without it is refused before any vault access, and opens no dialog. The
+/// same request with the mark goes on. `status` and `show` need no mark.
+#[test]
+fn the_window_refuses_a_request_without_a_checked_peer() {
+    let dir = TempDir::new().unwrap();
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    let ctx = egui::Context::default();
+    let github = add_login(&mut app, "GitHub", "rafal", &["github.com"]);
+    let inbox = app.browser_test_inbox();
+    let url = "https://github.com/login";
+    let logins_line = format!(r#"{{"v":1,"cmd":"logins","url":"{url}"}}"#);
+    let fill_line = format!(r#"{{"v":1,"cmd":"fill","url":"{url}","item":{github}}}"#);
+    let unchecked = [
+        logins_line.clone(),
+        format!(r#"{{"v":1,"cmd":"suggestions","url":"{url}","username":"ra"}}"#),
+        fill_line.clone(),
+        format!(
+            r#"{{"v":1,"cmd":"save","url":"{url}","title":"Raw","username":"raw","password":"{OTHER_PASSWORD}"}}"#
+        ),
+        format!(r#"{{"v":1,"cmd":"create","url":"{url}","title":"Raw","username":"raw"}}"#),
+        format!(
+            r#"{{"v":1,"cmd":"update","url":"{url}","item":{github},"username":"rafal","password":"{OTHER_PASSWORD}"}}"#
+        ),
+        r#"{"v":1,"cmd":"bypass_status"}"#.to_owned(),
+    ];
+    for line in &unchecked {
+        let answer = inbox_request(&inbox, line, false);
+        app.poll_browser(&ctx);
+        let answer = now(&answer);
+        assert!(!answer.ok, "{line}");
+        assert_eq!(answer.code, "unsupported", "{line}");
+        let text = json(&answer);
+        assert!(
+            !text.contains(PASSWORD) && !text.contains("GitHub"),
+            "{text}"
+        );
+    }
+    assert!(app.owner.check.is_none(), "no dialog opened");
+    assert!(app.browser.last_seen.is_none(), "no request was handled");
+    assert!(app.browser_pending_is_empty());
+
+    // `status` and `show` carry no vault data and need no mark.
+    for line in [r#"{"v":1,"cmd":"status"}"#, r#"{"v":1,"cmd":"show"}"#] {
+        let answer = inbox_request(&inbox, line, false);
+        app.poll_browser(&ctx);
+        assert!(now(&answer).ok, "{line}");
+    }
+
+    // With the mark the same requests go on: the list, then a fill that waits for its
+    // owner check.
+    let answer = inbox_request(&inbox, &logins_line, true);
+    app.poll_browser(&ctx);
+    let Data::Logins { logins: rows, .. } = now(&answer).data else {
+        panic!("no logins");
+    };
+    assert_eq!(rows.len(), 1, "the save and the create added nothing");
+    assert_eq!(rows[0].item, github);
+    let answer = inbox_request(&inbox, &fill_line, true);
+    app.poll_browser(&ctx);
+    assert!(answer.try_recv().is_err(), "the fill waits for the owner");
+    assert!(app.owner.check.is_some(), "the fill opened its owner check");
 }
 
 /// Another program can drive a verified unsafe browser instance (remote debugging), and

@@ -66,8 +66,65 @@ pub fn default_socket_path() -> PathBuf {
 }
 
 /// A path where no socket can be: `/dev/null` is not a folder.
-#[cfg_attr(any(debug_assertions, test), allow(dead_code))]
-const NO_SOCKET: &str = "/dev/null/apassy/browser.sock";
+pub const NO_SOCKET: &str = "/dev/null/apassy/browser.sock";
+
+/// The answer when this user has no home folder in the user database
+/// ([`real_home`] failed), so the socket path is [`NO_SOCKET`].
+pub const NO_HOME_MESSAGE: &str = "Apassy cannot find your user in the user database of this computer, so the browser cannot reach it.";
+
+/// The answer when the app of the version before an update still listens at its old
+/// socket (Linux: under `$XDG_DATA_HOME`), and nothing listens at the fixed path.
+pub const RESTART_MESSAGE: &str = "Restart Apassy to finish its update.";
+
+/// The problem of `socket` that the app shows when it cannot start it, or `None` for
+/// an ordinary path.
+pub fn socket_problem(socket: &std::path::Path) -> Option<&'static str> {
+    (socket == std::path::Path::new(NO_SOCKET)).then_some(NO_HOME_MESSAGE)
+}
+
+/// The answer of the host when it cannot connect to `socket`. Every case is
+/// `not_running`; the message names the cause the host can see.
+///
+/// The host never connects to another path. On Linux it only looks whether a socket of
+/// this user is at the path of the version before (`$XDG_DATA_HOME/apassy/browser.sock`),
+/// to say that the app needs a restart. The environment can change only this text.
+pub fn unreachable(socket: &std::path::Path, err: &std::io::Error) -> WireError {
+    if let Some(problem) = socket_problem(socket) {
+        return WireError::new("not_running", problem);
+    }
+    match err.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+            #[cfg(target_os = "linux")]
+            if old_socket_waits(socket, std::env::var_os("XDG_DATA_HOME").as_deref()) {
+                return WireError::new("not_running", RESTART_MESSAGE);
+            }
+            WireError::new("not_running", "Open Apassy to fill logins.")
+        }
+        _ => WireError::new(
+            "not_running",
+            format!("Apassy cannot be reached: {err}. Open Apassy to fill logins."),
+        ),
+    }
+}
+
+/// True when `data_home` (the value of `XDG_DATA_HOME`) is absolute, its
+/// `apassy/browser.sock` is not `socket`, and it is a socket of this user (not a link).
+/// Older Linux releases listened there. It is never connected to.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn old_socket_waits(socket: &std::path::Path, data_home: Option<&std::ffi::OsStr>) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Some(base) = data_home
+        .map(std::path::Path::new)
+        .filter(|base| base.is_absolute())
+    else {
+        return false;
+    };
+    let old = base.join("apassy").join("browser.sock");
+    old != socket
+        && std::fs::symlink_metadata(&old).is_ok_and(|file| {
+            file.file_type().is_socket() && file.uid() == rustix::process::geteuid().as_raw()
+        })
+}
 
 /// Debug and test builds: the socket that [`SOCKET_ENV`] names, when it is set.
 #[cfg(any(debug_assertions, test))]
@@ -1566,6 +1623,102 @@ mod socket_path_tests {
         // set, so only the shape is checked here.
         let path = default_socket_path();
         assert!(path.ends_with("browser.sock") || socket_override().is_some());
+    }
+
+    /// A user without a home in the user database gets the path where no socket can be.
+    /// The host and the app then say why, not that Apassy is not running.
+    #[test]
+    fn a_user_without_a_home_gets_a_clear_message() {
+        let none = std::path::Path::new(NO_SOCKET);
+        let err = std::os::unix::net::UnixStream::connect(none).unwrap_err();
+        let error = unreachable(none, &err);
+        assert_eq!(error.code, "not_running");
+        assert_eq!(error.message, NO_HOME_MESSAGE);
+        assert_eq!(socket_problem(none), Some(NO_HOME_MESSAGE));
+        let fixed = std::path::Path::new("/home/owner/.local/share/apassy/browser.sock");
+        assert_eq!(socket_problem(fixed), None);
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let error = unreachable(fixed, &missing);
+        assert_eq!(error.code, "not_running");
+        assert_ne!(error.message, NO_HOME_MESSAGE);
+    }
+
+    /// Only a socket of this user, at the path of the version before and not at the
+    /// fixed path, counts as an old app that waits. A link, a file, no socket, a
+    /// relative or missing data home do not.
+    #[test]
+    fn only_an_old_socket_of_this_user_asks_for_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixed = dir.path().join("f").join("browser.sock");
+        let base = dir.path().join("d");
+        std::fs::create_dir_all(base.join("apassy")).unwrap();
+        let old = base.join("apassy").join("browser.sock");
+        let home = Some(base.as_os_str());
+        assert!(!old_socket_waits(&fixed, home), "no socket");
+        std::fs::write(&old, b"").unwrap();
+        assert!(!old_socket_waits(&fixed, home), "a plain file");
+        std::fs::remove_file(&old).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&old).unwrap();
+        assert!(old_socket_waits(&fixed, home));
+        assert!(!old_socket_waits(&old, home), "the fixed path itself");
+        assert!(!old_socket_waits(&fixed, None));
+        assert!(!old_socket_waits(&fixed, Some(std::ffi::OsStr::new("d"))));
+        let linked = dir.path().join("l");
+        std::fs::create_dir_all(linked.join("apassy")).unwrap();
+        std::os::unix::fs::symlink(&old, linked.join("apassy").join("browser.sock")).unwrap();
+        assert!(
+            !old_socket_waits(&fixed, Some(linked.as_os_str())),
+            "a link"
+        );
+    }
+
+    /// The host with `XDG_DATA_HOME` at an old socket and nothing at the fixed path asks
+    /// for a restart on Linux. Other systems never had that path. A child program gets
+    /// the environment, because this crate sets no variable in its own process.
+    #[test]
+    fn an_old_socket_under_the_data_home_asks_for_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("d");
+        std::fs::create_dir_all(base.join("apassy")).unwrap();
+        let _listener =
+            std::os::unix::net::UnixListener::bind(base.join("apassy").join("browser.sock"))
+                .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "browser::wire::socket_path_tests::restart_message_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(
+                "APASSY_RESTART_CHILD",
+                dir.path().join("f").join("browser.sock"),
+            )
+            .env("XDG_DATA_HOME", &base)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        let message = text
+            .lines()
+            .find_map(|line| line.split_once("message=").map(|(_, message)| message))
+            .unwrap_or_else(|| panic!("no message in {text}"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(message, RESTART_MESSAGE);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(message, "Open Apassy to fill logins.");
+    }
+
+    #[test]
+    fn restart_message_child() {
+        let Some(fixed) = std::env::var_os("APASSY_RESTART_CHILD") else {
+            return;
+        };
+        let err = std::os::unix::net::UnixStream::connect(&fixed).unwrap_err();
+        println!(
+            "message={}",
+            unreachable(std::path::Path::new(&fixed), &err).message
+        );
     }
 }
 
