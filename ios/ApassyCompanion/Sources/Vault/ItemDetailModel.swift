@@ -185,17 +185,20 @@ final class ItemDetailModel {
 
     private var stamp: Stamp { Stamp(epoch: vault.revealEpoch, drops: drops) }
 
-    /// Copy the current code, after its own owner check (a copy is its own action).
+    /// Copy the current code, after its own owner check (a copy is its own action). A lock, the
+    /// background, another vault, or a drop of revealed values during the check or the read
+    /// leaves the pasteboard alone.
     func copyCode(_ field: FieldView) async {
-        guard !working.contains(field.name) else { return }
+        guard !working.contains(field.name), let session = vault.currentSession else { return }
         working.insert(field.name)
         defer { working.remove(field.name) }
-        guard await vault.gate.confirm(reason: "Copy the one-time password of “\(title)”") else { return }
+        guard await vault.gate.confirm(reason: "Copy the one-time password of “\(title)”"), vault.holdsSecret(session)
+        else { return }
         do {
             let code = try await vault.service.totp(id: id, field: field.name)
-            vault.copyGenerated(code.code)
+            vault.copySecret(code.code, in: session)
         } catch {
-            vault.report(error)
+            if vault.holdsSecret(session) { vault.report(error) }
         }
     }
 

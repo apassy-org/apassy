@@ -671,6 +671,7 @@ mod tests {
             bouncer: None,
             model_gate: None,
             prompts: Arc::new(super::super::prompts::PromptStore::new(vec![])),
+            program_dir: std::path::PathBuf::new(),
         };
         let operations = Operations::new().unwrap();
         let request = WireRequest {
@@ -680,6 +681,12 @@ mod tests {
             action: Action::AskOwnerForCredential {
                 name: "Synthetic legacy wait".into(),
                 purpose: "Test legacy limits".into(),
+                fields: Some(vec![crate::agent::wire::RequestFieldSpec {
+                    name: "Token".into(),
+                    env_name: None,
+                    secret: true,
+                    kind: None,
+                }]),
                 where_to_get: None,
                 cwd: Some(dir.path().display().to_string()),
                 folder: None,
@@ -756,6 +763,7 @@ mod tests {
             bouncer: None,
             model_gate: None,
             prompts: Arc::new(super::super::prompts::PromptStore::new(vec![])),
+            program_dir: std::path::PathBuf::new(),
         };
         let operations = Operations::new().unwrap();
         let request = WireRequest {
@@ -935,6 +943,7 @@ mod tests {
             bouncer: None,
             model_gate: None,
             prompts: Arc::new(super::super::prompts::PromptStore::new(vec![])),
+            program_dir: std::path::PathBuf::new(),
         };
         let operations = Operations::new().unwrap();
         let request = WireRequest {

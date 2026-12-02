@@ -271,7 +271,11 @@ root-owned executable paths. Unknown browser builds, writable executables,
 mismatched users and stale process identities are refused. The app checks the
 browser host again after you answered and before the answer goes out: if the host or
 its browser ended or was replaced while the card was open, the browser gets the
-refusal, not the answer. Origin, RP ID,
+refusal, not the answer. Before the host sends any request, it checks the app on the
+socket: your user and group, never root, an untraced `apassy` process, and
+`/usr/bin/apassy` when the kernel shows it; the packaged app hides its executable, so a
+hostile non-dumpable process of your user named `apassy` is not excluded (ADR 0045).
+Origin, RP ID,
 challenge, pending approval and user verification remain part of the shared
 passkey flow. These checks are defense in depth; root and a compromised process
 of the same user remain outside the software vault's protection. Linux does not

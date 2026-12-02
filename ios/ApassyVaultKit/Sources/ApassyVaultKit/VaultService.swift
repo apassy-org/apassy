@@ -85,6 +85,11 @@ public struct VaultError: Error, Sendable, Equatable, LocalizedError {
         case historyStorageUnavailable = "history_storage_unavailable"
         case historyKeyMissing = "history_key_missing"
         case historyFull = "history_full"
+        // Credential requests of agents (ADR 0049).
+        /// The request cannot be answered on this iPhone: answer it on the asking Mac.
+        case credentialUnavailable = "credential_unavailable"
+        /// A value is too long for the relay: paste it on the asking Mac.
+        case credentialTooLong = "credential_too_long"
         // The Apple Watch (section 5.13, ADR 0039).
         /// The watch holds a vault already: forget it first.
         case alreadyConnected = "already_connected"
@@ -199,6 +204,22 @@ public protocol VaultService: Sendable {
     func accessRequestPrepare(_ request: RelayAccessRequest, choice: AccessChoice) async throws -> PreparedAccessAnswer
     func accessRequestAnswer(_ request: RelayAccessRequest, choice: AccessChoice, prepared: PreparedAccessAnswer, signature: Data?) async throws -> SentAccessAnswer
     func accessRequestCancelPrepared() async
+    /// The credential requests of agents on the Macs of each vault (ADR 0049), verified by the
+    /// core. The app only.
+    func credentialRequestsList() async throws -> CredentialRequestsSnapshot
+    /// The exact bytes of the answer: `values` holds one value for each field of a save, none for
+    /// a dismissal. The core keeps the values until the answer is sent or cancelled.
+    func credentialRequestPrepare(
+        _ request: RelayCredentialRequest, choice: CredentialChoice, values: [CredentialValue]
+    ) async throws -> CredentialPrepared
+    /// Send the prepared answer: a save with the Face ID signature of the answer key, a dismissal
+    /// without one (the core signs it with the relay key).
+    func credentialRequestAnswer(
+        _ request: RelayCredentialRequest, choice: CredentialChoice, prepared: CredentialPrepared,
+        signature: Data?
+    ) async throws -> SentCredentialAnswer
+    /// Drop every prepared credential answer with its values.
+    func credentialRequestCancelPrepared() async
     /// Make the questions context of `vaultID` without selecting it (a vault that is not open
     /// after `resume`, or after the app started): the core opens the vault, reads what its
     /// questions need, and closes it again. Returns the status of its questions team
@@ -315,6 +336,19 @@ public extension VaultService {
     func accessRequestPrepare(_ request: RelayAccessRequest, choice: AccessChoice) async throws -> PreparedAccessAnswer { throw VaultError(.notAllowed, "Review access on the Mac.") }
     func accessRequestAnswer(_ request: RelayAccessRequest, choice: AccessChoice, prepared: PreparedAccessAnswer, signature: Data?) async throws -> SentAccessAnswer { throw VaultError(.notAllowed, "Review access on the Mac.") }
     func accessRequestCancelPrepared() async {}
+    func credentialRequestsList() async throws -> CredentialRequestsSnapshot { .empty }
+    func credentialRequestPrepare(
+        _ request: RelayCredentialRequest, choice: CredentialChoice, values: [CredentialValue]
+    ) async throws -> CredentialPrepared {
+        throw VaultError(.unsupported, "Answer this request on the Mac.")
+    }
+    func credentialRequestAnswer(
+        _ request: RelayCredentialRequest, choice: CredentialChoice, prepared: CredentialPrepared,
+        signature: Data?
+    ) async throws -> SentCredentialAnswer {
+        throw VaultError(.unsupported, "Answer this request on the Mac.")
+    }
+    func credentialRequestCancelPrepared() async {}
     func requestHistory() async throws -> RequestHistorySnapshot {
         throw VaultError(.notAllowed, "Update Apassy to view saved request history.")
     }

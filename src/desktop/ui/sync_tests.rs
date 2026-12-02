@@ -5152,3 +5152,897 @@ fn the_move_copy_button_names_the_vault() {
         "Move the copy of Personal to Apassy Connect"
     );
 }
+
+/// A notifications-only team on the fake relay with an iPhone and its watch: each is a
+/// trusted device of the vault with its own device on the relay. Returns the app, the
+/// membership, and the UUID and relay number of each device.
+fn questions_with_phone_and_watch(
+    folders: &Folders,
+    relay: &fake_relay::FakeRelay,
+) -> (
+    DesktopApp,
+    crate::vault::RelayMembership,
+    Vec<(String, u64)>,
+) {
+    use crate::broker::approvals::OwnerCheck;
+    use crate::vault::TrustedDeviceKind;
+    let mut a = folders.mac("mac-a");
+    create(&mut a, "Personal", PASS, Some(&folders.icloud));
+    let id = current_id(&a);
+    let entry = a.vault_list.registry.get(&id).cloned().expect("entry");
+    a.questions_ask_new_team(
+        &entry,
+        &relay.url,
+        Zeroizing::new(relay.team_code()),
+        "Synthetic MacBook",
+        None,
+    )
+    .expect("fields");
+    a.confirm_owner_now(OwnerCheck::passphrase(PASS))
+        .expect("owner check");
+    a.questions_settle_for_test();
+    let membership = questions_of(&a).expect("on");
+    let mut devices = Vec::new();
+    for (uuid, name, kind) in [
+        (
+            "phone-revoke-1",
+            "Synthetic iPhone",
+            TrustedDeviceKind::Iphone,
+        ),
+        (
+            "watch-revoke-1",
+            "Synthetic Watch",
+            TrustedDeviceKind::Watch,
+        ),
+    ] {
+        let key = crate::sync::DeviceKey::generate().expect("key");
+        let relay_id = relay.add_store_device(&membership.team_id, name, key.public_key());
+        a.owner_ui
+            .session
+            .with_vault(|vault| {
+                vault
+                    .register_trusted_device(uuid, name, kind, key.public_key(), None)
+                    .expect("row");
+                vault
+                    .set_trusted_device_relay_id(uuid, &membership.team_id, relay_id)
+                    .expect("number");
+            })
+            .expect("open");
+        devices.push((uuid.to_owned(), relay_id));
+    }
+    (a, membership, devices)
+}
+
+/// Remove Device… of Settings > Devices for `devices`, through its owner check.
+fn revoke_hosted(a: &mut DesktopApp, team_id: &str, devices: &[(String, u64)]) {
+    use crate::broker::approvals::OwnerCheck;
+    use crate::desktop::owner_check::OwnerRequest;
+    let request = super::devices::RevokeRequest {
+        team_id: team_id.to_owned(),
+        devices: devices
+            .iter()
+            .map(|(uuid, id)| (*id, uuid.clone()))
+            .collect(),
+        device_name: "Synthetic iPhone".to_owned(),
+        node: false,
+        linux_vault: None,
+    };
+    a.ask_owner(OwnerRequest::RevokeNodeDevice(request), None);
+    a.confirm_owner_now(OwnerCheck::passphrase(PASS))
+        .expect("owner check");
+}
+
+fn live_on_relay(relay: &fake_relay::FakeRelay, team_id: &str, id: u64) -> bool {
+    relay
+        .team_devices(team_id)
+        .iter()
+        .any(|(live, _)| *live == id)
+}
+
+/// The UUID and relay number of a row of Settings > Devices for a device of another
+/// relay; `None` for another row.
+fn hosted_target(row: &super::devices::DeviceEntry) -> Option<(String, Option<u64>)> {
+    match &row.target {
+        super::devices::Target::Hosted { uuid, id, .. } => Some((uuid.clone(), *id)),
+        _ => None,
+    }
+}
+
+/// A failed revoke is kept by the device, never by its name. A new iPhone with the name
+/// of an old one whose revoke failed is not marked "Not revoked. Try Again" (its Try
+/// Again would revoke the new one). The row that is marked is the failed device, and its
+/// Try Again revokes only that device, not a new one of the same name.
+#[test]
+fn a_failed_revoke_never_marks_a_new_device_of_the_same_name() {
+    use crate::vault::TrustedDeviceKind;
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    let team = membership.team_id.clone();
+    let (old_phone, phone_number) = devices[0].clone();
+    let (old_watch, watch_number) = devices[1].clone();
+    // The old iPhone is removed; a new iPhone of the same name holds its number now, and
+    // a new watch has the name of the old watch.
+    let phone_key = crate::sync::DeviceKey::generate().expect("key");
+    let watch_key = crate::sync::DeviceKey::generate().expect("key");
+    let new_watch_number = relay.add_store_device(&team, "Synthetic Watch", watch_key.public_key());
+    a.owner_ui
+        .session
+        .with_vault(|vault| {
+            assert!(
+                vault
+                    .remove_trusted_device_and_rotate(&old_phone)
+                    .expect("remove")
+            );
+            for (uuid, name, kind, key, number) in [
+                (
+                    "phone-new-1",
+                    "Synthetic iPhone",
+                    TrustedDeviceKind::Iphone,
+                    &phone_key,
+                    phone_number,
+                ),
+                (
+                    "watch-new-1",
+                    "Synthetic Watch",
+                    TrustedDeviceKind::Watch,
+                    &watch_key,
+                    new_watch_number,
+                ),
+            ] {
+                vault
+                    .register_trusted_device(uuid, name, kind, key.public_key(), None)
+                    .expect("row");
+                vault
+                    .set_trusted_device_relay_id(uuid, &team, number)
+                    .expect("number");
+            }
+        })
+        .expect("open");
+    // A revoke of the old iPhone (its sheet opened before the new one came) cannot go: a
+    // live device holds its number.
+    revoke_hosted(&mut a, &team, &[(old_phone.clone(), phone_number)]);
+    assert!(
+        a.status_text.contains("cannot revoke it on the relay"),
+        "{}",
+        a.status_text
+    );
+    let view = super::devices::view_for_test(&a);
+    let phones: Vec<_> = view
+        .devices
+        .iter()
+        .filter(|row| row.name == "Synthetic iPhone")
+        .collect();
+    assert_eq!(phones.len(), 1, "{:?}", view.devices);
+    assert_eq!(
+        hosted_target(phones[0]),
+        Some(("phone-new-1".to_owned(), Some(phone_number)))
+    );
+    assert!(!phones[0].failed, "the new iPhone is not the failed device");
+    assert_eq!(phones[0].button(), Some(super::devices::REMOVE_DEVICE));
+
+    // The old watch: its relay revocation fails. Only its row says Try Again.
+    relay.fail_next("DELETE /v1/devices/", 1, 500);
+    revoke_hosted(&mut a, &team, &[(old_watch.clone(), watch_number)]);
+    a.questions_settle_for_test();
+    let view = super::devices::view_for_test(&a);
+    let marked: Vec<_> = view
+        .devices
+        .iter()
+        .filter(|row| row.button() == Some("Try Again"))
+        .collect();
+    assert_eq!(marked.len(), 1, "{:?}", view.devices);
+    assert_eq!(marked[0].name, "Synthetic Watch");
+    let (uuid, number) = hosted_target(marked[0]).expect("a device of the relay");
+    assert_eq!(
+        (uuid.as_str(), number),
+        (old_watch.as_str(), Some(watch_number))
+    );
+    let new_watch = view
+        .devices
+        .iter()
+        .find(|row| hosted_target(row).is_some_and(|(uuid, _)| uuid == "watch-new-1"))
+        .expect("the new watch");
+    assert!(!new_watch.failed);
+
+    // Try Again of that row revokes the old watch only.
+    revoke_hosted(&mut a, &team, &[(uuid, number.expect("number"))]);
+    a.questions_settle_for_test();
+    assert!(!live_on_relay(&relay, &team, watch_number));
+    assert!(live_on_relay(&relay, &team, new_watch_number));
+    let live = a
+        .owner_ui
+        .session
+        .with_vault(|vault| vault.trusted_device("watch-new-1").expect("read").is_some())
+        .expect("open");
+    assert!(live, "the new watch stays");
+    assert!(
+        super::devices::view_for_test(&a)
+            .devices
+            .iter()
+            .all(|row| !row.failed),
+        "nothing is marked failed any more"
+    );
+}
+
+/// A removed device whose row cannot be read never hides the other pending relay
+/// revocations: it is skipped, Settings > Devices says so, and the others still go.
+#[test]
+fn an_unreadable_removed_device_never_hides_the_other_revocations() {
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    let team = membership.team_id.clone();
+    a.owner_ui
+        .session
+        .with_vault(|vault| {
+            for (uuid, _) in &devices {
+                assert!(
+                    vault
+                        .remove_trusted_device_and_rotate(uuid)
+                        .expect("remove")
+                );
+            }
+            vault.damage_trusted_device_for_test(&devices[1].0);
+        })
+        .expect("open");
+    // The next vault session reads them.
+    lock(&mut a);
+    unlock(&mut a, PASS);
+    let pending: Vec<(String, u64)> = a
+        .questions_unconfirmed_revocations()
+        .into_iter()
+        .map(|(pending, _)| (pending.uuid, pending.relay_device_id))
+        .collect();
+    assert_eq!(pending, [devices[0].clone()]);
+    let note = "A removed device cannot be read. Its relay revocation is skipped.";
+    assert_eq!(a.questions_unreadable_note().as_deref(), Some(note));
+    super::open_settings(&mut a, super::SettingsSection::Devices);
+    let text = frames(&mut a);
+    assert!(text.contains(note), "{text}");
+    // The readable one is still revoked on the relay; the skipped one is not touched.
+    a.questions_settle_for_test();
+    assert!(!live_on_relay(&relay, &team, devices[0].1));
+    assert!(live_on_relay(&relay, &team, devices[1].1));
+    assert!(a.questions_unconfirmed_revocations().is_empty());
+    assert_eq!(a.questions_unreadable_note().as_deref(), Some(note));
+}
+
+/// An iPhone and its watch are one revoke: both are removed at once with a new question
+/// key, each has its own relay revocation, and "revoked" comes only after the relay
+/// confirmed both.
+#[test]
+fn a_hosted_revoke_says_revoked_only_after_the_relay_confirms_each_device() {
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    let team = membership.team_id.clone();
+    let key_before = a
+        .owner_ui
+        .session
+        .with_vault(|vault| vault.question_key().expect("read").expect("key").key_id())
+        .expect("open");
+
+    revoke_hosted(&mut a, &team, &devices);
+    assert_eq!(
+        a.status_text, "Synthetic iPhone can no longer answer. Revoking it on the relay…",
+        "no success before the relay answers"
+    );
+    let (gone, key_after) = a
+        .owner_ui
+        .session
+        .with_vault(|vault| {
+            (
+                devices
+                    .iter()
+                    .all(|(uuid, _)| vault.trusted_device(uuid).expect("read").is_none()),
+                vault.question_key().expect("read").expect("key").key_id(),
+            )
+        })
+        .expect("open");
+    assert!(gone, "both devices are removed at once");
+    assert_ne!(key_after, key_before, "a new question key");
+    // Two pending revocations, one per device: neither overwrites the other.
+    assert_eq!(a.questions_unconfirmed_revocations().len(), 2);
+
+    a.questions_settle_for_test();
+    assert_eq!(a.status_text, "Synthetic iPhone revoked");
+    for (_, id) in &devices {
+        assert!(!live_on_relay(&relay, &team, *id), "device {id} is revoked");
+    }
+    assert!(a.questions_unconfirmed_revocations().is_empty());
+    assert_eq!(relay.count("DELETE /v1/devices/"), 2);
+}
+
+/// Settings › Devices while a removal waits for the relay: the iPhone and its watch stay
+/// in the list with "Revoking on the relay" and Remove Device…, never "revoked"; the same
+/// device of the Apassy Connect account is due only once the relay confirmed both.
+#[test]
+fn the_devices_pane_lists_a_removal_until_the_relay_confirms_it() {
+    use super::devices::{NOT_REVOKED, REMOVE_DEVICE, REVOKING};
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    let gate = relay.hold("DELETE /v1/devices/", Duration::from_secs(60));
+    // Remove Device… of an iPhone that is also in the Apassy Connect account.
+    a.ui.devices.then_account = Some("dev_phone".to_owned());
+    revoke_hosted(&mut a, &membership.team_id, &devices);
+    assert_eq!(
+        a.status_text,
+        "Synthetic iPhone can no longer answer. Revoking it on the relay…"
+    );
+    assert!(a.ui.devices.then_account.is_none(), "the revoke keeps it");
+    assert!(
+        a.ui.devices.accounts_due.is_empty(),
+        "the account device waits for the relay"
+    );
+    super::open_settings(&mut a, super::SettingsSection::Devices);
+    let text = frames(&mut a);
+    for expected in ["Synthetic iPhone", "Synthetic Watch"] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    assert_eq!(text.matches(REVOKING).count(), 2, "{text}");
+    assert!(!text.contains(NOT_REVOKED), "{text}");
+    let view = super::devices::view_for_test(&a);
+    let pending: Vec<_> = view.devices.iter().filter(|row| row.revoking()).collect();
+    assert_eq!(pending.len(), 2, "{:?}", view.devices);
+    assert!(
+        pending
+            .iter()
+            .all(|row| !row.failed && row.button() == Some(REMOVE_DEVICE)),
+        "{pending:?}"
+    );
+    assert!(a.ui.devices.accounts_due.is_empty());
+
+    gate.release();
+    a.questions_settle_for_test();
+    assert_eq!(a.status_text, "Synthetic iPhone revoked");
+    assert_eq!(
+        a.ui.devices.accounts_due.iter().collect::<Vec<_>>(),
+        ["dev_phone"]
+    );
+    for (_, id) in &devices {
+        assert!(!live_on_relay(&relay, &membership.team_id, *id));
+    }
+    assert!(
+        super::devices::view_for_test(&a)
+            .devices
+            .iter()
+            .all(|row| !row.revoking()),
+        "no row waits any more"
+    );
+}
+
+/// A removal that the relay did not confirm never removes the same device of the Apassy
+/// Connect account: the row says "Not revoked. Try Again" instead.
+#[test]
+fn an_unconfirmed_removal_never_removes_the_account_device() {
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    // A cancelled owner check removes nothing, also not the account device.
+    a.ui.devices.then_account = Some("dev_phone".to_owned());
+    a.ask_owner(
+        crate::desktop::owner_check::OwnerRequest::RevokeNodeDevice(
+            super::devices::RevokeRequest {
+                team_id: membership.team_id.clone(),
+                devices: devices
+                    .iter()
+                    .map(|(uuid, id)| (*id, uuid.clone()))
+                    .collect(),
+                device_name: "Synthetic iPhone".to_owned(),
+                node: false,
+                linux_vault: None,
+            },
+        ),
+        None,
+    );
+    a.close_owner_check(None);
+    super::open_settings(&mut a, super::SettingsSection::Devices);
+    frames(&mut a);
+    assert!(
+        a.owner.check.is_none(),
+        "no owner check of the account device"
+    );
+    assert!(a.ui.devices.accounts_due.is_empty());
+
+    relay.fail_next("DELETE /v1/devices/", 1, 500);
+    a.ui.devices.then_account = Some("dev_phone".to_owned());
+    revoke_hosted(&mut a, &membership.team_id, &devices);
+    a.questions_settle_for_test();
+    assert!(
+        a.status_text.starts_with(
+            "Synthetic iPhone can no longer answer, but the relay did not revoke it yet."
+        ),
+        "{}",
+        a.status_text
+    );
+    assert!(a.ui.devices.then_account.is_none());
+    assert!(a.ui.devices.accounts_due.is_empty(), "never due");
+    super::open_settings(&mut a, super::SettingsSection::Devices);
+    let text = frames(&mut a);
+    assert!(text.contains(super::devices::NOT_REVOKED), "{text}");
+    assert!(a.ui.devices.accounts_due.is_empty());
+}
+
+/// A device removed by an older version (its relay revocation never went) that the relay
+/// still lists shows as waiting after the unlock, and goes to the relay then.
+#[test]
+fn a_device_removed_before_shows_as_waiting_and_goes_at_the_unlock() {
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    let (phone, phone_id) = devices[0].clone();
+    a.owner_ui
+        .session
+        .with_vault(|vault| {
+            assert!(
+                vault
+                    .remove_trusted_device_and_rotate(&phone)
+                    .expect("remove")
+            );
+        })
+        .expect("open");
+    let gate = relay.hold("DELETE /v1/devices/", Duration::from_secs(60));
+    lock(&mut a);
+    unlock(&mut a, PASS);
+    super::open_settings(&mut a, super::SettingsSection::Devices);
+    let text = frames(&mut a);
+    assert!(text.contains("Synthetic iPhone"), "{text}");
+    assert_eq!(text.matches(super::devices::REVOKING).count(), 1, "{text}");
+    assert!(live_on_relay(&relay, &membership.team_id, phone_id));
+    gate.release();
+    a.questions_settle_for_test();
+    assert!(!live_on_relay(&relay, &membership.team_id, phone_id));
+    assert!(a.questions_unconfirmed_revocations().is_empty());
+    let text = frames(&mut a);
+    assert!(!text.contains(super::devices::REVOKING), "{text}");
+}
+
+/// A relay revocation that fails is never a success: the device can no longer answer,
+/// the removed row keeps the revocation, Devices lists it with "Not revoked. Try Again",
+/// and it goes again by itself only after a wait that doubles. The next vault session
+/// (also after a quit) and Try Again send it at once, until the relay confirms.
+#[test]
+fn a_failed_hosted_revocation_stays_pending_until_the_relay_confirms() {
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    let team = membership.team_id.clone();
+
+    relay.fail_next("DELETE /v1/devices/", 1, 500);
+    revoke_hosted(&mut a, &team, &devices);
+    a.questions_settle_for_test();
+    assert!(
+        a.status_text.starts_with(
+            "Synthetic iPhone can no longer answer, but the relay did not revoke it yet."
+        ),
+        "{}",
+        a.status_text
+    );
+    let pending = a.questions_unconfirmed_revocations();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    let (left, failed) = pending[0].clone();
+    assert!(failed);
+    assert!(
+        live_on_relay(&relay, &team, left.relay_device_id),
+        "still on the relay"
+    );
+    let other = devices
+        .iter()
+        .find(|(uuid, _)| *uuid != left.uuid)
+        .expect("the other device");
+    assert!(
+        !live_on_relay(&relay, &team, other.1),
+        "the other one is revoked"
+    );
+    for (uuid, _) in &devices {
+        let live = a
+            .owner_ui
+            .session
+            .with_vault(|vault| vault.trusted_device(uuid).expect("read").is_some())
+            .expect("open");
+        assert!(!live, "both stay removed in the vault");
+    }
+    super::open_settings(&mut a, super::SettingsSection::Devices);
+    let text = frames(&mut a);
+    for expected in [left.name.as_str(), "Not revoked. Try Again"] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+
+    // A wait of about 30 s, with a random part: the frames do not call the relay.
+    let waits = a.questions_revocation_waits_for_test();
+    let [(id, Some(wait))] = waits.as_slice() else {
+        panic!("{waits:?}")
+    };
+    assert_eq!(*id, left.relay_device_id);
+    assert!(
+        *wait > Duration::from_secs(25) && *wait <= Duration::from_secs(38),
+        "{wait:?}"
+    );
+    let sent = relay.count("DELETE /v1/devices/");
+    frames(&mut a);
+    a.questions_settle_for_test();
+    assert_eq!(
+        relay.count("DELETE /v1/devices/"),
+        sent,
+        "no call before the wait"
+    );
+    // When the wait is over it goes again; a second failure doubles the wait.
+    relay.fail_next("DELETE /v1/devices/", 1, 500);
+    a.questions_revocations_due_for_test();
+    a.questions_settle_for_test();
+    assert_eq!(relay.count("DELETE /v1/devices/"), sent + 1);
+    let waits = a.questions_revocation_waits_for_test();
+    let [(_, Some(wait))] = waits.as_slice() else {
+        panic!("{waits:?}")
+    };
+    assert!(*wait > Duration::from_secs(55), "{wait:?}");
+
+    // Try Again goes at once, and the relay fails again: still pending, never "revoked".
+    let sent = relay.count("DELETE /v1/devices/");
+    relay.fail_next("DELETE /v1/devices/", 1, 500);
+    revoke_hosted(&mut a, &team, &[(left.uuid.clone(), left.relay_device_id)]);
+    a.questions_settle_for_test();
+    assert_eq!(relay.count("DELETE /v1/devices/"), sent + 1);
+    assert_ne!(a.status_text, "Synthetic iPhone revoked");
+    assert_eq!(a.questions_unconfirmed_revocations().len(), 1);
+    assert!(live_on_relay(&relay, &team, left.relay_device_id));
+
+    // A quit: the record is in the vault, and the new session sends it at once.
+    lock(&mut a);
+    assert!(
+        a.questions_unconfirmed_revocations().is_empty(),
+        "locked: nothing read"
+    );
+    unlock(&mut a, PASS);
+    assert_eq!(
+        a.questions_unconfirmed_revocations().len(),
+        1,
+        "kept in the vault"
+    );
+    let sent = relay.count("DELETE /v1/devices/");
+    a.questions_settle_for_test();
+    assert_eq!(relay.count("DELETE /v1/devices/"), sent + 1, "sent again");
+    assert!(a.questions_unconfirmed_revocations().is_empty());
+    assert!(!live_on_relay(&relay, &team, left.relay_device_id));
+    let text = frames(&mut a);
+    assert!(!text.contains("Not revoked. Try Again"), "{text}");
+}
+
+/// A `404` is never a confirmation: the relay says it also to a member that may not
+/// revoke another member's device. A `DELETE` that answers `404` while the relay still
+/// lists the device stays pending, and a device that the relay does not list to this Mac
+/// is not revoked by this Mac without owner authority shown by `GET /v1/me`: no
+/// `DELETE`, and never "revoked". A `GET /v1/me` that fails (the fake relay has none: a
+/// `404`; then a `503`) proves no missing authority either: the revocation goes again
+/// after the wait of a failure, never at each frame, and never stops by itself.
+#[test]
+fn a_404_or_an_unlisted_device_is_never_a_confirmation() {
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    let team = membership.team_id.clone();
+    let (phone, phone_id) = devices[0].clone();
+
+    // The first DELETE (the iPhone) answers 404, as to a member without authority.
+    relay.fail_next("DELETE /v1/devices/", 1, 404);
+    revoke_hosted(&mut a, &team, &devices);
+    a.questions_settle_for_test();
+    assert_ne!(a.status_text, "Synthetic iPhone revoked");
+    assert!(
+        a.status_text.starts_with(
+            "Synthetic iPhone can no longer answer, but the relay did not revoke it yet."
+        ),
+        "{}",
+        a.status_text
+    );
+    let pending = a.questions_unconfirmed_revocations();
+    assert_eq!(
+        pending
+            .iter()
+            .map(|(p, failed)| (p.uuid.as_str(), *failed))
+            .collect::<Vec<_>>(),
+        [(phone.as_str(), true)]
+    );
+    assert!(live_on_relay(&relay, &team, phone_id));
+
+    // The device leaves the relay elsewhere. To this Mac a device that is not listed
+    // proves nothing while `GET /v1/me` shows no token: no DELETE, still pending.
+    crate::questions::QuestionsClient::from_membership(&membership)
+        .expect("client")
+        .remove_device(phone_id)
+        .expect("revoked elsewhere");
+    let sent = relay.count("DELETE /v1/devices/");
+    let asked = relay.count("GET /v1/me");
+    a.questions_revocations_due_for_test();
+    a.questions_settle_for_test();
+    assert_eq!(
+        relay.count("DELETE /v1/devices/"),
+        sent,
+        "no DELETE of an unlisted device"
+    );
+    assert!(relay.count("GET /v1/me") > asked, "asked for the token");
+    assert_eq!(a.questions_unconfirmed_revocations().len(), 1);
+    // The failed `GET /v1/me` is a failure that can pass: a wait that doubles, not a
+    // stop for want of an owner.
+    let waits = a.questions_revocation_waits_for_test();
+    let [(id, Some(wait))] = waits.as_slice() else {
+        panic!("{waits:?}")
+    };
+    assert_eq!(*id, phone_id);
+    assert!(*wait > Duration::from_secs(55), "{wait:?}");
+    assert!(
+        !a.status_text.contains("can finish the revocation"),
+        "{}",
+        a.status_text
+    );
+    // No round before the wait is over (each round of an unlisted device asks
+    // `GET /v1/me`; the list of the Devices tab has its own refresh).
+    let asked = relay.count("GET /v1/me");
+    frames(&mut a);
+    a.questions_settle_for_test();
+    assert_eq!(relay.count("GET /v1/me"), asked, "no call before the wait");
+    // A `503` of `GET /v1/me`: a failure that can pass too, with a longer wait.
+    relay.fail_next("GET /v1/me", 1, 503);
+    a.questions_revocations_due_for_test();
+    a.questions_settle_for_test();
+    assert!(relay.count("GET /v1/me") > asked);
+    assert_eq!(relay.count("DELETE /v1/devices/"), sent);
+    let waits = a.questions_revocation_waits_for_test();
+    let [(_, Some(wait))] = waits.as_slice() else {
+        panic!("{waits:?}")
+    };
+    assert!(*wait > Duration::from_secs(110), "{wait:?}");
+    assert_eq!(a.questions_unconfirmed_revocations().len(), 1);
+    let listed = relay.count("GET /v1/devices");
+
+    // Try Again asks the relay again, and still never says "revoked".
+    revoke_hosted(&mut a, &team, &[(phone.clone(), phone_id)]);
+    a.questions_settle_for_test();
+    assert!(relay.count("GET /v1/devices") > listed);
+    assert_eq!(relay.count("DELETE /v1/devices/"), sent);
+    assert_ne!(a.status_text, "Synthetic iPhone revoked");
+    assert_eq!(a.questions_unconfirmed_revocations().len(), 1);
+}
+
+/// The relay confirms a revocation, but the vault cannot record it: never "revoked", the
+/// revocation stays pending and failed with the error of the vault, and the next try,
+/// after the wait of a failure, only writes the vault again: no relay call at a frame or
+/// at a try. A write that fails again doubles the wait; the first write that succeeds
+/// ends the revocation.
+#[test]
+fn a_confirmation_that_the_vault_cannot_record_stays_pending_without_relay_calls() {
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    let team = membership.team_id.clone();
+
+    // Both devices: the relay confirms each, the vault records neither.
+    a.questions_fail_revocation_saves_for_test(2);
+    revoke_hosted(&mut a, &team, &devices);
+    a.questions_settle_for_test();
+    assert_eq!(relay.count("DELETE /v1/devices/"), 2);
+    for (_, id) in &devices {
+        assert!(!live_on_relay(&relay, &team, *id), "the relay revoked {id}");
+    }
+    assert_ne!(a.status_text, "Synthetic iPhone revoked");
+    assert!(
+        a.status_text.starts_with(concat!(
+            "The relay revoked Synthetic iPhone, but this ",
+            crate::computer!(),
+            " could not record it."
+        )),
+        "{}",
+        a.status_text
+    );
+    let pending = a.questions_unconfirmed_revocations();
+    assert_eq!(pending.len(), 2, "{pending:?}");
+    assert!(pending.iter().all(|(_, failed)| *failed), "{pending:?}");
+    let waits = a.questions_revocation_waits_for_test();
+    assert_eq!(waits.len(), 2, "{waits:?}");
+    for (_, wait) in &waits {
+        let wait = wait.expect("a wait, not a stop");
+        assert!(
+            wait > Duration::from_secs(25) && wait <= Duration::from_secs(38),
+            "{wait:?}"
+        );
+    }
+
+    // Frames before the wait: no call, no write.
+    // Each revoke round of an unlisted device asks `GET /v1/me`, and a listed one sends
+    // `DELETE`; the list of the Devices tab has its own refresh.
+    let calls = || {
+        (
+            relay.count("GET /v1/me"),
+            relay.count("DELETE /v1/devices/"),
+        )
+    };
+    let before = calls();
+    for _ in 0..5 {
+        frames(&mut a);
+        a.questions_settle_for_test();
+    }
+    assert_eq!(calls(), before, "no relay call at a frame");
+    assert_eq!(a.questions_unconfirmed_revocations().len(), 2);
+
+    // The wait is over and the write fails again: no relay call, the wait doubles.
+    a.questions_fail_revocation_saves_for_test(2);
+    a.questions_revocations_due_for_test();
+    a.questions_settle_for_test();
+    assert_eq!(calls(), before, "a try only writes the vault");
+    assert_eq!(a.questions_unconfirmed_revocations().len(), 2);
+    for (_, wait) in a.questions_revocation_waits_for_test() {
+        assert!(wait.expect("a wait") > Duration::from_secs(55), "{wait:?}");
+    }
+    for _ in 0..5 {
+        frames(&mut a);
+        a.questions_settle_for_test();
+    }
+    assert_eq!(calls(), before, "still no relay call at a frame");
+
+    // Try Again of the iPhone writes the vault at once, still without a relay call.
+    let phone = devices[0].clone();
+    revoke_hosted(&mut a, &team, std::slice::from_ref(&phone));
+    a.questions_settle_for_test();
+    assert_eq!(calls(), before, "Try Again only writes the vault");
+    assert_eq!(a.status_text, "Synthetic iPhone revoked");
+    let left = a.questions_unconfirmed_revocations();
+    assert_eq!(
+        left.iter()
+            .map(|(p, _)| p.relay_device_id)
+            .collect::<Vec<_>>(),
+        [devices[1].1]
+    );
+
+    // The next write succeeds: the watch ends too, and the vault keeps no number.
+    a.questions_revocations_due_for_test();
+    a.questions_settle_for_test();
+    assert_eq!(calls(), before);
+    assert!(a.questions_unconfirmed_revocations().is_empty());
+    assert!(a.questions_revocation_waits_for_test().is_empty());
+    for (uuid, _) in &devices {
+        let left = a
+            .owner_ui
+            .session
+            .with_vault(|vault| vault.removed_relay_number(uuid, &team).expect("read"))
+            .expect("open");
+        assert_eq!(left, None, "{uuid}");
+    }
+}
+
+/// A revoke of several devices where one cannot be removed ends with that refusal: the
+/// device that was removed still goes to the relay, but the end of its revocation never
+/// replaces the refusal with "revoked".
+#[test]
+fn a_revoke_with_a_refused_removal_never_says_revoked() {
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    let team = membership.team_id.clone();
+    let this_mac = a
+        .owner_ui
+        .session
+        .with_vault(|vault| {
+            crate::relay::membership::this_device(vault, &membership)
+                .expect("read")
+                .expect("this Mac is a trusted device")
+        })
+        .expect("open");
+    let (phone, phone_id) = devices[0].clone();
+    revoke_hosted(
+        &mut a,
+        &team,
+        &[
+            (phone.clone(), phone_id),
+            (this_mac.uuid.clone(), membership.device_id),
+        ],
+    );
+    let refusal = a.status_text.clone();
+    assert!(
+        refusal.contains("turn “Send questions through the relay” off"),
+        "{refusal}"
+    );
+    // The iPhone was removed: the words say so, never "Nothing changed".
+    assert!(
+        refusal.starts_with("Some devices were removed, but not all."),
+        "{refusal}"
+    );
+    assert!(!refusal.contains("Nothing changed"), "{refusal}");
+    a.questions_settle_for_test();
+    assert!(
+        !live_on_relay(&relay, &team, phone_id),
+        "the removed one is revoked"
+    );
+    assert!(a.questions_unconfirmed_revocations().is_empty());
+    assert_eq!(a.status_text, refusal, "the refusal stays");
+    assert!(live_on_relay(&relay, &team, membership.device_id));
+    let live = a
+        .owner_ui
+        .session
+        .with_vault(|vault| {
+            vault
+                .trusted_device(&this_mac.uuid)
+                .expect("read")
+                .is_some()
+        })
+        .expect("open");
+    assert!(live, "this Mac stays");
+}
+
+/// This Mac's own relay number is never revoked: not as a live trusted device that has
+/// it (a refusal), and not as a removed row that names it (never pending, never sent).
+#[test]
+fn this_macs_relay_number_is_never_revoked() {
+    use crate::vault::TrustedDeviceKind;
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, _) = questions_with_phone_and_watch(&folders, &relay);
+    let team = membership.team_id.clone();
+    let own = membership.device_id;
+    let ghost_key = crate::sync::DeviceKey::generate().expect("key");
+    a.owner_ui
+        .session
+        .with_vault(|vault| {
+            let mac = crate::relay::membership::this_device(vault, &membership)
+                .expect("read")
+                .expect("this Mac");
+            vault
+                .clear_trusted_device_relay_id(&mac.uuid, &team)
+                .expect("cleared");
+            vault
+                .register_trusted_device(
+                    "ghost-1",
+                    "Ghost iPhone",
+                    TrustedDeviceKind::Iphone,
+                    ghost_key.public_key(),
+                    None,
+                )
+                .expect("row");
+            vault
+                .set_trusted_device_relay_id("ghost-1", &team, own)
+                .expect("number");
+        })
+        .expect("open");
+    let sent = relay.count("DELETE /v1/devices/");
+    revoke_hosted(&mut a, &team, &[("ghost-1".to_owned(), own)]);
+    assert!(
+        a.status_text
+            .contains("turn “Send questions through the relay” off"),
+        "{}",
+        a.status_text
+    );
+    // Removed anyway (another Mac, a sync): the removed row names this Mac's number.
+    let in_vault = a
+        .owner_ui
+        .session
+        .with_vault(|vault| {
+            assert!(vault.trusted_device("ghost-1").expect("read").is_some());
+            assert!(
+                vault
+                    .remove_trusted_device_and_rotate("ghost-1")
+                    .expect("removed")
+            );
+            vault.pending_relay_revocations(&team).expect("read").len()
+        })
+        .expect("open");
+    assert_eq!(in_vault, 1, "the vault records it");
+    assert!(
+        a.questions_unconfirmed_revocations().is_empty(),
+        "never listed"
+    );
+    super::open_settings(&mut a, super::SettingsSection::Devices);
+    frames(&mut a);
+    a.questions_settle_for_test();
+    // Try Again of that row: a refusal, never "revoked".
+    revoke_hosted(&mut a, &team, &[("ghost-1".to_owned(), own)]);
+    assert!(
+        a.status_text.contains("cannot revoke it on the relay"),
+        "{}",
+        a.status_text
+    );
+    a.questions_settle_for_test();
+    assert_ne!(a.status_text, "Synthetic iPhone revoked");
+    assert_eq!(relay.count("DELETE /v1/devices/"), sent, "never sent");
+    assert!(live_on_relay(&relay, &team, own));
+}

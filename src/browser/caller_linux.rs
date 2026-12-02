@@ -685,7 +685,8 @@ fn same_namespaces(
 
 /// `/proc/PID/ns/KIND`, or `/proc/thread-self/ns/KIND` for Apassy. Following these
 /// links needs the same ptrace read access as `/proc/PID/exe`; the PID is the one
-/// that [`process`] reads before and after, so a reused PID is refused.
+/// that [`process`] reads before and after, so a PID that another process takes
+/// during the check changes the start time and is refused.
 #[cfg(target_os = "linux")]
 fn proc_namespace(of: Of, kind: Namespace) -> io::Result<NamespaceId> {
     let path = match of {
@@ -779,8 +780,9 @@ pub(super) fn check_peer(stream: &UnixStream) -> Result<Seen, WireError> {
             return Err(Refusal::Unverifiable);
         }
         let pid = credentials.pid.as_raw_nonzero().get() as u32;
-        // Hold a kernel PID handle throughout the snapshot checks. A vanished peer
-        // or old kernel without pidfd support fails closed.
+        // A pidfd fails closed for a peer that already ended, or a kernel without
+        // pidfd support. It does not keep the PID from reuse: the start time read
+        // before and after does that for the time of the check.
         let _peer =
             rustix::process::pidfd_open(credentials.pid, rustix::process::PidfdFlags::empty())
                 .map_err(io::Error::from)?;
@@ -825,6 +827,223 @@ fn same_peer(now: Result<Seen, WireError>, seen: &Seen) -> Result<(), WireError>
     }
 }
 
+// ------------------------------------------------------------------ the app (server)
+
+/// The Apassy app and node on Linux: the `.deb` and the tarball install it here.
+#[cfg(target_os = "linux")]
+pub(in crate::browser) const APP: &str = "/usr/bin/apassy";
+/// The kernel's name (`comm`) of a process of [`APP`]: the file name at `execve`.
+const APP_COMM: &str = "apassy";
+
+/// The name of the task in `/proc/PID/stat`: between the first `(` and the last `) `.
+/// Any process can set its own name, so it is a consistency check, never an identity.
+fn parse_comm(text: &str) -> io::Result<&str> {
+    let start = text.find('(').ok_or_else(invalid)?;
+    let (head, _) = text.rsplit_once(") ").ok_or_else(invalid)?;
+    head.get(start + 1..).ok_or_else(invalid)
+}
+
+/// One line `Prefix:\tA B C D` of `/proc/PID/status`, present once, with four IDs.
+fn parse_id_line(text: &str, prefix: &str) -> io::Result<[u32; 4]> {
+    let mut lines = text.lines().filter_map(|line| line.strip_prefix(prefix));
+    let values = lines.next().ok_or_else(invalid)?;
+    if lines.next().is_some() {
+        return Err(invalid());
+    }
+    let values: Vec<_> = values.split_ascii_whitespace().collect();
+    if values.len() != 4 {
+        return Err(invalid());
+    }
+    let mut ids = [0; 4];
+    for (value, id) in values.into_iter().zip(&mut ids) {
+        *id = value.parse().map_err(|_| invalid())?;
+    }
+    Ok(ids)
+}
+
+/// The tracer of the task (`TracerPid:`), present once; 0 when none.
+fn parse_tracer(text: &str) -> io::Result<u32> {
+    let mut lines = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("TracerPid:\t"));
+    let value = lines.next().ok_or_else(invalid)?;
+    if lines.next().is_some() {
+        return Err(invalid());
+    }
+    value.trim().parse().map_err(|_| invalid())
+}
+
+/// What procfs shows of the app process: all of it world-readable even for a task
+/// that is not dumpable.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServerProcess {
+    start: u64,
+    comm: String,
+}
+
+/// The kernel's view of the app process `pid`: alive, named [`APP_COMM`], all user IDs
+/// `uid` and all group IDs `gid`, and no tracer.
+#[cfg(target_os = "linux")]
+fn server_process(pid: u32, uid: u32, gid: u32) -> io::Result<ServerProcess> {
+    let root = PathBuf::from(format!("/proc/{pid}"));
+    let stat = bounded(&root.join("stat"))?;
+    let stat = std::str::from_utf8(&stat).map_err(|_| invalid())?;
+    let (_, start) = parse_stat(stat)?;
+    let comm = parse_comm(stat)?;
+    let status = bounded(&root.join("status"))?;
+    let status = std::str::from_utf8(&status).map_err(|_| invalid())?;
+    if comm != APP_COMM
+        || parse_id_line(status, "Uid:\t")? != [uid; 4]
+        || parse_id_line(status, "Gid:\t")? != [gid; 4]
+        || parse_tracer(status)? != 0
+    {
+        return Err(invalid());
+    }
+    Ok(ServerProcess {
+        start,
+        comm: comm.to_owned(),
+    })
+}
+
+/// The executable of the app process, as procfs shows it to this user.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerImage {
+    /// `/proc/PID/exe` is [`APP`], trusted, and the file that runs.
+    Apassy,
+    /// The kernel hides the link because the task is not dumpable (ADR 0045 limit).
+    Hidden,
+}
+
+/// [`ServerImage`] of `pid`. Any other readable executable, or any other error, fails.
+#[cfg(target_os = "linux")]
+fn server_image(pid: u32) -> io::Result<ServerImage> {
+    match fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(_) => image(pid, &[APP]).map(|_| ServerImage::Apassy),
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied && exe_hidden_by_kernel(pid)? =>
+        {
+            Ok(ServerImage::Hidden)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// What [`check_server`] saw of the app, for [`confirm_server`] after its answer.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(super) struct ServerSeen {
+    /// `SO_PEERCRED` of the connection: PID, user and group.
+    credentials: (u32, u32, u32),
+    process: ServerProcess,
+    executable: ServerImage,
+    /// A pidfd of the PID from `SO_PEERCRED`, opened at the start of the check. It
+    /// tells when that process ends; it does not stop the PID from being reused.
+    pidfd: std::os::fd::OwnedFd,
+}
+
+/// The process of `pidfd` ended: a pidfd reads as ready when its process exits.
+#[cfg(target_os = "linux")]
+fn exited(pidfd: &std::os::fd::OwnedFd) -> io::Result<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec};
+    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    rustix::event::poll(&mut fds, Some(&now)).map_err(io::Error::from)?;
+    Ok(!fds[0].revents().is_empty())
+}
+
+/// `SO_PEERCRED` of `stream` as (PID, user, group).
+#[cfg(target_os = "linux")]
+fn peer_credentials(stream: &UnixStream) -> io::Result<(u32, u32, u32)> {
+    let peer = rustix::net::sockopt::socket_peercred(stream).map_err(io::Error::from)?;
+    Ok((
+        peer.pid.as_raw_nonzero().get() as u32,
+        peer.uid.as_raw(),
+        peer.gid.as_raw(),
+    ))
+}
+
+/// The host's check of the app at the other end of its connected browser socket,
+/// before any byte of a request is written (`super::check_server`). All of it is the
+/// kernel's data about this connection, never a path or a claim of the app:
+///
+/// - `SO_PEERCRED` of the connection, read before and after: this user (never root)
+///   and this group, the same PID.
+/// - A pidfd of that PID, opened first; the process must not have ended at the end of
+///   the check. SO_PEERCRED names the process that called `listen`; rustix has no
+///   `SO_PEERPIDFD`, so a listener that ended and whose PID another process took
+///   before the pidfd opened is not detected here. Start time, name, IDs and tracer
+///   are read before and after, so a change during the check fails.
+/// - procfs: alive, named `apassy`, all user and group IDs of this user, no tracer.
+/// - The executable: `/proc/PID/exe` must be [`APP`], root-owned up to the root, the
+///   same file that runs. A dumpable process of any other program is refused.
+/// - Apassy makes itself not dumpable (`crate::harden`); then the kernel hides that
+///   link from the same user. That one case, and only when the link is the kernel's
+///   (owned by root), passes after all the checks above, read before and after: the
+///   explicit same-user limit of ADR 0045. It is a compatibility boundary, not proof
+///   of the program: a hostile process of this user that makes itself not dumpable and
+///   is named `apassy` passes too. Every request use is checked the same way.
+#[cfg(target_os = "linux")]
+pub(super) fn check_server(
+    stream: &UnixStream,
+    _use: super::ServerUse,
+) -> Result<ServerSeen, WireError> {
+    (|| -> io::Result<ServerSeen> {
+        let uid = owner_uid()?;
+        let gid = rustix::process::getegid().as_raw();
+        if rustix::process::getgid().as_raw() != gid {
+            return Err(invalid());
+        }
+        let credentials = peer_credentials(stream)?;
+        let (pid, peer_uid, peer_gid) = credentials;
+        if peer_uid != uid || peer_gid != gid || pid == std::process::id() {
+            return Err(invalid());
+        }
+        let raw = rustix::process::Pid::from_raw(pid as i32).ok_or_else(invalid)?;
+        let pidfd = rustix::process::pidfd_open(raw, rustix::process::PidfdFlags::empty())
+            .map_err(io::Error::from)?;
+        let before = server_process(pid, uid, gid)?;
+        let executable = server_image(pid)?;
+        if server_process(pid, uid, gid)? != before
+            || server_image(pid)? != executable
+            || peer_credentials(stream)? != credentials
+            || exited(&pidfd)?
+        {
+            return Err(invalid());
+        }
+        Ok(ServerSeen {
+            credentials,
+            process: before,
+            executable,
+            pidfd,
+        })
+    })()
+    .map_err(|_| super::unverified_server())
+}
+
+/// After the answer was read and before it is passed on: the app that
+/// [`check_server`] saw has not ended, and procfs and `SO_PEERCRED` show the same.
+#[cfg(target_os = "linux")]
+pub(super) fn confirm_server(stream: &UnixStream, seen: &ServerSeen) -> Result<(), WireError> {
+    (|| -> io::Result<()> {
+        let (pid, uid, gid) = seen.credentials;
+        if exited(&seen.pidfd)?
+            || peer_credentials(stream)? != seen.credentials
+            || server_process(pid, uid, gid)? != seen.process
+            || server_image(pid)? != seen.executable
+            || exited(&seen.pidfd)?
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    })()
+    .map_err(|_| super::unverified_server())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,6 +1083,24 @@ mod tests {
         ] {
             assert!(parse_uids(value).is_err());
         }
+    }
+
+    #[test]
+    fn the_server_name_ids_and_tracer_come_from_fixed_status_fields() {
+        assert_eq!(parse_comm("42 (apassy) S 1 2").unwrap(), "apassy");
+        assert_eq!(parse_comm("42 (a) (b)) S 1 2").unwrap(), "a) (b)");
+        assert!(parse_comm("42 apassy S 1").is_err());
+        let status =
+            "Name:\tapassy\nUid:\t1000 1000 1000 1000\nGid:\t100 100 100 100\nTracerPid:\t0\n";
+        assert_eq!(parse_id_line(status, "Gid:\t").unwrap(), [100; 4]);
+        assert_eq!(parse_tracer(status).unwrap(), 0);
+        assert_eq!(parse_tracer("TracerPid:\t77\n").unwrap(), 77);
+        for bad in ["", "TracerPid:\tx\n", "TracerPid:\t0\nTracerPid:\t0\n"] {
+            assert!(parse_tracer(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_id_line("Gid:\t1 2 3\n", "Gid:\t").is_err());
+        assert!(parse_id_line("Uid:\t1 1 1 1\n", "Gid:\t").is_err());
+        assert_eq!(APP_COMM, "apassy");
     }
 
     #[test]
@@ -1496,13 +1733,14 @@ mod tests {
         assert_ne!(error.message, super::super::refused().message);
         assert!(error.message.contains(SANDBOX_REASON), "{}", error.message);
         assert!(error.message.ends_with(UNSUPPORTED_ALTERNATIVE));
-        let chromium = find("chromium").unwrap();
+        // Google Chrome is in the browser list of every system (no Chromium on macOS).
+        let chrome = find("chrome").unwrap();
         for kind in [Unsupported::Snap, Unsupported::Flatpak] {
-            assert!(kind.explain(chromium).contains(SANDBOX_REASON));
+            assert!(kind.explain(chrome).contains(SANDBOX_REASON));
         }
         assert!(
             !Unsupported::UnknownBuild
-                .explain(chromium)
+                .explain(chrome)
                 .contains(SANDBOX_REASON)
         );
     }
@@ -1634,6 +1872,129 @@ mod tests {
         assert!(!exe_hidden_by_kernel(plain.id()).unwrap());
         plain.kill().unwrap();
         plain.wait().unwrap();
+    }
+
+    /// Set by the server tests below for their child: the socket to listen on, and
+    /// whether the child stays dumpable.
+    #[cfg(target_os = "linux")]
+    const SERVER_CHILD: &str = "APASSY_TEST_SERVER_CHILD";
+    #[cfg(target_os = "linux")]
+    const SERVER_CHILD_DUMPABLE: &str = "APASSY_TEST_SERVER_CHILD_DUMPABLE";
+
+    /// Child mode of the server tests: a fake app on the socket of [`SERVER_CHILD`],
+    /// started through a link named `apassy` so that the kernel names it `apassy`.
+    /// Without [`SERVER_CHILD_DUMPABLE`] it makes itself not dumpable first, as the
+    /// packaged app does. It keeps the connection until standard input closes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn server_child_process() {
+        let Some(socket) = std::env::var_os(SERVER_CHILD) else {
+            return;
+        };
+        if std::env::var_os(SERVER_CHILD_DUMPABLE).is_none() {
+            rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+                .unwrap();
+        }
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (_connection, _) = listener.accept().unwrap();
+        let mut rest = Vec::new();
+        let _ = io::stdin().read_to_end(&mut rest);
+    }
+
+    /// A fake app of this user: this test program through a link named `apassy`.
+    #[cfg(target_os = "linux")]
+    fn server_child(dir: &Path, dumpable: bool) -> (std::process::Child, UnixStream) {
+        use std::process::{Command, Stdio};
+        let link = dir.join("apassy");
+        if !link.exists() {
+            std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &link).unwrap();
+        }
+        let socket = dir.join(if dumpable { "d.sock" } else { "n.sock" });
+        let mut command = Command::new(&link);
+        command
+            .args([
+                "--exact",
+                "browser::caller::linux::tests::server_child_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SERVER_CHILD, &socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if dumpable {
+            command.env(SERVER_CHILD_DUMPABLE, "1");
+        }
+        let child = command.spawn().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !socket.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child did not listen"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let stream = UnixStream::connect(&socket).unwrap();
+        (child, stream)
+    }
+
+    /// The packaged app is not dumpable, so the kernel hides its executable: with the
+    /// same user and group, a stable start time, the name `apassy`, no tracer and the
+    /// same credentials before and after, it passes for every use (the ADR 0045 limit,
+    /// which a hostile non-dumpable process of the same user would pass too). The same
+    /// program while dumpable shows its executable, which is not /usr/bin/apassy, and
+    /// is refused. A fake app that ended is refused, and so is its answer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hidden_packaged_app_passes_and_a_foreign_or_ended_app_is_refused() {
+        if rustix::process::getuid().as_raw() == 0 {
+            return; // owner_uid refuses root, so nothing here could pass.
+        }
+        let dir = TestDir::new();
+        let (mut hidden, stream) = server_child(dir.path(), false);
+        let pid = hidden.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !exe_hidden_by_kernel(pid).unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child stayed dumpable"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        for use_ in [
+            super::super::ServerUse::Status,
+            super::super::ServerUse::Credentials,
+        ] {
+            let seen = check_server(&stream, use_).unwrap();
+            assert_eq!(seen.executable, ServerImage::Hidden);
+            assert_eq!(seen.credentials.0, pid);
+            assert!(confirm_server(&stream, &seen).is_ok());
+        }
+        let seen = check_server(&stream, super::super::ServerUse::Credentials).unwrap();
+        // The app ends: the answer is refused, and so is a new check.
+        hidden.kill().unwrap();
+        hidden.wait().unwrap();
+        assert_eq!(
+            confirm_server(&stream, &seen).unwrap_err(),
+            super::super::unverified_server()
+        );
+        assert!(check_server(&stream, super::super::ServerUse::Status).is_err());
+
+        let (mut foreign, stream) = server_child(dir.path(), true);
+        assert!(!exe_hidden_by_kernel(foreign.id()).unwrap());
+        for use_ in [
+            super::super::ServerUse::Status,
+            super::super::ServerUse::Credentials,
+        ] {
+            assert_eq!(
+                check_server(&stream, use_).unwrap_err(),
+                super::super::unverified_server(),
+                "a dumpable program that is not /usr/bin/apassy"
+            );
+        }
+        drop(foreign.stdin.take());
+        let _ = foreign.kill();
+        foreign.wait().unwrap();
     }
 
     /// The check after the owner answered passes only for the same peer process and

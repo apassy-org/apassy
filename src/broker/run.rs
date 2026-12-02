@@ -20,11 +20,15 @@
 //!       flag of the analysis (for example `secret_output`, a secret that goes to a
 //!       host that is not a host of its provider, or a production word); a database
 //!       host from the command that is not a known host of the items; "Always ask me"
-//!       of the item or "Always ask for this agent"; and a production item with
-//!       read-write or admin scope (ADR 0010, ADR 0031 of 2026-11-02): production of
-//!       every source, also the careful default of an item without a label, and no
-//!       production allowance or remembered answer waives it. Production with declared
-//!       read-only scope goes on.
+//!       of the item or "Always ask for this agent"; production of any scope with a
+//!       bouncer brain on another host (ADR 0035); and the production rule for
+//!       read-write or admin scope (ADR 0048, amending ADR 0010 and ADR 0031): a delete
+//!       ([`PRODUCTION_ALWAYS_ASKS`]) asks at each run, an item that is production only
+//!       by default asks until the owner labels it, and a confirmed production item
+//!       asks until the owner allowed production for this item, project, and kind of
+//!       action ("Allow production in PROJECT", with the hosts of that run). With that
+//!       allowance the run goes on to the model step with the production bar.
+//!       Production with declared read-only scope goes on without an allowance.
 //!       A requested code additionally needs an explicit code-covering owner answer
 //!       for this item/project/action. Patterns and models cannot waive that veto.
 //!    2. Without a running bouncer, each run asks the owner. Every remembered route
@@ -33,13 +37,19 @@
 //!       parents) asks the owner: nothing can be remembered there.
 //!    4. Missing user request or declaration asks, including with a remembered answer.
 //!    5. Fitting remembered execution answers keep their action/host checks. An
-//!       existing answer that does not cover this run asks the owner.
+//!       existing answer that does not cover this run asks the owner. A remembered
+//!       answer alone never starts a run with a production item.
 //!    6. A foreign host or project asks. Each credential must cover each host;
 //!       an explicit execution answer can add hosts or cover the foreign project.
-//!    7. An active owner-taught pattern starts the run.
-//!    8. Otherwise the model decides, including first use, read-only production and
-//!       default-source classifications (ADR 0031). Default sources need 80% task
-//!       match even for known safe commands and reads. Calibration cannot lower it.
+//!    7. An active owner-taught pattern starts the run, never one with a production
+//!       item.
+//!    8. Otherwise the model decides, including first use, read-only production,
+//!       production with its allowance, and default-source classifications (ADR 0031).
+//!       Default sources need 80% task match even for known safe commands and reads.
+//!       Production with read-write or admin scope needs the production bar
+//!       ([`Bar::production`], ADR 0048): `PRODUCTION_TASK_MATCH` (90%) task match and
+//!       `PRODUCTION_CONFIDENCE` (90%) for every other needed answer, and a delete asks.
+//!       Calibration cannot lower either level.
 //!       Low confidence asks. Evaluation scopes are retained data, not routing gates.
 //!       A credential that the owner labeled development or local is judged with the
 //!       development defaults for its default risk and reversibility
@@ -49,7 +59,10 @@
 //!    joins it while the state that step 8 checks is the same, else it asks again). It
 //!    names the answers that can take effect. "Allow ACTION in PROJECT"
 //!    and "Allow production" remember an answer with the destination hosts of the run
-//!    after step 8; a production item that already has its allowance is skipped. An
+//!    after step 8; a production item that already has its allowance is skipped. No
+//!    production allowance is offered where the production rule asks in any case (a
+//!    delete, a remote brain, an item that is production only by default), and no
+//!    project answer where every item is confirmed production: it would save nothing. An
 //!    owner denial blocks the pattern of the request. "Allow once" changes neither
 //!    classification nor future authorization. The evaluation setup offer is hidden.
 //! 8. After a decision, the broker checks the vault, the agent, and the rules again.
@@ -93,7 +106,8 @@ use super::approvals::{
     QuestionInfo, QuestionItem, QuestionRefusal, Settled, action_words, baseline_of,
 };
 use super::bouncer::{
-    BouncerClient, BouncerRequest, BouncerVerdict, DecisionContext, Learned, decide_routed,
+    Bar, BouncerClient, BouncerRequest, BouncerVerdict, DecisionContext, Learned,
+    PRODUCTION_ALWAYS_ASKS, decide_routed,
 };
 use super::decide::{BrokerContext, authenticate, lock, locked_response};
 use super::exec::{self, Network, SecretEnv};
@@ -141,6 +155,9 @@ const QUESTION_SUPERSEDED: &str = "A newer call with the same request took over 
 /// The start of the activity text of a run that the owner approved and remembered for the
 /// project. It starts with "Owner approved", so the desktop inbox classifies it as before.
 const OWNER_REMEMBERED: &str = "Owner approved and remembered the answer";
+/// The start of the activity text of a production run with write or admin scope that the
+/// bouncer allowed with the production bar (ADR 0048).
+const BOUNCER_ALLOWED_PRODUCTION: &str = "Allowed by the bouncer · production";
 const RELOCKED: &str =
     "The vault was locked while Apassy checked this request. Send the request again.";
 /// The device of an answer on the Mac.
@@ -452,7 +469,8 @@ struct ItemFacts {
     always_ask: bool,
     /// The environment or the risk of the declaration is only a default.
     weak_source: bool,
-    /// Production from the owner, a value signal, or usage: the hard rule of ADR 0010.
+    /// Production from the owner, a value signal, or usage: the production rule of
+    /// ADR 0048, which a production allowance can open to the production bar.
     production: bool,
     /// Production only by default, without a signal: unconfirmed (ADR 0025 §4, §5).
     unconfirmed: bool,
@@ -695,23 +713,34 @@ fn hard_rules(
         {
             why.push((format!("\"{}\" includes a one-time code: only an explicit owner project answer covering codes can skip this question.", facts.name), ReasonKind::OneTimeCode));
         }
-        let (production, read_only) = production_and_read_only(checked, index);
-        if production && read_only && run.remote_brain {
-            why.push((format!(
-                "\"{}\" is a production credential and the bouncer brain runs on another host: you approve each run in {place}: {}.",
-                facts.name,
-                action_words(run.action)
-            ), ReasonKind::Production));
-        } else if production && !read_only {
-            let mut text = format!(
-                "\"{}\" is a production credential with write or admin scope: you approve each run in {place}: {}.",
-                facts.name,
-                action_words(run.action)
-            );
-            if let Some(Some(unfit)) = known.unfit.get(index) {
-                text.push_str(&format!(" The allowance does not cover this run: {unfit}."));
-            }
-            why.push((text, ReasonKind::Production));
+        // ADR 0048: a fitting production allowance opens the production bar instead.
+        if let Some(rule) = production_rule(checked, run, index).filter(|rule| {
+            *rule != ProductionRule::Allowance || !known.answer.get(index).copied().unwrap_or(false)
+        }) {
+            let unfit = known
+                .unfit
+                .get(index)
+                .copied()
+                .flatten()
+                .map(|unfit| format!(" The allowance does not cover this run: {unfit}."))
+                .unwrap_or_default();
+            let name = &facts.name;
+            let action = action_words(run.action);
+            why.push(match rule {
+                // ADR 0035: production data stays on this Mac, read-only too.
+                ProductionRule::RemoteBrain => (format!(
+                    "\"{name}\" is a production credential and the bouncer brain runs on another host: you approve each run in {place}: {action}."
+                ), ReasonKind::Production),
+                ProductionRule::Delete => (format!(
+                    "\"{name}\" is a production credential: you approve each delete in {place}."
+                ), ReasonKind::ProductionDelete),
+                ProductionRule::Unconfirmed => (format!(
+                    "\"{name}\" is a production credential with write or admin scope: you approve each run in {place}: {action}.{unfit}"
+                ), ReasonKind::Production),
+                ProductionRule::Allowance => (format!(
+                    "\"{name}\" is a production credential with write or admin scope, without your allowance for {action} in {place}.{unfit}"
+                ), ReasonKind::ProductionAllowance),
+            });
         }
         if facts.standing == Standing::AlwaysAsk {
             why.push((
@@ -798,6 +827,8 @@ fn route<F: FnMut() -> Result<(), String>>(
             ReasonKind::MissingDeclaration,
         );
     }
+    // ADR 0048: a remembered answer alone never starts a run with a production item.
+    // The bouncer must also say yes, each time.
     if !checked
         .declarations
         .iter()
@@ -859,6 +890,7 @@ fn route<F: FnMut() -> Result<(), String>>(
             );
         }
     }
+    // Nor does an owner-taught pattern (ADR 0010, ADR 0048).
     if run.pattern
         && !checked
             .declarations
@@ -880,6 +912,59 @@ fn cloud_route(checked: &Checked, run: &RunFacts<'_>, known: &Known) -> Route {
         text.push_str(&note);
     }
     Route::Ask(text, ReasonKind::CloudAgent)
+}
+
+/// Why the production rule asks the owner about one item (ADR 0048).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProductionRule {
+    /// The bouncer brain runs on another host: each production run asks, read-only too
+    /// (ADR 0035).
+    RemoteBrain,
+    /// A delete with write or admin scope asks at each run ([`PRODUCTION_ALWAYS_ASKS`]).
+    Delete,
+    /// Write or admin scope of an item that is production only by default: it asks
+    /// until the owner labels it ("Allow as dev" or "Allow as prod").
+    Unconfirmed,
+    /// Write or admin scope of a confirmed production item: it asks until the owner
+    /// allowed production for the item, the project, and the kind of action. With that
+    /// allowance the run goes on to the production bar ([`Bar::production`]).
+    Allowance,
+}
+
+/// The production rule of item `index` before any remembered answer: `None` for an item
+/// that is not production, and for production with declared read-only scope and a local
+/// bouncer brain.
+fn production_rule(checked: &Checked, run: &RunFacts<'_>, index: usize) -> Option<ProductionRule> {
+    let (production, read_only) = production_and_read_only(checked, index);
+    if !production {
+        None
+    } else if run.remote_brain {
+        Some(ProductionRule::RemoteBrain)
+    } else if read_only {
+        None
+    } else if PRODUCTION_ALWAYS_ASKS.contains(&run.action) {
+        Some(ProductionRule::Delete)
+    } else if checked
+        .facts
+        .get(index)
+        .is_some_and(|facts| facts.production)
+    {
+        Some(ProductionRule::Allowance)
+    } else {
+        Some(ProductionRule::Unconfirmed)
+    }
+}
+
+/// The production bar of the model step ([`Bar::production`]): the kind of action of the
+/// run when an item is production with write or admin scope. The route sends such a run
+/// to the model only with a fitting production allowance for each such item.
+fn production_bar(checked: &Checked, run: &RunFacts<'_>) -> Option<ActionKind> {
+    (0..checked.facts.len())
+        .any(|index| {
+            let (production, read_only) = production_and_read_only(checked, index);
+            production && !read_only
+        })
+        .then_some(run.action)
 }
 
 /// Whether an item of the run is production (from any source), and whether its declared
@@ -934,8 +1019,8 @@ fn remember_blocker<F: FnMut() -> Result<(), String>>(
 /// The `noremember` word of a question (ADR 0046): empty when it offered a remembered
 /// answer or another sentence says why not (`every_time`); else the first condition it
 /// did not meet. Every condition can hold while nothing is offered: a production
-/// credential, where the production rule asks in any case (`valid_answers`), behind an
-/// earlier hard rule such as a one-time code.
+/// credential, where the production rule asks in any case or every item has its
+/// allowance (`valid_answers`), behind an earlier hard rule such as a one-time code.
 fn noremember_word(
     offered: &str,
     every_time: Option<&str>,
@@ -964,15 +1049,17 @@ fn valid_answers<F: FnMut() -> Result<(), String>>(
         AnswerKind::Disconnect,
     ];
     let can_remember = remember_blocker(checked, run, certain, ready).is_none();
-    // The production rule asks whatever the owner answered before, so a new allowance
+    // Where the production rule asks whatever the owner answered before (a remote
+    // brain, a delete, an item that is production only by default), a new allowance
     // would change nothing: the owner ticks "Remember" and the same question comes back.
+    // ADR 0048: the allowance of a confirmed production item with write or admin scope
+    // counts; with it, later runs go to the production bar.
     let production_asks = (0..checked.facts.len()).any(|index| {
-        let (production, read_only) = production_and_read_only(checked, index);
-        production && (!read_only || run.remote_brain)
+        production_rule(checked, run, index).is_some_and(|rule| rule != ProductionRule::Allowance)
     });
-    // A project answer saves nothing for a production item, so with only those it is the
-    // same empty promise.
-    let saves_nothing = production_asks && checked.facts.iter().all(|facts| facts.production);
+    // A project answer saves nothing for a confirmed production item (`save_answer`), so
+    // with only those it is an empty promise.
+    let saves_nothing = checked.facts.iter().all(|facts| facts.production);
     if can_remember && !production_waiting && !saves_nothing {
         valid.push(AnswerKind::InProject(run.action));
     } else if can_remember && production_waiting && !production_asks {
@@ -1346,7 +1433,8 @@ fn run_inner(
         analysis.flags.retain(|flag| flag != DB_HOST_FLAG);
     }
     // A default source keeps its sensitive declaration and needs 80% task match at
-    // the model step (ADR 0031). Production write/admin asks in `route`, before it.
+    // the model step (ADR 0031). Production write/admin asks in `route` without its
+    // allowance, and meets the production bar with it (ADR 0048).
     let default_source = checked.facts.iter().any(|facts| facts.weak_source);
     let context = DecisionContext {
         analysis: &analysis,
@@ -1423,6 +1511,10 @@ fn run_inner(
         Some(_) => cloud_route(&checked, &run_facts, &known),
         None => route(&checked, &run_facts, &known, &mut ready),
     };
+    let bar = Bar {
+        default_source,
+        production: production_bar(&checked, &run_facts),
+    };
     let bouncer_request = BouncerRequest {
         user_request: user_request.to_owned(),
         command: request.command.join(" "),
@@ -1464,6 +1556,7 @@ fn run_inner(
                 thresholds: learned.learned.thresholds,
                 routed: true,
                 default_source,
+                production: bar.production,
             },
         )),
         _ => None,
@@ -1477,7 +1570,7 @@ fn run_inner(
                 thresholds: learned.learned.thresholds,
                 pattern: None,
             },
-            default_source,
+            bar,
         );
         if decision.ask_owner {
             Route::Ask(decision.note, decision.reason)
@@ -1489,6 +1582,12 @@ fn run_inner(
     };
     let (route_kind, reason_kind, verdict_kind) = match &route {
         Route::Ask(_, reason) => (RouteKind::Owner, *reason, VerdictKind::Asked),
+        // ADR 0048: the History row and the decision log name a production run.
+        Route::Model if bar.production.is_some() => (
+            RouteKind::Bouncer,
+            ReasonKind::ProductionAllowed,
+            VerdictKind::Allowed,
+        ),
         Route::Model => (
             RouteKind::Bouncer,
             ReasonKind::ModelAllowed,
@@ -1532,7 +1631,7 @@ fn run_inner(
                     thresholds: learned.learned.thresholds,
                     pattern: None,
                 },
-                default_source,
+                bar,
             )
             .note
         }
@@ -1682,9 +1781,14 @@ fn run_inner(
             always_ask: facts.asks_always(),
         })
         .collect();
-    // The activity log names an approval on the iPhone. The answer to the agent keeps
-    // `decided_by`, and the inbox reads the prefix "Owner approved" in both cases.
-    let mut logged_decided_by = decided_by;
+    // The activity log names an approval on the iPhone and a production run that the
+    // bouncer allowed (ADR 0048). The answer to the agent keeps `decided_by`, and the
+    // inbox reads the prefix "Owner approved" in both cases.
+    let mut logged_decided_by = if reason_kind == ReasonKind::ProductionAllowed {
+        BOUNCER_ALLOWED_PRODUCTION
+    } else {
+        decided_by
+    };
     let mut answered_on = String::new();
     // The decision log entry (ADR 0009). It has no secret value.
     let logged = LoggedRequest {
@@ -2299,6 +2403,10 @@ fn run_inner(
         network.map_or_else(Network::default, Network::from),
         ctx.run_timeout,
         |cmd, prepare| {
+            // The fields that are not secret go in as they are (ADR 0049).
+            for plain in &secrets.plain {
+                cmd.env(&plain.name, plain.value.as_str());
+            }
             if let Some(a) = &access_admission {
                 let guard = lock(&ctx.vault);
                 let Some(vault) = guard.as_ref().filter(|v| a.live_in(v)) else {
@@ -2359,7 +2467,7 @@ fn run_inner(
                     action_words(choice.action),
                     choice.project.label,
                     if choice.production {
-                        " This includes production for this kind of action only."
+                        " For production, the bouncer judges each later run of this kind with a stricter bar."
                     } else {
                         ""
                     }
@@ -2581,6 +2689,13 @@ fn check_inner(
                 ));
             }
         }
+        // Each extra variable in placeholder mode is a placeholder too (ADR 0049).
+        placeholder_names.extend(
+            extra
+                .iter()
+                .filter(|extra| matches!(extra.delivery, EnvDelivery::Placeholder(_)))
+                .map(|extra| extra.env_name.clone()),
+        );
         env_names.extend(extra.into_iter().map(|extra| extra.env_name));
         if includes_code && request.items.contains(item_id) {
             if !unique_env_names.insert(code_name.clone()) {
@@ -3011,6 +3126,10 @@ pub(super) fn spawn_in_session(
 /// `masks` has the real value behind each placeholder, so the output never shows it.
 struct RunSecrets {
     env: Vec<SecretEnv>,
+    /// The fields that are not secret of an item with several fields (ADR 0049): in the
+    /// environment as they are, with no length floor. A value of four bytes or more is
+    /// also in `masks`, so the output never shows it.
+    plain: Vec<SecretEnv>,
     masks: Vec<SecretEnv>,
     proxied: Vec<ProxySecret>,
     codes: Vec<(String, crate::otp::Totp)>,
@@ -3033,6 +3152,7 @@ fn read_secrets(
 fn read_secret_values(vault: &Vault, items: &[u64], codes: &[u64]) -> Result<RunSecrets, String> {
     let mut secrets = RunSecrets {
         env: Vec::new(),
+        plain: Vec::new(),
         masks: Vec::new(),
         proxied: Vec::new(),
         codes: Vec::new(),
@@ -3059,11 +3179,37 @@ fn read_secret_values(vault: &Vault, items: &[u64], codes: &[u64]) -> Result<Run
         let extra = vault
             .run_extra_bindings(*item_id)
             .map_err(|error| error.message(*item_id))?;
+        // ADR 0049: the fields that are not secret of an item with several fields.
+        let plain_fields: Vec<String> = vault
+            .field_envs(*item_id)
+            .map_err(|_| format!("The broker cannot read the fields of item {item_id}."))?
+            .into_iter()
+            .filter(|field| !field.secret)
+            .map(|field| field.field)
+            .collect();
         for binding in std::iter::once(binding).chain(extra) {
             let value = vault
                 .reveal(*item_id, &binding.field)
                 .map_err(|_| format!("Item {item_id} has no value in field {}.", binding.field))?
                 .into_zeroizing();
+            if matches!(binding.delivery, EnvDelivery::Value)
+                && plain_fields.contains(&binding.field)
+            {
+                // The agent chose `secret: false`, so the flag is no protection: every value
+                // of four bytes or more is masked in the output as a secret is. Only a
+                // shorter value (a port) has no floor and stays as it is.
+                if value.len() >= crate::vault::request_fields::MIN_SECRET_BYTES {
+                    secrets.masks.push(SecretEnv {
+                        name: binding.env_name.clone(),
+                        value: value.clone(),
+                    });
+                }
+                secrets.plain.push(SecretEnv {
+                    name: binding.env_name,
+                    value,
+                });
+                continue;
+            }
             let EnvDelivery::Placeholder(hosts) = &binding.delivery else {
                 secrets.env.push(SecretEnv {
                     name: binding.env_name,

@@ -45,6 +45,9 @@ final class RootModel {
     let answerSigners: any AnswerSigners
     /// The owner opened the notification of a question: the vault tabs show Questions.
     var questionsRequested = false
+    /// "Connect this iPhone" of Requests, asked from another flow (`connectInstead`): Requests
+    /// opens it, with the device link that was scanned there, if any.
+    private(set) var connectRequest: ConnectRequest?
     /// Imports from and exports to another app (Apple's credential exchange).
     private(set) var exchange: CredentialExchangeModel?
     /// An import token that arrived before the vault model existed (a cold start).
@@ -69,6 +72,7 @@ final class RootModel {
         companion = AppModel()
         settings = VaultSettings(defaults: world.sharedSettings())
         answerSigners = Self.makeAnswerSigners(world: world)
+        companion.connectInstead = { [weak self] code in self?.connectInstead(code: code) }
     }
 
     /// The root of the demo: its models are in memory, and the companion has no pairing.
@@ -82,6 +86,7 @@ final class RootModel {
         vault = demo.vault
         questions = demo.questions
         agents = demo.agents
+        companion.connectInstead = { [weak self] code in self?.connectInstead(code: code) }
     }
 
     /// "Not available in the demo" for an action that needs a Mac, the relay, or iOS outside the app.
@@ -194,7 +199,7 @@ final class RootModel {
     private func prepareCompanion(code: String) -> String? {
         guard case .pairing(let model) = companion.phase else {
             return
-                "This iPhone is already paired with a Mac on Wi-Fi, and that pairing is for one Mac. To answer several Macs, on each Mac open Apassy > Settings > Devices and select “Add an iPhone or a Mac…”."
+                "This iPhone is already paired with a Mac on Wi-Fi. To answer another Mac, on that Mac open Apassy › Settings › Devices › Add a Device…"
         }
         return model.receiveCode(code)
     }
@@ -267,6 +272,60 @@ final class RootModel {
         joinTeam(purpose: .approvals)
     }
 
+    // MARK: One way in
+
+    /// The flow that takes the code of "Add a Device…" on the Mac, instead of a Wi-Fi pairing: the
+    /// Mac makes no new Wi-Fi codes (ADR 0028). `code` is a device link or a Connect code that the
+    /// Wi-Fi scanner read, or nil for "Connect this iPhone" of its welcome.
+    ///
+    /// - A Connect code: the join of Apassy Connect.
+    /// - With a vault on this iPhone: "Connect this iPhone" of Requests, with the device link.
+    /// - Without one: "Approve agent runs", which adds the vault of the Mac with its approvals.
+    func connectInstead(code: String?) {
+        guard !isDemo else { return showNotAvailableInDemo() }
+        leaveCompanionPairing()
+        if let code, case .connect(let connectCode) = ApassyCode.classify(code) {
+            return joinConnect(code: connectCode)
+        }
+        if vault?.hasVault == true {
+            connectRequest = ConnectRequest(code: code)
+            questionsRequested = true
+        } else {
+            approveOnly()
+            if let code, case .join(let model) = screen { model.handleCode(code) }
+        }
+    }
+
+    /// Requests takes the pending "Connect this iPhone".
+    func takeConnectRequest() -> ConnectRequest? {
+        defer { connectRequest = nil }
+        return connectRequest
+    }
+
+    /// A code of Apassy Connect read by another scanner: the join of Connect (the name of this
+    /// iPhone, then the six words), over the screen that shows now. It adds no vault.
+    func joinConnect(code: String) {
+        guard !isDemo else { return showNotAvailableInDemo() }
+        addVault()
+        joinTeam()
+        if case .join(let model) = screen { model.handleCode(code) }
+    }
+
+    /// The sheet of "Connect this iPhone" closed: the flow of a code that it handed on opens now.
+    /// Returns whether this iPhone was connected, so the host can open Requests.
+    @discardableResult
+    func connectSheetDismissed() -> Bool {
+        guard let questions else { return false }
+        let step = questions.attach
+        questions.dismissAttach()
+        switch step {
+        case .companion?: openPreparedCompanion()
+        case .connect(let code)?: joinConnect(code: code)
+        default: break
+        }
+        return step == .attached
+    }
+
     /// "Vault in iCloud Drive" on the approvals instructions: the vault comes from Files, and
     /// Requests connects it after.
     func approvalsFromICloud() {
@@ -293,11 +352,14 @@ final class RootModel {
         switch phase {
         case .background:
             if case .iCloud(let model) = screen { model.enterBackground() }
+            exchange?.enterBackground()
             vault.enterBackground()
         case .active:
             if case .iCloud(let model) = screen { model.enterForeground() }
             vault.enterForeground()
-        case .inactive: break
+        case .inactive:
+            // The Face ID prompt and the camera dialog of the app keep what they show.
+            vault.enterInactive(appPrompt: PrivacyCover.shared.hasSystemPrompt)
         }
     }
 
@@ -422,14 +484,26 @@ final class RootModel {
     }
 }
 
+/// "Connect this iPhone" asked from another flow, for Requests to open.
+struct ConnectRequest: Equatable {
+    let id = UUID()
+    /// The device link that the other flow read, or nil.
+    let code: String?
+}
+
 /// The app as it is: the core over the App Group folder, the App Group defaults, the keychain, the
 /// AutoFill identity store, APNs, and the pasteboard (`AppWorld`).
 @MainActor
 final class LiveAppWorld: AppWorld {
-    private let publisher: IdentityPublisher
+    /// One wanted state of the AutoFill identities, written in order (`AutoFillIdentityPublisher`).
+    private let publisher: AutoFillIdentityPublisher
 
     init() {
-        publisher = IdentityPublisher()
+        publisher = AutoFillIdentityPublisher(
+            store: AutoFillIdentityPublisher.Store(
+                replace: { identities, vaultID in try await CredentialIdentitySync.replace(with: identities, vaultID: vaultID) },
+                removeAll: { try await CredentialIdentitySync.removeAll() },
+                isBusy: { CredentialIdentitySync.isBusy($0) }))
     }
 
     func copy(_ value: String, secret: Bool, clearAfter: ClearAfter) {
@@ -455,48 +529,11 @@ final class LiveAppWorld: AppWorld {
         publisher.replace(identities, vaultID: vaultID)
     }
 
-    func removeAllIdentities() async { publisher.removeAll() }
+    func removeAllIdentities() async { await publisher.removeAll() }
 
     func pushPermission() -> any PushPermission { PushRegistrar.shared }
 
     func endFaceIDWindow() { FaceIDWindow.app.end() }
-}
-
-/// Gives iOS the logins, passkeys, and one-time passwords for AutoFill without holding up the vault: the identity store
-/// of iOS can take long to answer (in the Simulator it sometimes never does), and the list is only
-/// a hint. The latest request wins: a request that a newer one overtook while it waited is
-/// skipped, a call that does not end holds up the next one for 10 s at most, and a removal never
-/// waits, so usernames leave iOS when the vault leaves this iPhone.
-@MainActor
-private final class IdentityPublisher {
-    private var generation = 0
-    /// The request whose call to iOS runs now.
-    private var running: Int?
-
-    func replace(_ identities: IdentitySet, vaultID: String) {
-        submit(waits: true) { await CredentialIdentitySync.replace(with: identities, vaultID: vaultID) }
-    }
-
-    func removeAll() {
-        submit(waits: false) { await CredentialIdentitySync.removeAll() }
-    }
-
-    private func submit(waits: Bool, _ work: @escaping @Sendable () async -> Void) {
-        generation += 1
-        let mine = generation
-        Task { [weak self] in
-            guard let self else { return }
-            var waited = 0
-            while waits, running != nil, waited < 100 {
-                try? await Task.sleep(for: .milliseconds(100))
-                waited += 1
-            }
-            guard mine == generation else { return }
-            running = mine
-            await work()
-            if running == mine { running = nil }
-        }
-    }
 }
 
 /// One export of the credential exchange: the sheet of the system, then the hand-off with the same

@@ -182,8 +182,24 @@ actor SpyVaultService: VaultService {
     private var pasteHook: (@Sendable () async throws -> Void)?
 
     func setSaveHook(_ hook: (@Sendable () async throws -> Void)?) { saveHook = hook }
+
+    /// The passkey imports, and a hook that runs in each before the vault takes it.
+    private(set) var passkeyImportCount = 0
+    private var passkeyImportHook: (@Sendable () async -> Void)?
+
+    func setPasskeyImportHook(_ hook: (@Sendable () async -> Void)?) { passkeyImportHook = hook }
     func setDetectHook(_ hook: (@Sendable () async throws -> Void)?) { detectHook = hook }
     func setPasteHook(_ hook: (@Sendable () async throws -> Void)?) { pasteHook = hook }
+
+    /// Run before the read of a secret, a code, an item, the identities, or the export, so a
+    /// lifecycle test can change the app while the call is in flight.
+    private var readHooks: [ReadCall: @Sendable () async -> Void] = [:]
+
+    enum ReadCall: Hashable, Sendable {
+        case reveal, totp, item, identitySet, credentialExport
+    }
+
+    func setReadHook(_ call: ReadCall, _ hook: (@Sendable () async -> Void)?) { readHooks[call] = hook }
 
     private struct State {
         var syncCount = 0
@@ -362,6 +378,7 @@ actor SpyVaultService: VaultService {
         return olderRows ? rows.map(older) : rows
     }
     func item(id: UInt64) async throws -> ItemDetail {
+        await readHooks[.item]?()
         var detail = try await inner.item(id: id)
         guard olderRows else { return detail }
         detail.row = older(detail.row)
@@ -372,8 +389,14 @@ actor SpyVaultService: VaultService {
         detail.environmentSource = nil
         return detail
     }
-    func reveal(id: UInt64, field: String) async throws -> String { try await inner.reveal(id: id, field: field) }
-    func totp(id: UInt64, field: String) async throws -> TotpCode { try await inner.totp(id: id, field: field) }
+    func reveal(id: UInt64, field: String) async throws -> String {
+        await readHooks[.reveal]?()
+        return try await inner.reveal(id: id, field: field)
+    }
+    func totp(id: UInt64, field: String) async throws -> TotpCode {
+        await readHooks[.totp]?()
+        return try await inner.totp(id: id, field: field)
+    }
     func history(id: UInt64) async throws -> [ItemEvent] { try await inner.history(id: id) }
     func save(id: UInt64?, revision: UInt64?, draft: ItemDraft) async throws -> SavedItem {
         saveCalls.append(SaveCall(id: id, revision: revision, draft: draft))
@@ -436,7 +459,10 @@ actor SpyVaultService: VaultService {
     func autofillList(domains: [String]) async throws -> AutofillList { try await inner.autofillList(domains: domains) }
     func autofillCredential(id: UInt64) async throws -> FillCredential { try await inner.autofillCredential(id: id) }
     func credentialIdentities() async throws -> [CredentialIdentity] { try await inner.credentialIdentities() }
-    func identitySet() async throws -> IdentitySet { try await inner.identitySet() }
+    func identitySet() async throws -> IdentitySet {
+        await readHooks[.identitySet]?()
+        return try await inner.identitySet()
+    }
 
     // Passkeys
     func passkeys(rpID: String, allowed: [Data]) async throws -> [PasskeyCandidate] {
@@ -449,12 +475,17 @@ actor SpyVaultService: VaultService {
         try await inner.passkeyRegister(request)
     }
     func passkeyImport(_ accounts: [PasskeyImportAccount]) async throws -> PasskeyImportResult {
-        try await inner.passkeyImport(accounts)
+        passkeyImportCount += 1
+        await passkeyImportHook?()
+        return try await inner.passkeyImport(accounts)
     }
     func passkeyRemove(id: UInt64, revision: UInt64) async throws {
         try await inner.passkeyRemove(id: id, revision: revision)
     }
-    func credentialExport() async throws -> CredentialExport { try await inner.credentialExport() }
+    func credentialExport() async throws -> CredentialExport {
+        await readHooks[.credentialExport]?()
+        return try await inner.credentialExport()
+    }
 
     // 5.11, with `organize` only; else the answers of the defaults of `VaultService`.
     private nonisolated func requireOrganize(_ what: String) throws {

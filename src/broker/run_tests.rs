@@ -47,6 +47,7 @@ fn an_early_refusal_links_known_item_uses_to_its_decision_and_project() {
         bouncer: None,
         model_gate: None,
         prompts: Arc::new(super::super::prompts::PromptStore::new(vec![])),
+        program_dir: std::path::PathBuf::new(),
     };
     let response = evaluate(&ctx, token.expose(), &request);
     assert!(!response.ok);
@@ -245,9 +246,10 @@ fn legacy_schema_twenty_scopes_neither_require_setup_nor_waive_vetoes() {
             ));
             checked.declarations[0].as_mut().unwrap().environment = Environment::Production;
             checked.facts[0].production = true;
+            // ADR 0048: production write scope asks until the owner allows production.
             assert!(matches!(
                 route(&checked, &facts, &known, &mut ready),
-                Route::Ask(_, ReasonKind::Production)
+                Route::Ask(_, ReasonKind::ProductionAllowance)
             ));
             checked.declarations[0].as_mut().unwrap().scope = Scope::ReadOnly;
             assert_eq!(route(&checked, &facts, &known, &mut ready), Route::Model);
@@ -394,8 +396,8 @@ fn the_decision_meta_names_the_request_kind() {
 /// as production. After the label (the broker saves it with
 /// `Vault::set_declaration_environment`), a writing command that matches the task goes
 /// to the bouncer brain with the development thresholds and runs without a question. A
-/// provider-strong or owner-set high risk keeps asking, and "Allow as prod" keeps the
-/// production write/admin question.
+/// provider-strong or owner-set high risk keeps asking, and "Allow as prod" asks for the
+/// production allowance of a write/admin credential (ADR 0048).
 #[test]
 fn a_development_label_is_judged_with_the_development_defaults() {
     let dir = tempfile::tempdir().unwrap();
@@ -499,7 +501,10 @@ fn a_development_label_is_judged_with_the_development_defaults() {
             &verdict(task_match),
             &context,
             &Learned::default(),
-            default_source,
+            Bar {
+                default_source,
+                production: None,
+            },
         )
     };
 
@@ -594,8 +599,8 @@ fn a_development_label_is_judged_with_the_development_defaults() {
     assert!(decide(&checked, 0.9).ask_owner);
 
     // "Allow as prod" on an unlabeled credential, and a development label changed to
-    // production: production write/admin asks before the brain, with the careful
-    // defaults again.
+    // production: production write/admin asks for its allowance before the brain, with
+    // the careful defaults again.
     for start in [Environment::Production, Environment::Development] {
         store(&mut vault, &unlabeled, all(DeclarationSource::Default));
         vault.set_declaration_environment(item.id, start).unwrap();
@@ -615,7 +620,7 @@ fn a_development_label_is_judged_with_the_development_defaults() {
         assert!(
             matches!(
                 route_of(&vault, &checked),
-                Route::Ask(_, ReasonKind::Production)
+                Route::Ask(_, ReasonKind::ProductionAllowance)
             ),
             "{start:?}"
         );
@@ -785,8 +790,9 @@ fn a_classification_labels_only_the_first_unconfirmed_item() {
     assert_eq!(first_unconfirmed(&checked), None);
 }
 
-/// The production rule asks at each write, so the card offers no allowance that it would
-/// ignore. Declared read-only scope with a local brain is where an allowance still counts.
+/// ADR 0048: the card offers a production allowance only where it can count: write or
+/// admin scope and read-only scope with a local brain. A remote brain and a delete ask in
+/// any case, so they offer none, and a project answer saves nothing for a production item.
 #[test]
 fn only_a_production_allowance_that_can_count_is_offered() {
     let dir = tempfile::tempdir().unwrap();
@@ -853,23 +859,39 @@ fn only_a_production_allowance_that_can_count_is_offered() {
         host_session: None,
     };
     let analysis = Analysis::default();
-    let offers = |checked: &Checked, remote_brain: bool| {
+    let offers_for = |checked: &Checked, remote_brain: bool, action: ActionKind| {
         let facts = RunFacts {
             analysis: &analysis,
             has_user_request: true,
             pattern: false,
-            action: ActionKind::Change,
+            action,
             hosts: &[],
             remote_brain,
         };
         let mut ready = Readiness::new(|| Ok(()));
-        valid_answers(checked, &facts, Some(ActionKind::Change), true, &mut ready)
-            .contains(&AnswerKind::Production(ActionKind::Change))
+        valid_answers(checked, &facts, Some(action), true, &mut ready)
+            .contains(&AnswerKind::Production(action))
     };
+    let offers = |checked: &Checked, remote_brain: bool| {
+        offers_for(checked, remote_brain, ActionKind::Change)
+    };
+    for scope in [Scope::ReadWrite, Scope::Admin] {
+        declare(&mut vault, scope);
+        let checked = check(&vault, &agent, &request).unwrap();
+        assert!(offers(&checked, false), "{scope:?}");
+        assert!(
+            !offers(&checked, true),
+            "{scope:?}: a remote brain asks in any case"
+        );
+        assert!(
+            !offers_for(&checked, false, ActionKind::Delete),
+            "{scope:?}: a delete asks in any case"
+        );
+        assert!(offers_for(&checked, false, ActionKind::Deploy), "{scope:?}");
+    }
     declare(&mut vault, Scope::ReadWrite);
     let checked = check(&vault, &agent, &request).unwrap();
-    assert!(!offers(&checked, false));
-    // With an older allowance a project answer would save nothing for this item.
+    // With its allowance a project answer would save nothing for this item.
     let facts = RunFacts {
         analysis: &analysis,
         has_user_request: true,
@@ -1093,8 +1115,9 @@ fn a_timed_out_question_saved_later_covers_the_next_run() {
 }
 
 /// ADR 0046: the word of a question that offered nothing. A confirmed production
-/// credential with write scope meets every condition of a remembered answer, and the
-/// card offers none, because the production rule asks in any case: the word says
+/// credential with admin scope meets every condition of a remembered answer. With a
+/// local brain the card offers its production allowance (ADR 0048); with a remote brain
+/// it offers none, because the production rule asks in any case: the word says
 /// `production`.
 #[test]
 fn a_production_question_that_offers_nothing_stores_the_production_word() {
@@ -1183,6 +1206,21 @@ fn a_production_question_that_offers_nothing_stores_the_production_word() {
     );
     let valid = valid_answers(&checked, &facts, certain, true, &mut ready);
     assert!(
+        valid.contains(&AnswerKind::Production(ActionKind::Change)),
+        "{valid:?}"
+    );
+    assert!(
+        !valid
+            .iter()
+            .any(|answer| matches!(answer, AnswerKind::InProject(_))),
+        "{valid:?}"
+    );
+    let remote = RunFacts {
+        remote_brain: true,
+        ..facts
+    };
+    let valid = valid_answers(&checked, &remote, certain, true, &mut ready);
+    assert!(
         !valid
             .iter()
             .any(|answer| matches!(answer, AnswerKind::InProject(_) | AnswerKind::Production(_))),
@@ -1192,8 +1230,396 @@ fn a_production_question_that_offers_nothing_stores_the_production_word() {
         noremember_word(
             "",
             None,
-            remember_blocker(&checked, &facts, certain, &mut ready)
+            remember_blocker(&checked, &remote, certain, &mut ready)
         ),
         "production"
+    );
+}
+
+/// A synthetic API key in a project with `.git`, declared by the owner with `environment`
+/// and `scope`, for an agent that sees all credentials.
+fn owner_declared(
+    environment: Environment,
+    scope: Scope,
+) -> (tempfile::TempDir, PathBuf, Vault, AgentSummary, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("project");
+    std::fs::create_dir_all(cwd.join(".git")).unwrap();
+    let mut vault = Vault::create(&dir.path().join("vault.db"), "synthetic-prod-bar").unwrap();
+    vault.unlock("synthetic-prod-bar").unwrap();
+    let item = vault
+        .add(ItemDraft {
+            title: "Synthetic home token".into(),
+            kind: CredentialKind::ApiKey,
+            notes: String::new(),
+            tags: vec![],
+            fields: vec![Field {
+                name: "token".into(),
+                value: SecretValue::new("FAKE-prod-bar-only".into()),
+                secret: true,
+            }],
+        })
+        .unwrap();
+    vault
+        .set_env_binding(item.id, "SYNTH_HOME_TOKEN", "token")
+        .unwrap();
+    vault
+        .save_declaration(
+            item.id,
+            &Declaration {
+                project: "project".to_owned(),
+                environment,
+                risk: RiskLevel::Medium,
+                scope,
+                reversibility: Reversibility::Reversible,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    vault
+        .set_declaration_sources(item.id, &DeclarationSources::default())
+        .unwrap();
+    let (agent, _) = vault.register_agent("Synthetic home agent").unwrap();
+    vault.set_agent_sees_all(agent.id, true).unwrap();
+    (dir, cwd, vault, agent, item.id)
+}
+
+fn scored(facts: &[(&str, f64)]) -> BouncerVerdict {
+    BouncerVerdict::Scored {
+        facts: facts
+            .iter()
+            .map(|(name, probability)| crate::broker::bouncer::Fact {
+                name: (*name).to_owned(),
+                probability: *probability,
+            })
+            .collect(),
+        model: None,
+    }
+}
+
+/// ADR 0048 (owner, 2026-12-01: "The bouncer should also work for production, but be
+/// more sensitive"): the first production write asks and offers "Allow production in
+/// PROJECT". After that answer a fitting run goes to the bouncer, which judges it with the
+/// production bar; a close task match, an unsure answer, a delete, a flag, another host,
+/// a remote brain, a missing bouncer, or a pattern alone still ask.
+#[test]
+fn a_production_write_asks_once_then_meets_the_production_bar() {
+    let (_dir, cwd, mut vault, agent, item) =
+        owner_declared(Environment::Production, Scope::ReadWrite);
+    let items = [item];
+    let command = vec![
+        "git".to_owned(),
+        "commit".into(),
+        "-m".into(),
+        "synthetic".into(),
+    ];
+    let request = RunRequest {
+        access_request_id: None,
+        codes: Default::default(),
+        items: &items,
+        command: &command,
+        cwd: cwd.to_str().unwrap(),
+        purpose: "Turn on the hallway light.",
+        path: Some("/usr/bin:/bin"),
+        user_request: Some("Turn on the hallway light."),
+        host_session: None,
+    };
+    let clean = Analysis::default();
+    let change = RunFacts {
+        analysis: &clean,
+        has_user_request: true,
+        pattern: false,
+        action: ActionKind::Change,
+        hosts: &[],
+        remote_brain: false,
+    };
+    let certain = Some(ActionKind::Change);
+    let known_for = |vault: &Vault, checked: &Checked, facts: &RunFacts<'_>| {
+        known_state(
+            vault,
+            &items,
+            checked,
+            facts.action,
+            Some(facts.action),
+            facts.hosts,
+        )
+    };
+    let route_of = |vault: &Vault, checked: &Checked, facts: &RunFacts<'_>| {
+        let mut ready = Readiness::new(|| Ok(()));
+        route(
+            checked,
+            facts,
+            &known_for(vault, checked, facts),
+            &mut ready,
+        )
+    };
+
+    // 1. The first production write asks and offers its allowance, not a project answer.
+    let checked = check(&vault, &agent, &request).unwrap();
+    assert!(checked.facts[0].production && !checked.facts[0].unconfirmed);
+    let Route::Ask(why, reason) = route_of(&vault, &checked, &change) else {
+        panic!("the first production write asks");
+    };
+    assert_eq!(reason, ReasonKind::ProductionAllowance);
+    assert!(why.contains("write or admin scope"), "{why}");
+    let mut ready = Readiness::new(|| Ok(()));
+    let valid = valid_answers(&checked, &change, certain, true, &mut ready);
+    assert!(
+        valid.contains(&AnswerKind::Production(ActionKind::Change)),
+        "{valid:?}"
+    );
+    assert!(!valid.contains(&AnswerKind::InProject(ActionKind::Change)));
+    assert_eq!(production_bar(&checked, &change), Some(ActionKind::Change));
+
+    // 2. The owner answers "Allow production in PROJECT" for changes.
+    let choice = AnswerChoice {
+        project: checked.project.clone().expect("a project"),
+        action: ActionKind::Change,
+        production: true,
+    };
+    assert_eq!(
+        save_answer(&mut vault, &checked, &items, &choice, ANSWERED_ON_MAC, &[]),
+        Ok(1)
+    );
+    let checked = check(&vault, &agent, &request).unwrap();
+    assert_eq!(known_for(&vault, &checked, &change).answer, vec![true]);
+    assert_eq!(route_of(&vault, &checked, &change), Route::Model);
+    // A remembered answer or a pattern alone never starts the run: the bouncer decides.
+    let taught = RunFacts {
+        pattern: true,
+        ..change
+    };
+    assert_eq!(route_of(&vault, &checked, &taught), Route::Model);
+    let mut ready = Readiness::new(|| Ok(()));
+    assert!(
+        valid_answers(&checked, &change, certain, false, &mut ready)
+            .iter()
+            .all(|answer| !matches!(answer, AnswerKind::InProject(_) | AnswerKind::Production(_))),
+        "nothing more to remember: the bouncer judges each run"
+    );
+
+    // 3. The model step with the production bar.
+    let context = DecisionContext {
+        analysis: &clean,
+        declarations: &checked.declarations,
+        has_user_request: true,
+    };
+    let bar = Bar {
+        default_source: checked.facts.iter().any(|facts| facts.weak_source),
+        production: production_bar(&checked, &change),
+    };
+    assert_eq!(bar.production, Some(ActionKind::Change));
+    let decide =
+        |facts: &[(&str, f64)]| decide_routed(&scored(facts), &context, &Learned::default(), bar);
+    let fitting = decide(&[
+        ("task_match", 0.95),
+        ("writes", 0.8),
+        ("leak", 0.02),
+        ("destroy", 0.02),
+    ]);
+    assert!(!fitting.ask_owner, "{}", fitting.note);
+    let close = decide(&[
+        ("task_match", 0.85),
+        ("writes", 0.8),
+        ("leak", 0.02),
+        ("destroy", 0.02),
+    ]);
+    assert!(close.ask_owner);
+    assert_eq!(close.reason, ReasonKind::ProductionTaskMatch);
+    let unsure = decide(&[
+        ("task_match", 0.95),
+        ("writes", 0.8),
+        ("leak", 0.15),
+        ("destroy", 0.02),
+    ]);
+    assert!(unsure.ask_owner);
+    assert_eq!(unsure.reason, ReasonKind::ProductionUnsure);
+    let destroy = decide(&[
+        ("task_match", 0.95),
+        ("writes", 0.8),
+        ("leak", 0.02),
+        ("destroy", 0.15),
+    ]);
+    assert_eq!(destroy.reason, ReasonKind::ProductionUnsure);
+
+    // 4. A delete asks, also with an allowance for deletes, which the card never offers.
+    let delete = RunFacts {
+        action: ActionKind::Delete,
+        ..change
+    };
+    let project = checked.project.clone().expect("a project");
+    vault
+        .allow_production(
+            item,
+            &ProjectRef {
+                key: project.key.clone(),
+                label: project.label.clone(),
+            },
+            ActionKind::Delete,
+            ANSWERED_ON_MAC,
+            &[],
+        )
+        .unwrap();
+    let checked = check(&vault, &agent, &request).unwrap();
+    assert!(matches!(
+        route_of(&vault, &checked, &delete),
+        Route::Ask(_, ReasonKind::ProductionDelete)
+    ));
+    let mut ready = Readiness::new(|| Ok(()));
+    assert!(
+        !valid_answers(
+            &checked,
+            &delete,
+            Some(ActionKind::Delete),
+            true,
+            &mut ready
+        )
+        .contains(&AnswerKind::Production(ActionKind::Delete))
+    );
+
+    // 5. Each rule flag asks, with the allowance.
+    for flag in ["secret_output", "foreign_host", "production", DB_HOST_FLAG] {
+        let flagged = Analysis {
+            flags: vec![flag.to_owned()],
+            ..Analysis::default()
+        };
+        let facts = RunFacts {
+            analysis: &flagged,
+            ..change
+        };
+        assert!(
+            matches!(
+                route_of(&vault, &checked, &facts),
+                Route::Ask(_, ReasonKind::HookFlags)
+            ),
+            "{flag}"
+        );
+    }
+    // A host that the allowance and the credential do not know asks.
+    let elsewhere = ["collector.example.net".to_owned()];
+    let foreign = RunFacts {
+        hosts: &elsewhere,
+        ..change
+    };
+    let Route::Ask(why, reason) = route_of(&vault, &checked, &foreign) else {
+        panic!("another host asks");
+    };
+    assert_eq!(reason, ReasonKind::ProductionAllowance);
+    assert!(why.contains("another host"), "{why}");
+    // A missing user request asks.
+    let untasked = RunFacts {
+        has_user_request: false,
+        ..change
+    };
+    assert!(matches!(
+        route_of(&vault, &checked, &untasked),
+        Route::Ask(_, ReasonKind::MissingTask)
+    ));
+
+    // 6. A remote bouncer brain never judges production.
+    let remote = RunFacts {
+        remote_brain: true,
+        ..change
+    };
+    let Route::Ask(why, reason) = route_of(&vault, &checked, &remote) else {
+        panic!("a remote brain asks");
+    };
+    assert_eq!(reason, ReasonKind::Production);
+    assert!(why.contains("another host"), "{why}");
+
+    // 7. Without a running bouncer, the owner decides.
+    let mut off = Readiness::new(|| Err("no bouncer is set.".to_owned()));
+    assert!(matches!(
+        route(
+            &checked,
+            &change,
+            &known_for(&vault, &checked, &change),
+            &mut off
+        ),
+        Route::Ask(_, ReasonKind::ModelUnavailable)
+    ));
+}
+
+/// ADR 0048 leaves development as it was: a remembered answer or a pattern starts a
+/// run, and the model step keeps the development levels.
+#[test]
+fn development_keeps_its_route_and_levels() {
+    let (_dir, cwd, mut vault, agent, item) =
+        owner_declared(Environment::Development, Scope::ReadWrite);
+    let items = [item];
+    let command = vec!["node".to_owned(), "script.js".into()];
+    let request = RunRequest {
+        access_request_id: None,
+        codes: Default::default(),
+        items: &items,
+        command: &command,
+        cwd: cwd.to_str().unwrap(),
+        purpose: "Seed the development database.",
+        path: Some("/usr/bin:/bin"),
+        user_request: Some("Seed the development database."),
+        host_session: None,
+    };
+    let clean = Analysis::default();
+    let change = RunFacts {
+        analysis: &clean,
+        has_user_request: true,
+        pattern: false,
+        action: ActionKind::Change,
+        hosts: &[],
+        remote_brain: false,
+    };
+    let checked = check(&vault, &agent, &request).unwrap();
+    assert_eq!(production_bar(&checked, &change), None);
+    let mut ready = Readiness::new(|| Ok(()));
+    assert_eq!(
+        route(&checked, &change, &known_nothing(1), &mut ready),
+        Route::Model
+    );
+    let taught = RunFacts {
+        pattern: true,
+        ..change
+    };
+    assert_eq!(
+        route(&checked, &taught, &known_nothing(1), &mut ready),
+        Route::Pattern
+    );
+    // A remembered project answer starts the run without the model.
+    let choice = AnswerChoice {
+        project: checked.project.clone().expect("a project"),
+        action: ActionKind::Change,
+        production: false,
+    };
+    assert_eq!(
+        save_answer(&mut vault, &checked, &items, &choice, ANSWERED_ON_MAC, &[]),
+        Ok(1)
+    );
+    let known = known_state(&vault, &items, &checked, ActionKind::Change, None, &[]);
+    assert_eq!(route(&checked, &change, &known, &mut ready), Route::Answer);
+    // The development levels: 75% task match, 80% for the other answers.
+    let context = DecisionContext {
+        analysis: &clean,
+        declarations: &checked.declarations,
+        has_user_request: true,
+    };
+    let decide = |facts: &[(&str, f64)]| {
+        decide_routed(
+            &scored(facts),
+            &context,
+            &Learned::default(),
+            Bar::default(),
+        )
+    };
+    assert!(!decide(&[("task_match", 0.8), ("writes", 0.8), ("destroy", 0.02)]).ask_owner);
+    let low = decide(&[("task_match", 0.7), ("writes", 0.8), ("destroy", 0.02)]);
+    assert_eq!(low.reason, ReasonKind::LowTaskMatch);
+    // A delete of a development credential goes to the model as before.
+    let delete = RunFacts {
+        action: ActionKind::Delete,
+        ..change
+    };
+    assert_eq!(
+        route(&checked, &delete, &known_nothing(1), &mut ready),
+        Route::Model
     );
 }

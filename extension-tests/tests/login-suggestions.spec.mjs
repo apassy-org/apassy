@@ -1,5 +1,6 @@
 import { test, expect, LOGINS, PASSWORD, USERNAME } from "../support/fixtures.mjs";
 import { goto } from "../support/helium.mjs";
+import { shadowText } from "../cdp/closed-shadow.mjs";
 // A temporary extension copy grants localhost, as the existing passkey fixture
 // does. The production manifest and all real browser profiles remain untouched.
 test.use({ loginSiteAccess: true });
@@ -154,3 +155,29 @@ test("turning off suggestions while approval waits prevents the pending fill", a
   await expect(page.locator("#password")).toHaveValue("");
   await expect(page.locator(selector)).toHaveCount(0);
 });
+
+// The waiting state says why the app asks, only when the app's bypass_status answer has
+// asks_each_time (a browser with remote control).
+for (const remoteControl of [true, false]) {
+  test(`the waiting state ${remoteControl ? "says" : "does not say"} that a browser with remote control asks each time`, async ({ h }) => {
+    const page = await setup(h);
+    h.setScenario({ ...h.scenario(), ...(remoteControl ? { remoteControl: true } : {}) });
+    const cdp = await h.context.newCDPSession(page);
+    const barrier = h.holdReply("fill");
+    try {
+      await page.focus("#username");
+      await choose(page);
+      await expect.poll(() => h.requests("fill").length).toBe(1);
+      await expect.poll(() => h.answers("bypass_status").some((answer) => answer.ok)).toBe(true);
+      if (remoteControl) {
+        await expect.poll(() => shadowText(cdp, "data-apassy-login-suggestions")).toContain("This browser allows remote control, so Apassy asks each time.");
+      } else {
+        await expect.poll(() => shadowText(cdp, "data-apassy-login-suggestions")).toContain("Approve in Apassy");
+        expect(await shadowText(cdp, "data-apassy-login-suggestions")).not.toContain("remote control");
+      }
+    } finally {
+      h.releaseReply(barrier);
+    }
+    await expect(page.locator("#password")).toHaveValue(PASSWORD);
+  });
+}

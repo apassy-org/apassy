@@ -42,6 +42,13 @@ public actor PreviewVaultService: VaultService {
     var accessPreviewPosts: [AccessPost] = []
     var accessPreviewAttempts: [String:Int] = [:]
     var accessPreviewFailures: [VaultError] = []
+    /// Credential requests (`PreviewVaultService+CredentialRequests.swift`).
+    var credentialPreviewRows: [RelayCredentialRequest] = []
+    var credentialPreviewPosts: [CredentialPost] = []
+    var credentialPreviewAttempts: [String: Int] = [:]
+    var credentialPreviewFailures: [VaultError] = []
+    var credentialPreviewPrepared: [String: [CredentialValue]] = [:]
+    var credentialPreviewHoldsSettle = false
     /// Folders and the options of each credential (`PreviewVaultService+Organize.swift`).
     var organizeState = PreviewOrganize()
     /// The agents of the Macs (`PreviewVaultService+Feed.swift`).
@@ -368,7 +375,7 @@ public actor PreviewVaultService: VaultService {
 
     public func joinStart(link: String, deviceName: String, answerKey: Data?) async throws -> JoinInfo {
         guard link.contains("apassy_lnk_") else {
-            throw VaultError(.linkInvalid, "This is not a device link of the Apassy relay.")
+            throw VaultError(.linkInvalid, "This code does not work.")
         }
         if let error = nextJoinError {
             nextJoinError = nil

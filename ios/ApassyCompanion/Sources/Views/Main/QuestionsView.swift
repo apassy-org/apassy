@@ -1,3 +1,4 @@
+import ApassyCompanionKit
 import ApassyVaultKit
 import SwiftUI
 import UIKit
@@ -6,6 +7,8 @@ import UIKit
 /// safety words while the Mac confirms, then done.
 struct ConnectQuestionsView: View {
     @Bindable var model: QuestionsModel
+    /// A device link that another flow read (`RootModel.connectInstead`): it connects at once.
+    var initialCode: String?
     @State private var link = ""
     /// The owner answered the notification question after the connection.
     @State private var notificationsAnswered = false
@@ -38,17 +41,20 @@ struct ConnectQuestionsView: View {
                         TextField("Or paste the link", text: $link, axis: .vertical)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                        // Any text: a text that is not an Apassy code gets its one plain line.
                         Button("Connect") { Task { await model.startAttach(link: link) } }
-                            .disabled(!QuestionsModel.isConnectionCode(link))
+                            .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     } footer: {
                         if case .failed(let message) = model.attach {
                             Text(message).foregroundStyle(.red)
                         } else {
-                            Text("On your Mac, open Apassy > Settings > Devices, and select “Add an iPhone or a Mac…”. Use the same vault on this iPhone. After a reinstall, remove the old iPhone there first.")
+                            Text("\(ApassyCode.macPlace) After a reinstall, remove the old iPhone there first.")
                         }
                     }
                 case .companion:
-                    Section { ProgressView("Opening companion pairing…") }
+                    Section { ProgressView("Opening Wi-Fi pairing…") }
+                case .connect:
+                    Section { ProgressView("Opening Apassy Connect…") }
                 case .starting:
                     Section { ProgressView("Connecting…") }
                 case .waiting(let info):
@@ -79,7 +85,7 @@ struct ConnectQuestionsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    if model.attach == .companion {
+                    if model.attach == .companion || model.handsOn {
                         EmptyView()
                     } else if model.attach == .attached {
                         Button("Done") { dismiss() }
@@ -91,6 +97,11 @@ struct ConnectQuestionsView: View {
                     }
                 }
             }
+            .task {
+                guard let initialCode else { return }
+                link = initialCode
+                await model.startAttach(link: initialCode)
+            }
             #if targetEnvironment(simulator)
             .task {
                 if ProcessInfo.processInfo.arguments.contains("-ApassyPreviewVault"),
@@ -99,8 +110,9 @@ struct ConnectQuestionsView: View {
                 }
             }
             #endif
+            // A companion link or a Connect code goes to its own flow once this sheet closes.
             .onChange(of: model.attach) { _, step in
-                if step == .companion { dismiss() }
+                if step == .companion || model.handsOn { dismiss() }
             }
         }
     }

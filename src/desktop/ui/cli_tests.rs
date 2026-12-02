@@ -301,6 +301,63 @@ fn login_asks_the_owner_and_a_lock_ends_the_session() {
     assert_eq!(refused.code, "vault_locked");
 }
 
+/// A session token is good for hours and any program of this user can run
+/// `apassy login`, so an open owner window ("How often to ask") never starts a session:
+/// the login waits for a fresh check, and the session still ends when idle.
+#[test]
+fn login_needs_a_fresh_check_inside_the_owner_window() {
+    use crate::broker::approvals::{LocalWindowSource, OwnerAction, OwnerFrequency};
+    let dir = TempDir::new().expect("temp dir");
+    let (mut app, item) = unlocked_app_with_item(&dir);
+    let ctx = egui::Context::default();
+    let window = app.owner_ui.session.owner_window.clone();
+    window.configure(OwnerFrequency::FiveMinutes);
+    window.observe(true);
+    // An unlock is a fresh check, and it seeds the configured window.
+    app.owner_ui.session.lock().unwrap();
+    app.owner_ui.session.unlock(PASS).unwrap();
+    window.observe(true);
+    let epoch = app.owner_ui.session.epoch().unwrap();
+    assert!(window.ticket(epoch).is_some(), "the window is open");
+    assert!(
+        app.owner_gate()
+            .reuse_local(
+                OwnerAction::Reveal { item_id: item },
+                LocalWindowSource::LocalOwner
+            )
+            .is_some(),
+        "the window covers an ordinary owner action"
+    );
+    assert!(
+        app.owner_gate()
+            .reuse_local(OwnerAction::OpenCliSession, LocalWindowSource::LocalOwner)
+            .is_none(),
+        "the window never covers a session"
+    );
+
+    let answer = ask(&mut app, &ctx, None, Command::Login);
+    assert!(
+        app.owner.check.as_ref().is_some_and(|d| matches!(
+            d.request,
+            crate::desktop::owner_check::OwnerRequest::OpenCliSession
+        )),
+        "the login opens its own owner check"
+    );
+    assert!(answer.try_recv().is_err(), "no token without the check");
+    assert_eq!(app.cli.session_count(), 0);
+    app.close_owner_check(Some(&ctx));
+    assert_eq!(now(&answer).code, "cancelled");
+    assert_eq!(app.cli.session_count(), 0);
+
+    // The normal flow: a fresh passphrase check gives a session, which still ends
+    // after 30 idle minutes.
+    let token = login(&mut app, &ctx);
+    assert!(run(&mut app, &ctx, &token, Command::Status).ok);
+    app.age_cli_sessions(Duration::from_secs(31 * 60));
+    let after = now(&ask(&mut app, &ctx, Some(&token), Command::AgentList));
+    assert_eq!(after.code, "session_required");
+}
+
 #[test]
 fn a_cancel_or_a_second_request_answers_the_command_line() {
     let dir = TempDir::new().expect("temp dir");

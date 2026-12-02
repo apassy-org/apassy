@@ -10,7 +10,7 @@ use eframe::egui;
 use super::{
     AccountDevice, Action, AddKind, AddRoute, Address, Choice, DeviceEntry, DevicesSheet,
     DevicesView, Ended, GuideStep, Kind, Legacy, NodeProblem, NodeState, OwnServerView, Questions,
-    RequestsView, Route, RouteFacts, StepChoice, Target, TeamPlace, WatchChoice,
+    RequestsView, RevokeIdentity, Route, RouteFacts, StepChoice, Target, TeamPlace,
 };
 use crate::broker::approvals::{OwnerAction, OwnerProof};
 use crate::desktop::DesktopApp;
@@ -37,6 +37,10 @@ const PORT_TAKEN: &str = concat!(
     " is taken"
 );
 
+/// Why a change of the route or a removal failed: the device of a failed removal, and
+/// the words.
+type CallFailed = (Option<RevokeIdentity>, String);
+
 /// The node status as the last read on a worker thread saw it. The section draws this
 /// copy; a frame never runs the Tailscale command line.
 #[derive(Default)]
@@ -54,7 +58,10 @@ pub(crate) struct NodeCache {
     /// The direct connection was on in the last unlocked read.
     last_on: bool,
     /// A change of the route or a removal on its way.
-    call: Option<Task<Result<String, (String, String)>>>,
+    call: Option<Task<Result<String, CallFailed>>>,
+    /// The same device in the Apassy Connect account as the removal on its way: due
+    /// when the node confirms the removal.
+    call_then: Option<String>,
     /// Wakes the window when a read or a call ends.
     repaint: Option<egui::Context>,
 }
@@ -121,24 +128,22 @@ impl DesktopApp {
         };
         cache.call = None;
         cache.stale = true;
+        // The account part of a removal waits for the part of the team.
+        let then_account = cache.call_then.take();
         match done {
             Some(Ok(message)) => {
+                self.ui.devices.accounts_due.extend(then_account);
                 self.node_changed();
                 self.set_ok(message);
             }
-            Some(Err((name, message))) => {
-                if !name.is_empty() {
-                    self.ui.devices.failed.insert(name);
+            Some(Err((device, message))) => {
+                if let Some(device) = device {
+                    self.ui.devices.failed.insert(device);
                 }
-                // The account part of a removal waits for the part of the team.
-                self.ui.devices.then_account = None;
                 self.node_changed();
                 self.set_err(message);
             }
-            None => {
-                self.ui.devices.then_account = None;
-                self.set_err("The node did not answer. Nothing changed.");
-            }
+            None => self.set_err("The node did not answer. Nothing changed."),
         }
     }
 
@@ -160,6 +165,7 @@ impl DesktopApp {
         };
         let vault = self.owner_ui.session.shared_vault();
         let repaint = self.ui.devices.cache.repaint.clone();
+        self.ui.devices.cache.call_then = None;
         self.ui.devices.cache.call = Some(Task::spawn(repaint, move || {
             node.set_tailnet(&vault, on)
                 .map(|()| {
@@ -169,59 +175,74 @@ impl DesktopApp {
                         "The direct connection (Tailscale) is off.".to_owned()
                     }
                 })
-                .map_err(|error| (String::new(), error.message))
+                .map_err(|error| (None, error.message))
         }));
         self.ui.devices.cache.starting_since = on.then(Instant::now);
     }
 
     /// After the owner check of a removal (`OwnerRequest::RevokeNodeDevice`): a device
-    /// of the node team on its own thread, a device of another server with today's
-    /// removal, or this Mac leaves a Linux node. The same device in the Apassy Connect
-    /// account goes next, with its own owner check ([`overlays`]).
+    /// of the node team on its own thread; a device of another server with today's
+    /// removal and a relay revocation that is kept until the relay confirms it
+    /// (`DesktopApp::questions_revoke_devices`); or this Mac leaves a Linux node. The
+    /// same device in the Apassy Connect account goes next, with its own owner check
+    /// ([`overlays`]), once the removal from the team is confirmed: by the node, by the
+    /// Linux node, or by the relay for each device. A removal that fails or is not
+    /// confirmed leaves it.
     pub(crate) fn devices_revoke(&mut self, request: &RevokeRequest, proof: OwnerProof) {
+        let then_account = self.ui.devices.then_account.take();
         let Some(epoch) = self.owner_ui.session.epoch() else {
-            self.ui.devices.then_account = None;
             return self.set_err("Unlock the vault first.");
         };
         if proof.check(&request.action(), &epoch).is_err() {
-            self.ui.devices.then_account = None;
             return self.set_err("The owner check did not match. Nothing was removed.");
         }
         drop(proof);
-        self.ui.devices.failed.remove(&request.device_name);
+        let identity = request.identity();
+        if let Some(identity) = &identity {
+            self.ui.devices.failed.remove(identity);
+        }
         let name = request.device_name.clone();
         if let Some(vault_id) = &request.linux_vault {
             return match self.relay_turn_off(vault_id, false, None) {
-                Ok(()) => self.set_ok(format!("{name} removed")),
+                Ok(()) => {
+                    self.ui.devices.accounts_due.extend(then_account);
+                    self.set_ok(format!("{name} revoked"));
+                }
                 Err(message) => {
-                    self.ui.devices.failed.insert(name);
-                    self.ui.devices.then_account = None;
+                    self.ui.devices.failed.extend(identity);
                     self.set_err(message);
                 }
             };
         }
         if !request.node {
-            for (_, uuid) in &request.devices {
-                if !uuid.is_empty() {
-                    self.questions_remove_device(uuid);
-                }
-            }
+            // One removal for the iPhone and its watches: "revoked" only after the relay
+            // confirmed each device; until then each waits in the list. The account part
+            // waits for that confirmation too.
+            let uuids: Vec<String> = request
+                .devices
+                .iter()
+                .filter(|(_, uuid)| !uuid.is_empty())
+                .map(|(_, uuid)| uuid.clone())
+                .collect();
             self.ui.devices.cache.stale = true;
-            return self.set_ok(format!("{name} removed"));
+            if !self.questions_revoke_devices(&name, &uuids, then_account) {
+                self.ui.devices.failed.extend(identity);
+            }
+            return;
         }
         let Some(node) = self.cloud_node() else {
-            self.ui.devices.then_account = None;
             return self.set_err("This build has no node. Nothing was removed.");
         };
         let vault = self.owner_ui.session.shared_vault();
         let devices = request.devices.clone();
         let repaint = self.ui.devices.cache.repaint.clone();
+        self.ui.devices.cache.call_then = then_account;
         self.ui.devices.cache.call = Some(Task::spawn(repaint, move || {
             for (id, uuid) in devices {
                 node.revoke_device(&vault, id, &uuid)
-                    .map_err(|error| (name.clone(), error.message))?;
+                    .map_err(|error| (identity.clone(), error.message))?;
             }
-            Ok(format!("{name} removed"))
+            Ok(format!("{name} revoked"))
         }));
     }
 }
@@ -241,6 +262,29 @@ pub struct RevokeRequest {
 }
 
 impl RevokeRequest {
+    /// The identity of the device that the removal is for (its first device), as
+    /// [`Target::revoke_identity`] gives it for its row.
+    pub(crate) fn identity(&self) -> Option<RevokeIdentity> {
+        let (id, uuid) = self.devices.first()?;
+        Some(match (&self.linux_vault, self.node) {
+            (Some(vault), _) => RevokeIdentity::Linux {
+                vault: vault.clone(),
+                team_id: self.team_id.clone(),
+                device_id: *id,
+            },
+            (None, true) => RevokeIdentity::Node {
+                team_id: self.team_id.clone(),
+                id: *id,
+                uuid: Some(uuid.clone()).filter(|uuid| !uuid.is_empty()),
+            },
+            (None, false) => RevokeIdentity::Hosted {
+                team_id: self.team_id.clone(),
+                id: Some(*id).filter(|id| *id != 0),
+                uuid: uuid.clone(),
+            },
+        })
+    }
+
     pub fn action(&self) -> OwnerAction {
         OwnerAction::RevokeNodeDevice {
             team_id: self.team_id.clone(),
@@ -465,7 +509,10 @@ pub(crate) fn view(app: &DesktopApp) -> DevicesView {
         devices.push(this_mac_row(false));
     }
     for device in &mut devices {
-        device.failed = app.ui.devices.failed.contains(&device.name);
+        device.failed |= device
+            .target
+            .revoke_identity()
+            .is_some_and(|identity| app.ui.devices.failed.contains(&identity));
     }
     let mut notes = notes(app);
     // The code of Apassy Connect that the guide asked for a Mac, and did not get.
@@ -590,6 +637,10 @@ fn notes(app: &DesktopApp) -> Vec<(String, super::Tone)> {
             super::Tone::Warning,
         ));
     }
+    // Removed devices whose rows cannot be read: the others still revoke.
+    if let Some(note) = app.questions_unreadable_note() {
+        notes.push((note, super::Tone::Warning));
+    }
     let Some(view) = app
         .owner
         .questions
@@ -658,6 +709,13 @@ fn device_rows(
         Some(status) if !status.tailnet.running && status.connect.running => Route::Connect,
         _ => Route::Direct,
     };
+    let team_route = membership
+        .as_ref()
+        .map(|membership| match place_of(membership) {
+            TeamPlace::Node => node_route,
+            TeamPlace::Hosted => Route::Hosted,
+            TeamPlace::OwnServer => Route::OwnServer,
+        });
     let mut rows = vec![this_mac_row(on_node)];
     let me_uuid = me.map(|me| me.uuid);
     for device in trusted {
@@ -681,13 +739,7 @@ fn device_rows(
             Kind::Mac if syncs => format!("Syncs {vault_name}"),
             _ => "Asks for approvals".to_owned(),
         };
-        let route = membership
-            .as_ref()
-            .map(|membership| match place_of(membership) {
-                TeamPlace::Node => node_route,
-                TeamPlace::Hosted => Route::Hosted,
-                TeamPlace::OwnServer => Route::OwnServer,
-            });
+        let route = team_route;
         let target = match (&team, on_node) {
             (Some(team_id), true) => Target::Node {
                 team_id: team_id.clone(),
@@ -709,6 +761,32 @@ fn device_rows(
         row.roles = vec![role];
         row.last_contact = relay_id.and_then(|id| node_seen.get(&id).copied().flatten());
         rows.push(row);
+    }
+    // Removed devices whose revocation on another server is not confirmed yet: they can
+    // no longer answer, but the server may still route to them. Try Again sends the
+    // revocation again. A device removed under 0.5.22 that the relay still lists shows
+    // here too, and goes at the first unlock.
+    if !on_node && membership.is_some() {
+        for (pending, failed) in app.questions_unconfirmed_revocations() {
+            let kind = match pending.kind {
+                TrustedDeviceKind::Mac => Kind::Mac,
+                TrustedDeviceKind::Iphone => Kind::Iphone,
+                TrustedDeviceKind::Watch => Kind::Watch,
+            };
+            let mut row = DeviceEntry::new(
+                &pending.name,
+                kind,
+                team_route,
+                Target::Hosted {
+                    team_id: pending.team_id,
+                    id: Some(pending.relay_device_id),
+                    uuid: pending.uuid,
+                },
+            );
+            row.roles = vec![super::REVOKING.to_owned()];
+            row.failed = failed;
+            rows.push(row);
+        }
     }
     // Devices of the node team that the vault has no row for.
     if on_node && let Some(tailnet) = tailnet {
@@ -965,26 +1043,11 @@ fn act(app: &mut DesktopApp, ctx: &egui::Context, view: &DevicesView, action: Ac
             let Some(device) = view.devices.get(index) else {
                 return;
             };
-            // An iPhone goes with the Apple Watches of its route, unless the owner keeps
-            // them.
-            let watches = if device.kind == Kind::Iphone {
-                view.devices
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, other)| {
-                        other.kind == Kind::Watch
-                            && other.route == device.route
-                            && !matches!(other.target, Target::Account(_))
-                    })
-                    .map(|(index, other)| WatchChoice {
-                        index,
-                        name: other.name.clone(),
-                        remove: true,
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            // An iPhone offers the Apple Watches of its route: chosen when it is the only
+            // iPhone there, else the owner ticks the ones that go.
+            let watches = super::watch_choices(&view.devices, index);
+            app.ui.devices.revoke_binding =
+                Some(super::bind_watches(&view.devices, device, &watches));
             let vault = device
                 .roles
                 .iter()
@@ -1153,11 +1216,11 @@ fn ask_remove(
 /// account part of a removal.
 pub(crate) fn overlays(app: &mut DesktopApp, ctx: &egui::Context) {
     wait_for_connect(app, ctx);
-    // The same device in the Apassy Connect account, once the part of the team ended.
-    if app.ui.devices.then_account.is_some()
-        && app.owner.check.is_none()
+    // The same device in the Apassy Connect account, once the node, the Linux node, or
+    // the relay (for each device) confirmed its removal from the vault's team.
+    if app.owner.check.is_none()
         && app.ui.devices.cache.call.is_none()
-        && let Some(id) = app.ui.devices.then_account.take()
+        && let Some(id) = app.ui.devices.accounts_due.pop_front()
     {
         super::super::connect::live::remove_device(app, ctx, &id);
     }
@@ -1179,16 +1242,22 @@ pub(crate) fn overlays(app: &mut DesktopApp, ctx: &egui::Context) {
             match choice {
                 Some(Choice::Confirm) => {
                     app.ui.devices.sheet = None;
+                    let binding = app.ui.devices.revoke_binding.take();
                     let view = view(app);
-                    let chosen: Vec<DeviceEntry> = watches
-                        .iter()
-                        .filter(|watch| watch.remove)
-                        .filter_map(|watch| view.devices.get(watch.index).cloned())
-                        .collect();
-                    ask_remove(app, ctx, &device, &chosen);
+                    match super::chosen_watches(&view.devices, &device, &watches, binding.as_ref())
+                    {
+                        Ok(chosen) => ask_remove(app, ctx, &device, &chosen),
+                        Err(super::WatchesChanged) => app.set_err(super::WATCHES_CHANGED),
+                    }
                 }
-                Some(_) => app.ui.devices.sheet = None,
-                None if escape && !checking => app.ui.devices.sheet = None,
+                Some(_) => {
+                    app.ui.devices.sheet = None;
+                    app.ui.devices.revoke_binding = None;
+                }
+                None if escape && !checking => {
+                    app.ui.devices.sheet = None;
+                    app.ui.devices.revoke_binding = None;
+                }
                 None => {
                     app.ui.devices.sheet = Some(DevicesSheet::Remove {
                         device,

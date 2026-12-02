@@ -36,13 +36,20 @@
 //!                       `APASSY_SYNC_FILE_1` to `APASSY_SYNC_FILE_16`.
 //!   --profile FILE      The SBPL profile. Default: `$APASSY_SANDBOX_PROFILE`,
 //!                       else a file found next to this program or in `sandbox/`.
+//!   --allow-ssh-agent   Keep the SSH agent: `SSH_AUTH_SOCK`, and the agent
+//!                       sockets that the profile denies by default.
 //!   --print             Print the resolved sandbox-exec command. Do not run it.
 //!   -h, --help          Print this help.
 //!
 //! The host name and its arguments follow `--`. Set the host environment (for
 //! example `APASSY_AGENT_TOKEN`) before you start this launcher; the launcher
 //! passes the environment through to the host, without `APASSY_SESSION`: a
-//! command-line session of the owner never reaches an agent (ADR 0017).
+//! command-line session of the owner never reaches an agent (ADR 0017). It also
+//! removes the variables that name a local execution broker (`BROKER_ENV`:
+//! Docker, Podman, tmux, screen, editors, X11) and, without `--allow-ssh-agent`,
+//! the SSH agent (`SSH_AGENT_ENV`). The profile denies the sockets and the
+//! ports of these brokers; removing the variable alone would not stop a process
+//! that knows the default path.
 //!
 //! The launcher fails closed. It stops with an error when the vault list cannot
 //! be read or is not valid, because then it cannot name each vault file, and
@@ -75,6 +82,32 @@ const SOCKET_ENV: &str = "APASSY_BROKER_SOCKET";
 /// The owner command-line session (ADR 0017). The launcher removes it from the
 /// host environment.
 const SESSION_ENV: &str = "APASSY_SESSION";
+/// Variables that point a client at a local service that runs a command, mounts
+/// a folder, or types into a terminal outside the profile. The launcher removes
+/// them; the profile denies the default sockets and ports of these services.
+const BROKER_ENV: [&str; 17] = [
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "CONTAINER_HOST",
+    "CONTAINER_CONNECTION",
+    "TMUX",
+    "TMUX_PANE",
+    "STY",
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+    "KITTY_LISTEN_ON",
+    "WEZTERM_UNIX_SOCKET",
+    "NVIM",
+    "NVIM_LISTEN_ADDRESS",
+    "VSCODE_IPC_HOOK",
+    "VSCODE_IPC_HOOK_CLI",
+    "EMACS_SOCKET_NAME",
+    "DISPLAY",
+];
+/// The SSH agent. Removed unless `--allow-ssh-agent`.
+const SSH_AGENT_ENV: [&str; 2] = ["SSH_AUTH_SOCK", "SSH_AGENT_PID"];
+/// The profile parameter that keeps the SSH agent sockets.
+const ALLOW_SSH_AGENT_PARAM: &str = "APASSY_ALLOW_SSH_AGENT";
 /// The default installed app bundle.
 const DEFAULT_APP: &str = "/Applications/Apassy.app";
 /// The app bundle that `scripts/build-app.sh` writes into the target directory.
@@ -259,9 +292,15 @@ fn run(args: &[String]) -> Result<(), String> {
     for (key, path) in &sync_params {
         command.arg("-D").arg(param(key, path)?);
     }
+    if parsed.allow_ssh_agent {
+        command.arg("-D").arg(format!("{ALLOW_SSH_AGENT_PARAM}=1"));
+    }
     command.arg(&parsed.host[0]);
     command.args(&parsed.host[1..]);
-    command.env_remove(SESSION_ENV);
+    let removed = removed_env(parsed.allow_ssh_agent);
+    for name in &removed {
+        command.env_remove(name);
+    }
 
     if parsed.print {
         let mut params: Vec<(&str, Option<&PathBuf>)> = vec![
@@ -286,7 +325,12 @@ fn run(args: &[String]) -> Result<(), String> {
                 .iter()
                 .map(|(key, path)| (key.as_str(), Some(path))),
         );
-        print_command(&profile, &params, &parsed.host);
+        let flags: Vec<String> = if parsed.allow_ssh_agent {
+            vec![format!("{ALLOW_SSH_AGENT_PARAM}=1")]
+        } else {
+            Vec::new()
+        };
+        print_command(&profile, &params, &flags, &removed, &parsed.host);
         return Ok(());
     }
 
@@ -306,6 +350,7 @@ struct Parsed {
     app_build: Option<String>,
     cloud_dir: Option<String>,
     profile: Option<String>,
+    allow_ssh_agent: bool,
     print: bool,
     help: bool,
     host: Vec<String>,
@@ -322,6 +367,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         app_build: None,
         cloud_dir: None,
         profile: None,
+        allow_ssh_agent: false,
         print: false,
         help: false,
         host: Vec::new(),
@@ -335,6 +381,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             "-h" | "--help" => parsed.help = true,
             "--print" => parsed.print = true,
+            "--allow-ssh-agent" => parsed.allow_ssh_agent = true,
             "--data-dir" => parsed.data_dir = Some(value(&mut iter, arg)?),
             "--vault-file" => parsed.vault_file = Some(value(&mut iter, arg)?),
             "--backup-file" => parsed.backup_file = Some(value(&mut iter, arg)?),
@@ -573,24 +620,41 @@ fn select_profile(candidates: &[PathBuf]) -> Result<PathBuf, String> {
     ))
 }
 
+/// The variables that the host never gets: the owner session, the local
+/// execution brokers, and the SSH agent unless it is allowed.
+fn removed_env(allow_ssh_agent: bool) -> Vec<&'static str> {
+    let mut names = vec![SESSION_ENV];
+    names.extend(BROKER_ENV);
+    if !allow_ssh_agent {
+        names.extend(SSH_AGENT_ENV);
+    }
+    names
+}
+
 fn printable_command(
     profile: &Path,
     params: &[(&str, Option<&PathBuf>)],
+    flags: &[String],
+    removed: &[&str],
     host: &[String],
 ) -> String {
     let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
-    let mut words = vec![
-        "env".to_owned(),
-        "-u".to_owned(),
-        "APASSY_SESSION".to_owned(),
+    let mut words = vec!["env".to_owned()];
+    for name in removed {
+        words.extend(["-u".to_owned(), (*name).to_owned()]);
+    }
+    words.extend([
         SANDBOX_EXEC.to_owned(),
         "-f".to_owned(),
         profile.display().to_string(),
-    ];
+    ]);
     for (key, path) in params {
         if let Some(path) = path {
             words.extend(["-D".to_owned(), format!("{key}={}", path.display())]);
         }
+    }
+    for flag in flags {
+        words.extend(["-D".to_owned(), flag.clone()]);
     }
     words.extend_from_slice(host);
     words
@@ -600,8 +664,17 @@ fn printable_command(
         .join(" ")
 }
 
-fn print_command(profile: &Path, params: &[(&str, Option<&PathBuf>)], host: &[String]) {
-    println!("{}", printable_command(profile, params, host));
+fn print_command(
+    profile: &Path,
+    params: &[(&str, Option<&PathBuf>)],
+    flags: &[String],
+    removed: &[&str],
+    host: &[String],
+) {
+    println!(
+        "{}",
+        printable_command(profile, params, flags, removed, host)
+    );
 }
 
 const HELP: &str = "\
@@ -626,11 +699,19 @@ Options:
   --cloud-dir DIR     Apassy folder in iCloud Drive (default: $HOME/Library/Mobile
                       Documents/com~apple~CloudDocs/Apassy)
   --profile FILE      SBPL profile (default: found near the program)
+  --allow-ssh-agent   keep SSH_AUTH_SOCK and the SSH agent sockets (default:
+                      removed and denied; a readable key file still works)
   --print             print the resolved sandbox-exec command; do not run it
   -h, --help          print this help
 
 The host gets the environment of this launcher without APASSY_SESSION, so an
-owner command-line session never reaches an agent.
+owner command-line session never reaches an agent. It also loses the variables
+of local execution brokers (DOCKER_HOST, TMUX, DISPLAY, ...) and, without
+--allow-ssh-agent, SSH_AUTH_SOCK. The profile denies the sockets and the VM
+keys of known local brokers (Docker Desktop, OrbStack, Colima, Lima, Rancher
+Desktop, Podman machine, Multipass, tmux, screen, editor servers, and others;
+not every broker), the ports of Remote Login, Screen Sharing, File Sharing, and
+the Docker API on the addresses of this Mac, and terminal input (TIOCSTI).
 
 Examples (turn off only the host's inner sandbox; keep its approval prompts):
   apassy-sandbox -- claude --settings '{\"sandbox\":{\"enabled\":false}}'
@@ -644,7 +725,13 @@ mod tests {
         let odd = "space 'quote $dollar; semicolon";
         let profile = std::path::Path::new(odd);
         let path = std::path::PathBuf::from(odd);
-        let command = super::printable_command(profile, &[("PATH", Some(&path))], &[odd.into()]);
+        let command = super::printable_command(
+            profile,
+            &[("PATH", Some(&path))],
+            &[],
+            &["APASSY_SESSION"],
+            &[odd.into()],
+        );
         let words = command
             .strip_prefix("'env' '-u' 'APASSY_SESSION' ")
             .unwrap();
@@ -808,6 +895,86 @@ mod tests {
             vec![PathBuf::from("/Volumes/Work/work.db")]
         );
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// The host never gets the owner session or a variable that names a local
+    /// execution broker; the SSH agent only with `--allow-ssh-agent`.
+    #[test]
+    fn the_launcher_removes_broker_variables_and_the_ssh_agent_unless_allowed() {
+        let default = removed_env(false);
+        for name in [
+            "APASSY_SESSION",
+            "DOCKER_HOST",
+            "CONTAINER_HOST",
+            "TMUX",
+            "DISPLAY",
+        ] {
+            assert!(default.contains(&name), "{name}");
+        }
+        for name in SSH_AGENT_ENV {
+            assert!(default.contains(&name), "{name}");
+            assert!(!removed_env(true).contains(&name), "{name}");
+        }
+        assert!(removed_env(true).contains(&"DOCKER_HOST"));
+        let parsed = parse(&[
+            "--allow-ssh-agent".to_owned(),
+            "--".to_owned(),
+            "x".to_owned(),
+        ])
+        .expect("parse");
+        assert!(parsed.allow_ssh_agent);
+        assert!(
+            !parse(&["--".to_owned(), "x".to_owned()])
+                .expect("parse")
+                .allow_ssh_agent
+        );
+        let printed = printable_command(
+            Path::new("/p.sb"),
+            &[],
+            &[format!("{ALLOW_SSH_AGENT_PARAM}=1")],
+            &removed_env(true),
+            &["host".to_owned()],
+        );
+        assert!(printed.contains("'-u' 'DOCKER_HOST'"), "{printed}");
+        assert!(!printed.contains("SSH_AUTH_SOCK"), "{printed}");
+        assert!(
+            printed.contains("'-D' 'APASSY_ALLOW_SSH_AGENT=1' 'host'"),
+            "{printed}"
+        );
+    }
+
+    /// The broker rules are in the profile, with the ports that the help names,
+    /// and before the broker socket re-allow, so the Apassy socket stays open.
+    #[test]
+    fn the_profile_denies_local_execution_brokers_before_the_broker_socket_allow() {
+        let profile = include_str!("../../sandbox/apassy-agent-host.sb");
+        let ports = "(for-each apassy-deny-local-port '(\"22\" \"2375\" \"2376\" \"5900\" \"3283\" \"445\" \"548\"))";
+        let at = |needle: &str| {
+            profile
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing: {needle}"))
+        };
+        let allow = at(
+            "(allow network-outbound (remote unix-socket (path-literal (param \"APASSY_SOCKET\"))))",
+        );
+        for rule in [
+            ports,
+            "(remote tcp4 (string-append \"localhost:\" port))",
+            "(remote tcp6 (string-append \"*:\" port))",
+            "apassy-engine-folders)",
+            "apassy-broker-sockets)",
+            "(if (not (param \"APASSY_ALLOW_SSH_AGENT\"))",
+            "#\"/docker\\.sock$\"",
+            "#\"/\\.orbstack(/|$)\"",
+            "#\"/tmux-[0-9]+(/|$)\"",
+            "#\"/com\\.apple\\.launchd\\.[^/]+(/|$)\"",
+        ] {
+            assert!(
+                at(rule) < allow,
+                "{rule} must come before the broker socket allow"
+            );
+        }
+        assert_eq!(ALLOW_SSH_AGENT_PARAM, "APASSY_ALLOW_SSH_AGENT");
     }
 
     /// The profile has one rule for each parameter that the launcher can pass.

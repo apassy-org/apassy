@@ -50,6 +50,9 @@ mod owner_frequency;
 /// When a question notifies, reminds, and counts as missed (ALERT-01).
 #[cfg(feature = "vault")]
 pub mod question_alerts;
+/// The question windows above every app, on every Space (owner 2026-12-02).
+#[cfg(all(feature = "vault", target_os = "macos", not(test)))]
+pub(crate) mod question_window;
 /// Shared with the headless owner service: [`crate::owner::owner_store`].
 #[cfg(feature = "vault")]
 pub use crate::owner::owner_store;
@@ -612,6 +615,7 @@ impl eframe::App for DesktopApp {
             self.poll_cli(ctx);
             self.poll_browser(ctx);
             self.poll_platform(ctx);
+            ui::watch_activation(self, ctx);
             ui::poll_notifications(self);
             self.poll_update_restart(ctx);
             // The Connect account session follows the vault here too, before the node,

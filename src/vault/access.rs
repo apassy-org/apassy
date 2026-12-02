@@ -41,6 +41,16 @@ pub fn custom_detail_label(name: &str) -> Option<String> {
     String::from_utf8(bytes?).ok()
 }
 
+/// The field name of a custom detail with `label`: `x_` and the UTF-8 bytes of the label
+/// in lowercase hexadecimal, as the apps write it.
+pub fn custom_detail_name(label: &str) -> String {
+    let mut name = String::from(DETAIL_PREFIX);
+    for byte in label.as_bytes() {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    name
+}
+
 /// Whether a stored field holds the setup key of a one-time password, hidden or (as an
 /// older Apassy stored it) visible: it is a custom detail with the label of a one-time
 /// password, or its value is an explicit `otpauth://totp` link. This is the rule of the

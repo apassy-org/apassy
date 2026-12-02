@@ -73,6 +73,10 @@ pub struct BrokerContext {
     pub model_gate: Option<Arc<dyn ModelGate>>,
     /// User requests from host hooks (goal item B6).
     pub prompts: Arc<PromptStore>,
+    /// The private folder where a capture copies a program of the user before it runs
+    /// (`programs` next to the broker socket, in the data folder that the agent sandbox
+    /// denies). Empty: such a program does not run.
+    pub program_dir: std::path::PathBuf,
 }
 
 /// Opt-in local evaluation: the same run policy and authorization recheck, without
@@ -287,6 +291,7 @@ pub fn handle(ctx: &BrokerContext, request: &WireRequest) -> WireResponse {
         Action::AskOwnerForCredential {
             name,
             purpose,
+            fields,
             where_to_get,
             cwd,
             folder,
@@ -296,6 +301,7 @@ pub fn handle(ctx: &BrokerContext, request: &WireRequest) -> WireResponse {
             &super::agent_items::AskRequest {
                 name,
                 purpose,
+                fields: fields.as_deref(),
                 where_to_get: where_to_get.as_deref(),
                 cwd: cwd.as_deref(),
                 folder: folder.as_deref(),
@@ -506,7 +512,7 @@ fn list_access(vault: &SharedVault, token: &str) -> WireResponse {
             "approval": if always_ask {
                 "the owner approves each run"
             } else if production {
-                "production credential: the owner approves each run, unless the owner allowed production for the project and the kind of action"
+                "production credential: with write or admin scope, the owner allows production once per project and kind of action, then the bouncer decides each run with a stricter bar; a delete always asks the owner"
             } else {
                 "the bouncer decides each run; when it is not sure, it asks the owner in Decisions"
             },
@@ -583,6 +589,16 @@ fn catalog(vault: &Vault, agent_id: u64) -> Value {
                 && let Ok(Some(binding)) = vault.process_binding(entry.item_id)
             {
                 entry_json["env_name"] = json!(binding.env_name);
+                // ADR 0049: an item with several fields gives each its own variable.
+                let fields = vault.field_envs(entry.item_id).unwrap_or_default();
+                if !fields.is_empty() {
+                    entry_json["fields"] = json!(
+                        fields
+                            .iter()
+                            .map(|field| json!({"name": field.label, "env_name": field.env_name, "secret": field.secret}))
+                            .collect::<Vec<_>>()
+                    );
+                }
             }
             entry_json
         })

@@ -62,6 +62,18 @@ pub fn open_remote(question: &crate::questions::RemoteQuestion) -> OpenQuestion 
     }
 }
 
+/// [`open_remote`] for a credential request of another computer (ADR 0049): the key of
+/// its `qid`, the agent name, and its end. Nothing else of the card: no credential name,
+/// purpose, field, or value (N2).
+pub fn open_remote_credential(request: &crate::questions::RemoteCredential) -> OpenQuestion {
+    OpenQuestion {
+        key: EventKey::Remote(remote_key(request.qid())),
+        agent: request.card.card.agent.name.clone(),
+        ends_at: request.expires_at(),
+        answered_here: request.sent.is_some(),
+    }
+}
+
 /// A question that waits now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenQuestion {

@@ -271,8 +271,8 @@ fn production(run: PendingRun) -> OwnerAction {
     }
 }
 
-/// A production allowance of a write scope credential, as an older version saved it. The
-/// card no longer offers one, because the production rule ignores it.
+/// A production allowance of a write scope credential for changes, as "Allow production
+/// in PROJECT" saves it (ADR 0048).
 fn stored_production(fx: &Fixture, item: u64) {
     let project = apassy::broker::project::project_of(&fx.project, None).unwrap();
     with_vault(fx, |v| {
@@ -354,14 +354,23 @@ fn allow_in_project_remembers_the_answer_for_all_agents_and_only_for_that_action
     assert!(!format!("{uses:?} {answers:?}").contains(SECRET));
 }
 
-/// Owner decision (b): production write scope asks on every run, even when an
-/// allowance is stored. The allowance still keeps its project and action boundaries.
+/// ADR 0048: production write scope asks until the owner allows production for the
+/// project and the kind of action. Then the bouncer decides each run of that kind with
+/// the production bar. Another kind of action, an unsure kind, a delete, and another
+/// project still ask, without the model.
 #[test]
-fn production_write_keeps_asking_with_a_stored_project_and_action_allowance() {
-    let fx = fixture(Some(declaration(Environment::Production, RiskLevel::Low)));
+fn production_write_goes_to_the_bouncer_only_after_its_allowance() {
+    let fx = fixture_with_model(
+        Some(declaration(Environment::Production, RiskLevel::Low)),
+        true,
+        Duration::from_secs(10),
+        None,
+        // The command fits the task (95%) and changes state.
+        common::fake_bouncer(&[("writes", 0.8)]),
+    );
     let item = fx.item_id;
-    // A certain model and "Allow once" do not lift the rule. The question offers no
-    // evaluation permission.
+    // The first run asks and offers the allowance. The question offers no evaluation
+    // permission and no project answer.
     let handle = argv_later(&fx, &[item], COMMIT);
     let run = waiting(&fx);
     assert!(
@@ -372,38 +381,78 @@ fn production_write_keeps_asking_with_a_stored_project_and_action_allowance() {
     assert_eq!(code(&handle.join().expect("thread")), "approval_denied");
     assert!(run.question.production);
     assert!(run.question.why.contains("is a production credential"));
+    assert!(
+        run.question
+            .valid_answers
+            .contains(&AnswerKind::Production(ActionKind::Change)),
+        "{:?}",
+        run.question.valid_answers
+    );
+    assert!(
+        !run.question
+            .valid_answers
+            .contains(&AnswerKind::InProject(ActionKind::Change))
+    );
+    // "Allow once" remembers nothing: the next run asks again.
     let once = answer_argv(&fx, &[item], COMMIT, OwnerAction::ApproveRun);
     assert_eq!(decided_by(&once), "Owner approved");
     asks_argv(&fx, &[item], COMMIT);
-    assert_eq!(
-        model_calls(&fx),
-        0,
-        "the model is never asked for production"
-    );
+    assert_eq!(model_calls(&fx), 0, "no model before the allowance");
 
-    stored_production(&fx, item);
+    // "Allow production in PROJECT" for changes.
+    let allowed = answer_argv(&fx, &[item], COMMIT, production);
+    assert_eq!(decided_by(&allowed), "Owner approved");
     let answers = with_vault(&fx, |v| v.answers_for_item(fx.item_id)).expect("answers");
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0].scope, AnswerScope::Production);
     assert_eq!(answers[0].action, ActionKind::Change);
+    assert_eq!(model_calls(&fx), 0);
+
+    // The next change goes to the bouncer, which allows it with the production bar.
+    let next = send_argv(&fx, &[item], COMMIT);
+    assert_eq!(decided_by(&next), "Bouncer allowed");
+    assert_eq!(model_calls(&fx), 1, "the bouncer judged the run");
+    let activity = with_vault(&fx, |v| v.recent_activity(1)).expect("activity");
     assert!(
-        asks_argv(&fx, &[item], COMMIT)
-            .question
-            .why
-            .contains("write or admin scope")
+        activity[0]
+            .reason
+            .starts_with("Allowed by the bouncer · production"),
+        "{}",
+        activity[0].reason
     );
-    // Another kind of action, an unsure kind, and another project still wait.
+
+    // Another kind of action, an unsure kind, a delete, and another project still ask.
     let push = asks_argv(&fx, &[item], &["git", "push"]);
     assert_ne!(push.question.action, ActionKind::Change);
     assert!(push.question.production);
-    assert!(asks(&fx, &fx.project, &sentry_call()).question.production);
+    let ship = asks_argv(&fx, &[item], SHIP);
+    assert!(
+        ship.question.why.contains("not certain"),
+        "{}",
+        ship.question.why
+    );
+    let delete = asks_argv(&fx, &[item], &["git", "branch", "-D", "synthetic"]);
+    assert_eq!(delete.question.action, ActionKind::Delete);
+    assert!(
+        !delete
+            .question
+            .valid_answers
+            .iter()
+            .any(|answer| matches!(answer, AnswerKind::Production(_) | AnswerKind::InProject(_))),
+        "{:?}",
+        delete.question.valid_answers
+    );
     let other_project = other_project(&fx);
     assert!(
         asks(&fx, &other_project, &sentry_call())
             .question
             .production
     );
-    assert_eq!(model_calls(&fx), 0);
+    assert_eq!(
+        model_calls(&fx),
+        1,
+        "only the allowed kind reached the bouncer"
+    );
 }
 
 /// ADR 0025 §3b: only an owner answer makes a production allowance. A certain model,
@@ -468,10 +517,11 @@ fn no_path_except_allow_production_writes_a_production_answer() {
     assert_eq!(code(&handle.join().expect("thread")), "approval_denied");
     assert!(no_production(&fx));
     assert_eq!(model_calls(&fx), 0);
-    // The card does not offer one for a write scope credential, and a forged answer is
-    // refused: the production rule would ignore it.
-    let handle = argv_later(&fx, &[fx.item_id], COMMIT);
+    // ADR 0048: a delete asks at each run, so the card offers no allowance for it, and a
+    // forged answer is refused: the production rule would ignore it.
+    let handle = argv_later(&fx, &[fx.item_id], &["git", "branch", "-D", "synthetic"]);
     let run = waiting(&fx);
+    assert_eq!(run.question.action, ActionKind::Delete);
     assert_eq!(
         owner(&fx, production(run.clone())),
         Err(ApprovalRefusal::NoProject)
@@ -690,7 +740,8 @@ const SHIP: &[&str] = &["./ship.sh"];
 
 /// A-1: a production allowance applies only when the rules are certain of the kind of
 /// action. `./ship.sh` under "Allow production: changes" asks, and the question does not
-/// offer a production allowance for it.
+/// offer a production allowance for it. `git commit` under the allowance goes to the
+/// bouncer (ADR 0048), which is unavailable here, so it asks too.
 #[test]
 fn a_production_allowance_needs_a_certain_kind_of_action() {
     let fx = fixture(Some(declaration(Environment::Production, RiskLevel::Low)));
@@ -700,26 +751,36 @@ fn a_production_allowance_needs_a_certain_kind_of_action() {
     assert_eq!(run.question.action, ActionKind::Change);
     assert!(run.question.production);
     assert!(run.question.items[0].production);
-    // Owner decision (b): the production rule asks at each write, so the card offers no
-    // remembered answer that would change nothing.
+    // ADR 0048: the card offers the production allowance, never a project answer that
+    // would save nothing for a production item.
+    assert!(
+        run.question
+            .valid_answers
+            .contains(&AnswerKind::Production(ActionKind::Change)),
+        "{:?}",
+        run.question.valid_answers
+    );
     assert!(
         !run.question
             .valid_answers
             .iter()
-            .any(|answer| matches!(answer, AnswerKind::Production(_) | AnswerKind::InProject(_))),
+            .any(|answer| matches!(answer, AnswerKind::InProject(_))),
         "{:?}",
         run.question.valid_answers
     );
     assert!(fx.broker.approvals().deny(run.id));
     assert_eq!(code(&handle.join().expect("thread")), "approval_denied");
-    // A stored production allowance, from before this rule, cannot auto-allow writes.
+    assert_eq!(model_calls(&fx), 0);
+    // With the allowance, `git commit` goes to the bouncer; no answer alone starts it.
     stored_production(&fx, item);
+    let commit = asks_argv(&fx, &[item], COMMIT);
+    assert!(!commit.question.production, "the item has its allowance");
     assert!(
-        asks_argv(&fx, &[item], COMMIT)
-            .question
-            .why
-            .contains("write or admin scope")
+        !commit.question.why.contains("write or admin scope"),
+        "{}",
+        commit.question.why
     );
+    assert_eq!(model_calls(&fx), 1);
     let run = asks_argv(&fx, &[item], SHIP);
     assert_eq!(run.question.action, ActionKind::Change);
     assert!(run.question.production);
@@ -736,7 +797,11 @@ fn a_production_allowance_needs_a_certain_kind_of_action() {
         "{:?}",
         run.question.valid_answers
     );
-    assert_eq!(model_calls(&fx), 0);
+    assert_eq!(
+        model_calls(&fx),
+        1,
+        "an unsure kind never reaches the bouncer"
+    );
 }
 
 /// A-2: an answer keeps the destination hosts of its run. A later run to another host
@@ -1153,14 +1218,13 @@ fn a_mixed_run_saves_the_project_answer() {
     assert_eq!(saved.0[0].scope, AnswerScope::Production);
     assert_eq!(saved.1.len(), 1);
     assert_eq!(saved.1[0].scope, AnswerScope::Project);
-    // Owner decision (b): remembering the staging answer does not bypass the
-    // production write guard. Both saved answers remain intact.
-    assert!(
-        asks_argv(&fx, &[prod, staging], COMMIT)
-            .question
-            .why
-            .contains("write or admin scope")
-    );
+    // ADR 0048: the two remembered answers alone never start a production write: the
+    // bouncer must say yes each time, and this one is unavailable, so the run asks. Both
+    // saved answers remain intact.
+    let calls = model_calls(&fx);
+    let run = asks_argv(&fx, &[prod, staging], COMMIT);
+    assert!(!run.question.production);
+    assert_eq!(model_calls(&fx), calls + 1);
     with_vault(&fx, |v| {
         assert_eq!(v.answers_for_item(prod).unwrap().len(), 1);
         assert_eq!(v.answers_for_item(staging).unwrap().len(), 1);

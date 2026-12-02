@@ -36,10 +36,12 @@ pub mod mfa;
 pub mod overview;
 pub mod passkey;
 mod policy;
+pub mod program_approvals;
 pub mod providers;
 mod public_link;
 pub mod questions;
 mod relay_device;
+pub mod request_fields;
 mod run_bindings;
 mod schema18;
 mod schema19;
@@ -53,6 +55,7 @@ mod schema29;
 mod schema32;
 mod schema34;
 mod schema35;
+mod schema36;
 mod short_lived;
 pub mod stats;
 pub use connect::PendingConnect;
@@ -81,7 +84,7 @@ use crate::contracts::CredentialKind;
 pub(crate) use access::is_setup_key_field;
 pub use access::{
     AccessRequest, CatalogEntry, MAX_CATALOG_ITEMS, MAX_OPEN_REQUESTS, MAX_REQUEST_REASON_BYTES,
-    RequestState, custom_detail_label,
+    RequestState, custom_detail_label, custom_detail_name,
 };
 pub use add::{ItemOrigin, OriginTool};
 pub use agents::{
@@ -256,6 +259,8 @@ pub struct Vault {
     epoch: [u8; 32],
     delivery: std::sync::Arc<std::sync::RwLock<bool>>,
     access_once: access_once::Runtime,
+    /// The field lists of the open credential requests (ADR 0049), in memory.
+    request_memory: request_fields::RequestMemory,
     session_cleanup: Vec<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(feature = "desktop")]
     access_expiry: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -342,6 +347,7 @@ impl Vault {
             epoch,
             delivery: Default::default(),
             access_once: Default::default(),
+            request_memory: Default::default(),
             session_cleanup: Vec::new(),
             #[cfg(feature = "desktop")]
             access_expiry: None,
@@ -358,6 +364,7 @@ impl Vault {
             epoch: fresh_epoch()?,
             delivery: Default::default(),
             access_once: Default::default(),
+            request_memory: Default::default(),
             session_cleanup: Vec::new(),
             #[cfg(feature = "desktop")]
             access_expiry: None,
@@ -657,6 +664,7 @@ impl Vault {
             epoch: fresh_epoch()?,
             delivery: Default::default(),
             access_once: Default::default(),
+            request_memory: Default::default(),
             session_cleanup: Vec::new(),
             #[cfg(feature = "desktop")]
             access_expiry: None,
@@ -1208,6 +1216,7 @@ fn verify_user_version(conn: &Connection) -> VaultResult<i64> {
         | schema29::BOUNCER_HOST_SCHEMA_VERSION
         | schema32::SHORT_LIVED_SCHEMA_VERSION
         | schema34::ACCOUNT_KEY_SCHEMA_VERSION
+        | schema35::MULTI_FOLDER_SCHEMA_VERSION
         | SCHEMA_VERSION) => Ok(version),
         _ => Err(err(VaultErrorKind::UnsupportedSchema)),
     }
@@ -1415,6 +1424,11 @@ fn verify_expected_columns_in(conn: &Connection, schema: &str, version: i64) -> 
     } else {
         &[]
     };
+    let v36: &[&str] = if version >= schema36::PROGRAM_APPROVAL_SCHEMA_VERSION {
+        &schema36::COLUMNS
+    } else {
+        &[]
+    };
     for sql in v1
         .iter()
         .chain(v2)
@@ -1445,6 +1459,7 @@ fn verify_expected_columns_in(conn: &Connection, schema: &str, version: i64) -> 
         .chain(v32)
         .chain(v34)
         .chain(v35)
+        .chain(v36)
     {
         let sql = sql.replacen(" FROM ", &format!(" FROM {schema}."), 1);
         drop(
@@ -1595,6 +1610,9 @@ fn migrate_to_current(conn: &mut Connection, from: i64) -> VaultResult<()> {
     if from < schema35::MULTI_FOLDER_SCHEMA_VERSION {
         schema35::add_schema_v35(&tx)?;
     }
+    if from < schema36::PROGRAM_APPROVAL_SCHEMA_VERSION {
+        schema36::add_schema_v36(&tx)?;
+    }
     tx.commit().map_err(|_| err(VaultErrorKind::Storage))?;
     verify_expected_columns(conn, SCHEMA_VERSION)
 }
@@ -1662,6 +1680,7 @@ fn initialize_new_db(path: &Path, passphrase: &str) -> VaultResult<()> {
     schema32::add_schema_v32(&tx)?;
     schema34::add_schema_v34(&tx)?;
     schema35::add_schema_v35(&tx)?;
+    schema36::add_schema_v36(&tx)?;
     tx.commit().map_err(|_| err(VaultErrorKind::Storage))?;
     close_conn(conn)
 }

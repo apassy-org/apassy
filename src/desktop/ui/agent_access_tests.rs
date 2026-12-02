@@ -83,7 +83,7 @@ fn each_rule_that_waits_comes_before_the_bouncer() {
                 production: true,
                 ..declared()
             },
-            "Each use waits for you, because it is a production credential with write access.",
+            "You allow production once; then the bouncer decides each use more strictly.",
         ),
         (
             AccessFacts {

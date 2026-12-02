@@ -8,8 +8,10 @@ import AuthenticationServices
 /// adds a passkey that it just made, and fills only after Face ID.
 public enum CredentialIdentitySync {
     /// Replace every identity of Apassy with `identities` of the vault `vaultID`. The
-    /// record identifier of each is `<vaultID>:<item id>`.
-    public static func replace(with identities: IdentitySet, vaultID: String) async {
+    /// record identifier of each is `<vaultID>:<item id>`. Throws the error of the store, such as
+    /// `storeBusy` (`isBusy`), so the app can write the newest state again; a disabled store is
+    /// not an error, as it suggests nothing.
+    public static func replace(with identities: IdentitySet, vaultID: String) async throws {
         let store = ASCredentialIdentityStore.shared
         // The store is off until the owner turns Apassy on in Settings > General >
         // AutoFill & Passwords; a write then fails.
@@ -36,7 +38,7 @@ public enum CredentialIdentitySync {
                     label: code.label, recordIdentifier: record))
         }
         // A hint list: when iOS does not take it, the extension still lists every login.
-        try? await store.replaceCredentialIdentities(entries)
+        try await store.replaceCredentialIdentities(entries)
     }
 
     /// Add one passkey (the extension made it; the app replaces the whole list at its next unlock).
@@ -46,9 +48,22 @@ public enum CredentialIdentitySync {
         try? await store.saveCredentialIdentities([identity(of: passkey, vaultID: vaultID)])
     }
 
-    /// Remove every identity of Apassy (the vault left this iPhone).
-    public static func removeAll() async {
-        try? await ASCredentialIdentityStore.shared.removeAllCredentialIdentities()
+    /// Remove every identity of Apassy (the vault left this iPhone). Throws the error of the
+    /// store; a disabled store holds nothing that iOS suggests, so it counts as removed.
+    public static func removeAll() async throws {
+        do {
+            try await ASCredentialIdentityStore.shared.removeAllCredentialIdentities()
+        } catch let error as ASCredentialIdentityStoreError where error.code == .storeDisabled {
+            return
+        }
+    }
+
+    /// Whether the store answered that it is busy now: the same write may be tried again.
+    public static func isBusy(_ error: any Error) -> Bool {
+        if let error = error as? ASCredentialIdentityStoreError { return error.code == .storeBusy }
+        let ns = error as NSError
+        return ns.domain == ASCredentialIdentityStoreError.errorDomain
+            && ns.code == ASCredentialIdentityStoreError.Code.storeBusy.rawValue
     }
 
     static func identity(of passkey: PasskeyIdentity, vaultID: String) -> ASPasskeyCredentialIdentity {

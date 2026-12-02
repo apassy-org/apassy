@@ -71,6 +71,14 @@ impl<T: Send + 'static> Task<T> {
         Self { result }
     }
 
+    /// A task whose result is there already, for a test.
+    #[cfg(test)]
+    pub(crate) fn ready(value: T) -> Self {
+        let (sender, result) = mpsc::channel();
+        let _ = sender.send(value);
+        Self { result }
+    }
+
     pub(crate) fn poll(&self) -> TaskPoll<T> {
         match self.result.try_recv() {
             Ok(value) => TaskPoll::Done(value),
@@ -619,6 +627,9 @@ pub enum OwnerRequest {
     /// Approve one run and add one approval to its pattern (ADR 0010). Only the command
     /// line asks for it.
     ApproveAndRemember(PendingRun),
+    /// "Allow This Program": approve one capture and keep its program by its content for
+    /// the agent in the project (owner decision D2).
+    ApproveProgram(PendingRun),
     /// Allow one run and authorize later matching model evaluation, with explicit
     /// classification. This is never a standing execution allowance.
     ApproveAndEvaluate {
@@ -867,6 +878,13 @@ pub enum OwnerRequest {
     AnswerRemoteQuestion {
         remote_id: u64,
         choice: Choice,
+        action: OwnerAction,
+    },
+    /// Send the typed values of the credential request `remote_id` of another Mac (ADR
+    /// 0049): `action` is the [`OwnerAction::SaveRemoteCredential`] of its card as shown.
+    /// The values stay in the form of Decisions until the proof comes.
+    SaveRemoteCredential {
+        remote_id: u64,
         action: OwnerAction,
     },
     /// Add a device to the Apassy Connect account (connect-account-v1 section 7.1): the
@@ -1440,6 +1458,7 @@ impl OwnerRequest {
             },
             Self::ApproveRun(run) => OwnerAction::ApproveRun(run.clone()),
             Self::ApproveAndRemember(run) => OwnerAction::ApproveAndRemember(run.clone()),
+            Self::ApproveProgram(run) => OwnerAction::ApproveProgram(run.clone()),
             Self::ApproveAndEvaluate {
                 run,
                 offer,
@@ -1640,6 +1659,7 @@ impl OwnerRequest {
                 }
             }
             Self::AnswerRemoteQuestion { action, .. } => action.clone(),
+            Self::SaveRemoteCredential { action, .. } => action.clone(),
             Self::ConfirmConnectDevice {
                 account_id,
                 join_id,
@@ -1973,6 +1993,11 @@ impl OwnerRequest {
                 run.command.join(" "),
                 question_items(run)
             ),
+            Self::ApproveProgram(run) => format!(
+                "Allow this capture of agent \"{}\": {}. The agent can run this command shape with this program again without asking until the program changes.",
+                run.agent,
+                run.command.join(" ")
+            ),
             Self::ApproveAndRemember(run) => format!(
                 "Approve one run of agent \"{}\" and remember its pattern{}: {}. This adds one command-line teaching approval. Repeated approvals can activate this pattern in the bouncer gate; this is separate from a project allowance or evaluation permission. Hard checks still apply.",
                 run.agent,
@@ -2198,6 +2223,14 @@ impl OwnerRequest {
                 ),
                 relay_url = relay_url
             ),
+            Self::SaveRemoteCredential { action, .. } => match action {
+                OwnerAction::SaveRemoteCredential { asker, name, .. } => format!(
+                    "Send \u{201c}{}\u{201d} to {}? It goes end-to-end encrypted through the relay.",
+                    page_text(name),
+                    page_text(asker)
+                ),
+                _ => "Send the credential?".to_owned(),
+            },
             Self::AnswerRemoteQuestion { choice, action, .. } => {
                 let (agent, asker) = match action {
                     OwnerAction::AnswerRemoteQuestion { asker, answer, .. } => (
@@ -2784,6 +2817,29 @@ pub(crate) struct CheckDialog {
     /// The request of the macOS passkey sheet that asked for this check. It gets the
     /// answer.
     pub(crate) platform: Option<super::passkey_socket::PlatformTicket>,
+    /// The question of the floating question window that this check answers. The window
+    /// shows the check, not the sheet of the main window, and ends it when it shows
+    /// another question (ADR 0030, amendment 2026-12-02).
+    pub(crate) question: Option<WindowQuestion>,
+}
+
+/// A question of the floating question window, as the window showed it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WindowQuestion {
+    pub(crate) target: QuestionTarget,
+    /// The run of the question when the check started.
+    pub(crate) run: PendingRun,
+    /// The window started the check when it showed the question, with no click. Only a
+    /// fresh check answers it.
+    pub(crate) automatic: bool,
+}
+
+/// Which question: a run of this computer, or a question of another computer by its
+/// number in the questions waiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum QuestionTarget {
+    Run(u64),
+    Remote(u64),
 }
 
 fn next_check_dialog_identity() -> u64 {
@@ -2846,6 +2902,10 @@ pub struct OwnerFlows {
     /// by value, so it works once. A lock drops it; it is bound to the vault session and
     /// lives 60 s.
     pub(crate) connect_proof: Option<OwnerProof>,
+    /// The window seed of the passed check of a question window, while its answer is
+    /// done: only an answer that took effect seeds the owner window (ADR 0030,
+    /// amendment 2026-12-02).
+    pub(crate) deferred_seed: Option<crate::broker::approvals::owner_window::WindowSeed>,
 }
 
 impl OwnerFlows {
@@ -2968,11 +3028,19 @@ impl DesktopApp {
                 center.set_question_hook(worker.waker());
                 // ALERT-01: the questions of the other computers notify here too.
                 let remote = worker.remote_source();
+                // ADR 0049: a credential request of another Mac notifies the same way.
+                let credentials = worker.remote_credential_source();
                 center.set_remote_source(move || {
                     remote().map(|questions| {
                         questions
                             .iter()
                             .map(crate::desktop::question_alerts::open_remote)
+                            .chain(
+                                credentials()
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .map(crate::desktop::question_alerts::open_remote_credential),
+                            )
                             .collect()
                     })
                 });
@@ -3042,6 +3110,7 @@ impl DesktopApp {
             origin: None,
             browser: None,
             platform: None,
+            question: None,
         });
         let starts = self
             .owner
@@ -3124,6 +3193,37 @@ impl DesktopApp {
         );
     }
 
+    /// Whether an owner check is open for a browser, AutoFill or passkey request, which
+    /// then gets `busy`. A check that the question window started by itself gives way
+    /// first: it ends, and nothing is answered. The window shows the question with its
+    /// answers, and does not start it again. One place for every such request.
+    pub(crate) fn owner_check_busy(&mut self, ctx: &egui::Context) -> bool {
+        if self
+            .owner
+            .check
+            .as_ref()
+            .and_then(|dialog| dialog.question.as_ref())
+            .is_some_and(|question| question.automatic)
+        {
+            self.close_owner_check(Some(ctx));
+        }
+        self.owner.check.is_some()
+    }
+
+    /// The owner acted on the check of the question window (typed or confirmed the
+    /// passphrase, chose Touch ID, system authentication or "Use Passphrase"): it is no
+    /// longer automatic, so a browser request is busy instead of ending it.
+    pub(crate) fn mark_window_check_manual(&mut self) {
+        if let Some(question) = self
+            .owner
+            .check
+            .as_mut()
+            .and_then(|dialog| dialog.question.as_mut())
+        {
+            question.automatic = false;
+        }
+    }
+
     /// Called only after the owner clicks Allow once for this exact pending run.
     pub(crate) fn allow_once_clicked(&mut self, request: OwnerRequest, ctx: &egui::Context) {
         self.prepare_owner(request, Some(ctx), false);
@@ -3170,16 +3270,28 @@ impl DesktopApp {
             return;
         }
         let action = dialog.request.action();
+        // Shown in the Touch ID prompt only; the proof is of the action.
+        let note = dialog
+            .browser
+            .as_ref()
+            .and_then(crate::desktop::browser::BrowserTicket::remote_control_note);
         let method = check.method();
         // Stop a previous helper before a retry starts another prompt.
         dialog.running = None;
         let cancel = AuthCancel::new();
         let cancel_on_drop = cancel.cancel_on_drop();
         dialog.message = None;
+        // A check of the question window keeps its window seed back until its answer
+        // took effect.
+        let deferred = dialog.question.is_some();
         dialog.running = Some((
             method,
             Task::spawn(ctx, move || {
-                gate.authorize_cancellable(action, check, &cancel)
+                if deferred {
+                    gate.authorize_deferred(action, check, &cancel)
+                } else {
+                    gate.authorize_cancellable_noted(action, check, &cancel, note)
+                }
             }),
             cancel_on_drop,
         ));
@@ -3198,6 +3310,7 @@ impl DesktopApp {
     /// Close the dialog. The passphrase field and its undo history are erased.
     pub(crate) fn close_owner_check(&mut self, ctx: Option<&egui::Context>) {
         self.owner.check_probe = None;
+        self.owner.deferred_seed = None;
         if let Some(mut dialog) = self.owner.check.take() {
             dialog.passphrase.zeroize();
         }
@@ -3397,6 +3510,20 @@ impl DesktopApp {
                 Ok(_) => self.set_ok(format!("{name} is {}.", environment.as_str())),
                 Err(err) => self.set_err(err.message),
             },
+            OwnerRequest::ApproveProgram(run) => {
+                // The same queue path as "Allow Once". The broker keeps the program.
+                let result = match self.approvals() {
+                    Some(approvals) => approvals.approve(proof).map_err(|r| r.message()),
+                    None => Err("The broker is not running. Nothing was approved."),
+                };
+                match result {
+                    Ok(()) => self.set_ok(format!(
+                        "Allowed. {} runs this program here again without asking until it changes.",
+                        run.agent
+                    )),
+                    Err(message) => self.set_err(message),
+                }
+            }
             OwnerRequest::ApproveAndRemember(run) => {
                 // The same queue path as "Approve once". The proof names this action.
                 let result = match self.approvals() {
@@ -3670,7 +3797,18 @@ impl DesktopApp {
             }
             OwnerRequest::AnswerRemoteQuestion {
                 remote_id, choice, ..
-            } => self.answer_remote_question(remote_id, choice, Some(proof)),
+            } => {
+                // The relay taking the answer does not mean that the asking computer took
+                // it: an answer of the question window to another computer never seeds the
+                // owner window (ADR 0030, amendment 2026-12-02).
+                drop(self.owner.deferred_seed.take());
+                self.answer_remote_question(remote_id, choice, Some(proof));
+            }
+            OwnerRequest::SaveRemoteCredential { remote_id, .. } => self.send_remote_credential(
+                remote_id,
+                crate::questions::credential_request::Choice::Save,
+                Some(proof),
+            ),
             // The Connect view takes the proof and runs the step (plan s7 M1/M2); the
             // account checks it again against the exact action before it calls Connect.
             OwnerRequest::ConfirmConnectDevice { .. }
@@ -3999,6 +4137,14 @@ impl DesktopApp {
         }
         let before = self.status_seq;
         self.complete_owner_request(request, proof);
+        // The window seed of a check of the question window: only an answer that took
+        // effect seeds the owner window.
+        if let Some(seed) = self.owner.deferred_seed.take()
+            && self.status_seq != before
+            && self.status_kind == super::StatusKind::Ok
+        {
+            seed.apply();
+        }
         if let Some(ticket) = origin {
             self.answer_cli_ticket(ticket, before);
         }
@@ -4119,6 +4265,58 @@ impl DesktopApp {
             )),
         };
         dialog.running = None;
+        // A check of the question window: a passphrase stays possible in the window,
+        // and any other failure ends the check with nothing answered. The window then
+        // shows the answers again (ADR 0030, amendment 2026-12-02).
+        if let Some(question) = dialog.question.clone() {
+            match result {
+                // The answer of a passed check counts only for the question as the window
+                // shows it now: still first, unexpired and unchanged. Otherwise the proof
+                // and its window seed are dropped, and nothing is answered.
+                Ok(mut proof) => {
+                    let seed = proof.take_window_seed();
+                    if !super::ui::window_shows_question(self, &question) {
+                        drop((proof, seed));
+                        self.close_owner_check(Some(ctx));
+                        return;
+                    }
+                    let Some(dialog) = self.owner.check.take() else {
+                        return;
+                    };
+                    self.owner.deferred_seed = seed;
+                    self.finish_owner_check(dialog, proof);
+                    self.owner.deferred_seed = None;
+                }
+                // A wrong or empty passphrase: the field stays open for another try.
+                Err(err @ (OwnerAuthError::WrongPassphrase | OwnerAuthError::EmptyPassphrase)) => {
+                    dialog.message = Some(err.message());
+                }
+                // "Use Passphrase" in the Touch ID panel: the owner chose the passphrase
+                // field of the window, and the check is theirs now.
+                Err(OwnerAuthError::PassphraseRequested) => {
+                    dialog.message = None;
+                    if let Some(question) = dialog.question.as_mut() {
+                        question.automatic = false;
+                    }
+                }
+                // No Touch ID: the passphrase field of the window.
+                Err(OwnerAuthError::TouchIdUnavailable { .. }) => {
+                    dialog.message = None;
+                }
+                Err(err) => {
+                    let message = (!matches!(
+                        err,
+                        OwnerAuthError::TouchIdCancelled | OwnerAuthError::Cancelled
+                    ))
+                    .then(|| err.message());
+                    self.close_owner_check(Some(ctx));
+                    if let Some(message) = message {
+                        self.set_err(message);
+                    }
+                }
+            }
+            return;
+        }
         match result {
             Ok(proof) => {
                 let Some(dialog) = self.owner.check.take() else {

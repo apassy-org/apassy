@@ -111,7 +111,17 @@ impl Vault {
     /// - A static Google source: nothing more; its binding must not be
     ///   `CLOUDSDK_AUTH_ACCESS_TOKEN`.
     /// - Any other item: nothing more.
+    ///
+    /// An item saved for a credential request with several fields (ADR 0049) also gets the
+    /// variable of each of its other fields (`Vault::field_env_extras`).
     pub fn run_extra_bindings(&self, item_id: u64) -> Result<Vec<EnvBinding>, RunBindingError> {
+        let mut extra = self.short_lived_extras(item_id)?;
+        extra.extend(self.field_env_extras(item_id)?);
+        Ok(extra)
+    }
+
+    /// The variables of the static form of a short-lived source ([`Vault::run_extra_bindings`]).
+    fn short_lived_extras(&self, item_id: u64) -> Result<Vec<EnvBinding>, RunBindingError> {
         let item = to_sql_id(item_id)?;
         let conn = self.conn_ref()?;
         let row: Option<(String, bool)> = conn

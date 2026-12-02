@@ -164,7 +164,7 @@ demo_part() {
   done
   # Settings › Devices: the one list, "How devices connect", and each step of the guide
   # of "Add a Device…" (src/desktop/ui/demo.rs, DEVICES_FRAMES).
-  for code in 1 7 A A7 3a 3b 3d 3g 3h 4 4b 4c 4d 5a 5b 5c 6a 9c 9d \
+  for code in 1 7 A A7 3a 3b 3d 3g 3h 4 4b 4c 4d 5a 5b 5c 5d 6a 9c 9d \
     G1 G2i G3i G4i G2w G3w G4w G2m G3m G4m G0; do
     name="devices-demo-${code/+/-later}"
     demo_frame "$name" APASSY_DEMO_DEVICES="$code"

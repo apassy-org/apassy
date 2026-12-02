@@ -684,7 +684,7 @@ fn sources_of(found: &Detected) -> DeclarationSources {
 
 /// Settle an open request in the transaction of the caller. A save lists `listed` for an
 /// agent with "only these items". `Conflict`: the request is not open any more.
-fn settle_in(
+pub(super) fn settle_in(
     tx: &Transaction<'_>,
     request: &CredentialRequest,
     outcome: RequestOutcome,
@@ -746,8 +746,12 @@ pub fn placeholder_kind(kind: CredentialKind) -> bool {
 }
 
 /// Another item than `item` has the variable `name`: its own name, the variable of its
-/// provider, or its automatic name.
-fn env_name_taken(tx: &Transaction<'_>, item: i64, name: &str) -> VaultResult<bool> {
+/// provider, its automatic name, or the variable of one of its other fields (an item
+/// saved for a credential request with several fields, ADR 0049).
+pub(super) fn env_name_taken(tx: &Transaction<'_>, item: i64, name: &str) -> VaultResult<bool> {
+    if super::request_fields::mapped_env_names(tx, item)?.contains(name) {
+        return Ok(true);
+    }
     let explicit: Option<i64> = tx
         .query_row(
             "SELECT item_id FROM env_binding WHERE env_name = ?1 AND item_id != ?2",

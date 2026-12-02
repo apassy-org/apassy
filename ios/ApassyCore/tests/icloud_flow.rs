@@ -913,6 +913,15 @@ fn set_schema(path: &Path, version: i64) {
         )
         .unwrap();
     assert_eq!(stored, content_digest(&conn), "the algorithm of the app");
+    if version < 36 {
+        // Schema 36: the programs that the owner allowed (`src/vault/schema36.rs`).
+        conn.execute_batch(
+            "DROP TRIGGER program_approval_agent_revoke;
+             DROP TRIGGER program_approval_agent_delete;
+             DROP TABLE program_approval;",
+        )
+        .unwrap();
+    }
     if version < 35 {
         // Schema 35: several folders per credential and public links.
         conn.execute_batch(SCHEMA35_ONLY).unwrap();

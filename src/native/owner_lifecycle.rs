@@ -1,9 +1,8 @@
 //! Owned helper stream. EOF, malformed data, sequence gaps and inactive sessions
 //! revoke; scheduling gaps alone do not. Every reuse probes this same process.
-use super::{NativeError, NativeHelper};
+use super::{HelperChild, NativeError, NativeHelper};
 use crate::broker::approvals::owner_window::OwnerWindow;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -71,7 +70,7 @@ impl ProbeState {
 }
 
 pub(crate) struct OwnerLifecycle {
-    child: Arc<Mutex<Child>>,
+    child: Arc<Mutex<HelperChild>>,
     reader: Option<std::thread::JoinHandle<()>>,
     window: OwnerWindow,
     stopped: Arc<AtomicBool>,
@@ -85,29 +84,22 @@ impl OwnerLifecycle {
         ctx: eframe::egui::Context,
     ) -> Result<Self, NativeError> {
         window.observe(false);
-        let mut child = Command::new(helper.helper_path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| NativeError::Io(e.to_string()))?;
+        // The identity check of the running helper comes before the first byte.
+        let mut child = helper.start_checked_helper()?;
         let setup = (|| {
             child
-                .stdin
-                .as_mut()
+                .stdin_mut()
                 .ok_or_else(|| NativeError::Io("lifecycle stdin missing".into()))?
                 .write_all(b"{\"cmd\":\"owner_lifecycle\"}\n")
                 .map_err(|e| NativeError::Io(e.to_string()))?;
             child
-                .stdout
-                .take()
+                .take_stdout()
                 .ok_or_else(|| NativeError::Io("lifecycle stdout missing".into()))
         })();
         let stdout = match setup {
             Ok(o) => o,
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                super::stop(child);
                 return Err(e);
             }
         };
@@ -134,8 +126,7 @@ impl OwnerLifecycle {
                 let sent = sender
                     .lock()
                     .unwrap()
-                    .stdin
-                    .as_mut()
+                    .stdin_mut()
                     .is_some_and(|stdin| writeln!(stdin, "{{\"probe\":{}}}", *id).is_ok());
                 let ok = sent && rx.recv_timeout(Duration::from_millis(500)).is_ok();
                 // Keep one timed-out request outstanding until its exact reply
@@ -163,7 +154,7 @@ impl OwnerLifecycle {
         let stopped = Arc::new(AtomicBool::new(false));
         let stopping = stopped.clone();
         let restart_child = shared.clone();
-        let path = helper.helper_path().to_path_buf();
+        let restart_helper = helper.clone();
         let (wake, stop_wait) = mpsc::channel();
         let reader = std::thread::spawn(move || {
             let mut stdout = stdout;
@@ -227,9 +218,9 @@ impl OwnerLifecycle {
                     pending.request = None;
                 }
                 {
-                    let mut child = restart_child.lock().unwrap();
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    // Bounded: a helper that does not end stays in place until the
+                    // next start replaces it.
+                    let _ = restart_child.lock().unwrap().kill_and_reap();
                 }
                 loop {
                     let delay = restarts.fail(Instant::now());
@@ -237,18 +228,13 @@ impl OwnerLifecycle {
                         return;
                     }
                     tracing::info!(event = "restart", "restarting owner lifecycle helper");
-                    let Ok(mut child) = Command::new(&path)
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    else {
+                    let Ok(mut child) = restart_helper.start_checked_helper() else {
                         continue;
                     };
-                    let sent = child.stdin.as_mut().is_some_and(|stdin| {
+                    let sent = child.stdin_mut().is_some_and(|stdin| {
                         stdin.write_all(b"{\"cmd\":\"owner_lifecycle\"}\n").is_ok()
                     });
-                    if sent && let Some(output) = child.stdout.take() {
+                    if sent && let Some(output) = child.take_stdout() {
                         // Shutdown and replacement share this lock: Drop can never
                         // miss a newly spawned child and hang joining its reader.
                         let mut current = restart_child.lock().unwrap();
@@ -260,8 +246,7 @@ impl OwnerLifecycle {
                             break;
                         }
                     }
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    super::stop(child);
                 }
             }
         });
@@ -279,10 +264,7 @@ impl Drop for OwnerLifecycle {
         self.window.observe(false);
         self.stopped.store(true, Ordering::Relaxed);
         let _ = self.wake.send(());
-        let mut child = self.child.lock().unwrap();
-        let _ = child.kill();
-        let _ = child.wait();
-        drop(child);
+        let _ = self.child.lock().unwrap().kill_and_reap();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }

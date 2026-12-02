@@ -19,7 +19,7 @@ struct AppWelcomeView: View {
                         .font(.largeTitle.bold())
                         .multilineTextAlignment(.center)
                     Text(
-                        "Your vault holds logins, API keys, SSH keys, and one-time passwords. Sync it with your Mac through iCloud for free, or through the Apassy relay."
+                        "Your vault holds logins, API keys, SSH keys, and one-time passwords. Sync it with your Mac through iCloud for free, Apassy Connect, or your own server."
                     )
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.secondary)
@@ -45,7 +45,7 @@ struct AppWelcomeView: View {
                 root.addVault()
                 root.joinTeam()
             } label: {
-                Label("From your Mac · Apassy relay", systemImage: "macbook.and.iphone").frame(maxWidth: .infinity)
+                Label("From your Mac", systemImage: "macbook.and.iphone").frame(maxWidth: .infinity)
             }
             .buttonStyle(.glass)
             Button {

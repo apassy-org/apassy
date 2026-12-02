@@ -21,7 +21,7 @@ const bytesOf = (buffer) => Buffer.from(new Uint8Array(buffer));
 
 // scenario(wire) -> an answer, or undefined to keep the app waiting.
 function pipeline({ scenario, origin = ORIGIN, bridge = true, status = true } = {}) {
-  const bg = loadBackground();
+  const bg = loadBackground({ passkeys: true });
   bg.tabs.set(5, `${origin}/login`);
   bg.documents.set("DOC-1", origin);
   const authenticator = createSyntheticAuthenticator();

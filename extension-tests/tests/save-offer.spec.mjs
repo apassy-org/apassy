@@ -216,3 +216,15 @@ test("the save banner closes the account suggestions and keeps them closed", asy
   await expect(suggestions).toHaveCount(0);
   expect(h.requests("suggestions").length).toBe(asked);
 });
+// A save from a browser with remote control waits with why the app asks: the app's
+// bypass_status answer has asks_each_time.
+test("a save in a browser with remote control says that Apassy asks each time", async ({ h }) => {
+  const { page, cdp } = await setup(h, "/offer/signin");
+  h.setScenario({ ...h.scenario(), remoteControl: true, save: { delayMs: 4000 } });
+  await submitTyped(page);
+  await expect.poll(() => shadowText(cdp, banner)).toContain("Save this login in Apassy?");
+  await press(cdp, "Save");
+  await expect.poll(() => shadowText(cdp, banner), HOST_WAIT).toContain("This browser allows remote control, so Apassy asks each time.");
+  await expect.poll(() => h.answers("save").length, HOST_WAIT).toBe(1);
+  await expect.poll(() => shadowText(cdp, banner)).toContain("Login saved");
+});

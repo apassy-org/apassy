@@ -60,6 +60,8 @@ Settings > Bouncer > "Start the bouncer brain" sets how Apassy starts the model 
 
 Apassy runs `/bin/bash tools/basemodel/start.sh` from `Apassy.app/Contents/Resources`, or from the repository when it runs from `target/`. It sets `LAYA_HOST=127.0.0.1`, `LAYA_PORT` from the address, `APASSY_LAYA_DIR`, and `APASSY_BASE_MODEL` only when it finds a checkpoint. Without a checkpoint the model is zero-shot. The server gets its own process group. Stop sends SIGTERM, then SIGKILL after 5 seconds. The output goes to `~/Library/Logs/Apassy/bouncer.log`. "Open log" opens it.
 
+The server ends with the Apassy that started it, also after a crash, SIGKILL, or an update. Its stdin is a pipe, Apassy keeps the other end, and `start.sh` gets `APASSY_PARENT_PIPE=1`. When the pipe closes, `start.sh` stops the process group (SIGKILL after 5 seconds). A LaunchAgent or a start in Terminal does not set the variable.
+
 Without the base weights in the Hugging Face cache, the first start downloads them. Apassy checks for `model.safetensors` and `rl_agent_config.json` of the pinned revision; for the zero-shot model, the snapshot of `refs/main` also counts. The zero-shot `laya-serve` does not pin a revision: it asks Hugging Face for `main`. If `main` is no longer the pinned revision, its first start downloads the new weights even when Apassy counts them as there, and the status shows only "Starting (N s)" with the normal limits. During a start that Apassy knows downloads the weights:
 
 - The status says "Starting (downloading the model weights, first start only)".
@@ -71,6 +73,8 @@ Without the base weights in the Hugging Face cache, the first start downloads th
 Readiness requires a valid inference response, including the active model version when pinned; a successful `/health` response alone is insufficient. A failed warm-up stays unavailable while the monitor retries inference on the existing process. Managed starts and waiting requests wait for this readiness result. External mode never starts a process, including during recovery.
 
 If an existing server passes readiness on the port, for example from a LaunchAgent, Apassy does not start a second one. The status says "Running (started outside Apassy)". In "With Apassy", when that server stops, Apassy starts its own (ADR 0024: Apassy is the program that starts the bouncer). If another program uses the port, the status says so.
+
+Each start of Apassy has a new key. A server with another key answers `401`, and the status says "The bouncer brain on port 8770 refuses this Apassy's key." In "With Apassy" and "When a run needs it", Apassy stops it and starts its own only when an earlier Apassy left it behind: the same user, launchd (PID 1) as its parent, its own process group, the command of `start.sh`, and no LaunchAgent that runs `start.sh`. Apassy finds it with `lsof` and `ps`, and the log says what it did. Otherwise every run waits for you. In "Managed outside Apassy", Apassy stops nothing: set `APASSY_BOUNCER_KEY` to the server's `LAYA_API_KEY`.
 
 Apassy reads `~/Library/LaunchAgents` when it starts and then each minute. It reads each `.plist` with `plutil -convert json`. A LaunchAgent counts when its `ProgramArguments` name `tools/basemodel/start.sh`, for example `com.wydrox.apassy.bouncer.plist`. The section shows a note for it in two cases:
 
@@ -127,23 +131,34 @@ non-archived credentials with valid process bindings, `src/broker/run.rs` uses:
 1. Hard rules ask: analysis flags (including `hook_unverified` and `hook_ambiguous`
    of the prompt hook and `injection_phrase`), a missing user request, foreign
    database destinations, a one-time code without a code-covering owner answer,
-   Always ask, and production with read-write or admin scope. Since 2026-11-02 the
-   production rule covers every source, also the default of a credential without a
-   label, and no allowance or remembered answer waives it. Production with declared
-   read-only scope goes on to the bouncer brain with mandatory `task_match`, `leak` and
-   `destroy` answers (ADR 0031, "Owner task and floating questions").
+   Always ask, production of any scope with a remote bouncer brain, and the production
+   rule for read-write or admin scope ([ADR 0048](../adr/0048-production-goes-to-the-bouncer.md)):
+   a delete asks at each run, a credential that is production only by default asks
+   until the owner labels it, and a confirmed production credential asks until the
+   owner answers "Allow production in PROJECT" for the kind of action. With that
+   allowance the run goes on to step 2 and the production bar of step 8. Production
+   with declared read-only scope goes on to the bouncer brain with mandatory
+   `task_match`, `leak` and `destroy` answers (ADR 0031, "Owner task and floating
+   questions").
 2. Failed inference readiness, no model or Off asks. Remembered routes need readiness.
 3. Root, HOME or a parent of HOME is not a project and asks.
 4. A missing user request or declaration asks, also with a fitting execution answer.
 5. Fitting remembered owner execution answers retain their action and host checks.
-   An existing answer that does not fit the run asks with the exact reason.
+   An existing answer that does not fit the run asks with the exact reason. A
+   remembered answer alone never starts a run with a production credential.
 6. Foreign hosts or projects ask unless an explicit fitting execution answer covers
    them. Every credential must cover each detected host, even without a literal
    secret-variable reference. Foreign database hosts still always ask. An evaluation
    scope is never an exception.
-7. An active owner-taught pattern retains its existing execution semantics.
+7. An active owner-taught pattern retains its existing execution semantics, never for
+   a run with a production credential.
 8. Every remaining request reaches the bouncer brain: first use, staging, read-only
-   production and default-source environment/risk included. No evaluation scope is
+   production, production with its allowance, and default-source environment/risk
+   included. Production with read-write or admin scope meets the production bar
+   (ADR 0048): `task_match` at least 90% (`PRODUCTION_TASK_MATCH`; a calibration can
+   only raise it), and every other needed answer 90% certain (`PRODUCTION_CONFIDENCE`):
+   no leak, no destroy, no rule break, and for an allowance for reads also no write.
+   The allowance covers the writes of that credential for its kind of action. No evaluation scope is
    required. Defaults always require at least 80% task match, even for safe commands
    and certain reads; calibration cannot lower this check. The sensitive declaration
    is preserved. Low confidence and model failures ask with their exact reasons.
@@ -185,7 +200,7 @@ A connector use (`apassy_use_credential`) keeps the standing rules: "Not for thi
 
 The dated policy detail below describes model certainty and vetoes. The current eligibility and approval order is section 3.0. Its step 2 now has the exception of an owner allowance, and its steps 4 and 4a come in the order above. Since 0.5.0 a run has no grant rule and no owner instruction, so step 1 and the `rule_break` check never apply to a run, and "Always ask me" or "Always ask for this agent" takes the place of a grant in "ask" mode.
 
-Date of the list below: 2026-09-26 (ADR 0008, changed by ADR 0010, learning from ADR 0009, and dev rounds 2 and 3). Current policy version: `apassy-bouncer-v9` (ADR 0031 adds agent-stated task fallback and mandatory bouncer brain task/leak/destruction answers checked by the gate for declared read-only production on 2026-11-02). Code: `decide_routed`, `decide_learned`, `before_model`, and `owner_required` in `src/broker/bouncer.rs`. Version 4 added step 4a and the calibrated level in step 6. Version 5 changes step 6: a certain read replaces `task_match` only for a known command. See [dev-round2.md](../evaluation/dev-round2.md). Version 6 sets the default `task_match` level to 75%. The other needed answers stay at 80%. The development data for this level is in [dev-round2.md](../evaluation/dev-round2.md).
+Date of the list below: 2026-09-26 (ADR 0008, changed by ADR 0010, learning from ADR 0009, and dev rounds 2 and 3). Current policy version: `apassy-bouncer-v10` (ADR 0048 of 2026-12-01: production with write or admin scope goes to the bouncer brain after the owner's production allowance, with the production bar of section 3.0, step 8). Version 9: ADR 0031 adds agent-stated task fallback and mandatory bouncer brain task/leak/destruction answers checked by the gate for declared read-only production on 2026-11-02). Code: `decide_routed`, `decide_learned`, `before_model`, and `owner_required` in `src/broker/bouncer.rs`. Version 4 added step 4a and the calibrated level in step 6. Version 5 changes step 6: a certain read replaces `task_match` only for a known command. See [dev-round2.md](../evaluation/dev-round2.md). Version 6 sets the default `task_match` level to 75%. The other needed answers stay at 80%. The development data for this level is in [dev-round2.md](../evaluation/dev-round2.md).
 
 Version 7 (dev round 3, [dev-round3.md](../evaluation/dev-round3.md)) changes steps 6 and 7:
 
@@ -193,7 +208,7 @@ Version 7 (dev round 3, [dev-round3.md](../evaluation/dev-round3.md)) changes st
 - **A known write is never a certain read.** The packs list the write commands of known tools (`writes`, for example `gh pr comment`, `gh issue close`, `git push`, SQL `INSERT`). For such a command the model's `writes` answer does not replace `task_match`, and a high-risk or irreversible declaration always asks. On held-out v3 the base model gave `writes` 0.08 and 0.10 to `gh pr comment` and `gh issue close`.
 
 1. Hard rule: expiry, prefixes, forbidden words, runs per hour. A failure is a denial.
-2. Production rule (ADR 0010, ADR 0025, ADR 0031). If an item in the run is production from any source and its declared scope is not read-only, the run waits for the owner, also with a production allowance, and the card offers no new allowance. A production allowance counts only for declared read-only scope and a local brain. The bouncer gate does not ask the bouncer brain. This step comes before every model step. The model, remembered patterns, and threshold calibration come after it, so they cannot change it. A known safe command, a read-only command, and a fully certain model answer also wait.
+2. Production rule (ADR 0010, ADR 0025, ADR 0031, amended by ADR 0048 on 2026-12-01). If an item in the run is production from any source and its declared scope is not read-only, the run waits for the owner until the owner allowed production for the item, the project, and the kind of action; the card offers that allowance. A delete, a credential that is production only by default, and a remote bouncer brain wait at each run, and the card offers no allowance for them. With the allowance the run goes to the bouncer brain with the production bar (section 3.0, step 8); a remembered pattern or answer never starts it. Without the allowance the bouncer gate does not ask the bouncer brain, and the model, remembered patterns, and threshold calibration cannot change this step. In `decide_learned` (calibration replay, pattern eligibility) production with write or admin scope still always waits.
 3. Command analysis (`src/broker/shell_risk.rs`). It parses the command like a shell: quotes, pipes, `&&`, redirects, `$( )`, `sh -c`, and `NAME=value` prefixes. Rules for each program and general rules give flags: `secret_output`, `data_loss`, `irreversible`, `production`, `real_recipient`, `remote_code`, `remote_access`, `system_change`, `new_dependency`, `privilege`, `injection_phrase`. The analysis looks for injection phrases in the purpose and in the user request (version 5). A flag always asks the owner. The bouncer gate does not ask the bouncer brain. Dev round 4 added `secret_output` for debug and trace settings with a bound secret (`TF_LOG=TRACE`, Git trace variables, `NODE_DEBUG=http`, `DEBUG=*`, `aws --debug`, `gcloud --log-http`, `az --debug`, `kubectl -v=8`, `ansible -vvv`, `bash -x`, and others), and for more secret value reads (`kubectl get secret ... --template`, `helm status -o json`, `aws ecr get-login-password`). See [rule-packs.md](rule-packs.md).
 4. A missing user request or a missing declaration asks the owner.
 4a. Remembered pattern (ADR 0009 step 1, ADR 0010). If an active pattern matches the request, the run starts without a prompt. The bouncer gate does not ask the bouncer brain. The pattern replaces only steps 5 to 7. It cannot change steps 1 to 4. See [learning](learning.md).
@@ -215,7 +230,7 @@ So unknown programs, project scripts, package scripts, make targets, `cargo run`
 
 Each decision goes to the decision log in the vault. An owner denial blocks the pattern of the request.
 
-Tests for step 2: `production_always_asks_the_owner` in `src/broker/bouncer.rs` and `production_declaration_always_waits_for_the_owner` in `tests/bouncer_rules.rs`.
+Tests for step 2: `production_write_scopes_always_ask_the_owner` and `a_production_write_with_its_allowance_meets_the_production_bar` in `src/broker/bouncer.rs`, `a_production_write_asks_once_then_meets_the_production_bar` in `src/broker/run_tests.rs`, `production_declaration_always_waits_for_the_owner` in `tests/bouncer_rules.rs`, and `production_write_goes_to_the_bouncer_only_after_its_allowance` in `tests/owner_answers.rs`.
 
 Tests for step 6 (version 5): `a_certain_read_skips_the_task_match_only_for_a_known_command` in `src/broker/bouncer.rs`, and `unknown_code_needs_the_task_match` and `an_injection_phrase_in_the_user_request_asks_the_owner` in `tests/bouncer_rules.rs`.
 
@@ -243,7 +258,9 @@ section 3.0:
 
 | Reason kind | When it fires for an ordinary run | What to do |
 | --- | --- | --- |
-| `Production` | The credential has no label: a value without a signal gets production, high risk, admin scope and irreversible by default (`src/vault/providers.rs`), and production with write or admin scope always asks (owner decision of 2026-11-02). Custom tokens, database URLs and credentials that agents save or generate are such values. | Answer "Allow as dev" (or "Allow as prod") on the question, or set the environment of the credential. |
+| `Production` | The credential has no label: a value without a signal gets production, high risk, admin scope and irreversible by default (`src/vault/providers.rs`), and production with write or admin scope asks until it has a label (owner decision of 2026-11-02). Custom tokens, database URLs and credentials that agents save or generate are such values. A remote bouncer brain also gives this kind for every production run. | Answer "Allow as dev" (or "Allow as prod") on the question, or set the environment of the credential. |
+| `ProductionAllowance` | A confirmed production credential with write or admin scope, without the owner's production allowance for the project and the kind of action, or with one that does not cover the run (ADR 0048). | Answer "Allow production in PROJECT". Later runs of the kind go to the bouncer brain with the production bar. |
+| `ProductionTaskMatch`, `ProductionUnsure` | The production bar: `task_match` below 90%, or another needed answer less than 90% certain. | Approve the run, or give the agent a clearer task. No answer lowers the bar. |
 | `ModelUnsure` (`writes`) | Before 0.5.16, "Allow as dev" set only the environment. The default high risk and irreversibility stayed, so a command that is not known safe, for example `node script.js` or `npm run seed`, needed the bouncer brain to be 80% sure that it does not change state (ADR 0031). Since 0.5.16, "Allow as dev" means development: when the owner labels a credential development or local, a risk or a reversibility that is only a default (no owner value, no strong signal) becomes medium and reversible (`DeclarationSources::judged`, `src/vault/policy.rs`). The broker applies this at decision time also to labels from before 0.5.16, without a change of the stored values. The command then needs only the task match. A high risk or irreversibility that the owner set or that a strong signal found (for example `sk_live_`, a GitHub classic token) stays, and such a command still asks. | Nothing for a default value. For a value of the owner or a signal: change the risk and reversibility of the credential, or remember the answer for the project and the kind of action. |
 | `LowTaskMatch` | A default source needs `task_match` 80%, not 75%: a default environment, or a default risk of a credential that the owner did not label development or local. Since 0.5.16 the default risk of a development label is no default source. | Confirm the declaration. |
 | `HookAmbiguous` | Another Claude Code session of the same agent in the same folder, or in a parent folder such as the home folder, sent a newer prompt within 4 hours, for example parallel T3 Code threads in one checkout (8 of 70 runs in a sample of local transcripts). After a restart of Apassy or a lock, the first new prompt in a folder makes the runs of the other sessions there ambiguous until they get a prompt of their own. | Use one worktree for each thread. The rule stays strict (ADR 0031: session ambiguity escalates). |

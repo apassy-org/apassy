@@ -56,6 +56,9 @@ mod decisions_activity;
 mod decisions_activity_tests;
 /// History, the connect card, and the cloud run card of Decisions (both builds).
 mod decisions_bouncer;
+/// The forms of credential requests with fields, of this Mac and of another Mac (ADR 0049).
+#[cfg(feature = "vault")]
+mod decisions_credential;
 /// The detail of a past decision of this computer: "Why", "Next time", "Details".
 #[cfg(feature = "vault")]
 mod decisions_past;
@@ -406,6 +409,9 @@ pub(crate) struct UiState {
     pub(crate) notification_destination: Option<crate::desktop::notify::NotificationDestination>,
     #[cfg(feature = "vault")]
     notification_epoch: Option<[u8; 32]>,
+    /// A window of Apassy had the focus in the last frame ([`watch_activation`]).
+    #[cfg(feature = "vault")]
+    app_active: bool,
     /// `ui.json`. Only the window sets it, so a test never writes the real folder.
     #[cfg(feature = "vault")]
     prefs_path: Option<std::path::PathBuf>,
@@ -736,6 +742,30 @@ pub(crate) fn invalidate_notifications(app: &mut DesktopApp) {
     app.ui.decisions = Default::default();
 }
 
+/// Apassy became active: one of its windows took the focus. A click on a notification
+/// starts the notifier, which opens Apassy: a reopen brings back a hidden or minimized
+/// window, and the window that comes to the front takes the focus. The notification
+/// center then asks the notifier for the click at once, not on a timer.
+#[cfg(feature = "vault")]
+pub(crate) fn watch_activation(app: &mut DesktopApp, ctx: &egui::Context) {
+    // The raw input: eframe updates it also in a tick of a hidden window (`run_logic`).
+    let active = ctx.input(|input| {
+        input.raw.focused
+            || input
+                .raw
+                .viewports
+                .values()
+                .any(|viewport| viewport.focused == Some(true))
+    });
+    if active
+        && !app.ui.app_active
+        && let Some(center) = &app.owner.notifications
+    {
+        center.app_activated();
+    }
+    app.ui.app_active = active;
+}
+
 #[cfg(feature = "vault")]
 pub(crate) fn poll_notifications(app: &mut DesktopApp) {
     let epoch = app.owner_ui.session.epoch();
@@ -1004,6 +1034,16 @@ pub(crate) fn draw(app: &mut DesktopApp, ui: &mut egui::Ui) {
     #[cfg(feature = "vault")]
     end_form_error(app);
     focus::end_frame(&mut app.ui.focus, &ctx);
+}
+
+/// True when the floating question window shows `question` now, as its owner check
+/// began: first, unexpired and unchanged ([`decisions::window_shows_question`]).
+#[cfg(feature = "vault")]
+pub(crate) fn window_shows_question(
+    app: &crate::desktop::DesktopApp,
+    question: &crate::desktop::owner_check::WindowQuestion,
+) -> bool {
+    decisions::window_shows_question(app, question)
 }
 
 /// Close the sheet. Typed secrets of its form and their undo history are erased.

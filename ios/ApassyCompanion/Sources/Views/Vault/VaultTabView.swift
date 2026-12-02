@@ -148,7 +148,10 @@ struct VaultTabView: View {
     private var waitingCount: Int {
         var session: SessionModel?
         if case .paired(let paired) = root.companion.phase { session = paired }
-        return Decisions.badge(questions: root.questions?.questions ?? [], session: session, now: Date())
+        let now = Date()
+        return Decisions.badge(
+            questions: root.questions?.questions ?? [], session: session,
+            credentialRequests: root.questions?.credentials.waiting(at: now).count ?? 0, now: now)
     }
 
     /// A development aid of the Simulator, and of the demo in every build (screenshots), to reach

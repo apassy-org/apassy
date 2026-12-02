@@ -1,3 +1,4 @@
+import ApassyCompanionKit
 import ApassyVaultKit
 import Foundation
 
@@ -63,12 +64,11 @@ enum VaultText {
     }
 
     /// Whether `text` is a device link of the relay: the link `<relay>/link#apassy_lnk_…`, or the
-    /// bare token. Returns the trimmed link, or nil.
+    /// bare token (`ApassyCode`, the one classifier of every scanned code). Returns the trimmed
+    /// link, or nil.
     static func joinLink(from text: String) -> String? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains(where: \.isNewline) else { return nil }
-        if trimmed.hasPrefix("apassy_lnk_") || trimmed.contains("/link#apassy_lnk_") { return trimmed }
-        return nil
+        guard case .deviceLink(let link) = ApassyCode.classify(text) else { return nil }
+        return link.text
     }
 
     /// Whether `link` is a device link of a node: its fragment has the pin of the node
@@ -81,23 +81,13 @@ enum VaultText {
     /// Whether `text` is a node pairing link, `<origin>/pair#apassy_tcd_…`: a Mac makes a team
     /// with it on a Linux node (node-pairing-v1 section 6). An iPhone never uses one.
     static func isNodePairingLink(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.contains("/pair#apassy_tcd_") || trimmed.hasPrefix("apassy_tcd_")
+        ApassyCode.classify(text) == .nodePairing
     }
 
-    /// The team of a device link of the relay, `apassy_lnk_<team id>_<hex>` (a team id is `t_` and
-    /// 10 of a-z and 2-7), alone or after `/link#`, or nil. It picks the answer key of the team;
-    /// the core checks the whole link.
+    /// The team of a device link of the relay, `apassy_lnk_<team id>_<hex>`, alone or after
+    /// `/link#`, or nil. It picks the answer key of the team; the core checks the whole link.
     static func linkTeam(_ text: String) -> String? {
-        guard let start = text.range(of: "apassy_lnk_") else { return nil }
-        let code = text[start.upperBound...].prefix { $0 != "&" && !$0.isWhitespace }
-        let team = code.prefix(12)
-        let base32 = Set("abcdefghijklmnopqrstuvwxyz234567")
-        let hex = Set("0123456789abcdef")
-        guard team.count == 12, team.hasPrefix("t_"), team.dropFirst(2).allSatisfy(base32.contains),
-            code.dropFirst(12).first == "_", code.count > 13, code.dropFirst(13).allSatisfy(hex.contains)
-        else { return nil }
-        return String(team)
+        ApassyCode.linkTeam(text)
     }
 
     /// Whether `text` is a one-time password setup code: an `otpauth://totp/` URI.
@@ -170,8 +160,8 @@ enum DeviceRoute: Equatable {
     /// A node on the tailnet, behind its pinned certificate. `name` is the node's name from its
     /// link, a label only.
     case viaYourMac(name: String?)
-    /// A relay with system trust: the hosted Apassy relay, or a relay that the owner runs.
-    case viaApassyRelay
+    /// A relay with system trust: the hosted one of Apassy Connect, or a server that the owner runs.
+    case viaServer(hosted: Bool)
     /// The Mac on the same Wi-Fi (the companion, ADR 0028).
     case wifi
 
@@ -179,7 +169,7 @@ enum DeviceRoute: Equatable {
     var text: String {
         switch self {
         case .viaYourMac: "via your Mac"
-        case .viaApassyRelay: "via Apassy relay"
+        case .viaServer(let hosted): hosted ? "via Apassy Connect" : "via your own server"
         case .wifi: "Wi-Fi"
         }
     }
@@ -203,13 +193,20 @@ enum DeviceRoute: Equatable {
     /// iPhone, or in iCloud Drive).
     static func of(_ vault: VaultEntry) -> DeviceRoute? {
         guard vault.isRelay else { return nil }
-        return vault.isNode ? .viaYourMac(name: vault.nodeName) : .viaApassyRelay
+        return vault.isNode
+            ? .viaYourMac(name: vault.nodeName) : .viaServer(hosted: FreeRelayNotice.isHosted(vault.relayURL))
     }
 
     /// The route of a questions team: its node when the core names one, with the name of the
-    /// vault entry of that origin.
-    static func of(_ status: QuestionsStatus, entries: [VaultEntry]) -> DeviceRoute {
-        guard status.node != nil else { return .viaApassyRelay }
+    /// vault entry of that origin. Without a node, the server of the vault `vaultID` when it syncs
+    /// through one, else the hosted relay (the core names no node for it).
+    static func of(_ status: QuestionsStatus, vaultID: String? = nil, entries: [VaultEntry]) -> DeviceRoute {
+        guard status.node != nil else {
+            if let entry = entries.first(where: { $0.id == vaultID }), entry.isRelay, !entry.isNode {
+                return .viaServer(hosted: FreeRelayNotice.isHosted(entry.relayURL))
+            }
+            return .viaServer(hosted: true)
+        }
         return .viaYourMac(name: nodeName(of: status, entries: entries))
     }
 
@@ -240,6 +237,14 @@ enum DeviceRoute: Equatable {
         default: list = names.dropLast().joined(separator: ", ") + ", and " + names[names.count - 1]
         }
         return "Turn on Tailscale on this iPhone to reach \(list)."
+    }
+}
+
+/// The footer of "Approve agent runs" in Settings > Devices.
+enum DevicesFooter {
+    static func text(wifiPaired: Bool) -> String {
+        "Questions reach this iPhone on any network and show in Requests. Via your Mac, keep Tailscale on."
+            + (wifiPaired ? " Runs of the Mac on Wi-Fi show on the same network." : "")
     }
 }
 

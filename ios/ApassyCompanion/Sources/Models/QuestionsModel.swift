@@ -154,6 +154,9 @@ final class QuestionsModel {
     enum AttachStep: Equatable {
         /// A valid companion QR is prepared. Dismiss the relay sheet before showing its flow.
         case companion
+        /// A code of Apassy Connect: dismiss the sheet, then the join of Connect takes it
+        /// (`RootModel.joinConnect`).
+        case connect(String)
         case starting
         /// The Mac shows the same words and waits for the owner to confirm.
         case waiting(AttachInfo)
@@ -191,6 +194,7 @@ final class QuestionsModel {
     /// The questions of every vault in the list.
     private(set) var questions: [RemoteQuestion] = []
     let access: AccessRequestsModel
+    let credentials: CredentialRequestsModel
     /// The vaults whose questions the core keeps; empty with an older core (the selected vault).
     private(set) var vaults: [QuestionsVault] = []
     private var scopedDeliveries: [String: Delivery] = [:]
@@ -288,13 +292,14 @@ final class QuestionsModel {
         retryInterval: Duration = .seconds(2),
         summaryKeys: (any PushSummaryKeyStore)? = KeychainPushSummaryKeyStore.forThisApp(watch: false),
         onCompanionCode: @escaping @MainActor (String) -> String? = { _ in
-            "This code pairs the iPhone companion. Open Requests > Devices > Mac on Wi-Fi to pair with your Mac."
+            "This code pairs this iPhone with a Mac on Wi-Fi."
         },
         onDeviceName: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.service = service
         self.signers = signers
         self.access = AccessRequestsModel(service:service,signers:signers)
+        self.credentials = CredentialRequestsModel(service: service, signers: signers)
         self.push = push
         self.summaryKeys = summaryKeys
         self.deviceName = deviceName
@@ -322,7 +327,7 @@ final class QuestionsModel {
         defaults: any SettingsStore = UserDefaults.standard, now: @escaping @MainActor () -> Date = { Date() },
         retryInterval: Duration = .seconds(2),
         onCompanionCode: @escaping @MainActor (String) -> String? = { _ in
-            "This code pairs the iPhone companion. Open Requests > Devices > Mac on Wi-Fi to pair with your Mac."
+            "This code pairs this iPhone with a Mac on Wi-Fi."
         }
     ) {
         self.init(
@@ -359,11 +364,12 @@ final class QuestionsModel {
     var tailscaleOffLine: String? { DeviceRoute.tailscaleOffLine(unreachableNodes) }
 
     /// The route of the questions of each vault, for Settings > Devices: "via your Mac" for a team
-    /// on a node, else "via Apassy relay". Only the vaults with a questions team.
+    /// on a node, else "via Apassy Connect" or "via your own server". Only the vaults with a
+    /// questions team.
     var questionRoutes: [QuestionRoute] {
         let entries = vault?.vaults ?? []
         return contexts.filter { $0.status.enabled && !$0.status.removed && !$0.status.relayEnded }.map { context in
-            QuestionRoute(vault: context, route: DeviceRoute.of(context.status, entries: entries))
+            QuestionRoute(vault: context, route: DeviceRoute.of(context.status, vaultID: context.vaultID, entries: entries))
         }
     }
 
@@ -463,8 +469,10 @@ final class QuestionsModel {
                 sentAt[question.requestIdentity] = nil
             }
             await access.refresh()
+            await credentials.refresh()
             guard generation == openGeneration, request == listGeneration else { return }
             let accessIDs = Set(access.requests.map { "\($0.vault_id):\($0.card.qid)" })
+                .union(credentials.requests.map { "\($0.vault_id):\($0.card.qid)" })
             questions = list.questions.filter { !accessIDs.contains("\($0.vaultID ?? ""):\($0.qid)") }.map { question in
                 var current = question
                 if current.settle == nil, case .sent(let answer) = scopedDeliveries[current.requestIdentity] {
@@ -1115,6 +1123,7 @@ final class QuestionsModel {
     /// with questions is locked.
     private func showLocked() {
         access.cancel()
+        credentials.cancel()
         openGeneration += 1
         historyGeneration += 1
         historyVaults = []
@@ -1157,6 +1166,7 @@ final class QuestionsModel {
     /// "Unlock with Face ID" (`unlockFaceIDTapped`).
     func vaultDidOpen(reads: (any PassphraseReads)? = nil) {
         access.cancel()
+        credentials.cancel()
         openGeneration += 1
         let generation = openGeneration
         reopenTask?.cancel()
@@ -1187,6 +1197,7 @@ final class QuestionsModel {
     /// The vault locks: the core drops the questions of every vault, and so does the list.
     func vaultDidLock() {
         access.cancel()
+        credentials.cancel()
         openGeneration += 1
         reopenTask?.cancel()
         reopenTask = nil
@@ -1199,6 +1210,7 @@ final class QuestionsModel {
     /// (its field is cleared).
     func vaultWillLeave() {
         access.cancel()
+        credentials.cancel()
         openGeneration += 1
         historyGeneration += 1
         historyVaults = []
@@ -1599,16 +1611,21 @@ final class QuestionsModel {
 
     // MARK: Connecting a vault from iCloud Drive
 
-    /// Whether `text` looks like a device link of the relay.
+    /// Whether `text` is a device link of a relay or a node (`ApassyCode`).
     static func isLink(_ text: String) -> Bool {
-        text.trimmingCharacters(in: .whitespacesAndNewlines).contains("apassy_lnk_")
+        if case .deviceLink = ApassyCode.classify(text) { return true }
+        return false
     }
 
-    /// The paste action accepts either flow. The relay still validates its token in the core.
+    /// Whether `text` is a code that a flow takes: a device link, a Connect code, or a companion
+    /// link (`ApassyCode`). The core still checks the whole code.
     static func isConnectionCode(_ text: String) -> Bool {
-        isLink(text) || (try? PairingLink.parse(text)) != nil
+        ApassyCode.classify(text).problem == nil
     }
 
+    /// Classify the scanned or pasted code (`ApassyCode`, the one classifier of every scanner) and
+    /// send it to its flow: a device link connects here, a companion link and a Connect code go to
+    /// their own flow after the sheet closes, and every other text shows why.
     func startAttach(link: String, pollInterval: Duration = .seconds(2)) async {
         switch attach {
         case nil, .failed: break
@@ -1617,28 +1634,26 @@ final class QuestionsModel {
         attachGeneration += 1
         let generation = attachGeneration
         attachNotice = nil
-        let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
-        do {
-            _ = try PairingLink.parse(trimmed, now: now())
-            if let problem = onCompanionCode(trimmed) {
+        let code = ApassyCode.classify(link, now: now())
+        let trimmed: String
+        switch code {
+        case .wifiPairing:
+            // A companion code never falls through to the relay.
+            let text = link.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let problem = onCompanionCode(text) {
                 attach = .failed(problem)
             } else {
                 attach = .companion
             }
             return
-        } catch let error as PairingLinkError {
-            // An invalid companion code must never fall through to the relay token heuristic.
-            if error != .notAPairingLink || trimmed.lowercased().hasPrefix("apassy:") {
-                attach = .failed(error.localizedDescription)
-                return
-            }
-        } catch {
-            attach = .failed(error.localizedDescription)
+        case .connect(let connectCode):
+            attach = .connect(connectCode)
             return
-        }
-        guard Self.isLink(link) else {
-            attach = .failed("This is not a device link of the Apassy relay. On the Mac, make a new link.")
+        case .nodePairing, .unusable, .notApassy:
+            attach = .failed(code.problem ?? ApassyCode.notApassyText)
             return
+        case .deviceLink(let deviceLink):
+            trimmed = deviceLink.text
         }
         if let problem = JoinModel.deviceNameProblem(deviceName) {
             attach = .failed(problem)
@@ -1669,6 +1684,12 @@ final class QuestionsModel {
             guard isCurrentAttach(generation), attach == .starting else { return }
             attach = .failed(error.localizedDescription)
         }
+    }
+
+    /// Whether the sheet hands a Connect code to the join of Apassy Connect.
+    var handsOn: Bool {
+        if case .connect = attach { return true }
+        return false
     }
 
     private func isCurrentAttach(_ generation: Int) -> Bool {

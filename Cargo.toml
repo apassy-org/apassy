@@ -11,7 +11,7 @@ description = "A personal credential manager with controlled agent access"
 autotests = false
 
 [workspace]
-members = [".", "ios/ApassyCore", "crates/apassy-relay", "crates/apassy-app"]
+members = [".", "ios/ApassyCore", "crates/apassy-relay", "crates/apassy-app", "crates/apassy-spawn"]
 default-members = ["."]
 
 [features]
@@ -20,7 +20,7 @@ default-members = ["."]
 # Apple Watch core (ADR 0039 section 4), because openssl-src cannot configure OpenSSL for watchOS.
 default = ["openssl"]
 openssl = ["rusqlite?/bundled-sqlcipher-vendored-openssl"]
-desktop = ["dep:eframe", "dep:rfd", "dep:qrcode", "dep:arboard", "dep:toml_edit", "dep:muda", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "time?/local-offset", "session-bus"]
+desktop = ["dep:eframe", "dep:rfd", "dep:qrcode", "dep:arboard", "dep:toml_edit", "dep:muda", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "time?/local-offset", "session-bus"]
 # Linux: screen lock, sleep and session observation over D-Bus (src/native/linux/session_bus.rs).
 # The desktop turns it on; a headless owner service may name it. No effect on macOS.
 session-bus = ["dep:zbus"]
@@ -66,6 +66,9 @@ p256 = { version = "=0.14.0", optional = true, default-features = false, feature
 psl = "=2.1.238"
 # Browser Website and page hosts use the same UTS #46 canonicalization.
 idna = "=1.1.0"
+# Owner prompts clip text on grapheme boundaries, never inside a combining sequence.
+# The version that egui and winit already put in Cargo.lock; no_std, no dependency.
+unicode-segmentation = { version = "=1.13.3", default-features = false }
 # ADR 0020: the pairing QR code of the desktop app. No default features, so no `image`
 # and no other dependency. The app draws the modules with egui.
 qrcode = { version = "=0.14.1", optional = true, default-features = false }
@@ -84,6 +87,23 @@ rustix = { version = "=1.1.4", default-features = false, features = ["std", "fs"
 [target.'cfg(target_os = "macos")'.dependencies]
 # Main-process native menus through a safe API; no application framework or GTK.
 muda = { version = "=0.21.2", optional = true, default-features = false }
+# The identity check of a started native helper (src/native/child_trust.rs):
+# SecCodeCopyGuestWithAttributes and SecCodeCheckValidity through a safe API, so this
+# crate needs no `unsafe`. The version that crates/apassy-relay already locks.
+security-framework = { version = "=3.7.0", default-features = false }
+# The suspended start of a native helper and the kernel checks before its resume
+# (crates/apassy-spawn: the only crate with `unsafe`, see its lib.rs). CFData for the
+# audit token, SHA-256 for the sealed resources: both already in Cargo.lock.
+apassy-spawn = { path = "crates/apassy-spawn" }
+core-foundation = { version = "=0.10.1", default-features = false }
+sha2 = { version = "=0.11.0", default-features = false }
+# The question windows above the windows of every app and on every Space
+# (src/desktop/question_window.rs): the level and the collection behavior of their
+# NSWindow, through safe calls. The versions that eframe, muda and rfd already put in
+# Cargo.lock; no new crate.
+objc2 = { version = "=0.6.4", optional = true, default-features = false, features = ["std"] }
+objc2-app-kit = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "NSApplication", "NSResponder", "NSWindow"] }
+objc2-foundation = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSString"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The Linux clipboard with exact ownership (src/desktop/clipboard/x11.rs, wayland.rs).
@@ -97,6 +117,13 @@ wayland-protocols-wlr = { version = "=0.3.12", optional = true, default-features
 # systemd-logind and screen saver signals. The D-Bus client that the Linux desktop already
 # builds (AccessKit's AT-SPI bridge: zbus 5.19 with async-io); `blocking-api` adds no crate.
 zbus = { version = "=5.19.0", optional = true, default-features = false, features = ["async-io", "blocking-api"] }
+# The seccomp filter of a bubblewrap sandbox (src/isolation/linux/seccomp.rs): no
+# AF_VSOCK socket, no io_uring. seccompiler (rust-vmm, Firecracker) compiles it to
+# classic BPF and installs it with TSYNC, so this crate needs no `unsafe`; no default
+# features (no JSON front end). libc is its only dependency, already in Cargo.lock;
+# named here for the system call numbers and the AF_VSOCK and EPERM constants.
+seccompiler = { version = "=0.5.0", default-features = false }
+libc = { version = "=0.2.189", default-features = false }
 
 # The owner command line and the window without the Mac's own node. The app bundle
 # ships `apassy-app` (crates/apassy-app) under this name; this target stays for the

@@ -1,9 +1,9 @@
 # The browser extension
 
-Updated: 2026-11-01.
+Updated: 2026-12-02.
 Decision: [ADR 0021](../adr/0021-browser-extension.md). Wire: [browser-v1](../contracts/browser-v1.md). Code: `extension/` (the extension), `src/bin/apassy-browser-host.rs` and `src/browser/` (the host, the wire, the site match, the new passwords, and the install), `src/desktop/browser.rs` (the app side), `src/desktop/ui/browser_settings.rs` (Settings), `src/cli/browser.rs` (`apassy setup browser`).
 
-The Apassy extension fills a login on a website in Helium, Google Chrome, Chromium, Brave, Microsoft Edge, Arc, or Vivaldi. It also saves a login that you type on a page, and makes a new password for a sign-up. Each fill and each save asks for Touch ID or the passphrase in Apassy. Agents never get the password: it needs you, every time.
+The Apassy extension fills a login on a website in Helium, Google Chrome, Brave, Microsoft Edge, Arc, or Vivaldi on a Mac, and in Google Chrome or Chromium (from a .deb) on Linux. Chromium on a Mac is not supported: its builds are not signed by a known developer, so Apassy cannot check them. It also saves a login that you type on a page, and makes a new password for a sign-up. Each fill and each save asks for Touch ID or the passphrase in Apassy. Agents never get the password: it needs you, every time. On a Mac, `apassy setup browser` and Settings › Tools › Browser extension delete the Chromium manifest that an older Apassy wrote, and say so in one line.
 
 ## Owner-check frequency (ADR 0030)
 
@@ -28,6 +28,13 @@ the fresh path. See [ADR 0030](../adr/0030-owner-check-window.md) for the exact
 allowlist, residual browser-automation exposure and native acceptance limits.
 This section supersedes unqualified per-fill/per-sign-in freshness wording below;
 historical device acceptance remains historical.
+
+In a browser started with remote debugging, every fill, save, create and update
+asks for Touch ID or the passphrase; "How often to ask" does not cover them. Apassy
+and the extension say: "This browser allows remote control, so Apassy asks each
+time." A separate browser profile (its own user data folder) started without remote
+debugging keeps the window. On Linux, Apassy refuses a browser with remote debugging
+or a switch that weakens site isolation: that browser handles logins itself.
 
 
 ## 1. Set up
@@ -127,6 +134,10 @@ The app checks the site when the popup opens, before the owner check, and again 
 | --- | --- |
 | Apassy is not connected to this browser. | Click Connect in Settings > Tools > Browser extension, then restart the browser. |
 | Open Apassy to fill logins. | Open Apassy.app. |
+| Restart Apassy to finish its update. | Linux: Apassy was updated while it ran. Quit Apassy and open it again. |
+| Apassy cannot find your user in the user database of this computer, … | The system has no entry for your user. Ask the administrator of this computer. |
+| Restart *Browser* to finish its update. | *Browser* is the name of your browser. It was updated but still runs the old version. Quit it and open it again. |
+| Move Apassy to Applications and open it from there. | There are two copies of Apassy.app, or macOS runs it from a temporary place. Keep one copy in Applications, quit Apassy, and open it from Applications. |
 | Unlock Apassy to fill logins. | Click "Open Apassy" and unlock the vault. |
 | Apassy fills logins on https pages only. | The page is not `https:`. |
 | No login for this site. | Set the Website of the login (section 2), or save it from the page (section 4). |
@@ -135,13 +146,14 @@ The app checks the site when the popup opens, before the owner check, and again 
 | Another owner check is open in Apassy. | Finish the other check in Apassy, then try again. |
 | The page changed. Nothing was filled. | The tab went to another site. Open the login page again. |
 | A red "!" on the Apassy button | The fill failed after the popup closed. Hover over the button for the reason. |
+| This browser allows remote control, so Apassy asks each time. | The browser runs with remote debugging. Confirm in Apassy each time, or use a separate browser profile without remote debugging. |
 
 ## 7. Agents and the sandbox
 
 - An agent in `apassy-sandbox` cannot connect to `browser.sock` and cannot start `apassy-browser-host`. Both are in places that the profile denies.
 - The profile denies a write to every `NativeMessagingHosts` folder. A browser starts the program of a host manifest outside the sandbox, so a planted manifest could replace the Apassy host ([isolation](isolation.md), section 7).
 - The profile denies a change of `Preferences`, `Secure Preferences`, and `Local State` of the browsers in section 1, and a new or renamed profile folder. So an agent cannot point the Apassy extension at its own code. A browser that an agent starts with your real profile folder cannot start in the sandbox; a temporary profile works.
-- With Every time, each fill waits for fresh local verification. Opt-in windows permit covered gestures without another Apassy sheet; browser automation can generate trusted browser events. See ADR 0030 above.
+- With Every time, each fill waits for fresh local verification. Opt-in windows permit covered gestures without another Apassy sheet; browser automation can generate trusted browser events. See ADR 0030 above. A browser that Apassy finds started with remote debugging or a test extension (an unsafe instance) never uses the window for a password fill, save, create, or update: each one asks for Touch ID or the passphrase again, for that exact login and site (see "Owner-check frequency" above).
 - After a fill, the page has the password. A program that controls the browser (DevTools Protocol, Playwright, an AI browser extension) can read it there. Do not fill in a browser window that an agent controls.
 
 ## 8. Limits
@@ -149,7 +161,11 @@ The app checks the site when the popup opens, before the owner check, and again 
 - Cross-origin frames and form actions are not filled. Open the sign-in site in its own tab. Same-origin blank/srcdoc frames are supported.
 - Post-submit offers support the top frame on granted sites. Closed page shadow roots are not accessible. Offers require a same-origin document navigation, URL change or removal/hiding of the submitted form within 15 seconds; a site that keeps the same form visible can still use the toolbar's Save this login. Ambiguous or capped metadata results suppress an offer.
 - Metadata lists contain at most 50 accounts, with username filtering before that limit. Targets and nonsecret result messages expire after five minutes. Owner checks wait up to 180 seconds; native transport waits up to 240 seconds and the extension timeout is 250 seconds.
-- A process of your user outside the sandbox can ask for the titles and usernames of the logins of a site while the vault is unlocked. It gets no password without your Touch ID (ADR 0021, D1).
+- The desktop app and `apassy owner serve` answer the browser socket, except `status` and `show`, only to the Apassy host that a known signed browser started (browser-v1, sections 1 and 9.4); a direct client gets `unsupported`. A process of your user that drives such a browser is not excluded (ADR 0021, D1).
+- Before every request the host checks the app on the connected socket: on macOS the signed guard proves it is the signed Apassy app of the same Apassy.app; on Linux it must be a stable, untraced process named `apassy` of your user and group, not root, and `/usr/bin/apassy` when the kernel shows its executable. A release build uses only the fixed socket in your home's data folder and ignores `APASSY_BROWSER_SOCKET`, `HOME`, and `XDG_DATA_HOME` for it.
+- What the two socket checks (host to app, app to host) prove, and what they do not:
+  - macOS: an agent in `apassy-sandbox` cannot pass them. The profile denies the socket, and a process in the sandbox cannot present itself as the signed peer. Any process of your user outside the sandbox can pass them, because it can start the genuine signed app or browser itself.
+  - Linux: any process of your user can pass them, not only one named `apassy`. The packaged app hides its executable (it is not dumpable), and a process of your user controls its own name, dumpable state, and the file it runs. The checks keep out other users, root, and traced or replaced processes (ADR 0045).
 
 ## 9. Development
 

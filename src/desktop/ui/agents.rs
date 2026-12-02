@@ -25,7 +25,7 @@ use eframe::egui::{self, Label};
 use super::agent_onboarding::{self, ConnectHost};
 use super::agents_page::{
     self, AccessProblem, AccessView, Action, AgentPage, AgentsView, CanSee, ConnectRow,
-    ConnectState, LocalFacts, ProblemButton, SeeKind, SeeRow,
+    ConnectState, LocalFacts, ProblemButton, ProgramRow, SeeKind, SeeRow,
 };
 use super::bouncer::{self, AgentRef, DeviceScope};
 use super::kit::{self, Font, Icon, Style, Tone};
@@ -340,6 +340,27 @@ fn read_facts(app: &DesktopApp, agent_id: u64) -> Option<LocalFacts> {
                 rows,
             },
             note: vault.agent_note(agent_id).unwrap_or_default(),
+            programs: vault
+                .program_approvals(agent_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|program| ProgramRow {
+                    id: program.id,
+                    path: program.path,
+                    // The shape without its optional parts: "gh auth token".
+                    command: program
+                        .shape
+                        .split(' ')
+                        .take_while(|word| !word.starts_with('['))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    project: if program.project_label.is_empty() {
+                        "no project".to_owned()
+                    } else {
+                        program.project_label
+                    },
+                })
+                .collect(),
         }
     })
 }
@@ -481,6 +502,16 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, action: Action) {
         Action::Reconnect(agent_id) => {
             let name = agent_name(app, agent_id);
             agent_onboarding::reconnect(app, ctx, &name);
+        }
+        Action::ForgetProgram { agent, id } => {
+            match app
+                .owner_ui
+                .session
+                .with_vault(|vault| vault.forget_program(agent, id))
+            {
+                Some(Ok(true)) => app.set_ok("Forgotten. Its next capture asks you again."),
+                _ => app.set_err("The program was not forgotten."),
+            }
         }
     }
 }

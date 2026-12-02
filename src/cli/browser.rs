@@ -18,7 +18,9 @@ apassy setup browser [--browser NAME] [--remove]
 Connect the Apassy browser extension. Settings > Tools > Browser extension in the app does the
 same with one click for each browser.
   1. Write the native messaging host manifest com.wydrox.apassy.json for each browser
-     that is on this Mac: helium, chrome, chromium, brave, edge, arc, vivaldi.
+     that is on this Mac: helium, chrome, brave, edge, arc, vivaldi. Chromium is not
+     supported on a Mac: its builds are not signed by a known developer. Setup
+     deletes a Chromium manifest that an older Apassy wrote.
      --browser NAME selects one, also when its folder does not exist yet.
      The manifest names apassy-browser-host of this Apassy.app, and it allows only the
      Apassy extension.
@@ -59,6 +61,23 @@ enum Change {
     /// Linux: a snap, a Flatpak or an unknown build. Nothing was written. The text
     /// gives the reason and the alternative; the code names the reason for JSON.
     Unsupported(String, &'static str),
+    /// macOS: the Chromium manifest of an older Apassy, deleted unless `error` says
+    /// why not ([`install::retire_chromium_manifest`]).
+    #[cfg(not(target_os = "linux"))]
+    OldChromium(install::OldChromium),
+}
+
+/// macOS: delete the Chromium manifest of an older Apassy. Each setup run does it,
+/// also with `--browser` or `--remove`.
+#[cfg(not(target_os = "linux"))]
+fn retire_chromium(home: &Path) -> Option<(&'static str, Change)> {
+    install::retire_chromium_manifest(home).map(|old| ("Chromium", Change::OldChromium(old)))
+}
+
+/// Linux keeps Chromium.
+#[cfg(target_os = "linux")]
+fn retire_chromium(_home: &Path) -> Option<(&'static str, Change)> {
+    None
 }
 
 /// Write or remove the manifest in each selected browser under `home`.
@@ -128,6 +147,11 @@ fn changes_json(changes: &[(&str, Change)]) -> Vec<serde_json::Value> {
                 Change::Unsupported(message, reason) => {
                     return serde_json::json!({"browser": name, "state": "unsupported", "reason": reason, "message": message});
                 }
+                #[cfg(not(target_os = "linux"))]
+                Change::OldChromium(old) => {
+                    let state = if old.error.is_none() { "removed" } else { "unsupported" };
+                    return serde_json::json!({"browser": name, "state": state, "path": old.path, "message": install::CHROMIUM_UNSUPPORTED});
+                }
             };
             serde_json::json!({"browser": name, "state": state, "path": path})
         })
@@ -165,8 +189,9 @@ pub fn run_with_json(mut args: Args, json: bool) -> Outcome {
             "apassy-browser-host is missing. Reinstall the Apassy package.".to_owned(),
         ));
     }
+    let retired = retire_chromium(&home);
     let changes = if json {
-        let mut completed = Vec::new();
+        let mut completed: Vec<_> = retired.into_iter().collect();
         for browser in BROWSERS
             .iter()
             .filter(|browser| only.is_none_or(|selected| selected.id == browser.id))
@@ -197,7 +222,9 @@ pub fn run_with_json(mut args: Args, json: bool) -> Outcome {
         );
         return if ok { Ok(()) } else { Err(Failure::Printed) };
     } else {
-        apply(&home, &app.host(), only, remove)?
+        let mut changes: Vec<_> = retired.into_iter().collect();
+        changes.extend(apply(&home, &app.host(), only, remove)?);
+        changes
     };
     let mut wrote = false;
     let mut unsupported = false;
@@ -214,6 +241,19 @@ pub fn run_with_json(mut args: Args, json: bool) -> Outcome {
                 unsupported = true;
                 println!("{name}: not supported. {message}");
             }
+            #[cfg(not(target_os = "linux"))]
+            Change::OldChromium(old) => match &old.error {
+                None => println!(
+                    "{name}: removed {}. {}",
+                    old.path.display(),
+                    install::CHROMIUM_UNSUPPORTED
+                ),
+                Some(error) => println!(
+                    "{name}: cannot remove {}: {error}. {}",
+                    old.path.display(),
+                    install::CHROMIUM_UNSUPPORTED
+                ),
+            },
         }
     }
     if remove {
@@ -284,6 +324,41 @@ mod tests {
         assert!(changes.contains(&(first.name, Change::Removed(first_file.clone()))));
         assert!(!first_file.exists() && !second_file.exists());
     }
+    /// macOS: setup deletes the Chromium manifest of an older Apassy and says why in one
+    /// line; a foreign file of the folder stays.
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn setup_retires_the_chromium_manifest_of_apassy() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home
+            .path()
+            .join("Library/Application Support/Chromium/NativeMessagingHosts");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(install::manifest_name());
+        let foreign = folder.join("com.example.other.json");
+        let host = Path::new("/Applications/Apassy.app/Contents/MacOS/apassy-browser-host");
+        fs::write(&file, install::manifest(host)).unwrap();
+        fs::write(&foreign, "{}").unwrap();
+        let (name, change) = retire_chromium(home.path()).expect("found");
+        assert_eq!(name, "Chromium");
+        assert_eq!(
+            change,
+            Change::OldChromium(install::OldChromium {
+                path: file.clone(),
+                error: None
+            })
+        );
+        assert!(!file.exists());
+        assert!(foreign.is_file());
+        let json = changes_json(&[(name, change)]);
+        assert_eq!(json[0]["state"], "removed");
+        assert_eq!(
+            json[0]["message"],
+            "Chromium isn't supported on macOS; use Chrome, Brave, Edge, Arc, Vivaldi or Helium."
+        );
+        assert!(retire_chromium(home.path()).is_none(), "nothing left");
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn setup_refuses_uninstalled_hosts_and_can_remove_existing_manifests() {

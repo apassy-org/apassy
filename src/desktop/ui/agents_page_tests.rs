@@ -435,6 +435,7 @@ fn the_page_of_a_remote_agent_has_four_tiles_its_runs_and_what_it_sees() {
             ],
         },
         note: String::new(),
+        programs: Vec::new(),
     };
     let page = AgentPage::of(&data, &AgentRef::Local(3), Some(&facts), NOW, 0).expect("page");
     assert!(page.remote);
@@ -606,4 +607,46 @@ fn the_address_row_of_remote_access_is_labeled() {
     assert!(text.contains("MCP address"), "{text}");
     assert!(text.contains("https://mac.tail0.ts.net:8443/mcp"), "{text}");
     assert!(text.contains("Copy"), "{text}");
+}
+
+/// Owner decision D2: the programs that the owner allowed show on the page of the agent,
+/// each with its project and "Forget"; with none there is no such group.
+#[test]
+fn the_page_lists_the_allowed_programs_with_forget() {
+    let o = office();
+    let data = BouncerData {
+        environments: vec![o.clone()],
+        agents: vec![line("Claude Code", &o, AgentRef::Local(3), 1, 1, 60)],
+        ..BouncerData::default()
+    };
+    let mut facts = LocalFacts {
+        id: 3,
+        name: "Claude Code".to_owned(),
+        created_at: NOW - 60,
+        ..LocalFacts::default()
+    };
+    let page = AgentPage::of(&data, &AgentRef::Local(3), Some(&facts), NOW, 0).expect("page");
+    let text = painted_text(|ui| {
+        draw_agent(ui, &page, NOW);
+    });
+    assert!(!text.contains("Allowed programs"), "{text}");
+    facts.programs = vec![ProgramRow {
+        id: 9,
+        path: "/opt/homebrew/bin/gh".to_owned(),
+        command: "gh auth token".to_owned(),
+        project: "shop".to_owned(),
+    }];
+    let page = AgentPage::of(&data, &AgentRef::Local(3), Some(&facts), NOW, 0).expect("page");
+    assert_eq!(page.programs, facts.programs);
+    let text = painted_text(|ui| {
+        draw_agent(ui, &page, NOW);
+    });
+    for words in [
+        "Allowed programs",
+        "/opt/homebrew/bin/gh",
+        "gh auth token in shop",
+        "Forget",
+    ] {
+        assert!(text.contains(words), "{words}: {text}");
+    }
 }

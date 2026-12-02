@@ -14,6 +14,8 @@
 //   fill         { code: "ok" | "cancelled" | ..., delayMs, origin, holdReply }
 //   save         { code: "ok" | "exists" | "cancelled" | ..., delayMs, item, message }
 //   create       { code: "ok" | "cancelled" | ..., delayMs, item, origin, password }
+//   remoteControl true: bypass_status answers as for a browser with remote debugging,
+//                with asks_each_time; else as for a normal browser (no field)
 //
 // requests.jsonl logs each request as it comes (passwords redacted), answers.jsonl
 // each answer after it was written: its command, ok and code only, never its data.
@@ -55,6 +57,7 @@ const FIELDS = {
   agent_wait: { instance: true },
   status: {},
   show: {},
+  bypass_status: {},
   logins: { url: true },
   suggestions: { url: true, username: false },
   update: { url: true, item: true, username: true, password: true, trusted_gesture: false },
@@ -174,6 +177,18 @@ async function answer(request) {
       };
     case "show":
       return { ok: true, code: "ok", message: "Apassy is in front.", data: { type: "none" } };
+    case "bypass_status":
+      return {
+        ok: true, code: "ok", message: "Browser debugging status",
+        data: s.remoteControl
+          ? {
+            type: "bypass",
+            identity: { bundle_id: "net.imput.helium", team_id: "S4Q33XPHB4", profile_dir: "/tmp/synthetic", debugging: "9223", unsafe_switches: ["remote-debugging-port"] },
+            remaining: null,
+            asks_each_time: true,
+          }
+          : { type: "bypass", identity: null, remaining: null },
+      };
     case "suggestions":
     case "logins": {
       if (vault === "locked") return error("vault_locked");

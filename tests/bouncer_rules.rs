@@ -695,9 +695,10 @@ fn set_environment(fx: &Fixture, item_id: u64, environment: Environment) {
         .expect("declaration");
 }
 
-/// ADR 0010: a run with a production item always waits for the owner. The model is
-/// fully certain here, and the commands are known safe or read-only. The broker does
-/// not ask the model at all.
+/// ADR 0010, ADR 0048: a run with a production item of write scope waits for the owner
+/// until the owner allows production for the project and the kind of action. The model
+/// is fully certain here, and the commands are known safe or read-only. Without the
+/// allowance the broker does not ask the model at all.
 #[test]
 fn production_declaration_always_waits_for_the_owner() {
     let certain = common::fake_bouncer(&[
@@ -717,7 +718,7 @@ fn production_declaration_always_waits_for_the_owner() {
     let list = client::send(&fx.socket, &fx.token, Action::ListAccess).expect("list");
     assert_eq!(
         list.result.as_ref().expect("result")["process_access"][0]["approval"],
-        "production credential: the owner approves each run, unless the owner allowed production for the project and the kind of action"
+        "production credential: with write or admin scope, the owner allows production once per project and kind of action, then the bouncer decides each run with a stricter bar; a delete always asks the owner"
     );
     let commands: [&[&str]; 4] = [
         // Known safe by the command analysis.

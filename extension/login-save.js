@@ -78,7 +78,13 @@
         if (name === "dismiss") { removeBanner(); if (ambiguous) return; }
         else if (name === "never") { disable(true); status.textContent = "Turning off login offers for this site…"; }
         else if (name === "show") { disable(true); status.textContent = "Opening Apassy…"; }
-        else { disable(true); status.textContent = "Confirm in Apassy with your vault passphrase or the available system authentication."; }
+        else {
+          disable(true); status.textContent = "Confirm in Apassy with your vault passphrase or the available system authentication.";
+          // A browser with remote control: the app asks each time, and says so.
+          send({ type: "login_wait_note" }).then((note) => {
+            if (busy && banner === visibleBanner && typeof note?.note === "string" && note.note) status.textContent = note.note;
+          });
+        }
         const reply = await send({ type: "login_save_action", id: offer.id, action: name, trustedGesture: true });
         if (name === "show" && banner === visibleBanner) {
           status.textContent = reply.ok ? (offer.message || "Saving needs your approval in Apassy.") : reply.message || "Apassy did not answer. Open it, then press Save.";

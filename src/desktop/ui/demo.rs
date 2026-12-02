@@ -1530,6 +1530,7 @@ const DEVICES_FRAMES: &[(&str, &str)] = &[
     ("5a", "Remove an iPhone"),
     ("5b", "Remove a Computer"),
     ("5c", "After a Removal"),
+    ("5d", "Revoking on the Relay"),
     ("6a", "Wi-Fi Notice"),
     ("9c", "Moving to Apassy Connect"),
     ("9d", "Free Approvals Ended"),
@@ -1719,8 +1720,31 @@ pub(crate) fn devices_view(frame: DevicesFrame) -> super::devices::DevicesView {
             ),
         ]);
     }
-    if code == "5c" {
+    if matches!(code, "5c" | "5d") {
         devices.retain(|device| device.kind != Kind::Iphone && device.kind != Kind::Watch);
+    }
+    // An iPhone and its watch removed from a team on another server: the relay has not
+    // confirmed the iPhone yet, and did not revoke the watch.
+    if code == "5d" {
+        let pending = |name: &str, kind: Kind, uuid: &str, failed: bool| {
+            let mut device = demo_device(
+                name,
+                kind,
+                &[super::devices::REVOKING],
+                Some(Route::OwnServer),
+                None,
+                hosted_target(uuid),
+            );
+            device.failed = failed;
+            device
+        };
+        devices.splice(
+            1..1,
+            [
+                pending("Alex's iPhone", Kind::Iphone, "iphone", false),
+                pending("Alex's Apple Watch", Kind::Watch, "watch", true),
+            ],
+        );
     }
     let direct_on = matches!(code, "A" | "3a" | "3b" | "3d" | "3g" | "3h" | "4");
     let (node, problem) = match code {
@@ -1989,8 +2013,10 @@ fn select_devices_frame(app: &mut DesktopApp, frame: DevicesFrame) {
         "6a" => Some(DevicesSheet::WifiNotice { tailnet: false }),
         _ => None,
     };
-    if frame.code() == "5c" {
-        app.set_ok("Alex's iPhone removed");
+    match frame.code() {
+        "5c" => app.set_ok("Alex's iPhone revoked"),
+        "5d" => app.set_note("Alex's iPhone can no longer answer. Revoking it on the relay…"),
+        _ => {}
     }
 }
 
@@ -2189,6 +2215,7 @@ fn demo_facts(
         oauth: remote,
         can_see,
         note: String::new(),
+        programs: Vec::new(),
     })
 }
 

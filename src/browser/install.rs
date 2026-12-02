@@ -46,12 +46,8 @@ pub const BROWSERS: &[Browser] = &[
         dir: "Google/Chrome",
         bundle_id: "com.google.Chrome",
     },
-    Browser {
-        id: "chromium",
-        name: "Chromium",
-        dir: "Chromium",
-        bundle_id: "org.chromium.Chromium",
-    },
+    // No Chromium on macOS: its official build is signed ad hoc, without a team, so the
+    // browser guard (native/ApassyBrowserGuard) cannot check it and refuses it.
     Browser {
         id: "brave",
         name: "Brave",
@@ -193,7 +189,7 @@ impl Install {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            self.contents.join("MacOS").join("apassy-browser-host")
+            self.contents.join("MacOS").join(HOST_PROGRAM)
         }
     }
 
@@ -469,6 +465,77 @@ fn write_manifest(home: &Path, browser: &Browser, host: &Path) -> io::Result<Pat
     Ok(file)
 }
 
+/// The folder of Chromium under `~/Library/Application Support` (macOS). Apassy 0.5.22
+/// wrote a manifest there; since then the browser guard refuses Chromium on macOS.
+#[cfg(not(target_os = "linux"))]
+const CHROMIUM_DIR: &str = "Chromium";
+
+/// The name of the native messaging host program in `Contents/MacOS` of the app.
+#[cfg(not(target_os = "linux"))]
+const HOST_PROGRAM: &str = "apassy-browser-host";
+
+/// A manifest that Apassy wrote is far smaller than this.
+#[cfg(not(target_os = "linux"))]
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
+/// The line where a Chromium manifest of Apassy was found (macOS).
+#[cfg(not(target_os = "linux"))]
+pub const CHROMIUM_UNSUPPORTED: &str =
+    "Chromium isn't supported on macOS; use Chrome, Brave, Edge, Arc, Vivaldi or Helium.";
+
+/// A Chromium manifest of Apassy that [`retire_chromium_manifest`] found (macOS).
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OldChromium {
+    pub path: PathBuf,
+    /// Why the file was not deleted; `None` when it is gone.
+    pub error: Option<String>,
+}
+
+/// macOS: delete the Chromium manifest of Apassy under `home`. Only Apassy's own file
+/// goes ([`is_apassy_manifest`]); another file of the folder, and a file of that name
+/// that another program wrote, stay. `None` when there is no such manifest.
+#[cfg(not(target_os = "linux"))]
+pub fn retire_chromium_manifest(home: &Path) -> Option<OldChromium> {
+    let path = support(home)
+        .join(CHROMIUM_DIR)
+        .join("NativeMessagingHosts")
+        .join(manifest_name());
+    if !is_apassy_manifest(&path) {
+        return None;
+    }
+    let error = fs::remove_file(&path)
+        .err()
+        .filter(|err| err.kind() != io::ErrorKind::NotFound)
+        .map(|err| err.to_string());
+    Some(OldChromium { path, error })
+}
+
+/// Did Apassy write the file at `path`? A regular file (not a link) of at most
+/// [`MAX_MANIFEST_BYTES`], with the name of the Apassy host and a `path` to
+/// `apassy-browser-host` in `Contents/MacOS` of an app bundle.
+#[cfg(not(target_os = "linux"))]
+fn is_apassy_manifest(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_MANIFEST_BYTES {
+        return false;
+    }
+    let Some(value) = fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    else {
+        return false;
+    };
+    let host = value["path"].as_str().map(Path::new);
+    value["name"] == HOST_NAME
+        && host.is_some_and(|host| {
+            host.file_name().is_some_and(|name| name == HOST_PROGRAM)
+                && host.parent().and_then(bundle_contents).is_some()
+        })
+}
+
 /// Delete the manifest of `browser`. False when there was none.
 pub fn disconnect(home: &Path, browser: &Browser) -> io::Result<bool> {
     match fs::remove_file(manifest_path(home, browser)) {
@@ -601,6 +668,58 @@ mod tests {
         assert!(!disconnect(home.path(), helium).unwrap());
         assert_eq!(state(home.path(), helium, host), State::NotConnected);
     }
+    /// macOS: setup deletes the Chromium manifest that Apassy 0.5.22 wrote, and only
+    /// that file: another file of the folder, a file of that name from another
+    /// program, and a link stay.
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn only_the_chromium_manifest_of_apassy_is_retired() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = support(home.path()).join("Chromium/NativeMessagingHosts");
+        let file = folder.join(manifest_name());
+        let host = Path::new("/Applications/Apassy.app/Contents/MacOS/apassy-browser-host");
+        assert_eq!(retire_chromium_manifest(home.path()), None, "no folder");
+        fs::create_dir_all(&folder).unwrap();
+        let foreign = folder.join("com.example.other.json");
+        fs::write(&foreign, manifest(host)).unwrap();
+        fs::write(&file, manifest(host)).unwrap();
+        assert_eq!(
+            retire_chromium_manifest(home.path()),
+            Some(OldChromium {
+                path: file.clone(),
+                error: None
+            })
+        );
+        assert!(!file.exists());
+        assert!(foreign.is_file(), "another file of the folder stays");
+        assert_eq!(retire_chromium_manifest(home.path()), None, "gone");
+        // A file of that name that another program wrote stays.
+        let other_name = manifest(host).replace(HOST_NAME, "com.example.other");
+        let other_host = manifest(Path::new("/usr/local/bin/apassy-browser-host"));
+        let outside_bundle = manifest(Path::new("/Users/me/Contents/MacOS/apassy-browser-host"));
+        let other_program = manifest(Path::new("/Applications/Apassy.app/Contents/MacOS/other"));
+        for text in [
+            other_name.as_str(),
+            other_host.as_str(),
+            outside_bundle.as_str(),
+            other_program.as_str(),
+            "not json",
+        ] {
+            fs::write(&file, text).unwrap();
+            assert_eq!(retire_chromium_manifest(home.path()), None, "{text}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        }
+        // A link with that name stays, also when it leads to a manifest of Apassy.
+        fs::remove_file(&file).unwrap();
+        let target = home.path().join("target.json");
+        fs::write(&target, manifest(host)).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        assert_eq!(retire_chromium_manifest(home.path()), None);
+        assert!(fs::symlink_metadata(&file).is_ok() && target.is_file());
+        // The browsers that setup connects never include Chromium on macOS.
+        assert!(find("chromium").is_none());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_registration_uses_only_packaged_hosts_and_supported_profiles() {

@@ -89,24 +89,53 @@ pub(crate) trait UpdateSystem: Send + Sync {
     /// The macOS version, for example `15.4.1`.
     fn macos_version(&self) -> Result<String, String>;
     /// The team of the signature of the running app. `None` when the running
-    /// program is not the signed Apassy app, or when its signature is not a
-    /// Developer ID Application signature (ad hoc, or Apple Development for a
-    /// build from source).
+    /// program is proven not to be the signed Apassy app, or when its signature is
+    /// not a Developer ID Application signature (ad hoc, or Apple Development for a
+    /// build from source). A tool that fails or times out is an error, never `None`.
     fn running_team(&self) -> Result<Option<String>, String>;
     fn location(&self) -> Location;
     /// Attach `image` read-only at `mountpoint`, with no Finder window.
     fn attach(&self, image: &Path, mountpoint: &Path) -> Result<(), String>;
     fn detach(&self, mountpoint: &Path) -> Result<(), String>;
-    fn bundle_info(&self, app: &Path) -> Result<BundleInfo, String>;
-    /// The team of the signature of `app`, if any.
+    /// The fields of `Contents/Info.plist`. [`ToolError::Invalid`] when `plutil`
+    /// ran and refused: a malformed `Info.plist`, or no bundle ID or version in it.
+    /// [`ToolError::Unavailable`] when `plutil` did not start, did not finish in
+    /// time, or was killed.
+    fn bundle_info(&self, app: &Path) -> Result<BundleInfo, ToolError>;
+    /// The team of the signature of `app`. `Ok(None)` when `codesign` ran and
+    /// proved there is none: an unsigned or broken bundle, or an ad hoc signature.
+    /// An error only when `codesign` did not start, did not finish in time, or was
+    /// killed: nothing is proven then.
     fn signing_team(&self, app: &Path) -> Result<Option<String>, String>;
-    /// `codesign --verify --deep --strict` against [`requirement`] for `team`.
-    fn verify_signature(&self, app: &Path, team: &str) -> Result<(), String>;
+    /// `codesign --verify --deep --strict` against [`requirement`] for `team`. A
+    /// refusal by `codesign` is [`ToolError::Invalid`]; a `codesign` that did
+    /// not give an answer is [`ToolError::Unavailable`].
+    fn verify_signature(&self, app: &Path, team: &str) -> Result<(), ToolError>;
     /// Gatekeeper: `spctl --assess --type exec`. It passes only for a notarized
     /// Developer ID app.
     fn assess(&self, app: &Path) -> Result<(), String>;
     /// Copy a bundle with `ditto`.
     fn copy_app(&self, from: &Path, to: &Path) -> Result<(), String>;
+}
+
+/// Why a check of an app by a tool (`codesign`, `plutil`) did not pass it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ToolError {
+    /// The tool ran to its end and refused the app: a signature that is not valid
+    /// or not for the team, or a malformed `Info.plist` or one without a key that
+    /// the check needs. The same bundle gets the same answer again.
+    Invalid(String),
+    /// The tool did not start, did not finish in time, wrote too much, or was
+    /// killed: nothing is proven about the app.
+    Unavailable(String),
+}
+
+impl From<ToolError> for String {
+    fn from(err: ToolError) -> Self {
+        match err {
+            ToolError::Invalid(text) | ToolError::Unavailable(text) => text,
+        }
+    }
 }
 
 /// The real system calls.
@@ -126,8 +155,23 @@ fn tool(program: &str) -> Command {
 /// The output of a finished command.
 struct Output {
     ok: bool,
+    /// The exit code. `None` when a signal ended the command.
+    code: Option<i32>,
     stdout: Vec<u8>,
     stderr: String,
+}
+
+impl Output {
+    /// The command ran to its end and refused: a non-zero exit code. A command
+    /// that a signal ended gave no answer.
+    fn refused(&self) -> bool {
+        !self.ok && self.code.is_some()
+    }
+
+    /// The last line of the error output.
+    fn detail(&self) -> &str {
+        self.stderr.lines().last().unwrap_or("no details")
+    }
 }
 
 /// Read at most `limit` bytes from `reader` on a new thread.
@@ -179,6 +223,7 @@ fn run(mut command: Command, timeout: Duration, limit: u64) -> Result<Output, St
     }
     Ok(Output {
         ok: status.success(),
+        code: status.code(),
         stdout,
         stderr,
     })
@@ -253,6 +298,65 @@ pub(crate) fn developer_id_team_from_codesign(output: &str) -> Option<String> {
     }
 }
 
+/// The answer of `codesign -d --verbose=2 <pid>` for the running app. `Ok(None)`
+/// only when the output proves that this copy has no Developer ID team of Apassy:
+/// another signing identifier, a leaf that is not a Developer ID Application
+/// certificate, or a process that is not signed at all. Any other failure (a
+/// `codesign` that exits non-zero for another reason) proves nothing: it is an
+/// error, and the caller reads the team again later.
+pub(crate) fn running_team_from_codesign(ok: bool, stderr: &str) -> Result<Option<String>, String> {
+    if !ok {
+        if stderr.contains("code object is not signed at all") {
+            return Ok(None);
+        }
+        return Err(format!(
+            "Apassy cannot read the signature of this copy ({}).",
+            stderr.lines().last().unwrap_or("no details")
+        ));
+    }
+    if identifier_from_codesign(stderr) != Some(BUNDLE_ID) {
+        return Ok(None);
+    }
+    Ok(developer_id_team_from_codesign(stderr))
+}
+
+/// The answer of `codesign -d --verbose=2 <app>`. A `codesign` that exits with a
+/// code but no team proves that the bundle has no usable signature; only a
+/// `codesign` that did not start, did not finish, or was killed is an error.
+fn signing_team_answer(output: Result<Output, String>) -> Result<Option<String>, String> {
+    let output = output?;
+    if output.ok {
+        Ok(team_from_codesign(&output.stderr))
+    } else if output.refused() {
+        Ok(None)
+    } else {
+        Err(format!(
+            "codesign gave no answer for the app ({}).",
+            output.detail()
+        ))
+    }
+}
+
+/// The answer of `codesign --verify`. A non-zero exit code is a refusal of the
+/// bundle (exit 1: an invalid signature, 3: another requirement), which stays so;
+/// a `codesign` that did not start, did not finish, or was killed proves nothing.
+fn verify_answer(output: Result<Output, String>) -> Result<(), ToolError> {
+    let output = output.map_err(ToolError::Unavailable)?;
+    if output.ok {
+        Ok(())
+    } else if output.refused() {
+        Err(ToolError::Invalid(format!(
+            "The signature of the new version is not valid ({})",
+            output.detail()
+        )))
+    } else {
+        Err(ToolError::Unavailable(format!(
+            "codesign gave no answer ({})",
+            output.detail()
+        )))
+    }
+}
+
 /// The `Identifier=` line of `codesign -d --verbose=2`.
 fn identifier_from_codesign(output: &str) -> Option<&str> {
     output
@@ -261,17 +365,53 @@ fn identifier_from_codesign(output: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-fn plist_value(app: &Path, key: &str) -> Result<String, String> {
+/// The answer of `plutil -extract <key> raw`. A non-zero exit code is a refusal
+/// that stays so for this file: a malformed `Info.plist`, or no such key. A
+/// `plutil` that did not start, did not finish, or was killed proves nothing.
+fn plist_answer(output: Result<Output, String>, key: &str) -> Result<String, ToolError> {
+    let output = output.map_err(ToolError::Unavailable)?;
+    if output.ok {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else if output.refused() {
+        Err(ToolError::Invalid(format!(
+            "The Info.plist of the app is not valid or has no {key} ({})",
+            output.detail()
+        )))
+    } else {
+        Err(ToolError::Unavailable(format!(
+            "plutil gave no answer ({})",
+            output.detail()
+        )))
+    }
+}
+
+fn plist_value(app: &Path, key: &str) -> Result<String, ToolError> {
     let mut command = tool("/usr/bin/plutil");
     command
         .args(["-extract", key, "raw", "-o", "-"])
         .arg(app.join("Contents").join("Info.plist"));
-    let bytes = run_ok(
-        command,
-        Duration::from_secs(20),
-        "The app has no Info.plist",
-    )?;
-    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+    plist_answer(run(command, Duration::from_secs(20), 64 * 1024), key)
+}
+
+/// The fields of `Info.plist` from the answers of `plutil` for each key. The bundle
+/// ID and the version must be there. The build commit may be missing (an app
+/// without the build identity keys), but a `plutil` that gave no answer for it is
+/// an error, so that the build check is never skipped by a timeout.
+fn bundle_info_answer(
+    mut value: impl FnMut(&str) -> Result<String, ToolError>,
+) -> Result<BundleInfo, ToolError> {
+    let identifier = value("CFBundleIdentifier")?;
+    let version = value("CFBundleShortVersionString")?;
+    let build_commit = match value(PLIST_BUILD_COMMIT) {
+        Ok(commit) => Some(commit),
+        Err(ToolError::Invalid(_)) => None,
+        Err(err @ ToolError::Unavailable(_)) => return Err(err),
+    };
+    Ok(BundleInfo {
+        identifier,
+        version,
+        build_commit,
+    })
 }
 
 /// `<bundle>` when `exe` is `<bundle>.app/Contents/MacOS/<program>`.
@@ -410,13 +550,7 @@ impl UpdateSystem for Commands {
             .args(["-d", "--verbose=2"])
             .arg(std::process::id().to_string());
         let output = run(command, Duration::from_secs(20), 64 * 1024)?;
-        if !output.ok {
-            return Ok(None);
-        }
-        if identifier_from_codesign(&output.stderr) != Some(BUNDLE_ID) {
-            return Ok(None);
-        }
-        Ok(developer_id_team_from_codesign(&output.stderr))
+        running_team_from_codesign(output.ok, &output.stderr)
     }
 
     fn location(&self) -> Location {
@@ -469,40 +603,26 @@ impl UpdateSystem for Commands {
         .map(drop)
     }
 
-    fn bundle_info(&self, app: &Path) -> Result<BundleInfo, String> {
-        Ok(BundleInfo {
-            identifier: plist_value(app, "CFBundleIdentifier")?,
-            version: plist_value(app, "CFBundleShortVersionString")?,
-            build_commit: plist_value(app, PLIST_BUILD_COMMIT).ok(),
-        })
+    fn bundle_info(&self, app: &Path) -> Result<BundleInfo, ToolError> {
+        bundle_info_answer(|key| plist_value(app, key))
     }
 
     fn signing_team(&self, app: &Path) -> Result<Option<String>, String> {
         let mut command = tool("/usr/bin/codesign");
         command.args(["-d", "--verbose=2"]).arg(app);
-        let output = run(command, Duration::from_secs(60), 64 * 1024)?;
-        Ok(if output.ok {
-            team_from_codesign(&output.stderr)
-        } else {
-            None
-        })
+        signing_team_answer(run(command, Duration::from_secs(60), 64 * 1024))
     }
 
-    fn verify_signature(&self, app: &Path, team: &str) -> Result<(), String> {
+    fn verify_signature(&self, app: &Path, team: &str) -> Result<(), ToolError> {
         if !is_team_id(team) {
-            return Err("The team ID is not valid.".to_owned());
+            return Err(ToolError::Invalid("The team ID is not valid.".to_owned()));
         }
         let mut command = tool("/usr/bin/codesign");
         command
             .args(["--verify", "--deep", "--strict", "-R"])
             .arg(format!("={}", requirement(team)))
             .arg(app);
-        run_ok(
-            command,
-            Duration::from_secs(300),
-            "The signature of the new version is not valid",
-        )
-        .map(drop)
+        verify_answer(run(command, Duration::from_secs(300), 64 * 1024))
     }
 
     fn assess(&self, app: &Path) -> Result<(), String> {
@@ -604,6 +724,41 @@ mod tests {
         assert_eq!(developer_id_team_from_codesign(&wrong_leaf), None);
     }
 
+    /// Only an answer of `codesign` proves the running app's team or its absence. A
+    /// `codesign` that exits non-zero for another reason is an error, so the
+    /// updater reads the team again instead of keeping "no team".
+    #[test]
+    fn a_failed_codesign_of_the_running_app_is_an_error_not_no_team() {
+        let developer_id = "Executable=/Applications/Apassy.app/Contents/MacOS/apassy\nIdentifier=com.wydrox.apassy\nAuthority=Developer ID Application: Example Inc. (ABCDE12345)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=ABCDE12345\n";
+        assert_eq!(
+            running_team_from_codesign(true, developer_id),
+            Ok(Some("ABCDE12345".to_owned()))
+        );
+        let other = developer_id.replace("com.wydrox.apassy", "com.example.other");
+        assert_eq!(running_team_from_codesign(true, &other), Ok(None));
+        assert_eq!(
+            running_team_from_codesign(
+                true,
+                "Identifier=com.wydrox.apassy\nSignature=adhoc\nTeamIdentifier=not set\n"
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            running_team_from_codesign(false, "4242: code object is not signed at all"),
+            Ok(None)
+        );
+        for transient in [
+            "",
+            "4242: No such process",
+            "codesign: internal error in Code Signing subsystem",
+        ] {
+            let err = running_team_from_codesign(false, transient).expect_err(transient);
+            assert!(err.contains("cannot read the signature"), "{err}");
+        }
+        // A non-zero exit never yields a team, even with a team in its output.
+        assert!(running_team_from_codesign(false, developer_id).is_err());
+    }
+
     #[test]
     fn a_program_in_contents_macos_of_an_app_is_in_a_bundle() {
         assert_eq!(
@@ -696,7 +851,10 @@ mod tests {
         let refused = sys
             .verify_signature(&app, &team)
             .expect_err("another identifier");
-        assert!(refused.contains("signature"), "{refused}");
+        assert!(
+            matches!(&refused, ToolError::Invalid(text) if text.contains("signature")),
+            "{refused:?}"
+        );
         sys.assess(&app)
             .expect("Gatekeeper accepts a notarized app");
         let copy = temp.path().join("Copy.app");
@@ -710,6 +868,157 @@ mod tests {
             "probe: macOS {macos}, {} {} team {team}",
             info.identifier, info.version
         );
+    }
+
+    fn shell(script: &str, timeout: Duration) -> Result<Output, String> {
+        let mut command = tool("/bin/sh");
+        command.args(["-c", script]);
+        run(command, timeout, 64 * 1024)
+    }
+
+    /// A `codesign` that exits with a code answers for good: a refused signature is
+    /// invalid, and a bundle without a team has none. A `codesign` that does not
+    /// start, times out, or is killed gives no answer.
+    #[test]
+    fn a_refusal_of_codesign_is_definite_and_a_missing_answer_is_not() {
+        let quick = Duration::from_secs(20);
+        assert_eq!(verify_answer(shell("exit 0", quick)), Ok(()));
+        for refused in [
+            "echo 'Apassy.app: invalid signature (code or signature have been modified)' >&2; exit 1",
+            "echo 'Apassy.app: does not satisfy its designated Requirement' >&2; exit 3",
+            "echo 'Apassy.app: code object is not signed at all' >&2; exit 1",
+        ] {
+            let err = verify_answer(shell(refused, quick)).expect_err(refused);
+            assert!(
+                matches!(&err, ToolError::Invalid(text) if text.contains("not valid")),
+                "{refused}: {err:?}"
+            );
+        }
+        let started = Instant::now();
+        let timed_out = verify_answer(shell("sleep 5", Duration::from_millis(300)));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(
+            matches!(&timed_out, Err(ToolError::Unavailable(text)) if text.contains("in time")),
+            "{timed_out:?}"
+        );
+        let killed = verify_answer(shell("kill -9 $$", quick));
+        assert!(
+            matches!(killed, Err(ToolError::Unavailable(_))),
+            "{killed:?}"
+        );
+        let missing = verify_answer(run(tool("/nonexistent/codesign"), quick, 64 * 1024));
+        assert!(
+            matches!(&missing, Err(ToolError::Unavailable(text)) if text.contains("did not start")),
+            "{missing:?}"
+        );
+
+        assert_eq!(
+            signing_team_answer(shell("echo 'TeamIdentifier=ABCDE12345' >&2", quick)),
+            Ok(Some("ABCDE12345".to_owned()))
+        );
+        for no_team in [
+            "echo 'Signature=adhoc' >&2; echo 'TeamIdentifier=not set' >&2",
+            "echo 'Apassy.app: code object is not signed at all' >&2; exit 1",
+            "echo 'Apassy.app: bundle format is ambiguous' >&2; exit 1",
+            // A non-zero exit never yields a team, even with a team in its output.
+            "echo 'TeamIdentifier=ABCDE12345' >&2; exit 1",
+        ] {
+            assert_eq!(
+                signing_team_answer(shell(no_team, quick)),
+                Ok(None),
+                "{no_team}"
+            );
+        }
+        assert!(signing_team_answer(shell("sleep 5", Duration::from_millis(300))).is_err());
+        assert!(signing_team_answer(shell("kill -9 $$", quick)).is_err());
+        assert!(signing_team_answer(run(tool("/nonexistent/codesign"), quick, 64 * 1024)).is_err());
+
+        assert_eq!(String::from(ToolError::Invalid("bad".to_owned())), "bad");
+        assert!(matches!(
+            Commands.verify_signature(Path::new("/nonexistent"), "not a team"),
+            Err(ToolError::Invalid(_))
+        ));
+    }
+
+    /// A `plutil` that exits with a code (a malformed `Info.plist`, a missing key)
+    /// answers for good; one that does not start, times out, or is killed does not.
+    /// A missing build commit is no commit, but a silent `plutil` for it is an error.
+    #[test]
+    fn a_refusal_of_plutil_is_definite_and_a_missing_answer_is_not() {
+        let quick = Duration::from_secs(20);
+        assert_eq!(
+            plist_answer(
+                shell("printf 'com.wydrox.apassy\\n'", quick),
+                "CFBundleIdentifier"
+            ),
+            Ok(BUNDLE_ID.to_owned())
+        );
+        for refused in [
+            "echo 'Info.plist: Property List error: Unexpected character / JSON error' >&2; exit 1",
+            "echo 'Could not extract value, error: No value at that key path' >&2; exit 1",
+        ] {
+            let err = plist_answer(shell(refused, quick), "CFBundleIdentifier").expect_err(refused);
+            assert!(
+                matches!(&err, ToolError::Invalid(text) if text.contains("CFBundleIdentifier")),
+                "{refused}: {err:?}"
+            );
+        }
+        for silent in [
+            plist_answer(shell("sleep 5", Duration::from_millis(300)), "k"),
+            plist_answer(shell("kill -9 $$", quick), "k"),
+            plist_answer(run(tool("/nonexistent/plutil"), quick, 64 * 1024), "k"),
+        ] {
+            assert!(
+                matches!(silent, Err(ToolError::Unavailable(_))),
+                "{silent:?}"
+            );
+        }
+        // A real `plutil` on a corrupt and on a missing file refuses for good.
+        if Path::new("/usr/bin/plutil").exists() {
+            let temp = tempfile::TempDir::new().expect("temp dir");
+            let app = temp.path().join("Apassy.app");
+            std::fs::create_dir_all(app.join("Contents")).expect("bundle");
+            std::fs::write(
+                app.join("Contents").join("Info.plist"),
+                b"<plist><dict><key>",
+            )
+            .expect("plist");
+            assert!(matches!(
+                Commands.bundle_info(&app),
+                Err(ToolError::Invalid(_))
+            ));
+            std::fs::remove_file(app.join("Contents").join("Info.plist")).expect("remove");
+            assert!(matches!(
+                Commands.bundle_info(&app),
+                Err(ToolError::Invalid(_))
+            ));
+        }
+
+        let answers = |commit: Result<String, ToolError>| {
+            let mut commit = Some(commit);
+            bundle_info_answer(move |key| match key {
+                "CFBundleIdentifier" => Ok(BUNDLE_ID.to_owned()),
+                "CFBundleShortVersionString" => Ok("0.3.1".to_owned()),
+                _ => commit.take().expect("asked once"),
+            })
+        };
+        assert_eq!(
+            answers(Ok("abc".to_owned())).map(|info| info.build_commit),
+            Ok(Some("abc".to_owned()))
+        );
+        assert_eq!(
+            answers(Err(ToolError::Invalid("no key".to_owned()))).map(|info| info.build_commit),
+            Ok(None)
+        );
+        assert_eq!(
+            answers(Err(ToolError::Unavailable("timeout".to_owned()))),
+            Err(ToolError::Unavailable("timeout".to_owned()))
+        );
+        let no_version = bundle_info_answer(|key| match key {
+            "CFBundleShortVersionString" => Err(ToolError::Invalid("no key".to_owned())),
+            _ => Ok("x".to_owned()),
+        });
+        assert!(matches!(no_version, Err(ToolError::Invalid(_))));
     }
 
     #[test]

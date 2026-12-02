@@ -6,6 +6,8 @@ import UIKit
 /// Source-qualified navigation in Requests.
 enum DecisionRoute: Hashable {
     case access(String, history: Bool)
+    /// A credential request of an agent (ADR 0049), by its request identity.
+    case credential(String)
     /// A question through the relay, by its vault-qualified request identity.
     case question(String)
     case history(String)
@@ -15,6 +17,7 @@ enum DecisionRoute: Hashable {
     func hash(into hasher: inout Hasher) {
         switch self {
         case .access(let identity, let history): hasher.combine("access-\(identity)-\(history)")
+        case .credential(let identity): hasher.combine("credential-\(identity)")
         case .question(let qid): hasher.combine("question-\(qid)")
         case .history(let id): hasher.combine("history-\(id)")
         case .run(let sourceID, let run): hasher.combine("run-\(sourceID)-\(run.id)-\(run.digest)")
@@ -34,6 +37,8 @@ struct DecisionsView: View {
     var isPresented = false
     @State private var path: [DecisionRoute] = []
     @State private var showsConnect = false
+    /// The device link that another flow read, for "Connect this iPhone" (`RootModel.connectRequest`).
+    @State private var connectCode: String?
     @State private var showsMac = false
     @State private var localSheetPresented = false
     @State private var destination = Destination.waiting
@@ -58,6 +63,18 @@ struct DecisionsView: View {
     /// "Connect this iPhone": the scanner of a Connect code, except in the demo.
     private func connect() {
         if root?.isDemo == true { root?.showNotAvailableInDemo() } else { showsConnect = true }
+    }
+
+    /// "Connect this iPhone" asked from another flow (the Wi-Fi pairing that the Mac no longer
+    /// offers): it opens here once the sheet of the Mac on Wi-Fi has closed.
+    private func openConnectRequest() {
+        guard root?.connectRequest != nil, !showsConnect else { return }
+        if showsMac {
+            showsMac = false
+            return
+        }
+        connectCode = root?.takeConnectRequest()?.code
+        connect()
     }
 
     private var requestsListVisible: Bool {
@@ -95,6 +112,8 @@ struct DecisionsView: View {
                 switch route {
                 case .access(let identity, let history):
                     if let questions { AccessRequestDetailView(model: questions.access, identity: identity, history: history).id(identity) }
+                case .credential(let identity):
+                    if let questions { CredentialRequestDetailView(model: questions.credentials, identity: identity).id(identity) }
                 case .question(let identity):
                     if let questions { QuestionDetailView(model: questions, requestIdentity: identity).id(identity) }
                 case .history(let id):
@@ -110,16 +129,19 @@ struct DecisionsView: View {
         }
         .sheet(isPresented: $showsConnect, onDismiss: {
             localSheetPresented = false
-            let opensCompanion = questions?.attach == .companion
-            questions?.dismissAttach()
-            if opensCompanion { root?.openPreparedCompanion() }
+            connectCode = nil
+            if let root { root.connectSheetDismissed() } else { questions?.dismissAttach() }
         }) {
             if let questions {
-                ConnectQuestionsView(model: questions)
+                ConnectQuestionsView(model: questions, initialCode: connectCode)
                     .onAppear { localSheetPresented = true }
             }
         }
-        .sheet(isPresented: $showsMac, onDismiss: { localSheetPresented = false }) {
+        .onChange(of: root?.connectRequest, initial: true) { openConnectRequest() }
+        .sheet(isPresented: $showsMac, onDismiss: {
+            localSheetPresented = false
+            openConnectRequest()
+        }) {
             ApprovalsView(app: companion)
                 .presentationDragIndicator(.visible)
                 .onAppear { localSheetPresented = true }
@@ -210,15 +232,35 @@ struct DecisionsView: View {
         let waiting = waitingRows(now: now)
         let access = accessRows
         let relayAccess = questions?.access.requests ?? []
+        let credentialRequests = questions?.credentials.requests ?? []
         // A node that does not answer is no unavailable vault: one quiet line says it (`notices`).
         let hasUnavailableVaults = questions.map { model in
             model.contexts.contains { $0.error != nil && !model.isUnreachableNode($0) }
         } ?? false
         return RequestsList {
             notificationsOffRow
-            if waiting.isEmpty && access.isEmpty && relayAccess.isEmpty && (questions?.lockedVaults.isEmpty ?? true) && !hasUnavailableVaults {
+            if waiting.isEmpty && access.isEmpty && relayAccess.isEmpty && credentialRequests.isEmpty
+                && (questions?.lockedVaults.isEmpty ?? true) && !hasUnavailableVaults
+            {
                 emptyWaiting
                     .listRowBackground(Color.clear)
+            }
+            if !credentialRequests.isEmpty, let questions {
+                Section("Credential requests") {
+                    ForEach(credentialRequests) { request in
+                        NavigationLink(value: DecisionRoute.credential(request.id)) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: AccessText.escaped(request.card.name)).font(.headline)
+                                Text(verbatim: "\(AccessText.escaped(request.card.agent.name)) · \(AccessText.escaped(request.card.asker.name))")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                                if let status = questions.credentials.statusText(request, at: now) {
+                                    Text(verbatim: status).font(.footnote).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .accessibilityIdentifier("credential.request.\(request.card.request_id)")
+                    }
+                }
             }
             if !relayAccess.isEmpty {
                 Section("Access requests") {
