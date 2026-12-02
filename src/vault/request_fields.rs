@@ -529,14 +529,14 @@ impl Vault {
                     row.get(0)
                 })
                 .map_err(|_| err(VaultErrorKind::Storage))?;
-            let entries: Vec<FieldEnvEntry> = fields
+            let entries: Vec<FieldEnvEntry> = effective
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| *index != primary)
                 .map(|(index, field)| FieldEnvEntry {
                     field: stored[index].clone(),
                     env_name: envs[index].clone(),
-                    hosts: if effective[index].secret {
+                    hosts: if field.secret {
                         placeholder_lines(found[index].as_ref(), &values[index])
                     } else {
                         Vec::new()
