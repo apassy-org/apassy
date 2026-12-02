@@ -64,10 +64,22 @@ for the life of the process and copies it to every child across `fork` and `exec
 call removes it. A filter that a program of the sandbox adds later stacks on it, and the
 strictest answer wins, so an `ALLOW` filter on top cannot undo the `EPERM`. The filter is
 built in the init process from constants, not passed in through a descriptor (no
-`bwrap --seccomp FD`). Filters exist for x86_64, aarch64 and riscv64; on another
+`bwrap --seccomp FD`; only the probe of section 5 passes the same filter that way, to
+see that the kernel accepts it). Filters exist for x86_64, aarch64 and riscv64; on another
 architecture, and on a kernel without seccomp filters (`CONFIG_SECCOMP_FILTER`), the init
 program stops with exit 125 (`EXIT_SETUP`: "cannot install the system call filter (…);
 this kernel needs seccomp filters (CONFIG_SECCOMP_FILTER)"): there is no run without it.
+What a command in the sandbox sees of the refusals:
+
+- **No 32-bit programs.** On x86_64 an i386 program (one that enters the kernel through
+  `int 0x80`), and on aarch64 an AArch32 program, is killed at its first system call
+  (`SIGSYS`): the init program reports exit 159 (128 + 31). A 32-bit build tool, an old
+  binary, or a 32-bit Wine program does not run in the sandbox. x32 programs run; only
+  their `socket`, `socketpair`, and io_uring calls get the same answers as native ones.
+- **No io_uring.** `io_uring_setup` answers `EPERM`. A runtime that falls back to
+  ordinary system calls on that error keeps working; a program that needs io_uring
+  fails.
+
 Tests: `the_init_program_filters_vsock_and_io_uring_and_keeps_stdin` and
 `a_sandbox_refuses_vsock_and_io_uring_and_keeps_unix_tcp_and_stdin`
 (`tests/isolation/linux_sandbox.rs`: native and x32 numbers, high family bits, a stacked
@@ -93,7 +105,9 @@ In this order (`plan` in `bwrap.rs`). A later mount covers an earlier one.
 
 **Pins** (hardening of 2026-12-01). bubblewrap gets each bind source as a path and resolves it again when it mounts it, so a process that can change a folder on that path could put a link to a denied folder there in between. So before the plan, each host object (each `read_only` and `rw` path, a read-only home, each `bind_socket` path and bridge socket, each denied path that exists and `SYSTEM_SOCKETS`, `/etc/resolv.conf` with the host network, the init program, and the working directory) is opened once with `O_PATH | O_CLOEXEC` (`pin`, symlinks followed); every check uses the path that the descriptor names (`/proc/self/fd/N`), and that path must still have the same device and inode (else `SandboxError::Changed`: "PATH changed while the sandbox was checked; start it again"). The descriptors (`SandboxPins`) stay open while the `Sandbox`, each `SandboxCommand` made from it, and each `SandboxChild` live, so no other file can take a checked identity until bubblewrap has mounted the objects and the init program has checked them; a proxied run keeps the pins of each of its commands until the run ends. A hidden home, the hidden roots, and the NixOS links are not pinned. The descriptors are not passed to bubblewrap (`--bind-fd`): without `unsafe` the crate cannot clear `FD_CLOEXEC` in that child only. A check is skipped where nothing can be checked: a socket bound back over its own mask gets no `--verify-hidden`, a private-tmpfs working directory no `--verify-cwd`.
 
-**Denied paths that cannot be checked fail closed.** Only "not there" (`ENOENT`, or `ENOTDIR` for a component that is not a folder) means a denied path gets no mask. Any other error of the open or of the checks after it (`EACCES`, `ELOOP`, `ENAMETOOLONG`, `EMFILE`, a failed `stat`) stops the build with `SandboxError::Unreachable` ("PATH cannot be checked (REASON), so the sandbox does not start"), because the path may exist and would then stay visible without its mask.
+**Denied paths that cannot be checked fail closed where they would be visible.** "Not there" (`ENOENT`, or `ENOTDIR` for a component that is not a folder) means a denied path gets no mask. Any other error of the open or of the checks after it (`EACCES`, `ELOOP`, `ENAMETOOLONG`, `EMFILE`, a failed `stat`) means the path may exist. The plan then takes the deepest ancestor of the path that resolves, with the next name of the path, and stops the build with `SandboxError::Unreachable` ("PATH cannot be checked (REASON), so the sandbox does not start") when the sandbox would see that place: when the mounts of steps 1 to 6 show it, or a bind is below it. In a hidden place (the private home, a hidden root of step 2, a folder mask) the path needs no mask and the build goes on, as before the pins: a folder of the hidden home that the user cannot enter, or a symlink loop there, no longer stops every run. It also stops the build when the path has `..`, or when the name where it stops resolving is a symlink whose target cannot be followed for another reason than a loop: that target may be in a visible place. Tests: `a_denied_path_that_cannot_be_checked_stops_the_plan`, `a_denied_path_that_cannot_be_checked_in_a_hidden_place_needs_no_mask` (`bwrap.rs`), and `a_denied_path_that_cannot_be_checked_in_the_hidden_home_does_not_stop_a_run` (`tests/isolation/linux_sandbox.rs`).
+
+**What `--verify-hidden` checks** (judge finding L3). It checks that the path of each mask in the plan shows the mask (a mounted folder or `/dev/null`) and not the denied object (its `DEV:INO`). It does not check that the denied object is unreachable: by another name, through a hard link, or below another bind, the object is not looked for. The mount plan (steps 4 to 6) is what keeps it out of reach.
 
 The builder refuses, before bubblewrap starts:
 
@@ -127,12 +141,18 @@ The builder refuses, before bubblewrap starts:
 | each vault of the vault list outside the data folder, with `-wal`, `-shm`, `-journal`, `.lock`, `.backup`; each synced vault file with `.push.nosync` | not there (masked). A vault list that cannot be read stops the build: the sandbox cannot hide a vault file that it does not know. |
 | `~/.ssh`, `~/.gnupg`, `~/.password-store`, `~/.pki`, the GNOME keyring and KWallet folders | not there (hidden home; masked when a bind shows them) |
 | browser and mail profiles: Firefox, LibreWolf, Waterfox, Thunderbird, Chrome, Chromium, Brave, Edge, Vivaldi, Opera, Helium, and their Snap and Flatpak folders | as above |
-| `/var/snap/lxd/common/lxd/unix.socket`, `/var/lib/lxd/unix.socket`, `/var/lib/incus/unix.socket` | masked in every sandbox (root for the `lxd` and `incus-admin` groups) |
+| `/var/snap/lxd/common/lxd/unix.socket`, `/var/lib/lxd/unix.socket`, `/var/lib/incus/unix.socket`, `/var/snap/multipass/common/multipass_socket` | masked in every sandbox (root for the `lxd` and `incus-admin` groups; Multipass VMs mount host folders) |
+| the VM folders of Lima, Colima, and Rancher Desktop (`~/.lima`, `~/.colima`, `~/.rd`, `$XDG_DATA_HOME/rancher-desktop/lima`) and Podman machine (`$XDG_DATA_HOME/containers/podman/machine`, `$XDG_CONFIG_HOME/containers`): the SSH keys of a VM that mounts the home | not there (hidden home; masked when a bind shows them) |
+| the user data of VS Code and its forks (`$XDG_CONFIG_HOME/Code`, `Code - Insiders`, `VSCodium`, `Cursor`), which holds the editor's IPC socket `<version>-main.sock` when `$XDG_RUNTIME_DIR` is not set (with it, the socket is in the hidden runtime folder) | as above |
 | network | only `lo`; the bridges that the caller adds |
 
 The hidden home is the main rule; the deny list is the second layer. It matters when
 a bind shows a part of the home (a run in the home folder itself), with the read-only
-home of X3, and for files outside the home.
+home of X3, and for files outside the home. The local brokers in the deny list
+(container and VM engines, editor sockets) are the KNOWN ones; the list is not
+complete. A broker socket in `/run` or `$XDG_RUNTIME_DIR` (Docker, Podman, the
+session bus, `systemd --user`, the `code` CLI socket `vscode-ipc-*.sock`) is gone
+with the hidden `/run`; one elsewhere needs `deny`.
 
 ### Environment
 
@@ -220,6 +240,11 @@ A probe:
 2. It reads `bwrap --version` (0.8.0 or later).
 3. It starts one empty sandbox with the namespace options of section 1 and runs
    `true`.
+4. It starts the same sandbox with the system call filter of a real run (section 1a),
+   which bubblewrap installs from standard input (`--seccomp 0`), and runs `true`. A
+   kernel without seccomp filters, a container that forbids them, or an architecture
+   without a filter fails here; before, the probe said `Ready` and each proxied run
+   then stopped with exit 125.
 
 | Result | `network.rule` | `reason` |
 | --- | --- | --- |
@@ -227,6 +252,7 @@ A probe:
 | `Missing` (no trusted bwrap, or not bubblewrap) | `none` | `bwrap_missing` |
 | `TooOld` | `none` | `bwrap_too_old` |
 | `UsernsBlocked` (the empty sandbox failed; `detail` is bubblewrap's first line) | `none` | `userns_blocked` |
+| `SeccompMissing` (the sandbox with the filter failed, or no filter for this architecture) | `none` | `seccomp_missing` |
 
 `Availability::report()` is the JSON of the run answer (broker-v0 `network.rule`,
 added by X2), for example:
@@ -305,7 +331,7 @@ of this computer when the run asks for it (local runs always do):
 | Found | `network.rule` | What the run gets |
 | --- | --- | --- |
 | `probe()` is `Ready` and `apassy-sandbox` is next to the broker program | `netns` | `Sandbox::for_run(&HostPaths::from_env()?, cwd)` with one bridge: `127.0.0.1:<proxy port>` in the namespace, through a `HostRelay`, to the run proxy. `HTTPS_PROXY` does not change. |
-| bubblewrap missing, too old, or user namespaces blocked | `none` with `reason`, `detail`, `fix` (`Availability::report`) | the old run with the user's network; only placeholders |
+| bubblewrap missing, too old, user namespaces blocked, or no seccomp filters | `none` with `reason`, `detail`, `fix` (`Availability::report`) | the old run with the user's network; only placeholders |
 | `apassy-sandbox` is not next to the broker program (`target/<profile>/` for a Cargo test binary in `deps/`) | `none`, `reason` = `sandbox_program_missing` | as above |
 
 The init program is found only next to the running program; there is no environment
@@ -350,16 +376,18 @@ remounts last), the refusals of section 2, the environment never in the argument
 the session variables dropped, the deny list and the vault list (a damaged list fails
 closed), the bridge parser and exit codes, a bridged connection through the bridge and
 the host relay, the private relay folder, and the probe with fake `bwrap` scripts
-(`probe_reports_userns_blocked`, an old, a missing, a foreign, a hanging, and a
-user-owned `bwrap`).
+(`probe_reports_userns_blocked`, `probe_reports_a_kernel_without_seccomp_filters`,
+`the_seccomp_probe_passes_the_filter_of_a_real_run`, an old, a missing, a foreign, a
+hanging, and a user-owned `bwrap`).
 
 Integration tests, `tests/isolation/linux_sandbox.rs` (`isolation_linux::`), each with a
 control outside the sandbox:
 
 | Test | Checks |
 | --- | --- |
-| `run_profile_hides_the_vault_ssh_and_files_outside_the_project` | No canary of the vault, its `-wal`, the bouncer brain, a listed vault outside the data folder, the link file, the configuration, `~/.ssh`, GPG, the keyring, Firefox, Chrome, Chromium, another project, a note in the home, or the host `/tmp`. The project is readable and writable; a write in the private home does not reach the host. |
+| `run_profile_hides_the_vault_ssh_and_files_outside_the_project` | No canary of the vault, its `-wal`, the bouncer brain, a listed vault outside the data folder, the link file, the configuration, `~/.ssh`, GPG, the keyring, Firefox, Chrome, Chromium, the VM keys of Lima, Rancher Desktop, and Podman machine, the VS Code user data, another project, a note in the home, or the host `/tmp`. The project is readable and writable; a write in the private home does not reach the host. |
 | `a_read_only_home_still_hides_keys_keyrings_browsers_and_apassy_files` | The same secrets with the real home read-only; other home files readable; the masks are empty and cannot be written; the home cannot be written. |
+| `a_denied_path_that_cannot_be_checked_in_the_hidden_home_does_not_stop_a_run` | A denied symlink loop in the hidden home needs no mask and the run starts; with the home read-only the build stops (`Unreachable`). |
 | `sandbox_hides_the_apassy_data_dir_and_the_runtime_dir` | The runtime folder and its bus socket, `/run/user`, the system bus, the Docker socket, the bus variable, and the other homes are not there; the bus gets no connection. |
 | `netns_reaches_the_proxy_through_the_bridge` | `curl -x` reaches a stand-in proxy through the bridge and the host relay. |
 | `netns_reaches_only_the_bridged_port` | Another listener on the host's 127.0.0.1, `1.1.1.1:443`, and a direct `curl` fail; the listener gets nothing; the proxy works in the same run. |
@@ -414,9 +442,15 @@ acceptance of the s5 plan.
   example a Docker socket in another place, `--group docker`) stays reachable. Add it
   with `deny`.
 - **Paths that appear later.** A denied path that does not exist when the sandbox
-  starts gets no mask (a path that exists but cannot be checked stops the sandbox). The read-only system and the hidden folders keep the sandbox
-  from making one, but a process outside can make one later in a visible place (a
-  vault created outside the data folder after the start).
+  starts gets no mask (a path that may exist but cannot be checked stops the sandbox
+  where the sandbox would see it, section 2). The read-only system and the hidden
+  folders keep the sandbox from making one, but a process outside can make one later
+  in a visible place (a vault created outside the data folder after the start).
+- **A hidden path that cannot be checked gets no mask** (section 2). Its target is
+  not known when the name where it stops resolving is a folder that the user cannot
+  enter; an object behind that folder that another name shows (outside the hidden
+  places) stays visible, as before the pins.
+- **32-bit programs and io_uring** do not work in the sandbox (section 1a).
 - **Visible system files.** `/` is read-only, not hidden: world-readable files of
   other users outside `/home`, `/root`, and the temporary folders (for example in
   `/srv`, `/opt`, `/mnt`, `/media`) stay readable.

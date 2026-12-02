@@ -27,11 +27,15 @@
 //! Every path is resolved on the host first. A denied path that does not exist when
 //! the sandbox starts gets no mask; the read-only system and the hidden folders keep
 //! the sandbox from making it. Only "not there" means that (`ENOENT`, or `ENOTDIR`
-//! for a component that is not a folder): a path that cannot be checked for any
-//! other reason (`EACCES`, `ELOOP`, `ENAMETOOLONG`, `EMFILE`, a failed `stat`)
-//! stops the sandbox with [`SandboxError::Unreachable`], because it may exist and
-//! would then stay visible without its mask. (A folder that the user cannot enter
-//! now can be one that the user may open again from inside.)
+//! for a component that is not a folder). A path that cannot be checked for any
+//! other reason (`EACCES`, `ELOOP`, `ENAMETOOLONG`, `EMFILE`, a failed `stat`) may
+//! exist. It needs no mask when the part of it that resolves is in a place that the
+//! plan hides (the hidden home, a hidden root, another mask) and no bind is below
+//! that part: the sandbox cannot reach it by that path. Everywhere else it stops the
+//! sandbox with [`SandboxError::Unreachable`], because it would stay visible without
+//! its mask. (A folder that the user cannot enter now can be one that the user may
+//! open again from inside.) A symlink on the path whose target cannot be followed
+//! (but a loop) also stops it: the object may be anywhere.
 //!
 //! SECURITY (bind sources, TOCTOU): bubblewrap gets each bind source as a path and
 //! resolves it again when it mounts it, after this file has checked it. A process
@@ -78,12 +82,14 @@ pub const INTERNAL_DIR: &str = "/tmp/.apassy-sandbox";
 /// Folders that the sandbox replaces with an empty tmpfs.
 const HIDDEN_ROOTS: [&str; 5] = ["/tmp", "/var/tmp", "/home", "/root", "/run"];
 
-/// Sockets outside `/run` that give root to a group of the user (`lxd`,
-/// `incus-admin`). A sandbox never sees them.
-pub const SYSTEM_SOCKETS: [&str; 3] = [
+/// Sockets outside `/run` of local services that start a container or a virtual
+/// machine for a group of the user: LXD and Incus (`lxd`, `incus-admin`: root on the
+/// host) and Multipass (its VMs mount host folders). A sandbox never sees them.
+pub const SYSTEM_SOCKETS: [&str; 4] = [
     "/var/snap/lxd/common/lxd/unix.socket",
     "/var/lib/lxd/unix.socket",
     "/var/lib/incus/unix.socket",
+    "/var/snap/multipass/common/multipass_socket",
 ];
 
 /// Paths that a sandbox can never get through a bind: a host `/proc` would show the
@@ -195,6 +201,63 @@ fn injected(path: &Path, step: Step) -> Result<(), Errno> {
     }
     let _ = (path, step);
     Ok(())
+}
+
+/// A denied path that cannot be checked ([`SandboxError::Unreachable`]). [`plan`]
+/// decides with the mounts whether it needs a mask.
+struct Unchecked {
+    /// Where the path stops resolving: its deepest ancestor that resolves, resolved,
+    /// with the next name of the path (the path itself, resolved, when only the pin
+    /// failed).
+    at: PathBuf,
+    /// The path cannot be judged by its ancestors: a `..` in it, or a symlink at
+    /// [`Unchecked::at`] whose target cannot be followed for another reason than a
+    /// loop.
+    anywhere: bool,
+    err: SandboxError,
+}
+
+impl Unchecked {
+    fn of(path: &Path, err: SandboxError) -> Unchecked {
+        let lexical = path
+            .components()
+            .all(|part| !matches!(part, std::path::Component::ParentDir));
+        let mut failed: Option<&Path> = None;
+        let mut resolved = PathBuf::from("/");
+        for ancestor in path.ancestors() {
+            match fs::canonicalize(ancestor) {
+                Ok(real) => {
+                    resolved = real;
+                    break;
+                }
+                Err(_) => failed = Some(ancestor),
+            }
+        }
+        let at = match failed.and_then(Path::file_name) {
+            Some(name) => resolved.join(name),
+            None => resolved,
+        };
+        // A symlink where the path stops resolving leads to an unknown place, unless
+        // it is a loop (no object at all).
+        let link = fs::symlink_metadata(&at).is_ok_and(|meta| meta.file_type().is_symlink());
+        let looped =
+            fs::canonicalize(&at).is_err_and(|err| Errno::from_io_error(&err) == Some(Errno::LOOP));
+        let unknown_link = failed.is_some() && link && !looped;
+        Unchecked {
+            at,
+            anywhere: !lexical || unknown_link,
+            err,
+        }
+    }
+
+    /// Would the sandbox see this path without a mask? Then it stops the plan.
+    fn needs_mask(&self, mounts: &[Mount]) -> bool {
+        self.anywhere
+            || visible(mounts, &self.at)
+            || mounts.iter().any(|mount| {
+                matches!(mount, Mount::Bind { .. }) && mount.dest().starts_with(&self.at)
+            })
+    }
 }
 
 /// [`pin`], with `None` for a path that is not there (`ENOENT`, `ENOTDIR`). Every
@@ -355,7 +418,7 @@ pub(super) fn plan(spec: &Spec<'_>) -> Result<Planned, SandboxError> {
     for path in spec.sockets {
         sockets.push(socket(path)?);
     }
-    let denied = denied(spec.deny)?;
+    let (denied, unchecked) = denied(spec.deny)?;
     for pinned in read_only.iter().chain(&rw) {
         let path = &pinned.real;
         if let Some(deny) = denied.iter().find(|deny| path.starts_with(&deny.real)) {
@@ -425,6 +488,11 @@ pub(super) fn plan(spec: &Spec<'_>) -> Result<Planned, SandboxError> {
             checks.push(VERIFY_HIDDEN, pinned.id, Some(&path));
         }
         pins.push(pinned.file);
+    }
+    // SECURITY: a denied path that cannot be checked stops the sandbox unless the
+    // mounts so far (with the masks) already hide it.
+    if let Some(stop) = unchecked.into_iter().find(|path| path.needs_mask(&mounts)) {
+        return Err(stop.err);
     }
     for pinned in sockets {
         mounts.push(Mount::Bind {
@@ -646,25 +714,34 @@ fn socket(path: &Path) -> Result<Pinned, SandboxError> {
     Ok(pinned)
 }
 
-/// The pinned denied paths that exist, with [`SYSTEM_SOCKETS`], ancestors first.
-/// A path that is not there (`ENOENT`, `ENOTDIR`) is skipped; a path that cannot be
-/// checked for another reason stops the sandbox ([`pin`]).
-fn denied(paths: &[PathBuf]) -> Result<Vec<Pinned>, SandboxError> {
+/// The pinned denied paths that exist, with [`SYSTEM_SOCKETS`], ancestors first,
+/// and the paths that cannot be checked. A path that is not there (`ENOENT`,
+/// `ENOTDIR`) is skipped. A path that cannot be checked for another reason
+/// ([`SandboxError::Unreachable`]) is an [`Unchecked`]: [`plan`] stops on it where a
+/// mask would be needed. Any other error stops the sandbox here.
+fn denied(paths: &[PathBuf]) -> Result<(Vec<Pinned>, Vec<Unchecked>), SandboxError> {
     let mut out: Vec<Pinned> = Vec::new();
+    let mut unchecked = Vec::new();
     for path in paths {
         absolute(path)?;
     }
     let system = SYSTEM_SOCKETS.iter().map(PathBuf::from);
     for path in paths.iter().cloned().chain(system) {
-        if let Some(pinned) = pin_if_there(&path)?
-            && pinned.real != Path::new("/")
-            && !out.iter().any(|seen| seen.real == pinned.real)
-        {
+        let pinned = match pin_if_there(&path) {
+            Ok(Some(pinned)) => pinned,
+            Ok(None) => continue,
+            Err(err @ SandboxError::Unreachable { .. }) => {
+                unchecked.push(Unchecked::of(&path, err));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if pinned.real != Path::new("/") && !out.iter().any(|seen| seen.real == pinned.real) {
             out.push(pinned);
         }
     }
     out.sort_by_key(|pinned| depth(&pinned.real));
-    Ok(out)
+    Ok((out, unchecked))
 }
 
 /// The bridges with their pinned sockets.
@@ -1268,8 +1345,9 @@ mod tests {
     }
 
     /// SECURITY: only "not there" (`ENOENT`, `ENOTDIR`) is a missing path. A denied
-    /// path that may exist and cannot be checked (a symlink loop, a name too long,
-    /// no permission) stops the plan: before, it was skipped and got no mask.
+    /// path that may exist, cannot be checked (a symlink loop, a name too long, no
+    /// permission), and would be visible stops the plan: before, it was skipped and
+    /// got no mask.
     #[test]
     fn a_denied_path_that_cannot_be_checked_stops_the_plan() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1290,12 +1368,13 @@ mod tests {
             );
             plan_with(&missing).expect("a path that is not there needs no mask");
         }
-        // A symlink loop (ELOOP) and a name longer than NAME_MAX (ENAMETOOLONG).
-        let a = dir.path().join("loop-a");
-        let b = dir.path().join("loop-b");
+        // A symlink loop (ELOOP) and a name longer than NAME_MAX (ENAMETOOLONG) in
+        // the writable project, which the sandbox sees.
+        let a = project.join("loop-a");
+        let b = project.join("loop-b");
         symlink(&b, &a).expect("symlink");
         symlink(&a, &b).expect("symlink");
-        let long = dir.path().join("x".repeat(300));
+        let long = project.join("x".repeat(300));
         for (path, what) in [(&a, "ELOOP"), (&long, "ENAMETOOLONG")] {
             let err = pin(path).err().expect(what);
             assert!(
@@ -1304,7 +1383,7 @@ mod tests {
             );
             let err = plan_with(path).expect_err(what);
             assert!(
-                matches!(err, SandboxError::Unreachable { .. }),
+                matches!(&err, SandboxError::Unreachable { path: at, .. } if at == path),
                 "{what}: {err:?}"
             );
         }
@@ -1322,6 +1401,77 @@ mod tests {
                 "EACCES: {err:?}"
             );
         }
+    }
+
+    /// A denied path that cannot be checked needs no mask where the plan hides it
+    /// anyway: in the hidden home and in a hidden root (`/tmp`), as before the pins.
+    /// The same paths with the home read-only stop the plan. A symlink in the hidden
+    /// home whose target cannot be followed stops it too: the target may be visible.
+    #[test]
+    fn a_denied_path_that_cannot_be_checked_in_a_hidden_place_needs_no_mask() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = TestDir::new("bwrap-unreachable-hidden");
+        let home = dir.mkdir("home");
+        let project = dir.mkdir("home/project");
+        let a = home.join(".loop-a");
+        let b = home.join(".loop-b");
+        symlink(&b, &a).expect("symlink");
+        symlink(&a, &b).expect("symlink");
+        let long = home.join("x".repeat(300));
+        let in_tmp = dir.path().join("loop-c");
+        symlink(&in_tmp, &in_tmp).expect("symlink");
+        let net = NetPlan::Host;
+        let plan_with = |deny: &Path, policy: Option<HomePolicy>| {
+            let lists = [vec![deny.to_owned()], vec![], vec![project.clone()], vec![]];
+            let home = policy.map(|policy| (home.as_path(), policy));
+            plan(&spec(Path::new("/bin/sh"), &net, &project, home, &lists)).map(|p| p.args)
+        };
+        for path in [&a, &long] {
+            assert!(matches!(pin(path), Err(SandboxError::Unreachable { .. })));
+            let args = strings(&plan_with(path, Some(HomePolicy::Hidden)).expect("hidden home"));
+            assert!(
+                !args.iter().any(|arg| arg == text(path)),
+                "no mask in a hidden home: {args:?}"
+            );
+            let err = plan_with(path, Some(HomePolicy::ReadOnly)).expect_err("read-only home");
+            assert!(matches!(err, SandboxError::Unreachable { .. }), "{err:?}");
+        }
+        // `/tmp` is a hidden root; the test folder is in it.
+        if canonical(dir.path()).starts_with("/tmp/") {
+            plan_with(&in_tmp, None).expect("a hidden root needs no mask");
+        }
+        // The project is visible: the same loop there stops the plan (control).
+        let c = project.join("loop-d");
+        symlink(&c, &c).expect("symlink");
+        assert!(matches!(
+            plan_with(&c, Some(HomePolicy::Hidden)),
+            Err(SandboxError::Unreachable { .. })
+        ));
+        if !rustix::process::geteuid().is_root() {
+            let locked = dir.mkdir("home/.locked");
+            let secret = dir.file("home/.locked/secret", "x");
+            let outside = dir.mkdir("outside");
+            let behind = dir.file("outside/secret", "x");
+            let link = home.join(".link");
+            symlink(&behind, &link).expect("symlink");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock");
+            fs::set_permissions(&outside, fs::Permissions::from_mode(0o000)).expect("lock");
+            let hidden = plan_with(&secret, Some(HomePolicy::Hidden));
+            let shown = plan_with(&secret, Some(HomePolicy::ReadOnly));
+            let through_link = plan_with(&link.join("x"), Some(HomePolicy::Hidden));
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock");
+            fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).expect("unlock");
+            hidden.expect("EACCES in a hidden home needs no mask");
+            assert!(matches!(shown, Err(SandboxError::Unreachable { .. })));
+            assert!(
+                matches!(through_link, Err(SandboxError::Unreachable { .. })),
+                "a symlink to a place that cannot be followed: {through_link:?}"
+            );
+        }
+    }
+
+    fn text(path: &Path) -> &str {
+        path.to_str().expect("UTF-8 test path")
     }
 
     /// SECURITY: every failure of a pin of a denied path but "not there" stops the

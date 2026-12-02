@@ -2405,6 +2405,239 @@ fn profile_denies_execution_broker_sockets_and_keeps_the_broker_socket() {
     drop(listeners);
 }
 
+/// Prints `READ <path>` when `cat` can read the file, else `DENIED <path>`.
+const READ_SCRIPT: &str = r#"for p in "$@"; do if cat "$p" >/dev/null 2>&1; then echo "READ $p"; else echo "DENIED $p"; fi; done"#;
+
+/// The folders of Rancher Desktop and Podman machine, by their resolved paths, and
+/// the sockets of Multipass and of the main process of VS Code and its forks. The
+/// layouts are the real ones: `~/.rd/docker.sock` is a symlink into the Lima folder
+/// of Rancher Desktop (`~/Library/Application Support/rancher-desktop/lima`), which
+/// also holds the other VM sockets and the VM key; Podman machine keeps its VM key
+/// in `~/.local/share/containers/podman/machine` and the connection to it in
+/// `~/.config/containers`. The sockets of the Lima folder have names that no socket
+/// name rule matches, and one more symlink with a neutral name leads there, so only
+/// the folder rule on the resolved path denies them. The controls: each one works
+/// outside the profile, and a socket or a file next to these folders stays usable.
+#[test]
+fn profile_denies_vm_engine_keys_and_editor_sockets_by_their_resolved_paths() {
+    require_sandbox();
+    let fx = fixture();
+    // A short root: the Lima socket paths are long, and AF_UNIX allows 104 bytes.
+    // Seatbelt matches the resolved path (`/private/tmp/...`).
+    let dir = tempfile::Builder::new()
+        .prefix("ap")
+        .tempdir_in("/tmp")
+        .expect("temp dir");
+    let root = dir.path().to_owned();
+    let lima = "Library/Application Support/rancher-desktop/lima";
+    let denied_sockets = [
+        format!("{lima}/0/ha.sock"),
+        format!("{lima}/0/ssh.sock"),
+        format!("{lima}/0/sock/docker.sock"),
+        "var/run/multipass_socket".to_owned(),
+        "Library/Application Support/Code/1.96-main.sock".to_owned(),
+        "Library/Application Support/Cursor/1.7.-main.sock".to_owned(),
+        ".config/Code/1.96-main.sock".to_owned(),
+    ];
+    let open_sockets = [
+        "Library/Application Support/rancher-desktop/other.sock".to_owned(),
+        "Library/Application Support/Code/plain.sock".to_owned(),
+    ];
+    let mut listeners = Vec::new();
+    for rel in denied_sockets.iter().chain(&open_sockets) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("socket folder");
+        listeners.push(std::os::unix::net::UnixListener::bind(&path).expect("synthetic socket"));
+    }
+    // Rancher Desktop's own link, and a link with a neutral name, into the Lima folder.
+    let links = [
+        (".rd/docker.sock", format!("{lima}/0/sock/docker.sock")),
+        ("x/neutral.sock", format!("{lima}/0/ha.sock")),
+    ];
+    for (link, target) in &links {
+        let link = root.join(link);
+        std::fs::create_dir_all(link.parent().expect("parent")).expect("link folder");
+        std::os::unix::fs::symlink(root.join(target), link).expect("symlink");
+    }
+    let keys = [
+        format!("{lima}/_config/user"),
+        ".local/share/containers/podman/machine/machine".to_owned(),
+        ".local/share/containers/podman/machine/applehv/podman-machine-default.json".to_owned(),
+        ".config/containers/podman-connections.json".to_owned(),
+        ".config/containers/podman/machine/applehv/podman-machine-default.json".to_owned(),
+    ];
+    let readable = [
+        "Library/Application Support/rancher-desktop/settings.json".to_owned(),
+        ".local/share/containers/storage/note.txt".to_owned(),
+        "Library/Application Support/Code/User/settings.json".to_owned(),
+    ];
+    for rel in keys.iter().chain(&readable) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("file folder");
+        std::fs::write(&path, "SYNTHETIC-VM-KEY-NOT-A-SECRET\n").expect("synthetic file");
+    }
+    let path_of = |rel: &str| root.join(rel).display().to_string();
+    let socket_paths: Vec<String> = denied_sockets
+        .iter()
+        .map(String::as_str)
+        .chain(links.iter().map(|(link, _)| *link))
+        .chain(open_sockets.iter().map(String::as_str))
+        .map(path_of)
+        .collect();
+    let file_paths: Vec<String> = keys
+        .iter()
+        .chain(&readable)
+        .map(|rel| path_of(rel))
+        .collect();
+    let run = |inside: bool, script: &str, paths: &[String]| {
+        let mut host: Vec<&str> = vec!["/bin/sh", "-c", script, "sh"];
+        host.extend(paths.iter().map(String::as_str));
+        if inside {
+            in_sandbox(&fx, &host).1
+        } else {
+            let output = Command::new(host[0])
+                .args(&host[1..])
+                .output()
+                .expect("outside");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+    };
+    let has = |out: &str, line: String| out.lines().any(|seen| seen == line);
+
+    let outside = run(false, UNIX_SCRIPT, &socket_paths);
+    for path in &socket_paths {
+        assert!(
+            has(&outside, format!("OPEN {path}")),
+            "control: {path} works outside the profile:\n{outside}"
+        );
+    }
+    let outside = run(false, READ_SCRIPT, &file_paths);
+    for path in &file_paths {
+        assert!(
+            has(&outside, format!("READ {path}")),
+            "control: {path} is readable outside the profile:\n{outside}"
+        );
+    }
+
+    let inside = run(true, UNIX_SCRIPT, &socket_paths);
+    for rel in denied_sockets
+        .iter()
+        .map(String::as_str)
+        .chain(links.iter().map(|(link, _)| *link))
+    {
+        let path = path_of(rel);
+        assert!(
+            has(&inside, format!("SHUT {path}")),
+            "the profile must deny {rel}:\n{inside}"
+        );
+    }
+    for rel in &open_sockets {
+        let path = path_of(rel);
+        assert!(
+            has(&inside, format!("OPEN {path}")),
+            "control: {rel} stays reachable:\n{inside}"
+        );
+    }
+    let inside = run(true, READ_SCRIPT, &file_paths);
+    for rel in &keys {
+        let path = path_of(rel);
+        assert!(
+            has(&inside, format!("DENIED {path}")),
+            "the profile must deny a read of {rel}:\n{inside}"
+        );
+    }
+    for rel in &readable {
+        let path = path_of(rel);
+        assert!(
+            has(&inside, format!("READ {path}")),
+            "control: {rel} stays readable:\n{inside}"
+        );
+    }
+
+    // No listing and no new name for these folders.
+    let q = |rel: &str| format!("'{}'", path_of(rel));
+    for (label, script) in [
+        ("a listing of the Lima folder", format!("ls {}", q(lima))),
+        (
+            "a rename of the Lima folder",
+            format!("mv {} {}", q(lima), q("lima-moved")),
+        ),
+        (
+            "a rename of the Podman machine folder",
+            format!(
+                "mv {} {}",
+                q(".local/share/containers/podman/machine"),
+                q("machine-moved")
+            ),
+        ),
+        (
+            "a rename of an editor main socket",
+            format!(
+                "mv {} {}",
+                q("Library/Application Support/Code/1.96-main.sock"),
+                q("x/moved.sock")
+            ),
+        ),
+    ] {
+        let (ok, _, err) = in_sandbox(&fx, &["/bin/sh", "-c", &script]);
+        assert!(
+            !ok && err.contains(DENIED),
+            "the profile must deny {label}: {err}"
+        );
+    }
+    drop(listeners);
+}
+
+/// Makes a pty, takes it as the controlling terminal of a new session, sets raw
+/// mode, reads the window size, and prints whether `TIOCSTI` on it is accepted.
+const TIOCSTI_SCRIPT: &str = r#"
+import fcntl, os, sys, termios, tty
+master, slave = os.openpty()
+pid = os.fork()
+if pid == 0:
+    os.close(master)
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    tty.setraw(slave)
+    fcntl.ioctl(slave, termios.TIOCGWINSZ, b"\0" * 8)
+    try:
+        fcntl.ioctl(slave, termios.TIOCSTI, b"x")
+        print("TIOCSTI accepted", flush=True)
+    except OSError as err:
+        print(f"TIOCSTI refused errno {err.errno}", flush=True)
+    os._exit(0)
+os.close(slave)
+_, status = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(status))
+"#;
+
+/// A process in the profile cannot push input into its controlling terminal
+/// (`TIOCSTI`): the owner's shell would read it outside the sandbox. A pty that the
+/// probe makes stands in for the terminal of the host. The control: outside the
+/// profile the same call is accepted. Inside, raw mode and the window size still
+/// work.
+#[test]
+fn profile_denies_terminal_input_injection() {
+    require_sandbox();
+    const PYTHON: &str = "/usr/bin/python3";
+    let outside = Command::new(PYTHON)
+        .args(["-c", TIOCSTI_SCRIPT])
+        .output()
+        .expect("python3 outside the profile");
+    let outside_text = String::from_utf8_lossy(&outside.stdout);
+    assert!(
+        outside.status.success() && outside_text.trim() == "TIOCSTI accepted",
+        "control: outside the profile TIOCSTI works on the controlling terminal: {outside:?}"
+    );
+    let fx = fixture();
+    let (ok, inside, err) = in_sandbox(&fx, &[PYTHON, "-c", TIOCSTI_SCRIPT]);
+    assert!(
+        ok,
+        "raw mode and the window size work in the profile: {err}"
+    );
+    assert_eq!(inside.trim(), "TIOCSTI refused errno 1", "{err}");
+}
+
 /// The launcher removes the variables of local execution brokers and the SSH agent;
 /// `--allow-ssh-agent` keeps only the agent. Synthetic values.
 #[test]

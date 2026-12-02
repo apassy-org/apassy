@@ -798,7 +798,9 @@ impl HostPaths {
     /// the runtime folder (`$XDG_RUNTIME_DIR` and always `/run/user/<real uid>`:
     /// the variable can point elsewhere), each vault of the vault list outside the data folder with
     /// its companion files, each synced vault file, the SSH and GPG keys, the
-    /// cloud and container credentials, the keyrings, and the browser profiles. A vault list that cannot be read is an
+    /// cloud and container credentials, the VM keys of known local VM engines, the
+    /// user data of VS Code and its forks (with its IPC socket), the keyrings, and
+    /// the browser profiles. A vault list that cannot be read is an
     /// error: a vault file that the list names could then stay visible.
     pub fn denied(&self) -> Result<Vec<PathBuf>, SandboxError> {
         let mut paths = vec![self.data_dir.clone(), self.config_dir()];
@@ -822,8 +824,9 @@ impl HostPaths {
 }
 
 /// Keys, cloud and container credentials, keyrings, and browser and mail profiles
-/// under the home folder.
-const HOME_DENIED: [&str; 28] = [
+/// under the home folder, and the folders of local virtual machine engines (Lima,
+/// Colima, Rancher Desktop) with the SSH keys of their VMs, which mount the home.
+const HOME_DENIED: [&str; 31] = [
     ".ssh",
     ".gnupg",
     ".aws",
@@ -831,6 +834,9 @@ const HOME_DENIED: [&str; 28] = [
     ".config/gcloud",
     ".config/gh",
     ".docker",
+    ".lima",
+    ".colima",
+    ".rd",
     ".kube",
     ".netrc",
     ".password-store",
@@ -854,13 +860,27 @@ const HOME_DENIED: [&str; 28] = [
     ".var/app/org.mozilla.Thunderbird",
 ];
 
-/// Keyrings under `$XDG_DATA_HOME`.
-const DATA_HOME_DENIED: [&str; 2] = ["keyrings", "kwalletd"];
+/// Keyrings under `$XDG_DATA_HOME`, and the VM folders of Rancher Desktop and
+/// Podman machine (the SSH keys of the VM).
+const DATA_HOME_DENIED: [&str; 4] = [
+    "keyrings",
+    "kwalletd",
+    "rancher-desktop/lima",
+    "containers/podman/machine",
+];
 
-/// Credentials and browser profiles under `$XDG_CONFIG_HOME`.
-const CONFIG_HOME_DENIED: [&str; 14] = [
+/// Credentials and browser profiles under `$XDG_CONFIG_HOME`; the Podman
+/// configuration (registry logins, VM connections); and the user data of VS Code
+/// and its forks, which holds the IPC socket of the editor (`<version>-main.sock`)
+/// when `$XDG_RUNTIME_DIR` is not set.
+const CONFIG_HOME_DENIED: [&str; 19] = [
     "gh",
     "gcloud",
+    "containers",
+    "Code",
+    "Code - Insiders",
+    "VSCodium",
+    "Cursor",
     "google-chrome",
     "google-chrome-beta",
     "google-chrome-unstable",
@@ -1149,6 +1169,14 @@ mod tests {
             "/home/dev/.docker",
             "/home/dev/.kube",
             "/home/dev/.netrc",
+            "/home/dev/.lima",
+            "/home/dev/.colima",
+            "/home/dev/.rd",
+            "/home/dev/.local/share/rancher-desktop/lima",
+            "/home/dev/.local/share/containers/podman/machine",
+            "/home/dev/.config/containers",
+            "/home/dev/.config/Code",
+            "/home/dev/.config/Cursor",
         ] {
             assert!(denied.contains(&PathBuf::from(wanted)), "{wanted}");
         }

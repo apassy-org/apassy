@@ -1,7 +1,9 @@
 //! Can bubblewrap make a sandbox on this computer?
 //!
-//! [`probe`] finds a root-owned `bwrap`, reads its version, and starts one empty
-//! sandbox with the same namespace options as a real one. It caches a definite
+//! [`probe`] finds a root-owned `bwrap`, reads its version, starts one empty
+//! sandbox with the same namespace options as a real one, and starts one more with
+//! the system call filter of a real run ([`super::seccomp`]): a kernel without
+//! seccomp filters makes every real run stop at its start. It caches a definite
 //! answer for the life of the process; a transient failure (a timeout, or a
 //! namespace limit that is full for a moment: `EAGAIN`, `ENOSPC`) is tried again
 //! on the next run. [`Availability::report`] is the network rule of a run:
@@ -15,7 +17,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -51,6 +53,7 @@ pub const RULE_NONE: &str = "none";
 const MISSING_FIX: &str = "Install bubblewrap 0.8 or later as root (Debian and Ubuntu: `sudo apt-get install bubblewrap`; Fedora: `sudo dnf install bubblewrap`; Arch: `sudo pacman -S bubblewrap`). Apassy uses only a bwrap that root owns in /usr/bin, /bin, /usr/local/bin, or /run/current-system/sw/bin.";
 const TOO_OLD_FIX: &str =
     "Update bubblewrap to 0.8 or later. Apassy needs its --disable-userns option.";
+const SECCOMP_FIX: &str = "Use a Linux kernel with seccomp filters (CONFIG_SECCOMP_FILTER, on x86_64, aarch64, or riscv64). In a container, let the container runtime allow the seccomp system call. Apassy's sandbox needs a system call filter; see docs/operations/isolation-linux.md.";
 const USERNS_FIX: &str = "Let bubblewrap make user namespaces. On Ubuntu 23.10 and later, add an AppArmor profile for /usr/bin/bwrap with the `userns,` rule, or set `kernel.apparmor_restrict_unprivileged_userns=0`. In a container, allow user namespaces in the container runtime. See docs/operations/isolation-linux.md.";
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -126,6 +129,14 @@ pub enum Availability {
         version: Version,
         detail: String,
     },
+    /// The namespaces work, but the system call filter of a real run does not: the
+    /// kernel has no seccomp filters, a container forbids them, or there is no filter
+    /// for this architecture. `detail` says which.
+    SeccompMissing {
+        program: PathBuf,
+        version: Version,
+        detail: String,
+    },
 }
 
 impl Availability {
@@ -162,6 +173,9 @@ impl Availability {
             Availability::UsernsBlocked { detail, .. } => {
                 RuleReport::none("userns_blocked", detail, USERNS_FIX)
             }
+            Availability::SeccompMissing { detail, .. } => {
+                RuleReport::none("seccomp_missing", detail, SECCOMP_FIX)
+            }
         }
     }
 }
@@ -172,7 +186,7 @@ impl Availability {
 pub struct RuleReport {
     /// [`RULE_NETNS`] or [`RULE_NONE`].
     pub rule: &'static str,
-    /// `bwrap_missing`, `bwrap_too_old`, or `userns_blocked`.
+    /// `bwrap_missing`, `bwrap_too_old`, `userns_blocked`, or `seccomp_missing`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -303,7 +317,7 @@ fn probe_once(program: &Path) -> Probed {
     };
     let mut version_cmd = Command::new(program);
     version_cmd.arg("--version");
-    let version = match run_bounded(&mut version_cmd, VERSION_TIMEOUT) {
+    let version = match run_bounded(&mut version_cmd, Stdio::null(), VERSION_TIMEOUT) {
         Ok(out) if out.success => match Version::parse(&out.stdout) {
             Some(version) => version,
             None => {
@@ -345,31 +359,94 @@ fn probe_once(program: &Path) -> Probed {
         .args(bwrap::namespace_args(true))
         .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
         .arg("true");
-    match run_bounded(&mut sandbox, PROBE_TIMEOUT) {
-        Ok(out) if out.success => definite(Availability::Ready {
-            program: program.to_owned(),
-            version,
-        }),
+    let blocked = |detail: String| Availability::UsernsBlocked {
+        program: program.to_owned(),
+        version,
+        detail,
+    };
+    match run_bounded(&mut sandbox, Stdio::null(), PROBE_TIMEOUT) {
+        Ok(out) if out.success => {}
+        Ok(out) => {
+            let detail = out.first_error();
+            return Probed {
+                transient: transient_text(&detail),
+                found: blocked(detail),
+            };
+        }
+        Err(err) => {
+            return Probed {
+                transient: transient_error(&err),
+                found: blocked(err.to_string()),
+            };
+        }
+    }
+    probe_seccomp(program, version)
+}
+
+/// The same empty sandbox with the system call filter of a real run. The init
+/// program of a run installs it itself; here bubblewrap installs it in the child
+/// (`--seccomp 0`, the filter on standard input), so the probe needs no init
+/// program. A kernel or a container that refuses the filter fails here, as each
+/// real run would.
+fn probe_seccomp(program: &Path, version: Version) -> Probed {
+    let missing = |detail: String| Availability::SeccompMissing {
+        program: program.to_owned(),
+        version,
+        detail,
+    };
+    let filter = match super::seccomp::program().and_then(|filter| filter_bytes(&filter)) {
+        Ok(filter) => filter,
+        Err(detail) => {
+            return Probed {
+                found: missing(detail),
+                transient: false,
+            };
+        }
+    };
+    let mut sandbox = Command::new(program);
+    sandbox
+        .args(bwrap::namespace_args(true))
+        .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
+        .args(["--seccomp", "0"])
+        .arg("true");
+    match run_bounded(&mut sandbox, Stdio::from(filter), PROBE_TIMEOUT) {
+        Ok(out) if out.success => Probed {
+            found: Availability::Ready {
+                program: program.to_owned(),
+                version,
+            },
+            transient: false,
+        },
         Ok(out) => {
             let detail = out.first_error();
             Probed {
                 transient: transient_text(&detail),
-                found: Availability::UsernsBlocked {
-                    program: program.to_owned(),
-                    version,
-                    detail,
-                },
+                found: missing(detail),
             }
         }
         Err(err) => Probed {
             transient: transient_error(&err),
-            found: Availability::UsernsBlocked {
-                program: program.to_owned(),
-                version,
-                detail: err.to_string(),
-            },
+            found: missing(err.to_string()),
         },
     }
+}
+
+/// A pipe that holds `filter` as `struct sock_filter` records in native byte
+/// order, the format of `bwrap --seccomp`, and then ends.
+fn filter_bytes(filter: &seccompiler::BpfProgram) -> Result<io::PipeReader, String> {
+    let mut bytes = Vec::with_capacity(filter.len() * 8);
+    for instruction in filter {
+        bytes.extend_from_slice(&instruction.code.to_ne_bytes());
+        bytes.push(instruction.jt);
+        bytes.push(instruction.jf);
+        bytes.extend_from_slice(&instruction.k.to_ne_bytes());
+    }
+    let fail = |err: io::Error| format!("cannot pass the system call filter to bubblewrap: {err}");
+    let (reader, mut writer) = io::pipe().map_err(fail)?;
+    // A filter is a few hundred bytes: far below the pipe buffer.
+    writer.write_all(&bytes).map_err(fail)?;
+    drop(writer);
+    Ok(reader)
 }
 
 struct Bounded {
@@ -395,13 +472,13 @@ impl Bounded {
     }
 }
 
-/// Run a short command with an empty environment and a deadline.
-fn run_bounded(command: &mut Command, limit: Duration) -> io::Result<Bounded> {
+/// Run a short command with an empty environment, `stdin`, and a deadline.
+fn run_bounded(command: &mut Command, stdin: Stdio, limit: Duration) -> io::Result<Bounded> {
     command
         .env_clear()
         .env("PATH", PROBE_PATH)
         .env("LANG", "C")
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = spawn_retrying(command)?;
@@ -538,6 +615,79 @@ mod tests {
                 "fix": USERNS_FIX,
             })
         );
+    }
+
+    /// A fake bwrap with this shell `body` after the `--version` answer.
+    fn scripted_bwrap(dir: &TestDir, body: &str) -> PathBuf {
+        let path = dir.path().join("bwrap");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'bubblewrap 0.9.0'; exit 0; fi\n{body}\n"
+        );
+        fs::write(&path, script).expect("write the fake bwrap");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    /// B8: a kernel without seccomp filters. The empty sandbox starts, the one with
+    /// the filter of a real run does not, so every real run would stop at its start
+    /// (exit 125). The probe is not ready and says why.
+    #[test]
+    fn probe_reports_a_kernel_without_seccomp_filters() {
+        let dir = TestDir::new("probe-seccomp");
+        let fake = scripted_bwrap(
+            &dir,
+            "for arg in \"$@\"; do if [ \"$arg\" = --seccomp ]; then echo 'bwrap: prctl(PR_SET_SECCOMP): Invalid argument' >&2; exit 1; fi; done\nexit 0",
+        );
+        let found = probe_with(&fake);
+        match &found {
+            Availability::SeccompMissing {
+                version, detail, ..
+            } => {
+                assert_eq!(*version, V0_9_0);
+                assert_eq!(detail, "bwrap: prctl(PR_SET_SECCOMP): Invalid argument");
+            }
+            other => panic!("expected SeccompMissing, got {other:?}"),
+        }
+        assert!(!found.is_ready());
+        assert_eq!(found.program(), None);
+        let json = serde_json::to_value(found.report()).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "rule": "none",
+                "reason": "seccomp_missing",
+                "detail": "bwrap: prctl(PR_SET_SECCOMP): Invalid argument",
+                "fix": SECCOMP_FIX,
+            })
+        );
+    }
+
+    /// The seccomp probe gives bubblewrap the filter of a real run on standard
+    /// input after `--seccomp 0`, as whole 8-byte records, and is ready only when
+    /// that sandbox runs.
+    #[test]
+    fn the_seccomp_probe_passes_the_filter_of_a_real_run() {
+        let filter = crate::isolation::linux::seccomp::program().expect("a filter here");
+        let bytes = filter.len() * 8;
+        let dir = TestDir::new("probe-seccomp-bytes");
+        let fake = scripted_bwrap(
+            &dir,
+            &format!(
+                "prev=; seen=; for arg in \"$@\"; do if [ \"$prev\" = --seccomp ] && [ \"$arg\" = 0 ]; then seen=1; fi; prev=$arg; done\n\
+                 if [ -n \"$seen\" ]; then n=$(wc -c | tr -d ' '); if [ \"$n\" != {bytes} ]; then echo \"bwrap: $n bytes\" >&2; exit 1; fi; echo seccomp >> \"$0.calls\"; fi\n\
+                 echo sandbox >> \"$0.calls\"\nexit 0"
+            ),
+        );
+        let found = probe_with(&fake);
+        assert_eq!(
+            found,
+            Availability::Ready {
+                program: fake.clone(),
+                version: V0_9_0,
+            }
+        );
+        let calls = fs::read_to_string(dir.path().join("bwrap.calls")).expect("calls");
+        assert_eq!(calls, "sandbox\nseccomp\nsandbox\n", "{calls}");
     }
 
     #[test]

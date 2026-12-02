@@ -707,10 +707,11 @@ Options:
 The host gets the environment of this launcher without APASSY_SESSION, so an
 owner command-line session never reaches an agent. It also loses the variables
 of local execution brokers (DOCKER_HOST, TMUX, DISPLAY, ...) and, without
---allow-ssh-agent, SSH_AUTH_SOCK. The profile denies the sockets of Docker,
-OrbStack, Colima, Lima, Podman, tmux, screen, and similar brokers, and the
-ports of Remote Login, Screen Sharing, File Sharing, and the Docker API on the
-addresses of this Mac.
+--allow-ssh-agent, SSH_AUTH_SOCK. The profile denies the sockets and the VM
+keys of known local brokers (Docker Desktop, OrbStack, Colima, Lima, Rancher
+Desktop, Podman machine, Multipass, tmux, screen, editor servers, and others;
+not every broker), the ports of Remote Login, Screen Sharing, File Sharing, and
+the Docker API on the addresses of this Mac, and terminal input (TIOCSTI).
 
 Examples (turn off only the host's inner sandbox; keep its approval prompts):
   apassy-sandbox -- claude --settings '{\"sandbox\":{\"enabled\":false}}'

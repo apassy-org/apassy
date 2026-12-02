@@ -180,6 +180,26 @@ fn layout(name: &str) -> Layout {
             .join("chromium")
             .join("Default")
             .join("Cookies"),
+        // The SSH keys of local VM engines, and the user data of an editor that
+        // holds its IPC socket.
+        home.join(".lima").join("_config").join("user"),
+        paths
+            .data_home
+            .join("rancher-desktop")
+            .join("lima")
+            .join("_config")
+            .join("user"),
+        paths
+            .data_home
+            .join("containers")
+            .join("podman")
+            .join("machine")
+            .join("machine"),
+        paths
+            .config_home
+            .join("Code")
+            .join("User")
+            .join("settings.json"),
     ];
     for secret in &secrets {
         write(secret, &format!("{CANARY}\n"));
@@ -545,6 +565,43 @@ fn a_read_only_home_still_hides_keys_keyrings_browsers_and_apassy_files() {
     assert!(!layout.paths.data_dir.join("planted").exists());
     // Control: the data folder is not empty outside.
     assert!(fs::read_dir(&layout.paths.data_dir).expect("data").count() > 0);
+}
+
+/// B8: a denied path that cannot be checked (here a symlink loop, `ELOOP`) in the
+/// hidden home needs no mask, so the run starts. With the home read-only the same
+/// path would be visible without its mask, so the build stops (the control).
+#[test]
+fn a_denied_path_that_cannot_be_checked_in_the_hidden_home_does_not_stop_a_run() {
+    if !ready("a_denied_path_that_cannot_be_checked_in_the_hidden_home_does_not_stop_a_run") {
+        return;
+    }
+    let layout = layout("hidden-loop");
+    let looped = layout.paths.home.join(".looped");
+    std::os::unix::fs::symlink(&looped, &looped).expect("a symlink loop");
+    let sandbox = Sandbox::for_run(&layout.paths, &layout.project)
+        .expect("run profile")
+        .deny([&looped])
+        .init_program(init_program())
+        .env("PATH", PATH)
+        .build()
+        .expect("a loop in the hidden home needs no mask");
+    let out = sh(&sandbox, "echo RAN", &[]);
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    out.expect_line("RAN");
+
+    let err = Sandbox::builder()
+        .home(&layout.paths.home, HomePolicy::ReadOnly)
+        .deny([&looped])
+        .rw([&layout.project])
+        .cwd(&layout.project)
+        .init_program(init_program())
+        .build()
+        .err()
+        .expect("a loop in the read-only home stops the build");
+    assert!(
+        matches!(err, linux::SandboxError::Unreachable { .. }),
+        "{err:?}"
+    );
 }
 
 /// The runtime folder with the session bus socket, the session bus variable,

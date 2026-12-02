@@ -27,11 +27,11 @@
 ;;
 ;; The profile also denies each route that starts a program OUTSIDE the
 ;; sandbox as the same user, because that program is not confined and can read
-;; the vault: LaunchServices (`open`/`lsopen`), Apple Events, the Shortcuts and
-;; Automator services, a write to an autostart location (LaunchAgents,
-;; LaunchDaemons, login items, application scripts, and shell startup files),
-;; a write to a NativeMessagingHosts folder of a browser, and a change of the
-;; settings of a browser profile.
+;; the vault: LaunchServices (`open`/`lsopen`), Apple Events, terminal input
+;; (`TIOCSTI`), the Shortcuts and Automator services, a write to an autostart
+;; location (LaunchAgents, LaunchDaemons, login items, application scripts, and
+;; shell startup files), a write to a NativeMessagingHosts folder of a browser,
+;; and a change of the settings of a browser profile.
 ;; The measurements are in docs/operations/isolation.md.
 ;;
 ;; Parameters (pass with `sandbox-exec -D KEY=VALUE`). Use absolute, resolved
@@ -250,10 +250,19 @@
 (for-each apassy-deny-local-port '("22" "2375" "2376" "5900" "3283" "445" "548"))
 
 ;; The folders of the container engines: Docker Desktop, OrbStack, Colima,
-;; Lima, and Rancher Desktop. Each holds the engine sockets and the SSH keys of
-;; its virtual machine, which mounts the home folder of the owner. The profile
-;; denies a connection to a socket there, and a read and a write under the
-;; folder, so the folder cannot be renamed either.
+;; Lima, Rancher Desktop, and Podman machine. Each holds the engine sockets or
+;; the SSH keys of its virtual machine, which mounts the home folder of the
+;; owner. A CLI that reaches its VM over SSH to a local port needs only the
+;; key, so the key folder is the boundary, not the socket. The profile denies a
+;; connection to a socket there, and a read and a write under the folder, so
+;; the folder cannot be renamed either. Seatbelt matches the resolved path, so
+;; each pattern names the real folder, not a symlink to it:
+;; - Rancher Desktop: `~/.rd/docker.sock` is a symlink into its Lima folder
+;;   `~/Library/Application Support/rancher-desktop/lima`, which also holds the
+;;   VM keys (`_config/user`); `~/.rd` holds its CLI links.
+;; - Podman machine: the VM keys and disk images under
+;;   `~/.local/share/containers/podman/machine`, and the connections (key path
+;;   and port) and registry logins in `~/.config/containers`.
 (define apassy-engine-folders
   (list
     #"/Library/Containers/com\.docker\.docker(/|$)"
@@ -261,7 +270,10 @@
     #"/\.orbstack(/|$)"
     #"/\.colima(/|$)"
     #"/\.lima(/|$)"
-    #"/\.rd(/|$)"))
+    #"/\.rd(/|$)"
+    #"/Library/Application Support/rancher-desktop/lima(/|$)"
+    #"/\.local/share/containers/podman/machine(/|$)"
+    #"/\.config/containers(/|$)"))
 (for-each
   (lambda (pattern)
     (deny network-outbound (remote unix-socket (path-regex pattern)))
@@ -276,9 +288,13 @@
 ;; and `mv` of a matched socket fail, and a hard link made outside the
 ;; profile is denied too.
 ;; - Docker, Podman, containerd, and BuildKit sockets in other places;
+;; - Multipass (`/var/run/multipass_socket`): its VMs mount host folders;
 ;; - terminal multiplexers and editors that run a command for a client: tmux,
 ;;   GNU screen, Zellij, WezTerm, iTerm2 (its folder also holds its AutoLaunch
-;;   scripts), Emacs, Neovim, and VS Code and its forks (the `code` CLI);
+;;   scripts), Emacs, Neovim, and VS Code and its forks (the `code` CLI socket
+;;   `vscode-ipc-*.sock`, and the main socket of the editor,
+;;   `<user data>/<version>-main.sock`, for example
+;;   `~/Library/Application Support/Code/1.96-main.sock`);
 ;; - X11 (XQuartz): a client can type into any window.
 (define apassy-broker-sockets
   (list
@@ -296,6 +312,8 @@
     #"/(T|tmp)/emacs[0-9]+(/|$)"
     #"/(T|tmp)/nvim\.[^/]+(/|$)"
     #"/vscode-ipc-[^/]*\.sock$"
+    #"/[0-9][0-9.]*-main\.sock$"
+    #"/multipass_socket$"
     #"/org\.(macosforge\.)?xquartz:[0-9]+$"))
 (for-each
   (lambda (pattern)
@@ -360,6 +378,16 @@
 ;; other application runs outside the sandbox. A measurement showed that a send
 ;; reaches a running application. Deny the send.
 (deny appleevent-send)
+
+;; Terminal input. The `TIOCSTI` ioctl puts a byte into the input queue of a
+;; terminal, as if the owner typed it. macOS 27 still allows it on the caller's
+;; controlling terminal, and the owner's shell, which reads that queue after the
+;; host exits, runs outside the sandbox. Deny that one ioctl. Measured on
+;; 2026-12-02 (macOS 27.2, on a pty that the test made): allowed without this
+;; rule, "Operation not permitted" with it; raw mode, the window size, and the
+;; foreground process group still work, so interactive hosts keep their
+;; terminal. The number is `_IOW('t', 114, char)`.
+(deny file-ioctl (ioctl-command #x80017472))
 
 ;; Shortcuts and Automator run a "Run Shell Script" action in a helper outside
 ;; the sandbox. Deny a lookup of their services. Normal development does not

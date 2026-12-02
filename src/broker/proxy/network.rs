@@ -66,7 +66,8 @@ impl NetworkRule {
 /// `fix` of the run answer. It holds no value and no placeholder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoRule {
-    /// `bwrap_missing`, `bwrap_too_old`, `userns_blocked`, or `sandbox_program_missing`.
+    /// `bwrap_missing`, `bwrap_too_old`, `userns_blocked`, `seccomp_missing`, or
+    /// `sandbox_program_missing`.
     pub reason: &'static str,
     pub detail: String,
     pub fix: &'static str,
