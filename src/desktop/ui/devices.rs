@@ -1504,13 +1504,15 @@ impl DeviceEntry {
 }
 
 /// The watches that the revoke sheet of the row `index` offers: for an iPhone, the
-/// watches of its route in the same state, each chosen; the owner can untick one. A live
-/// iPhone offers its live watches, which go with it unless the owner unticks them. The
-/// vault does not record which iPhone a watch belongs to, so the sheet lists each watch
-/// of the route by name, and a watch of another iPhone of the route goes too unless the
-/// owner unticks it. The row of a removed iPhone whose relay revocation waits (Try Again)
-/// offers only watches that wait too (they are removed already; only their relay
-/// revocation goes again), never a live watch, which that retry must not revoke.
+/// watches of its route in the same state, by name. The vault, the relay, and the link
+/// of a watch do not record which iPhone the watch belongs to. When the iPhone is the
+/// only iPhone of its route in that state, its watches are chosen: they go with it
+/// unless the owner unticks one. When the route has another iPhone in that state, no
+/// watch is chosen: a watch can belong to the other iPhone, so it goes only when the
+/// owner ticks it. A live iPhone offers live watches. The row of a removed iPhone whose
+/// relay revocation waits (Try Again) offers only watches that wait too (they are
+/// removed already; only their relay revocation goes again), never a live watch, which
+/// that retry must not revoke.
 pub(crate) fn watch_choices(devices: &[DeviceEntry], index: usize) -> Vec<WatchChoice> {
     let Some(device) = devices.get(index) else {
         return Vec::new();
@@ -1518,18 +1520,22 @@ pub(crate) fn watch_choices(devices: &[DeviceEntry], index: usize) -> Vec<WatchC
     if device.kind != Kind::Iphone {
         return Vec::new();
     }
+    let same = |other: &DeviceEntry, kind: Kind| {
+        other.kind == kind && other.route == device.route && other.revoking() == device.revoking()
+    };
+    let only_iphone = devices
+        .iter()
+        .filter(|other| same(other, Kind::Iphone))
+        .count()
+        == 1;
     devices
         .iter()
         .enumerate()
-        .filter(|(_, other)| {
-            other.kind == Kind::Watch
-                && other.route == device.route
-                && other.revoking() == device.revoking()
-        })
+        .filter(|(_, other)| same(other, Kind::Watch))
         .map(|(index, other)| WatchChoice {
             index,
             name: other.name.clone(),
-            revoke: true,
+            revoke: only_iphone,
         })
         .collect()
 }
@@ -3566,6 +3572,62 @@ mod revoke_choice_tests {
             chosen_watches(&devices, &devices[0], &watches, Some(&binding))
                 .map(|rows| names(&rows)),
             Ok(vec!["watch-a".to_owned()])
+        );
+    }
+
+    /// Two iPhones in one route, each with a watch: revoking one iPhone chooses no watch,
+    /// so the other iPhone's watch never goes by default. A watch that the owner ticks
+    /// goes.
+    #[test]
+    fn two_iphones_of_a_route_choose_no_watch_by_default() {
+        let devices = vec![
+            entry("First iPhone", Kind::Iphone, false, 9),
+            watch("First Watch", "watch-a", false, 20),
+            entry("Second iPhone", Kind::Iphone, false, 10),
+            watch("Second Watch", "watch-b", false, 21),
+        ];
+        for phone in [0, 2] {
+            let mut watches = watch_choices(&devices, phone);
+            assert_eq!(watches.len(), 2, "the sheet lists each watch of the route");
+            assert!(
+                watches.iter().all(|watch| !watch.revoke),
+                "no watch is chosen: {watches:?}"
+            );
+            let binding = bind_watches(&devices, &devices[phone], &watches);
+            assert_eq!(
+                chosen_watches(&devices, &devices[phone], &watches, Some(&binding)),
+                Ok(Vec::new()),
+                "revoking one iPhone revokes no watch by default"
+            );
+            watches[0].revoke = true;
+            assert_eq!(
+                chosen_watches(&devices, &devices[phone], &watches, Some(&binding))
+                    .map(|rows| names(&rows)),
+                Ok(vec!["watch-a".to_owned()]),
+                "a watch that the owner ticks goes"
+            );
+        }
+    }
+
+    /// One iPhone with one watch in its route: the watch is chosen, as before. An iPhone
+    /// of another route does not count.
+    #[test]
+    fn the_only_iphone_of_a_route_chooses_its_watch() {
+        let mut other = entry("Node iPhone", Kind::Iphone, false, 12);
+        other.route = Some(Route::Mac);
+        let devices = vec![
+            entry("iPhone", Kind::Iphone, false, 9),
+            watch("Apple Watch", "watch-a", false, 20),
+            other,
+        ];
+        let watches = watch_choices(&devices, 0);
+        assert_eq!(
+            watches,
+            [WatchChoice {
+                index: 1,
+                name: "Apple Watch".to_owned(),
+                revoke: true,
+            }]
         );
     }
 
