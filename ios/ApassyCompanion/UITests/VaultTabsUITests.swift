@@ -71,6 +71,7 @@ final class VaultTabsUITests: XCTestCase {
         enter(username, into: app.textFields["Username"], in: app)
         enter("Synthetic-only-password-47!", into: app.secureTextFields["Password"], in: app)
         app.buttons["Save"].tap()
+        assertNoSystemSavePasswordPrompt(app)
 
         XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts[username].waitForExistence(timeout: 5))
@@ -83,7 +84,8 @@ final class VaultTabsUITests: XCTestCase {
             folder.waitForExistence(timeout: 5), "The saved credential must retain its inherited Billing destination")
 
         let searchTab = app.tabBars.buttons["Search"]
-        dismissSystemSavePasswordPrompt(app, covering: searchTab)
+        // A scroll may have minimized the tab bar; a swipe down brings the full bar back.
+        if !searchTab.isHittable { app.swipeDown() }
         searchTab.tap()
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
@@ -97,37 +99,29 @@ final class VaultTabsUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts[username].waitForExistence(timeout: 5))
     }
 
-    /// A saved login closes a form with a user name and a password, and iOS then offers to keep it
-    /// in Apple Passwords: "Save Password?", a system prompt outside the app's accessibility tree,
-    /// a few seconds after Save (Xcode Cloud, iPhone 17 Simulator). It covers the tab bar, so a tap
-    /// on a tab hits nothing. Answer Not Now when it shows; a Simulator without it waits the window.
-    private func dismissSystemSavePasswordPrompt(_ app: XCUIApplication, covering element: XCUIElement) {
+    /// Saving a login in Apassy is no sign-in: iOS must not offer to keep it in Apple Passwords.
+    /// Before the fix, its "Save Password?" prompt (Save Password, Not Now) showed about 4 s after
+    /// Save (Xcode Cloud build 1, iPhone 17 Simulator) and covered the tab bar. The prompt is a
+    /// system view: build 2 found its Not Now in the app's tree, so look in the app and SpringBoard.
+    private func assertNoSystemSavePasswordPrompt(_ app: XCUIApplication, for seconds: TimeInterval = 8) {
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let candidates = [springboard.buttons["Not Now"], app.buttons["Not Now"]]
-        let deadline = Date().addingTimeInterval(12)
-        while Date() < deadline {
-            if let notNow = candidates.first(where: { $0.exists }) {
-                notNow.tap()
-                _ = notNow.waitForNonExistence(timeout: 5)
-                break
+        let prompt = NSPredicate(
+            format: "label BEGINSWITH[c] %@ OR label ==[c] %@", "Save Password", "Not Now")
+        let marks = [app, springboard].flatMap { root in
+            [root.buttons.matching(prompt).firstMatch, root.staticTexts.matching(prompt).firstMatch]
+        }
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            if let shown = marks.first(where: { $0.exists }) {
+                let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+                shot.name = "system-save-password-prompt"
+                shot.lifetime = .keepAlways
+                add(shot)
+                XCTFail("iOS offered to save the login in Apple Passwords: “\(shown.label)”")
+                return
             }
-            _ = candidates[0].waitForExistence(timeout: 1)
-        }
-        if !element.isHittable {
-            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-            shot.name = "covered-after-save"
-            shot.lifetime = .keepAlways
-            add(shot)
-            let tree = XCTAttachment(string: springboard.debugDescription)
-            tree.name = "springboard-after-save"
-            tree.lifetime = .keepAlways
-            add(tree)
-            // Last resort for a prompt in another process: it belongs to this app's scene.
-            XCUIDevice.shared.press(.home)
-            app.activate()
-        }
-        // A scroll may have minimized the tab bar; a swipe down brings the full bar back.
-        if !element.isHittable { app.swipeDown() }
+            _ = marks[0].waitForExistence(timeout: 0.5)
+        } while Date() < deadline
     }
 
     private func enter(_ text: String, into field: XCUIElement, in app: XCUIApplication) {

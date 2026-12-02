@@ -393,6 +393,11 @@ struct SecretInput: View {
                     SecureField(placeholder, text: $text)
                 }
             }
+            // A secret stored in the vault, not a password of this app. Untagged, iOS guesses: a
+            // secure field is a password, a form with a user name is a sign-in, and once Save
+            // closes the editor it offers to keep both in Apple Passwords. Of the content types
+            // for secrets, only a one-time code is not a credential that iOS saves.
+            .textContentType(.oneTimeCode)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             if !multiline {
