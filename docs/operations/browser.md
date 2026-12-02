@@ -31,8 +31,7 @@ historical device acceptance remains historical.
 
 In a browser started with remote debugging, every fill, save, create and update
 asks for Touch ID or the passphrase; "How often to ask" does not cover them. Apassy
-and the extension say: "This browser allows remote control, so Apassy asks each
-time." A separate browser profile (its own user data folder) started without remote
+and the extension say: "Asks each time: this browser allows remote control". A separate browser profile (its own user data folder) started without remote
 debugging keeps the window. On Linux, Apassy refuses a browser with remote debugging
 or a switch that weakens site isolation: that browser handles logins itself.
 
@@ -77,7 +76,7 @@ With broad HTTPS and localhost access, **Suggest logins on all sites** is on by 
 
 Focus a username or password field, including on a username-first page, to see account titles and usernames. An already-focused field is queried on injection and reload. Labels, aria-label and placeholders can identify a username; search, OTP, hidden, read-only, newsletter-only and shown-as-text password fields are excluded. Press Option-Down (or Down on the field) to enter the chooser, use arrows and Return to choose, and Escape to dismiss and return to the field. The account list scrolls separately. The menu aligns below the field and flips above when it would cover Submit and fits there. It stays within the viewport and follows scrolling/resizing; it never moves beside the form. If space is insufficient, use the field button or toolbar.
 
-Typing a username filters matching accounts. **No login matches this username** offers **Show all accounts**; **No logins for this site** means there are no site matches. If a saved login has no Website, add one in Apassy. An empty result does not prove that a Website is missing. Popup search filters only this site's returned metadata, not the vault. Account **Details** contains Update login and Fill code when available.
+Typing a username filters matching accounts. When none matches, the menu offers **Other Accounts…**; with no login for the site at all there is no menu, and the dimmed Apassy mark in the field opens Apassy. If a saved login has no Website, add one in Apassy. An empty result does not prove that a Website is missing. Popup search filters only this site's returned metadata, not the vault. Account **Details** contains Update login and Fill code when available.
 
 No focus or unlock fills a field. Every fill needs a trusted account choice and the app's owner check. Same-origin frames, including `srcdoc` and `about:blank`, are document-bound. Cross-origin frames and form actions are refused with an own-tab instruction. A username-only fill does not automatically fill the next password step.
 
@@ -112,7 +111,7 @@ storage or displayed by the banner.
 
 **Save this login.** Type the username and the password on the login page, but do not submit yet. Open the popup and click **Save this login**. Check the title and the username, and click **Save**. Apassy asks for Touch ID or the passphrase ("For https://example.com: save the login "Example" (rafal)"), then adds a login with the website of the page. The popup never sees the password.
 
-**New password.** On a sign-up page, type your email or username, open the popup, and click **New password**. Check the title and the username, choose the length (12 to 64) and symbols, and click **Create and fill**. After Touch ID or the passphrase, Apassy makes the password, keeps it in the vault, and fills it into the page, also into the "repeat password" field. Then submit the form. The password never goes to the pasteboard.
+**New password.** On a sign-up page, type your email or username, open the popup, and click **New password**. Check the title and the username, choose the length (12 to 64) and symbols, and click **Create and fill**. After Touch ID or the passphrase, Apassy makes the password, keeps it in the vault, and fills it into the page, also into the "repeat password" field. Then submit the form. The password never goes to the pasteboard. With suggestions on, the field panel of a sign-up form offers the same as **Use Strong Password**: it saves the email or username of the form with a new 20-character password, then fills it. On such a form the popup leads with **Use Strong Password** too.
 
 A login with the same username for the site is refused: the popup names it. To change an existing password, open that account’s Details, choose Update login, review the exact account, then approve Update this login on your Mac. Only its password changes. New-password confirmations must agree. After an uncertain save or update, check Apassy before trying again.
 
@@ -146,7 +145,7 @@ The app checks the site when the popup opens, before the owner check, and again 
 | Another owner check is open in Apassy. | Finish the other check in Apassy, then try again. |
 | The page changed. Nothing was filled. | The tab went to another site. Open the login page again. |
 | A red "!" on the Apassy button | The fill failed after the popup closed. Hover over the button for the reason. |
-| This browser allows remote control, so Apassy asks each time. | The browser runs with remote debugging. Confirm in Apassy each time, or use a separate browser profile without remote debugging. |
+| Asks each time: this browser allows remote control | The browser runs with remote debugging. Confirm in Apassy each time, or use a separate browser profile without remote debugging. |
 
 ## 7. Agents and the sandbox
 
@@ -159,6 +158,8 @@ The app checks the site when the popup opens, before the owner check, and again 
 ## 8. Limits
 
 - Cross-origin frames and form actions are not filled. Open the sign-in site in its own tab. Same-origin blank/srcdoc frames are supported.
+- Accepted: a page that re-renders its account field during a Use Strong Password fill, even with the same value, fails closed: nothing is filled, and the saved login can fill it.
+- Accepted: after login suggestions are turned off and on, or after 32 fills in one page, the save banner no longer recognizes a value that Apassy filled there, and can offer it again.
 - Post-submit offers support the top frame on granted sites. Closed page shadow roots are not accessible. Offers require a same-origin document navigation, URL change or removal/hiding of the submitted form within 15 seconds; a site that keeps the same form visible can still use the toolbar's Save this login. Ambiguous or capped metadata results suppress an offer.
 - Metadata lists contain at most 50 accounts, with username filtering before that limit. Targets and nonsecret result messages expire after five minutes. Owner checks wait up to 180 seconds; native transport waits up to 240 seconds and the extension timeout is 250 seconds.
 - The desktop app and `apassy owner serve` answer the browser socket, except `status` and `show`, only to the Apassy host that a known signed browser started (browser-v1, sections 1 and 9.4); a direct client gets `unsupported`. A process of your user that drives such a browser is not excluded (ADR 0021, D1).

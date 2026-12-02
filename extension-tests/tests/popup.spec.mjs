@@ -36,7 +36,7 @@ test("the popup says why a browser with remote control asks each time", async ({
   // The popup asks bypass_status when it opens; the app's answer has asks_each_time.
   await expect.poll(() => h.answers("bypass_status").some((answer) => answer.ok)).toBe(true);
   await popup.locator("button.login").nth(0).click();
-  await expect(popup.locator("#note")).toHaveText("This browser allows remote control, so Apassy asks each time.");
+  await expect(popup.locator("#note")).toHaveText("Asks each time: this browser allows remote control");
   await expect(popup.locator("#note")).toHaveText("Username and password filled. Submit the form on the page.");
 });
 
@@ -89,7 +89,8 @@ test("the popup explains an empty list", async ({ h }) => {
   const popup = await h.openPopupPage();
   const host = new URL(page.url()).host;
   await expect(popup.locator("main h2")).toHaveText(`No logins for ${host}`);
-  await expect(popup.locator("main")).toContainText("A missing Website field prevents matching.");
+  await expect(popup.locator("main .hint")).toHaveText("Saved already? Add this site in Apassy.");
+  await expect(popup.locator("main")).not.toContainText("missing Website");
 });
 
 test("the popup asks to open Apassy when it does not run", async ({ h }) => {

@@ -202,7 +202,8 @@ test("a page that only clears the password field offers nothing", async ({ h }) 
   expect(h.requests("save")).toEqual([]); expect(h.requests("update")).toEqual([]);
 });
 test("the save banner closes the account suggestions and keeps them closed", async ({ h }) => {
-  const { page, cdp } = await setup(h, "/offer/replace");
+  // A saved login for the site, so the field has a menu (with nothing saved it has none).
+  const { page, cdp } = await setup(h, "/offer/replace", true);
   const suggestions = page.locator("[data-apassy-login-suggestions]");
   await page.locator("#username").click();
   await expect(suggestions).toHaveCount(1);
@@ -224,7 +225,7 @@ test("a save in a browser with remote control says that Apassy asks each time", 
   await submitTyped(page);
   await expect.poll(() => shadowText(cdp, banner)).toContain("Save this login in Apassy?");
   await press(cdp, "Save");
-  await expect.poll(() => shadowText(cdp, banner), HOST_WAIT).toContain("This browser allows remote control, so Apassy asks each time.");
+  await expect.poll(() => shadowText(cdp, banner), HOST_WAIT).toContain("Asks each time: this browser allows remote control");
   await expect.poll(() => h.answers("save").length, HOST_WAIT).toBe(1);
   await expect.poll(() => shadowText(cdp, banner)).toContain("Login saved");
 });

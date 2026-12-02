@@ -3,3 +3,5 @@ test-results/
 playwright-report/
 blob-report/
 playwright/.cache/
+review-screenshots/
+test-results-screenshots/

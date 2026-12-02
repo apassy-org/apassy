@@ -95,7 +95,7 @@ test("a save for a tab that went to another origin reads nothing and asks nothin
   const reply = await h.handle({ type: "save", tabId: state.tabId, url: state.url, title: "Typed site", username: "typed-user" });
   expect(reply.ok).toBe(false);
   expect(reply.code).toBe("page_changed");
-  expect(reply.message).toContain("choose the account again");
+  expect(reply.message).toBe("The page changed. Open Apassy again.");
   const peek = await h.handle({ type: "peek", tabId: state.tabId, url: state.url });
   expect(peek.code).toBe("page_changed");
   expect(h.requests()).toEqual([]);

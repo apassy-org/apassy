@@ -118,7 +118,7 @@ whose guard reports a verified unsafe instance (`unsafe-switch`): the app drops 
 trusted gesture, so it needs a new `OwnerGate::authorize` check whose proof is
 issued for that exact `FillLogin`, `UpdateLogin`, `SaveLogin` or `CreateLogin`
 action (item, login, origin, revision as applicable) and vault epoch. A remote-debugging
-bypass grant (once or five minutes) covers only passkey and code actions, never these. The owner check and the extension's waiting state say "This browser allows remote control, so Apassy asks each time." (owner 2026-12-02); a separate browser profile started without remote debugging keeps the window. Backup (window and CLI), CLI decision export and CLI agent registration/token
+bypass grant (once or five minutes) covers only passkey and code actions, never these. The owner check and the extension's waiting state say "Asks each time: this browser allows remote control" (owner 2026-12-02; the wording of the approved extension mockup); a separate browser profile started without remote debugging keeps the window. Backup (window and CLI), CLI decision export and CLI agent registration/token
 issuance now also take fresh exact-action proofs; the final owner decision
 overrides the audit's earlier exemptions. Restore verifies the typed backup
 passphrase afresh, and retains its locked result. Existing passphrase-change and
