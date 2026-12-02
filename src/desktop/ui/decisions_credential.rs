@@ -541,7 +541,7 @@ mod tests {
         values[0].push_str("587");
         values[1].push_str(" abc ");
         assert!(form.short_secret(owner, &fields));
-        form.values_for(owner, 2)[1].push_str("d");
+        form.values_for(owner, 2)[1].push('d');
         assert!(!form.short_secret(owner, &fields), "abc d is five bytes");
     }
 }

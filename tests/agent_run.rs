@@ -647,7 +647,8 @@ fn a_credential_request_with_several_fields_gives_a_run_every_field() {
             "RUN_SIGNING_SECRET"
         ]
     );
-    for value in &values[1..] {
+    // The secrets never show; the port is not secret and shows as it is.
+    for value in &values[1..3] {
         assert!(!format!("{response:?}").contains(value));
     }
     let _ = approver.join();
