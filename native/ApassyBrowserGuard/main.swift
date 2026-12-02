@@ -6,8 +6,11 @@
 // one check and exits: "ok" on standard output and status 0, or status 1 with no
 // output. Unsafe switches answer "unsafe-switch <bounded JSON>\n" with status 2.
 // The process that set the switch already knows it; this reveals nothing about
-// the vault. It reads no request and has no development override. The test build
-// adds self-test modes (APASSY_BROWSER_GUARD_SELFTEST) that never answer "ok".
+// the vault. A refusal that the owner can fix answers one fixed line with status
+// 3 (`Remedy`): "restart-browser <name>\n", with a name from `knownBrowsers`, or
+// "move-app\n". It reads no request and has no development override. The test
+// build adds self-test modes (APASSY_BROWSER_GUARD_SELFTEST) that never answer
+// "ok", and a test requirement (APASSY_BROWSER_GUARD_TEST_REQUIREMENT).
 //
 // The browser gives the native messaging host the origin of the extension as an
 // argument. Any local process can start the host with that argument, so the
@@ -71,11 +74,18 @@ let appExecutableInApp = "/Contents/MacOS/apassy"
 let hostExecutableInApp = "/Contents/MacOS/apassy-browser-host"
 let guardExecutableInApp = "/Contents/MacOS/apassy-browser-guard"
 
-/// A browser that may start the host: the signing identifier of its main
-/// program and the team of its Developer ID certificate.
+/// A browser that may start the host.
 struct KnownBrowser {
+    /// The name in messages to the owner: ASCII letters, digits and single
+    /// spaces, at most 32 bytes (src/browser/caller.rs refuses other names).
+    let name: String
+    /// The signing identifier of its main program.
     let identifier: String
+    /// The team of its Developer ID certificate.
     let team: String
+    /// Its default data folder under ~/Library/Application Support, the `dir` of
+    /// the same browser in src/browser/install.rs.
+    let profileRoot: String
 }
 
 /// Each entry comes from the signature of the official build, not from a list
@@ -93,18 +103,87 @@ struct KnownBrowser {
 ///   https://dl.google.com/chrome/mac/universal/stable/googlechrome.dmg,
 ///   SHA-256 88257ad17f1bda730f2a0600e1c7b9155bff2ae5ff9500386f5d4734bb411d55,
 ///   version 155.0.8059.40, checked 2026-10-09. "Developer ID Application:
-///   Google LLC (EQHXZ8M8AV)", notarized. The designated requirement of Google
-///   also admits `com.google.Chrome.beta`, `.dev`, and `.canary`; this list
-///   names only `com.google.Chrome`, with the same certificate chain as Helium.
+///   Google LLC (EQHXZ8M8AV)", notarized. Each entry requires the same
+///   certificate chain as Helium.
+/// - Google Chrome Beta, Dev and Canary: the designated requirement of that same
+///   stable build admits `com.google.Chrome.beta`, `com.google.Chrome.dev` and
+///   `com.google.Chrome.canary` with team EQHXZ8M8AV. Each channel has its own
+///   entry; no entry is a prefix or a wildcard. Checked again on 2026-12-02 from
+///   the official images under https://dl.google.com/chrome/mac/universal/
+///   (beta 159.0.8154.33, dev 160.0.8171.0, canary 161.0.8196.0): each app has
+///   that identifier, "Developer ID Application: Google LLC (EQHXZ8M8AV)", and is
+///   notarized.
+///
+/// Checked on 2026-12-02 from each vendor's download, mounted read-only and never
+/// opened (`codesign -dv`, `codesign -d -r-`, `spctl --assess`: each is accepted
+/// as a notarized Developer ID app):
+/// - Brave: https://laptop-updates.brave.com/latest/osx (Brave-Browser.dmg,
+///   SHA-256 cd74111e19714be8ab651111fa239f80be1134fcb2a3f2e74f86f2415f9bdddf,
+///   version 158.1.100.59). "Developer ID Application: Brave Software, Inc.
+///   (KL8N8XSYF4)", identifier `com.brave.Browser`.
+/// - Microsoft Edge: https://go.microsoft.com/fwlink/?linkid=2093504
+///   (MicrosoftEdge-158.0.4370.45.pkg, SHA-256
+///   b042770ef89cc6b6bd85c967d64100b331deb7cdd6ef0d7c3f8c6eef10306231, signed
+///   "Developer ID Installer: Microsoft Corporation (UBF8T346G9)"). The app is
+///   "Developer ID Application: Microsoft Corporation (UBF8T346G9)", identifier
+///   `com.microsoft.edgemac`.
+/// - Arc: https://releases.arc.net/release/Arc-latest.dmg (Arc-1.175.0-91669.dmg,
+///   SHA-256 90dcee76c6cdecf059d32f8a6643db3865de57a2e3171ca511b6aa74b6319db2).
+///   "Developer ID Application: The Browser Company of New York Inc.
+///   (S6N382Y83G)", identifier `company.thebrowser.Browser`. Its own designated
+///   requirement also admits a Mac App Store signature; the guard does not use it
+///   and requires the Developer ID chain with this team, as for each entry.
+/// - Vivaldi: https://downloads.vivaldi.com/stable/Vivaldi.8.3.4191.52.universal.dmg
+///   (SHA-256 cb400a076528e06e52b6a9cefc330e2555ec01300e6cd4830defd47dcf04ec46).
+///   "Developer ID Application: Vivaldi Technologies AS (4XF3XNRN6Y)", identifier
+///   `com.vivaldi.Vivaldi`.
+///
+/// Not in the list: Chromium. Its official snapshot build
+/// (commondatastorage.googleapis.com/chromium-browser-snapshots, checked
+/// 2026-12-02, revision 1760233) is signed ad hoc, with the identifier `Chromium`
+/// and no team, so no signature can tell it from any other program. Apassy does not
+/// connect Chromium on macOS (src/browser/install.rs).
+///
+/// Each entry is on one line: a test in src/browser/caller.rs reads this list and
+/// checks that it covers every macOS browser that src/browser/install.rs connects.
 let knownBrowsers = [
-    KnownBrowser(identifier: "net.imput.helium", team: "S4Q33XPHB4"),
-    KnownBrowser(identifier: "com.google.Chrome", team: "EQHXZ8M8AV"),
+    KnownBrowser(name: "Helium", identifier: "net.imput.helium", team: "S4Q33XPHB4", profileRoot: "net.imput.helium"),
+    KnownBrowser(name: "Google Chrome", identifier: "com.google.Chrome", team: "EQHXZ8M8AV", profileRoot: "Google/Chrome"),
+    KnownBrowser(name: "Google Chrome Beta", identifier: "com.google.Chrome.beta", team: "EQHXZ8M8AV", profileRoot: "Google/Chrome Beta"),
+    KnownBrowser(name: "Google Chrome Dev", identifier: "com.google.Chrome.dev", team: "EQHXZ8M8AV", profileRoot: "Google/Chrome Dev"),
+    KnownBrowser(name: "Google Chrome Canary", identifier: "com.google.Chrome.canary", team: "EQHXZ8M8AV", profileRoot: "Google/Chrome Canary"),
+    KnownBrowser(name: "Brave", identifier: "com.brave.Browser", team: "KL8N8XSYF4", profileRoot: "BraveSoftware/Brave-Browser"),
+    KnownBrowser(name: "Microsoft Edge", identifier: "com.microsoft.edgemac", team: "UBF8T346G9", profileRoot: "Microsoft Edge"),
+    KnownBrowser(name: "Arc", identifier: "company.thebrowser.Browser", team: "S6N382Y83G", profileRoot: "Arc/User Data"),
+    KnownBrowser(name: "Vivaldi", identifier: "com.vivaldi.Vivaldi", team: "4XF3XNRN6Y", profileRoot: "Vivaldi"),
 ]
+
+/// A refusal that the owner can fix. The guard answers its line with status 3. The
+/// line is a fixed word and, for a browser, its name from `knownBrowsers`: nothing
+/// read from the checked process.
+enum Remedy {
+    /// The running browser is not the code on its disk: it updated itself and was
+    /// not started again.
+    case restartBrowser(KnownBrowser)
+    /// Signed Apassy code runs from another copy of Apassy.app, or this Apassy.app
+    /// runs from an App Translocation folder.
+    case moveApp
+
+    var line: String {
+        switch self {
+        case .restartBrowser(let browser):
+            return "restart-browser \(browser.name)\n"
+        case .moveApp:
+            return "move-app\n"
+        }
+    }
+}
 
 struct Refused: Error {
     let reason: String
     var unsafeSwitch: Bool = false
     var identity: Data? = nil
+    var remedy: Remedy? = nil
 }
 
 /// A process that passed a check.
@@ -141,9 +220,7 @@ func checkSocketPeer(app: String, team: String) throws {
     }
     let appCode = try guest(appToken)
     try check(appCode, requirement: ownTeamRequirement(appIdentifier, team: team))
-    guard let appExecutable = mainExecutable(appCode), appExecutable == realPath(app + appExecutableInApp) else {
-        throw Refused(reason: "the parent is not this Apassy app")
-    }
+    try checkPlace(mainExecutable(appCode), app + appExecutableInApp, "the parent is not this Apassy app")
     let peer = try peerToken(STDIN_FILENO)
     let host = try checkHost(peer, app: app, team: team)
     let browser = try checkBrowserOf(host)
@@ -183,12 +260,35 @@ func checkServer(_ fd: Int32, app: String, team: String, host: pid_t) throws -> 
     }
     let code = try guest(token)
     try check(code, requirement: ownTeamRequirement(appIdentifier, team: team))
-    guard let executable = mainExecutable(code), executable == realPath(app + appExecutableInApp) else {
-        throw Refused(reason: "the server is not this Apassy app")
-    }
+    try checkPlace(mainExecutable(code), app + appExecutableInApp, "the server is not this Apassy app")
     let checked = Checked(pid: server, token: token)
+    #if APASSY_BROWSER_GUARD_TEST_REQUIREMENT
+    testPause()
+    #endif
     try confirmServer(fd, checked)
     return checked
+}
+
+/// The main executable of checked Apassy code is `expected`, in this Apassy.app.
+/// Code that passed the requirement but runs from another place is another copy
+/// of Apassy.app, which the owner can fix. A path that cannot be read refuses
+/// without a remedy.
+func checkPlace(_ executable: String?, _ expected: String, _ reason: String) throws {
+    guard let executable else {
+        throw Refused(reason: reason)
+    }
+    guard executable == realPath(expected) else {
+        throw Refused(reason: reason, remedy: .moveApp)
+    }
+}
+
+/// macOS runs a quarantined app that was not moved out of its download or disk
+/// image folder from a random, read-only AppTranslocation folder. The path
+/// changes at each start, so no browser can name its host.
+func checkAppFolder(_ app: String) throws {
+    if app.split(separator: "/").contains("AppTranslocation") {
+        throw Refused(reason: "Apassy.app runs from App Translocation", remedy: .moveApp)
+    }
 }
 
 /// The connection still names the same process, and that process has the same
@@ -213,9 +313,7 @@ func sameUser(_ token: audit_token_t) throws {
 func checkHost(_ token: audit_token_t, app: String, team: String) throws -> Checked {
     let code = try guest(token)
     try check(code, requirement: ownTeamRequirement(hostIdentifier, team: team))
-    guard let executable = mainExecutable(code), executable == realPath(app + hostExecutableInApp) else {
-        throw Refused(reason: "the host is not in this Apassy app")
-    }
+    try checkPlace(mainExecutable(code), app + hostExecutableInApp, "the host is not in this Apassy app")
     return Checked(pid: pid(of: token), token: token)
 }
 
@@ -235,13 +333,19 @@ func checkBrowser(_ browser: pid_t) throws -> Checked {
     }
     let code = try guest(token)
     var allowed: KnownBrowser? = nil
+    var changed = false
     for known in knownBrowsers {
-        if (try? check(code, requirement: developerIDRequirement(known))) != nil {
+        let status = SecCodeCheckValidityWithErrors(code, [], try requirement(developerIDRequirement(known)), nil)
+        if status == errSecSuccess {
             allowed = known
             break
         }
+        changed = changed || changedOnDisk.contains(status)
     }
     guard let allowed else {
+        if changed, let updated = browserOnDisk(code) {
+            throw Refused(reason: "the browser changed on disk", remedy: .restartBrowser(updated))
+        }
         throw Refused(reason: "the browser is not a known signed browser")
     }
     let arguments = try processArguments(of: browser)
@@ -257,8 +361,8 @@ func checkBrowser(_ browser: pid_t) throws -> Checked {
 func instanceIdentity(_ arguments: [String], known: KnownBrowser, cwd: String? = nil) throws -> Data {
     let switches = try effectiveIdentitySwitches(arguments)
     func value(_ key: String) -> String? { switches[key] }
-    let defaults = ["net.imput.helium": "net.imput.helium", "com.google.Chrome": "Google/Chrome"]
-    guard let root = defaults[known.identifier] else { throw Refused(reason: "unknown profile root") }
+    let root = known.profileRoot
+    guard !root.isEmpty else { throw Refused(reason: "unknown profile root") }
     var requested = ((value("user-data-dir") ?? (NSHomeDirectory() + "/Library/Application Support/" + root)) as NSString).expandingTildeInPath
     if !requested.hasPrefix("/") {
         guard let cwd, cwd.hasPrefix("/") else { throw Refused(reason: "relative data folder without browser cwd") }
@@ -445,24 +549,100 @@ func unsafeSwitch(in arguments: [String]) -> String? {
 
 /// Code of this team with this identifier, like native/ApassyHelper/Caller.swift.
 func ownTeamRequirement(_ identifier: String, team: String) -> String {
-    "anchor apple generic and identifier \"\(identifier)\" and certificate leaf[subject.OU] = \"\(team)\""
+    #if APASSY_BROWSER_GUARD_TEST_REQUIREMENT
+    if let text = testRequirement(identifier) { return text }
+    #endif
+    return "anchor apple generic and identifier \"\(identifier)\" and certificate leaf[subject.OU] = \"\(team)\""
 }
 
 /// A Developer ID application of the browser vendor.
 func developerIDRequirement(_ browser: KnownBrowser) -> String {
-    "anchor apple generic and identifier \"\(browser.identifier)\""
+    #if APASSY_BROWSER_GUARD_TEST_REQUIREMENT
+    if let text = testRequirement(browser.identifier) { return text }
+    #endif
+    return "anchor apple generic and identifier \"\(browser.identifier)\""
         + " and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
         + " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
         + " and certificate leaf[subject.OU] = \"\(browser.team)\""
 }
 
-func check(_ code: SecCode, requirement text: String) throws {
+#if APASSY_BROWSER_GUARD_TEST_REQUIREMENT
+/// Only the test build (`-D APASSY_BROWSER_GUARD_TEST_REQUIREMENT`,
+/// tests/browser_passkeys.rs) has this override. With
+/// APASSY_BROWSER_GUARD_TEST_REQUIREMENT=identifier-only every requirement is its
+/// identifier alone, so ad hoc test code reaches the checks after the requirement.
+/// scripts/build-app.sh refuses a guard that contains this name.
+func testRequirement(_ identifier: String) -> String? {
+    guard ProcessInfo.processInfo.environment["APASSY_BROWSER_GUARD_TEST_REQUIREMENT"] == "identifier-only" else {
+        return nil
+    }
+    return "identifier \"\(identifier)\""
+}
+
+/// Test build only: with APASSY_BROWSER_GUARD_TEST_PAUSE=<folder>, the guard makes
+/// <folder>/paused before it reads the checked process again, and waits up to 10 s
+/// for <folder>/resume. A test ends the process in that time.
+func testPause() {
+    guard let folder = ProcessInfo.processInfo.environment["APASSY_BROWSER_GUARD_TEST_PAUSE"] else {
+        return
+    }
+    _ = FileManager.default.createFile(atPath: folder + "/paused", contents: nil)
+    let deadline = Date().addingTimeInterval(10)
+    while !FileManager.default.fileExists(atPath: folder + "/resume"), Date() < deadline {
+        usleep(10_000)
+    }
+}
+#endif
+
+func requirement(_ text: String) throws -> SecRequirement {
     var requirement: SecRequirement?
     guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess, let requirement else {
         throw Refused(reason: "no requirement")
     }
-    guard SecCodeCheckValidityWithErrors(code, [], requirement, nil) == errSecSuccess else {
+    return requirement
+}
+
+func check(_ code: SecCode, requirement text: String) throws {
+    guard SecCodeCheckValidityWithErrors(code, [], try requirement(text), nil) == errSecSuccess else {
         throw Refused(reason: "the code does not satisfy the requirement")
+    }
+}
+
+/// Statuses of the check of running code when the code on its disk is not the
+/// running code: the executable, its Info.plist or its sealed resources changed
+/// after the start, as when a browser updates itself and runs on. A replaced
+/// executable gives errSecCSStaticCodeChanged. A changed Info.plist alone gives
+/// errSecCSInfoPlistFailed, but the code on disk then fails too, so the refusal
+/// has no name. When the old code was deleted, the process has no code and the
+/// refusal has no name either.
+///
+/// The check stays strict. SecCodeCheckValidity on running code reads the code
+/// on disk at the path of the process and compares its hash with the kernel's,
+/// so an updated browser fails until it starts again. The public API has no
+/// check of a requirement against the signature that the kernel holds for the
+/// process: kSecGuestAttributeDynamicCode is code that the caller supplies, and
+/// SecTaskCopySigningIdentifier gives an identifier without its certificate
+/// chain. The private SecTaskValidateForRequirement is not used.
+let changedOnDisk: Set<OSStatus> = [
+    errSecCSStaticCodeChanged, errSecCSInfoPlistFailed, errSecCSResourcesInvalid,
+    errSecCSResourcesNotFound, errSecCSResourcesNotSealed, errSecCSBadResource,
+    errSecCSResourceDirectoryFailed, errSecCSBadNestedCode, errSecCSBadFrameworkVersion,
+]
+
+/// The known browser that is now on disk at the place of the running `code`,
+/// with its resources not checked. Only for the name in the refusal: the browser
+/// check itself has already failed.
+func browserOnDisk(_ code: SecCode) -> KnownBrowser? {
+    var staticCode: SecStaticCode?
+    guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else {
+        return nil
+    }
+    let flags = SecCSFlags(rawValue: kSecCSDoNotValidateResources)
+    return knownBrowsers.first { known in
+        guard let browserRequirement = try? requirement(developerIDRequirement(known)) else {
+            return false
+        }
+        return SecStaticCodeCheckValidityWithErrors(staticCode, flags, browserRequirement, nil) == errSecSuccess
     }
 }
 
@@ -491,6 +671,7 @@ func ownApp() throws -> (team: String, app: String) {
     guard app.hasSuffix(".app") else {
         throw Refused(reason: "the guard is not in Apassy.app")
     }
+    try checkAppFolder(app)
     return (team, app)
 }
 
@@ -626,7 +807,14 @@ func runSelfTestListener(_ path: String) throws {
     let peer = accept(fd, nil, nil)
     guard peer >= 0 else { throw Refused(reason: "cannot accept the test socket") }
     defer { close(peer) }
-    _ = FileHandle.standardInput.readDataToEndOfFile()
+    let input = FileHandle.standardInput.readDataToEndOfFile()
+    if input == Data("exec\n".utf8) {
+        // Another image with the connection still open: the process gets a new
+        // audit token, and LOCAL_PEERTOKEN of the connection reports it too.
+        var argv: [UnsafeMutablePointer<CChar>?] = [strdup("/bin/sleep"), strdup("30"), nil]
+        _ = execv("/bin/sleep", &argv)
+        throw Refused(reason: "cannot run the next image")
+    }
 }
 
 func runSelfTest(_ arguments: [String]) -> Int32? {
@@ -640,7 +828,10 @@ func runSelfTest(_ arguments: [String]) -> Int32? {
             guard input.count <= maxArgumentBytes,
                   let vector = try JSONSerialization.jsonObject(with: input) as? [String]
             else { throw Refused(reason: "invalid test vector") }
-            let identity = try instanceIdentity(vector, known: KnownBrowser(identifier: "net.imput.helium", team: "S4Q33XPHB4"), cwd: arguments[2] == "-" ? nil : arguments[2])
+            guard let helium = knownBrowsers.first(where: { $0.identifier == "net.imput.helium" }) else {
+                throw Refused(reason: "no Helium entry")
+            }
+            let identity = try instanceIdentity(vector, known: helium, cwd: arguments[2] == "-" ? nil : arguments[2])
             FileHandle.standardOutput.write(identity)
             FileHandle.standardOutput.write(Data("\n".utf8))
         case "selftest-identity":
@@ -671,7 +862,7 @@ func runSelfTest(_ arguments: [String]) -> Int32? {
         case "selftest-known":
             // The allow-list and the requirement made from each entry.
             for known in knownBrowsers {
-                FileHandle.standardOutput.write(Data("known \(known.identifier) \(known.team)\n".utf8))
+                FileHandle.standardOutput.write(Data("known \(known.identifier) \(known.team) \(known.name)\n".utf8))
                 FileHandle.standardOutput.write(Data("requirement \(developerIDRequirement(known))\n".utf8))
             }
         case "selftest-app":
@@ -710,6 +901,7 @@ func runSelfTest(_ arguments: [String]) -> Int32? {
             guard !team.isEmpty, let app = realPath(app) else {
                 throw Refused(reason: "no team and app")
             }
+            try checkAppFolder(app)
             _ = try checkServer(STDIN_FILENO, app: app, team: team, host: getppid())
         case "selftest-listen":
             // A signed test process that owns a real Unix listener. The Rust test
@@ -727,6 +919,9 @@ func runSelfTest(_ arguments: [String]) -> Int32? {
         }
     } catch let refused as Refused {
         FileHandle.standardOutput.write(Data("refused: \(refused.reason)\n".utf8))
+        if let remedy = refused.remedy {
+            FileHandle.standardOutput.write(Data(remedy.line.utf8))
+        }
         return 1
     } catch {
         FileHandle.standardOutput.write(Data("refused\n".utf8))
@@ -764,6 +959,10 @@ func runGuard() -> Int32 {
         if refused.unsafeSwitch, let identity = refused.identity {
             FileHandle.standardOutput.write(Data("unsafe-switch ".utf8) + identity + Data("\n".utf8))
             return 2
+        }
+        if let remedy = refused.remedy {
+            FileHandle.standardOutput.write(Data(remedy.line.utf8))
+            return 3
         }
         FileHandle.standardError.write(Data("apassy-browser-guard: refused: \(refused.reason)\n".utf8))
         return 1

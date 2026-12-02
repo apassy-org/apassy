@@ -18,7 +18,8 @@ apassy setup browser [--browser NAME] [--remove]
 Connect the Apassy browser extension. Settings > Tools > Browser extension in the app does the
 same with one click for each browser.
   1. Write the native messaging host manifest com.wydrox.apassy.json for each browser
-     that is on this Mac: helium, chrome, chromium, brave, edge, arc, vivaldi.
+     that is on this Mac: helium, chrome, brave, edge, arc, vivaldi. Chromium is not
+     supported on a Mac: its builds are not signed by a known developer.
      --browser NAME selects one, also when its folder does not exist yet.
      The manifest names apassy-browser-host of this Apassy.app, and it allows only the
      Apassy extension.

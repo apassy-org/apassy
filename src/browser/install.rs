@@ -46,12 +46,8 @@ pub const BROWSERS: &[Browser] = &[
         dir: "Google/Chrome",
         bundle_id: "com.google.Chrome",
     },
-    Browser {
-        id: "chromium",
-        name: "Chromium",
-        dir: "Chromium",
-        bundle_id: "org.chromium.Chromium",
-    },
+    // No Chromium on macOS: its official build is signed ad hoc, without a team, so the
+    // browser guard (native/ApassyBrowserGuard) cannot check it and refuses it.
     Browser {
         id: "brave",
         name: "Brave",

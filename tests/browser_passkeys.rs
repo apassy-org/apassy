@@ -1093,6 +1093,45 @@ fn selftest_guard() -> Option<&'static Path> {
         .as_deref()
 }
 
+/// The self-test guard with the test requirement (`-D APASSY_BROWSER_GUARD_TEST_REQUIREMENT`).
+/// With [`TEST_REQUIREMENT`] in its environment each requirement is its identifier alone,
+/// so ad hoc test programs reach the checks after the requirement; with [`TEST_PAUSE`] it
+/// waits before it reads the app again. Only this test build has either.
+fn override_guard() -> Option<&'static Path> {
+    static GUARD: OnceLock<Option<PathBuf>> = OnceLock::new();
+    GUARD
+        .get_or_init(|| {
+            build_guard(
+                "apassy-browser-guard-override",
+                &[
+                    "-D",
+                    "APASSY_BROWSER_GUARD_SELFTEST",
+                    "-D",
+                    "APASSY_BROWSER_GUARD_TEST_REQUIREMENT",
+                ],
+            )
+        })
+        .as_deref()
+}
+
+/// The environment of the test requirement of [`override_guard`].
+const TEST_REQUIREMENT: (&str, &str) = ("APASSY_BROWSER_GUARD_TEST_REQUIREMENT", "identifier-only");
+/// The pause folder of [`override_guard`]: it makes `paused` there and waits for `resume`.
+const TEST_PAUSE: &str = "APASSY_BROWSER_GUARD_TEST_PAUSE";
+
+/// An ad hoc signature of `path` with `identifier` and the extra `codesign` options.
+fn sign_ad_hoc(path: &Path, identifier: &str, extra: &[&str]) {
+    let signed = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .args(extra)
+        .args(["--identifier", identifier])
+        .arg(path)
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(signed.success(), "{path:?} {identifier}");
+}
+
 fn build_guard(name: &str, flags: &[&str]) -> Option<PathBuf> {
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("native/ApassyBrowserGuard/main.swift");
@@ -1471,6 +1510,185 @@ fn the_guard_server_check_refuses_an_app_that_ended() {
     assert!(!verdict.contains("allowed"), "{verdict}");
 }
 
+/// The server check of [`override_guard`] on the peer of `stream`, against this team
+/// and `app`, with the test requirement on.
+fn override_server(
+    guard: &Path,
+    stream: UnixStream,
+    app: &Path,
+    pause: Option<&Path>,
+) -> std::process::Child {
+    let mut command = Command::new(guard);
+    command
+        .args([
+            "selftest-server",
+            &format!("{}:{}", caller::APASSY_TEAM, app.display()),
+        ])
+        .env(TEST_REQUIREMENT.0, TEST_REQUIREMENT.1)
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(stream)))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(pause) = pause {
+        command.env(TEST_PAUSE, pause);
+    }
+    command.spawn().unwrap()
+}
+
+fn verdict_of(child: std::process::Child) -> (i32, String) {
+    let output = child.wait_with_output().unwrap();
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+/// With the test requirement, ad hoc code with the identifier of Apassy passes the
+/// requirement, so the checks after it run: the app in its place passes, the same app
+/// in another Apassy.app or under App Translocation gets the `move-app` remedy, a peer
+/// of another user is refused, and an app that ends or runs another image while the
+/// guard waits before its second reading is refused. Without the variable the same
+/// build refuses at the requirement.
+#[test]
+fn the_guard_server_check_reaches_its_place_user_and_second_reading() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let Some(guard) = override_guard() else {
+        return;
+    };
+    let dir = TempDir::new("reach");
+    let fake = |app: &Path| {
+        let macos = app.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let program = macos.join("apassy");
+        std::fs::copy(guard, &program).unwrap();
+        sign_ad_hoc(&program, "com.wydrox.apassy", &[]);
+        program
+    };
+    let app = dir.path().join("Apassy.app");
+    let in_app = fake(&app);
+    let elsewhere = fake(&dir.path().join("Copy/Apassy.app"));
+    let connect = |program: &Path, name: &str| {
+        let socket = dir.path().join(name);
+        let listener = socket_listener(program, &socket, true);
+        (listener, UnixStream::connect(&socket).unwrap())
+    };
+    let end = |mut listener: std::process::Child| {
+        let _ = listener.kill();
+        let _ = listener.wait();
+    };
+
+    // The app in its place passes every check.
+    let (listener, stream) = connect(&in_app, "a.sock");
+    assert_eq!(
+        verdict_of(override_server(guard, stream, &app, None)),
+        (0, "allowed\n".to_owned())
+    );
+    // The same build without the variable keeps the real requirement.
+    let stream = UnixStream::connect(dir.path().join("a.sock"));
+    if let Ok(stream) = stream {
+        let (status, verdict) = server_verdict(
+            guard,
+            stream,
+            &format!("{}:{}", caller::APASSY_TEAM, app.display()),
+        );
+        assert_eq!(status, 1, "{verdict}");
+        assert_eq!(
+            verdict,
+            "refused: the code does not satisfy the requirement\n"
+        );
+    }
+    end(listener);
+
+    // Signed Apassy code in another copy of Apassy.app: the owner can fix it.
+    let (listener, stream) = connect(&elsewhere, "b.sock");
+    assert_eq!(
+        verdict_of(override_server(guard, stream, &app, None)),
+        (
+            1,
+            "refused: the server is not this Apassy app\nmove-app\n".to_owned()
+        )
+    );
+    end(listener);
+
+    // Apassy.app under App Translocation, even with the app in its place.
+    let moved = dir.path().join("AppTranslocation/X/d/Apassy.app");
+    let moved_program = fake(&moved);
+    let (listener, stream) = connect(&moved_program, "c.sock");
+    assert_eq!(
+        verdict_of(override_server(guard, stream, &moved, None)),
+        (
+            1,
+            "refused: Apassy.app runs from App Translocation\nmove-app\n".to_owned()
+        )
+    );
+    end(listener);
+
+    // A peer of another user: the system's mDNSResponder.
+    let system = Path::new("/var/run/mDNSResponder");
+    if let Ok(stream) = UnixStream::connect(system) {
+        assert_eq!(
+            verdict_of(override_server(guard, stream, &app, None)),
+            (1, "refused: another user\n".to_owned())
+        );
+    } else {
+        eprintln!("skip: no {system:?}");
+    }
+
+    // The guard pauses after its checks, before it reads the app again.
+    let paused = |name: &str, stream: UnixStream| {
+        let pause = dir.path().join(name);
+        std::fs::create_dir_all(&pause).unwrap();
+        let mut check = override_server(guard, stream, &app, Some(&pause));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pause.join("paused").exists() {
+            assert!(
+                check.try_wait().unwrap().is_none(),
+                "the guard ended before its pause"
+            );
+            assert!(Instant::now() < deadline, "the guard did not pause");
+            thread::sleep(Duration::from_millis(10));
+        }
+        (check, pause.join("resume"))
+    };
+    let changed = (
+        1,
+        "refused: the server changed during the check\n".to_owned(),
+    );
+
+    // The app ends in that time.
+    let (listener, stream) = connect(&in_app, "d.sock");
+    let (check, resume) = paused("pause-end", stream);
+    end(listener);
+    std::fs::write(resume, b"").unwrap();
+    assert_eq!(verdict_of(check), changed);
+
+    // The app runs another image in that time and keeps the connection open: its
+    // audit token changes. LOCAL_PEERTOKEN reports the current token of the peer, so
+    // the second reading of the connection and that of the process both see it.
+    let (mut listener, stream) = connect(&in_app, "e.sock");
+    let (check, resume) = paused("pause-exec", stream);
+    let pid = listener.id().to_string();
+    let mut input = listener.stdin.take().unwrap();
+    input.write_all(b"exec\n").unwrap();
+    drop(input);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let comm = Command::new("/bin/ps")
+            .args(["-o", "comm=", "-p", &pid])
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&comm.stdout).trim() == "/bin/sleep" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the app did not run sleep");
+        thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::write(resume, b"").unwrap();
+    assert_eq!(verdict_of(check), changed);
+    end(listener);
+}
+
 /// The real host program with the real guard (debug override): a passkey request from
 /// a caller that is not a known browser gets `unsupported`, and the app never sees it.
 #[test]
@@ -1818,8 +2036,8 @@ fn app_verdict(guard: &Path, path: &Path) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// The allow-list is exact: two signing identifiers, each with its own team, a
-/// Developer ID chain for each, and no wildcard.
+/// The allow-list is exact: signing identifiers, each with its own team, a Developer
+/// ID chain for each, and no wildcard. Each Chrome channel has its own entry.
 #[test]
 fn the_known_browsers_are_exact_identifiers_and_teams() {
     let Some(guard) = selftest_guard() else {
@@ -1833,33 +2051,45 @@ fn the_known_browsers_are_exact_identifiers_and_teams() {
         .unwrap();
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 5, "{text}");
-    assert_eq!(lines[4], "allowed");
+    let mut lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.pop(), Some("allowed"), "{text}");
+    assert_eq!(lines.len() % 2, 0, "{text}");
     let chain = " and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
                  and certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
-    for (index, (identifier, team)) in [
-        ("net.imput.helium", "S4Q33XPHB4"),
-        ("com.google.Chrome", "EQHXZ8M8AV"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert_eq!(lines[index * 2], format!("known {identifier} {team}"));
+    let mut identifiers = Vec::new();
+    for pair in lines.chunks(2) {
+        let mut known = pair[0].splitn(4, ' ');
+        assert_eq!(known.next(), Some("known"), "{}", pair[0]);
+        let identifier = known.next().unwrap();
+        let team = known.next().unwrap();
+        assert!(
+            !known.next().unwrap_or("").is_empty(),
+            "no name: {}",
+            pair[0]
+        );
         assert_eq!(
-            lines[index * 2 + 1],
+            pair[1],
             format!(
                 "requirement anchor apple generic and identifier \"{identifier}\"{chain} \
                  and certificate leaf[subject.OU] = \"{team}\""
             )
         );
-    }
-    // No wildcard, prefix, or alternative in any requirement.
-    for line in lines.iter().filter(|line| line.starts_with("requirement ")) {
-        for bad in ["*", " or ", "beta", "canary", "dev\"", "~"] {
-            assert!(!line.contains(bad), "{bad}: {line}");
+        // No wildcard, prefix, or alternative in any requirement.
+        for bad in ["*", " or ", "~"] {
+            assert!(!pair[1].contains(bad), "{bad}: {}", pair[1]);
         }
+        assert!(!identifiers.contains(&identifier), "{identifier} twice");
+        identifiers.push(identifier);
     }
+    let first = [
+        "known net.imput.helium S4Q33XPHB4 Helium",
+        "known com.google.Chrome EQHXZ8M8AV Google Chrome",
+        "known com.google.Chrome.beta EQHXZ8M8AV Google Chrome Beta",
+        "known com.google.Chrome.dev EQHXZ8M8AV Google Chrome Dev",
+        "known com.google.Chrome.canary EQHXZ8M8AV Google Chrome Canary",
+    ];
+    let known: Vec<&str> = lines.iter().step_by(2).copied().collect();
+    assert_eq!(known[..first.len()], first, "{text}");
 }
 
 /// Synthetic code with the identifier of a known browser but no Developer ID chain,
@@ -1916,11 +2146,70 @@ fn the_browser_allow_list_refuses_lookalikes_and_bare_executables() {
     for path in [
         "/Applications/Helium.app",
         "/Applications/Google Chrome.app",
+        "/Applications/Google Chrome Beta.app",
+        "/Applications/Google Chrome Dev.app",
+        "/Applications/Google Chrome Canary.app",
     ] {
         if Path::new(path).exists() {
             assert_eq!(app_verdict(guard, Path::new(path)), "allowed\n", "{path}");
         }
     }
+}
+
+/// A browser that updated itself on disk and still runs the old code: the check of the
+/// running code fails (`errSecCSStaticCodeChanged`), and the guard names the browser
+/// now on disk, so the owner knows to restart it. The check stays refused. Ad hoc test
+/// code stands for the browser through the test requirement.
+#[test]
+fn the_guard_asks_to_restart_a_browser_that_updated_on_disk() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let Some(guard) = override_guard() else {
+        return;
+    };
+    let dir = TempDir::new("update");
+    let browser = dir.path().join("browser");
+    std::fs::copy(guard, &browser).unwrap();
+    sign_ad_hoc(&browser, "com.google.Chrome.canary", &[]);
+    let mut running = socket_listener(&browser, &dir.path().join("b.sock"), true);
+    let pid = running.id().to_string();
+    let verdict = |requirement: bool| {
+        let mut command = Command::new(guard);
+        command.args(["selftest-browser", &pid]);
+        if requirement {
+            command.env(TEST_REQUIREMENT.0, TEST_REQUIREMENT.1);
+        } else {
+            command.env_remove(TEST_REQUIREMENT.0);
+        }
+        let output = command.stdin(Stdio::null()).output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let unknown = "refused: the browser is not a known signed browser\n";
+    assert_eq!(verdict(true), "allowed\n");
+    assert_eq!(verdict(false), unknown);
+    // The update: another signature of the same browser replaces the file.
+    let update = dir.path().join("browser.new");
+    std::fs::copy(guard, &update).unwrap();
+    sign_ad_hoc(
+        &update,
+        "com.google.Chrome.canary",
+        &["--options", "runtime"],
+    );
+    std::fs::rename(&update, &browser).unwrap();
+    assert_eq!(
+        verdict(true),
+        "refused: the browser changed on disk\nrestart-browser Google Chrome Canary\n"
+    );
+    assert_eq!(verdict(false), unknown, "no name without a known browser");
+    // Code on disk that is no known browser gets no name.
+    let other = dir.path().join("browser.other");
+    std::fs::copy(guard, &other).unwrap();
+    sign_ad_hoc(&other, "org.example.other", &[]);
+    std::fs::rename(&other, &browser).unwrap();
+    assert_eq!(verdict(true), unknown);
+    let _ = running.kill();
+    let _ = running.wait();
 }
 
 /// The release guard has no self-test mode: it answers nothing on standard output.
@@ -1948,6 +2237,16 @@ fn the_release_guard_has_no_self_test_mode() {
     let _ = child.wait();
     let bytes = std::fs::read(guard).unwrap();
     assert!(!bytes.windows(9).any(|window| window == b"selftest-"));
+    // Nor the test requirement: scripts/build-app.sh checks the same name.
+    let marker = b"APASSY_BROWSER_GUARD_TEST_";
+    assert!(!bytes.windows(marker.len()).any(|window| window == marker));
+    if let Some(test_build) = override_guard() {
+        let bytes = std::fs::read(test_build).unwrap();
+        assert!(
+            bytes.windows(marker.len()).any(|window| window == marker),
+            "the marker names the override"
+        );
+    }
 }
 
 /// Opt-in: the real signed Helium, headless, with a new profile in a temporary folder

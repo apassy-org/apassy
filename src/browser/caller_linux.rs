@@ -1733,13 +1733,14 @@ mod tests {
         assert_ne!(error.message, super::super::refused().message);
         assert!(error.message.contains(SANDBOX_REASON), "{}", error.message);
         assert!(error.message.ends_with(UNSUPPORTED_ALTERNATIVE));
-        let chromium = find("chromium").unwrap();
+        // Google Chrome is in the browser list of every system (no Chromium on macOS).
+        let chrome = find("chrome").unwrap();
         for kind in [Unsupported::Snap, Unsupported::Flatpak] {
-            assert!(kind.explain(chromium).contains(SANDBOX_REASON));
+            assert!(kind.explain(chrome).contains(SANDBOX_REASON));
         }
         assert!(
             !Unsupported::UnknownBuild
-                .explain(chromium)
+                .explain(chrome)
                 .contains(SANDBOX_REASON)
         );
     }

@@ -40,6 +40,9 @@
 //! Status 2 can report a bounded unsafe profile identity; malformed output refuses.
 //! The process
 //! that set the switch already knows it; this reveals nothing about the vault.
+//! Status 3 names a refusal that the owner can fix ([`remedy`]): a browser that
+//! updated itself and runs the old code, or a second or translocated Apassy.app.
+//! Its line is a fixed word and a short browser name from the guard's own list.
 
 #[cfg(any(not(target_os = "linux"), test))]
 use std::io::Read;
@@ -84,6 +87,12 @@ const CODESIGN_TIMEOUT: Duration = Duration::from_secs(10);
 /// The only answer of the guard that means yes.
 #[cfg(any(not(target_os = "linux"), test))]
 const GUARD_OK: &[u8] = b"ok\n";
+/// The status of a refusal that the owner can fix ([`remedy`]).
+#[cfg(any(not(target_os = "linux"), test))]
+const GUARD_REMEDY: i32 = 3;
+/// The longest browser name in a `restart-browser` answer.
+#[cfg(any(not(target_os = "linux"), test))]
+const MAX_BROWSER_NAME: usize = 32;
 
 /// The check that the guard runs.
 #[cfg(any(not(target_os = "linux"), test))]
@@ -281,12 +290,54 @@ pub fn unverified_server() -> WireError {
     )
 }
 
-/// Generic refusal: only the unsafe-switch category is disclosed separately.
+/// Generic refusal: only the unsafe-switch category and the remedies of status 3 are
+/// disclosed separately.
 fn refused() -> WireError {
     WireError::new(
         "unsupported",
         "Apassy cannot verify this browser, so the browser handles this request itself.",
     )
+}
+
+/// The browser `name` updated itself on disk and still runs the old code. The guard
+/// checks the code on disk against the running code, so it refuses until the browser
+/// starts again.
+#[cfg(any(not(target_os = "linux"), test))]
+fn restart_browser(name: &str) -> WireError {
+    WireError::new(
+        "unsupported",
+        format!("Restart {name} to finish its update."),
+    )
+}
+
+/// The other end is signed Apassy code from another copy of Apassy.app, or this
+/// Apassy.app runs from an App Translocation folder.
+#[cfg(any(not(target_os = "linux"), test))]
+fn move_app() -> WireError {
+    WireError::new(
+        "unsupported",
+        "Move Apassy to Applications and open it from there.",
+    )
+}
+
+/// The refusal of a status-3 answer of the guard: exactly `move-app`, or
+/// `restart-browser` and a name of at most [`MAX_BROWSER_NAME`] bytes, ASCII letters
+/// and digits in words with single spaces. The guard takes the name from its own list
+/// (`knownBrowsers`), never from the checked process. Any other line is `None`.
+#[cfg(any(not(target_os = "linux"), test))]
+fn remedy(output: &[u8]) -> Option<WireError> {
+    if output == b"move-app\n" {
+        return Some(move_app());
+    }
+    let name = output
+        .strip_prefix(b"restart-browser ")?
+        .strip_suffix(b"\n")?;
+    let name = std::str::from_utf8(name).ok()?;
+    let bounded = name.len() <= MAX_BROWSER_NAME
+        && name
+            .split(' ')
+            .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric()));
+    bounded.then(|| restart_browser(name))
 }
 
 /// Linux: the browser runs in another mount or user namespace than Apassy. The
@@ -336,7 +387,8 @@ fn run_guard(check: Check, stdin: Stdio) -> Result<(), WireError> {
 }
 
 /// The guard in mode `socket-server` with the host's connection as standard input.
-/// Only `ok` with status 0 passes: this mode never reports an unsafe browser.
+/// Only `ok` with status 0 passes: this mode never reports an unsafe browser. Its only
+/// remedy is `move-app`.
 #[cfg(not(target_os = "linux"))]
 fn run_server_guard(stdin: Stdio) -> Result<(), WireError> {
     let guard = locate()?;
@@ -359,6 +411,7 @@ fn run_server_guard(stdin: Stdio) -> Result<(), WireError> {
 fn parse_server_answer(answer: Option<(Option<i32>, Vec<u8>)>) -> Result<(), WireError> {
     match answer {
         Some((Some(0), output)) if output == GUARD_OK => Ok(()),
+        Some((Some(GUARD_REMEDY), output)) if output == b"move-app\n" => Err(move_app()),
         _ => Err(unverified_server()),
     }
 }
@@ -390,6 +443,7 @@ fn parse_answer(answer: Option<(Option<i32>, Vec<u8>)>) -> Result<(), WireError>
             "unsupported",
             "This browser was started with remote debugging or a test extension, so other programs can control it. Apassy doesn't fill passkeys or codes there. Quit the browser and open it normally.",
         )),
+        Some((Some(GUARD_REMEDY), output)) => Err(remedy(&output).unwrap_or_else(refused)),
         _ => Err(refused()),
     }
 }
@@ -535,6 +589,162 @@ mod tests {
             assert_eq!(error.code, refused().code);
             assert_eq!(error.message, refused().message);
         }
+    }
+
+    #[test]
+    fn a_remedy_is_a_fixed_word_or_a_short_browser_name() {
+        let answer = |status: Option<i32>, output: &[u8]| Some((status, output.to_vec()));
+        assert_eq!(
+            parse_answer(answer(Some(3), b"move-app\n")).unwrap_err(),
+            move_app()
+        );
+        assert_eq!(
+            move_app().message,
+            "Move Apassy to Applications and open it from there."
+        );
+        let restart =
+            parse_answer(answer(Some(3), b"restart-browser Google Chrome Beta\n")).unwrap_err();
+        assert_eq!(restart.code, "unsupported");
+        assert_eq!(
+            restart.message,
+            "Restart Google Chrome Beta to finish its update."
+        );
+        let longest = format!("restart-browser {}\n", "A".repeat(MAX_BROWSER_NAME));
+        assert!(
+            parse_answer(answer(Some(3), longest.as_bytes()))
+                .unwrap_err()
+                .message
+                .starts_with("Restart A")
+        );
+        let longer = format!("restart-browser {}\n", "A".repeat(MAX_BROWSER_NAME + 1));
+        for output in [
+            longer.as_bytes(),
+            b"restart-browser \n",
+            b"restart-browser Helium",
+            b"restart-browser  Helium\n",
+            b"restart-browser Helium \n",
+            b"restart-browser Google  Chrome\n",
+            b"restart-browser Helium\n\n",
+            b"restart-browser Helium.\n",
+            b"restart-browser <b>Helium\n",
+            b"restart-browser H\xc3\xa9lium\n",
+            b"restart-browser\tHelium\n",
+            b"move-app",
+            b"move-app\nmove-app\n",
+            b"Move-app\n",
+            b"ok\n",
+            b"unsafe-switch\n",
+            b"",
+        ] {
+            assert_eq!(
+                parse_answer(answer(Some(3), output)).unwrap_err(),
+                refused(),
+                "{}",
+                String::from_utf8_lossy(output)
+            );
+        }
+        // Only status 3 carries a remedy.
+        for status in [Some(0), Some(1), Some(2), Some(4), None] {
+            for output in [&b"move-app\n"[..], b"restart-browser Helium\n"] {
+                assert_eq!(parse_answer(answer(status, output)).unwrap_err(), refused());
+                assert_eq!(
+                    parse_server_answer(answer(status, output)).unwrap_err(),
+                    unverified_server()
+                );
+            }
+        }
+        // The host's check of the app has no browser: its only remedy is the app place.
+        assert_eq!(
+            parse_server_answer(answer(Some(3), b"move-app\n")).unwrap_err(),
+            move_app()
+        );
+        assert_eq!(
+            parse_server_answer(answer(Some(3), b"restart-browser Helium\n")).unwrap_err(),
+            unverified_server()
+        );
+    }
+
+    /// The entries of `knownBrowsers` in the guard source, one per line:
+    /// `[name, identifier, team, profile root]`.
+    #[cfg(not(target_os = "linux"))]
+    fn guard_browsers() -> Vec<[String; 4]> {
+        let source = include_str!("../../native/ApassyBrowserGuard/main.swift");
+        let start = source
+            .find("\nlet knownBrowsers = [\n")
+            .expect("the list of the guard");
+        let list = &source[start + 1..];
+        let list = &list[..list.find("\n]\n").expect("the end of the list")];
+        list.lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("KnownBrowser("))
+            .map(|line| {
+                assert!(line.ends_with("),"), "one entry per line: {line}");
+                ["name", "identifier", "team", "profileRoot"].map(|key| {
+                    let (_, value) = line
+                        .split_once(&format!(" {key}: \""))
+                        .or_else(|| line.split_once(&format!("({key}: \"")))
+                        .unwrap_or_else(|| panic!("{key} in {line}"));
+                    value[..value.find('"').expect("a closing quote")].to_owned()
+                })
+            })
+            .collect()
+    }
+
+    /// Browsers that install.rs connects on macOS but the guard refuses, each with the
+    /// reason. A browser gets a guard entry only after the signature of its vendor's
+    /// official download is checked (the comment above `knownBrowsers`). Keep this list
+    /// short: each browser here loses logins, fills and saves.
+    #[cfg(not(target_os = "linux"))]
+    const NOT_IN_THE_GUARD: &[&str] = &[];
+
+    /// Each browser that Settings can connect on macOS is one that the guard accepts,
+    /// with the same data folder, and each guard name fits a `restart-browser` answer.
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn the_guard_knows_every_browser_that_can_be_connected() {
+        use crate::browser::install::BROWSERS;
+        let known = guard_browsers();
+        assert!(known.len() >= 2, "{known:?}");
+        for [name, identifier, team, root] in &known {
+            assert_eq!(
+                known.iter().filter(|entry| &entry[1] == identifier).count(),
+                1,
+                "{identifier}"
+            );
+            assert!(
+                team.len() == 10
+                    && team
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()),
+                "{identifier}: {team}"
+            );
+            assert!(
+                !root.is_empty() && !root.starts_with('/') && !root.contains(".."),
+                "{identifier}: {root}"
+            );
+            let answer = format!("restart-browser {name}\n").into_bytes();
+            assert_eq!(
+                parse_answer(Some((Some(GUARD_REMEDY), answer))).unwrap_err(),
+                restart_browser(name),
+                "{identifier}: {name}"
+            );
+            if let Some(browser) = BROWSERS.iter().find(|b| b.bundle_id == identifier) {
+                assert_eq!(browser.dir, root, "{identifier}");
+            }
+        }
+        for id in NOT_IN_THE_GUARD {
+            assert!(BROWSERS.iter().any(|b| b.bundle_id == *id), "{id}");
+            assert!(!known.iter().any(|entry| entry[1] == *id), "{id}");
+        }
+        let missing: Vec<&str> = BROWSERS
+            .iter()
+            .map(|b| b.bundle_id)
+            .filter(|id| !NOT_IN_THE_GUARD.contains(id) && !known.iter().any(|e| e[1] == *id))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "install.rs connects browsers that the guard refuses: {missing:?}"
+        );
     }
 
     #[test]
