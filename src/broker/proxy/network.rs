@@ -6,7 +6,8 @@
 //! in a bubblewrap sandbox with its own network namespace (unit X2 of the s5 plan,
 //! `crate::isolation::linux`): its only way out is a bridge to the proxy port. When
 //! bubblewrap cannot run there, the run starts without a rule and its answer says
-//! why ([`RunNetwork::report`]). On other systems the run has no rule. A program
+//! why ([`RunNetwork::report`]). When seccomp filters do not work there, the run does
+//! not start ([`NoRule::refusal`]). On other systems the run has no rule. A program
 //! that goes around the proxy still holds only placeholders.
 
 use std::io;
@@ -73,6 +74,34 @@ pub struct NoRule {
     pub fix: &'static str,
 }
 
+/// The reason of [`NoRule`] when the system call filter of the sandbox does not work.
+const SECCOMP_MISSING: &str = "seccomp_missing";
+
+impl NoRule {
+    /// The answer of a run that asked for the rule and must not start without it:
+    /// only for `seccomp_missing`. Before the probe tested the filter, such a run
+    /// stopped at its start there, because the init program of every sandbox installs
+    /// the filter. It stays refused, with the cause and the fix. For the other
+    /// reasons the run starts without the rule and its answer says why.
+    pub fn refusal(&self) -> Option<String> {
+        if self.reason != SECCOMP_MISSING {
+            return None;
+        }
+        let mut text =
+            String::from("The sandbox of the run cannot start: seccomp filters do not work here");
+        if !self.detail.is_empty() {
+            text.push_str(&format!(" ({})", self.detail));
+        }
+        text.push('.');
+        if !self.fix.is_empty() {
+            text.push(' ');
+            text.push_str(self.fix);
+        }
+        text.push_str(" The command did not run.");
+        Some(text)
+    }
+}
+
 /// What the process needs: environment variables and, on macOS, a Seatbelt profile;
 /// on Linux, the sandbox plan. The trust files live as long as this value.
 pub struct RunNetwork {
@@ -83,7 +112,8 @@ pub struct RunNetwork {
     pub sandbox_profile: Option<String>,
     /// The bubblewrap sandbox of the run (Linux).
     pub linux: Option<LinuxNet>,
-    /// Why the run has no rule although it asked for one (Linux).
+    /// Why the run has no rule although it asked for one (Linux). A run whose reason
+    /// has a [`NoRule::refusal`] does not start.
     pub no_rule: Option<NoRule>,
     pub ca_file: PathBuf,
     _dir: tempfile::TempDir,
@@ -550,6 +580,36 @@ mod tests {
         assert_eq!(NetworkRule::Netns.as_str(), "netns");
     }
 
+    /// Only `seccomp_missing` refuses a run that asked for the rule, with the cause,
+    /// the detail, and the fix. Each other reason starts the run without the rule. A
+    /// run that does not ask for the rule has no reason, so nothing refuses it.
+    #[test]
+    fn only_missing_seccomp_filters_refuse_a_run_that_needs_the_rule() {
+        let why = |reason| NoRule {
+            reason,
+            detail: "bwrap: prctl(PR_SET_SECCOMP): Invalid argument".to_owned(),
+            fix: "Use a Linux kernel with seccomp filters.",
+        };
+        assert_eq!(
+            why("seccomp_missing").refusal().as_deref(),
+            Some(concat!(
+                "The sandbox of the run cannot start: seccomp filters do not work here ",
+                "(bwrap: prctl(PR_SET_SECCOMP): Invalid argument). ",
+                "Use a Linux kernel with seccomp filters. The command did not run."
+            ))
+        );
+        for reason in [
+            "bwrap_missing",
+            "bwrap_too_old",
+            "userns_blocked",
+            "sandbox_program_missing",
+        ] {
+            assert_eq!(why(reason).refusal(), None, "{reason}");
+        }
+        let open = network_for(PEM, URL, 4100, false).expect("network");
+        assert_eq!(open.no_rule.as_ref().and_then(NoRule::refusal), None);
+    }
+
     #[cfg(target_os = "linux")]
     mod on_linux {
         use super::super::linux::{plan, programs_to_show};
@@ -603,6 +663,62 @@ mod tests {
                 plan(&missing, Ok(dir.path().join("x")), 4100, dir.path()).expect("plan");
             assert!(linux.is_none());
             assert_eq!(no_rule.expect("why").reason, "bwrap_missing");
+        }
+
+        /// Without seccomp filters the rule is `none` with `seccomp_missing`, as the
+        /// probe says, and a run that asked for the rule does not start: the answer
+        /// names the cause and the fix of the probe.
+        #[test]
+        fn missing_seccomp_filters_refuse_a_run_that_needs_the_rule() {
+            let dir = TestDir::new("x2-seccomp");
+            let init = dir.file("apassy-sandbox", "");
+            let missing = Availability::SeccompMissing {
+                program: PathBuf::from("/usr/bin/bwrap"),
+                version: MIN_VERSION,
+                detail: "bwrap: prctl(PR_SET_SECCOMP): Invalid argument".to_owned(),
+            };
+            let (linux, no_rule) = plan(&missing, Ok(init), 4100, dir.path()).expect("plan");
+            assert!(linux.is_none());
+            let network = with(NetworkRule::None, None, no_rule);
+            let report = network.report();
+            assert_eq!(report["rule"], "none");
+            assert_eq!(report["reason"], "seccomp_missing");
+            let refusal = network
+                .no_rule
+                .as_ref()
+                .and_then(NoRule::refusal)
+                .expect("refused");
+            assert!(
+                refusal.contains("(bwrap: prctl(PR_SET_SECCOMP): Invalid argument)"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains(missing.report().fix.expect("fix")),
+                "{refusal}"
+            );
+            let marker = dir.path().join("started");
+            let command = [
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "touch \"$1\"".to_owned(),
+                "sh".to_owned(),
+                marker.display().to_string(),
+            ];
+            let err = crate::broker::exec::run_with(
+                &command,
+                dir.path(),
+                None,
+                &[],
+                &[],
+                crate::broker::exec::Network::from(&network),
+                std::time::Duration::from_secs(5),
+            )
+            .expect_err("refused");
+            assert_eq!(
+                crate::broker::exec::sandbox_refusal(&err).as_deref(),
+                Some(refusal.as_str())
+            );
+            assert!(!marker.exists(), "the command never starts");
         }
 
         #[test]

@@ -244,7 +244,7 @@ A probe:
    which bubblewrap installs from standard input (`--seccomp 0`), and runs `true`. A
    kernel without seccomp filters, a container that forbids them, or an architecture
    without a filter fails here; before, the probe said `Ready` and each proxied run
-   then stopped with exit 125.
+   then stopped with exit 125. A proxied run is still refused there (section 6a).
 
 | Result | `network.rule` | `reason` |
 | --- | --- | --- |
@@ -261,8 +261,9 @@ added by X2), for example:
 {"rule":"none","reason":"userns_blocked","detail":"bwrap: setting up uid map: Permission denied","fix":"Let bubblewrap make user namespaces. …"}
 ```
 
-A run without the rule still holds only placeholders. The agent-host launcher (X3)
-refuses to start without the rule, as `apassy-sandbox` fails closed on macOS.
+A run without the rule still holds only placeholders. A proxied run with
+`seccomp_missing` does not start (section 6a). The agent-host launcher (X3) refuses to
+start without the rule, as `apassy-sandbox` fails closed on macOS.
 
 ### Fixes
 
@@ -331,8 +332,9 @@ of this computer when the run asks for it (local runs always do):
 | Found | `network.rule` | What the run gets |
 | --- | --- | --- |
 | `probe()` is `Ready` and `apassy-sandbox` is next to the broker program | `netns` | `Sandbox::for_run(&HostPaths::from_env()?, cwd)` with one bridge: `127.0.0.1:<proxy port>` in the namespace, through a `HostRelay`, to the run proxy. `HTTPS_PROXY` does not change. |
-| bubblewrap missing, too old, user namespaces blocked, or no seccomp filters | `none` with `reason`, `detail`, `fix` (`Availability::report`) | the old run with the user's network; only placeholders |
+| bubblewrap missing, too old, or user namespaces blocked | `none` with `reason`, `detail`, `fix` (`Availability::report`) | the old run with the user's network; only placeholders |
 | `apassy-sandbox` is not next to the broker program (`target/<profile>/` for a Cargo test binary in `deps/`) | `none`, `reason` = `sandbox_program_missing` | as above |
+| no seccomp filters (`seccomp_missing`) | `none`, `reason` = `seccomp_missing` | no run: `start_failed`, "The sandbox of the run cannot start: seccomp filters do not work here (DETAIL). FIX The command did not run." (`NoRule::refusal`) |
 
 The init program is found only next to the running program; there is no environment
 override, because it is PID 1 of every run.

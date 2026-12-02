@@ -571,8 +571,9 @@ Result:
   s5 plan): its own network namespace with one bridge to the proxy port, and its
   own PID namespace, so the F11 read of another process's environment has no
   target there. The run answer says `network.rule` = `netns`, or `none` with the
-  reason and the fix when bubblewrap cannot run. See
-  [isolation-linux.md](isolation-linux.md).
+  reason and the fix when bubblewrap cannot run. Where seccomp filters do not work
+  (`seccomp_missing`), a proxied run does not start (`start_failed`, with the cause
+  and the fix). See [isolation-linux.md](isolation-linux.md).
 - Host tooling: `ps` and `top` cannot start in any `sandbox-exec` profile, so a
   host feature that runs them fails. No SBPL allowance for this was verified.
   The measured Claude Code run did not break.
