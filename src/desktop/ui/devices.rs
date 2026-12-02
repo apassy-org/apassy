@@ -120,8 +120,8 @@ pub(crate) const SHOW_AGENTS_NOTE: &str =
 /// The line of a removed device whose revocation on the relay is not confirmed yet.
 pub(crate) const REVOKING: &str = "Revoking on the relay";
 /// The line of a device whose last removal failed, or whose revocation the relay did not
-/// confirm: the device can no longer answer, but its server may still route to it.
-pub(crate) const NOT_REVOKED: &str = "Not revoked. Try Again";
+/// confirm, in red; its button is "Try Again".
+pub(crate) const NOT_REVOKED: &str = "Not revoked";
 /// The group of the Wi-Fi iPhones (ADR 0028 stage 3).
 pub(crate) const WIFI_GROUP: &str = "Wi-Fi Pairing";
 /// The switch of the Wi-Fi listener.
@@ -321,7 +321,7 @@ pub(crate) struct DeviceEntry {
     pub(crate) last_contact: Option<u64>,
     pub(crate) target: Target,
     /// The last removal of this device failed, or the relay did not revoke it yet: "Not
-    /// revoked. Try Again" under the name.
+    /// revoked" under the name, and "Try Again".
     pub(crate) failed: bool,
     /// The same device in the Apassy Connect account: its removal goes with this one.
     pub(crate) account: Option<AccountDevice>,
@@ -353,12 +353,15 @@ impl DeviceEntry {
             .join(" · ")
     }
 
-    /// The line under the name and its tone: how the device connects, that its removal
-    /// waits for the relay ([`REVOKING`]), or that Apassy Connect did not verify it. This
-    /// Mac has none.
+    /// The line under the name and its tone: how the device connects, that its last
+    /// removal failed ([`NOT_REVOKED`]), that its removal waits for the relay
+    /// ([`REVOKING`]), or that Apassy Connect did not verify it. This Mac has none.
     pub(crate) fn line(&self) -> Option<(&'static str, Tone)> {
         if self.unverified {
             return Some(("Not verified", Tone::Warning));
+        }
+        if self.failed {
+            return Some((NOT_REVOKED, Tone::Critical));
         }
         if self.revoking() {
             return Some((REVOKING, Tone::Neutral));
@@ -366,13 +369,21 @@ impl DeviceEntry {
         self.route.map(|route| (route.line(), route.tone()))
     }
 
+    /// A removed device whose revocation on the relay is on its way: no button, a
+    /// spinner, and a dimmed name.
+    pub(crate) fn waiting(&self) -> bool {
+        self.revoking() && !self.failed
+    }
+
     /// The button of the row: "Remove Device…", "Try Again" after a failed removal, none
-    /// for this Mac or a device that Apassy Connect did not verify.
+    /// for this Mac, a device that Apassy Connect did not verify, or a removal that waits
+    /// for the relay.
     pub(crate) fn button(&self) -> Option<&'static str> {
         match self.target {
             Target::ThisMac => None,
             _ if self.unverified => None,
             _ if self.failed => Some("Try Again"),
+            _ if self.waiting() => None,
             _ => Some(REMOVE_DEVICE),
         }
     }
@@ -562,9 +573,15 @@ impl DevicesView {
         self.direct_on || matches!(self.node, NodeState::On { .. } | NodeState::Locked)
     }
 
-    /// The status line of the section: "3 devices", "This Mac only".
+    /// The status line of the section: "3 devices", "This Mac only". It counts the live
+    /// devices: a removed device whose relay revocation waits or failed is not one.
     pub(crate) fn status_line(&self) -> String {
-        match self.devices.len() {
+        match self
+            .devices
+            .iter()
+            .filter(|device| !device.revoking())
+            .count()
+        {
             0 | 1 => concat!("This ", crate::computer!(), " only").to_owned(),
             count => format!("{count} devices"),
         }
@@ -974,9 +991,14 @@ fn device_row(g: &mut rows::Group<'_>, device: &DeviceEntry, under: bool, now: u
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             // The kind and the roles ("iPhone · Approves runs") are the
-                            // hover text of the name and its VoiceOver description.
-                            let name =
-                                ui.add(Label::new(rows::label_text(&device.name)).truncate());
+                            // hover text of the name and its VoiceOver description. A
+                            // removal that waits for the relay dims the name.
+                            let text = if device.waiting() {
+                                kit::text(&device.name, Font::Body).color(kit::palette().secondary)
+                            } else {
+                                rows::label_text(&device.name)
+                            };
+                            let name = ui.add(Label::new(text).truncate());
                             ui.ctx().accesskit_node_builder(name.id, |node| {
                                 node.set_description(detail.as_str());
                             });
@@ -985,11 +1007,7 @@ fn device_row(g: &mut rows::Group<'_>, device: &DeviceEntry, under: bool, now: u
                                 kit::cap_toned(ui, THIS_DEVICE, Tone::Neutral);
                             }
                         });
-                        if device.failed {
-                            ui.label(
-                                kit::text(NOT_REVOKED, Font::Callout).color(Tone::Critical.text()),
-                            );
-                        } else if let Some((line, tone)) = device.line() {
+                        if let Some((line, tone)) = device.line() {
                             let color = match tone {
                                 Tone::Neutral => kit::palette().secondary,
                                 tone => tone.text(),
@@ -1006,6 +1024,8 @@ fn device_row(g: &mut rows::Group<'_>, device: &DeviceEntry, under: bool, now: u
                         // "Remove MacBook Pro".
                         let spoken = format!("Remove {}", device.name);
                         clicked = named_button(ui, label, &spoken, Style::Bordered).clicked();
+                    } else if device.waiting() {
+                        ui.add(egui::Spinner::new().size(14.0));
                     }
                     if let Some(at) = device.last_contact {
                         ui.label(rows::value(last_contact(at, now)).size(12.0));
@@ -2413,7 +2433,7 @@ mod live;
 
 /// The device that a removal is for, by what it is: its [`Target`] without the address
 /// of a Linux node, which can change while the node stays the same. A failed removal is
-/// kept by it, so "Not revoked. Try Again" never marks another device of the same name.
+/// kept by it, so "Not revoked" never marks another device of the same name.
 #[cfg(feature = "vault")]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RevokeIdentity {
@@ -2640,18 +2660,65 @@ mod revoke_choice_tests {
         assert!(watch_choices(&devices, 3).is_empty());
     }
 
-    /// A removed device whose relay revocation waits says so under its name.
+    /// A removed device whose relay revocation is on its way says so under its name and
+    /// has no button; one whose revocation failed says "Not revoked" in red, with Try
+    /// Again. A live device has Remove Device….
     #[test]
-    fn a_pending_row_says_revoking_on_the_relay() {
-        let pending = entry("Old iPhone", Kind::Iphone, true, 7);
-        assert_eq!(pending.line(), Some((REVOKING, Tone::Neutral)));
-        assert_eq!(pending.button(), Some("Try Again"));
-        let mut waiting = pending.clone();
+    fn a_pending_row_has_no_button_and_a_failed_one_tries_again() {
+        let failed = entry("Old iPhone", Kind::Iphone, true, 7);
+        assert_eq!(failed.line(), Some((NOT_REVOKED, Tone::Critical)));
+        assert_eq!(failed.button(), Some("Try Again"));
+        assert!(!failed.waiting());
+        let mut waiting = failed.clone();
         waiting.failed = false;
         assert_eq!(waiting.line(), Some((REVOKING, Tone::Neutral)));
-        assert_eq!(waiting.button(), Some(REMOVE_DEVICE));
+        assert_eq!(waiting.button(), None);
+        assert!(waiting.waiting());
         let live = entry("iPhone", Kind::Iphone, false, 9);
         assert_eq!(live.line(), Some((OWN_SERVER, Tone::Neutral)));
+        assert_eq!(live.button(), Some(REMOVE_DEVICE));
+        // A failed removal of a live device (the node did not answer) says the same.
+        let mut node_failed = live.clone();
+        node_failed.failed = true;
+        assert_eq!(node_failed.line(), Some((NOT_REVOKED, Tone::Critical)));
+        assert_eq!(node_failed.button(), Some("Try Again"));
+    }
+
+    /// The header counts the live devices: a removal that waits for the relay or failed
+    /// there is no device any more.
+    #[test]
+    fn the_count_leaves_out_removals_that_wait_or_failed() {
+        let view = |devices: Vec<DeviceEntry>| DevicesView {
+            node: NodeState::Off,
+            problem: None,
+            locked: false,
+            direct_on: false,
+            can_move: false,
+            can_move_connect: false,
+            connect_pending: false,
+            devices,
+            notes: Vec::new(),
+            wifi: None,
+            requests: None,
+            own_server: None,
+            legacy: None,
+            old_server_entry: false,
+            advanced: false,
+            now: 0,
+        };
+        let this = DeviceEntry::new("Studio", Kind::Mac, None, Target::ThisMac);
+        let mut waiting = entry("Old Watch", Kind::Watch, true, 10);
+        waiting.failed = false;
+        let failed = entry("Old iPhone", Kind::Iphone, true, 7);
+        let live = entry("iPhone", Kind::Iphone, false, 9);
+        assert_eq!(
+            view(vec![this.clone(), live, waiting.clone(), failed.clone()]).status_line(),
+            "2 devices"
+        );
+        assert_eq!(
+            view(vec![this, waiting, failed]).status_line(),
+            concat!("This ", crate::computer!(), " only")
+        );
     }
 
     fn names(rows: &[DeviceEntry]) -> Vec<String> {

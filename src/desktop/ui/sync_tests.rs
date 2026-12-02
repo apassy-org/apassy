@@ -5249,7 +5249,7 @@ fn hosted_target(row: &super::devices::DeviceEntry) -> Option<(String, Option<u6
 }
 
 /// A failed revoke is kept by the device, never by its name. A new iPhone with the name
-/// of an old one whose revoke failed is not marked "Not revoked. Try Again" (its Try
+/// of an old one whose revoke failed is not marked "Not revoked" (its Try
 /// Again would revoke the new one). The row that is marked is the failed device, and its
 /// Try Again revokes only that device, not a new one of the same name.
 #[test]
@@ -5455,8 +5455,9 @@ fn a_hosted_revoke_says_revoked_only_after_the_relay_confirms_each_device() {
 }
 
 /// Settings › Devices while a removal waits for the relay: the iPhone and its watch stay
-/// in the list with "Revoking on the relay" and Remove Device…, never "revoked"; the same
-/// device of the Apassy Connect account is due only once the relay confirmed both.
+/// in the list with "Revoking on the relay" and no button, never "revoked", and the
+/// header does not count them; the same device of the Apassy Connect account is due only
+/// once the relay confirmed both.
 #[test]
 fn the_devices_pane_lists_a_removal_until_the_relay_confirms_it() {
     use super::devices::{NOT_REVOKED, REMOVE_DEVICE, REVOKING};
@@ -5483,14 +5484,20 @@ fn the_devices_pane_lists_a_removal_until_the_relay_confirms_it() {
     }
     assert_eq!(text.matches(REVOKING).count(), 2, "{text}");
     assert!(!text.contains(NOT_REVOKED), "{text}");
+    assert!(!text.contains(REMOVE_DEVICE), "no button: {text}");
     let view = super::devices::view_for_test(&a);
     let pending: Vec<_> = view.devices.iter().filter(|row| row.revoking()).collect();
     assert_eq!(pending.len(), 2, "{:?}", view.devices);
     assert!(
         pending
             .iter()
-            .all(|row| !row.failed && row.button() == Some(REMOVE_DEVICE)),
+            .all(|row| !row.failed && row.waiting() && row.button().is_none()),
         "{pending:?}"
+    );
+    assert_eq!(
+        view.status_line(),
+        concat!("This ", crate::computer!(), " only"),
+        "the removed devices are not counted"
     );
     assert!(a.ui.devices.accounts_due.is_empty());
 
@@ -5514,7 +5521,7 @@ fn the_devices_pane_lists_a_removal_until_the_relay_confirms_it() {
 }
 
 /// A removal that the relay did not confirm never removes the same device of the Apassy
-/// Connect account: the row says "Not revoked. Try Again" instead.
+/// Connect account: the row says "Not revoked", with Try Again, instead.
 #[test]
 fn an_unconfirmed_removal_never_removes_the_account_device() {
     let folders = folders();
@@ -5561,7 +5568,9 @@ fn an_unconfirmed_removal_never_removes_the_account_device() {
     assert!(a.ui.devices.accounts_due.is_empty(), "never due");
     super::open_settings(&mut a, super::SettingsSection::Devices);
     let text = frames(&mut a);
-    assert!(text.contains(super::devices::NOT_REVOKED), "{text}");
+    for expected in [super::devices::NOT_REVOKED, "Try Again"] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
     assert!(a.ui.devices.accounts_due.is_empty());
 }
 
@@ -5600,7 +5609,7 @@ fn a_device_removed_before_shows_as_waiting_and_goes_at_the_unlock() {
 }
 
 /// A relay revocation that fails is never a success: the device can no longer answer,
-/// the removed row keeps the revocation, Devices lists it with "Not revoked. Try Again",
+/// the removed row keeps the revocation, Devices lists it with "Not revoked" and Try Again,
 /// and it goes again by itself only after a wait that doubles. The next vault session
 /// (also after a quit) and Try Again send it at once, until the relay confirms.
 #[test]
@@ -5646,7 +5655,7 @@ fn a_failed_hosted_revocation_stays_pending_until_the_relay_confirms() {
     }
     super::open_settings(&mut a, super::SettingsSection::Devices);
     let text = frames(&mut a);
-    for expected in [left.name.as_str(), "Not revoked. Try Again"] {
+    for expected in [left.name.as_str(), super::devices::NOT_REVOKED, "Try Again"] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
 
@@ -5707,7 +5716,7 @@ fn a_failed_hosted_revocation_stays_pending_until_the_relay_confirms() {
     assert!(a.questions_unconfirmed_revocations().is_empty());
     assert!(!live_on_relay(&relay, &team, left.relay_device_id));
     let text = frames(&mut a);
-    assert!(!text.contains("Not revoked. Try Again"), "{text}");
+    assert!(!text.contains(super::devices::NOT_REVOKED), "{text}");
 }
 
 /// A `404` is never a confirmation: the relay says it also to a member that may not
