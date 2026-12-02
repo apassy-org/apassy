@@ -13,6 +13,8 @@ struct ItemEditorView: View {
     @State private var confirmsDiscard = false
     @State private var showsOptionalDetails = false
     @State private var scanNote: String?
+    /// The editor is closing: every `SecretInput` shows an empty field (see `leaveEditor`).
+    @State private var closing = false
 
     struct GeneratorTarget: Identifiable {
         let name: String
@@ -95,12 +97,13 @@ struct ItemEditorView: View {
                 }
             }
             .disabled(model.isSaving)
+            .environment(\.blanksSecretInputs, closing)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel", role: .cancel, action: cancel)
-                        .disabled(model.isSaving)
+                        .disabled(model.isSaving || closing)
                         .confirmationDialog(
                             model.moveFailure == nil ? "Discard changes?" : "Leave the saved item?",
                             isPresented: $confirmsDiscard, titleVisibility: .visible
@@ -131,7 +134,7 @@ struct ItemEditorView: View {
                     } label: {
                         if model.isSaving { ProgressView() } else { Text("Save") }
                     }
-                    .disabled(model.isSaving)
+                    .disabled(model.isSaving || closing)
                 }
             }
             .sheet(item: $generatorField) { target in
@@ -150,10 +153,21 @@ struct ItemEditorView: View {
         }
     }
 
+    /// Closes the editor with its secret fields empty. iOS takes a form with a user name and a
+    /// secure field for a sign-in and, when the fields leave the screen, reads them and offers to
+    /// keep the password in Apple Passwords (Apple asks a sign-in to clear its fields only after
+    /// that read). Saving an item is no sign-in: the fields go blank first, so there is nothing to
+    /// read. The values stay in the model.
     private func leaveEditor() {
-        guard !model.isSaving else { return }
+        guard !model.isSaving, !closing else { return }
         model.reportSavedResult(to: onSaved)
-        dismiss()
+        closing = true
+        Task {
+            // A state change draws at the next update; a short wait puts that update before the
+            // sheet starts to leave.
+            try? await Task.sleep(for: .milliseconds(100))
+            dismiss()
+        }
     }
 
     private func cancel() {
@@ -370,6 +384,11 @@ struct ItemEditorView: View {
     }
 }
 
+extension EnvironmentValues {
+    /// Set by `ItemEditorView` while it closes: every `SecretInput` shows an empty field.
+    @Entry var blanksSecretInputs = false
+}
+
 /// A secret that the owner types: hidden with a show button, or in several lines for a key.
 struct SecretInput: View {
     let placeholder: String
@@ -377,27 +396,25 @@ struct SecretInput: View {
     var multiline = false
     var onGenerate: (() -> Void)?
     @State private var shows = false
+    @Environment(\.blanksSecretInputs) private var blank
 
     var body: some View {
+        // While the editor closes, the field shows nothing; the value stays in `text`.
+        let shown = blank ? .constant("") : $text
         HStack(spacing: 12) {
             Group {
                 if multiline {
                     // A key is pasted in several lines; a secure field would join them.
-                    TextField(placeholder, text: $text, axis: .vertical)
+                    TextField(placeholder, text: shown, axis: .vertical)
                         .font(.footnote.monospaced())
                         .lineLimit(3...8)
                 } else if shows {
-                    TextField(placeholder, text: $text)
+                    TextField(placeholder, text: shown)
                         .font(.body.monospaced())
                 } else {
-                    SecureField(placeholder, text: $text)
+                    SecureField(placeholder, text: shown)
                 }
             }
-            // A secret stored in the vault, not a password of this app. Untagged, iOS guesses: a
-            // secure field is a password, a form with a user name is a sign-in, and once Save
-            // closes the editor it offers to keep both in Apple Passwords. Of the content types
-            // for secrets, only a one-time code is not a credential that iOS saves.
-            .textContentType(.oneTimeCode)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             if !multiline {

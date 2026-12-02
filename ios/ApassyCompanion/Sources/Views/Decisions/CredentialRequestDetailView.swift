@@ -89,9 +89,6 @@ struct CredentialRequestDetailView: View {
       HStack {
         if field.secret {
           SecureField(label, text: text)
-            // Saved in the vault for the agent: as in the item editor (`SecretInput`), not a
-            // password that iOS should offer to keep in Apple Passwords.
-            .textContentType(.oneTimeCode)
           PasteButton(payloadType: String.self) { strings in
             guard let pasted = strings.first else { return }
             Task { @MainActor in model.setValue(pasted, for: r, at: index) }
