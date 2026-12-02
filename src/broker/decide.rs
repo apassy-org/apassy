@@ -73,6 +73,10 @@ pub struct BrokerContext {
     pub model_gate: Option<Arc<dyn ModelGate>>,
     /// User requests from host hooks (goal item B6).
     pub prompts: Arc<PromptStore>,
+    /// The private folder where a capture copies a program of the user before it runs
+    /// (`programs` next to the broker socket, in the data folder that the agent sandbox
+    /// denies). Empty: such a program does not run.
+    pub program_dir: std::path::PathBuf,
 }
 
 /// Opt-in local evaluation: the same run policy and authorization recheck, without

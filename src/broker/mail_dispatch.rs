@@ -723,6 +723,7 @@ mod tests {
                 prompts: Arc::new(super::super::prompts::PromptStore::new(vec![
                     temp.path().to_path_buf(),
                 ])),
+                program_dir: std::path::PathBuf::new(),
             };
             let cwd = temp.path().display().to_string();
             let action = Action::PrepareMailTask {

@@ -266,9 +266,11 @@ impl ZeroizeOnDrop for Captured {}
 
 /// Capture mode (ADR 0025 §6): run `command` in `cwd` with the base environment and
 /// `path` and without a secret, as [`run`] does, and keep the standard output as it
-/// came. The caller validates the command. The output is a secret from now on.
+/// came. The caller validates the command. The output is a secret from now on. `arg0`:
+/// the name that the program sees as `argv[0]` (else its path).
 pub fn capture(
     command: &[String],
+    arg0: Option<&std::ffi::OsStr>,
     cwd: &Path,
     path: Option<&str>,
     timeout: Duration,
@@ -280,7 +282,25 @@ pub fn capture(
         &[],
         Network::default(),
         timeout,
-        |cmd| cmd.spawn(),
+        |cmd| {
+            if let Some(arg0) = arg0 {
+                std::os::unix::process::CommandExt::arg0(cmd, arg0);
+            }
+            // A program copy that was just written (`agent_items::stage_program`) can be
+            // busy for a moment on Linux while another thread of the broker starts a
+            // process: try again a few times.
+            let busy = Some(rustix::io::Errno::TXTBSY.raw_os_error());
+            let mut tries = 0;
+            loop {
+                match cmd.spawn() {
+                    Err(error) if error.raw_os_error() == busy && tries < 5 => {
+                        tries += 1;
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    spawned => return spawned,
+                }
+            }
+        },
     )?;
     raw.stderr.zeroize();
     Ok(Captured {
@@ -874,8 +894,14 @@ mod tests {
             "-c".to_owned(),
             "printf 'FAKE-captured-4410\\n'; echo FAKE-stderr-4410 >&2; echo \"n=${DEMO_TOKEN:-none}\"".to_owned(),
         ];
-        let out =
-            capture(&command, Path::new("/tmp"), None, Duration::from_secs(10)).expect("capture");
+        let out = capture(
+            &command,
+            None,
+            Path::new("/tmp"),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("capture");
         assert_eq!(out.exit_code, Some(0));
         assert!(!out.truncated && !out.timed_out);
         assert_eq!(&out.stdout[..], b"FAKE-captured-4410\nn=none\n");
@@ -885,7 +911,8 @@ mod tests {
             "-c".to_owned(),
             "head -c 70000 /dev/zero | tr '\\0' 'a'".to_owned(),
         ];
-        let out = capture(&big, Path::new("/tmp"), None, Duration::from_secs(10)).expect("big");
+        let out =
+            capture(&big, None, Path::new("/tmp"), None, Duration::from_secs(10)).expect("big");
         assert!(out.truncated);
         assert_eq!(out.stdout.len(), MAX_OUTPUT_BYTES);
     }

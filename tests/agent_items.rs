@@ -737,6 +737,142 @@ fn an_allowed_program_that_changes_before_the_run_does_not_run() {
     assert!(marker.exists());
 }
 
+/// Owner decision D2: a known token command of a program of the user that the owner
+/// allowed runs again without a question while the program has the allowed content.
+/// Another content asks again and says so; another agent or project asks; a forgotten
+/// program asks.
+#[test]
+fn an_allowed_program_of_the_user_is_remembered_by_its_content() {
+    use std::os::unix::fs::PermissionsExt;
+    // No test runs a real token CLI.
+    if KNOWN_DIRS
+        .iter()
+        .any(|dir| Path::new(dir).join("op").exists())
+    {
+        eprintln!("skipped: op is installed in a system folder");
+        return;
+    }
+    let fx = fixture(WAIT);
+    let bin = fx.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let tool = bin.join("op");
+    let runs = fx.dir.path().join("runs");
+    let canary = "FAKE-op-canary-4411";
+    let write_tool = |comment: &str| {
+        let new = bin.join("op.new");
+        std::fs::write(
+            &new,
+            format!(
+                "#!/bin/sh\n# {comment}\necho run >> {}\nprintf {canary}\n",
+                runs.display()
+            ),
+        )
+        .expect("tool");
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        std::fs::rename(&new, &tool).expect("rename");
+    };
+    let count = || std::fs::read_to_string(&runs).map_or(0, |text| text.lines().count());
+    write_tool("first");
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let command = ["op", "read", "op://Synthetic/Item/token"];
+    let action = || capture_action(&fx, Some("Synthetic op token"), &command, &path, None);
+    let spawn_as = |token: &str, action: Action| {
+        let (socket, token) = (fx.socket.clone(), token.to_owned());
+        std::thread::spawn(move || {
+            client::send_with(
+                &socket,
+                &token,
+                action,
+                SendOptions {
+                    host_session: None,
+                    timeout: Some(Duration::from_secs(60)),
+                },
+            )
+            .expect("broker answer")
+        })
+    };
+    let rows = |agent: u64| with_vault(&fx, |vault| vault.program_approvals(agent).unwrap());
+
+    // The first use asks, and says that the answer is kept for this program.
+    let call = spawn_send(&fx, action());
+    let run = question(&fx);
+    assert_eq!(run.command[0], tool.display().to_string());
+    assert!(run.risk.contains("not from the system"), "{}", run.risk);
+    assert!(
+        run.risk.contains("without asking until it changes"),
+        "{}",
+        run.risk
+    );
+    assert!(!run.risk.contains("changed since"), "{}", run.risk);
+    assert_eq!(count(), 0, "it ran before the answer");
+    allow_once(&fx, run);
+    let item = item_of(&call.join().expect("capture"));
+    assert_eq!(reveal(&fx, item), canary);
+    assert_eq!(count(), 1);
+    let kept = rows(fx.agent_id);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].path, tool.display().to_string());
+    assert_eq!(kept[0].project_label, "project");
+
+    // The same program: no question.
+    let again = send(&fx, action());
+    assert_eq!(item_of(&again), item);
+    assert_eq!(count(), 2);
+    assert!(fx.broker.approvals().pending().is_empty());
+
+    // Another agent asks, and so does another project.
+    let call = spawn_as(&fx.other_token, action());
+    let run = question(&fx);
+    assert!(run.risk.contains("not from the system"), "{}", run.risk);
+    allow_once(&fx, run);
+    assert!(call.join().expect("other agent").ok);
+    let other = fx.dir.path().join("other-project");
+    std::fs::create_dir_all(other.join(".git")).expect("other project");
+    let other = std::fs::canonicalize(other).expect("canonical");
+    let mut elsewhere = action();
+    if let Action::CaptureCredential { cwd, .. } = &mut elsewhere {
+        *cwd = Some(other.display().to_string());
+    }
+    let call = spawn_send(&fx, elsewhere);
+    allow_once(&fx, question(&fx));
+    assert!(call.join().expect("other project").ok);
+    assert_eq!(rows(fx.agent_id).len(), 2);
+    assert_eq!(count(), 4);
+
+    // Another content asks again and says that the program changed.
+    write_tool("second");
+    let call = spawn_send(&fx, action());
+    let run = question(&fx);
+    assert!(
+        run.risk
+            .starts_with("This program changed since you approved it."),
+        "{}",
+        run.risk
+    );
+    assert!(run.risk.contains("not from the system"), "{}", run.risk);
+    assert_eq!(count(), 4, "the changed program ran before the answer");
+    allow_once(&fx, run);
+    assert!(call.join().expect("changed").ok);
+    assert_eq!(count(), 5);
+    assert!(send(&fx, action()).ok, "the new content is kept");
+    assert_eq!(count(), 6);
+
+    // A forgotten program asks again, as a new one.
+    let id = rows(fx.agent_id)
+        .into_iter()
+        .find(|row| row.project_label == "project")
+        .expect("row")
+        .id;
+    assert!(with_vault(&fx, |vault| vault
+        .forget_program(fx.agent_id, id)
+        .unwrap()));
+    let call = spawn_send(&fx, action());
+    let run = question(&fx);
+    assert!(!run.risk.contains("changed since"), "{}", run.risk);
+    allow_once(&fx, run);
+    assert!(call.join().expect("forgotten").ok);
+}
+
 /// The Keychain tool never runs: not through a shell with `-c`, a wrapper, or (macOS) a
 /// link with another name. No question is asked.
 #[test]

@@ -2245,6 +2245,7 @@ fn demo_facts(
         oauth: remote,
         can_see,
         note: String::new(),
+        programs: Vec::new(),
     })
 }
 
