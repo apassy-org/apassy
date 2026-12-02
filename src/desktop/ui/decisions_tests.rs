@@ -3984,7 +3984,14 @@ mod window_check {
         let (mut app, item_id) = unlocked_app_with_item(&dir);
         let queue = queue_of(&mut app, &dir);
         let (first_waiter, first) = guarded(&app, &queue, item_id, 1, "Codex");
-        // The second question ends after a few seconds without an answer.
+        // The window sees the first question first; then a second question comes, which
+        // ends after a few seconds without an answer.
+        let screen = WindowScreen::new();
+        screen.frames(&mut app, 3);
+        assert_eq!(
+            open_check(&app),
+            Some((OwnerAction::ApproveRun(first.clone()), Some(true)))
+        );
         let (second_waiter, second) = {
             let before: Vec<u64> = queue.pending().iter().map(|run| run.id).collect();
             let epoch = app.owner_ui.session.epoch().expect("unlocked");
@@ -4023,8 +4030,12 @@ mod window_check {
             };
             (waiter, second)
         };
-        let screen = WindowScreen::new();
-        screen.frames(&mut app, 3);
+        screen.frames(&mut app, 2);
+        assert_eq!(
+            open_check(&app).map(|(action, _)| action),
+            Some(OwnerAction::ApproveRun(first.clone())),
+            "the first question keeps its place, with less time left than the second"
+        );
         // Touch ID passes for the first question, but only after it went.
         let proof = app
             .owner_gate()
@@ -4344,10 +4355,6 @@ mod window_check {
         let dir = TempDir::new().unwrap();
         let (mut app, item_id) = unlocked_app_with_item(&dir);
         let queue = queue_of(&mut app, &dir);
-        let BrokerState::Running(handle) = &app.broker else {
-            panic!("the broker runs");
-        };
-        let timeout = handle.approval_timeout().as_secs();
         let worker = QuestionsWorker::start(
             Arc::clone(&queue),
             app.owner_ui.session.shared_vault(),
@@ -4360,6 +4367,9 @@ mod window_check {
             },
         );
         let (waiter, local) = guarded(&app, &queue, item_id, 1, "Codex");
+        // The local question shows its own deadline: the remote one ends in as many
+        // whole seconds, so by time left alone the two would cross every second.
+        let local_left = queue.pending_with_left()[0].1.as_secs_f64().ceil() as u64;
         let mut pending = run(
             "claude-code",
             question(vec![item(item_id, "Guarded key")], &[]),
@@ -4380,7 +4390,7 @@ mod window_check {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_secs();
-        opened.record.expires_at = now + timeout;
+        opened.record.expires_at = now + local_left;
         worker.insert_remote_for_test(opened);
         app.owner.questions = Some(worker);
         let screen = WindowScreen::new();
@@ -4700,15 +4710,19 @@ mod window_check {
                 ..QuestionsConfig::default()
             },
         );
-        let mut pending = run(
-            "claude-code",
-            question(vec![item(item_id, "Guarded key")], &[]),
-        );
-        pending.id = 41;
-        let opened = remote_opened(&pending);
+        // Each card names a run of its own: the window remembers a run that it saw once.
+        let opened = |id: u64| {
+            let mut pending = run(
+                "claude-code",
+                question(vec![item(item_id, "Guarded key")], &[]),
+            );
+            pending.id = id;
+            remote_opened(&pending)
+        };
         // The card as a newer asking computer seals it (v2): its owner prompt names the
         // kind of reason. The run of a card has no reason on this computer.
-        let v2 = |reason: crate::broker::route_diagnostics::ReasonKind| {
+        let v2 = |id: u64, reason: crate::broker::route_diagnostics::ReasonKind| {
+            let opened = opened(id);
             let mut asked = opened.run.clone();
             asked.question.reason = reason;
             let mut sealed = opened.clone();
@@ -4733,9 +4747,12 @@ mod window_check {
         };
         // A card v1 names no reason, and a cloud run of a card v2 is a cloud run: both
         // keep their buttons. The same question again replaces the one before.
+        let mut prompted_v1 = v2(43, ReasonKind::Other);
+        prompted_v1.card.v = 1;
         for (label, card) in [
-            ("card v1", opened.clone()),
-            ("cloud run", v2(ReasonKind::CloudAgent)),
+            ("card v1", opened(41)),
+            ("cloud run", v2(42, ReasonKind::CloudAgent)),
+            ("card v1 with an owner prompt", prompted_v1),
         ] {
             let remote_id = insert(&app, card);
             let window = screen.frames(&mut app, 4);
@@ -4745,7 +4762,7 @@ mod window_check {
             );
             assert!(app.owner.check.is_none(), "{label} ({remote_id})");
         }
-        let sealed = v2(ReasonKind::Other);
+        let sealed = v2(44, ReasonKind::Other);
         let remote_id = insert(&app, sealed.clone());
         screen.frames(&mut app, 3);
         let dialog = app.owner.check.as_ref().expect("the check starts");
