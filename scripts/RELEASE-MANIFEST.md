@@ -8,12 +8,12 @@ A build without provisioned public roots refuses updates with an explicit diagno
 No production release key or test key is checked in. Unit tests generate ephemeral
 keys in memory under `cfg(test)`; these are absent from ordinary builds.
 
-This change does not configure CI secrets or change existing release workflows.
-The existing DMG workflow still produces an **unsigned** manifest; that alone is
-not consumable by the PQ updater. The following explicit offline signing and
-verified staging handoff supplies the missing proof. It publishes nothing.
-Do not claim a private RC or production update is ready until root provisioning,
-Apple checks, artifact signing and actual delivery have been independently verified.
+No private signing key is configured in CI. The normal Release workflow now
+produces an attested, downloadable **offline-signing handoff**, never a public
+unsigned manifest. The production boundary is `scripts/promote-pq-release.py`,
+which verifies the operator's signature against the exact already-notarized image
+and all original metadata before any public R2 write. A missing proof is a hard
+failure. The workflow's successful staging run is not a published release.
 
 ## Build the tool
 
@@ -53,8 +53,16 @@ The second variable is only used when all compiled roots have channel
 `private-staging`. Replace the illustrative origin with an actual operator-owned
 HTTPS origin. Production roots use the built-in production origin. Variables are
 compile-time inputs (`option_env!`), not runtime environment trust overrides.
-Pass them to the actual Rust build, including the build of prebuilt CI artifacts;
-setting them only at packaging time does not change compiled trust. Rebuild if
+For production CI, the owner sets the non-secret repository configuration variable
+`APASSY_RELEASE_ROOTS_JSON` to the exact authenticated JSON file bytes (the keygen
+output has no trailing newline). Only a push to main receives this variable at the
+actual `release-binaries` Rust build; pull requests and development branches do
+not receive production trust. Release checks that the hashed immutable CI binary
+contains those exact configured bytes before Apple signing. An unprovisioned or
+changed root configuration refuses a real release. The root fingerprint and IDs
+are recorded in `release-trust.json`, attested and included in the handoff. Promotion
+reads them back from the final Apple-signed binary too. Setting roots only at
+packaging time cannot change compiled trust. Rebuild if
 public roots change. The build operator must record source commit, public roots
 fingerprint and origin in the build evidence. Never install a root downloaded from
 `latest.json`, a mutable URL, or user-writable preferences.
@@ -94,13 +102,88 @@ scripts/stage-pq-release.sh roots.json signed.json Apassy-VERSION.dmg VERSION FU
 ```
 
 This creates a new directory and re-verifies the copied bytes. Do not publish a
-partial directory after failure. Publication is a separate operator action: serve
-the exact image under `/download/Apassy-VERSION.dmg` and, when `file` is
-`Apassy.dmg`, under `/download/Apassy.dmg`; publish exact `latest.json` bytes last.
-No pretty-printing, CDN transformation or newline is allowed. Fetch those live
-bytes and verify them again against the approved public file and release identity.
-Exercise a provisioned previous-version app through download, restart/install and
-post-install identity checks. Synthetic unit tests do not establish this live path.
+partial directory after failure. For private staging, publication is a separate operator action: serve the exact
+image under `/download/Apassy-VERSION.dmg` and, when `file` is `Apassy.dmg`, under
+`/download/Apassy.dmg`; publish exact `latest.json` bytes last. No pretty-printing,
+CDN transformation or trailing newline is allowed. Exercise a provisioned previous
+version through download/restart/install. Synthetic tests do not establish that
+live path.
+
+## Normal production publication: exact offline handoff
+
+The owner first provisions the public configuration above; no agent generates or
+installs a production key. A green release-eligible CI main push uses the normal
+immutable-binary, coordinated-version and anti-republish checks. Release verifies
+the compiled public roots, performs all existing Developer ID/provider/notarization
+checks, and creates Actions artifact
+`apassy-offline-signing-VERSION-RELEASE_ATTEMPT`. It contains:
+
+- The exact final `Apassy-VERSION.dmg` (never rebuilt after offline signing).
+- `latest.unsigned.json`, with the exact image digest/size and source identity.
+- Attested `stage.json` identifying repository, commit, Release run/attempt and
+  source CI run/artifact-producing attempt.
+- Attested `release-trust.json`, `macos-binaries.json` and the SPDX SBOM.
+
+Download from the approved successful **Release** run, not the CI binary run:
+
+```
+gh run download RELEASE_RUN_ID --repo apassy-org/apassy --name apassy-offline-signing-VERSION-RELEASE_ATTEMPT --dir /new/offline-stage
+```
+
+The handoff and source CI binary artifacts have a seven-day retention window.
+Complete offline signing/promotion in that window; expired evidence fails closed.
+Do not substitute a second rebuild or a new notarization of the same version.
+Verify the unsigned handoff's GitHub attestations on the controlled transfer
+machine before the operator signs (use each of `stage.json`, `release-trust.json`,
+`latest.unsigned.json`, `macos-binaries.json`, and the DMG):
+
+```
+gh attestation verify /new/offline-stage/Apassy-VERSION.dmg --repo apassy-org/apassy --signer-workflow apassy-org/apassy/.github/workflows/release.yml --source-ref refs/heads/main --source-digest FULL_COMMIT --deny-self-hosted-runners
+```
+
+On the offline signing machine, inspect the approved identity and public-root
+fingerprint; sign the unchanged `latest.unsigned.json` and exact DMG with the
+independent production key using the `sign` command above. Return **only** the
+signed manifest; never bring the private key to CI or the promotion machine.
+
+Use a clean checkout of FULL_COMMIT on a trusted macOS machine with Python 3.12,
+GitHub CLI, Apple tools, the reviewed `release-manifest` executable, and the
+repository's locked Wrangler install (`site/node_modules`). Prepare dependencies
+using the repository's normal gated install procedure before promotion. The
+operator supplies the independently authenticated production root file and
+expected Developer ID team; neither is selected from downloaded metadata.
+Existing scoped Cloudflare credentials authorize the optional publication step.
+No signing credentials are needed on the promotion machine.
+
+```
+python3.12 scripts/promote-pq-release.py --roots /trusted/production-roots.json --signed-manifest /transfer/signed.json --stage /new/offline-stage --tool /trusted/release-manifest --version VERSION --commit FULL_COMMIT --repository apassy-org/apassy --release-run-id RELEASE_RUN_ID --expected-team APPLE_TEAM
+```
+
+This default command performs read-only remote verification and local artifact
+checks; it does not upload. It checks canonical ML-DSA proof and exact image digest,
+compares every unsigned metadata field with the original attested manifest,
+checks GitHub source provenance and successful Release/CI attempts, reads roots
+from the app, and repeats Developer ID, Gatekeeper, stapled-notarization, exact
+bundle identity and immutable Mach-O hashes. It also checks current main, dated
+release eligibility, all six component versions, v-tags, and strictly higher
+public version. Missing original CI artifact evidence refuses promotion.
+
+Use one designated operator Mac for every production promotion (the normal
+workflow has no public writes), then run the same command with `--publish`. The
+helper holds an exclusive local lock across checkouts on that Mac. Do not run
+promotions on another machine concurrently: this operator path has no distributed
+cross-host lock.
+Every check repeats, including current main and public version immediately before
+writes. This is the only supported normal Mac publication entry. It uploads the
+same verified image under both existing R2 keys, uploads the **signed** manifest
+last, downloads live image/manifest and runs the same cryptographic verifier on
+them. It then removes the prior versioned image; a failed old-image removal only
+warns. A failed upload/readback is not a completed release. Preserve the staged
+artifacts and investigate rather than rebuilding the same version.
+
+The helper publishes only macOS artifacts. The coordinated six-component policy
+and per-component live readbacks still determine completion of the full release.
+No private key or PQ secret enters either workflow or helper.
 
 ## Encoding and verification
 
