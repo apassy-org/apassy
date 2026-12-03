@@ -15,6 +15,7 @@ pub mod browser_fill;
 pub mod calibration;
 pub mod corrections;
 pub mod decide;
+pub mod echo;
 mod evaluation_binding;
 pub mod exec;
 pub mod finetune;
