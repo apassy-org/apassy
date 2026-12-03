@@ -232,6 +232,7 @@ pub(crate) struct Refused {
 /// with the stamped number; its digest is the card's; its time is within
 /// [`PROOF_WINDOW`] of `now`; and the signature verifies over the rebuilt answer string,
 /// with the answer key (Face ID) for Allow and the relay key for Deny.
+#[cfg(test)]
 pub(crate) fn judge_answer(
     team_id: &str,
     qid: &str,
@@ -239,6 +240,29 @@ pub(crate) fn judge_answer(
     digest: &str,
     record: &AnswerRecord,
     devices: &[TrustedDevice],
+    now: u64,
+) -> Result<Verified, Refused> {
+    judge_answer_enrolled(
+        team_id,
+        qid,
+        key,
+        digest,
+        record,
+        devices,
+        &BTreeMap::new(),
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn judge_answer_enrolled(
+    team_id: &str,
+    qid: &str,
+    key: &QuestionKey,
+    digest: &str,
+    record: &AnswerRecord,
+    devices: &[TrustedDevice],
+    enrollments: &BTreeMap<String, crate::vault::OwnerApprovalEnrollment>,
     now: u64,
 ) -> Result<Verified, Refused> {
     let unknown = format!("device {}", record.device_id);
@@ -290,13 +314,33 @@ pub(crate) fn judge_answer(
         ConnectChoice::Deny => Some(device.sign_key.as_slice()),
     };
     let text = connect_answer_string(&body.by, team_id, qid, choice, digest, body.time);
-    match (key, text) {
-        (Some(key), Some(text)) if verify_ecdsa(key, text.as_bytes(), &signature) => Ok(Verified {
+    let valid = if choice == ConnectChoice::Allow
+        && let Some(enrollment) = enrollments.get(&device.uuid)
+    {
+        text.as_ref().is_some_and(|text| {
+            crate::questions::owner_approval_v2::verify_authority(
+                enrollment,
+                &device,
+                crate::questions::owner_approval_v2::Purpose::ConnectAllow,
+                team_id,
+                text.as_bytes(),
+                body.time.saturating_add(PROOF_WINDOW + 1),
+                &signature,
+                now,
+            )
+            .is_ok()
+        })
+    } else {
+        matches!((key, text), (Some(key), Some(text)) if verify_ecdsa(key, text.as_bytes(), &signature))
+    };
+    if valid {
+        Ok(Verified {
             choice,
             device,
             time: body.time,
-        }),
-        _ => refuse(&name, "its signature does not verify"),
+        })
+    } else {
+        refuse(&name, "its signature does not verify")
     }
 }
 
@@ -592,12 +636,25 @@ impl Shared {
             }
             Err(_) => return false,
         };
-        let devices = {
+        let (devices, enrollments) = {
             let mut guard = lock(&self.vault);
-            match Self::vault_of(&mut guard, active) {
-                Some(vault) => vault.trusted_devices().unwrap_or_default(),
-                None => return false,
+            let Some(vault) = Self::vault_of(&mut guard, active) else {
+                return false;
+            };
+            let Ok(devices) = vault.trusted_devices() else {
+                return false;
+            };
+            let mut enrollments = BTreeMap::new();
+            for device in &devices {
+                match vault.owner_approval_enrollment(&device.uuid) {
+                    Ok(Some(enrollment)) => {
+                        enrollments.insert(device.uuid.clone(), enrollment);
+                    }
+                    Ok(None) => {}
+                    Err(_) => return false,
+                }
             }
+            (devices, enrollments)
         };
         let client_name = lock(&self.connects)
             .wanted
@@ -609,13 +666,14 @@ impl Shared {
         let after = attempt.after;
         for answer in answers.iter().filter(|answer| answer.id > after) {
             attempt.after = answer.id;
-            let verified = match judge_answer(
+            let verified = match judge_answer_enrolled(
                 &active.team_id,
                 &attempt.qid,
                 &attempt.key,
                 &attempt.digest,
                 answer,
                 &devices,
+                &enrollments,
                 unix_now(),
             ) {
                 Ok(verified) => verified,
@@ -631,6 +689,26 @@ impl Shared {
                     continue;
                 }
             };
+            // Revalidate the live enrollment and device before applying a decision.
+            let live = {
+                let mut guard = lock(&self.vault);
+                Self::vault_of(&mut guard, active).is_some_and(|vault| {
+                    vault
+                        .trusted_device(&verified.device.uuid)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        == Some(&verified.device)
+                        && vault
+                            .owner_approval_enrollment(&verified.device.uuid)
+                            .is_ok_and(|current| {
+                                current.as_ref() == enrollments.get(&verified.device.uuid)
+                            })
+                })
+            };
+            if !live {
+                continue;
+            }
             // The first valid answer goes to the node, once: no later answer is read.
             attempt.done_reading = true;
             let handler = lock(&self.connects).handler.clone();
@@ -975,5 +1053,102 @@ mod tests {
         host.id = "cr_4".to_owned();
         host.redirect_host = Some("grok example".to_owned());
         assert_eq!(lane.post(host), Err(ConnectPostError::Invalid));
+    }
+    #[test]
+    fn enrolled_connect_allow_requires_its_domain_and_refuses_classical() {
+        use crate::questions::owner_approval_v2 as pq;
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        let phone = phone(TrustedDeviceKind::Iphone);
+        let keypair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[11; 32]).unwrap();
+        let enrollment = crate::vault::OwnerApprovalEnrollment {
+            v: 2,
+            account: "questions-vault:fixture-vault".into(),
+            team: TEAM.into(),
+            vault: "fixture-vault".into(),
+            device: phone.row.uuid.clone(),
+            relay_device_id: 3,
+            epoch: 1,
+            key_id: "00000000-0000-4000-8000-000000000001".into(),
+            public_key: keypair.public_key().as_ref().to_vec(),
+        };
+        let enrollments = BTreeMap::from([(phone.row.uuid.clone(), enrollment.clone())]);
+        let text = connect_answer_string(
+            &phone.row.uuid,
+            TEAM,
+            QID,
+            ConnectChoice::Allow,
+            &digest(),
+            NOW,
+        )
+        .unwrap();
+        for purpose in [
+            pq::Purpose::ConnectAllow,
+            pq::Purpose::Question,
+            pq::Purpose::AccessAllow,
+        ] {
+            let transcript = pq::Context {
+                account: &enrollment.account,
+                team: TEAM,
+                vault: &enrollment.vault,
+                device: &phone.row.uuid,
+                role: pq::Role::Phone,
+                purpose,
+                epoch: 1,
+                expires: NOW + 61,
+                prepared_message: text.as_bytes(),
+            }
+            .transcript(&enrollment.public_key)
+            .unwrap();
+            let mut signature = vec![0; pq::SIGNATURE_BYTES];
+            keypair.sign(&transcript, &mut signature).unwrap();
+            let proof = pq::proof(&signature).unwrap();
+            let body = AnswerBody::connect(
+                QID,
+                &phone.row.uuid,
+                ConnectChoice::Allow,
+                &digest(),
+                NOW,
+                &proof,
+            );
+            let result = judge_answer_enrolled(
+                TEAM,
+                QID,
+                &key(),
+                &digest(),
+                &record(&body, QID, 3),
+                std::slice::from_ref(&phone.row),
+                &enrollments,
+                NOW,
+            );
+            assert_eq!(result.is_ok(), purpose == pq::Purpose::ConnectAllow);
+        }
+        let classical = signed(&phone, &phone.answer, ConnectChoice::Allow, &digest(), NOW);
+        assert!(
+            judge_answer_enrolled(
+                TEAM,
+                QID,
+                &key(),
+                &digest(),
+                &record(&classical, QID, 3),
+                std::slice::from_ref(&phone.row),
+                &enrollments,
+                NOW
+            )
+            .is_err()
+        );
+        let deny = signed(&phone, &phone.relay, ConnectChoice::Deny, &digest(), NOW);
+        assert!(
+            judge_answer_enrolled(
+                TEAM,
+                QID,
+                &key(),
+                &digest(),
+                &record(&deny, QID, 3),
+                std::slice::from_ref(&phone.row),
+                &enrollments,
+                NOW
+            )
+            .is_ok()
+        );
     }
 }

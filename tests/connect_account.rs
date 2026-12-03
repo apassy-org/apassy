@@ -33,7 +33,7 @@ use apassy::vault::Vault;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::common::fake_connect::{FakeConnect, KID};
+use crate::common::fake_connect::FakeConnect;
 use crate::common::fake_relay::FakeRelay;
 
 const PASS: &str = "synthetic-connect-pass";
@@ -520,93 +520,22 @@ fn the_account_key_refuses_every_other_tag() {
     assert_eq!(apassy::connect::SIGNING_TAGS.len(), 12);
 }
 
-/// The entitlement tokens of the vectors verify with the published key and fail with a
-/// changed claim, after `exp`, with another key, another account, or another feature.
+/// Historical Ed25519 tokens and algorithm labels are refused after the v2 cutover.
 #[test]
-fn the_entitlement_vectors_verify_and_fail_as_the_contract_says() {
+fn historical_entitlement_vectors_are_not_online_authority() {
     let v = vectors();
     let ent = &v["entitlement"];
-    let key = EntitlementKey::from_published(
-        ent["kid"].as_str().unwrap(),
-        "Ed25519",
-        ent["public_b64u"].as_str().unwrap(),
-    )
-    .expect("key");
-    assert_eq!(ent["kid"], KID);
-    assert_eq!(ent["public_b64u"], FakeConnect::entitlement_public_key());
-    let other = EntitlementKey {
-        kid: key.kid.clone(),
-        public_key: [7; 32],
-    };
-    for token in ent["tokens"].as_array().unwrap() {
-        let text = token["token"].as_str().unwrap();
-        let claims = &token["claims"];
-        let account = claims["acc"].as_str().unwrap();
-        let iat = claims["iat"].as_u64().unwrap();
-        let exp = claims["exp"].as_u64().unwrap();
-        let read = entitlement::verify(
-            text,
-            std::slice::from_ref(&key),
-            Feature::Brain,
-            account,
-            iat + 10,
+    assert!(
+        EntitlementKey::from_published(
+            ent["kid"].as_str().unwrap(),
+            "Ed25519",
+            ent["public_b64u"].as_str().unwrap()
         )
-        .expect("verifies");
-        assert_eq!(read.exp, exp);
-        assert_eq!(read.group.as_deref(), claims["group"].as_str());
+        .is_none()
+    );
+    for token in ent["tokens"].as_array().unwrap() {
         assert_eq!(
-            entitlement::verify(
-                text,
-                std::slice::from_ref(&key),
-                Feature::Brain,
-                account,
-                exp
-            ),
-            Err(EntitlementError::Expired)
-        );
-        assert_eq!(
-            entitlement::verify(
-                text,
-                std::slice::from_ref(&other),
-                Feature::Brain,
-                account,
-                iat + 10
-            ),
-            Err(EntitlementError::Signature)
-        );
-        assert_eq!(
-            entitlement::verify(
-                text,
-                std::slice::from_ref(&key),
-                Feature::Brain,
-                "acc_aaaaaaaaaa",
-                iat
-            ),
-            Err(EntitlementError::OtherAccount)
-        );
-        // A changed claim breaks the signature.
-        let (payload, signature) = text.split_once('.').unwrap();
-        let mut claims_text = String::from_utf8(decode_b64u(payload).unwrap()).unwrap();
-        claims_text = claims_text.replace("\"exp\":", "\"exp\":9");
-        let forged = format!("{}.{signature}", encode_b64u(claims_text.as_bytes()));
-        assert_eq!(
-            entitlement::verify(
-                &forged,
-                std::slice::from_ref(&key),
-                Feature::Brain,
-                account,
-                iat
-            ),
-            Err(EntitlementError::Signature)
-        );
-        assert_eq!(
-            entitlement::verify(
-                &format!("{text}.x"),
-                std::slice::from_ref(&key),
-                Feature::Brain,
-                account,
-                iat
-            ),
+            entitlement::verify_signed(token["token"].as_str().unwrap(), &[]),
             Err(EntitlementError::Malformed)
         );
     }
@@ -676,6 +605,7 @@ fn creating_an_account_keeps_the_key_in_the_store_and_no_secret_in_the_file() {
         "token",
         "apassy_act_",
         "apassy_rec_",
+        "apassy_rec2_",
         "email",
         "pkcs8",
         "private",
@@ -745,6 +675,13 @@ fn a_lost_creation_answer_is_retried_with_the_same_body() {
     let bodies = creation_bodies(&connect);
     assert_eq!(bodies.len(), 4);
     assert!(bodies.iter().all(|body| *body == bodies[0]), "one body");
+    assert!(bodies[0]["login_pq_public_key"].as_str().is_some());
+    assert!(bodies[0]["login_pq_signature"].as_str().is_some());
+    assert!(account.signer().unwrap().login_pq_active());
+    assert_eq!(
+        bodies[0]["login_pq_public_key"].as_str(),
+        account.signer().unwrap().login_pq_public_key().as_deref()
+    );
     assert_eq!(connect.accounts(), [account.state().account_id.clone()]);
     assert_eq!(connect.live_devices(&account.state().account_id).len(), 1);
     // Nothing of the creation stays pending.
@@ -771,6 +708,10 @@ fn a_pending_creation_is_repeated_by_the_next_try() {
     let pending = a.path.with_file_name("pending-account.json");
     let text = std::fs::read_to_string(&pending).expect("pending creation");
     assert!(!text.contains("apassy_rec_"), "no recovery code: {text}");
+    assert!(
+        !text.contains("apassy_rec2_"),
+        "no v2 recovery code: {text}"
+    );
     let first = creation_bodies(&connect);
     assert!(first.len() >= 2, "{}", first.len());
     // Connect answers again: the same body, the account of the first try.

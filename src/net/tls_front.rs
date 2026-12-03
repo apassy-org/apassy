@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rustls::crypto::ring::sign::any_ecdsa_type;
+use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{ServerConfig, ServerConnection};
@@ -214,17 +214,26 @@ impl std::fmt::Display for FrontError {
 
 impl std::error::Error for FrontError {}
 
-/// The TLS configuration of a listener: TLS 1.3 only, one certificate, no client
+/// The TLS configuration of a listener: TLS 1.3 with X25519MLKEM768 and an
+/// ML-DSA-65 node identity, one certificate, no client
 /// authentication, HTTP/1.1 only, no tickets, no early data.
 ///
 /// The key is parsed by reference, so this makes no other copy of the PKCS#8 bytes.
 /// `rustls-pki-types` does not erase an owned key when it drops, and the single-cert
-/// path takes an owned one. The parsed key inside `ring` is out of reach and is not
-/// erased. (Moved from the companion's `tls_config`.)
+/// path takes an owned one. AWS-LC owns the parsed signing key.
+/// Legacy keys require explicit owner-authorized replacement; there is no fallback.
 pub fn server_config(certificate_der: &[u8], key_pkcs8: &[u8]) -> io::Result<Arc<ServerConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::net::tls_crypto::paired_provider();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8));
-    let signing_key = any_ecdsa_type(&key).map_err(io::Error::other)?;
+    let signing_key = any_supported_type(&key).map_err(io::Error::other)?;
+    if signing_key
+        .choose_scheme(&[rustls::SignatureScheme::ML_DSA_65])
+        .is_none()
+    {
+        return Err(io::Error::other(
+            "the paired node identity requires explicit replacement with ML-DSA-65",
+        ));
+    }
     let certified = CertifiedKey::new(
         vec![CertificateDer::from(certificate_der.to_vec())],
         signing_key,
@@ -239,6 +248,19 @@ pub fn server_config(certificate_der: &[u8], key_pkcs8: &[u8]) -> io::Result<Arc
     config.send_tls13_tickets = 0;
     config.max_early_data_size = 0;
     Ok(Arc::new(config))
+}
+
+/// Validate a stored identity without silently replacing its pin or enabling it for TLS.
+/// Legacy identities can be loaded for an explicit owner-authorized replacement.
+pub fn validate_identity(certificate_der: &[u8], key_pkcs8: &[u8]) -> io::Result<()> {
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8));
+    let signing_key = any_supported_type(&key).map_err(io::Error::other)?;
+    CertifiedKey::new(
+        vec![CertificateDer::from(certificate_der.to_vec())],
+        signing_key,
+    )
+    .keys_match()
+    .map_err(io::Error::other)
 }
 
 /// True when the front may bind `ip`: a tailnet address, or a loopback address with the

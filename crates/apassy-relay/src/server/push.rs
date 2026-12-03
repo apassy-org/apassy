@@ -489,6 +489,11 @@ fn reason_word(reason: Option<&str>) -> String {
 
 fn run(config: &PushConfig, queue: &SharedSchedule, stop: &AtomicBool) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(apassy::net::tls_crypto::external_provider())
+                .build(),
+        )
         .http_status_as_error(false)
         .max_redirects(0)
         .timeout_global(Some(config.timeout()))

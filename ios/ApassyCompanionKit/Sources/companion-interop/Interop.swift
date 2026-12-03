@@ -91,6 +91,13 @@ func errorCode(_ response: TransportResponse) -> String? {
 enum Interop {
     static func main() async {
         let arguments = CommandLine.arguments
+        if arguments == [arguments[0], "--owner-approval-v2-fixture"] {
+            if #available(macOS 26.0, iOS 26.0, watchOS 26.0, *) {
+                do { try OwnerApprovalFixture.emit() }
+                catch { fail("owner-approval-v2-fixture", String(describing: error)) }
+            } else { fail("owner-approval-v2-fixture", "requires CryptoKit ML-DSA (OS 26)") }
+            return
+        }
         guard arguments.count == 2 else {
             say("FAIL usage: companion-interop <pairing link>")
             exit(2)

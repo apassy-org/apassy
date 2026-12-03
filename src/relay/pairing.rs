@@ -47,6 +47,8 @@ pub struct Handoff {
     pub key_updated_at: i64,
     pub key_updated_by: String,
     pub devices: Vec<TrustedDevice>,
+    #[serde(default)]
+    pub owner_approvals: Vec<crate::vault::OwnerApprovalEnrollment>,
 }
 mod secret_bytes {
     use super::*;
@@ -198,7 +200,114 @@ impl PairingChannel {
         let key = self.shared_key(phone.pkcs8()?, &self.mac_public)?;
         Some(self.words(&key, team, phone.public_key(), name))
     }
+    /// New-key possession is scoped to this QR capability, route, recipient relay key,
+    /// legacy presence key/kind (inside name), suite and complete new approval key.
+    pub fn approval_enrollment_message(
+        &self,
+        team: &str,
+        recipient: &[u8],
+        name: &str,
+        enrollment: &crate::questions::device_link::ApprovalLinkEnrollment,
+    ) -> Option<Vec<u8>> {
+        let key = enrollment.public_key_bytes()?;
+        if self.team_id()? != team
+            || recipient.len() != 65
+            || crate::questions::device_link::split_linked_device_name(name)
+                .1
+                .is_none()
+        {
+            return None;
+        }
+        p256::PublicKey::from_sec1_bytes(recipient).ok()?;
+        let mut out = b"apassy.owner-approval.enrollment.v2\0".to_vec();
+        let aad = self.aad(team, recipient, name);
+        for field in [
+            b"mldsa65-owner-v2".as_slice(),
+            aad.as_slice(),
+            enrollment.key_id.as_bytes(),
+            key.as_slice(),
+        ] {
+            out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        out.extend_from_slice(&enrollment.epoch.to_be_bytes());
+        Some(out)
+    }
+
+    pub fn verify_approval_enrollment(
+        &self,
+        team: &str,
+        recipient: &[u8],
+        name: &str,
+        enrollment: &crate::questions::device_link::ApprovalLinkEnrollment,
+    ) -> bool {
+        let Some(message) = self.approval_enrollment_message(team, recipient, name, enrollment)
+        else {
+            return false;
+        };
+        let (Some(key), Some(proof)) = (enrollment.public_key_bytes(), enrollment.proof_bytes())
+        else {
+            return false;
+        };
+        aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ML_DSA_65, key)
+            .verify(&message, &proof)
+            .is_ok()
+    }
+
+    pub fn mac_safety_with_enrollment(
+        &self,
+        team: &str,
+        recipient: &[u8],
+        name: &str,
+        enrollment: Option<&crate::questions::device_link::ApprovalLinkEnrollment>,
+    ) -> Option<String> {
+        match enrollment {
+            None => self.mac_safety(team, recipient, name),
+            Some(enrollment) => {
+                if !self.verify_approval_enrollment(team, recipient, name, enrollment) {
+                    return None;
+                }
+                self.mac_safety(
+                    team,
+                    recipient,
+                    &format!("{name}\0approval-v2:{}", enrollment.digest()?),
+                )
+            }
+        }
+    }
+
+    pub fn phone_safety_with_enrollment(
+        &self,
+        team: &str,
+        phone: &DeviceKey,
+        name: &str,
+        enrollment: Option<&crate::questions::device_link::ApprovalLinkEnrollment>,
+    ) -> Option<String> {
+        match enrollment {
+            None => self.phone_safety(team, phone, name),
+            Some(enrollment) => {
+                if !self.verify_approval_enrollment(team, phone.public_key(), name, enrollment) {
+                    return None;
+                }
+                self.phone_safety(
+                    team,
+                    phone,
+                    &format!("{name}\0approval-v2:{}", enrollment.digest()?),
+                )
+            }
+        }
+    }
+
     pub fn seal(&self, vault: &Vault, team: &str, recipient: &[u8]) -> VaultResult<Sealed> {
+        self.seal_with_enrollment(vault, team, recipient, None)
+    }
+    pub fn seal_with_enrollment(
+        &self,
+        vault: &Vault,
+        team: &str,
+        recipient: &[u8],
+        enrollment: Option<&crate::questions::device_link::ApprovalLinkEnrollment>,
+    ) -> VaultResult<Sealed> {
         let device = vault
             .trusted_devices()?
             .into_iter()
@@ -216,6 +325,20 @@ impl PairingChannel {
             }
         }
         .ok_or_else(|| crate::vault::VaultError::new(VaultErrorKind::InvalidInput))?;
+        let stored = vault.owner_approval_enrollment(&device.uuid)?;
+        let name = match (enrollment, stored.as_ref()) {
+            (None, None) => name,
+            (Some(enrollment), Some(stored))
+                if self.verify_approval_enrollment(team, recipient, &name, enrollment)
+                    && enrollment.public_key_bytes().as_deref()
+                        == Some(stored.public_key.as_slice())
+                    && enrollment.key_id == stored.key_id
+                    && enrollment.epoch == stored.epoch =>
+            {
+                format!("{name}\0approval-v2:{}", enrollment.digest().unwrap())
+            }
+            _ => return Err(crate::vault::VaultError::new(VaultErrorKind::InvalidInput)),
+        };
         let wrapping = self
             .mac_private
             .as_ref()
@@ -223,7 +346,8 @@ impl PairingChannel {
             .ok_or_else(|| crate::vault::VaultError::new(VaultErrorKind::InvalidInput))?;
         let (key, at, by) = vault.question_key_for_handoff()?;
         let handoff = Handoff {
-            v: 1,
+            v: if enrollment.is_some() { 2 } else { 1 },
+            owner_approvals: stored.into_iter().collect(),
             vault_id: vault.sync_identity()?.vault_id,
             team_id: team.to_owned(),
             recipient: recipient.to_vec(),
@@ -300,6 +424,26 @@ impl PairingChannel {
         phone: &DeviceKey,
         name: &str,
     ) -> Result<Option<Handoff>, QuestionsError> {
+        self.receive_with_enrollment(client, team, phone, name, None)
+    }
+    pub fn receive_with_enrollment(
+        &self,
+        client: &QuestionsClient,
+        team: &str,
+        phone: &DeviceKey,
+        name: &str,
+        enrollment: Option<&crate::questions::device_link::ApprovalLinkEnrollment>,
+    ) -> Result<Option<Handoff>, QuestionsError> {
+        let bound_name;
+        let name = if let Some(enrollment) = enrollment {
+            if !self.verify_approval_enrollment(team, phone.public_key(), name, enrollment) {
+                return Ok(None);
+            }
+            bound_name = format!("{name}\0approval-v2:{}", enrollment.digest().unwrap());
+            bound_name.as_str()
+        } else {
+            name
+        };
         let recipient = phone.public_key();
         let Some(wrapping) = phone
             .pkcs8()
@@ -329,7 +473,33 @@ impl PairingChannel {
                 let Ok(handoff) = serde_json::from_slice::<Handoff>(&plain) else {
                     continue;
                 };
-                if handoff.v == 1 && handoff.team_id == team && handoff.recipient == recipient {
+                let enrolled = match enrollment {
+                    None => handoff.v == 1 && handoff.owner_approvals.is_empty(),
+                    Some(expected) => {
+                        handoff.v == 2
+                            && handoff.owner_approvals.len() == 1
+                            && handoff
+                                .devices
+                                .iter()
+                                .find(|d| d.sign_key == recipient)
+                                .is_some_and(|own| {
+                                    let enrolled = &handoff.owner_approvals[0];
+                                    enrolled.v == 2
+                                        && enrolled.vault == handoff.vault_id
+                                        && enrolled.account
+                                            == format!("questions-vault:{}", handoff.vault_id)
+                                        && enrolled.team == team
+                                        && enrolled.device == own.uuid
+                                        && own.relay_devices.get(team)
+                                            == Some(&enrolled.relay_device_id)
+                                        && enrolled.key_id == expected.key_id
+                                        && enrolled.epoch == expected.epoch
+                                        && expected.public_key_bytes().as_deref()
+                                            == Some(enrolled.public_key.as_slice())
+                                })
+                    }
+                };
+                if enrolled && handoff.team_id == team && handoff.recipient == recipient {
                     return Ok(Some(handoff));
                 }
             }
@@ -386,6 +556,235 @@ mod tests {
 
     const PASS: &str = "synthetic-pairing-pass";
     const TEAM: &str = "t_7k2m5q4x3c";
+
+    fn enrollment_fixture(
+        channel: &PairingChannel,
+        recipient: &DeviceKey,
+        name: &str,
+    ) -> crate::questions::device_link::ApprovalLinkEnrollment {
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[91; 32]).unwrap();
+        let mut enrollment = crate::questions::device_link::ApprovalLinkEnrollment {
+            v: 2,
+            key_id: "8f6cd820-d964-4ce7-bfeb-f4ffbaf82eba".to_owned(),
+            epoch: 1,
+            public_key: encode_b64u(key.public_key().as_ref()),
+            proof: String::new(),
+        };
+        let message = channel
+            .approval_enrollment_message(TEAM, recipient.public_key(), name, &enrollment)
+            .unwrap();
+        let mut signature = vec![0; crate::questions::owner_approval_v2::SIGNATURE_BYTES];
+        let written = key.sign(&message, &mut signature).unwrap();
+        assert_eq!(written, signature.len());
+        enrollment.proof = encode_b64u(&signature);
+        enrollment
+    }
+
+    #[test]
+    fn approval_enrollment_is_bound_to_the_complete_pairing_transcript() {
+        let raw = format!(
+            "https://relay.example.test/link#apassy_lnk_{TEAM}_{}",
+            "ab".repeat(32)
+        );
+        let channel = PairingChannel::generate(&raw).unwrap();
+        let recipient = DeviceKey::generate().unwrap();
+        let presence = DeviceKey::generate().unwrap();
+        let name = link_device_name("Phone", presence.public_key()).unwrap();
+        let enrollment = enrollment_fixture(&channel, &recipient, &name);
+        assert!(enrollment.valid_shape());
+        assert!(
+            serde_json::to_vec(&enrollment).unwrap().len()
+                < crate::questions::device_link::ApprovalLinkEnrollment::MAX_JSON_BYTES
+        );
+        assert!(channel.verify_approval_enrollment(
+            TEAM,
+            recipient.public_key(),
+            &name,
+            &enrollment
+        ));
+        let (_, phone) = PairingChannel::parse(&channel.link(&raw)).unwrap();
+        let words = channel.mac_safety_with_enrollment(
+            TEAM,
+            recipient.public_key(),
+            &name,
+            Some(&enrollment),
+        );
+        assert_eq!(
+            words,
+            phone.phone_safety_with_enrollment(TEAM, &recipient, &name, Some(&enrollment))
+        );
+        assert_ne!(
+            words,
+            channel.mac_safety(TEAM, recipient.public_key(), &name)
+        );
+        let other_channel = PairingChannel::generate(&raw).unwrap();
+        assert!(!other_channel.verify_approval_enrollment(
+            TEAM,
+            recipient.public_key(),
+            &name,
+            &enrollment
+        ));
+        assert!(!channel.verify_approval_enrollment(
+            "t_aaaaaaaaaa",
+            recipient.public_key(),
+            &name,
+            &enrollment
+        ));
+        let other = DeviceKey::generate().unwrap();
+        assert!(!channel.verify_approval_enrollment(TEAM, other.public_key(), &name, &enrollment));
+        let watch = watch_link_device_name("Phone", presence.public_key()).unwrap();
+        assert!(!channel.verify_approval_enrollment(
+            TEAM,
+            recipient.public_key(),
+            &watch,
+            &enrollment
+        ));
+        let changed_presence = link_device_name("Phone", other.public_key()).unwrap();
+        assert!(!channel.verify_approval_enrollment(
+            TEAM,
+            recipient.public_key(),
+            &changed_presence,
+            &enrollment
+        ));
+        for changed in [
+            crate::questions::device_link::ApprovalLinkEnrollment {
+                epoch: 2,
+                ..enrollment.clone()
+            },
+            crate::questions::device_link::ApprovalLinkEnrollment {
+                v: 1,
+                ..enrollment.clone()
+            },
+            crate::questions::device_link::ApprovalLinkEnrollment {
+                key_id: "9f6cd820-d964-4ce7-bfeb-f4ffbaf82eba".to_owned(),
+                ..enrollment.clone()
+            },
+            crate::questions::device_link::ApprovalLinkEnrollment {
+                proof: encode_b64u(&[0; 72]),
+                ..enrollment.clone()
+            },
+            crate::questions::device_link::ApprovalLinkEnrollment {
+                public_key: encode_b64u(presence.public_key()),
+                ..enrollment.clone()
+            },
+        ] {
+            assert!(!channel.verify_approval_enrollment(
+                TEAM,
+                recipient.public_key(),
+                &name,
+                &changed
+            ));
+        }
+        let mut unknown = serde_json::to_value(enrollment).unwrap();
+        unknown["suite"] = serde_json::json!("legacy");
+        assert!(
+            serde_json::from_value::<crate::questions::device_link::ApprovalLinkEnrollment>(
+                unknown
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fresh_v2_phone_and_watch_pairing_installs_exact_key_before_handoff() {
+        for kind in [TrustedDeviceKind::Iphone, TrustedDeviceKind::Watch] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut vault = Vault::create(&dir.path().join("v.db"), PASS).unwrap();
+            vault.unlock(PASS).unwrap();
+            let mac = DeviceKey::generate().unwrap();
+            vault
+                .set_relay_device(&RelayDevice {
+                    relay_url: "https://relay.example.test".to_owned(),
+                    team_id: TEAM.to_owned(),
+                    device_id: 2,
+                    public_key: mac.public_key().to_vec(),
+                    key_pkcs8: mac.pkcs8().unwrap().clone(),
+                    created_at: 0,
+                    account_key: false,
+                })
+                .unwrap();
+            enable_questions(&mut vault, "Synthetic Mac").unwrap();
+            let raw = format!(
+                "https://relay.example.test/link#apassy_lnk_{TEAM}_{}",
+                "ab".repeat(32)
+            );
+            let channel = PairingChannel::generate(&raw).unwrap();
+            let recipient = DeviceKey::generate().unwrap();
+            let presence = DeviceKey::generate().unwrap();
+            let name = if kind == TrustedDeviceKind::Watch {
+                watch_link_device_name("Watch", presence.public_key())
+            } else {
+                link_device_name("Phone", presence.public_key())
+            }
+            .unwrap();
+            let enrollment = enrollment_fixture(&channel, &recipient, &name);
+            assert!(channel.verify_approval_enrollment(
+                TEAM,
+                recipient.public_key(),
+                &name,
+                &enrollment
+            ));
+            let device = crate::relay::membership::register_linked_device_enrolled(
+                &mut vault,
+                TEAM,
+                9,
+                &name,
+                recipient.public_key(),
+                &enrollment,
+            )
+            .unwrap();
+            let stored = vault
+                .owner_approval_enrollment(&device.uuid)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.public_key, enrollment.public_key_bytes().unwrap());
+            assert_eq!(stored.relay_device_id, 9);
+            assert_eq!(device.kind, kind);
+            // Legacy handoff cannot accidentally activate a v2-only row.
+            assert!(channel.seal(&vault, TEAM, recipient.public_key()).is_err());
+            let sealed = channel
+                .seal_with_enrollment(&vault, TEAM, recipient.public_key(), Some(&enrollment))
+                .unwrap();
+            let (_, phone) = PairingChannel::parse(&channel.link(&raw)).unwrap();
+            let wrapping = phone
+                .shared_key(recipient.pkcs8().unwrap(), &phone.mac_public)
+                .unwrap();
+            let nonce = decode_b64u(&sealed.nonce).unwrap().try_into().unwrap();
+            let ciphertext = decode_b64u(&sealed.ciphertext).unwrap();
+            assert!(
+                open(
+                    &wrapping,
+                    &nonce,
+                    &phone.aad(TEAM, recipient.public_key(), &name),
+                    &ciphertext
+                )
+                .is_none()
+            );
+            let bound_name = format!("{name}\0approval-v2:{}", enrollment.digest().unwrap());
+            let plain = open(
+                &wrapping,
+                &nonce,
+                &phone.aad(TEAM, recipient.public_key(), &bound_name),
+                &ciphertext,
+            )
+            .unwrap();
+            let handoff: Handoff = serde_json::from_slice(&plain).unwrap();
+            assert_eq!(handoff.v, 2);
+            assert_eq!(handoff.owner_approvals, vec![stored]);
+            assert_eq!(handoff.recipient, recipient.public_key());
+            assert_eq!(
+                handoff
+                    .devices
+                    .iter()
+                    .find(|d| d.uuid == device.uuid)
+                    .unwrap()
+                    .answer_key
+                    .as_deref(),
+                Some(presence.public_key())
+            );
+        }
+    }
 
     /// The handoff to a watch (relay-questions-v1 section 21, ADR 0039 §6) carries the row
     /// of kind `watch`, and its AAD binds the `~W` name that the watch sent.

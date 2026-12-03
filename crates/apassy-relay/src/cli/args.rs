@@ -225,6 +225,9 @@ pub enum Command {
     },
     HostUninstall,
     HostStatus,
+    HostIdentity {
+        member_id: u64,
+    },
 }
 
 /// The options found in one command line.
@@ -414,6 +417,7 @@ Devices
   device pending | device confirm ID --words \"W1 W2\" | device refuse ID
 
 Owner's machine (the key-holder device; keys.json lives here, back it up)
+  host-identity --member-id N    prepare an independent host identity for offline operator enrollment
   host [--ask-all] [--auto-limit N] [--dialog]
       keep the item keys and decide each run. A known safe run with a non-production
       item starts at once (at most N per item per hour, default 30). Other runs need
@@ -666,6 +670,14 @@ fn parse_command(args: &[String]) -> Result<Command, CliError> {
         "mcp" => {
             scan(rest, &[], &[])?.positional(0, "mcp")?;
             Ok(Command::Mcp)
+        }
+        "host-identity" => {
+            let s = scan(rest, &["member-id"], &[])?;
+            s.positional(0, "host-identity --member-id N")?;
+            let member_id = s.num("member-id")?.ok_or_else(|| {
+                CliError::usage("Give --member-id N from the verified owner identity.")
+            })?;
+            Ok(Command::HostIdentity { member_id })
         }
         "host" => host(rest),
         other => Err(CliError::usage(format!("Unknown command `{other}`."))),

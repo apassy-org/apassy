@@ -23,7 +23,7 @@
 //! device loses its token at once; the revoke drops its tokens from memory too. A device
 //! that was removed learns it only from its own signed sign-in (403 `device_removed`).
 //!
-//! The recovery code stays with the person: Connect holds the Ed25519 public key derived
+//! The recovery code stays with the person: Connect holds the versioned public key derived
 //! from it (`device::RecoveryKey`), and a recovery is signed with that key.
 //!
 //! A vault store is a relay-sync-v1 team of kind `account` (`Hub::create_vault_store`):
@@ -323,6 +323,12 @@ pub enum AccountEndpoint {
     View,
     /// `POST /v1/account/recovery`: a live device makes a new recovery code (section 9.1).
     RecoveryRotate,
+    LoginPq,
+    ListAuthority(u64),
+    ListAuthorityGet(String, u64),
+    ListAuthorityReset(String, u64),
+    ListAuthorityInstall,
+    ListAuthorityStage,
     Delete,
     Link,
     Pending,
@@ -356,6 +362,15 @@ pub fn is_account_path(path: &str) -> bool {
 /// known path with another method.
 pub fn route(method: &str, path: &str) -> RelayResult<(Need, AccountEndpoint)> {
     use AccountEndpoint::*;
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let authority_after = || -> RelayResult<u64> {
+        if query.is_empty() { return Ok(0); }
+        let value = query.strip_prefix("after=").ok_or_else(|| RelayError::invalid("Only after is accepted for authority pages."))?;
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(RelayError::invalid("Invalid authority page cursor."));
+        }
+        value.parse().map_err(|_| RelayError::invalid("Invalid authority page cursor."))
+    };
     let not_found = || RelayError::new(codes::NOT_FOUND, "No such path.");
     let wrong_method = || {
         RelayError::new(
@@ -384,6 +399,16 @@ pub fn route(method: &str, path: &str) -> RelayResult<(Need, AccountEndpoint)> {
         ["v1", "account", "challenge"] => pick(vec![("POST", Need::Edge, Challenge)]),
         ["v1", "account", "token"] => pick(vec![("POST", Need::Edge, Token)]),
         ["v1", "account", "recover"] => pick(vec![("POST", Need::Edge, Recover)]),
+        ["v1", "account", "list-authority"] => pick(vec![
+            ("GET", Need::Account, ListAuthority(authority_after()?)),
+            ("POST", Need::Account, ListAuthorityInstall),
+            ("PUT", Need::Account, ListAuthorityStage),
+        ]),
+        ["v1", "account", "list-authority", account, "reset"] if is_connect_id(account, "acc_") =>
+            pick(vec![("GET", Need::Edge, ListAuthorityReset((*account).to_owned(), authority_after()?))]),
+        ["v1", "account", "list-authority", account] if is_connect_id(account, "acc_") =>
+            pick(vec![("GET", Need::Edge, ListAuthorityGet((*account).to_owned(), authority_after()?))]),
+        ["v1", "account", "login-pq"] => pick(vec![("POST", Need::Account, LoginPq)]),
         ["v1", "account", "recovery"] => pick(vec![("POST", Need::Account, RecoveryRotate)]),
         ["v1", "account", "entitlement"] => pick(vec![("GET", Need::Account, Entitlement)]),
         ["v1", "account", "plan"] => pick(vec![("GET", Need::Account, Plan)]),
@@ -589,6 +614,7 @@ pub(crate) fn actor(account: &str) -> String {
 // ---- In-memory sign-in state. ----
 
 struct Token {
+    pq_key_hash: Option<[u8; 32]>,
     account: String,
     device: String,
     expires_at: u64,
@@ -818,13 +844,15 @@ impl RecoveryState {
 pub struct Accounts {
     state: Mutex<AuthState>,
     recovery: Mutex<RecoveryState>,
+    recovery_cleanup: Mutex<()>,
     /// The MAC key of the sign-in nonces: 32 random bytes, made at start.
     nonce_key: hmac::Key,
     /// The salt of the client prefixes of the recovery tries.
     prefix_salt: hmac::Key,
     /// A recovery key of a random code of this process: a recovery of an unknown account
     /// verifies its signature with it, so it costs the work of a known one, and fails.
-    stand_in_recovery_key: [u8; device::RECOVERY_KEY_BYTES],
+    stand_in_recovery_key: Vec<u8>,
+    stand_in_legacy_recovery_key: Vec<u8>,
     /// The new accounts of each client prefix today.
     prefixes: PrefixLimiter,
     /// The requests of each device to the ceremony routes of section 16 and `POST
@@ -851,9 +879,19 @@ impl Accounts {
         Ok(Self {
             state: Mutex::new(AuthState::default()),
             recovery: Mutex::new(RecoveryState::default()),
+            recovery_cleanup: Mutex::new(()),
             nonce_key: random_key()?,
             prefix_salt: random_key()?,
             stand_in_recovery_key: {
+                let mut code = zeroize::Zeroizing::new([0u8; 32]);
+                getrandom::fill(code.as_mut_slice()).map_err(|_| random_source())?;
+                device::RecoveryKey::from_code(code.as_slice())
+                    .map_err(|_| random_source())?
+                    .public_key()
+            },
+            // Migration-only dummy: an unknown account still performs the work
+            // of a submitted legacy proof without creating a legacy credential.
+            stand_in_legacy_recovery_key: {
                 let mut code = zeroize::Zeroizing::new([0u8; 16]);
                 getrandom::fill(code.as_mut_slice()).map_err(|_| random_source())?;
                 device::RecoveryKey::from_code(code.as_slice())
@@ -1040,11 +1078,11 @@ pub fn authenticate(hub: &Hub, token: Option<&str>, now: u64) -> RelayResult<Acc
         return Err(RelayError::unauthenticated());
     };
     let hash = token_hash(token);
-    let device = {
+    let (device, pq_key_hash) = {
         let state = hub.accounts.state();
         match state.tokens.get(&hash) {
             Some(entry) if entry.expires_at > now && entry.account == account => {
-                entry.device.clone()
+                (entry.device.clone(), entry.pq_key_hash)
             }
             _ => return Err(RelayError::unauthenticated()),
         }
@@ -1053,6 +1091,9 @@ pub fn authenticate(hub: &Hub, token: Option<&str>, now: u64) -> RelayResult<Acc
         let caller = live_device(conn, &device)?
             .filter(|caller| caller.account == account)
             .ok_or_else(RelayError::unauthenticated)?;
+        if login_pq_key(conn, &device)?.as_deref().map(key_hash) != pq_key_hash {
+            return Err(RelayError::unauthenticated());
+        }
         conn.execute(
             "UPDATE account_device SET last_seen_at = ?2 WHERE id = ?1 \
              AND (last_seen_at IS NULL OR last_seen_at <> ?2)",
@@ -1088,6 +1129,8 @@ pub fn dispatch_edge(
             recover(hub, &strict(body)?, prefix.unwrap_or(UNKNOWN_PREFIX), now)
         }
         AccountEndpoint::WellKnown => well_known(hub),
+        AccountEndpoint::ListAuthorityGet(account, after) => super::list_authority::get(hub, account, *after),
+        AccountEndpoint::ListAuthorityReset(account, after) => super::list_authority::get_reset(hub, account, *after),
         _ => Err(RelayError::internal("Not an edge endpoint.")),
     }
 }
@@ -1106,6 +1149,10 @@ pub fn dispatch(
             no_body(body)?;
             delete_account(hub, caller, now)
         }
+        AccountEndpoint::ListAuthority(after) => super::list_authority::get(hub, &caller.account, *after),
+        AccountEndpoint::ListAuthorityInstall => super::list_authority::install(hub, caller, &strict(body)?),
+        AccountEndpoint::ListAuthorityStage => super::list_authority::stage(hub, caller, &strict(body)?),
+        AccountEndpoint::LoginPq => enroll_login_pq(hub, caller, &strict(body)?, now),
         AccountEndpoint::RecoveryRotate => recovery_rotate(hub, caller, &strict(body)?, now),
         AccountEndpoint::Link => link(hub, caller, &strict(body)?, now),
         AccountEndpoint::Pending => pending(hub, caller, now),
@@ -1462,6 +1509,7 @@ fn append_signed(
             "The statement is not the signature of this device over the next entry of the device list. Nothing changed.",
         ));
     }
+    super::list_authority::consume(conn, origin, caller, version, &message)?;
     write_list_entry(
         conn,
         origin,
@@ -1705,18 +1753,52 @@ fn create_counted(
     let name = checked_name(&request.name, "name")?;
     let device_name = checked_name(&request.device_name, "device name")?;
     let public_key = public_key_of(&request.public_key)?;
-    let recovery_key = device::decode_recovery_key(&request.recovery_key)
-        .map_err(|_| RelayError::invalid("The recovery key is b64u of 32 bytes."))?;
+    let recovery_key = device::decode_recovery_key(&request.recovery_key).map_err(|_| {
+        RelayError::invalid("The recovery key must use the versioned ML-DSA-65 profile.")
+    })?;
+    if !device::is_pq_recovery_key(&recovery_key) {
+        return Err(RelayError::invalid(
+            "New accounts require an ML-DSA-65 recovery key.",
+        ));
+    }
     let signature = signature_of(&request.signature)?;
     let statement = signature_of(&request.statement)?;
-    let message = device::account_message(
+    use apassy::connect::device_key::{
+        LOGIN_PQ_PUBLIC_BYTES, LOGIN_PQ_SIGNATURE_BYTES, login_pq_create_message, verify_login_pq,
+    };
+    let pq_public_text = request
+        .login_pq_public_key
+        .as_deref()
+        .ok_or_else(|| RelayError::invalid("New accounts require an ML-DSA-65 login co-key."))?;
+    let pq_public = decode_b64(pq_public_text, LOGIN_PQ_PUBLIC_BYTES)
+        .map_err(|_| RelayError::invalid("Invalid login co-key."))?;
+    if pq_public.len() != LOGIN_PQ_PUBLIC_BYTES {
+        return Err(RelayError::invalid("Invalid login co-key."));
+    }
+    let pq_signature = decode_b64(
+        request
+            .login_pq_signature
+            .as_deref()
+            .ok_or_else(|| RelayError::invalid("New accounts require both login proofs."))?,
+        LOGIN_PQ_SIGNATURE_BYTES,
+    )
+    .map_err(|_| RelayError::invalid("Invalid login co-proof."))?;
+    let message = login_pq_create_message(
         &hub.config.public_url,
+        &request.account_id,
+        &name,
+        &device_name,
+        request.platform.as_str(),
         &request.public_key,
         &request.recovery_key,
+        &request.statement,
+        pq_public_text,
     );
-    if !device::verify(&public_key, &message, &signature) {
+    if !device::verify(&public_key, &message, &signature)
+        || !verify_login_pq(&pq_public, &message, &pq_signature)
+    {
         return Err(RelayError::invalid(
-            "The signature is not one of the key over the account message of this Connect.",
+            "Both device keys must sign the fresh account transcript.",
         ));
     }
     let account = request.account_id.as_str();
@@ -1756,6 +1838,8 @@ fn create_counted(
         )
         .map_err(db)?;
         let device = insert_device(tx, account, &device_name, request.platform, &public_key, None, now)?;
+        tx.execute("INSERT INTO account_login_pq (device_id, public_key) VALUES (?1, ?2)",
+            params![device, pq_public]).map_err(db)?;
         start_list(tx, &hub.config.public_url, account, &root, now)?;
         hub.directory.audit.write_on(
             tx,
@@ -1811,12 +1895,26 @@ fn challenge(hub: &Hub, request: &AccountChallengeRequest, now: u64) -> RelayRes
     if !known {
         return Err(RelayError::unauthenticated());
     }
+    let pq_device = hub.directory.store.with(|conn| {
+        conn.query_row("SELECT d.id, p.public_key FROM account_device d JOIN account_login_pq p ON p.device_id = d.id WHERE d.account_id = ?1 AND d.public_key = ?2",
+            params![request.account_id, public_key.as_slice()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))
+            .optional().map_err(db)
+    })?;
+    let nonce_key = login_nonce_key(
+        &public_key,
+        pq_device.as_ref().map(|(_, key)| key.as_slice()),
+    );
     let expires_at = now.saturating_add(NONCE_SECS);
     let clock = hub.accounts.nonce_clock(now);
-    let nonce =
-        hub.accounts
-            .new_nonce(&request.account_id, &key, clock.saturating_add(NONCE_SECS))?;
-    Ok(json!({"nonce": nonce, "expires_at": expires_at, "origin": hub.config.public_url}))
+    let nonce = hub.accounts.new_nonce(
+        &request.account_id,
+        &nonce_key,
+        clock.saturating_add(NONCE_SECS),
+    )?;
+    let login_pq = pq_device.map(|(device_id, key)| json!({"version": 2, "device_id": device_id, "public_key": encode_b64(&key)}));
+    Ok(
+        json!({"nonce": nonce, "expires_at": expires_at, "origin": hub.config.public_url, "login_pq": login_pq}),
+    )
 }
 
 /// 403 `device_removed`: a valid signed sign-in of a key that was a device of the account
@@ -1839,12 +1937,8 @@ fn device_removed() -> RelayError {
 fn token(hub: &Hub, request: &AccountTokenRequest, now: u64) -> RelayResult<Value> {
     let public_key = device::decode_public_key(&request.public_key)
         .map_err(|_| RelayError::unauthenticated())?;
-    let key = key_hash(&public_key);
+    let legacy_hash = key_hash(&public_key);
     let clock = hub.accounts.nonce_clock(now);
-    let nonce = hub
-        .accounts
-        .check_nonce(&request.nonce, &request.account_id, &key, clock)
-        .ok_or_else(RelayError::unauthenticated)?;
     let signature = decode_b64(&request.signature, device::MAX_SIGNATURE_BYTES)
         .map_err(|_| RelayError::unauthenticated())?;
     let message = device::account_sign_in_message(
@@ -1856,39 +1950,45 @@ fn token(hub: &Hub, request: &AccountTokenRequest, now: u64) -> RelayResult<Valu
     if !device::verify(&public_key, &message, &signature) {
         return Err(RelayError::unauthenticated());
     }
-    let device: String = hub.directory.store.tx(|tx| {
-        let device: Option<String> = tx
-            .query_row(
-                "SELECT id FROM account_device WHERE account_id = ?1 AND public_key = ?2 AND revoked_at IS NULL",
-                params![request.account_id, public_key.as_slice()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db)?;
-        let Some(device) = device else {
-            return Err(if key_of_account(tx, &key, &request.account_id)? {
-                device_removed()
-            } else {
-                RelayError::unauthenticated()
-            });
+    let (device, pq_key_hash, nonce, nonce_key) = hub.directory.store.tx(|tx| {
+        let device: Option<(String, Option<i64>)> = tx.query_row(
+            "SELECT id, revoked_at FROM account_device WHERE account_id = ?1 AND public_key = ?2",
+            params![request.account_id, public_key.as_slice()], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(db)?;
+        let Some((device, revoked_at)) = device else {
+            hub.accounts.check_nonce(&request.nonce, &request.account_id, &legacy_hash, clock)
+                .ok_or_else(RelayError::unauthenticated)?;
+            return Err(if key_of_account(tx, &legacy_hash, &request.account_id)? { device_removed() }
+                else { RelayError::unauthenticated() });
         };
-        tx.execute(
-            "UPDATE account_device SET last_seen_at = ?2 WHERE id = ?1",
-            params![device, to_i(hour(now))],
-        )
-        .map_err(db)?;
-        Ok(device)
+        let pq = login_pq_key(tx, &device)?;
+        let nonce_key = login_nonce_key(&public_key, pq.as_deref());
+        let nonce = hub.accounts.check_nonce(&request.nonce, &request.account_id, &nonce_key, clock)
+            .ok_or_else(RelayError::unauthenticated)?;
+        if let Some(pq) = &pq {
+            let proof = decode_b64(request.pq_signature.as_deref().ok_or_else(RelayError::unauthenticated)?,
+                apassy::connect::device_key::LOGIN_PQ_SIGNATURE_BYTES).map_err(|_| RelayError::unauthenticated())?;
+            let message = apassy::connect::device_key::login_pq_message(false, &hub.config.public_url,
+                &request.account_id, &device, &request.public_key, &encode_b64(pq), &request.nonce);
+            if !apassy::connect::device_key::verify_login_pq(pq, &message, &proof) {
+                return Err(RelayError::unauthenticated());
+            }
+        } else if request.pq_signature.is_some() {
+            return Err(RelayError::unauthenticated());
+        }
+        if revoked_at.is_some() { return Err(device_removed()); }
+        tx.execute("UPDATE account_device SET last_seen_at = ?2 WHERE id = ?1", params![device, to_i(hour(now))]).map_err(db)?;
+        Ok((device, pq.as_deref().map(key_hash), nonce, nonce_key))
     })?;
     let token = new_account_token(&request.account_id)?;
     let expires_at = now.saturating_add(TOKEN_SECS);
-    let hash = token_hash(token.expose());
     hub.accounts.state().grant(
-        (nonce.0, nonce.1, key),
-        hash,
+        (nonce.0, nonce.1, nonce_key),
+        token_hash(token.expose()),
         Token {
             account: request.account_id.clone(),
             device: device.clone(),
             expires_at,
+            pq_key_hash,
         },
         (now, clock),
         CAPS,
@@ -1899,6 +1999,95 @@ fn token(hub: &Hub, request: &AccountTokenRequest, now: u64) -> RelayResult<Valu
         account_id: &request.account_id,
         device_id: &device,
     })
+}
+
+fn login_pq_key(conn: &Connection, device: &str) -> RelayResult<Option<Vec<u8>>> {
+    conn.query_row(
+        "SELECT public_key FROM account_login_pq WHERE device_id = ?1",
+        params![device],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(db)
+}
+
+/// The minimum changes the challenge MAC key context, invalidating all v1 nonces.
+fn login_nonce_key(legacy: &[u8], pq: Option<&[u8]>) -> [u8; 32] {
+    match pq {
+        None => key_hash(legacy),
+        Some(pq) => {
+            let mut context = b"apassy-connect login-nonce v2 ML-DSA-65\0".to_vec();
+            context.extend_from_slice(legacy);
+            context.extend_from_slice(pq);
+            key_hash(&context)
+        }
+    }
+}
+
+fn enroll_login_pq(
+    hub: &Hub,
+    caller: &AccountCaller,
+    request: &crate::api::AccountLoginPq,
+    now: u64,
+) -> RelayResult<Value> {
+    use apassy::connect::device_key::{
+        LOGIN_PQ_PUBLIC_BYTES, LOGIN_PQ_SIGNATURE_BYTES, login_pq_message, verify_login_pq,
+    };
+    let pq = decode_b64(&request.public_key, LOGIN_PQ_PUBLIC_BYTES)
+        .map_err(|_| RelayError::invalid("Invalid PQ login key."))?;
+    if pq.len() != LOGIN_PQ_PUBLIC_BYTES {
+        return Err(RelayError::invalid("Invalid PQ login key."));
+    }
+    let legacy_signature = signature_of(&request.signature)?;
+    let pq_signature = decode_b64(&request.pq_signature, LOGIN_PQ_SIGNATURE_BYTES)
+        .map_err(|_| RelayError::unauthenticated())?;
+    let message = login_pq_message(
+        true,
+        &hub.config.public_url,
+        &caller.account,
+        &caller.device,
+        &encode_b64(&caller.public_key),
+        &request.public_key,
+        &request.nonce,
+    );
+    if !device::verify(&caller.public_key, &message, &legacy_signature)
+        || !verify_login_pq(&pq, &message, &pq_signature)
+    {
+        return Err(RelayError::unauthenticated());
+    }
+    let clock = hub.accounts.nonce_clock(now);
+    hub.directory.store.tx(|tx| {
+        let current = live_device(tx, &caller.device)?.ok_or_else(RelayError::unauthenticated)?;
+        if current != *caller {
+            return Err(RelayError::unauthenticated());
+        }
+        let existing = login_pq_key(tx, &caller.device)?;
+        if existing.as_ref().is_some_and(|held| held != &pq) {
+            return Err(conflict(
+                "This device already has a different PQ login key. It cannot be rebound.",
+            ));
+        }
+        let nonce_key = login_nonce_key(&caller.public_key, existing.as_deref());
+        hub.accounts
+            .check_nonce(&request.nonce, &caller.account, &nonce_key, clock)
+            .ok_or_else(RelayError::unauthenticated)?;
+        if existing.is_none() {
+            tx.execute(
+                "INSERT INTO account_login_pq (device_id, public_key) VALUES (?1, ?2)",
+                params![caller.device, pq],
+            )
+            .map_err(db)?;
+        }
+        Ok(())
+    })?;
+    // Persisted comparison in authenticate also defeats a v1 grant racing this purge.
+    hub.accounts
+        .state()
+        .tokens
+        .retain(|_, token| token.device != caller.device || token.pq_key_hash.is_some());
+    Ok(
+        json!({"account_id":caller.account,"device_id":caller.device,"public_key":request.public_key,"version":2}),
+    )
 }
 
 /// `GET /v1/account`: the live devices and the signed device list.
@@ -2122,8 +2311,8 @@ fn pending(hub: &Hub, caller: &AccountCaller, now: u64) -> RelayResult<Value> {
     let joins = hub.directory.store.with(|conn| {
         let mut statement = conn
             .prepare(
-                "SELECT j.id, j.link_id, j.name, j.platform, j.public_key, j.created_at, j.expires_at, j.signature \
-                 FROM account_join j JOIN account_link l ON l.id = j.link_id \
+                "SELECT j.id, j.link_id, j.name, j.platform, j.public_key, j.created_at, j.expires_at, j.signature, p.public_key, p.signature \
+                 FROM account_join j JOIN account_link l ON l.id = j.link_id LEFT JOIN account_join_pq p ON p.join_id = j.id \
                  WHERE l.device_id = ?1 AND j.state = 'pending' AND j.expires_at > ?2 ORDER BY j.id",
             )
             .map_err(db)?;
@@ -2139,6 +2328,8 @@ fn pending(hub: &Hub, caller: &AccountCaller, now: u64) -> RelayResult<Value> {
                     platform: Platform::parse(&platform).ok_or(rusqlite::Error::InvalidQuery)?,
                     public_key: encode_b64(&key),
                     signature: encode_b64(&signature),
+                    login_pq_public_key: row.get::<_, Option<Vec<u8>>>(8)?.as_deref().map(encode_b64),
+                    login_pq_signature: row.get(9)?,
                     created_at: to_u(row.get(5)?),
                     expires_at: to_u(row.get(6)?),
                 })
@@ -2195,6 +2386,7 @@ fn join(hub: &Hub, request: &AccountJoin, now: u64) -> RelayResult<Value> {
             "The signature is not one of the key over the join message of this Connect and this device name.",
         ));
     }
+    let pq_public = super::list_authority::join_key(&hub.config.public_url, request)?;
     let hash = body_hash(request)?;
     let joined = hub.directory.store.tx(|tx| {
         let earlier: Option<(i64, i64, i64)> = tx
@@ -2242,6 +2434,8 @@ fn join(hub: &Hub, request: &AccountJoin, now: u64) -> RelayResult<Value> {
         )
         .map_err(db)?;
         let join_id = to_u(tx.last_insert_rowid());
+        tx.execute("INSERT INTO account_join_pq(join_id,public_key,signature) VALUES (?1,?2,?3)",
+            params![to_i(join_id), pq_public, request.login_pq_signature]).map_err(db)?;
         hub.directory.audit.write_on(
             tx,
             now,
@@ -2359,6 +2553,8 @@ fn confirm(
     request: &AccountConfirm,
     now: u64,
 ) -> RelayResult<Value> {
+    let receipt_kind = format!("confirm/{join_id}");
+    if let Some(result) = hub.directory.store.with(|conn| super::list_authority::receipt(conn, caller, request.version, &receipt_kind, request))? { return Ok(result); }
     let public_key = public_key_of(&request.public_key)?;
     let statement = decode_b64(&request.statement, device::MAX_SIGNATURE_BYTES)
         .map_err(|_| RelayError::invalid("The statement is not valid."))?;
@@ -2370,6 +2566,9 @@ fn confirm(
         if live_devices(tx, &caller.account)? >= MAX_DEVICES {
             return Err(account_limit("This account has 10 devices."));
         }
+        let pq_public: Vec<u8> = tx.query_row("SELECT public_key FROM account_join_pq WHERE join_id = ?1", params![to_i(join_id)], |row| row.get(0))
+            .optional().map_err(db)?.ok_or_else(|| conflict("The pending join needs a PQ possession proof. Start a new link."))?;
+        super::list_authority::check_added_key(tx, &caller.account, request.version, &key, &pq_public)?;
         // The entry signs the name of the join exactly as Connect keeps it.
         let change = ListChange {
             op: ListOp::Add,
@@ -2381,6 +2580,7 @@ fn confirm(
         };
         append_signed(tx, &hub.config.public_url, caller, request.version, &change, now)?;
         let device = insert_device(tx, &caller.account, &name, platform, &key, Some(&caller.device), now)?;
+        tx.execute("INSERT INTO account_login_pq(device_id,public_key) VALUES (?1,?2)", params![device, pq_public]).map_err(db)?;
         tx.execute(
             "UPDATE account_join SET state = 'confirmed', decided_at = ?2, device_id = ?3 WHERE id = ?1",
             params![to_i(join_id), to_i(now), device],
@@ -2395,7 +2595,9 @@ fn confirm(
             &json!({"join_id": join_id, "device_id": device, "by": caller.device,
                     "list_version": request.version}),
         )?;
-        device_view(tx, &device)
+        let result = device_view(tx, &device)?;
+        super::list_authority::remember(tx, caller, request.version, &receipt_kind, request, &result)?;
+        Ok(result)
     })?;
     to_value(&added)
 }
@@ -2473,6 +2675,8 @@ fn revoke(
     request: &AccountRevoke,
     now: u64,
 ) -> RelayResult<Value> {
+    let receipt_kind = format!("revoke/{device}");
+    if let Some(result) = hub.directory.store.with(|conn| super::list_authority::receipt(conn, caller, request.version, &receipt_kind, request))? { return Ok(result); }
     let statement = decode_b64(&request.statement, device::MAX_SIGNATURE_BYTES)
         .map_err(|_| RelayError::invalid("The statement is not valid."))?;
     let removals = hub.directory.store.tx(|tx| {
@@ -2534,6 +2738,8 @@ fn revoke(
             None,
             &json!({"device_id": device, "by": caller.device, "list_version": request.version}),
         )?;
+        super::list_authority::remember(tx, caller, request.version, &receipt_kind, request,
+            &AccountRevoked { device_id: device.to_owned(), removed_from_stores: removals.len() as u64 })?;
         Ok(removals)
     })?;
     hub.accounts.state().drop_device(device);
@@ -2635,7 +2841,8 @@ fn store_id_taken(hub: &Hub, conn: &Connection, team: &TeamId) -> RelayResult<bo
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM team WHERE id = ?1) \
              OR EXISTS(SELECT 1 FROM account_list WHERE team_id = ?1) \
-             OR EXISTS(SELECT 1 FROM account_list_reset WHERE team_id = ?1)",
+             OR EXISTS(SELECT 1 FROM account_list_reset WHERE team_id = ?1) \
+             OR EXISTS(SELECT 1 FROM account_recovery_cleanup WHERE team_id = ?1)",
             params![team.as_str()],
             |row| row.get(0),
         )
@@ -2730,7 +2937,8 @@ fn vault_create(
             let named: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM account_list WHERE team_id = ?1) \
-                     OR EXISTS(SELECT 1 FROM account_list_reset WHERE team_id = ?1)",
+                     OR EXISTS(SELECT 1 FROM account_list_reset WHERE team_id = ?1) \
+             OR EXISTS(SELECT 1 FROM account_recovery_cleanup WHERE team_id = ?1)",
                     params![team.as_str()],
                     |row| row.get(0),
                 )
@@ -2971,7 +3179,9 @@ fn earlier_recovery(
         .query_row(
             "SELECT a.recover_device, a.recover_deleted FROM account a \
              JOIN account_device d ON d.id = a.recover_device AND d.account_id = a.id \
-             WHERE a.id = ?1 AND a.recover_hash = ?2 AND a.recovered_at > ?3 AND d.revoked_at IS NULL",
+             WHERE a.id = ?1 AND a.recover_hash = ?2 AND d.revoked_at IS NULL \
+             AND (a.recovered_at > ?3 OR EXISTS (SELECT 1 FROM account_recovery_cleanup c \
+             WHERE c.account_id = a.id AND c.recover_hash = a.recover_hash))",
             params![account, hash.as_slice(), to_i(now.saturating_sub(RECOVER_RETRY_SECS))],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -2982,6 +3192,46 @@ fn earlier_recovery(
         device_id,
         deleted_stores: to_u(deleted),
     }))
+}
+
+/// Complete only the exact stores captured by a committed recovery. A process
+/// interruption can leave a job after its row was removed but before its files went.
+/// Serial draining plus reserved IDs prevents deleting a newly recreated store.
+fn drain_recovery_cleanup(hub: &Hub, only: Option<(&str, &[u8; 32])>, now: u64) -> RelayResult<()> {
+    let _guard = hub.accounts.recovery_cleanup.lock().unwrap_or_else(PoisonError::into_inner);
+    let jobs: Vec<(String, Vec<u8>, String)> = hub.directory.store.with(|conn| {
+        let mut query = conn.prepare("SELECT account_id, recover_hash, team_id FROM account_recovery_cleanup \
+            WHERE (?1 IS NULL OR account_id = ?1) AND (?2 IS NULL OR recover_hash = ?2) LIMIT 256").map_err(db)?;
+        let rows = query.query_map(params![only.map(|(account, _)| account), only.map(|(_, hash)| hash.as_slice())],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(db)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db)
+    })?;
+    for (account, hash, id) in jobs {
+        let team = TeamId::parse(&id).ok_or_else(|| RelayError::internal("Invalid captured recovery store."))?;
+        let held = hub.directory.team(&team)?;
+        if let Some(row) = held {
+            if row.kind != crate::server::directory::TeamKind::Account || row.account_id.as_deref() != Some(&account) {
+                return Err(RelayError::internal("Captured recovery store changed owner."));
+            }
+            // A second deletion path may have completed after the existence check.
+            if let Err(error) = hub.delete_vault_store(&team, &actor(&account), now) {
+                if error.code != codes::NOT_FOUND { return Err(error); }
+                if hub.directory.team(&team)?.is_some() { return Err(error); }
+                crate::server::hub::remove_team_file(&hub.config, &team)?;
+            }
+        } else {
+            crate::server::hub::remove_team_file(&hub.config, &team)?;
+        }
+        hub.directory.store.with(|conn| conn.execute(
+            "DELETE FROM account_recovery_cleanup WHERE account_id = ?1 AND recover_hash = ?2 AND team_id = ?3",
+            params![account, hash, id]).map_err(db).map(drop))?;
+    }
+    Ok(())
+}
+
+fn finish_recovery_cleanup(hub: &Hub, account: &str, hash: &[u8; 32], now: u64) -> RelayResult<()> {
+    drain_recovery_cleanup(hub, Some((account, hash)), now)
+        .map_err(|_| busy("The recovery committed; its captured stores are still being removed. Retry the same request."))
 }
 
 /// `POST /v1/account/recover` (edge): only an account with no live device, signed by its
@@ -3006,8 +3256,9 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
     }
     let name = checked_name(&request.device_name, "device name")?;
     let public_key = public_key_of(&request.public_key)?;
-    let next_recovery = device::decode_recovery_key(&request.recovery_key)
-        .map_err(|_| RelayError::invalid("The recovery key is b64u of 32 bytes."))?;
+    let next_recovery = device::decode_recovery_key(&request.recovery_key).map_err(|_| {
+        RelayError::invalid("The recovery key must use the versioned ML-DSA-65 profile.")
+    })?;
     let signature = signature_of(&request.signature)?;
     let statement = signature_of(&request.statement)?;
     let message = device::account_recover_message(
@@ -3034,7 +3285,27 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
         .store
         .with(|conn| earlier_recovery(conn, &request.account_id, &hash, now))?
     {
+        finish_recovery_cleanup(hub, &request.account_id, &hash, now)?;
         return to_value(&earlier);
+    }
+    let authority = request.authority.as_ref().ok_or_else(|| RelayError::invalid("Recovery requires both new device keys and the exact PQ root."))?;
+    let pq_public = decode_b64(&authority.public_key, apassy::connect::device_key::LOGIN_PQ_PUBLIC_BYTES)
+        .map_err(|_| RelayError::invalid("Invalid recovery device PQ key."))?;
+    let pq_signature = decode_b64(&authority.signature, apassy::connect::device_key::LOGIN_PQ_SIGNATURE_BYTES)
+        .map_err(|_| RelayError::invalid("Invalid recovery device PQ proof."))?;
+    apassy::connect::words::recovery_authority_state(&hub.config.public_url, &request.account_id,
+        &request.public_key, &name, &request.statement, authority)
+        .ok_or_else(|| RelayError::invalid("The recovery checkpoint does not match the new root."))?;
+    let message = apassy::connect::words::recovery_authority_message(&hub.config.public_url,
+        &request.account_id, &name, request.platform.as_str(), &request.public_key,
+        &request.recovery_key, &request.statement, authority);
+    if !apassy::connect::device_key::verify_login_pq(&pq_public, &message, &pq_signature) {
+        return Err(RelayError::invalid("The new device PQ key did not sign this recovery."));
+    }
+    if !device::is_pq_recovery_key(&next_recovery) {
+        return Err(RelayError::invalid(
+            "Recovery must install an ML-DSA-65 recovery key.",
+        ));
     }
     let tag = hub.accounts.prefix_tag(prefix);
     let stored: Option<(Vec<u8>, u64)> = hub.directory.store.with(|conn| {
@@ -3054,14 +3325,26 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
         device::RECOVERY_SIGNATURE_BYTES,
     )
     .unwrap_or_default();
-    // An unknown account: the work, the checks, and the answers of a wrong recovery
-    // signature, counted in the table of ids and for the client prefix.
+    // Choose work by the submitted proof profile. Unknown accounts and stored
+    // keys of another profile still verify a dummy of that profile; there is no
+    // fallback, and a dummy verification can never authorize recovery.
+    let legacy_proof = recovery_signature.len() == 64;
+    let dummy = if legacy_proof {
+        &hub.accounts.stand_in_legacy_recovery_key
+    } else {
+        &hub.accounts.stand_in_recovery_key
+    };
+    let matching_key = stored.as_ref().map(|(key, _)| key).filter(|key| {
+        if legacy_proof {
+            key.len() == 32
+        } else {
+            device::is_pq_recovery_key(key)
+        }
+    });
+    let proof_valid =
+        device::verify_recovery(matching_key.unwrap_or(dummy), &message, &recovery_signature)
+            && matching_key.is_some();
     let Some((recovery_key, live)) = stored else {
-        let _ = device::verify_recovery(
-            &hub.accounts.stand_in_recovery_key,
-            &message,
-            &recovery_signature,
-        );
         hub.accounts.recovery().fail(
             Tried::Unknown(&request.account_id),
             &tag,
@@ -3070,7 +3353,7 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
         )?;
         return Err(wrong());
     };
-    if !device::verify_recovery(&recovery_key, &message, &recovery_signature) {
+    if !proof_valid {
         hub.accounts.recovery().fail(
             Tried::Known(&request.account_id),
             &tag,
@@ -3091,8 +3374,12 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
             "This key is or was a device of an account. Make a new key.",
         ));
     }
-    let deleted_stores = delete_stores_of(hub, &request.account_id, now)?;
-    let device = hub.directory.store.tx(|tx| {
+    let (device, deleted_stores) = hub.directory.store.tx(|tx| {
+        // A concurrent identical request returns its committed result, and never
+        // captures stores made after that recovery.
+        if let Some(earlier) = earlier_recovery(tx, &request.account_id, &hash, now)? {
+            return Ok((earlier.device_id, earlier.deleted_stores));
+        }
         // Again under the lock: another recovery may have won the race, with the same
         // recovery key or after it was replaced.
         let current: Option<Vec<u8>> = tx
@@ -3108,8 +3395,27 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
         {
             return Err(wrong());
         }
+        if crate::server::list_authority::load(tx, &request.account_id)?.is_some()
+            && !device::is_pq_recovery_key(&recovery_key) {
+            return Err(wrong());
+        }
+        if key_used(tx, &key_hash(&public_key))? { return Err(key_used_error()); }
+        let stores = owned_stores(tx, &request.account_id)?;
+        // Old devices are already all revoked. Retire their outstanding invitations
+        // and bearer authority together with the new root and immutable login key.
+        tx.execute("DELETE FROM account_link WHERE account_id = ?1", params![request.account_id]).map_err(db)?;
         let device = insert_device(tx, &request.account_id, &name, request.platform, &public_key, None, now)?;
+        tx.execute("INSERT INTO account_login_pq(device_id, public_key) VALUES (?1, ?2)", params![device, pq_public]).map_err(db)?;
+        crate::server::list_authority::reset_for_recovery(tx, &request.account_id)?;
         start_list(tx, &hub.config.public_url, &request.account_id, &root, now)?;
+        crate::server::list_authority::install_on(tx, &hub.config.public_url,
+            &AccountCaller { account: request.account_id.clone(), device: device.clone(), public_key: public_key.clone() },
+            &authority.checkpoint)?;
+        for team in &stores {
+            tx.execute("INSERT OR IGNORE INTO account_recovery_cleanup(account_id,recover_hash,team_id) VALUES (?1,?2,?3)",
+                params![request.account_id, hash.as_slice(), team.as_str()]).map_err(db)?;
+        }
+        let deleted_stores = stores.len() as u64;
         tx.execute(
             "UPDATE account SET recovery_key = ?2, recover_hash = ?3, recovered_at = ?4, \
              recover_device = ?5, recover_deleted = ?6, recovery_rotated_at = NULL, \
@@ -3132,8 +3438,10 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
             None,
             &json!({"account_id": request.account_id, "device_id": device, "deleted_stores": deleted_stores}),
         )?;
-        Ok(device)
+        Ok((device, deleted_stores))
     })?;
+    hub.accounts.state().tokens.retain(|_, token| token.account != request.account_id);
+    finish_recovery_cleanup(hub, &request.account_id, &hash, now)?;
     to_value(&AccountRecovered {
         account_id: request.account_id.clone(),
         device_id: device,
@@ -3157,9 +3465,10 @@ fn recovery_rotate(
     now: u64,
 ) -> RelayResult<Value> {
     let previous = device::decode_recovery_key(&request.previous)
-        .map_err(|_| RelayError::invalid("The previous recovery key is b64u of 32 bytes."))?;
-    let next = device::decode_recovery_key(&request.recovery_key)
-        .map_err(|_| RelayError::invalid("The recovery key is b64u of 32 bytes."))?;
+        .map_err(|_| RelayError::invalid("The previous recovery key is invalid."))?;
+    let next = device::decode_recovery_key(&request.recovery_key).map_err(|_| {
+        RelayError::invalid("The recovery key must use the versioned ML-DSA-65 profile.")
+    })?;
     let signature = signature_of(&request.signature)?;
     let message = device::account_recovery_rotate_message(
         &hub.config.public_url,
@@ -3206,6 +3515,9 @@ fn recovery_rotate(
         let (key, at) = stored(tx)?;
         if same_bytes(&key, next.as_slice()) {
             return Ok(at);
+        }
+        if !device::is_pq_recovery_key(&next) {
+            return Err(RelayError::invalid("Rotation must install an ML-DSA-65 recovery key."));
         }
         if !same_bytes(&key, previous.as_slice()) {
             return Err(conflict(
@@ -3346,12 +3658,12 @@ fn well_known(hub: &Hub) -> RelayResult<Value> {
         .into_iter()
         .map(|key| WellKnownKey {
             kid: key.kid,
-            alg: "Ed25519".to_string(),
+            alg: "ML-DSA-65".to_string(),
             public_key: encode_b64(&key.public_key),
         })
         .collect();
     to_value(&WellKnown {
-        v: 1,
+        v: 2,
         origin: hub.config.public_url.clone(),
         keys,
     })
@@ -3364,6 +3676,9 @@ fn well_known(hub: &Hub) -> RelayResult<Value> {
 /// in `MAINTENANCE_SECS`, links (and their joins) more than `LINK_KEEP_SECS` past their
 /// end and the relay audit rows of accounts older than `ACCOUNT_AUDIT_RETENTION_SECS`.
 pub fn maintain(hub: &Hub, now: u64) {
+    if let Err(error) = drain_recovery_cleanup(hub, None, now) {
+        eprintln!("apassy-relay: captured recovery stores still await cleanup: {}", error.message);
+    }
     if let Err(error) = hub.retry_store_removals(now) {
         eprintln!(
             "apassy-relay: the removals from vault stores could not be retried: {}",
@@ -3688,6 +4003,7 @@ mod tests {
 
     fn token_for(device: &str) -> Token {
         Token {
+            pq_key_hash: None,
             account: "acc_aaaaaaaaaa".into(),
             device: device.into(),
             expires_at: NOW + TOKEN_SECS,

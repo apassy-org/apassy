@@ -426,6 +426,9 @@ fn front_error(error: &FrontError, port: u16) -> NodeCliError {
 
 /// The running node without a window.
 pub struct Serving {
+    // Held until shutdown has joined the relay/front. Migration never races a
+    // starting server, even before its control socket is published.
+    _identity_lease: apassy::net::certificate::NodeIdentityLease,
     node: Option<EmbeddedNode>,
     front: Option<FrontHandle>,
     /// The Tailscale Serve TCP forward: the tailnet port and the local port.
@@ -497,6 +500,8 @@ impl Serving {
     pub fn start(options: ServeOptions) -> Result<Option<Self>, NodeCliError> {
         let dir = options.node_dir.clone();
         ensure_private_dir(&dir)?;
+        let identity_lease = apassy::net::certificate::NodeIdentityLease::acquire(&dir)
+            .map_err(|error| NodeCliError::failed(error.to_string()))?;
         let stop = StopHandle(Arc::new(AtomicBool::new(false)));
         // First, so that `serve --stop` works while the node waits for Tailscale.
         let mut control = Control::start(&dir.join(CONTROL_SOCKET), stop.clone())?;
@@ -622,6 +627,7 @@ impl Serving {
             key_source: key_source.label().to_owned(),
         };
         let mut serving = Self {
+            _identity_lease: identity_lease,
             node: Some(node),
             front: Some(front),
             serve_tcp,
@@ -742,6 +748,18 @@ pub fn command(args: &[String]) -> Result<i32, NodeCliError> {
 mod tests {
     use super::*;
     use apassy::node::funnel::CliOutput;
+
+    #[test]
+    fn identity_migration_excludes_start_before_any_control_socket_or_key_is_created() {
+        let dir = tempfile::tempdir().expect("synthetic node");
+        let _lease = apassy::net::certificate::NodeIdentityLease::acquire(dir.path())
+            .expect("migration lease");
+        let error = Serving::start(ServeOptions::new(dir.path().to_owned()))
+            .expect_err("migration holds the lease");
+        assert!(error.message.contains("identity operation"));
+        assert!(!dir.path().join(CONTROL_SOCKET).exists());
+        assert!(!dir.path().join(super::keys::KEY_FILE).exists());
+    }
 
     struct FakeTailscale(Option<String>);
 

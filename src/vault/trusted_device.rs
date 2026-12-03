@@ -487,7 +487,7 @@ fn valid_relay_number(id: u64) -> bool {
 }
 
 /// The live device `uuid`. A removed device is `None`.
-fn live_device(conn: &Connection, uuid: &str) -> VaultResult<Option<TrustedDevice>> {
+pub(super) fn live_device(conn: &Connection, uuid: &str) -> VaultResult<Option<TrustedDevice>> {
     conn.query_row(
         &format!(
             "SELECT {DEVICE_COLUMNS} FROM trusted_device WHERE uuid = ?1 AND deleted_at IS NULL"
@@ -634,14 +634,27 @@ impl Vault {
         let rows = stmt.query_map([], device_from_row).map_err(storage)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(storage)?.into_device()?);
+            let device = row.map_err(storage)?.into_device()?;
+            if device.kind == TrustedDeviceKind::Mac || approval_restore_allows(conn, &device.uuid)?
+            {
+                out.push(device);
+            }
         }
         Ok(out)
     }
 
     /// The trusted device `uuid`, or `None` when it is not registered or was removed.
     pub fn trusted_device(&self, uuid: &str) -> VaultResult<Option<TrustedDevice>> {
-        live_device(self.conn_ref()?, uuid)
+        let conn = self.conn_ref()?;
+        let device = live_device(conn, uuid)?;
+        if device
+            .as_ref()
+            .is_some_and(|d| d.kind != TrustedDeviceKind::Mac)
+            && !approval_restore_allows(conn, uuid)?
+        {
+            return Ok(None);
+        }
+        Ok(device)
     }
 
     /// Whether `key` (a relay key or an answer key) belongs to a removed device. Such a
@@ -1502,5 +1515,488 @@ mod tests {
             .query_row("SELECT count(*) FROM item_home", [], |row| row.get(0))
             .unwrap();
         assert_eq!(left, 0, "a deleted credential takes its home with it");
+    }
+}
+
+/// A restore blocks every old or subsequently synced remote identity. Only a fresh
+/// owner-confirmed enrollment writes its UUID beside the permanent local sentinel.
+fn approval_restore_allows(conn: &Connection, uuid: &str) -> VaultResult<bool> {
+    conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM owner_approval_restore WHERE device_uuid = '*') OR EXISTS(SELECT 1 FROM owner_approval_restore WHERE device_uuid = ?1)", [uuid], |r| r.get(0)).map_err(storage)
+}
+
+/// The verified Questions-vault authority for an enrolled ML-DSA-65 answer key.
+/// `account` is a domain-separated Questions scope, not a Connect account claim.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerApprovalEnrollment {
+    pub v: u32,
+    pub account: String,
+    pub team: String,
+    pub vault: String,
+    pub device: String,
+    pub relay_device_id: u64,
+    pub epoch: u64,
+    pub key_id: String,
+    pub public_key: Vec<u8>,
+}
+impl OwnerApprovalEnrollment {
+    fn valid(&self) -> bool {
+        self.v == 2
+            && self.account == format!("questions-vault:{}", self.vault)
+            && valid_uuid(&self.vault)
+            && valid_uuid(&self.device)
+            && valid_uuid(&self.key_id)
+            && valid_team_id(&self.team)
+            && valid_relay_number(self.relay_device_id)
+            && self.epoch > 0
+            && self.public_key.len() == crate::questions::owner_approval_v2::PUBLIC_KEY_BYTES
+    }
+    /// Both the phone core and broker use this exact transcript and strict suite selector.
+    pub fn verify_access(
+        &self,
+        kind: TrustedDeviceKind,
+        card: &crate::questions::access_request::VerifiedCard,
+        answer: &crate::questions::access_request::Answer,
+        now: u64,
+    ) -> Result<(), crate::questions::access_request::Error> {
+        use crate::questions::{access_request as access, owner_approval_v2 as pq};
+        if !self.valid()
+            || answer.v != 2
+            || answer.kind != access::Choice::AllowOnce
+            || answer.by != self.device
+            || card.card.vault_id != self.vault
+            || card.card.team_id != self.team
+        {
+            return Err(access::Error::Identity);
+        }
+        answer.check(card, now)?;
+        let role = match kind {
+            TrustedDeviceKind::Iphone => pq::Role::Phone,
+            TrustedDeviceKind::Watch => pq::Role::Watch,
+            _ => return Err(access::Error::Identity),
+        };
+        let message = answer.message(card)?;
+        let proof = crate::sync::decode_b64u(&answer.signature).ok_or(access::Error::Malformed)?;
+        if crate::sync::encode_b64u(&proof) != answer.signature {
+            return Err(access::Error::Malformed);
+        }
+        pq::verify(
+            &proof,
+            &self.public_key,
+            &pq::Context {
+                account: &self.account,
+                team: &self.team,
+                vault: &self.vault,
+                device: &self.device,
+                role,
+                purpose: pq::Purpose::AccessAllow,
+                epoch: self.epoch,
+                expires: answer.expires_at,
+                prepared_message: &message,
+            },
+            now,
+        )
+        .map_err(|_| access::Error::Signature)
+    }
+}
+
+/// A non-clone owner-authorized enrollment staged against one exact live device and
+/// unlocked vault session. No key is active until commit succeeds.
+pub struct PendingApprovalEnrollment {
+    enrollment: OwnerApprovalEnrollment,
+    device: TrustedDevice,
+    vault_epoch: [u8; 32],
+}
+impl PendingApprovalEnrollment {
+    pub fn commit(self, vault: &mut Vault) -> VaultResult<()> {
+        if self.vault_epoch != vault.epoch()
+            || vault.trusted_device(&self.device.uuid)?.as_ref() != Some(&self.device)
+        {
+            return Err(err(VaultErrorKind::InvalidInput));
+        }
+        let tx = vault
+            .conn_mut()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        insert_approval_enrollment(&tx, &self.enrollment, &self.device)?;
+        tx.commit().map_err(storage)
+    }
+}
+
+pub(super) fn insert_approval_enrollment(
+    conn: &Connection,
+    enrollment: &OwnerApprovalEnrollment,
+    device: &TrustedDevice,
+) -> VaultResult<()> {
+    let vault_id: String = conn
+        .query_row("SELECT vault_id FROM sync_meta WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .map_err(storage)?;
+    if !enrollment.valid()
+        || enrollment.vault != vault_id
+        || enrollment.device != device.uuid
+        || device.relay_devices.get(&enrollment.team) != Some(&enrollment.relay_device_id)
+        || !matches!(
+            device.kind,
+            TrustedDeviceKind::Iphone | TrustedDeviceKind::Watch
+        )
+        || device
+            .answer_key
+            .as_ref()
+            .is_none_or(|key| key == &device.sign_key)
+    {
+        return Err(err(VaultErrorKind::InvalidInput));
+    }
+    // A removed device's PQ key cannot enroll again behind fresh classical keys.
+    let mut removed = conn.prepare("SELECT k.enrollment FROM owner_approval_key k JOIN trusted_device d ON d.uuid = k.device_uuid WHERE d.deleted_at IS NOT NULL").map_err(storage)?;
+    for json in removed
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(storage)?
+    {
+        let old: OwnerApprovalEnrollment =
+            serde_json::from_str(&json.map_err(storage)?).map_err(storage)?;
+        if old.public_key == enrollment.public_key {
+            return Err(err(VaultErrorKind::AlreadyExists));
+        }
+    }
+    drop(removed);
+    let json = serde_json::to_string(enrollment).map_err(storage)?;
+    let existing: Option<(String, Vec<u8>, Vec<u8>, String)> = conn.query_row(
+        "SELECT enrollment, sign_key, answer_key, kind FROM owner_approval_key WHERE device_uuid = ?1",
+        [&device.uuid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional().map_err(storage)?;
+    let answer = device
+        .answer_key
+        .as_deref()
+        .ok_or_else(|| err(VaultErrorKind::InvalidInput))?;
+    if let Some((old, sign, old_answer, kind)) = existing {
+        if old != json
+            || sign != device.sign_key
+            || old_answer != answer
+            || kind != device.kind.as_str()
+        {
+            return Err(err(VaultErrorKind::AlreadyExists));
+        }
+        return Ok(());
+    }
+    conn.execute("INSERT INTO owner_approval_key (device_uuid,enrollment,sign_key,answer_key,kind) VALUES (?1,?2,?3,?4,?5)",
+        rusqlite::params![device.uuid,json,device.sign_key,answer,device.kind.as_str()]).map_err(storage)?;
+    Ok(())
+}
+
+impl Vault {
+    /// Returns an enrollment only when its immutable legacy identity still agrees with
+    /// the live trusted row. A stale/revoked binding is an error, never a v1 fallback.
+    pub fn owner_approval_enrollment(
+        &self,
+        uuid: &str,
+    ) -> VaultResult<Option<OwnerApprovalEnrollment>> {
+        let conn = self.conn_ref()?;
+        if !approval_restore_allows(conn, uuid)? {
+            return Err(err(VaultErrorKind::InvalidInput));
+        }
+        let row: Option<(String, Vec<u8>, Vec<u8>, String)> = conn.query_row(
+            "SELECT enrollment, sign_key, answer_key, kind FROM owner_approval_key WHERE device_uuid = ?1",
+            [uuid], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(storage)?;
+        let Some((json, sign, answer, kind)) = row else {
+            // An activated device cannot regain v1 by registering an alias with the
+            // same classical keys. UUID is not the sole identity boundary.
+            if let Some(device) = live_device(conn, uuid)? {
+                let pinned: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM owner_approval_key WHERE sign_key = ?1 OR answer_key = ?1 OR sign_key = ?2 OR answer_key = ?2)", rusqlite::params![device.sign_key, device.answer_key], |r| r.get(0)).map_err(storage)?;
+                if pinned {
+                    return Err(err(VaultErrorKind::InvalidInput));
+                }
+            }
+            return Ok(None);
+        };
+        let enrollment: OwnerApprovalEnrollment = serde_json::from_str(&json).map_err(storage)?;
+        let device = live_device(conn, uuid)?.ok_or_else(|| err(VaultErrorKind::InvalidInput))?;
+        if !enrollment.valid()
+            || enrollment.device != uuid
+            || enrollment.vault != self.sync_identity()?.vault_id
+            || device.sign_key != sign
+            || device.answer_key.as_ref() != Some(&answer)
+            || device.kind.as_str() != kind
+            || device.relay_devices.get(&enrollment.team) != Some(&enrollment.relay_device_id)
+        {
+            return Err(err(VaultErrorKind::InvalidInput));
+        }
+        Ok(Some(enrollment))
+    }
+
+    /// Only call after the existing owner-confirmation boundary has authenticated the
+    /// full enrollment capsule and its ML-DSA proof of possession. Network bytes alone
+    /// are not authorization. Staging itself never activates a key.
+    #[doc(hidden)]
+    pub(crate) fn stage_owner_confirmed_approval_enrollment(
+        &self,
+        enrollment: OwnerApprovalEnrollment,
+    ) -> VaultResult<PendingApprovalEnrollment> {
+        let device = self
+            .trusted_device(&enrollment.device)?
+            .ok_or_else(|| err(VaultErrorKind::NotFound))?;
+        // Reuse complete validation in a rollback-only savepoint, without persistent writes.
+        let conn = self.conn_ref()?;
+        conn.execute_batch("SAVEPOINT stage_owner_approval")
+            .map_err(storage)?;
+        let result = insert_approval_enrollment(conn, &enrollment, &device);
+        let rollback = conn
+            .execute_batch("ROLLBACK TO stage_owner_approval; RELEASE stage_owner_approval")
+            .map_err(storage);
+        result?;
+        rollback?;
+        Ok(PendingApprovalEnrollment {
+            enrollment,
+            device,
+            vault_epoch: self.epoch(),
+        })
+    }
+
+    /// Atomic registration after an owner-confirmed, possession-verified pairing
+    /// capsule. Callers must never pass an unverified relay advertisement here.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register_owner_confirmed_approval_device(
+        &mut self,
+        uuid: &str,
+        name: &str,
+        kind: TrustedDeviceKind,
+        sign_key: &[u8],
+        answer_key: &[u8],
+        team: &str,
+        id: u64,
+        enrollment: OwnerApprovalEnrollment,
+    ) -> VaultResult<TrustedDevice> {
+        let name = clean_name(name)?;
+        if !valid_uuid(uuid)
+            || !valid_point(sign_key)
+            || !valid_point(answer_key)
+            || !valid_team_id(team)
+            || !valid_relay_number(id)
+            || enrollment.device != uuid
+            || enrollment.team != team
+            || enrollment.relay_device_id != id
+        {
+            return Err(err(VaultErrorKind::InvalidInput));
+        }
+        let tx = self
+            .conn_mut()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        if key_removed(&tx, sign_key)? || key_removed(&tx, answer_key)? {
+            return Err(err(VaultErrorKind::AlreadyExists));
+        }
+        // Fresh UUID only. Existing identity migration uses the staged API instead.
+        let (at, by) = next_version(&tx, None)?;
+        let map = BTreeMap::from([(team.to_owned(), id)]);
+        // Preserve the existing unique relay-number invariant.
+        let mut stmt = tx
+            .prepare("SELECT relay_devices FROM trusted_device WHERE deleted_at IS NULL")
+            .map_err(storage)?;
+        for row in stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(storage)?
+        {
+            if parse_relay_devices(&row.map_err(storage)?)?.get(team) == Some(&id) {
+                return Err(err(VaultErrorKind::AlreadyExists));
+            }
+        }
+        drop(stmt);
+        tx.execute("INSERT INTO trusted_device (uuid,name,kind,relay_devices,sign_key,answer_key,created_at,updated_at,updated_by) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            rusqlite::params![uuid,name,kind.as_str(),relay_devices_json(&map)?,sign_key,answer_key,to_sql_time(now_unix())?,at,by]).map_err(storage)?;
+        let device = live_device(&tx, uuid)?.ok_or_else(|| err(VaultErrorKind::Storage))?;
+        insert_approval_enrollment(&tx, &enrollment, &device)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO owner_approval_restore(device_uuid) VALUES (?1)",
+            [uuid],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(device)
+    }
+}
+
+#[cfg(test)]
+mod owner_approval_tests {
+    use super::*;
+    use crate::sync::DeviceKey;
+    const PASS: &str = "synthetic-owner-approval-registry";
+    const TEAM: &str = "t_7k2m5q4x3c";
+    fn setup(dir: &tempfile::TempDir) -> (Vault, OwnerApprovalEnrollment) {
+        let mut vault = Vault::create(&dir.path().join("vault.db"), PASS).unwrap();
+        vault.unlock(PASS).unwrap();
+        let sign = DeviceKey::generate().unwrap();
+        let answer = DeviceKey::generate().unwrap();
+        vault
+            .register_trusted_device(
+                "phone",
+                "Phone",
+                TrustedDeviceKind::Iphone,
+                sign.public_key(),
+                Some(answer.public_key()),
+            )
+            .unwrap();
+        vault.set_trusted_device_relay_id("phone", TEAM, 7).unwrap();
+        let id = vault.sync_identity().unwrap().vault_id;
+        let enrollment = OwnerApprovalEnrollment {
+            v: 2,
+            account: format!("questions-vault:{id}"),
+            team: TEAM.into(),
+            vault: id,
+            device: "phone".into(),
+            relay_device_id: 7,
+            epoch: 1,
+            key_id: "synthetic-key".into(),
+            public_key: vec![42; 1952],
+        };
+        (vault, enrollment)
+    }
+    #[test]
+    fn owner_approval_stage_is_atomic_and_survives_reopen() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut vault, enrollment) = setup(&dir);
+        let staged = vault
+            .stage_owner_confirmed_approval_enrollment(enrollment.clone())
+            .unwrap();
+        assert_eq!(vault.owner_approval_enrollment("phone").unwrap(), None);
+        vault.lock().unwrap();
+        vault.unlock(PASS).unwrap();
+        assert!(staged.commit(&mut vault).is_err());
+        vault
+            .stage_owner_confirmed_approval_enrollment(enrollment.clone())
+            .unwrap()
+            .commit(&mut vault)
+            .unwrap();
+        vault.lock().unwrap();
+        vault.unlock(PASS).unwrap();
+        assert_eq!(
+            vault.owner_approval_enrollment("phone").unwrap(),
+            Some(enrollment.clone())
+        );
+        let mut replaced = enrollment.clone();
+        replaced.epoch = 2;
+        assert!(
+            vault
+                .stage_owner_confirmed_approval_enrollment(replaced)
+                .is_err()
+        );
+        let conn = vault.conn_ref().unwrap();
+        assert!(
+            conn.execute_batch(&super::super::schema37::downgrade_sql())
+                .is_err()
+        );
+        assert_eq!(
+            vault.owner_approval_enrollment("phone").unwrap(),
+            Some(enrollment)
+        );
+    }
+    #[test]
+    fn owner_approval_legacy_sync_cannot_clear_activation_or_reauthorize_changed_key() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut vault, enrollment) = setup(&dir);
+        let legacy = dir.path().join("legacy.db");
+        vault.write_sync_copy(&legacy, "synthetic-device").unwrap();
+        let conn = Connection::open(&legacy).unwrap();
+        super::super::apply_key(&conn, PASS).unwrap();
+        conn.execute_batch(&super::super::schema37::downgrade_sql())
+            .unwrap();
+        let digest = super::super::sync::content_digest(&conn, "main").unwrap();
+        conn.execute(
+            "UPDATE sync_meta SET content_digest = ?1 WHERE id = 1",
+            [digest.as_slice()],
+        )
+        .unwrap();
+        super::super::close_conn(conn).unwrap();
+        vault
+            .stage_owner_confirmed_approval_enrollment(enrollment.clone())
+            .unwrap()
+            .commit(&mut vault)
+            .unwrap();
+        vault
+            .merge_from(&legacy, &crate::vault::SyncScope::vault())
+            .unwrap();
+        assert_eq!(
+            vault.owner_approval_enrollment("phone").unwrap(),
+            Some(enrollment)
+        );
+        let conn = Connection::open(&legacy).unwrap();
+        super::super::apply_key(&conn, PASS).unwrap();
+        let attacker = DeviceKey::generate().unwrap();
+        conn.execute("UPDATE trusted_device SET answer_key = ?1, updated_at = 9223372036854775806 WHERE uuid = 'phone'", [attacker.public_key()]).unwrap();
+        let digest = super::super::sync::content_digest(&conn, "main").unwrap();
+        conn.execute(
+            "UPDATE sync_meta SET content_digest = ?1 WHERE id = 1",
+            [digest.as_slice()],
+        )
+        .unwrap();
+        super::super::close_conn(conn).unwrap();
+        vault
+            .merge_from(&legacy, &crate::vault::SyncScope::vault())
+            .unwrap();
+        // The retained activation refuses the altered old identity, never returns None.
+        assert!(vault.owner_approval_enrollment("phone").is_err());
+    }
+    #[test]
+    fn owner_approval_old_backup_restore_suspends_remote_authority_across_sync() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut original, enrollment) = setup(&dir);
+        let backup = dir.path().join("old-backup.db");
+        original.backup(&backup).unwrap();
+        original.unlock(PASS).unwrap();
+        let conn = Connection::open(&backup).unwrap();
+        super::super::apply_key(&conn, PASS).unwrap();
+        conn.execute_batch(&super::super::schema37::downgrade_sql())
+            .unwrap();
+        super::super::close_conn(conn).unwrap();
+        original
+            .stage_owner_confirmed_approval_enrollment(enrollment)
+            .unwrap()
+            .commit(&mut original)
+            .unwrap();
+        let sync = dir.path().join("current-sync.db");
+        original.write_sync_copy(&sync, "synthetic").unwrap();
+        let mut restored = Vault::restore(&backup, &dir.path().join("restored.db"), PASS).unwrap();
+        restored.unlock(PASS).unwrap();
+        assert!(restored.trusted_device("phone").unwrap().is_none());
+        assert!(restored.owner_approval_enrollment("phone").is_err());
+        restored
+            .merge_from(&sync, &crate::vault::SyncScope::vault())
+            .unwrap();
+        restored.lock().unwrap();
+        restored.unlock(PASS).unwrap();
+        assert!(restored.trusted_device("phone").unwrap().is_none());
+        assert!(restored.owner_approval_enrollment("phone").is_err());
+        // Explicit new owner pairing restores only that new UUID's authority.
+        let sign = DeviceKey::generate().unwrap();
+        let answer = DeviceKey::generate().unwrap();
+        let id = restored.sync_identity().unwrap().vault_id;
+        let new = OwnerApprovalEnrollment {
+            v: 2,
+            account: format!("questions-vault:{id}"),
+            team: TEAM.into(),
+            vault: id,
+            device: "new-phone".into(),
+            relay_device_id: 8,
+            epoch: 1,
+            key_id: "fresh-key".into(),
+            public_key: vec![43; 1952],
+        };
+        restored
+            .register_owner_confirmed_approval_device(
+                "new-phone",
+                "New phone",
+                TrustedDeviceKind::Iphone,
+                sign.public_key(),
+                answer.public_key(),
+                TEAM,
+                8,
+                new.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            restored.owner_approval_enrollment("new-phone").unwrap(),
+            Some(new)
+        );
+        assert!(restored.trusted_device("phone").unwrap().is_none());
     }
 }

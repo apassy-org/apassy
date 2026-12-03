@@ -38,7 +38,8 @@ extension PreviewVaultService {
     return PreparedAccessAnswer(
       bytes: Base64URL.encode(Data("synthetic:\(request.id):\(choice.rawValue):\(now)".utf8)),
       time: now, digest: request.digest, needs_face_id: choice == .allow_once,
-      retry_before: min(now + 50, request.card.expires_at))
+      retry_before: min(now + 50, request.card.expires_at),
+      owner_approval: choice == .allow_once ? request.owner_approval : nil)
   }
   public func accessRequestAnswer(
     _ request: RelayAccessRequest, choice: AccessChoice, prepared: PreparedAccessAnswer,
@@ -65,7 +66,7 @@ extension PreviewVaultService {
       kind: choice.rawValue, at: UInt64(Date.now.timeIntervalSince1970), expires_at: c.expires_at)
     accessPreviewRows[index] = RelayAccessRequest(
       vault_id: request.vault_id, card: c, digest: request.digest, state: "settled",
-      receipt: receipt, answer_key: request.answer_key)
+      receipt: receipt, answer_key: request.answer_key, owner_approval: request.owner_approval)
     return SentAccessAnswer(sent: true)
   }
   public func accessRequestCancelPrepared() async {}

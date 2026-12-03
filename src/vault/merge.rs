@@ -93,7 +93,7 @@ pub(super) const CHILD_TABLES: [&str; 11] = [
 
 /// Tables that stay on each Mac. A pushed copy keeps only the default companion setting, and a merge never
 /// reads them from another copy.
-pub const LOCAL_TABLES: [&str; 40] = [
+pub const LOCAL_TABLES: [&str; 41] = [
     "agent",
     "grant_rule",
     "activity",
@@ -134,11 +134,12 @@ pub const LOCAL_TABLES: [&str; 40] = [
     "cloud_run",
     "bouncer_host",
     "program_approval",
+    "owner_approval_restore",
 ];
 
 /// Tables whose rows sync. `vault_meta` syncs as the one row of the file; its token
 /// lifetime is set to the default in a pushed copy, because it is a setting of each Mac.
-pub const SYNCED_TABLES: [&str; 25] = [
+pub const SYNCED_TABLES: [&str; 26] = [
     "vault_meta",
     "item",
     "item_tag",
@@ -164,6 +165,7 @@ pub const SYNCED_TABLES: [&str; 25] = [
     "short_lived",
     "member_key",
     "public_link",
+    "owner_approval_key",
 ];
 
 /// History events of a credential that sync. The others (a reveal, agent access, a
@@ -204,7 +206,7 @@ pub const SYNCED_EVENT_KINDS: [&str; 11] = [
 /// credential, so a record whose folder is one of the folders here keeps the folders of
 /// this vault ([`keep_local_v35`]), and it has no link rows. Schema 36 adds local state
 /// only (`schema36.rs`).
-pub(super) const UPGRADABLE_SCHEMA: i64 = schema36::PREVIOUS_SCHEMA_VERSION;
+pub(super) const UPGRADABLE_SCHEMA: i64 = schema36::PROGRAM_APPROVAL_SCHEMA_VERSION;
 
 /// The earliest supported copy: schema 16, written by the released 0.3.x apps.
 /// Its ordinary reserved-name fields need the same conversion as a local migration.
@@ -215,7 +217,7 @@ pub(super) const OLDEST_UPGRADABLE_SCHEMA: i64 = super::RELAY_DEVICE_SCHEMA_VERS
 // synced table, schema 25 only adds values of reserved item fields, schemas 26, 27, 28,
 // 29, 34, and 36 add local state only, [`keep_local_v32`] covers 32, and
 // [`keep_local_v35`] covers 35; future synced schemas require another merge step.
-const _: () = assert!(SCHEMA_VERSION == schema36::PROGRAM_APPROVAL_SCHEMA_VERSION);
+const _: () = assert!(SCHEMA_VERSION == super::schema37::OWNER_APPROVAL_SCHEMA_VERSION);
 const _: () =
     assert!(super::schema29::PREVIOUS_SCHEMA_VERSION == super::schema28::NODE_TRUST_SCHEMA_VERSION);
 const _: () = assert!(super::schema29::PREVIOUS_SCHEMA_VERSION == OLDEST_UPGRADABLE_SCHEMA + 12);
@@ -223,16 +225,17 @@ const _: () = assert!(super::schema29::PREVIOUS_SCHEMA_VERSION == OLDEST_UPGRADA
 /// The steps of the chain after the contiguous run of 16 to 28, in order. Numbers between
 /// them belong to no build (other plans hold them). A step that lands in a gap is added
 /// here with its own module.
-const LATER_SCHEMAS: [i64; 5] = [
+const LATER_SCHEMAS: [i64; 6] = [
     super::schema29::BOUNCER_HOST_SCHEMA_VERSION,
     super::schema32::SHORT_LIVED_SCHEMA_VERSION,
     super::schema34::ACCOUNT_KEY_SCHEMA_VERSION,
     schema35::MULTI_FOLDER_SCHEMA_VERSION,
     schema36::PROGRAM_APPROVAL_SCHEMA_VERSION,
+    super::schema37::OWNER_APPROVAL_SCHEMA_VERSION,
 ];
 // The schema before this one is the last of the later steps before it.
-const _: () = assert!(LATER_SCHEMAS[3] == UPGRADABLE_SCHEMA);
-const _: () = assert!(LATER_SCHEMAS[4] == SCHEMA_VERSION);
+const _: () = assert!(LATER_SCHEMAS[4] == UPGRADABLE_SCHEMA);
+const _: () = assert!(LATER_SCHEMAS[5] == SCHEMA_VERSION);
 
 /// Whether a merge, a check, or an adoption takes a copy of `version`: this schema or
 /// one of the earlier schemas that it upgrades. A number between two steps of the chain
@@ -1254,6 +1257,16 @@ pub(super) fn sync_content_digest(
             ctx.update(tag);
             for index in 0..width + 2 {
                 hash_value(&mut ctx, row.get_ref(index).map_err(storage)?);
+            }
+        }
+    }
+    if version >= super::schema37::OWNER_APPROVAL_SCHEMA_VERSION {
+        let mut stmt = conn.prepare(&format!("SELECT device_uuid,enrollment,sign_key,answer_key,kind FROM {schema}.owner_approval_key ORDER BY device_uuid")).map_err(storage)?;
+        let mut rows = stmt.query([]).map_err(storage)?;
+        while let Some(row) = rows.next().map_err(storage)? {
+            ctx.update(b"\0owner-approval-v2");
+            for i in 0..5 {
+                hash_value(&mut ctx, row.get_ref(i).map_err(storage)?);
             }
         }
     }
@@ -2769,6 +2782,16 @@ fn merge_attached(conn: &mut Connection, scope: &SyncScope) -> VaultResult<Merge
         } else {
             report.folders += merge_lww(&tx, lww, remote_schema)?;
         }
+    }
+    // Suite activation is monotonic. Old snapshots contain no rows; they cannot
+    // erase a pin. Two incompatible enrollments for one UUID fail closed instead of
+    // letting an LWW timestamp choose a weaker or attacker-controlled identity.
+    if remote_schema >= super::schema37::OWNER_APPROVAL_SCHEMA_VERSION {
+        let conflict: bool = tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM main.owner_approval_key m JOIN {REMOTE}.owner_approval_key r USING(device_uuid) WHERE m.enrollment != r.enrollment OR m.sign_key != r.sign_key OR m.answer_key != r.answer_key OR m.kind != r.kind)"), [], |r| r.get(0)).map_err(storage)?;
+        if conflict {
+            return Err(err(VaultErrorKind::InvalidInput));
+        }
+        report.folders += tx.execute(&format!("INSERT INTO main.owner_approval_key SELECT * FROM {REMOTE}.owner_approval_key WHERE true ON CONFLICT(device_uuid) DO NOTHING"), []).map_err(storage)?;
     }
     let links = merge_public_links(&tx, remote_schema, &mut report)?;
     report.folders += links;

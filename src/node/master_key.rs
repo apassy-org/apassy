@@ -55,6 +55,10 @@ pub enum KeyStoreError {
 pub trait KeyStore: Send + Sync {
     /// The stored key, or `None` when there is none.
     fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError>;
+    /// Read for an explicit identity migration without deleting an inaccessible key.
+    fn read_existing(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        self.read()
+    }
     /// Store `key`, replacing an earlier one.
     fn store(&self, key: &[u8]) -> Result<(), KeyStoreError>;
 }
@@ -79,6 +83,23 @@ fn keychain_error(error: &NativeError) -> KeyStoreError {
 }
 
 impl KeyStore for KeychainStore {
+    fn read_existing(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        let state = self
+            .helper
+            .keychain_exists(KEYCHAIN_ACCOUNT)
+            .map_err(|error| keychain_error(&error))?;
+        if !state.exists {
+            return Ok(None);
+        }
+        if state.biometry_changed {
+            return Err(KeyStoreError::Failed("The node key cannot open after a biometric enrollment change. Its stored identity has been preserved.".into()));
+        }
+        self.helper
+            .keychain_read(KEYCHAIN_ACCOUNT, READ_REASON)
+            .map(|secret| Some(Zeroizing::new(secret.expose().to_vec())))
+            .map_err(|error| keychain_error(&error))
+    }
+
     fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
         let state = self
             .helper
@@ -425,6 +446,27 @@ pub fn open_key(store: &dyn KeyStore, dir: &Path) -> Result<MasterKey, NodeError
     open_key_with(store, dir, &|path| fs::remove_file(path))
 }
 
+/// Existing key only: no provisioning, retirement, Keychain transfer or file removal.
+pub fn open_existing(store: &dyn KeyStore, dir: &Path) -> Result<NodeSecret, NodeError> {
+    match store.read_existing() {
+        Ok(Some(key)) if key.len() == KEY_BYTES => Ok(NodeSecret::new(hex(&key).to_string())),
+        Ok(Some(_)) => Err(node_error(
+            "key_failed",
+            "The existing node key has an invalid length; nothing was replaced.",
+        )),
+        Ok(None) | Err(KeyStoreError::Unavailable) => read_key_file(&dir.join(KEY_FILE))
+            .map_err(|_| node_error("key_failed", "The existing node key cannot be read safely. Its files have been preserved; restore the matching private key before retrying."))?
+            .map(|plain| NodeSecret::new(hex(&plain.bytes).to_string()))
+            .ok_or_else(|| {
+                node_error(
+                    "key_missing",
+                    "The existing node key is unavailable; nothing was replaced.",
+                )
+            }),
+        Err(error) => Err(store_error(&error)),
+    }
+}
+
 fn open_key_with(
     store: &dyn KeyStore,
     dir: &Path,
@@ -507,6 +549,36 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn migration_key_read_never_provisions_retires_or_transfers_an_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        fs::create_dir(&node).unwrap();
+        fs::write(node.join(NODE_FILE), b"synthetic existing relay").unwrap();
+        let missing = FakeKeys::empty();
+        assert!(open_existing(&missing, &node).is_err());
+        assert!(missing.key.lock().unwrap().is_none());
+        assert_eq!(
+            fs::read(node.join(NODE_FILE)).unwrap(),
+            b"synthetic existing relay"
+        );
+        assert!(!node.join(KEY_FILE).exists());
+        let cancelled = FakeKeys::failing(KeyStoreError::Cancelled);
+        assert_eq!(
+            open_existing(&cancelled, &node).unwrap_err().code,
+            "cancelled"
+        );
+        write_key_file(&node.join(KEY_FILE), &[7; KEY_BYTES]).unwrap();
+        let before = fs::read(node.join(KEY_FILE)).unwrap();
+        let loaded = open_existing(&missing, &node).unwrap();
+        assert_eq!(loaded.expose(), hex(&[7; KEY_BYTES]).as_str());
+        assert_eq!(fs::read(node.join(KEY_FILE)).unwrap(), before);
+        assert!(
+            missing.key.lock().unwrap().is_none(),
+            "no Keychain transfer"
+        );
+    }
 
     /// A Keychain in memory, or one that is unavailable or cancelled.
     pub(crate) struct FakeKeys {

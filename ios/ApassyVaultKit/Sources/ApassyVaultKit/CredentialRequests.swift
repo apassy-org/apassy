@@ -129,12 +129,13 @@ public struct RelayCredentialRequest: Codable, Equatable, Identifiable, Sendable
   public let state: String
   public let receipt: CredentialReceipt?
   public let answer_key: String?
+  public let owner_approval: AccessOwnerApproval?
   public var id: String {
     "\(vault_id):\(card.vault_id):\(card.asker.device):\(card.request_id):\(card.qid):\(digest)"
   }
   public init(
     vault_id: String, card: RelayCredentialCard, digest: String, state: String,
-    receipt: CredentialReceipt?, answer_key: String?
+    receipt: CredentialReceipt?, answer_key: String?, owner_approval: AccessOwnerApproval? = nil
   ) {
     self.vault_id = vault_id
     self.card = card
@@ -142,6 +143,7 @@ public struct RelayCredentialRequest: Codable, Equatable, Identifiable, Sendable
     self.state = state
     self.receipt = receipt
     self.answer_key = answer_key
+    self.owner_approval = owner_approval
   }
 }
 
@@ -182,9 +184,10 @@ public struct CredentialPrepared: Decodable, Sendable {
   public let values_digest: String
   public let needs_face_id: Bool
   public let retry_before: UInt64
+  public let owner_approval: AccessOwnerApproval?
   public init(
     bytes: String, time: UInt64, digest: String, values_digest: String, needs_face_id: Bool,
-    retry_before: UInt64
+    retry_before: UInt64, owner_approval: AccessOwnerApproval? = nil
   ) {
     self.bytes = bytes
     self.time = time
@@ -192,6 +195,7 @@ public struct CredentialPrepared: Decodable, Sendable {
     self.values_digest = values_digest
     self.needs_face_id = needs_face_id
     self.retry_before = retry_before
+    self.owner_approval = owner_approval
   }
 }
 

@@ -59,6 +59,8 @@ pub(crate) struct NodeCache {
     last_on: bool,
     /// A change of the route or a removal on its way.
     call: Option<Task<Result<String, CallFailed>>>,
+    /// A lost worker reply may follow a committed identity migration.
+    identity_call: bool,
     /// The same device in the Apassy Connect account as the removal on its way: due
     /// when the node confirms the removal.
     call_then: Option<String>,
@@ -127,11 +129,16 @@ impl DesktopApp {
             TaskPoll::Lost => None,
         };
         cache.call = None;
+        let identity_call = std::mem::take(&mut cache.identity_call);
         cache.stale = true;
         // The account part of a removal waits for the part of the team.
         let then_account = cache.call_then.take();
         match done {
             Some(Ok(message)) => {
+                if identity_call {
+                    self.ui.devices.sheet = None;
+                    self.ui.devices.adding = None;
+                }
                 self.ui.devices.accounts_due.extend(then_account);
                 self.node_changed();
                 self.set_ok(message);
@@ -143,6 +150,10 @@ impl DesktopApp {
                 self.node_changed();
                 self.set_err(message);
             }
+            None if identity_call => {
+                self.node_changed();
+                self.set_err("The identity upgrade result was interrupted. Read the current full fingerprint in Settings > Devices before pairing again; the committed identity will not be replaced on retry.");
+            }
             None => self.set_err("The node did not answer. Nothing changed."),
         }
     }
@@ -151,6 +162,11 @@ impl DesktopApp {
     /// (`OwnerRequest::SetTailnetRoute`): the setting on its own thread, then the node
     /// starts or stops at the next comparison.
     pub(crate) fn devices_set_route(&mut self, on: bool, proof: OwnerProof) {
+        if self.ui.devices.cache.identity_call {
+            return self.set_err(
+                "Wait for the node identity upgrade to finish before changing its route.",
+            );
+        }
         let Some(epoch) = self.owner_ui.session.epoch() else {
             return self.set_err("Unlock the vault first.");
         };
@@ -180,6 +196,27 @@ impl DesktopApp {
         self.ui.devices.cache.starting_since = on.then(Instant::now);
     }
 
+    /// Fresh local owner check names exactly the fingerprint shown in Settings.
+    pub(crate) fn devices_migrate_identity(&mut self, pin: String, proof: OwnerProof) {
+        if self.ui.devices.cache.call.is_some() {
+            return self.set_err(
+                "Wait for the current device change, then confirm the identity upgrade again.",
+            );
+        }
+        let Some(node) = self.cloud_node() else {
+            return self.set_err("This build has no node.");
+        };
+        let vault = self.owner_ui.session.shared_vault();
+        self.ui.devices.cache.call_then = None;
+        self.ui.devices.cache.identity_call = true;
+        let repaint = self.ui.devices.cache.repaint.clone();
+        self.ui.devices.cache.call = Some(Task::spawn(repaint, move || {
+            node.migrate_identity(&vault, &pin, proof)
+                .map(|new_pin| format!("Node identity upgraded. New full fingerprint: {new_pin}. Use Settings > Devices > Add a Device… to pair each device again and verify this fingerprint."))
+                .map_err(|why| (None, why.message))
+        }));
+    }
+
     /// After the owner check of a removal (`OwnerRequest::RevokeNodeDevice`): a device
     /// of the node team on its own thread; a device of another server with today's
     /// removal and a relay revocation that is kept until the relay confirms it
@@ -189,6 +226,10 @@ impl DesktopApp {
     /// Linux node, or by the relay for each device. A removal that fails or is not
     /// confirmed leaves it.
     pub(crate) fn devices_revoke(&mut self, request: &RevokeRequest, proof: OwnerProof) {
+        if self.ui.devices.cache.identity_call {
+            return self
+                .set_err("Wait for the node identity upgrade to finish before removing a device.");
+        }
         let then_account = self.ui.devices.then_account.take();
         let Some(epoch) = self.owner_ui.session.epoch() else {
             return self.set_err("Unlock the vault first.");
@@ -952,6 +993,7 @@ pub(crate) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
     });
     // Wi-Fi pairing is the last group of "How devices connect".
     if view.advanced {
+        draw_node_identity(app, ui);
         super::super::companion::draw(app, ui);
     }
     if let Some(notify) = notify {
@@ -971,6 +1013,35 @@ pub(crate) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
         )
     ) {
         super::super::connect::live::sheets(app, &ctx);
+    }
+}
+
+/// Kept in the live Settings pane: status is read by its existing worker, so drawing
+/// never opens the Keychain or certificate files.
+fn draw_node_identity(app: &mut DesktopApp, ui: &mut egui::Ui) {
+    let Some((pin, migrated)) = app.ui.devices.cache.status.as_ref().and_then(|status| {
+        status
+            .identity_pin
+            .clone()
+            .map(|pin| (pin, status.identity_migrated))
+    }) else {
+        return;
+    };
+    let mut upgrade = false;
+    ui.group(|ui| {
+        ui.label("Node identity");
+        ui.label("Full fingerprint");
+        ui.monospace(&pin);
+        if migrated {
+            ui.label("Post-quantum identity upgrade recorded. Pair each device again with Add a Device… and verify this fingerprint.");
+        } else {
+            ui.label("Upgrading a legacy identity stops the node and requires every device to pair again. Your vault and account stay unchanged.");
+            let enabled = app.owner_ui.session.epoch().is_some() && app.ui.devices.cache.call.is_none();
+            upgrade = ui.add_enabled(enabled, egui::Button::new("Upgrade Node Identity…")).clicked();
+        }
+    });
+    if upgrade {
+        app.ask_owner(OwnerRequest::MigrateNodeIdentity { pin }, Some(ui.ctx()));
     }
 }
 

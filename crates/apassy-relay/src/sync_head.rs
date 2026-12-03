@@ -15,6 +15,7 @@ use crate::ids::{DeviceId, TeamId};
 
 /// The first line of every head.
 pub const HEAD_DOMAIN: &str = "apassy-relay-sync-head-v1";
+pub const HEAD_DOMAIN_V2: &str = "apassy-relay-sync-head-v2-mldsa65";
 /// The header that carries the head text, base64url.
 pub const HEAD_HEADER: &str = "X-Apassy-Sync-Head";
 /// The header that carries the DER signature of the head text, base64url.
@@ -22,7 +23,7 @@ pub const SIGNATURE_HEADER: &str = "X-Apassy-Sync-Signature";
 /// The longest value of `X-Apassy-Sync-Head`, in characters.
 pub const MAX_HEAD_HEADER: usize = 512;
 /// The longest value of `X-Apassy-Sync-Signature`, in characters.
-pub const MAX_SIGNATURE_HEADER: usize = 96;
+pub const MAX_SIGNATURE_HEADER: usize = 4412;
 /// The largest snapshot any team may allow, 64 MiB (`sync_bytes` is 1 MiB to this). The
 /// head grammar refuses a larger `size`, as the app does (contract section 8.1).
 pub const MAX_SNAPSHOT_BYTES: u64 = 67_108_864;
@@ -140,13 +141,25 @@ impl SignedHead {
             return Err(HeadError);
         }
         let text = decode_b64(head, MAX_HEAD_HEADER * 3 / 4).map_err(|_| HeadError)?;
-        let signature =
-            decode_b64(signature, device::MAX_SIGNATURE_BYTES).map_err(|_| HeadError)?;
-        if signature.is_empty() {
-            return Err(HeadError);
-        }
+        let signature = decode_b64(signature, 3309).map_err(|_| HeadError)?;
+        let head = if text.starts_with(format!("{HEAD_DOMAIN_V2}\n").as_bytes()) {
+            if signature.len() != 3309 {
+                return Err(HeadError);
+            }
+            let canonical = std::str::from_utf8(&text).map_err(|_| HeadError)?;
+            SyncHead::parse(
+                canonical
+                    .replacen(HEAD_DOMAIN_V2, HEAD_DOMAIN, 1)
+                    .as_bytes(),
+            )?
+        } else {
+            if signature.is_empty() || signature.len() > device::MAX_SIGNATURE_BYTES {
+                return Err(HeadError);
+            }
+            SyncHead::parse(&text)?
+        };
         Ok(Self {
-            head: SyncHead::parse(&text)?,
+            head,
             text,
             signature,
         })
@@ -159,7 +172,31 @@ impl SignedHead {
 
     /// True when the signature verifies with `public_key` (65 bytes).
     pub fn verifies(&self, public_key: &[u8]) -> bool {
-        device::verify(public_key, &self.text, &self.signature)
+        !self.is_pq() && device::verify(public_key, &self.text, &self.signature)
+    }
+
+    pub fn is_pq(&self) -> bool {
+        self.text
+            .starts_with(format!("{HEAD_DOMAIN_V2}\n").as_bytes())
+    }
+
+    /// Only a key resolved from the enrolled account device is accepted by push.
+    pub fn verifies_pq(&self, public_key: &[u8]) -> bool {
+        self.is_pq()
+            && self
+                .head
+                .text()
+                .replacen(HEAD_DOMAIN, HEAD_DOMAIN_V2, 1)
+                .as_bytes()
+                == self.text
+            && public_key.len() == 1952
+            && self.signature.len() == 3309
+            && aws_lc_rs::signature::UnparsedPublicKey::new(
+                &aws_lc_rs::signature::ML_DSA_65,
+                public_key,
+            )
+            .verify(&self.text, &self.signature)
+            .is_ok()
     }
 }
 
@@ -253,6 +290,44 @@ pub(crate) mod tests {
             &SystemRandom::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn pq_sync_head_interoperates_without_algorithm_or_key_fallback() {
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[35; 32]).unwrap();
+        let text = HEAD1.replacen(HEAD_DOMAIN, HEAD_DOMAIN_V2, 1);
+        let mut signature = vec![0; 3309];
+        assert_eq!(pair.sign(text.as_bytes(), &mut signature).unwrap(), 3309);
+        let head = encode_b64(text.as_bytes());
+        let proof = encode_b64(&signature);
+        assert_eq!(proof.len(), MAX_SIGNATURE_HEADER);
+        // Request headers fit the existing 16 KiB HTTP bound, without a body change.
+        assert!(head.len() + proof.len() + 1024 < 16 * 1024);
+        let relay = SignedHead::from_headers(&head, &proof).unwrap();
+        let client = apassy::sync::SignedHead::from_wire(&head, &proof).unwrap();
+        assert!(relay.verifies_pq(pair.public_key().as_ref()));
+        assert!(client.verify_pq(pair.public_key().as_ref()));
+        assert_eq!(hex(&relay.hash()), client.hash());
+        assert!(!relay.verifies(&unhex(PUBLIC)));
+        assert!(!client.verify(&unhex(PUBLIC)));
+        for malformed in [
+            encode_b64(&signature[..3308]),
+            format!("{proof}="),
+            format!("{proof}A"),
+        ] {
+            assert!(SignedHead::from_headers(&head, &malformed).is_err());
+            assert!(apassy::sync::SignedHead::from_wire(&head, &malformed).is_none());
+        }
+        // Neither old DER signatures under v2 nor PQ signatures under v1 parse.
+        assert!(SignedHead::from_headers(&head, SIG1_B64).is_err());
+        assert!(SignedHead::from_headers(HEAD1_B64, &proof).is_err());
+        let altered = encode_b64(text.replace("1790000000", "1790000001").as_bytes());
+        assert!(
+            !SignedHead::from_headers(&altered, &proof)
+                .unwrap()
+                .verifies_pq(pair.public_key().as_ref())
+        );
     }
 
     #[test]

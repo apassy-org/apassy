@@ -31,6 +31,8 @@ const REAL_TOOLS: &str = concat!(
     "'\n",
     r#"verify() { /usr/bin/codesign --verify --deep --strict -R "=${REQ_PREFIX}\"${TEAM}\"" "$1"; }
 bundle_version() { /usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$1/Contents/Info.plist"; }
+bundle_commit() { /usr/bin/plutil -extract ApassyBuildCommit raw -o - "$1/Contents/Info.plist"; }
+bundle_hash() { /usr/bin/codesign -d --verbose=4 "$1" 2>&1 | /usr/bin/sed -n 's/^CandidateCDHashFull sha256=//p'; }
 copy_tree() { /usr/bin/ditto "$1" "$2"; }
 launch() { /usr/bin/open "$1"; }
 "#
@@ -40,7 +42,7 @@ launch() { /usr/bin/open "$1"; }
 /// `bundle_version`, `copy_tree`, and `launch` before it.
 const BODY: &str = r#"set -u
 umask 077
-PID="${1:-}"; STAGED="${2:-}"; INSTALLED="${3:-}"; TEAM="${4:-}"; LOG="${5:-}"; RELAUNCH="${6:-}"; VERSION="${7:-}"
+PID="${1:-}"; STAGED="${2:-}"; INSTALLED="${3:-}"; TEAM="${4:-}"; LOG="${5:-}"; RELAUNCH="${6:-}"; VERSION="${7:-}"; COMMIT="${8:-}"; CODE_HASH="${9:-}"
 case "$LOG" in /*) ;; *) exit 2 ;; esac
 say() { printf '%s\n' "$*" >>"$LOG"; }
 finish() { say "result: $1"; exit "$2"; }
@@ -51,6 +53,11 @@ case "$STAGED" in /*.app) ;; *) finish "failed: the path of the new version is n
 case "$INSTALLED" in /*.app) ;; *) finish "failed: the path of the installed app is not valid" 2 ;; esac
 case "$RELAUNCH" in 0|1) ;; *) finish "failed: the relaunch flag is not valid" 2 ;; esac
 case "$VERSION" in ''|*[!0-9A-Za-z.+-]*) finish "failed: the version is not valid" 2 ;; esac
+case "$COMMIT" in ''|*[!0-9a-f]*) finish "failed: invalid release commit" 2 ;; esac
+[ "${#COMMIT}" -eq 40 ] || finish "failed: invalid release commit" 2
+case "$CODE_HASH" in ''|*[!0-9a-f]*) finish "failed: invalid release digest" 2 ;; esac
+[ "${#CODE_HASH}" -eq 64 ] || finish "failed: invalid release digest" 2
+exact_release() { [ "$(bundle_version "$1")" = "$VERSION" ] && [ "$(bundle_commit "$1")" = "$COMMIT" ] && [ "$(bundle_hash "$1")" = "$CODE_HASH" ]; }
 say "Installing $STAGED to $INSTALLED after process $PID quits."
 n=0
 while kill -0 "$PID" 2>/dev/null; do
@@ -61,6 +68,7 @@ done
 [ -d "$STAGED" ] && [ ! -L "$STAGED" ] || finish "failed: the new version is missing" 1
 verify "$STAGED" >>"$LOG" 2>&1 || finish "failed: the new version did not pass the signature check" 1
 [ "$(bundle_version "$STAGED" 2>>"$LOG")" = "$VERSION" ] || finish "failed: the new version is not the checked version" 1
+exact_release "$STAGED" || finish "failed: the new version is not the PQ-verified release" 1
 PARENT="$(dirname "$INSTALLED")"
 [ -d "$PARENT" ] || finish "failed: the folder of the app is missing" 1
 OLD="$PARENT/.Apassy-previous-$$.app"
@@ -79,6 +87,7 @@ else
   rm -rf "$STAGED"
 fi
 verify "$INSTALLED" >>"$LOG" 2>&1 || { restore; finish "failed: the installed copy did not pass the signature check" 1; }
+exact_release "$INSTALLED" || { restore; finish "failed: the installed copy is not the PQ-verified release" 1; }
 rm -rf "$OLD"
 say "result: ok"
 if [ "$RELAUNCH" = 1 ]; then launch "$INSTALLED" >>"$LOG" 2>&1; fi
@@ -108,6 +117,8 @@ pub(crate) struct Job {
     /// The version of the running app. [`Job::check`] refuses a `version` that is
     /// not higher.
     pub(crate) running_version: String,
+    pub(crate) commit: String,
+    pub(crate) code_directory_sha256: String,
     pub(crate) log: PathBuf,
     /// Open the new app after the install ("Restart now"). An install at quit does
     /// not open it.
@@ -120,6 +131,11 @@ impl Job {
     fn check(&self) -> Result<(), String> {
         let is_app =
             |path: &Path| path.is_absolute() && path.extension().is_some_and(|ext| ext == "app");
+        if !super::manifest::is_commit(&self.commit)
+            || !super::manifest::is_sha256(&self.code_directory_sha256)
+        {
+            return Err("The verified release identity is invalid.".into());
+        }
         if !is_team_id(&self.team) {
             return Err("The team ID of this copy is not valid.".to_owned());
         }
@@ -154,6 +170,8 @@ impl Job {
             .arg(&self.log)
             .arg(if self.relaunch { "1" } else { "0" })
             .arg(&self.version)
+            .arg(&self.commit)
+            .arg(&self.code_directory_sha256)
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .current_dir("/")
@@ -210,6 +228,8 @@ mod tests {
     /// `Contents/VALID`. The real script is never changed.
     const TEST_TOOLS: &str = r#"verify() { [ -f "$1/Contents/VALID" ]; }
 bundle_version() { cat "$1/Contents/version"; }
+bundle_commit() { cat "$1/Contents/commit"; }
+bundle_hash() { cat "$1/Contents/code_hash"; }
 copy_tree() { cp -R "$1" "$2"; }
 launch() { : >"$1.launched"; }
 "#;
@@ -217,6 +237,12 @@ launch() { : >"$1.launched"; }
     fn bundle(path: &Path, version: &str, valid: bool) {
         fs::create_dir_all(path.join("Contents").join("MacOS")).expect("bundle");
         fs::write(path.join("Contents").join("version"), version).expect("version");
+        fs::write(
+            path.join("Contents/commit"),
+            super::super::manifest::tests::COMMIT,
+        )
+        .expect("commit");
+        fs::write(path.join("Contents/code_hash"), "a".repeat(64)).expect("digest");
         if valid {
             fs::write(path.join("Contents").join("VALID"), b"").expect("valid");
         }
@@ -280,6 +306,8 @@ launch() { : >"$1.launched"; }
             team: "ABCDE12345".to_owned(),
             version: "0.3.1".to_owned(),
             running_version: "0.3.0".to_owned(),
+            commit: super::super::manifest::tests::COMMIT.to_owned(),
+            code_directory_sha256: "a".repeat(64),
             log: setup.log.clone(),
             relaunch,
         }
@@ -330,6 +358,25 @@ launch() { : >"$1.launched"; }
         assert_eq!(left.len(), 2, "the app and the launch marker: {left:?}");
         assert!(PathBuf::from(format!("{}.launched", setup.installed.display())).exists());
         assert_eq!(read_result(&setup.log), Some(Ok(())));
+    }
+
+    #[test]
+    fn installer_rejects_a_commit_or_code_digest_replaced_after_the_pq_check() {
+        for file in ["commit", "code_hash"] {
+            let setup = setup(true);
+            let job = job(&setup, ended_pid(), false);
+            fs::write(
+                setup.staged.join("Contents").join(file),
+                "b".repeat(if file == "commit" { 40 } else { 64 }),
+            )
+            .unwrap();
+            assert!(!run_with(&job, None).success());
+            assert_eq!(version_of(&setup.installed).as_deref(), Some("0.3.0"));
+            assert_eq!(
+                read_result(&setup.log),
+                Some(Err("the new version is not the PQ-verified release".into()))
+            );
+        }
     }
 
     #[test]

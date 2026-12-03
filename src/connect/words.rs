@@ -1,7 +1,7 @@
 //! The values of a Connect account that a person reads or types (contract
 //! connect-account-v1 sections 2, 7.3, and 9): the ids, the link code with its key
 //! fingerprint and its hash, the six safety words of a device link, and the recovery code
-//! with the Ed25519 key that it is the seed of.
+//! with its versioned recovery signing key.
 //!
 //! The words are the 256 words of relay-sync-v1 section 16 ([`WORDS`]), the list of the
 //! relay sync link (`src/sync/relay/devices.rs`); the account link shows six of them,
@@ -34,7 +34,8 @@ pub const SHARE_SAFETY_TAG: &str = "apassy-connect share-safety v1";
 /// The prefix of a link code.
 const LINK_PREFIX: &str = "apassy_alk_";
 /// The prefix of the text form of a recovery code.
-const RECOVERY_PREFIX: &str = "apassy_rec_";
+const RECOVERY_PREFIX: &str = "apassy_rec2_";
+const LEGACY_RECOVERY_PREFIX: &str = "apassy_rec_";
 /// The prefix of a share code.
 const SHARE_PREFIX: &str = "apassy_shr_";
 /// The random bytes of a link code.
@@ -44,7 +45,13 @@ const FINGERPRINT_BYTES: usize = 16;
 /// The length of a link code: the prefix, the account id, the secret, the fingerprint.
 const LINK_CODE_LEN: usize = 11 + 14 + 1 + 64 + 1 + 32;
 /// The random bytes of a recovery code.
-pub const RECOVERY_BYTES: usize = 16;
+pub const RECOVERY_BYTES: usize = 32;
+/// Version and algorithm identifier, carried inside the canonical b64u public key.
+pub const RECOVERY_KEY_MAGIC: &[u8] = b"APASSY-R2\0";
+pub const RECOVERY_PUBLIC_BYTES: usize = 1952;
+pub const RECOVERY_SIGNATURE_BYTES: usize = 3309;
+const PQ_RECOVERY_KEY_TAG: &str = "apassy-connect recovery key ml-dsa-65 v2";
+const PQ_RECOVERY_PROOF_TAG: &[u8] = b"apassy-connect recovery proof ml-dsa-65 v2\0";
 /// The number of safety words.
 pub const SAFETY_WORDS: usize = 6;
 
@@ -394,11 +401,10 @@ pub fn same_safety_words(a: &str, b: &str) -> bool {
     a.len() == SAFETY_WORDS && a == b
 }
 
-/// The recovery code of an account (section 9): 16 random bytes, shown once as 16 words
-/// and never stored or sent by Apassy. It is the seed of an Ed25519 key pair
-/// ([`RecoveryCode::key`]): Connect keeps only the public key, and a recovery proves the
-/// code with a signature. Debug is redacted; the bytes are erased on drop.
-pub struct RecoveryCode(Zeroizing<[u8; RECOVERY_BYTES]>);
+/// A new account recovery credential: 256 random bits, shown once as 32 words.
+/// Legacy 16-word credentials can only be read for the owner's migration. Neither
+/// form is persisted or sent; Connect receives the versioned public key only.
+pub struct RecoveryCode(Zeroizing<Vec<u8>>);
 
 impl fmt::Debug for RecoveryCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -407,25 +413,24 @@ impl fmt::Debug for RecoveryCode {
 }
 
 impl RecoveryCode {
-    /// A new code from the system random source.
     pub fn generate() -> Result<Self, ConnectError> {
-        Ok(Self(random::<RECOVERY_BYTES>()?))
+        let bytes = random::<RECOVERY_BYTES>()?;
+        Ok(Self(Zeroizing::new(bytes.to_vec())))
     }
 
-    /// The code of these bytes (the test vectors).
-    pub fn from_bytes(bytes: [u8; RECOVERY_BYTES]) -> Self {
-        Self(Zeroizing::new(bytes))
+    /// Deterministic fixtures; 16 bytes denotes the historical v1 profile.
+    pub fn from_bytes<const N: usize>(bytes: [u8; N]) -> Self {
+        assert!(N == 16 || N == RECOVERY_BYTES);
+        Self(Zeroizing::new(bytes.to_vec()))
     }
 
-    /// A code that the person typed: the 16 words (any case, any spaces), or the text
-    /// form `apassy_rec_<32 hex>`. `None` for anything else.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
-        let mut bytes = Zeroizing::new([0u8; RECOVERY_BYTES]);
-        if let Some(hex) = text.strip_prefix(RECOVERY_PREFIX) {
-            if !is_hex(hex, RECOVERY_BYTES * 2) {
-                return None;
-            }
+        let encoded = text.strip_prefix(RECOVERY_PREFIX).map(|hex| (hex, RECOVERY_BYTES))
+            .or_else(|| text.strip_prefix(LEGACY_RECOVERY_PREFIX).map(|hex| (hex, 16)));
+        if let Some((hex, count)) = encoded {
+            if !is_hex(hex, count * 2) { return None; }
+            let mut bytes = Zeroizing::new(vec![0u8; count]);
             for (index, pair) in hex.as_bytes().chunks(2).enumerate() {
                 let digit = |byte: u8| match byte {
                     b'0'..=b'9' => byte - b'0',
@@ -435,52 +440,35 @@ impl RecoveryCode {
             }
             return Some(Self(bytes));
         }
-        let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
-        if words.len() != RECOVERY_BYTES {
-            return None;
-        }
-        for (index, word) in words.iter().enumerate() {
-            let position = WORDS.iter().position(|known| known == word)?;
-            bytes[index] = u8::try_from(position).ok()?;
+        let words = Zeroizing::new(text.to_lowercase());
+        let count = words.split_whitespace().count();
+        if count != 16 && count != RECOVERY_BYTES { return None; }
+        let mut bytes = Zeroizing::new(Vec::with_capacity(count));
+        for word in words.split_whitespace() {
+            bytes.push(u8::try_from(WORDS.iter().position(|known| *known == word)?).ok()?);
         }
         Some(Self(bytes))
     }
 
-    /// The 16 words, one space between them, as the Mac shows them once.
     pub fn words(&self) -> Zeroizing<String> {
-        Zeroizing::new(
-            self.0
-                .iter()
-                .map(|byte| WORDS[usize::from(*byte)])
-                .collect::<Vec<_>>()
-                .join(" "),
-        )
+        Zeroizing::new(self.0.iter().map(|byte| WORDS[usize::from(*byte)])
+            .collect::<Vec<_>>().join(" "))
     }
 
-    /// The text form, `apassy_rec_<32 hex>`: a person may type it instead of the words.
-    /// It is never sent.
     pub fn text(&self) -> Zeroizing<String> {
-        let mut text = Zeroizing::new(String::from(RECOVERY_PREFIX));
-        text.push_str(&hex_lower(&self.0[..]));
+        let prefix = if self.0.len() == 16 { LEGACY_RECOVERY_PREFIX } else { RECOVERY_PREFIX };
+        let mut text = Zeroizing::new(String::from(prefix));
+        text.push_str(&hex_lower(&self.0));
         text
     }
 
-    /// The recovery key: the Ed25519 key pair of the seed
-    /// `SHA-256("apassy-connect recovery key v1" 0x00 <16 bytes>)`.
     pub fn key(&self) -> Result<RecoveryKey, ConnectError> {
-        let mut message = Zeroizing::new(Vec::with_capacity(RECOVERY_KEY_TAG.len() + 17));
-        message.extend_from_slice(RECOVERY_KEY_TAG.as_bytes());
-        message.push(0);
-        message.extend_from_slice(&self.0[..]);
-        let seed = Zeroizing::new(sha256(&message));
-        let pair =
-            Ed25519KeyPair::from_seed_unchecked(&seed[..]).map_err(|_| ConnectError::Local)?;
-        Ok(RecoveryKey(pair))
+        RecoveryKey::from_code(&self.0)
     }
 }
 
 /// What a recovery code that the person typed or pasted holds (the sheet that recovers an
-/// account): the 16 words in any case, with any spaces, line breaks, and commas between
+/// account): the 32 words (16 for a historical code) in any case, with any spaces, line breaks, and commas between
 /// them, or the text form. The numbers of the sheet that showed the words (`1`, `2.`) and
 /// an account id pasted with them are skipped. Debug never shows the words.
 #[derive(Clone, PartialEq, Eq)]
@@ -544,7 +532,7 @@ pub fn read_recovery(text: &str) -> TypedRecovery {
         return TypedRecovery::Empty;
     }
     if let [single] = words.as_slice()
-        && single.starts_with(RECOVERY_PREFIX)
+        && (single.starts_with(RECOVERY_PREFIX) || single.starts_with(LEGACY_RECOVERY_PREFIX))
     {
         return if RecoveryCode::parse(single).is_some() {
             TypedRecovery::Ready(Zeroizing::new((*single).to_owned()))
@@ -565,7 +553,7 @@ pub fn read_recovery(text: &str) -> TypedRecovery {
             word: (*word).to_owned(),
         };
     }
-    if words.len() != RECOVERY_BYTES {
+    if words.len() != RECOVERY_BYTES && words.len() != 16 {
         return TypedRecovery::Count(words.len());
     }
     TypedRecovery::Ready(Zeroizing::new(words.join(" ")))
@@ -580,33 +568,167 @@ pub fn find_account_id(text: &str) -> Option<String> {
         .find(|token| valid_account_id(token))
 }
 
-/// The Ed25519 key pair of a recovery code, in memory while a creation or a recovery
-/// runs. Debug shows the public key only.
-pub struct RecoveryKey(Ed25519KeyPair);
+/// Recovery installs both account device keys and this exact new list authority.
+/// Optional only when decoding a previously accepted historical request.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryAuthority {
+    pub public_key: String,
+    pub signature: String,
+    pub checkpoint: super::list_authority::Checkpoint,
+}
+
+pub const RECOVER_AUTHORITY_TAG: &[u8] = b"apassy-connect recover-authority v2\0";
+
+/// The recovery credential and the replacement device's PQ key sign the same
+/// transcript. The checkpoint signature is included, but this proof itself is not.
+#[allow(clippy::too_many_arguments)]
+pub fn recovery_authority_message(
+    origin: &str,
+    account: &str,
+    name: &str,
+    platform: &str,
+    identity: &str,
+    next_recovery: &str,
+    statement: &str,
+    authority: &RecoveryAuthority,
+) -> Vec<u8> {
+    let mut message = RECOVER_AUTHORITY_TAG.to_vec();
+    let checkpoint = super::list_authority::checkpoint_message(origin, account, &authority.checkpoint);
+    for value in [origin.as_bytes(), account.as_bytes(), name.as_bytes(), platform.as_bytes(),
+        identity.as_bytes(), authority.public_key.as_bytes(), next_recovery.as_bytes(),
+        statement.as_bytes(), checkpoint.as_slice(), authority.checkpoint.signature.as_bytes()] {
+        message.extend_from_slice(&(value.len() as u64).to_be_bytes());
+        message.extend_from_slice(value);
+    }
+    message
+}
+
+/// Validate the new root from the recovering person's locally chosen device keys.
+/// The result is suitable for a durable pin, never a pin learned from a relay view.
+pub fn recovery_authority_state(
+    origin: &str, account: &str, identity: &str, name: &str, statement: &str,
+    authority: &RecoveryAuthority,
+) -> Option<super::list_authority::State> {
+    use super::{list_authority as pq, trust};
+    let checkpoint = &authority.checkpoint;
+    if checkpoint.epoch != 1 || checkpoint.version != 1 || checkpoint.by != identity
+        || checkpoint.devices != [pq::DeviceBinding { identity: identity.to_owned(), public_key: authority.public_key.clone() }]
+        || !checkpoint.peers.is_empty()
+    { return None; }
+    let root = trust::point(identity)?;
+    let entry = trust::ListEntry {
+        version: 1, op: "root".to_owned(), key: Some(identity.to_owned()), link_hash: None,
+        name: Some(name.to_owned()), by: identity.to_owned(), signature: Some(statement.to_owned()),
+        account_id: None, root: None, team_id: None,
+    };
+    let local = trust::verify_list(origin, account, &root, &[entry])?;
+    let pin = pq::pin_checkpoint(origin, account, &local, checkpoint, identity, &authority.public_key)?;
+    Some(pq::State { pin, checkpoint: checkpoint.clone(), live: checkpoint.devices.clone(), removed: Vec::new(), peers: Vec::new() })
+}
+
+/// The recovery signing key; historical Ed25519 material is never generated.
+pub struct RecoveryKey(RecoveryPair);
+
+enum RecoveryPair {
+    Legacy(Ed25519KeyPair),
+    MlDsa65(aws_lc_rs::signature::PqdsaKeyPair),
+}
 
 impl fmt::Debug for RecoveryKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("RecoveryKey")
-            .field(&self.public_key_b64u())
-            .finish()
+        f.write_str("RecoveryKey([redacted])")
+    }
+}
+
+fn recovery_proof(message: &[u8]) -> Vec<u8> {
+    let mut bound = Vec::with_capacity(PQ_RECOVERY_PROOF_TAG.len() + message.len());
+    bound.extend_from_slice(PQ_RECOVERY_PROOF_TAG);
+    bound.extend_from_slice(message);
+    bound
+}
+
+/// Validates the binary, versioned key. Historical keys are identifiable by their
+/// exact 32-byte length; a malformed v2 key never selects legacy verification.
+pub fn valid_recovery_public_key(key: &[u8]) -> bool {
+    key.len() == 32 || is_pq_recovery_public_key(key)
+}
+
+pub fn is_pq_recovery_public_key(key: &[u8]) -> bool {
+    key.len() == RECOVERY_KEY_MAGIC.len() + RECOVERY_PUBLIC_BYTES
+        && key.starts_with(RECOVERY_KEY_MAGIC)
+}
+
+pub fn verify_recovery(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    if is_pq_recovery_public_key(public_key) {
+        signature.len() == RECOVERY_SIGNATURE_BYTES
+            && aws_lc_rs::signature::UnparsedPublicKey::new(
+                &aws_lc_rs::signature::ML_DSA_65, &public_key[RECOVERY_KEY_MAGIC.len()..])
+                .verify(&recovery_proof(message), signature).is_ok()
+    } else {
+        public_key.len() == 32 && signature.len() == 64
+            && ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+                .verify(message, signature).is_ok()
     }
 }
 
 impl RecoveryKey {
-    /// The public key as the wire carries it: b64u of 32 bytes (43 characters).
-    pub fn public_key_b64u(&self) -> String {
-        encode_b64u(self.0.public_key().as_ref())
+    pub fn from_code(code: &[u8]) -> Result<Self, ConnectError> {
+        let tag = match code.len() {
+            16 => RECOVERY_KEY_TAG,
+            RECOVERY_BYTES => PQ_RECOVERY_KEY_TAG,
+            _ => return Err(ConnectError::Invalid),
+        };
+        let mut message = Zeroizing::new(Vec::with_capacity(tag.len() + 1 + code.len()));
+        message.extend_from_slice(tag.as_bytes());
+        message.push(0);
+        message.extend_from_slice(code);
+        let seed = Zeroizing::new(sha256(&message));
+        if code.len() == 16 {
+            Ed25519KeyPair::from_seed_unchecked(&seed[..])
+                .map(RecoveryPair::Legacy).map(Self).map_err(|_| ConnectError::Local)
+        } else {
+            aws_lc_rs::signature::PqdsaKeyPair::from_seed(
+                &aws_lc_rs::signature::ML_DSA_65_SIGNING, &seed[..])
+                .map(RecoveryPair::MlDsa65).map(Self).map_err(|_| ConnectError::Local)
+        }
     }
 
-    /// The Ed25519 signature (64 bytes) over `message`. It signs only an
-    /// `apassy-connect recover v1` message ([`super::device_key::recover_message`]); any
-    /// other message is [`ConnectError::TagRefused`].
+    pub fn public_key(&self) -> Vec<u8> {
+        match &self.0 {
+            RecoveryPair::Legacy(pair) => pair.public_key().as_ref().to_vec(),
+            RecoveryPair::MlDsa65(pair) => {
+                use aws_lc_rs::signature::KeyPair as _;
+                let mut key = RECOVERY_KEY_MAGIC.to_vec();
+                key.extend_from_slice(pair.public_key().as_ref());
+                key
+            }
+        }
+    }
+
+    pub fn public_key_b64u(&self) -> String {
+        encode_b64u(&self.public_key())
+    }
+
+    /// Only recovery proofs are signed; the PQ profile additionally binds its
+    /// version and algorithm in the signed bytes. Signing failures propagate.
     pub fn sign_recover(&self, message: &[u8]) -> Result<Vec<u8>, ConnectError> {
         let tag = super::device_key::RECOVER_TAG.as_bytes();
-        if message.len() <= tag.len() || !message.starts_with(tag) || message[tag.len()] != 0 {
+        let historical = message.len() > tag.len() && message.starts_with(tag) && message[tag.len()] == 0;
+        let authority = message.len() > RECOVER_AUTHORITY_TAG.len() && message.starts_with(RECOVER_AUTHORITY_TAG);
+        if (!historical && !authority) || message.len() > 64 * 1024 {
             return Err(ConnectError::TagRefused);
         }
-        Ok(self.0.sign(message).as_ref().to_vec())
+        match &self.0 {
+            RecoveryPair::Legacy(pair) => Ok(pair.sign(message).as_ref().to_vec()),
+            RecoveryPair::MlDsa65(pair) => {
+                let mut signature = vec![0u8; RECOVERY_SIGNATURE_BYTES];
+                let written = pair.sign(&recovery_proof(message), &mut signature)
+                    .map_err(|_| ConnectError::Local)?;
+                if written != RECOVERY_SIGNATURE_BYTES { return Err(ConnectError::Local); }
+                Ok(signature)
+            }
+        }
     }
 }
 
@@ -811,12 +933,43 @@ mod tests {
     }
 
     #[test]
+    fn pq_recovery_is_profile_bound_and_never_uses_legacy_fallback() {
+        let code = RecoveryCode::from_bytes([61u8; RECOVERY_BYTES]);
+        let key = code.key().unwrap();
+        let public = key.public_key();
+        let message = b"apassy-connect recover v1\0https://connect.test\0acc_a\0device\0next";
+        let signature = key.sign_recover(message).unwrap();
+        assert!(is_pq_recovery_public_key(&public));
+        assert!(verify_recovery(&public, message, &signature));
+        assert!(!verify_recovery(&public, b"other", &signature));
+        assert!(!verify_recovery(&public, message, &signature[..64]));
+        assert!(!verify_recovery(&public[..32], message, &signature));
+        let mut wrong_profile = public.clone();
+        wrong_profile[7] ^= 1;
+        assert!(!verify_recovery(&wrong_profile, message, &signature));
+        // A raw ML-DSA signature lacks the application/version binding.
+        let RecoveryPair::MlDsa65(pair) = &key.0 else { panic!("PQ expected") };
+        let mut unbound = vec![0u8; RECOVERY_SIGNATURE_BYTES];
+        pair.sign(message, &mut unbound).unwrap();
+        assert!(!verify_recovery(&public, message, &unbound));
+        let legacy = RecoveryCode::from_bytes([61u8; 16]);
+        assert_eq!(legacy.words().split_whitespace().count(), 16);
+        assert_eq!(RecoveryCode::parse(&legacy.text()).unwrap().key().unwrap().public_key(),
+            legacy.key().unwrap().public_key());
+        let legacy_signature = legacy.key().unwrap().sign_recover(message).unwrap();
+        assert!(!verify_recovery(&public, message, &legacy_signature));
+        assert!(verify_recovery(&legacy.key().unwrap().public_key(), message, &legacy_signature));
+        assert!(RecoveryCode::parse(&code.text().replace("apassy_rec2_", "apassy_rec_")).is_none());
+        assert!(RecoveryCode::parse(&legacy.text().replace("apassy_rec_", "apassy_rec2_")).is_none());
+    }
+
+    #[test]
     fn a_recovery_code_reads_back_from_its_words_and_its_text_form() {
         let code = RecoveryCode::generate().unwrap();
         let words = code.words();
-        assert_eq!(words.split(' ').count(), 16);
+        assert_eq!(words.split(' ').count(), 32);
         let public = code.key().unwrap().public_key_b64u();
-        assert_eq!(public.len(), 43);
+        assert_eq!(crate::sync::decode_b64u(&public).unwrap().len(), RECOVERY_KEY_MAGIC.len() + RECOVERY_PUBLIC_BYTES);
         let typed = RecoveryCode::parse(&words.to_uppercase()).unwrap();
         assert_eq!(typed.key().unwrap().public_key_b64u(), public);
         let text = RecoveryCode::parse(&code.text()).unwrap();
@@ -835,7 +988,7 @@ mod tests {
             key.sign_recover(b"apassy-connect recover v1\0o")
                 .unwrap()
                 .len(),
-            64
+            RECOVERY_SIGNATURE_BYTES
         );
         for refused in [
             &b"apassy-connect recover v1"[..],

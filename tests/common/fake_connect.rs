@@ -11,7 +11,7 @@
 //! version `409`), the vault store devices with the key the caller verified, the
 //! recovery key and the Ed25519 recovery signature of section 9 (a repeat of the same
 //! body answers the same result), and the entitlement token of section 10 (signed with
-//! the Ed25519 seed of the test vectors, kid `ek_test_1`). It is not the relay crate
+//! the ML-DSA-65 synthetic seed, kid `ek_test_1`). It is not the relay crate
 //! (C1), which replaces it once C1 merges.
 //!
 //! Hooks act as a broken or hostile Connect: report another origin in the challenge,
@@ -51,12 +51,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::relay_api::{decode_b64u, encode_b64u, sha256_hex};
-use ring::signature::{
-    ECDSA_P256_SHA256_ASN1, ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey,
-};
+use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use serde_json::{Value, json};
 
-/// The Ed25519 seed of the test vectors: bytes 32 to 63.
+/// The ML-DSA-65 synthetic seed: bytes 32 to 63.
 pub fn entitlement_seed() -> [u8; 32] {
     let mut seed = [0u8; 32];
     for (index, byte) in seed.iter_mut().enumerate() {
@@ -109,6 +107,7 @@ enum JoinState {
 
 #[derive(Clone)]
 struct Device {
+    login_pq: Option<Vec<u8>>,
     id: String,
     account: String,
     name: String,
@@ -415,12 +414,6 @@ fn now() -> u64 {
 
 fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public_key)
-        .verify(message, signature)
-        .is_ok()
-}
-
-fn verify_ed25519(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-    UnparsedPublicKey::new(&ED25519, public_key)
         .verify(message, signature)
         .is_ok()
 }
@@ -1061,8 +1054,12 @@ impl FakeConnect {
 
     /// The public key of the entitlement key, b64u.
     pub fn entitlement_public_key() -> String {
-        let pair = Ed25519KeyPair::from_seed_unchecked(&entitlement_seed()).expect("seed");
-        encode_b64u(pair.public_key().as_ref())
+        let pair = aws_lc_rs::signature::PqdsaKeyPair::from_seed(
+            &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+            &entitlement_seed(),
+        )
+        .expect("seed");
+        encode_b64u(aws_lc_rs::signature::KeyPair::public_key(&pair).as_ref())
     }
 }
 
@@ -1454,6 +1451,7 @@ fn new_device(
 ) -> Device {
     state.next += 1;
     let device = Device {
+        login_pq: None,
         id: id("dev_", state.next),
         account: account.to_owned(),
         name: name.to_owned(),
@@ -1485,7 +1483,16 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
     let body = request.json();
     match (request.method.as_str(), segments.as_slice()) {
         ("POST", ["v1", "account"]) => {
+            // Exact previously accepted body replay precedes the new minimum.
+            if let Some(public) = point(text(&body, "public_key"))
+                && let Some((earlier, answer)) = state.created.get(&public)
+                && *earlier == body
+            {
+                return ok(answer.clone());
+            }
             let keys = [
+                "login_pq_public_key",
+                "login_pq_signature",
                 "account_id",
                 "name",
                 "device_name",
@@ -1501,19 +1508,39 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             let Some(public_key) = point(text(&body, "public_key")) else {
                 return fail(400, "invalid_request");
             };
-            let Some(recovery_key) =
-                decode_b64u(text(&body, "recovery_key")).filter(|key| key.len() == 32)
+            let Some(recovery_key) = decode_b64u(text(&body, "recovery_key"))
+                .filter(|key| apassy::connect::words::is_pq_recovery_public_key(key))
+            else {
+                return fail(400, "invalid_request");
+            };
+            let Some(login_pq) =
+                decode_b64u(text(&body, "login_pq_public_key")).filter(|key| key.len() == 1952)
             else {
                 return fail(400, "invalid_request");
             };
             let message = joined(&[
-                "apassy-connect account v1",
+                "apassy-connect login-pq-create v2 ML-DSA-65",
                 &origin,
+                text(&body, "account_id"),
+                text(&body, "name"),
+                text(&body, "device_name"),
+                text(&body, "platform"),
                 text(&body, "public_key"),
                 text(&body, "recovery_key"),
+                text(&body, "statement"),
+                text(&body, "login_pq_public_key"),
             ]);
             let signature = decode_b64u(text(&body, "signature")).unwrap_or_default();
-            if !verify(&public_key, &message, &signature) {
+            let pq_signature = decode_b64u(text(&body, "login_pq_signature")).unwrap_or_default();
+            if !verify(&public_key, &message, &signature)
+                || pq_signature.len() != 3309
+                || aws_lc_rs::signature::UnparsedPublicKey::new(
+                    &aws_lc_rs::signature::ML_DSA_65,
+                    &login_pq,
+                )
+                .verify(&message, &pq_signature)
+                .is_err()
+            {
                 return fail(400, "invalid_request");
             }
             // The device made the id; its root entry names it.
@@ -1585,6 +1612,12 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 public_key.clone(),
                 None,
             );
+            state
+                .devices
+                .iter_mut()
+                .find(|entry| entry.id == device.id)
+                .unwrap()
+                .login_pq = Some(login_pq);
             let answer = json!({"account_id": account_id, "device_id": device.id,
                                 "created_at": device.created_at});
             state.created.insert(public_key, (body, answer.clone()));
@@ -1623,14 +1656,37 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 .collect();
             let nonce = encode_b64u(&nonce_bytes);
             let expires_at = now() + 60;
-            state
-                .nonces
-                .insert(nonce.clone(), (account, public_key, expires_at));
+            state.nonces.insert(
+                nonce.clone(),
+                (account.clone(), public_key.clone(), expires_at),
+            );
+            let login_pq = state
+                .devices
+                .iter()
+                .find(|entry| entry.account == account && entry.public_key == public_key)
+                .and_then(|entry| {
+                    entry.login_pq.as_ref().map(
+                        |pq| json!({"version":2,"device_id":entry.id,"public_key":encode_b64u(pq)}),
+                    )
+                });
             let reported = state.reported_origin.clone().unwrap_or(origin);
-            ok(json!({"nonce": nonce, "expires_at": expires_at, "origin": reported}))
+            ok(
+                json!({"nonce": nonce, "expires_at": expires_at, "origin": reported, "login_pq": login_pq}),
+            )
         }
         ("POST", ["v1", "account", "token"]) => {
-            if !strict(&body, &["account_id", "public_key", "nonce", "signature"]) {
+            let keys: &[&str] = if body.get("pq_signature").is_some() {
+                &[
+                    "account_id",
+                    "public_key",
+                    "nonce",
+                    "signature",
+                    "pq_signature",
+                ]
+            } else {
+                &["account_id", "public_key", "nonce", "signature"]
+            };
+            if !strict(&body, keys) {
                 return fail(400, "invalid_request");
             }
             if state.token_restarts > 0 {
@@ -1677,6 +1733,37 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             else {
                 return fail(403, "device_removed");
             };
+            let pq = state
+                .devices
+                .iter()
+                .find(|entry| entry.id == device)
+                .unwrap()
+                .login_pq
+                .as_ref();
+            if let Some(pq) = pq {
+                let message = joined(&[
+                    "apassy-connect login-pq-sign-in v2 ML-DSA-65",
+                    &origin,
+                    &account,
+                    &device,
+                    &encode_b64u(&public_key),
+                    &encode_b64u(pq),
+                    &nonce,
+                ]);
+                let proof = decode_b64u(text(&body, "pq_signature")).unwrap_or_default();
+                if proof.len() != 3309
+                    || aws_lc_rs::signature::UnparsedPublicKey::new(
+                        &aws_lc_rs::signature::ML_DSA_65,
+                        pq,
+                    )
+                    .verify(&message, &proof)
+                    .is_err()
+                {
+                    return fail(401, "unauthenticated");
+                }
+            } else if body.get("pq_signature").is_some() {
+                return fail(401, "unauthenticated");
+            }
             if state.token_unauthenticated > 0 {
                 state.token_unauthenticated -= 1;
                 return fail(401, "unauthenticated");
@@ -1848,8 +1935,8 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             let Some(public_key) = point(text(&body, "public_key")) else {
                 return fail(400, "invalid_request");
             };
-            let Some(new_recovery_key) =
-                decode_b64u(text(&body, "recovery_key")).filter(|key| key.len() == 32)
+            let Some(new_recovery_key) = decode_b64u(text(&body, "recovery_key"))
+                .filter(|key| apassy::connect::words::is_pq_recovery_public_key(key))
             else {
                 return fail(400, "invalid_request");
             };
@@ -1895,7 +1982,11 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 .iter()
                 .any(|device| device.live && device.account == account);
             let proven = state.accounts.get(&account).is_some_and(|entry| {
-                verify_ed25519(&entry.recovery_key, &message, &recovery_signature)
+                apassy::connect::words::verify_recovery(
+                    &entry.recovery_key,
+                    &message,
+                    &recovery_signature,
+                )
             });
             if live || !proven {
                 return fail(403, "forbidden");
@@ -1956,9 +2047,9 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
         }
         ("GET", ["v1", "plans"]) => ok(plans()),
         ("GET", [".well-known", "apassy-connect.json"]) => ok(json!({
-            "v": 1,
+            "v": 2,
             "origin": origin,
-            "keys": [{"kid": KID, "alg": "Ed25519",
+            "keys": [{"kid": KID, "alg": "ML-DSA-65",
                       "public_key": FakeConnect::entitlement_public_key()}],
         })),
         (method, ["v1", "account", rest @ ..]) => {
@@ -2006,13 +2097,73 @@ fn authenticated(
                       "recovery_rotated_by": state.rotated.get(account).map(|(_, by)| by.clone())}),
             )
         }
+        ("POST", ["login-pq"]) => {
+            if !strict(body, &["nonce", "public_key", "signature", "pq_signature"]) {
+                return fail(400, "invalid_request");
+            }
+            let index = state
+                .devices
+                .iter()
+                .position(|entry| entry.id == device && entry.live)
+                .unwrap();
+            let legacy = state.devices[index].public_key.clone();
+            let Some(pq) = decode_b64u(text(body, "public_key")).filter(|key| key.len() == 1952)
+            else {
+                return fail(400, "invalid_request");
+            };
+            let nonce = text(body, "nonce");
+            if !state.nonces.get(nonce).is_some_and(|(held, key, until)| {
+                held == account && key == &legacy && *until > now()
+            }) {
+                return fail(401, "unauthenticated");
+            }
+            let message = joined(&[
+                "apassy-connect login-pq-enroll v2 ML-DSA-65",
+                origin,
+                account,
+                device,
+                &encode_b64u(&legacy),
+                text(body, "public_key"),
+                nonce,
+            ]);
+            let signature = decode_b64u(text(body, "signature")).unwrap_or_default();
+            let pq_signature = decode_b64u(text(body, "pq_signature")).unwrap_or_default();
+            if !verify(&legacy, &message, &signature)
+                || pq_signature.len() != 3309
+                || aws_lc_rs::signature::UnparsedPublicKey::new(
+                    &aws_lc_rs::signature::ML_DSA_65,
+                    &pq,
+                )
+                .verify(&message, &pq_signature)
+                .is_err()
+            {
+                return fail(401, "unauthenticated");
+            }
+            if state.devices[index]
+                .login_pq
+                .as_ref()
+                .is_some_and(|existing| existing != &pq)
+            {
+                return fail(409, "conflict");
+            }
+            if state.devices[index].login_pq.is_none() {
+                state.devices[index].login_pq = Some(pq);
+                state.tokens.retain(|_, (_, held, _)| held != device);
+                state.nonces.retain(|_, (_, key, _)| key != &legacy);
+            }
+            ok(
+                json!({"version":2,"account_id":account,"device_id":device,"public_key":text(body,"public_key")}),
+            )
+        }
         ("POST", ["recovery"]) => {
             if !strict(body, &["previous", "recovery_key", "signature"]) {
                 return fail(400, "invalid_request");
             }
             let (Some(previous), Some(recovery_key)) = (
-                decode_b64u(text(body, "previous")).filter(|key| key.len() == 32),
-                decode_b64u(text(body, "recovery_key")).filter(|key| key.len() == 32),
+                decode_b64u(text(body, "previous"))
+                    .filter(|key| apassy::connect::words::valid_recovery_public_key(key)),
+                decode_b64u(text(body, "recovery_key"))
+                    .filter(|key| apassy::connect::words::is_pq_recovery_public_key(key)),
             ) else {
                 return fail(400, "invalid_request");
             };
@@ -2432,14 +2583,20 @@ fn authenticated(
                 return fail(403, "plan_required");
             }
             let iat = now();
-            let claims = json!({"v": 1, "kid": KID, "acc": account, "plan": "personal",
+            let claims = json!({"v": 2, "kid": KID, "acc": account, "plan": "personal",
                                 "group": null, "feats": ["brain", "sync", "tunnel"],
                                 "iat": iat, "exp": iat + 86_400});
             let payload = encode_b64u(&serde_json::to_vec(&claims).unwrap());
-            let pair = Ed25519KeyPair::from_seed_unchecked(&entitlement_seed()).expect("seed");
-            let mut message = b"apassy-connect entitlement v1\0".to_vec();
+            let pair = aws_lc_rs::signature::PqdsaKeyPair::from_seed(
+                &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+                &entitlement_seed(),
+            )
+            .expect("seed");
+            let mut message = b"apassy-connect entitlement v2\0".to_vec();
             message.extend_from_slice(payload.as_bytes());
-            let signature = encode_b64u(pair.sign(&message).as_ref());
+            let mut signature = vec![0; apassy::connect::entitlement::SIGNATURE_BYTES];
+            pair.sign(&message, &mut signature).unwrap();
+            let signature = encode_b64u(&signature);
             let _ = origin;
             ok(json!({"token": format!("{payload}.{signature}"), "expires_at": iat + 86_400}))
         }

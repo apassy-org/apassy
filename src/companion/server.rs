@@ -217,7 +217,14 @@ fn refused(kind: io::ErrorKind, text: &str) -> io::Error {
 /// The key is parsed from the erasing buffer of the vault by reference, so the code
 /// makes no other copy of the PKCS#8 bytes.
 fn tls_config(certificate: &CompanionCertificate) -> io::Result<Arc<ServerConfig>> {
-    crate::net::tls_front::server_config(&certificate.der, &certificate.key)
+    crate::net::tls_front::server_config(&certificate.der, &certificate.key).map_err(|error| {
+        io::Error::other(format!(
+            "the saved Wi-Fi identity cannot serve the required post-quantum TLS: {error}. \
+             In Settings > Devices > How devices connect > Wi-Fi Pairing, choose Reset Pairing to remove \
+             all old Wi-Fi pairings. Then use Add a Device… > iPhone to link through \
+             the supported Questions route"
+        ))
+    })
 }
 
 /// Start the listener. It fails when the vault is locked, when the companion setting is
@@ -558,22 +565,20 @@ mod tests {
 
     #[test]
     fn a_key_that_does_not_belong_to_the_certificate_is_refused() {
-        let first =
-            rcgen::generate_simple_self_signed(vec!["mac.local".to_owned()]).expect("first");
-        let second =
-            rcgen::generate_simple_self_signed(vec!["mac.local".to_owned()]).expect("second");
+        let first = crate::net::NodeCertificate::generate("first").expect("first");
+        let second = crate::net::NodeCertificate::generate("second").expect("second");
         let good = CompanionCertificate {
-            der: first.cert.der().to_vec(),
-            key: zeroize::Zeroizing::new(first.signing_key.serialize_der()),
+            der: first.der.clone(),
+            key: first.key,
         };
         assert!(tls_config(&good).is_ok());
         let mismatch = CompanionCertificate {
-            der: first.cert.der().to_vec(),
-            key: zeroize::Zeroizing::new(second.signing_key.serialize_der()),
+            der: first.der.clone(),
+            key: second.key,
         };
         assert!(tls_config(&mismatch).is_err());
         let junk = CompanionCertificate {
-            der: first.cert.der().to_vec(),
+            der: first.der,
             key: zeroize::Zeroizing::new(vec![1, 2, 3]),
         };
         assert!(tls_config(&junk).is_err());

@@ -35,6 +35,71 @@ pub(super) struct Fixture {
     pub(super) cli: Arc<FakeCli>,
 }
 
+#[test]
+fn node_identity_settings_requires_confirmation_and_reports_the_new_pairing_fingerprint() {
+    let mut fx = fixture();
+    let ctx = egui::Context::default();
+    let old = crate::node::tests::install_legacy_identity(&fx.node);
+    let front = fx._dir.path().join("node/front");
+    let request = OwnerRequest::MigrateNodeIdentity { pin: old.text() };
+    assert!(request.action().needs_fresh_local_check());
+    fx.app.ask_owner(request.clone(), Some(&ctx));
+    let text = fx.app.owner.check.as_ref().unwrap().request.describe();
+    assert!(text.contains(&old.text()));
+    assert!(text.contains("Every paired device must pair again"));
+    fx.app.close_owner_check(Some(&ctx));
+    assert_eq!(
+        crate::net::NodeCertificate::stored_pin(&front).unwrap(),
+        Some(old)
+    );
+
+    fx.app.ask_owner(request.clone(), Some(&ctx));
+    assert!(
+        fx.app
+            .confirm_owner_now(OwnerCheck::passphrase("incorrect synthetic passphrase"))
+            .is_err()
+    );
+    assert_eq!(
+        crate::net::NodeCertificate::stored_pin(&front).unwrap(),
+        Some(old)
+    );
+    fx.app.ask_owner(request, Some(&ctx));
+    fx.app
+        .confirm_owner_now(OwnerCheck::passphrase(PASS))
+        .expect("fresh owner check");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fx.app.status_text.starts_with("Node identity upgraded.") {
+        assert!(
+            Instant::now() < deadline,
+            "upgrade completion: {}",
+            fx.app.status_text
+        );
+        fx.app.poll_devices(&ctx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let new_pin = crate::net::NodeCertificate::stored_pin(&front)
+        .unwrap()
+        .unwrap();
+    assert_ne!(new_pin, old);
+    assert!(fx.app.status_text.contains(&new_pin.text()));
+    assert!(fx.app.status_text.contains("Add a Device"));
+    assert!(
+        fx.app.owner_ui.session.epoch().is_some(),
+        "vault stays unlocked"
+    );
+    until(
+        &ctx,
+        &mut fx.app,
+        "ordinary restart after identity upgrade",
+        |app| app.node_running(),
+    );
+    assert_eq!(
+        crate::net::NodeCertificate::stored_pin(&front).unwrap(),
+        Some(new_pin)
+    );
+    fx.node.stop();
+}
+
 /// An unlocked app with a running broker, a node of fakes, a placeholder item, and the
 /// route on: the window starts the node with no remote agent yet.
 pub(super) fn fixture() -> Fixture {

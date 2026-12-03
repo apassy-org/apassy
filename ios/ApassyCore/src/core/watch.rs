@@ -30,6 +30,7 @@ const DEFAULT_VAULT_NAME: &str = "Vault";
 /// A connection of the watch that waits for the Mac. The passphrase of the new vault
 /// stays only until the poll that makes it, and is erased on drop.
 pub(super) struct Connecting {
+    approval_enrollment: Option<apassy::questions::device_link::ApprovalLinkEnrollment>,
     pending: PendingJoin,
     channel: PairingChannel,
     /// The answer key, X9.63 (65 bytes).
@@ -186,22 +187,29 @@ impl Core {
                     /// b64u, X9.63: the Secure Enclave answer key of this watch.
                     answer_key: String,
                     passphrase: Secret,
+                    approval_prepared: Option<String>,
+                    approval_proof: Option<String>,
                 }
                 let Start {
                     link,
                     name,
                     answer_key,
                     passphrase,
+                    approval_prepared,
+                    approval_proof,
                 } = params(request)?;
                 Ok(ok(&self.watch_connect_start(
                     link.expose(),
                     name.as_deref(),
                     &answer_key,
                     passphrase.into_inner(),
+                    approval_prepared.as_deref(),
+                    approval_proof.as_deref(),
                 )?))
             }
             "watch_connect_poll" => self.watch_connect_poll(),
             "watch_connect_cancel" => {
+                guard(&self.questions).approval_link = None;
                 let connecting = guard(&self.questions).watch_connect.take();
                 if let Some(connecting) = connecting {
                     connecting.cancel();
@@ -229,6 +237,8 @@ impl Core {
         name: Option<&str>,
         answer_key: &str,
         passphrase: Zeroizing<String>,
+        approval_prepared: Option<&str>,
+        approval_proof: Option<&str>,
     ) -> CoreResult<Waiting> {
         if !guard(&self.list).vaults.is_empty() {
             return Err(connected_already());
@@ -254,9 +264,29 @@ impl Core {
         if let Some(previous) = previous {
             previous.cancel();
         }
-        let pending =
-            PendingJoin::request(link, DEFAULT_RELAY_URL, &device_name).map_err(join_link_error)?;
+        let enrolled =
+            self.take_approval_link(link, &device_name, approval_prepared, approval_proof)?;
+        let (pending, approval_enrollment) = match enrolled {
+            Some((key, enrollment)) => (
+                PendingJoin::request_via_enrolled(
+                    link,
+                    DEFAULT_RELAY_URL,
+                    &device_name,
+                    key,
+                    self.transport.dialer(),
+                    &enrollment,
+                )
+                .map_err(join_link_error)?,
+                Some(enrollment),
+            ),
+            None => (
+                PendingJoin::request(link, DEFAULT_RELAY_URL, &device_name)
+                    .map_err(join_link_error)?,
+                None,
+            ),
+        };
         let connecting = Connecting {
+            approval_enrollment,
             words: pending
                 .safety
                 .split_whitespace()
@@ -327,11 +357,12 @@ impl Core {
         let key_pkcs8 = joined
             .key_pkcs8()
             .ok_or_else(|| CoreError::internal("The device key is missing."))?;
-        let received = connecting.channel.receive(
+        let received = connecting.channel.receive_with_enrollment(
             &QuestionsClient::from_member(joined.member()),
             joined.member().team_id(),
             &DeviceKey::from_pkcs8(key_pkcs8)?,
             &connecting.device_name,
+            connecting.approval_enrollment.as_ref(),
         );
         let handoff = match received {
             Ok(Some(handoff)) => handoff,
@@ -586,6 +617,7 @@ mod tests {
 
     fn keys(own: Option<TrustedDevice>) -> Keys {
         Keys {
+            owner_approval: None,
             vault_identity: "d070dc14-a3ac-42c2-95aa-cc85d6d58900".into(),
             team_id: "t_7k2m5q4x3c".into(),
             device_id: 2,
@@ -645,6 +677,7 @@ mod tests {
         let answer = decode_b64u(ANSWER_PUBLIC).unwrap();
         let other = DeviceKey::generate().unwrap().public_key().to_vec();
         let handoff = |devices: Vec<TrustedDevice>| Handoff {
+            owner_approvals: Vec::new(),
             v: 1,
             vault_id: "d070dc14-a3ac-42c2-95aa-cc85d6d58900".into(),
             team_id: "t_7k2m5q4x3c".into(),

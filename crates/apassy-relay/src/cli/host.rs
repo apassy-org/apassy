@@ -809,8 +809,31 @@ fn send_release(
             "The item key does not belong to this host's team.",
         ));
     }
-    let run_key: [u8; hostkeys::KEY_BYTES] = hostkeys::decode_array(&request.run_key)
+    let context = request
+        .release_context()
+        .map_err(|_| CliError::relay("The relay did not offer the required v2 release profile."))?;
+    if context.team_id != ctx.team_id.to_string()
+        || context.origin != ctx.client.base().trim_end_matches('/')
+        || context.expires_at <= crate::now_unix()
+    {
+        return Err(CliError::relay(
+            "The release offer does not belong to this relay and team, or has expired.",
+        ));
+    }
+    let mut wanted: Vec<&str> = context.item_uids.iter().map(String::as_str).collect();
+    let mut held: Vec<&str> = local.iter().map(|entry| entry.uid.as_str()).collect();
+    wanted.sort_unstable();
+    held.sort_unstable();
+    if wanted != held {
+        return Err(CliError::relay(
+            "The release item set does not match the authorized items.",
+        ));
+    }
+    let run_key = hostkeys::decode_b64(&request.run_key, hostkeys::RUN_KEY_BYTES)
         .map_err(|_| CliError::relay("The relay sent a run key that is not valid."))?;
+    context
+        .binding(&run_key)
+        .map_err(|_| CliError::relay("The release scope is not valid."))?;
     let mut texts = Vec::with_capacity(local.len());
     for entry in local {
         texts.push(hostkeys::encode_key(&entry.item_key()?));
@@ -829,14 +852,21 @@ fn send_release(
     let plain = Zeroizing::new(
         serde_json::to_string(&plain).map_err(|_| CliError::relay("Cannot encode the keys."))?,
     );
-    let release = hostkeys::seal_release(&run_key, request.run_id.0, plain.as_bytes())
+    let release = hostkeys::seal_release(&run_key, &context, plain.as_bytes())
         .map_err(|_| CliError::relay("Cannot seal the keys."))?;
-    let body = ReleaseRequest {
-        host_key: hostkeys::encode_b64(&release.host_key),
-        nonce: hostkeys::encode_b64(&release.nonce),
+    let mut body = ReleaseRequest {
+        host_proof: String::new(),
+        version: hostkeys::RELEASE_VERSION,
+        suite: hostkeys::RELEASE_SUITE.into(),
+        encapped_key: hostkeys::encode_b64(&release.encapped_key),
         sealed_keys: hostkeys::encode_b64(&release.sealed_keys),
         reason: Some(reason.to_string()),
     };
+    let (signer, member) =
+        crate::cli::host_identity::load(ctx.store.dir(), ctx.client.base(), ctx.team_id)?;
+    signer
+        .sign_release(request, member, &mut body)
+        .map_err(|_| CliError::relay("Cannot prove host approval."))?;
     let body = serde_json::to_string(&body).map_err(|_| CliError::relay("Cannot encode."))?;
     let view: RunView = ctx.client.ok(
         Method::Post,
@@ -1058,6 +1088,31 @@ pub fn check_owner(settings: &Settings) -> Result<(Client, MeView), CliError> {
     Ok((client, me))
 }
 
+/// Offline generation: no token, network request, enrollment or replacement.
+pub fn prepare_identity(settings: &Settings, member_id: u64) -> Result<i32, CliError> {
+    let origin = settings.relay()?;
+    let team = settings
+        .team_id
+        .as_ref()
+        .ok_or_else(|| CliError::usage("Select the verified team first."))?;
+    let store = KeyStore::open()?;
+    let _locks = lock_team_host(store.dir(), team)?;
+    let enrollment = crate::cli::host_identity::prepare(store.dir(), origin, team, member_id)?;
+    let public = hostkeys::decode_b64(&enrollment.public_key, crate::host_identity::PUBLIC_BYTES)
+        .map_err(|_| CliError::usage("Invalid host identity."))?;
+    eprintln!(
+        "Compare this host fingerprint with the operator over an independent trusted channel: {}",
+        crate::host_identity::fingerprint(&public)
+    );
+    crate::cli::output::result(&enrollment)?;
+    println!(
+        "{}",
+        serde_json::to_string(&enrollment)
+            .map_err(|_| CliError::usage("Cannot encode host enrollment."))?
+    );
+    Ok(0)
+}
+
 /// `apassy-team host`.
 pub fn run(settings: &Settings, options: HostOptions, dialog: bool) -> Result<i32, CliError> {
     let store = KeyStore::open()?;
@@ -1154,6 +1209,10 @@ mod tests {
 
     fn run_request(items: &[&KeyEntry], command: &[&str]) -> HostRequestView {
         HostRequestView {
+            release_version: hostkeys::RELEASE_VERSION,
+            release_suite: hostkeys::RELEASE_SUITE.into(),
+            release_origin: RELAY.into(),
+            release_team_id: "t_abcdefgh23".into(),
             run_id: RunId(7),
             agent: "alice-agent".to_string(),
             member: "alice".to_string(),
@@ -1174,9 +1233,81 @@ mod tests {
             flags: Vec::new(),
             suggestion: Suggestion::Allow,
             note: "Known safe command. No rule asked.".to_string(),
-            run_key: hostkeys::encode_b64(&[9u8; 32]),
+            run_key: hostkeys::encode_b64(&hostkeys::RunKey::generate().unwrap().public()),
             expires_at: 1_000,
         }
+    }
+
+    #[test]
+    fn legacy_or_misbound_offer_is_rejected_before_item_key_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyStore::at(dir.path());
+        let client = Client::new(RELAY, None, None);
+        let rules = RuleSet::builtin().unwrap();
+        let team = crate::ids::TeamId::parse("t_abcdefgh23").unwrap();
+        let ctx = HostContext {
+            team_id: &team,
+            client: &client,
+            store: &store,
+            options: HostOptions::default(),
+            rules: &rules,
+            poll_secs: 0,
+        };
+        let mut item = entry(1, "staging");
+        // If decoding the local key happens first, its different error fails this test.
+        item.key = SecretString::new("deliberately-invalid-item-key".into());
+        let original = run_request(&[&item], &["git", "status"]);
+        for variant in [
+            "version",
+            "suite",
+            "legacy_key",
+            "team",
+            "origin",
+            "expired",
+            "items",
+        ] {
+            let mut offer = original.clone();
+            offer.expires_at = crate::now_unix() + 60;
+            let expected = match variant {
+                "version" => {
+                    offer.release_version = 1;
+                    "required v2 release profile"
+                }
+                "suite" => {
+                    offer.release_suite = "legacy".into();
+                    "required v2 release profile"
+                }
+                "legacy_key" => {
+                    offer.run_key = hostkeys::encode_b64(&[9; 32]);
+                    "release scope is not valid"
+                }
+                "team" => {
+                    offer.release_team_id = "t_aaaaaaaaaa".into();
+                    "does not belong"
+                }
+                "origin" => {
+                    offer.release_origin = "https://other.invalid".into();
+                    "does not belong"
+                }
+                "expired" => {
+                    offer.expires_at = 0;
+                    "does not belong"
+                }
+                _ => {
+                    offer.items[0].uid = "0".repeat(32);
+                    "does not match the authorized items"
+                }
+            };
+            let error = send_release(&ctx, &offer, &[&item], "synthetic").unwrap_err();
+            assert!(
+                error.message.contains(expected),
+                "{variant}: {}",
+                error.message
+            );
+        }
+        let mut legacy = serde_json::to_value(original).unwrap();
+        legacy.as_object_mut().unwrap().remove("release_version");
+        assert!(serde_json::from_value::<HostRequestView>(legacy).is_err());
     }
 
     fn policy(

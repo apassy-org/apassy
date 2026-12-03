@@ -527,6 +527,13 @@ fn restore(app: &mut DesktopApp, ui: &mut egui::Ui) {
 
 /// The restore fields. Returns true when the owner presses Enter in the passphrase.
 pub(super) fn restore_form(app: &mut DesktopApp, ui: &mut egui::Ui) -> bool {
+    kit::paragraph(
+        ui,
+        "Phone and Apple Watch approvals will be suspended in the restored vault. Pair each device again with owner confirmation before using remote approvals. Unlocking and viewing your saved items will still work.",
+        Font::Callout,
+        kit::palette().secondary,
+    );
+    ui.add_space(10.0);
     let (name_hint, dest_hint) = match app.new_vault_target(
         &app.owner_ui.restore_dest,
         Some(&restore_fallback_name(app)),

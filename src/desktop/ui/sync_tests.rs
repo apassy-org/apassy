@@ -1558,6 +1558,7 @@ fn add_a_mac_shows_a_link_then_the_safety_words_and_confirm_needs_the_owner_chec
         link_id: links[0].id,
         device_name: "Synthetic Mac mini".to_owned(),
         public_key: links[0].public_key.clone(),
+        approval_enrollment_digest: None,
     };
     assert_eq!(request.action(), expected);
     assert_eq!(
@@ -3506,6 +3507,7 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
             // The proof covers the answer key in the name.
             device_name: link_name.clone(),
             public_key: links[0].public_key.clone(),
+            approval_enrollment_digest: None,
         }
     );
     assert_eq!(
@@ -3888,6 +3890,7 @@ fn connect_watch_from_devices(relay_sync: bool) {
             link_id: links[0].id,
             device_name: watch_name.clone(),
             public_key: links[0].public_key.clone(),
+            approval_enrollment_digest: None,
         }
     );
     assert!(

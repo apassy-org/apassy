@@ -87,7 +87,9 @@ const RATE_WAIT: u64 = 60;
 const MAX_RATE_WAIT: u64 = 300;
 /// A chain answer has at most 1000 heads, oldest first; a Mac reads at most this many
 /// answers (the relay keeps 10000 heads).
-const MAX_CHAIN_PAGES: usize = 20;
+// 256 PQ entries per page preserves the original 20,000-entry traversal bound.
+const MAX_CHAIN_PAGES: usize = 80;
+const MAX_CHAIN_ENTRIES: usize = 20_000;
 /// The heads of a store that a relay keeps (relay-sync-v1 section 12, a fixed part of the
 /// contract; the relay's maintenance uses this constant): it drops a head only while this
 /// many newer ones stay. A first download takes a chain that starts above version 1
@@ -733,6 +735,9 @@ impl Session {
     /// store never takes a signer from the relay's word alone.
     fn with_account_default(mut self) -> Self {
         if self.key.is_account() {
+            // Every account-backed path, including a resumed vault row and a rebound
+            // shared store, requires current independently provisioned service trust.
+            self.url = self.url.require_service_identity();
             self.signer_keys = Some(SignerSource::Fixed(Arc::new(SignerPolicy::default())));
         }
         self
@@ -1064,6 +1069,9 @@ struct Signer {
 /// that Connect marks shared.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SignerPolicy {
+    /// Immutable P-256 identity to ML-DSA key bindings, authenticated by the locally
+    /// pinned account authority. A relay-provided key can never populate this map.
+    pub pq: Vec<SyncSignerKey>,
     /// X9.63 keys of the devices of the signed device list that this Mac verified: each
     /// signs any version.
     pub accepted: Vec<Vec<u8>>,
@@ -1085,15 +1093,24 @@ pub struct SignerPolicy {
 /// Mac alone: as [`SignerPolicy::accepted`] and [`SignerPolicy::left`], for that store.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoreSigners {
+    pub pq: Vec<SyncSignerKey>,
     pub team_id: String,
     pub accepted: Vec<Vec<u8>>,
     pub left: Vec<Vec<u8>>,
+}
+
+/// A device co-key authenticated by the locally pinned account authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncSignerKey {
+    pub identity: Vec<u8>,
+    pub public_key: Vec<u8>,
 }
 
 impl SignerPolicy {
     /// Only `keys` may sign.
     pub fn only(keys: Vec<Vec<u8>>) -> Self {
         Self {
+            pq: Vec::new(),
             accepted: keys,
             left: Vec::new(),
             stores: Vec::new(),
@@ -1105,11 +1122,13 @@ impl SignerPolicy {
     pub fn for_team(&self, team_id: &str) -> Self {
         match self.stores.iter().find(|store| store.team_id == team_id) {
             Some(store) => Self {
+                pq: store.pq.clone(),
                 accepted: store.accepted.clone(),
                 left: store.left.clone(),
                 stores: Vec::new(),
             },
             None => Self {
+                pq: self.pq.clone(),
                 accepted: self.accepted.clone(),
                 left: self.left.clone(),
                 stores: Vec::new(),
@@ -1126,6 +1145,16 @@ impl SignerPolicy {
     /// Whether `key` is a device of the list that counted: it signs any version.
     pub fn accepts(&self, key: &[u8]) -> bool {
         self.accepted.iter().any(|accepted| accepted == key)
+    }
+
+    fn signing(&self, key: &[u8], role: Role, anchor: u64) -> Signing {
+        match role {
+            _ if self.accepts(key) => Signing::Accepted,
+            Role::Head(version) if version <= anchor && self.left_key(key) => Signing::Left,
+            Role::Head(_) if self.left_key(key) => Signing::LeftAfterAnchor,
+            Role::Below if self.left_key(key) => Signing::Left,
+            _ => Signing::Unlisted,
+        }
     }
 
     /// Whether `key` was a device that this Mac knew and that left the list.
@@ -1154,17 +1183,12 @@ impl SignerSource {
 
     /// How `key` may sign a head of the store `team_id`: as the head of `version` with the
     /// anchor `anchor`, or as a head of the chain below such a head ([`Signing`]).
+    #[cfg(test)]
     fn signs(&self, team_id: &str, key: &[u8], role: Role, anchor: u64) -> Signing {
         let Some(policy) = self.policy().map(|policy| policy.for_team(team_id)) else {
             return Signing::No;
         };
-        match role {
-            _ if policy.accepts(key) => Signing::Accepted,
-            Role::Head(version) if version <= anchor && policy.left_key(key) => Signing::Left,
-            Role::Head(_) if policy.left_key(key) => Signing::LeftAfterAnchor,
-            Role::Below if policy.left_key(key) => Signing::Left,
-            _ => Signing::Unlisted,
-        }
+        policy.signing(key, role, anchor)
     }
 }
 
@@ -1282,14 +1306,32 @@ fn signed_by_member(
         })
         .and_then(|signer| decode_b64u(&signer.public_key))
         .filter(|key| key.len() == 65 && key[0] == 0x04)
-        .filter(|key| head.verify(key))
     else {
         return Signing::No;
     };
     match allowed {
-        None => Signing::Accepted,
-        // The head names its store; the callers check it against the session's first.
-        Some(allowed) => allowed.signs(&head.fields.team_id, &key, role, anchor),
+        None if head.verify(&key) => Signing::Accepted,
+        None => Signing::No,
+        Some(allowed) => {
+            let Some(policy) = allowed.policy().map(|p| p.for_team(&head.fields.team_id)) else {
+                return Signing::No;
+            };
+            if head.is_pq() {
+                let mut bindings = policy.pq.iter().filter(|binding| binding.identity == key);
+                let Some(binding) = bindings.next() else {
+                    return Signing::Unlisted;
+                };
+                // Ambiguous authority is refused, even if one key verifies.
+                if bindings.next().is_some() || !head.verify_pq(&binding.public_key) {
+                    return Signing::No;
+                }
+            } else if !head.verify(&key) {
+                return Signing::No;
+            }
+            // v1 is historical evidence only. `RelayTransport::signing` checks the
+            // exact local checkpoint for a current v1 head before reaching here.
+            policy.signing(&key, role, anchor)
+        }
     }
 }
 
@@ -1356,6 +1398,9 @@ struct Anchor {
     /// That head was signed by a device that left the account ([`Signing::Left`]): a live
     /// device of the account pushes a head of its own over it at its next sync.
     current_departed: bool,
+    /// A locally anchored classical account head needs a v2 checkpoint even when
+    /// its vault content did not change.
+    current_legacy: bool,
 }
 
 /// The relay as a [`SyncTransport`]: the head with its checks, the snapshot download,
@@ -1407,6 +1452,7 @@ impl RelayTransport {
                 hash: anchor_hash.map(str::to_owned),
                 current: None,
                 current_departed: false,
+                current_legacy: false,
             })),
             deadline: None,
             signer_keys,
@@ -1465,6 +1511,17 @@ impl RelayTransport {
     /// How a device of `signers` that this transport accepts signed `head` in `role`, with
     /// the anchor `anchor` of this copy.
     fn signing(&self, head: &SignedHead, signers: &[Signer], role: Role, anchor: u64) -> Signing {
+        if self.signer_keys.is_some() && !head.is_pq() && matches!(role, Role::Head(_)) {
+            let held = lock(&self.anchor);
+            let exact = held.version == head.fields.version
+                && held.hash.as_deref() == Some(head.hash().as_str());
+            let approved = self.approved.as_ref().is_some_and(|(version, hash)| {
+                *version == head.fields.version && *hash == head.hash()
+            });
+            if !exact && !approved {
+                return Signing::No;
+            }
+        }
         match signed_by_member(head, signers, self.signer_keys.as_ref(), role, anchor) {
             Signing::LeftAfterAnchor if self.takes_departed(head, signers) => Signing::Left,
             signing => signing,
@@ -1549,10 +1606,11 @@ impl RelayTransport {
         self
     }
 
-    /// Whether the current head that the last [`SyncTransport::head`] accepted was signed
-    /// by a device that left the account.
-    pub(crate) fn head_by_departed(&self) -> bool {
-        lock(&self.anchor).current_departed
+    /// Re-sign a departed writer's head or an anchored legacy account head even
+    /// when the encrypted vault has no content changes.
+    fn head_needs_checkpoint(&self) -> bool {
+        let anchor = lock(&self.anchor);
+        anchor.current_departed || anchor.current_legacy
     }
 
     /// End every relay call of this transport by `deadline`.
@@ -1580,6 +1638,7 @@ impl RelayTransport {
             .is_none_or(|(held, _)| *held != version)
         {
             anchor.current_departed = false;
+            anchor.current_legacy = false;
         }
         anchor.current = Some((version, hash.to_owned()));
     }
@@ -1672,7 +1731,12 @@ impl RelayTransport {
     fn check_first_chain(&self, head: &SignedHead, mut view: HeadView) -> Result<(), SyncError> {
         let mut since = 0;
         let mut link: Option<String> = None;
+        let mut checked_entries = 0usize;
         for _ in 0..MAX_CHAIN_PAGES {
+            checked_entries = checked_entries.saturating_add(view.chain.len());
+            if checked_entries > MAX_CHAIN_ENTRIES {
+                return Err(SyncError::Damaged);
+            }
             let mut entries = Vec::with_capacity(view.chain.len());
             for entry in &view.chain {
                 let parsed = SignedHead::from_wire(&entry.head, &entry.signature)
@@ -1786,6 +1850,7 @@ impl RelayTransport {
         let mut anchor = lock(&self.anchor);
         anchor.current = Some((head.fields.version, head.hash()));
         anchor.current_departed = signing == Signing::Left;
+        anchor.current_legacy = self.session.key.is_account() && !head.is_pq();
         drop(anchor);
         self.notes.clear();
         Ok(Remote::Head(RemoteHead {
@@ -1809,8 +1874,13 @@ impl SyncTransport for RelayTransport {
         let anchor = lock(&self.anchor).clone();
         let mut since = anchor.version;
         let mut link = anchor.hash.clone();
+        let mut checked_entries = 0usize;
         for _ in 0..MAX_CHAIN_PAGES {
             let view = self.head_view(since, Duration::ZERO).map_err(sync_error)?;
+            checked_entries = checked_entries.saturating_add(view.chain.len());
+            if checked_entries > MAX_CHAIN_ENTRIES {
+                return Err(SyncError::ForkedCopy);
+            }
             if view.version == 0 {
                 if anchor.version > 0 {
                     return Err(SyncError::StaleCopy);
@@ -2007,6 +2077,23 @@ impl SyncTransport for RelayTransport {
             time: unix_now(),
         };
         let signed = self.session.key.sign_head(fields)?;
+        if self.session.key.is_account() {
+            let policy = self
+                .signer_keys
+                .as_ref()
+                .and_then(SignerSource::policy)
+                .map(|p| p.for_team(&self.session.team_id))
+                .ok_or(SyncError::UnknownSigner)?;
+            let identity = self.session.key.public_key();
+            let mut keys = policy.pq.iter().filter(|key| key.identity == identity);
+            let binding = keys.next().ok_or(SyncError::UnknownSigner)?;
+            if keys.next().is_some()
+                || !policy.accepts(identity)
+                || !signed.verify_pq(&binding.public_key)
+            {
+                return Err(SyncError::UnknownSigner);
+            }
+        }
         let (head_header, signature_header) = (signed.head_b64u(), signed.signature_b64u());
         let deadline = self.transfer_deadline();
         let pushed = self
@@ -2233,6 +2320,10 @@ impl RelayConfig {
     /// The same layout with the trust and the alternatives of `url` (a pinned link).
     #[must_use]
     pub fn with_url_trust(self, url: &RelayUrl) -> Self {
+        if url.is_private_service() {
+            // Service identities rotate independently of vault/node pairing metadata.
+            return self.with_trust(TlsTrust::System, &[]);
+        }
         self.with_trust(url.trust(), &url.alternative_list())
     }
 
@@ -2257,8 +2348,12 @@ impl RelayConfig {
 /// The relay link of the vault list for a device of `team_id` at `url`: its origin, and
 /// its pin and alternatives when the address is pinned.
 pub(crate) fn relay_link(url: &RelayUrl, team_id: &str, device_id: u64) -> RelayLink {
-    RelayLink::new(url.as_str(), team_id, device_id)
-        .with_trust(url.trust().pin_text(), url.alternative_list())
+    let link = RelayLink::new(url.as_str(), team_id, device_id);
+    if url.is_private_service() {
+        link
+    } else {
+        link.with_trust(url.trust().pin_text(), url.alternative_list())
+    }
 }
 
 /// The address of the vault's membership of `team_id` on `url`: a membership with a pin
@@ -2273,6 +2368,9 @@ pub(crate) fn membership_url(
     let Some(membership) = vault.relay_membership(team_id)? else {
         return Ok(url);
     };
+    if membership.uses_account_key() {
+        return Ok(url.require_service_identity());
+    }
     let stored = TlsTrust::from_pin_text(membership.pin.as_deref())?;
     match (stored, url.trust()) {
         (TlsTrust::System, _) => Ok(url),
@@ -2289,6 +2387,9 @@ pub(crate) fn keep_membership_trust(
     url: &RelayUrl,
     team_id: &str,
 ) -> Result<(), SyncError> {
+    if url.is_private_service() {
+        return Ok(());
+    }
     if let Some(pin) = url.pin() {
         vault.set_membership_trust(team_id, Some(&pin.text()), &url.alternative_list())?;
     }
@@ -2950,10 +3051,13 @@ impl RelaySync {
             // the same content: so a device that is behind takes the copy again (contract
             // connect-account-v1 section 7.5).
             let has_head = head.is_some();
-            let departed = transport.head_by_departed();
+            let needs_checkpoint = transport.head_needs_checkpoint();
             let copy = vault.with(|vault| {
                 let content = to_hex(&vault.sync_content(&self.scope)?);
-                if has_head && !departed && remote_content.as_deref() == Some(content.as_str()) {
+                if has_head
+                    && !needs_checkpoint
+                    && remote_content.as_deref() == Some(content.as_str())
+                {
                     return Ok(Err(content));
                 }
                 let work = TempFile::new(self.work_path("push")?)?;
@@ -3273,7 +3377,9 @@ impl RelaySync {
                     .as_deref()
                     .and_then(decode_b64u)
                     .ok_or(SyncError::Damaged)?;
-                if let Some(fields) = std::str::from_utf8(&text).ok().and_then(HeadFields::parse)
+                if let Some(fields) = std::str::from_utf8(&text)
+                    .ok()
+                    .and_then(|text| HeadFields::parse_v2(text).or_else(|| HeadFields::parse(text)))
                     && fields.vault_id != state.vault_id
                 {
                     return Err(SyncError::OtherVault);
@@ -3813,6 +3919,8 @@ struct LinkBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     device_name: Option<&'a str>,
     public_key: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_enrollment: Option<&'a crate::questions::device_link::ApprovalLinkEnrollment>,
 }
 
 impl PendingJoin {
@@ -3876,7 +3984,7 @@ impl PendingJoin {
         device: &str,
         key: DeviceKey,
     ) -> Result<Self, SyncError> {
-        Self::request_as(text, relay_url, device, SessionKey::Own(key), None)
+        Self::request_as(text, relay_url, device, SessionKey::Own(key), None, None)
     }
 
     /// [`Self::request_with_key`] whose address dials the Connect route of a pinned link
@@ -3890,7 +3998,31 @@ impl PendingJoin {
         key: DeviceKey,
         dialer: Option<Arc<dyn super::relay_http::TunnelDialer>>,
     ) -> Result<Self, SyncError> {
-        Self::request_as(text, relay_url, device, SessionKey::Own(key), dialer)
+        Self::request_as(text, relay_url, device, SessionKey::Own(key), dialer, None)
+    }
+
+    pub fn request_via_enrolled(
+        text: &str,
+        relay_url: &str,
+        device: &str,
+        key: DeviceKey,
+        dialer: Option<Arc<dyn super::relay_http::TunnelDialer>>,
+        enrollment: &crate::questions::device_link::ApprovalLinkEnrollment,
+    ) -> Result<Self, SyncError> {
+        let (_, channel) =
+            crate::relay::pairing::PairingChannel::parse(text).ok_or(SyncError::SafetyMismatch)?;
+        let team = channel.team_id().ok_or(SyncError::SafetyMismatch)?;
+        if !channel.verify_approval_enrollment(team, key.public_key(), device, enrollment) {
+            return Err(SyncError::SafetyMismatch);
+        }
+        Self::request_as(
+            text,
+            relay_url,
+            device,
+            SessionKey::Own(key),
+            dialer,
+            Some(enrollment),
+        )
     }
 
     fn request_as(
@@ -3899,6 +4031,7 @@ impl PendingJoin {
         device: &str,
         key: SessionKey,
         dialer: Option<Arc<dyn super::relay_http::TunnelDialer>>,
+        approval_enrollment: Option<&crate::questions::device_link::ApprovalLinkEnrollment>,
     ) -> Result<Self, SyncError> {
         let (url, code) = Self::parse_link(text, relay_url)?;
         let url = match dialer {
@@ -3915,6 +4048,7 @@ impl PendingJoin {
                 &LinkBody {
                     code: code.as_str(),
                     device_name: Some(&clean_name(device, "Mac")),
+                    approval_enrollment,
                     public_key: &key.public_key_b64u(),
                 },
             ),
@@ -3930,7 +4064,12 @@ impl PendingJoin {
         // The legacy words stay on the relay wire; a Connect screen authenticates both keys.
         let safety = match (crate::relay::pairing::PairingChannel::parse(text), &key) {
             (Some((_, channel)), SessionKey::Own(own)) => channel
-                .phone_safety(&team_id, own, &clean_name(device, "Mac"))
+                .phone_safety_with_enrollment(
+                    &team_id,
+                    own,
+                    &clean_name(device, "Mac"),
+                    approval_enrollment,
+                )
                 .ok_or(SyncError::SafetyMismatch)?,
             (Some(_), SessionKey::Account(_)) => return Err(SyncError::SafetyMismatch),
             (None, _) => safety,
@@ -4025,6 +4164,7 @@ impl PendingJoin {
                 &LinkBody {
                     code: self.code.as_str(),
                     device_name: None,
+                    approval_enrollment: None,
                     public_key: &public_key,
                 },
             ),
@@ -4364,6 +4504,7 @@ mod tests {
     fn a_signer_policy_takes_a_departed_key_only_up_to_the_anchor() {
         let (mine, left, other) = (vec![1u8; 65], vec![3u8; 65], vec![4u8; 65]);
         let policy = SignerPolicy {
+            pq: Vec::new(),
             stores: Vec::new(),
             accepted: vec![mine.clone()],
             left: vec![left.clone()],
@@ -4420,9 +4561,11 @@ mod tests {
         // A store shared between accounts has signers of its own: there they replace the
         // account's, and every other store keeps the account's.
         let shared = SignerPolicy {
+            pq: Vec::new(),
             accepted: vec![mine.clone()],
             left: Vec::new(),
             stores: vec![StoreSigners {
+                pq: Vec::new(),
                 team_id: "t_aaaaaaaaaa".into(),
                 accepted: vec![other.clone()],
                 left: vec![left.clone()],
@@ -4454,6 +4597,142 @@ mod tests {
     /// A vault store of a Connect account accepts a head only from the keys of the
     /// verified devices of the account, also when the relay lists another signer.
     #[test]
+    fn pq_sync_heads_require_local_authority_and_exact_legacy_checkpoints() {
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[17; 32]).unwrap();
+        let other = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[18; 32]).unwrap();
+        let legacy = SignedHead::from_wire(HEAD_2, SIGNATURE_2).unwrap();
+        let identity = decode_b64u(PUBLIC).unwrap();
+        let fields = HeadFields {
+            version: 3,
+            previous: legacy.hash(),
+            ..legacy.fields.clone()
+        };
+        let text = fields.text_v2();
+        let mut signature = vec![0; 3309];
+        pair.sign(text.as_bytes(), &mut signature).unwrap();
+        let current = SignedHead {
+            fields,
+            signature,
+            text,
+        };
+        let signers = [Signer {
+            device_id: 2,
+            public_key: PUBLIC.to_owned(),
+            removed: false,
+            last_version: None,
+        }];
+        let policy = SignerPolicy {
+            accepted: vec![identity.clone()],
+            pq: vec![SyncSignerKey {
+                identity: identity.clone(),
+                public_key: pair.public_key().as_ref().to_vec(),
+            }],
+            ..SignerPolicy::default()
+        };
+        let make = |version, hash: Option<&str>, policy: SignerPolicy| {
+            let session = Arc::new(Session::new(
+                RelayUrl::parse("http://127.0.0.1:9").unwrap(),
+                "t_7k2m5q4x3c",
+                DeviceKey::generate().unwrap(),
+                Some(1),
+            ));
+            RelayTransport::new(
+                session,
+                Some(&current.fields.vault_id),
+                version,
+                hash,
+                1 << 20,
+            )
+            .with_signer_policy(policy)
+        };
+        let fresh = make(0, None, policy.clone());
+        assert_eq!(
+            fresh.check_identity(&legacy, &signers, 0),
+            Err(SyncError::Damaged)
+        );
+        assert_eq!(
+            fresh.check_identity(&current, &signers, 0),
+            Ok(Signing::Accepted)
+        );
+        let anchor = make(2, Some(&legacy.hash()), policy.clone());
+        assert_eq!(
+            anchor.check_identity(&legacy, &signers, 2),
+            Ok(Signing::Accepted)
+        );
+        let account_signer =
+            crate::connect::AccountSigner::open_or_create(&crate::connect::MemoryKeyStore::new())
+                .unwrap();
+        let session = Arc::new(Session::new(
+            RelayUrl::parse("http://127.0.0.1:9").unwrap(),
+            "t_7k2m5q4x3c",
+            SessionKey::Account(Arc::new(account_signer)),
+            Some(1),
+        ));
+        let migrate = RelayTransport::new(
+            session,
+            Some(&legacy.fields.vault_id),
+            2,
+            Some(&legacy.hash()),
+            1 << 20,
+        )
+        .with_signer_policy(policy.clone());
+        let checked = migrate.check_identity(&legacy, &signers, 2).unwrap();
+        migrate.accept(legacy.clone(), checked).unwrap();
+        assert!(migrate.head_needs_checkpoint());
+        migrate.set_anchor(3, &current.hash());
+        assert!(!migrate.head_needs_checkpoint());
+        let wrong = make(2, Some(NO_PREVIOUS), policy.clone());
+        assert_eq!(
+            wrong.check_identity(&legacy, &signers, 2),
+            Err(SyncError::Damaged)
+        );
+        // History remains historical, beneath a v2 checkpoint, even after revocation.
+        let mut removed = policy.clone();
+        removed.accepted.clear();
+        removed.left.push(identity.clone());
+        let departed = make(2, Some(&legacy.hash()), removed);
+        assert_eq!(
+            departed.check_identity(&legacy, &signers, 2),
+            Ok(Signing::Left)
+        );
+        assert_eq!(
+            departed.check_identity(&current, &signers, 2),
+            Err(SyncError::WaitsForAccountDevice)
+        );
+        assert_eq!(
+            departed.signing(&legacy, &signers, Role::Below, 0),
+            Signing::Left
+        );
+        let mut substituted = policy.clone();
+        substituted.pq[0].public_key = other.public_key().as_ref().to_vec();
+        assert_eq!(
+            make(0, None, substituted).check_identity(&current, &signers, 0),
+            Err(SyncError::Damaged)
+        );
+        assert_eq!(
+            make(0, None, SignerPolicy::only(vec![identity])).check_identity(&current, &signers, 0),
+            Err(SyncError::Damaged)
+        );
+        let mut replay = current.clone();
+        replay.fields.version += 1;
+        assert_eq!(
+            fresh.check_identity(&replay, &signers, 0),
+            Err(SyncError::Damaged)
+        );
+        assert_eq!(
+            link_chain(2, &legacy.hash(), Some(3), &[current.clone()], |h| Ok(
+                h.verify_pq(pair.public_key().as_ref())
+            )),
+            Ok((3, current.hash()))
+        );
+        assert_eq!(
+            link_chain(2, NO_PREVIOUS, Some(3), &[current], |_| Ok(true)),
+            Err(SyncError::ForkedCopy)
+        );
+    }
+
+    #[test]
     fn an_account_store_accepts_heads_only_from_the_verified_keys() {
         let two = SignedHead::from_wire(HEAD_2, SIGNATURE_2).unwrap();
         let public = decode_b64u(PUBLIC).unwrap();
@@ -4473,8 +4752,8 @@ mod tests {
             let transport = RelayTransport::new(
                 Arc::new(session),
                 Some("0f3c2a10-5b7e-4d9a-8c21-6f0e4b1d9a77"),
-                0,
-                None,
+                2,
+                Some(&two.hash()),
                 1 << 20,
             );
             match keys {
@@ -4533,6 +4812,7 @@ mod tests {
         // A key that left signs the version at the anchor; after it, the client waits for
         // a live device of the account instead of calling the copy damaged.
         let departed = transport(None).with_signer_policy(SignerPolicy {
+            pq: Vec::new(),
             stores: Vec::new(),
             accepted: Vec::new(),
             left: vec![public],
@@ -4746,9 +5026,11 @@ mod tests {
         ));
         assert!(!sync.shares_between_accounts("t_7k2m5q4x3c"));
         sync.set_account_signers(Some(SignerPolicy {
+            pq: Vec::new(),
             accepted: Vec::new(),
             left: Vec::new(),
             stores: vec![StoreSigners {
+                pq: Vec::new(),
                 team_id: "t_7k2m5q4x3c".to_owned(),
                 accepted: Vec::new(),
                 left: Vec::new(),
@@ -4756,5 +5038,88 @@ mod tests {
         }));
         assert!(sync.shares_between_accounts("t_7k2m5q4x3c"));
         assert!(!sync.shares_between_accounts("t_aaaaaaaaaa"));
+    }
+    #[test]
+    fn account_sync_first_contact_and_resumed_vault_require_current_service_identity() {
+        use crate::connect::client::{ConnectServiceIdentity, install_service_identity};
+        use std::io::{Read, Write};
+        let certificate = crate::net::NodeCertificate::generate("synthetic Connect sync").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let config =
+            crate::net::tls_front::server_config(&certificate.der, &certificate.key).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut stream = rustls::StreamOwned::new(
+                    rustls::ServerConnection::new(Arc::clone(&config)).unwrap(),
+                    tcp,
+                );
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                assert!(String::from_utf8_lossy(&head).contains("synthetic-sync-token"));
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"ok\":true,\"result\":{}}").unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let signer = Arc::new(
+            crate::connect::AccountSigner::open_or_create(&crate::connect::MemoryKeyStore::new())
+                .unwrap(),
+        );
+        let first = Session::new(
+            RelayUrl::parse(&origin).unwrap(),
+            "t_7k2m5q4x3c",
+            SessionKey::Account(Arc::clone(&signer)),
+            Some(1),
+        );
+        assert!(first.url.is_private_service());
+        let request = Request::new(
+            "GET",
+            "/v1/sync/head".to_owned(),
+            Some("synthetic-sync-token"),
+        );
+        // Missing identity fails before TCP, despite a live listener and account key.
+        assert!(call::<serde_json::Value>(&first.url, &request).is_err());
+        install_service_identity(&ConnectServiceIdentity {
+            origin: origin.clone(),
+            leaf_sha256: certificate.pin.text(),
+        })
+        .unwrap();
+        call::<serde_json::Value>(&first.url, &request).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("vault.db");
+        let mut vault = Vault::create(&path, "synthetic-sync-passphrase").unwrap();
+        vault.unlock("synthetic-sync-passphrase").unwrap();
+        store_session_row(&mut vault, &first, 1).unwrap();
+        keep_membership_trust(&mut vault, &first.url, "t_7k2m5q4x3c").unwrap();
+        let membership = vault.relay_membership("t_7k2m5q4x3c").unwrap().unwrap();
+        assert!(
+            membership.pin.is_none(),
+            "service pins are not node pairing state"
+        );
+        assert!(
+            membership_relay_url(&membership)
+                .unwrap()
+                .is_private_service()
+        );
+        let link = relay_link(&first.url, "t_7k2m5q4x3c", 1);
+        assert!(link.pin.is_none());
+        let sync =
+            RelaySync::new(RelayConfig::for_link(dir.path(), &path, &link, "vault").unwrap());
+        sync.set_account_signer(Some(signer));
+        sync.set_account_signers(Some(SignerPolicy::default()));
+        let resumed = sync.session(&vault).unwrap();
+        assert!(resumed.key.is_account());
+        assert!(resumed.url.is_private_service());
+        call::<serde_json::Value>(&resumed.url, &request).unwrap();
+        server.join().unwrap();
     }
 }

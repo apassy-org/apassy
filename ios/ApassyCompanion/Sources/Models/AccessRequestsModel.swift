@@ -43,15 +43,18 @@ final class AccessRequestsModel {
   private(set) var unavailable: String?
   @ObservationIgnored private let service: any VaultService
   @ObservationIgnored private let signers: any AnswerSigners
+  @ObservationIgnored private let ownerKeys: any AccessOwnerApprovalKeys
+  @ObservationIgnored private var ownerAttempt: (any AccessOwnerApprovalAttempt)?
   @ObservationIgnored private var authentication: ApprovalAuthentication?
   @ObservationIgnored private var generation = 0
   @ObservationIgnored private var sent: Set<String> = []
   @ObservationIgnored private var submitted: Set<String> = []
   @ObservationIgnored private var sentDates: [String: Date] = [:]
 
-  init(service: any VaultService, signers: any AnswerSigners) {
+  init(service: any VaultService, signers: any AnswerSigners, ownerKeys: any AccessOwnerApprovalKeys = EnclaveAccessOwnerApprovalKeys()) {
     self.service = service
     self.signers = signers
+    self.ownerKeys = ownerKeys
   }
   func refresh() async {
     var current = generation
@@ -82,6 +85,8 @@ final class AccessRequestsModel {
   }
   func cancel(clear: Bool = true) {
     generation += 1
+    ownerAttempt?.cancel()
+    ownerAttempt = nil
     authentication?.cancel()
     authentication = nil
     if let busy {
@@ -97,6 +102,12 @@ final class AccessRequestsModel {
     }
   }
   func canAllow(_ request: RelayAccessRequest) -> Bool {
+    if let enrolled = request.owner_approval {
+      guard unavailable == nil, request.card.valid_answers.contains(.allow_once), enrolled.v == 2,
+            enrolled.role == "phone", let key = Base64URL.decode(enrolled.public_key),
+            let own = try? ownerKeys.publicKey(keyID: enrolled.key_id) else { return false }
+      return key == own
+    }
     guard unavailable == nil, request.card.valid_answers.contains(.allow_once),
       let key = request.answer_key.flatMap(Base64URL.decode),
       let signer = signers.signer(team: request.card.team_id, registered: key)
@@ -137,6 +148,8 @@ final class AccessRequestsModel {
     defer {
       auth.cancel()
       if current == generation {
+        ownerAttempt?.cancel()
+        ownerAttempt = nil
         busy = nil
         authentication = nil
       }
@@ -149,6 +162,7 @@ final class AccessRequestsModel {
         prepared.needs_face_id == (choice == .allow_once),
         let bytes = Base64URL.decode(prepared.bytes)
       else { return }
+      try prepared.validateApproval(for: request, choice: choice)
       let started = ContinuousClock.now
       let wall = Date.now
       // End the OS prompt at the original deadline even if the signer has not
@@ -166,7 +180,14 @@ final class AccessRequestsModel {
       }
       defer { expiry.cancel() }
       let signature: Data?
-      if choice == .allow_once {
+      if choice == .allow_once, let enrolled = request.owner_approval {
+        let attempt = try ownerKeys.attempt(keyID: enrolled.key_id)
+        ownerAttempt = attempt
+        signature = try await withTaskCancellationHandler {
+          try await attempt.sign(request: request, prepared: prepared,
+            reason: "allow one scoped use attempt by \(ApprovalPrompt.shortName(request.card.agent.name))")
+        } onCancel: { attempt.cancel() }
+      } else if choice == .allow_once {
         guard let key = request.answer_key.flatMap(Base64URL.decode),
           let signer = signers.signer(team: request.card.team_id, registered: key),
           try signer.publicKey() == key

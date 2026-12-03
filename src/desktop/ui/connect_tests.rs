@@ -217,7 +217,7 @@ pub(super) fn create_account(ctx: &egui::Context, app: &mut DesktopApp, name: &s
     let Some(Sheet::Recovery { words, .. }) = &app.ui.connect.sheet else {
         unreachable!();
     };
-    assert_eq!(words.split_whitespace().count(), 16, "16 words, once");
+    assert_eq!(words.split_whitespace().count(), 32, "32 words, once");
     choose(ctx, app, SheetChoice::Done);
     until(ctx, app, "the account", |app| shown(app).is_some());
     shown(app).expect("account").account_id
@@ -1125,6 +1125,7 @@ fn the_plan_row_shows_its_whole_status_at_the_settings_width() {
     ] {
         let view = ConnectView {
             shown: Shown::Account(Account {
+                protection: super::connect::AccountProtection::Login,
                 account_id: "acc_k7m2q4x3ca".to_owned(),
                 name: "Rafal".to_owned(),
                 email: Some("synthetic@example.test".to_owned()),
@@ -1197,6 +1198,7 @@ fn every_state_of_the_plan_row() {
         };
         let view = ConnectView {
             shown: Shown::Account(Account {
+                protection: super::connect::AccountProtection::Login,
                 account_id: "acc_k7m2q4x3ca".to_owned(),
                 name: "Rafal".to_owned(),
                 email: None,
@@ -2547,7 +2549,7 @@ fn an_account_without_a_seen_recovery_code_says_so_until_a_new_code() {
     let Some(Sheet::Recovery { words, .. }) = &app.ui.connect.sheet else {
         unreachable!();
     };
-    assert_eq!(words.split_whitespace().count(), 16, "16 words, once");
+    assert_eq!(words.split_whitespace().count(), 32, "32 words, once");
     assert_ne!(connect.recovery_key(&account_id), before);
     choose(&ctx, &mut app, SheetChoice::Done);
     // "I Saved It" ends the line.
@@ -3227,7 +3229,7 @@ fn a_recovery_asks_the_owner_then_shows_the_new_code_and_the_deleted_copies() {
         unreachable!();
     };
     assert_eq!(shown_id, &account_id);
-    assert_eq!(words.split_whitespace().count(), 16, "16 words, once");
+    assert_eq!(words.split_whitespace().count(), 32, "32 words, once");
     assert_ne!(words.as_str(), old.as_str());
     let new = words.clone();
     let painted = text(&ctx, &mut app);
@@ -3489,6 +3491,7 @@ fn the_recovery_is_not_offered_with_an_account_file() {
 #[test]
 fn the_recovery_rows_fit_their_column_at_each_width() {
     let account = Account {
+        protection: super::connect::AccountProtection::Login,
         account_id: "acc_k7m2q4x3ca".to_owned(),
         name: "Aleksandra Nowak-Kowalska".to_owned(),
         email: None,
@@ -3666,6 +3669,7 @@ fn menu_account(member: bool, this_listed: bool) -> Account {
         devices.insert(0, device("Desktop", true));
     }
     Account {
+        protection: super::connect::AccountProtection::Login,
         account_id: "acc_k7m2q4x3ca".to_owned(),
         name: "Alex".to_owned(),
         email: None,

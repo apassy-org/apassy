@@ -89,6 +89,11 @@ use crate::net::pin::{Pin, parse as parse_pin};
 
 /// The relay address that the app proposes.
 pub const DEFAULT_RELAY_URL: &str = "https://apassy-relay.wyderka.cc";
+
+mod companion_transport;
+pub use companion_transport::companion_exchange;
+mod pinned_stream;
+pub use pinned_stream::{PinnedStreamTransport, set_pinned_stream_transport};
 /// The time to connect to one address.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest name lookup and connect of a request, over every address.
@@ -526,6 +531,8 @@ pub struct RelayUrl {
     origin: String,
     destination: DestinationUrl,
     trust: TlsTrust,
+    /// A first-party service requires the native strict TLS path, even on port 443.
+    private_service: bool,
     /// The other destinations of the same relay, tried in order after `destination`:
     /// the text `host:port` (an IPv6 host in brackets, the port always written) and
     /// where it connects.
@@ -601,6 +608,39 @@ fn valid_ipv4_or_name(host: &str) -> bool {
 }
 
 impl RelayUrl {
+    /// Bind an account-backed route to service trust without freezing a leaf pin in
+    /// a long-lived sync session or in persisted node-pairing metadata. Every new
+    /// network attempt resolves the independently configured identity again.
+    pub(crate) fn require_service_identity(mut self) -> Self {
+        if !self.is_loopback() {
+            self.private_service = true;
+            self.trust = TlsTrust::System;
+            self.alternatives.clear();
+            self.tunnel = None;
+            self.dialer = None;
+        }
+        self
+    }
+
+    pub(crate) fn is_private_service(&self) -> bool {
+        self.private_service
+    }
+
+    /// First-party service identity, independently provisioned for this exact origin.
+    /// Unlike node pairing, service TLS may use port 443. It never uses local routes,
+    /// external URLSession transport, alternative hosts, or a node tunnel.
+    pub(crate) fn with_service_identity(mut self, pin: Pin) -> Result<Self, SyncError> {
+        if !matches!(self.destination, DestinationUrl::Https { .. }) {
+            return Err(SyncError::InvalidRelayAddress);
+        }
+        self.trust = TlsTrust::Pinned(pin);
+        self.private_service = true;
+        self.alternatives.clear();
+        self.tunnel = None;
+        self.dialer = None;
+        Ok(self)
+    }
+
     /// Parse an origin and give it the trust `trust`. A pinned origin is `https://` with
     /// an explicit port other than 443 (node-pairing-v1 section 3); anything else is
     /// `InvalidRelayAddress`.
@@ -764,6 +804,7 @@ impl RelayUrl {
             origin,
             destination,
             trust: TlsTrust::System,
+            private_service: false,
             alternatives: Vec::new(),
             tunnel: None,
             dialer: None,
@@ -845,6 +886,9 @@ pub(crate) fn local_route_for_test(url: &RelayUrl) -> Option<SocketAddr> {
 
 /// The local route of `url`, when the node of this Mac set one.
 fn local_route(url: &RelayUrl) -> Option<SocketAddr> {
+    if url.private_service {
+        return None;
+    }
     local_routes()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1218,6 +1262,9 @@ fn exchange_external(
     url: &RelayUrl,
     request: &Request<'_>,
 ) -> Result<Answer, HttpError> {
+    if url.private_service {
+        return Err(HttpError::Protocol);
+    }
     if request.cancel.is_some_and(Cancel::is_closed) {
         return Err(HttpError::Connect);
     }
@@ -1450,10 +1497,24 @@ fn hold_socket<'a>(tcp: &TcpStream, request: &Request<'a>) -> Result<Held<'a>, H
 /// the dial; or, while the direct destinations failed recently, the dial first and the
 /// direct destinations last. A pin mismatch on either route stops at once.
 fn connect<'a>(url: &RelayUrl, request: &Request<'a>) -> Result<(Conn, Held<'a>), HttpError> {
+    // Resolve at the network attempt, not when the client/session was constructed.
+    // This includes retries after 503 and streamed snapshot uploads/downloads.
+    let current;
+    let url = if url.private_service {
+        current = crate::connect::ConnectClient::new(url.as_str())
+            .and_then(|client| client.authenticated_url())
+            .map_err(|_| HttpError::Connect)?;
+        &current
+    } else {
+        url
+    };
     let limit = Instant::now() + CONNECT_LIMIT;
     let end = request
         .deadline
         .map_or(limit, |deadline| deadline.min(limit));
+    if let Some(transport) = pinned_stream::installed() {
+        return pinned_stream::connect(transport, url, request);
+    }
     if let Some(addr) = local_route(url) {
         let local = DestinationUrl::Loopback {
             addr,
@@ -1739,7 +1800,7 @@ fn repeatable(request: &Request<'_>) -> bool {
 /// through the Connect route of a pinned address whose dialer keeps connections, that
 /// is not a long poll. `None` for every other request.
 fn keep_slot(url: &RelayUrl, request: &Request<'_>) -> Option<KeepSlot> {
-    if !request.wait.is_zero() || local_route(url).is_some() {
+    if url.private_service || !request.wait.is_zero() || local_route(url).is_some() {
         return None;
     }
     let (Some(route), Some(dialer), Some(pin)) = (&url.tunnel, &url.dialer, url.pin()) else {
@@ -2240,6 +2301,9 @@ fn read_limited(reader: &mut impl Read, limit: usize) -> Result<Zeroizing<Vec<u8
 /// Send a request and read the answer into memory (at most 2 MiB): through the external
 /// transport when the host installed one, else over TCP.
 pub(crate) fn exchange(url: &RelayUrl, request: &Request<'_>) -> Result<Answer, HttpError> {
+    if url.private_service || pinned_stream::installed().is_some() {
+        return exchange_tcp(url, request);
+    }
     match external() {
         Some(transport) if local_route(url).is_none() => exchange_external(transport, url, request),
         _ => exchange_tcp(url, request),
@@ -3230,6 +3294,26 @@ mod tests {
             set_local_route("not an origin", addr),
             Err(SyncError::InvalidRelayAddress)
         );
+    }
+
+    #[test]
+    fn private_service_never_uses_local_plaintext_or_external_transport() {
+        let origin = "https://service-identity.example";
+        let url = RelayUrl::parse(origin)
+            .unwrap()
+            .with_service_identity(Pin::of_certificate(b"synthetic service identity"))
+            .unwrap();
+        set_local_route(origin, SocketAddr::from(([127, 0, 0, 1], 8443))).unwrap();
+        assert_eq!(local_route(&url), None);
+        clear_local_route(origin);
+        let transport =
+            FakeTransport::leaked(false, || panic!("no secrets to unqualified transport"));
+        let request = Request::new("GET", "/v1/account".to_owned(), Some("synthetic-secret"));
+        assert_eq!(
+            exchange_external(transport, &url, &request).unwrap_err(),
+            HttpError::Protocol
+        );
+        assert!(transport.seen().is_empty());
     }
 
     /// The watch (unit N6): a pinned request goes through the external transport with

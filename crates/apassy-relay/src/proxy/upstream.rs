@@ -2,7 +2,7 @@
 //!
 //! The TLS client follows `TlsClient::build` of `src/broker/http.rs` and the
 //! `open_service` handshake of `src/broker/proxy/mod.rs` of apassy-org/apassy at rev
-//! 77f6628 (Apache-2.0): rustls with ring, the platform verifier, and a finished
+//! 77f6628 (Apache-2.0): rustls with AWS-LC, the platform verifier, and a finished
 //! handshake before the first request byte.
 //!
 //! HTTPS only, HTTP/1.1, one connection per request (`Connection: close`).
@@ -134,7 +134,7 @@ impl From<io::Error> for UpstreamError {
 impl Upstream {
     /// The system roots (rustls-platform-verifier), plus `options.extra_roots_der`.
     pub fn new(options: &UpstreamOptions) -> RelayResult<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = apassy::net::tls_crypto::external_provider();
         let verifier = if options.extra_roots_der.is_empty() {
             rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
         } else {

@@ -25,6 +25,8 @@ final class CredentialRequestsModel {
   private(set) var busy: String?
   @ObservationIgnored private let service: any VaultService
   @ObservationIgnored private let signers: any AnswerSigners
+  @ObservationIgnored private let ownerKeys: any AccessOwnerApprovalKeys
+  @ObservationIgnored private var ownerAttempt: (any AccessOwnerApprovalAttempt)?
   @ObservationIgnored private var authentication: ApprovalAuthentication?
   @ObservationIgnored private var generation = 0
   @ObservationIgnored private var sent: Set<String> = []
@@ -32,9 +34,10 @@ final class CredentialRequestsModel {
   @ObservationIgnored private var submitted: Set<String> = []
   @ObservationIgnored private var sentDates: [String: Date] = [:]
 
-  init(service: any VaultService, signers: any AnswerSigners) {
+  init(service: any VaultService, signers: any AnswerSigners, ownerKeys: any AccessOwnerApprovalKeys = EnclaveAccessOwnerApprovalKeys()) {
     self.service = service
     self.signers = signers
+    self.ownerKeys = ownerKeys
   }
 
   /// The open requests that wait for the owner: the badge of Requests.
@@ -72,6 +75,8 @@ final class CredentialRequestsModel {
   /// (the background, a lock, another vault).
   func cancel(clear: Bool = true) {
     generation += 1
+    ownerAttempt?.cancel()
+    ownerAttempt = nil
     authentication?.cancel()
     authentication = nil
     if let busy {
@@ -124,6 +129,12 @@ final class CredentialRequestsModel {
 
   /// The answer key of this iPhone for the team can sign a save with Face ID.
   func canSign(_ request: RelayCredentialRequest) -> Bool {
+    if let enrolled = request.owner_approval {
+      guard let publicKey = Base64URL.decode(enrolled.public_key) else { return false }
+      return enrolled.role == "phone" && enrolled.team == request.card.team_id
+        && enrolled.vault == request.card.vault_id
+        && (try? ownerKeys.publicKey(keyID: enrolled.key_id)) == publicKey
+    }
     guard let key = request.answer_key.flatMap(Base64URL.decode),
       let signer = signers.signer(team: request.card.team_id, registered: key)
     else { return false }
@@ -204,6 +215,8 @@ final class CredentialRequestsModel {
       if current == generation {
         busy = nil
         authentication = nil
+        ownerAttempt?.cancel()
+        ownerAttempt = nil
       }
     }
     var posting = false
@@ -213,6 +226,7 @@ final class CredentialRequestsModel {
       let prepared = try await service.credentialRequestPrepare(request, choice: choice, values: values)
       guard current == generation, prepared.digest == request.digest,
         prepared.needs_face_id == (choice == .save),
+        prepared.owner_approval == (choice == .save ? request.owner_approval : nil),
         let bytes = Base64URL.decode(prepared.bytes)
       else {
         // A newer answer owns the core's preparation once the generation moved on.
@@ -234,7 +248,21 @@ final class CredentialRequestsModel {
       }
       defer { expiry.cancel() }
       let signature: Data?
-      if choice == .save {
+      if choice == .save, let enrolled = request.owner_approval {
+        guard enrolled.role == "phone", enrolled.team == card.team_id,
+          enrolled.vault == card.vault_id,
+          try ownerKeys.publicKey(keyID: enrolled.key_id) == Base64URL.decode(enrolled.public_key)
+        else { throw CompanionKeyError.biometryChanged }
+        let attempt = try ownerKeys.attempt(keyID: enrolled.key_id)
+        ownerAttempt = attempt
+        defer { attempt.cancel() }
+        messages[request.id] = "Face ID…"
+        signature = try await withTaskCancellationHandler {
+          try await attempt.signAuthority(enrollment: enrolled, purpose: "credential-save", message: bytes,
+            expires: card.expires_at,
+            reason: "save \(ApprovalPrompt.shortName(card.name)) for \(ApprovalPrompt.shortName(card.agent.name))")
+        } onCancel: { attempt.cancel() }
+      } else if choice == .save {
         guard let key = request.answer_key.flatMap(Base64URL.decode),
           let signer = signers.signer(team: card.team_id, registered: key),
           try signer.publicKey() == key
@@ -254,7 +282,7 @@ final class CredentialRequestsModel {
       expiry.cancel()
       // A cancelled, backgrounded, expired, or changed card never sends.
       guard current == generation, !Task.isCancelled,
-        requests.contains(where: { $0.id == request.id && isOpen($0, at: .now) }),
+        requests.contains(where: { $0.id == request.id && $0.owner_approval == request.owner_approval && isOpen($0, at: .now) }),
         started.duration(to: .now) < .seconds(50),
         Date.now.timeIntervalSince1970 < Double(prepared.retry_before)
       else {

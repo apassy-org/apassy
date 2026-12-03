@@ -463,6 +463,7 @@ pub enum OwnerAction {
         link_id: u64,
         device_name: String,
         public_key: Vec<u8>,
+        approval_enrollment_digest: Option<String>,
     },
     /// Answer a question of another Mac through the relay (relay-questions-v1 section
     /// 5.3): the Touch ID on this Mac before it signs an approving answer with its relay
@@ -538,6 +539,18 @@ pub enum OwnerAction {
     },
     /// Make a new recovery code for the Apassy Connect account (connect-account-v1 section
     /// 9.1): the recovery key at Connect is replaced, and the old code stops working.
+    /// Confirm this device's PQ authority over the exact locally verified legacy
+    /// history checkpoint. Preserves account, device, store and vault contents.
+    EnableConnectPqAuthority {
+        account_id: String,
+        list_version: u64,
+        list_head: String,
+        root_fingerprint: String,
+    },
+    EnableConnectPqLogin {
+        account_id: String,
+        device_id: String,
+    },
     NewRecoveryCode {
         account_id: String,
     },
@@ -700,6 +713,11 @@ pub enum OwnerAction {
     /// iPhone and the other Macs reach the approvals of this Mac directly, or no longer.
     SetTailnetRoute {
         on: bool,
+    },
+    /// Replace this computer's legacy node TLS identity. The full existing pin
+    /// binds the fresh local owner check to the identity shown in Settings.
+    MigrateNodeIdentity {
+        pin: String,
     },
     /// Revoke devices in Settings > Devices (plan S2–S3, unit N7): devices of the team
     /// `team_id` (on this Mac's node or another relay) by their relay numbers, or this Mac
@@ -957,6 +975,8 @@ impl OwnerAction {
             Self::RevokeConnectDevice { .. } => "Remove a device from Apassy Connect",
             Self::CreatePublicLink { .. } => "Make a public link",
             Self::DeleteConnectAccount { .. } => "Delete the Apassy Connect account",
+            Self::EnableConnectPqAuthority { .. } => "Confirm Connect account authority",
+            Self::EnableConnectPqLogin { .. } => "Strengthen Connect sign-in",
             Self::NewRecoveryCode { .. } => "Make a new recovery code",
             Self::RecoverConnectAccount { .. } => "Recover the Apassy Connect account",
             Self::ForgetOldConnectAccount => "Forget the Apassy Connect account here",
@@ -980,6 +1000,7 @@ impl OwnerAction {
                 concat!("Reach this ", crate::computer!(), " on your tailnet")
             }
             Self::SetTailnetRoute { on: false } => "Turn off the direct connection",
+            Self::MigrateNodeIdentity { .. } => "Upgrade this computer's node identity",
             Self::RevokeNodeDevice { .. } => "Remove a device",
             Self::RememberAnswer { .. } => "Allow without asking",
             Self::SaveRemoteCredential { .. } => "Send a credential",
@@ -1276,6 +1297,13 @@ impl OwnerAction {
             Self::DeleteConnectAccount { .. } => {
                 "delete your Apassy Connect account, its vault stores, and its plan".to_owned()
             }
+            Self::EnableConnectPqAuthority { list_version, root_fingerprint, .. } => format!(
+                "confirm the locally verified Connect device history at version {list_version} under this device's post-quantum root {}; keep the account and its vault stores",
+                root_fingerprint.chars().filter(char::is_ascii_hexdigit).take(64).collect::<String>()
+            ),
+            Self::EnableConnectPqLogin { .. } => {
+                "require an additional post-quantum proof when this device signs in to Connect; older apps on this device will stop signing in".to_owned()
+            }
             Self::NewRecoveryCode { .. } => {
                 "make a new recovery code for your Apassy Connect account; the old code stops working".to_owned()
             }
@@ -1418,6 +1446,9 @@ impl OwnerAction {
                 crate::computer!()
             )
             .to_owned(),
+            Self::MigrateNodeIdentity { pin } => format!(
+                "replace the node identity with fingerprint {pin}; every paired device must pair again"
+            ),
             Self::RevokeNodeDevice { device_name, .. } => format!(
                 "remove the device \"{}\"; it can no longer see or answer requests",
                 short_device_name(device_name)
@@ -1482,6 +1513,7 @@ impl OwnerAction {
         matches!(
             self,
             Self::AddRemoteAgent { .. }
+                | Self::MigrateNodeIdentity { .. }
                 | Self::ActivateMailTask { .. }
                 | Self::ChangeBouncerHosting { .. }
                 | Self::ChangeBouncerTraining { .. }
@@ -1491,6 +1523,8 @@ impl OwnerAction {
                 | Self::RevokeConnectDevice { .. }
                 | Self::CreatePublicLink { .. }
                 | Self::DeleteConnectAccount { .. }
+                | Self::EnableConnectPqAuthority { .. }
+                | Self::EnableConnectPqLogin { .. }
                 | Self::NewRecoveryCode { .. }
                 | Self::RecoverConnectAccount { .. }
                 | Self::ForgetOldConnectAccount
@@ -2466,12 +2500,13 @@ impl OwnerGate {
         }
         let (path, epoch) = self.session()?;
         let method = check.method();
-        if matches!(action, OwnerAction::ActivateMailTask { .. })
-            && !matches!(
-                method,
-                CheckMethod::TouchId | CheckMethod::Passphrase | CheckMethod::Polkit
-            )
-        {
+        if matches!(
+            action,
+            OwnerAction::ActivateMailTask { .. } | OwnerAction::MigrateNodeIdentity { .. }
+        ) && !matches!(
+            method,
+            CheckMethod::TouchId | CheckMethod::Passphrase | CheckMethod::Polkit
+        ) {
             return Err(OwnerAuthError::RemoteUnsupported);
         }
         // An action of the feed counts as an owner interaction when it is applied
@@ -2496,21 +2531,27 @@ impl OwnerGate {
                 {
                     return Err(OwnerAuthError::RemoteUnsupported);
                 }
-                let device = {
+                let (device, enrollment) = {
                     let guard = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
                     match guard.as_ref() {
-                        Some(vault) if !vault.is_locked() && vault.epoch() == epoch => vault
-                            .trusted_device(&device_uuid)
-                            .map_err(|e| OwnerAuthError::Other(e.to_string()))?,
+                        Some(vault) if !vault.is_locked() && vault.epoch() == epoch => (
+                            vault
+                                .trusted_device(&device_uuid)
+                                .map_err(|e| OwnerAuthError::Other(e.to_string()))?
+                                .ok_or(OwnerAuthError::RemoteRejected)?,
+                            vault
+                                .owner_approval_enrollment(&device_uuid)
+                                .map_err(|e| OwnerAuthError::Other(e.to_string()))?,
+                        ),
                         _ => return Err(OwnerAuthError::SessionChanged),
                     }
-                }
-                .ok_or(OwnerAuthError::RemoteRejected)?;
+                };
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |t| t.as_secs());
-                verify_remote_answer(
+                verify_remote_answer_enrolled(
                     &device,
+                    enrollment.as_ref(),
                     &team_id,
                     &qid,
                     &choice,
@@ -2687,23 +2728,27 @@ impl OwnerGate {
         epoch: [u8; 32],
     ) -> Result<(), OwnerAuthError> {
         let (choice, run) = remote_choice(action, answer.correction_of)?;
-        let device = {
+        let (device, enrollment) = {
             let guard = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
             match guard.as_ref() {
-                Some(vault) if !vault.is_locked() && vault.epoch() == epoch => vault
-                    .trusted_device(answer.device_uuid)
-                    .map_err(|error| OwnerAuthError::Other(error.to_string()))?,
+                Some(vault) if !vault.is_locked() && vault.epoch() == epoch => (
+                    vault
+                        .trusted_device(answer.device_uuid)
+                        .map_err(|error| OwnerAuthError::Other(error.to_string()))?
+                        .ok_or(OwnerAuthError::RemoteRejected)?,
+                    vault
+                        .owner_approval_enrollment(answer.device_uuid)
+                        .map_err(|error| OwnerAuthError::Other(error.to_string()))?,
+                ),
                 _ => return Err(OwnerAuthError::SessionChanged),
             }
-        };
-        let Some(device) = device else {
-            return Err(OwnerAuthError::RemoteRejected);
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
-        verify_remote_answer(
+        verify_remote_answer_enrolled(
             &device,
+            enrollment.as_ref(),
             answer.team_id,
             answer.qid,
             &choice,
@@ -2746,7 +2791,7 @@ impl OwnerGate {
             return Err(OwnerAuthError::RemoteRejected);
         }
         let other = |error: crate::vault::VaultError| OwnerAuthError::Other(error.to_string());
-        let (device, item_uuid, team_id, me, names) = {
+        let (device, enrollment, item_uuid, team_id, me, names) = {
             let guard = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
             match guard.as_ref() {
                 Some(vault) if !vault.is_locked() && vault.epoch() == epoch => {
@@ -2772,6 +2817,9 @@ impl OwnerGate {
                     };
                     (
                         vault.trusted_device(&signed.by).map_err(other)?,
+                        vault
+                            .owner_approval_enrollment(&signed.by)
+                            .map_err(|_| OwnerAuthError::RemoteRejected)?,
                         vault.item_uuid(*item_id).map_err(other)?,
                         membership.map(|membership| membership.team_id),
                         me.map(|me| me.uuid),
@@ -2801,7 +2849,7 @@ impl OwnerGate {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
-        verify_remote_action(&device, signed, signature, now)
+        verify_remote_action_enrolled(&device, enrollment.as_ref(), signed, signature, now)
     }
 
     /// The path and the epoch of the unlocked vault. The vault mutex is held only here.
@@ -2953,6 +3001,24 @@ pub fn verify_remote_answer(
     signature: &[u8],
     now: u64,
 ) -> Result<(), OwnerAuthError> {
+    verify_remote_answer_enrolled(
+        device, None, team_id, qid, choice, digest, time, signature, now,
+    )
+}
+
+/// The authority gate selects this verifier from the live enrolled minimum, never the proof.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_remote_answer_enrolled(
+    device: &TrustedDevice,
+    enrollment: Option<&crate::vault::OwnerApprovalEnrollment>,
+    team_id: &str,
+    qid: &str,
+    choice: &Choice,
+    digest: &str,
+    time: u64,
+    signature: &[u8],
+    now: u64,
+) -> Result<(), OwnerAuthError> {
     if device.kind == TrustedDeviceKind::Watch {
         return Err(OwnerAuthError::RemoteRejected);
     }
@@ -2964,6 +3030,22 @@ pub fn verify_remote_answer(
     let Some(text) = answer_string(&device.uuid, team_id, qid, choice, digest, time) else {
         return Err(OwnerAuthError::RemoteRejected);
     };
+    if device.kind == TrustedDeviceKind::Iphone
+        && choice.needs_owner_check()
+        && let Some(enrollment) = enrollment
+    {
+        return crate::questions::owner_approval_v2::verify_authority(
+            enrollment,
+            device,
+            crate::questions::owner_approval_v2::Purpose::Question,
+            team_id,
+            text.as_bytes(),
+            time.saturating_add(PROOF_LIFETIME.as_secs() + 1),
+            signature,
+            now,
+        )
+        .map_err(|_| OwnerAuthError::RemoteRejected);
+    }
     let Some(key) = remote_key(device, choice) else {
         return Err(OwnerAuthError::RemoteRejected);
     };
@@ -2986,12 +3068,39 @@ pub fn verify_remote_action(
     signature: &[u8],
     now: u64,
 ) -> Result<(), OwnerAuthError> {
+    verify_remote_action_enrolled(device, None, signed, signature, now)
+}
+
+/// Registry-selected feed authority proof; no classical fallback after enrollment.
+pub fn verify_remote_action_enrolled(
+    device: &TrustedDevice,
+    enrollment: Option<&crate::vault::OwnerApprovalEnrollment>,
+    signed: &crate::questions::feed::RemovalAction,
+    signature: &[u8],
+    now: u64,
+) -> Result<(), OwnerAuthError> {
     if !crate::questions::feed::in_window(signed.time, now) {
         return Err(OwnerAuthError::RemoteStale);
     }
     // Only an iPhone: a Mac and a watch row are refused for every action.
     if device.kind != TrustedDeviceKind::Iphone || device.uuid != signed.by {
         return Err(OwnerAuthError::RemoteRejected);
+    }
+    if signed.gives_authority()
+        && let Some(enrollment) = enrollment
+    {
+        let text = signed.string().ok_or(OwnerAuthError::RemoteRejected)?;
+        return crate::questions::owner_approval_v2::verify_authority(
+            enrollment,
+            device,
+            crate::questions::owner_approval_v2::Purpose::FeedRemove,
+            &signed.team_id,
+            text.as_bytes(),
+            signed.time.saturating_add(61),
+            signature,
+            now,
+        )
+        .map_err(|_| OwnerAuthError::RemoteRejected);
     }
     let key = if signed.gives_authority() {
         device.answer_key.as_deref()
@@ -3011,6 +3120,60 @@ pub fn verify_remote_action(
 #[cfg(test)]
 mod evaluation_tests {
     use super::*;
+
+    #[test]
+    fn pairing_owner_proof_binds_complete_enrollment_digest_and_live_session() {
+        let action = |digest: Option<&str>| OwnerAction::ConfirmSyncDevice {
+            link_id: 7,
+            device_name: "Synthetic".into(),
+            public_key: vec![4; 65],
+            approval_enrollment_digest: digest.map(str::to_owned),
+        };
+        let expected = action(Some("full-original-digest"));
+        let proof = OwnerProof::issue(expected.clone(), CheckMethod::Passphrase, [1; 32]);
+        assert_eq!(proof.check(&expected, &[1; 32]), Ok(()));
+        assert_eq!(
+            proof.check(&action(None), &[1; 32]),
+            Err(ProofRefusal::WrongAction)
+        );
+        assert_eq!(
+            proof.check(&action(Some("changed-digest")), &[1; 32]),
+            Err(ProofRefusal::WrongAction)
+        );
+        assert_eq!(
+            proof.check(&expected, &[2; 32]),
+            Err(ProofRefusal::OtherSession)
+        );
+    }
+
+    #[test]
+    fn node_identity_migration_requires_a_fresh_local_pin_bound_proof() {
+        let action = OwnerAction::MigrateNodeIdentity {
+            pin: "old-full-pin".into(),
+        };
+        assert!(action.needs_fresh_local_check());
+        #[cfg(feature = "desktop")]
+        assert!(!LocalWindowSource::LocalOwner.permits(&action));
+        assert!(matches!(
+            remote_choice(&action, None),
+            Err(OwnerAuthError::RemoteUnsupported)
+        ));
+        let proof = OwnerProof::issue(action.clone(), CheckMethod::Passphrase, [1; 32]);
+        assert!(proof.check(&action, &[1; 32]).is_ok());
+        assert_eq!(
+            proof.check(
+                &OwnerAction::MigrateNodeIdentity {
+                    pin: "other-pin".into()
+                },
+                &[1; 32]
+            ),
+            Err(ProofRefusal::WrongAction)
+        );
+        assert_eq!(
+            proof.check(&action, &[2; 32]),
+            Err(ProofRefusal::OtherSession)
+        );
+    }
 
     #[test]
     fn mail_task_consent_is_exact_local_and_never_reused() {
@@ -3134,6 +3297,7 @@ mod evaluation_tests {
                 approval_key: vec![2; 65],
             },
             OwnerAction::ConfirmSyncDevice {
+                approval_enrollment_digest: None,
                 link_id: 1,
                 device_name: "Synthetic".into(),
                 public_key: vec![1; 65],
@@ -4387,6 +4551,153 @@ mod watch_answer_tests {
                 verify_remote_action(&phone, &removal, &signature, NOW),
                 Ok(()),
                 "{kind:?}"
+            );
+        }
+    }
+    #[test]
+    fn enrolled_feed_removal_requires_pq_bound_to_exact_action() {
+        use crate::questions::owner_approval_v2 as pq;
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        let relay = DeviceKey::generate().unwrap();
+        let legacy = DeviceKey::generate().unwrap();
+        let phone = row(TrustedDeviceKind::Iphone, &relay, &legacy);
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[12; 32]).unwrap();
+        let enrollment = crate::vault::OwnerApprovalEnrollment {
+            v: 2,
+            account: "questions-vault:fixture-vault".into(),
+            team: TEAM.into(),
+            vault: "fixture-vault".into(),
+            device: phone.uuid.clone(),
+            relay_device_id: 3,
+            epoch: 1,
+            key_id: "00000000-0000-4000-8000-000000000001".into(),
+            public_key: key.public_key().as_ref().to_vec(),
+        };
+        let removal = crate::questions::feed::RemovalAction {
+            by: phone.uuid.clone(),
+            to: "0b7e5c3a-9d1f-4a2b-8c6d-4e0f1a2b3c4d".into(),
+            team_id: TEAM.into(),
+            action_id: "sLGys7S1tre4ubq7vL2-vw".into(),
+            agent_id: 4,
+            item_uuid: "3c9e1f7a2b4d4c6e8f0a1b3d5e7f9a2c".into(),
+            kind: ExceptionKind::Never,
+            created_at: NOW - 100,
+            feed_seq: NOW - 20,
+            time: NOW,
+            names: Some("a".repeat(64)),
+        };
+        let message = removal.string().unwrap();
+        let transcript = pq::Context {
+            account: &enrollment.account,
+            team: TEAM,
+            vault: &enrollment.vault,
+            device: &phone.uuid,
+            role: pq::Role::Phone,
+            purpose: pq::Purpose::FeedRemove,
+            epoch: 1,
+            expires: NOW + 61,
+            prepared_message: message.as_bytes(),
+        }
+        .transcript(&enrollment.public_key)
+        .unwrap();
+        let mut signature = vec![0; pq::SIGNATURE_BYTES];
+        key.sign(&transcript, &mut signature).unwrap();
+        let proof = pq::proof(&signature).unwrap();
+        let verify = |device, enrollment, removal, proof: &[u8]| {
+            verify_remote_action_enrolled(device, enrollment, removal, proof, NOW)
+        };
+        assert_eq!(verify(&phone, Some(&enrollment), &removal, &proof), Ok(()));
+        assert!(verify(&phone, None, &removal, &proof).is_err());
+        assert!(
+            verify(
+                &phone,
+                Some(&enrollment),
+                &removal,
+                &legacy.sign(message.as_bytes()).unwrap()
+            )
+            .is_err()
+        );
+        let mut changed = enrollment.clone();
+        changed.epoch += 1;
+        assert!(verify(&phone, Some(&changed), &removal, &proof).is_err());
+        let mut changed_removal = removal.clone();
+        changed_removal.feed_seq += 1;
+        assert!(verify(&phone, Some(&enrollment), &changed_removal, &proof).is_err());
+        let mut watch = phone.clone();
+        watch.kind = TrustedDeviceKind::Watch;
+        assert!(verify(&watch, Some(&enrollment), &removal, &proof).is_err());
+    }
+
+    #[test]
+    fn enrolled_phone_run_authority_requires_pq_and_watch_remains_refused() {
+        use crate::questions::owner_approval_v2 as pq;
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        let relay = DeviceKey::generate().unwrap();
+        let old = DeviceKey::generate().unwrap();
+        let phone = row(TrustedDeviceKind::Iphone, &relay, &old);
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[7; 32]).unwrap();
+        let enrollment = crate::vault::OwnerApprovalEnrollment {
+            v: 2,
+            account: "questions-vault:fixture-vault".into(),
+            team: TEAM.into(),
+            vault: "fixture-vault".into(),
+            device: phone.uuid.clone(),
+            relay_device_id: 3,
+            epoch: 1,
+            key_id: "00000000-0000-4000-8000-000000000001".into(),
+            public_key: key.public_key().as_ref().to_vec(),
+        };
+        for choice in every_choice().into_iter().filter(Choice::needs_owner_check) {
+            let text = answer_string(&phone.uuid, TEAM, QID, &choice, DIGEST, NOW).unwrap();
+            let transcript = pq::Context {
+                account: &enrollment.account,
+                team: TEAM,
+                vault: &enrollment.vault,
+                device: &phone.uuid,
+                role: pq::Role::Phone,
+                purpose: pq::Purpose::Question,
+                epoch: 1,
+                expires: NOW + 61,
+                prepared_message: text.as_bytes(),
+            }
+            .transcript(&enrollment.public_key)
+            .unwrap();
+            let mut signature = vec![0; pq::SIGNATURE_BYTES];
+            assert_eq!(
+                key.sign(&transcript, &mut signature).unwrap(),
+                pq::SIGNATURE_BYTES
+            );
+            let proof = pq::proof(&signature).unwrap();
+            let verify = |device, enrollment, qid, signature: &[u8]| {
+                verify_remote_answer_enrolled(
+                    device, enrollment, TEAM, qid, &choice, DIGEST, NOW, signature, NOW,
+                )
+            };
+            assert_eq!(verify(&phone, Some(&enrollment), QID, &proof), Ok(()));
+            let classical = old.sign(text.as_bytes()).unwrap();
+            assert_eq!(
+                verify(&phone, Some(&enrollment), QID, &classical),
+                Err(OwnerAuthError::RemoteRejected)
+            );
+            assert_eq!(
+                verify(&phone, Some(&enrollment), "other-question", &proof),
+                Err(OwnerAuthError::RemoteRejected)
+            );
+            assert_eq!(
+                verify(&phone, None, QID, &proof),
+                Err(OwnerAuthError::RemoteRejected)
+            );
+            let mut changed = enrollment.clone();
+            changed.epoch += 1;
+            assert_eq!(
+                verify(&phone, Some(&changed), QID, &proof),
+                Err(OwnerAuthError::RemoteRejected)
+            );
+            let mut watch = phone.clone();
+            watch.kind = TrustedDeviceKind::Watch;
+            assert_eq!(
+                verify(&watch, Some(&enrollment), QID, &proof),
+                Err(OwnerAuthError::RemoteRejected)
             );
         }
     }

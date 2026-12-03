@@ -15,3 +15,6 @@ export const MAX_FEED_LENGTH = 352 * 1024;
 export const MAX_STRIPE_WEBHOOK_LENGTH = 256 * 1024;
 /** The largest body of the public link routes (`POST /v1/links/{id}/open` and `…/code`, connect-share-v1 section 4): their bodies are a few hundred bytes. */
 export const MAX_LINK_LENGTH = 4 * 1024;
+
+/** Owner checkpoint with up to 10 live device keys and 64 peer roots, plus margin. */
+export const MAX_LIST_CHECKPOINT_LENGTH = 256 * 1024 + LENGTH_MARGIN;

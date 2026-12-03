@@ -1,7 +1,7 @@
 //! The endpoints of the owner's host (docs/SPEC.md, "Host-held item keys").
 //!
 //! The relay keeps only sealed item values. For each pending run it makes a one-time
-//! X25519 key (`runkeys`). The host long-polls `GET /v1/host/requests`, decides, and
+//! X-Wing key (`runkeys`). The host long-polls `GET /v1/host/requests`, decides, and
 //! answers a run with `release` (the keys of that run's items, sealed to the run key)
 //! or `deny`. A release is opened in memory, the values are decrypted for the session
 //! and forgotten when it ends. Any fault denies the run and never allows it.
@@ -9,12 +9,13 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use rusqlite::OptionalExtension;
 use serde_json::json;
 
 use crate::api::{HostItem, HostRequestView, ReleaseRequest, RunStatus, RunView, Suggestion};
 use crate::error::{RelayError, RelayResult, codes};
 use crate::hostkeys::{
-    self, CryptoError, MAX_SEALED_KEYS_BYTES, ReleasePlain, RunKey, check_value, decode_array,
+    self, CryptoError, MAX_SEALED_KEYS_BYTES, ReleaseContext, ReleasePlain, RunKey, check_value,
     decode_b64, decode_key, encode_b64, open_item,
 };
 use crate::ids::RunId;
@@ -88,24 +89,71 @@ fn pending_requests(core: &Core, now: u64) -> RelayResult<Vec<HostRequestView>> 
             if items.len() != run.items.len() {
                 continue;
             }
-            views.push(HostRequestView {
-                run_id: run.id,
-                agent: agent_name(conn, run.agent_id)?,
-                member: member_name(conn, run.member_id)?.unwrap_or_default(),
-                items,
-                command: run.command,
-                purpose: run.purpose,
-                user_request: run.user_request,
-                cwd: run.cwd,
-                ttl_secs: run.ttl_secs,
-                flags: run.flags,
-                suggestion,
-                note: run.note,
-                run_key: encode_b64(&run_key),
-                expires_at: run.expires_at.unwrap_or(0),
-            });
+            views.push(offer_view(core, conn, &run, items, &run_key, suggestion)?);
         }
         Ok(views)
+    })
+}
+
+fn offer_view(
+    core: &Core,
+    conn: &rusqlite::Connection,
+    run: &RunRow,
+    items: Vec<HostItem>,
+    run_key: &[u8],
+    suggestion: Suggestion,
+) -> RelayResult<HostRequestView> {
+    Ok(HostRequestView {
+        release_version: hostkeys::RELEASE_VERSION,
+        release_suite: hostkeys::RELEASE_SUITE.into(),
+        release_origin: core.config.public_url.trim_end_matches('/').into(),
+        release_team_id: core.team.to_string(),
+        run_id: run.id,
+        agent: agent_name(conn, run.agent_id)?,
+        member: member_name(conn, run.member_id)?.unwrap_or_default(),
+        items,
+        command: run.command.clone(),
+        purpose: run.purpose.clone(),
+        user_request: run.user_request.clone(),
+        cwd: run.cwd.clone(),
+        ttl_secs: run.ttl_secs,
+        flags: run.flags.clone(),
+        suggestion,
+        note: run.note.clone(),
+        run_key: encode_b64(&run_key),
+        expires_at: run.expires_at.unwrap_or(0),
+    })
+}
+
+/// Operator-only bootstrap. PoP is not authority: the caller must be the protected
+/// local admin channel and supply the fingerprint independently confirmed by owner.
+pub fn enroll_identity(
+    core: &Core,
+    enrollment: &crate::host_identity::Enrollment,
+    confirmed_fingerprint: &str,
+    now: u64,
+) -> RelayResult<serde_json::Value> {
+    let public = crate::host_identity::check_enrollment(enrollment)
+        .map_err(|_| RelayError::invalid("Invalid host identity enrollment."))?;
+    if enrollment.origin != core.config.public_url.trim_end_matches('/')
+        || enrollment.team_id != core.team
+        || crate::host_identity::fingerprint(&public) != confirmed_fingerprint
+    {
+        return Err(RelayError::invalid(
+            "Host origin, team or independently confirmed fingerprint does not match.",
+        ));
+    }
+    core.store.tx(|tx| {
+        let owner: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM member WHERE id=?1 AND role='owner' AND revoked_at IS NULL)", [to_i(enrollment.member_id)], |r| r.get(0)).map_err(db)?;
+        if !owner { return Err(RelayError::forbidden("The enrolled host must belong to a live owner.")); }
+        let existing: Option<Vec<u8>> = tx.query_row("SELECT public_key FROM host_release_identity WHERE member_id=?1", [to_i(enrollment.member_id)], |r| r.get(0)).optional().map_err(db)?;
+        if let Some(existing) = existing {
+            if existing != public { return Err(RelayError::forbidden("The host identity is already enrolled. Implicit replacement is forbidden.")); }
+        } else {
+            tx.execute("INSERT INTO host_release_identity(member_id,public_key,enrolled_at) VALUES(?1,?2,?3)", rusqlite::params![to_i(enrollment.member_id), &public, to_i(now)]).map_err(db)?;
+            core.audit.write_on(tx, now, "operator", "host_identity_enrolled", None, &json!({"member_id": enrollment.member_id, "fingerprint": confirmed_fingerprint}))?;
+        }
+        Ok(json!({"team_id": core.team, "member_id": enrollment.member_id, "fingerprint": confirmed_fingerprint}))
     })
 }
 
@@ -122,7 +170,7 @@ impl From<CryptoError> for Fault {
 /// `items`. The run key is used up.
 fn open_values(
     items: &[ItemRow],
-    run_id: RunId,
+    context: &ReleaseContext,
     key: RunKey,
     request: &ReleaseRequest,
 ) -> Result<Vec<SecretString>, Fault> {
@@ -134,12 +182,14 @@ fn open_values(
     {
         return Err(Fault);
     }
-    let host_key = decode_array::<{ hostkeys::KEY_BYTES }>(&request.host_key)?;
-    let nonce = decode_array::<{ hostkeys::NONCE_BYTES }>(&request.nonce)?;
+    if request.version != hostkeys::RELEASE_VERSION || request.suite != hostkeys::RELEASE_SUITE {
+        return Err(Fault);
+    }
+    let encapped_key = decode_b64(&request.encapped_key, hostkeys::ENCAP_KEY_BYTES)?;
     let sealed_keys = decode_b64(&request.sealed_keys, MAX_SEALED_KEYS_BYTES)?;
-    let plain = key.open_release(run_id.0, &host_key, nonce, &sealed_keys)?;
+    let plain = key.open_release(context, &encapped_key, &sealed_keys)?;
     let plain: ReleasePlain = serde_json::from_slice(&plain).map_err(|_| Fault)?;
-    if plain.run_id != run_id.0 || plain.keys.len() != items.len() {
+    if plain.run_id != context.run_id || plain.keys.len() != items.len() {
         return Err(Fault);
     }
     // The uids of the release are exactly the uids of the items: no more, no fewer,
@@ -382,7 +432,57 @@ pub fn release(
         let Some(items) = recheck(core, tx, &run, &actor, now)? else {
             return Ok(Ok(invalidated_view(core, tx, run.id, now)?));
         };
-        let values = match open_values(&items, run.id, pending.key, request) {
+        let context = ReleaseContext {
+            origin: core.config.public_url.trim_end_matches('/').into(),
+            team_id: core.team.to_string(),
+            run_id: run.id.0,
+            expires_at: run.expires_at.unwrap_or(0),
+            item_uids: items.iter().map(|item| item.uid.clone()).collect(),
+        };
+        let offer = offer_view(
+            core,
+            tx,
+            &run,
+            items
+                .iter()
+                .map(|item| HostItem {
+                    uid: item.uid.clone(),
+                    id: item.id,
+                    name: item.name.clone(),
+                    env_name: item.env_name.clone(),
+                })
+                .collect(),
+            &pending.key.public(),
+            pending.suggestion,
+        )?;
+        let host_public: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT public_key FROM host_release_identity WHERE member_id=?1",
+                [to_i(owner.id.0)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        let proof =
+            hostkeys::decode_b64(&request.host_proof, crate::host_identity::SIGNATURE_BYTES).ok();
+        let message = crate::host_identity::release_message(&offer, owner.id.0, request).ok();
+        let authentic = match (host_public, proof, message) {
+            (Some(public), Some(proof), Some(message)) => {
+                crate::host_identity::verify(&public, &message, &proof)
+            }
+            _ => false,
+        };
+        if !authentic {
+            return Ok(Err(deny_invalid(
+                core,
+                tx,
+                run.id,
+                &actor,
+                "The release from the owner's host did not check.",
+                now,
+            )?));
+        }
+        let values = match open_values(&items, &context, pending.key, request) {
             Ok(values) => values,
             Err(Fault) => {
                 let note = "The release from the owner's host did not check.";

@@ -1139,3 +1139,80 @@ fn demotion_and_revocation_win_over_queued_mutations() {
             .is_empty()
     );
 }
+
+/// The relay transports a bounded capsule but cannot authorize a vault approval key:
+/// only the Mac verifies its QR-bound PoP and obtains owner confirmation.
+#[test]
+fn a_structured_approval_link_is_immutable_and_requires_the_full_confirmed_digest() {
+    use apassy::questions::device_link::ApprovalLinkEnrollment;
+    use apassy::sync::encode_b64u;
+    let mut relay = start(UpstreamOptions::default());
+    enroll_owner(&mut relay);
+    let key = DeviceKey::generate().unwrap();
+    let capsule = ApprovalLinkEnrollment {
+        v: 2,
+        key_id: "8f6cd820-d964-4ce7-bfeb-f4ffbaf82eba".to_owned(),
+        epoch: 1,
+        public_key: encode_b64u(&[8; 1952]),
+        proof: encode_b64u(&[9; 3309]),
+    };
+    let made = relay.ok("POST", "/v1/devices/links", &relay.owner_token, None);
+    let request = json!({"code":made["secret"], "device_name":"Synthetic phone", "public_key":key.public_key_b64(),
+        "approval_enrollment":capsule});
+    let mut malformed = request.clone();
+    malformed["approval_enrollment"]["public_key"] = json!(encode_b64u(&[8; 65]));
+    relay.fails(
+        "POST",
+        "/v1/devices/link",
+        None,
+        Some(&malformed),
+        400,
+        codes::INVALID_REQUEST,
+    );
+    let pending = relay.ok("POST", "/v1/devices/link", "", Some(&request));
+    assert_eq!(
+        relay.ok("POST", "/v1/devices/link", "", Some(&request)),
+        pending
+    );
+    let mut changed = request.clone();
+    changed["approval_enrollment"]["proof"] = json!(encode_b64u(&[1; 3309]));
+    relay.fails(
+        "POST",
+        "/v1/devices/link",
+        None,
+        Some(&changed),
+        409,
+        codes::CONFLICT,
+    );
+    let listed = relay.ok("GET", "/v1/devices/links", &relay.owner_token, None);
+    assert_eq!(
+        listed[0]["approval_enrollment"],
+        request["approval_enrollment"]
+    );
+    let path = format!(
+        "/v1/devices/links/{}/confirm",
+        pending["id"].as_u64().unwrap()
+    );
+    let proof = json!({"safety":pending["safety"]});
+    relay.fails(
+        "POST",
+        &path,
+        Some(&relay.owner_token),
+        Some(&proof),
+        409,
+        codes::CONFLICT,
+    );
+    let wrong = json!({"safety":pending["safety"],"approval_enrollment_digest":"wrong"});
+    relay.fails(
+        "POST",
+        &path,
+        Some(&relay.owner_token),
+        Some(&wrong),
+        409,
+        codes::CONFLICT,
+    );
+    let correct =
+        json!({"safety":pending["safety"],"approval_enrollment_digest":capsule.digest().unwrap()});
+    let added = relay.ok("POST", &path, &relay.owner_token, Some(&correct));
+    assert_eq!(added["public_key"], key.public_key_b64());
+}

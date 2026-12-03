@@ -28,9 +28,9 @@ use crate::server::store::{Store, db, to_i, to_u};
 /// never taken for the other. Since 1006 it holds the accounts of Apassy Connect
 /// (`MIGRATE_ACCOUNTS`). The step of the accounts is this one constant: a parallel plan
 /// that lands a directory step first renumbers it to the next free version.
-pub const DIRECTORY_VERSION: i64 = 1006;
+pub const DIRECTORY_VERSION: i64 = 1007;
 /// The version before the accounts step.
-pub const BEFORE_ACCOUNTS_VERSION: i64 = DIRECTORY_VERSION - 1;
+pub const BEFORE_ACCOUNTS_VERSION: i64 = 1005;
 
 /// The schema of version 1005, without its version line: a new file runs it and then
 /// `MIGRATE_ACCOUNTS`, so a new file and a migrated one have the same schema text.
@@ -299,6 +299,13 @@ const SHARE_MARKS: [(&str, &str); 4] = [
     ),
 ];
 
+/// A device's immutable opt-in login minimum. It does not replace P-256 list keys.
+const LOGIN_PQ: &str = "
+CREATE TABLE IF NOT EXISTS account_login_pq (
+  device_id TEXT PRIMARY KEY REFERENCES account_device(id) ON DELETE CASCADE,
+  public_key BLOB NOT NULL CHECK (length(public_key) = 1952));
+";
+
 /// The SQL of a new directory: `SCHEMA_1005`, then `MIGRATE_ACCOUNTS`, `ACCOUNT_LIST`,
 /// and `SHARE_MARKS`, then the version.
 fn schema() -> String {
@@ -307,7 +314,8 @@ fn schema() -> String {
         .map(|(_, sql)| format!("{sql}\n"))
         .collect();
     format!(
-        "{SCHEMA_1005}{MIGRATE_ACCOUNTS}{ACCOUNT_LIST}{marks}PRAGMA user_version = {DIRECTORY_VERSION};"
+        "{SCHEMA_1005}{MIGRATE_ACCOUNTS}{ACCOUNT_LIST}{marks}{LOGIN_PQ}{list_authority}PRAGMA user_version = {DIRECTORY_VERSION};",
+        list_authority = super::list_authority::SCHEMA
     )
 }
 
@@ -442,6 +450,8 @@ fn migrate_accounts(conn: &Connection) -> RelayResult<()> {
         conn.execute_batch(ACCOUNT_LIST).map_err(db)?;
         add_share_marks(conn)?;
     }
+    conn.execute_batch(LOGIN_PQ).map_err(db)?;
+    conn.execute_batch(super::list_authority::SCHEMA).map_err(db)?;
     conn.pragma_update(None, "user_version", DIRECTORY_VERSION)
         .map_err(db)
 }
@@ -454,7 +464,9 @@ fn finish_accounts_step(conn: &Connection) -> RelayResult<()> {
     refuse_earlier_accounts_step(conn)?;
     add_store_op(conn)?;
     add_share_marks(conn)?;
-    add_rotation_device(conn)
+    add_rotation_device(conn)?;
+    conn.execute_batch(LOGIN_PQ).map_err(db)?;
+    conn.execute_batch(super::list_authority::SCHEMA).map_err(db)
 }
 
 /// The SQL that `sqlite_master` holds for the table or index `name`, or `None`.
@@ -550,6 +562,18 @@ fn open_directory_file(config: &RelayConfig) -> RelayResult<Store> {
 /// says so (`--delete-vault-stores`); otherwise a directory with vault stores is refused
 /// and nothing changes.
 fn refuse_vault_stores(store: &Store, delete_vault_stores: bool) -> RelayResult<()> {
+    let hardened: i64 = store.with(|conn| {
+        conn.query_row("SELECT count(*) FROM account_login_pq", [], |row| {
+            row.get(0)
+        })
+        .map_err(db)
+    })?;
+    if hardened != 0 {
+        return Err(RelayError::new(
+            codes::CONFLICT,
+            "This directory has devices requiring PQ login. Downgrading would remove that requirement.",
+        ));
+    }
     if delete_vault_stores {
         return Ok(());
     }
@@ -1126,6 +1150,11 @@ impl Directory {
         let store = open_directory_file(config)?;
         match store.user_version()? {
             DIRECTORY_VERSION => store.tx(|tx| finish_accounts_step(tx))?,
+            1006 => store.tx(|tx| {
+                finish_accounts_step(tx)?;
+                tx.pragma_update(None, "user_version", DIRECTORY_VERSION)
+                    .map_err(db)
+            })?,
             version @ (1001..=BEFORE_ACCOUNTS_VERSION) => store.tx(|tx| {
                 if version == 1001 {
                     tx.execute_batch("ALTER TABLE team ADD COLUMN limits TEXT;")
@@ -2256,7 +2285,7 @@ PRAGMA user_version = 1002;
         let config = config(dir.path());
         let directory = Directory::create(&config).unwrap();
         assert_eq!(directory.store.user_version().unwrap(), DIRECTORY_VERSION);
-        assert_eq!(DIRECTORY_VERSION, 1006);
+        assert_eq!(DIRECTORY_VERSION, 1007);
         directory
             .store
             .with(|conn| conn.pragma_update(None, "user_version", 1007).map_err(db))

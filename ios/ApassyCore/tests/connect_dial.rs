@@ -659,7 +659,6 @@ impl Node {
         let (ping, idle) = self.tunnel_times;
         let setup = ConnectSetup {
             auth: self.auth.clone(),
-            tls: None,
             acme: None,
             clock: Arc::new(SystemClock::default()),
             ping_interval: ping,

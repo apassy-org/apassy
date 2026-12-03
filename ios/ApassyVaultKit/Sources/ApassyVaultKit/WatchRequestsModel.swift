@@ -50,6 +50,7 @@ public final class WatchRequestsModel {
 
     @ObservationIgnored private let service: any WatchService
     @ObservationIgnored private let keys: any WatchAnswerKeys
+    @ObservationIgnored private let ownerKeys: any AccessOwnerApprovalKeys
     @ObservationIgnored private var attempt: (any WatchSigningAttempt)?
     @ObservationIgnored private var answerTask: Task<Void, Never>?
     @ObservationIgnored private var busyID: String?
@@ -61,10 +62,12 @@ public final class WatchRequestsModel {
 
     public init(
         service: any WatchService, keys: any WatchAnswerKeys, progress: [String: WatchAnswerProgress] = [:],
-        retryDelays: [Duration] = [.seconds(2), .seconds(4)]
+        retryDelays: [Duration] = [.seconds(2), .seconds(4)],
+        ownerKeys: any AccessOwnerApprovalKeys = EnclaveAccessOwnerApprovalKeys()
     ) {
         self.service = service
         self.keys = keys
+        self.ownerKeys = ownerKeys
         self.progress = progress
         self.retryDelays = retryDelays
     }
@@ -86,7 +89,7 @@ public final class WatchRequestsModel {
     public func allowBlock(for request: RelayAccessRequest) -> String? {
         if let allowOffReason { return allowOffReason }
         if !canSign { return "Allow once needs this watch unlocked on your wrist." }
-        if request.answer_key == nil { return "Update Apassy on your Mac to connect this watch." }
+        if request.owner_approval == nil && request.answer_key == nil { return "Update Apassy on your Mac to connect this watch." }
         if !signable.contains(request.id) { return "Allow once is off: connect this watch again." }
         return nil
     }
@@ -119,12 +122,13 @@ public final class WatchRequestsModel {
     private struct KeyState: Sendable {
         let canSign: Bool
         let publicKeys: [String: Data]
+        let ownerPublicKeys: [String: Data]
     }
 
     /// Read the key state again (the app became active: a passcode may have changed).
     public func refreshKeyState() async {
         let current = listGeneration
-        let state = await Self.readKeys(keys, teams: Set(rows.map { $0.card.team_id }))
+        let state = await Self.readKeys(keys, ownerKeys: ownerKeys, rows: rows)
         guard current == listGeneration else { return }
         apply(state)
     }
@@ -132,17 +136,28 @@ public final class WatchRequestsModel {
     private func apply(_ state: KeyState) {
         canSign = state.canSign
         publicKeys = state.publicKeys
-        signable = Set(rows.filter { WatchRequestRules.keyMatches($0, own: publicKeys[$0.card.team_id]) }.map(\.id))
+        signable = Set(rows.filter { request in
+            if let enrolled = request.owner_approval {
+                return enrolled.v == 2 && enrolled.role == "watch"
+                    && Base64URL.decode(enrolled.public_key) == state.ownerPublicKeys[enrolled.key_id]
+                    && state.ownerPublicKeys[enrolled.key_id] != nil
+            }
+            return WatchRequestRules.keyMatches(request, own: publicKeys[request.card.team_id])
+        }.map(\.id))
     }
 
     /// The keychain and `LAContext` calls run off the main actor.
-    private nonisolated static func readKeys(_ keys: any WatchAnswerKeys, teams: Set<String>) async -> KeyState {
+    private nonisolated static func readKeys(_ keys: any WatchAnswerKeys, ownerKeys: any AccessOwnerApprovalKeys, rows: [RelayAccessRequest]) async -> KeyState {
         await Task.detached(priority: .userInitiated) {
             var publicKeys: [String: Data] = [:]
-            for team in teams {
+            for team in Set(rows.map { $0.card.team_id }) {
                 if let key = keys.publicKey(team: team) { publicKeys[team] = key }
             }
-            return KeyState(canSign: keys.canSign, publicKeys: publicKeys)
+            var ownerPublicKeys: [String: Data] = [:]
+            for id in Set(rows.compactMap { $0.owner_approval?.key_id }) {
+                if let key = try? ownerKeys.publicKey(keyID: id) { ownerPublicKeys[id] = key }
+            }
+            return KeyState(canSign: keys.canSign, publicKeys: publicKeys, ownerPublicKeys: ownerPublicKeys)
         }.value
     }
 
@@ -162,7 +177,7 @@ public final class WatchRequestsModel {
                 return nil
             }
             let updated = snapshot.requests.sorted { $0.card.created_at > $1.card.created_at }
-            let keyState = await Self.readKeys(keys, teams: Set(updated.map { $0.card.team_id }))
+            let keyState = await Self.readKeys(keys, ownerKeys: ownerKeys, rows: updated)
             guard current == listGeneration else { return nil }
             if let busyID, !updated.contains(where: { $0.id == busyID && $0.state == "open" && $0.receipt == nil }) {
                 cancelSigning()
@@ -295,6 +310,7 @@ public final class WatchRequestsModel {
                 progress[id] = .failed("This access request changed. Nothing was sent.")
                 return
             }
+            try prepared.validateApproval(for: current, choice: choice)
             let started = ContinuousClock.now
             let wall = Date.now
             let remainder = min(
@@ -303,7 +319,13 @@ public final class WatchRequestsModel {
             guard remainder > 0 else { throw VaultError(.expired, WatchRequestText.expired) }
             var signature: Data?
             if choice == .allow_once {
-                let attempt = keys.attempt(team: current.card.team_id)
+                let attempt: any WatchSigningAttempt
+                if let enrolled = current.owner_approval {
+                    attempt = OwnerWatchSigningAttempt(inner: try ownerKeys.attempt(keyID: enrolled.key_id),
+                        request: current, prepared: prepared)
+                } else {
+                    attempt = keys.attempt(team: current.card.team_id)
+                }
                 self.attempt = attempt
                 // End the check at the deadline of the prepared bytes, even if the system is
                 // still checking; a later signature could never be sent.

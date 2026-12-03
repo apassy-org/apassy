@@ -52,6 +52,8 @@ public struct PreviewQuestions: Sendable {
     var reportVaultScope = false
     var questions: [RemoteQuestion] = []
     var answerKey: Data?
+    var ownerApproval: AccessOwnerApproval?
+    var stripPreparedOwnerApproval = false
     var sent: [Sent] = []
     var pushToken: Data?
     var attach: AttachInfo?
@@ -128,6 +130,12 @@ extension PreviewVaultService {
     /// Default false retains the older-core fixture behavior used by existing tests.
     public func setQuestionsReportVaultScope(_ enabled: Bool) {
         questionsState.reportVaultScope = enabled
+    }
+
+    /// Synthetic registry projection and an explicit stripping fixture; no real enrollment.
+    public func setQuestionsOwnerApproval(_ enrollment: AccessOwnerApproval?, stripPrepared: Bool = false) {
+        questionsState.ownerApproval = enrollment
+        questionsState.stripPreparedOwnerApproval = stripPrepared
     }
 
     /// Turn the questions team on or off, with these questions.
@@ -309,7 +317,7 @@ extension PreviewVaultService {
             registered: questionsState.enabled && questionsState.registered,
             removed: questionsState.enabled && questionsState.removed,
             relayEnded: questionsState.enabled && questionsState.relayEnded,
-            node: questionsState.enabled ? questionsState.node : nil)
+            node: questionsState.enabled ? questionsState.node : nil, ownerApproval: questionsState.ownerApproval)
     }
 
     private func requireQuestions() throws {
@@ -445,7 +453,8 @@ extension PreviewVaultService {
             "apassy-question-answer-v1", status.deviceUUID ?? "", status.teamID ?? "", qid, line,
             question.card?.digest ?? question.connect?.digest ?? "", String(time),
         ].joined(separator: "\n")
-        return PreparedAnswer(time: time, answerString: text, needsFaceID: answer.needsFaceID)
+        return PreparedAnswer(time: time, answerString: text, needsFaceID: answer.needsFaceID,
+            ownerApproval: answer.needsFaceID && !questionsState.stripPreparedOwnerApproval ? status.ownerApproval : nil)
     }
 
     public func questionAnswer(qid: String, answer: RemoteAnswer, time: Int64, signature: Data?) async throws

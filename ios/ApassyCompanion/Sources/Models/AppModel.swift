@@ -16,11 +16,16 @@ final class AppModel {
 
     private(set) var phase: Phase = .starting
     private let store: any PairingStore
+    private let makeTransport: @Sendable (CompanionEndpoint) -> any CompanionTransport
     /// The flow that takes the Mac's code instead of a Wi-Fi pairing (`RootModel.connectInstead`).
     @ObservationIgnored var connectInstead: @MainActor (String?) -> Void = { _ in }
 
-    init(store: any PairingStore = KeychainPairingStore()) {
+    init(store: any PairingStore = KeychainPairingStore(),
+         makeTransport: @escaping @Sendable (CompanionEndpoint) -> any CompanionTransport = {
+             PinnedURLSessionTransport(pin: $0.pin)
+         }) {
         self.store = store
+        self.makeTransport = makeTransport
     }
 
     /// Read the pairing and its keys, and show the tabs or the pairing flow.
@@ -49,8 +54,9 @@ final class AppModel {
         phase = .pairing(
             PairingModel(
                 store: store, notice: notice, deviceName: DeviceName.current(),
-                makeClient: { link, keys in
-                    CompanionClient(link: link, deviceID: DeviceID.random(), keys: PromptTrackingKeys(inner: keys))
+                makeClient: { [makeTransport] link, keys in
+                    CompanionClient(link: link, deviceID: DeviceID.random(), keys: PromptTrackingKeys(inner: keys),
+                                    transport: makeTransport(link.endpoint))
                 },
                 onConnectInstead: { [weak self] code in self?.connectInstead(code) },
                 onPaired: { [weak self] record, keys in
@@ -62,7 +68,8 @@ final class AppModel {
     private func makeSession(record: PairingRecord, keys: any CompanionKeys) -> SessionModel {
         SessionModel(
             record: record,
-            mac: CompanionClient(record: record, keys: PromptTrackingKeys(inner: keys)),
+            mac: CompanionClient(record: record, keys: PromptTrackingKeys(inner: keys),
+                                 transport: makeTransport(record.endpoint)),
             keysInSecureEnclave: keys.isSecureEnclave,
             store: store,
             onEnded: { [weak self] notice in self?.showPairing(notice: notice) })

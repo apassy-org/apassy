@@ -10,6 +10,7 @@
 //! binary and the tests use `Relay::init` and `Relay::start`.
 
 pub mod account;
+pub(crate) mod list_authority;
 pub mod admin;
 pub mod approvals;
 pub mod audit;
@@ -44,6 +45,7 @@ pub mod sessions;
 pub mod store;
 pub mod stripe;
 pub mod sync;
+pub mod tls_carrier;
 pub mod tunnel;
 pub mod tunnel_routes;
 

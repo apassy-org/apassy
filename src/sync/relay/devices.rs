@@ -146,6 +146,7 @@ pub struct PendingLink {
     /// for a link of a code that this Mac does not hold (a link that the relay made
     /// before that code): it can only be refused.
     pub safety: Option<String>,
+    pub approval_enrollment: Option<crate::questions::device_link::ApprovalLinkEnrollment>,
 }
 
 #[derive(Deserialize)]
@@ -157,6 +158,8 @@ struct LinkView {
     created_at: u64,
     #[serde(default)]
     expires_at: u64,
+    #[serde(default)]
+    pub approval_enrollment: Option<crate::questions::device_link::ApprovalLinkEnrollment>,
 }
 
 /// `request` of a device call, bound to `session`: a lock ends it at once.
@@ -261,6 +264,7 @@ impl RelaySync {
             links.push(PendingLink {
                 id: view.id,
                 device_name: view.device_name,
+                approval_enrollment: view.approval_enrollment,
                 public_key,
                 created_at: view.created_at,
                 expires_at: view.expires_at,
@@ -294,7 +298,7 @@ impl RelaySync {
                         "POST",
                         &path,
                         Some(bearer),
-                        &serde_json::json!({"safety": safety}),
+                        &serde_json::json!({"safety": safety, "approval_enrollment_digest": link.approval_enrollment.as_ref().and_then(|e|e.digest())}),
                     ),
                 ),
             )

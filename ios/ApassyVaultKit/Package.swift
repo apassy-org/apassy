@@ -29,7 +29,7 @@ let package = Package(
         .binaryTarget(name: "ApassyCoreFFI", path: "../ApassyCore/build/ApassyCore.xcframework"),
         .target(
             name: "ApassyVaultCore",
-            dependencies: ["ApassyVaultKit", "ApassyCoreFFI"],
+            dependencies: ["ApassyVaultKit", "ApassyCoreFFI", .product(name: "ApassyCompanionKit", package: "ApassyCompanionKit")],
             swiftSettings: strict,
             linkerSettings: [
                 .linkedFramework("Security"),

@@ -61,6 +61,30 @@ pub fn fixture() -> Fixture {
     Fixture { dir, shared, gate }
 }
 
+/// Emulate a valid pre-upgrade encrypted vault, including its enrolled pin. This is
+/// intentionally a raw fixture write, not a production certificate replacement API.
+pub fn install_legacy_certificate(fx: &Fixture) -> apassy::vault::CompanionCertificate {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let params = rcgen::CertificateParams::new(vec!["apassy-companion.local".to_owned()]).unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let certificate = apassy::vault::CompanionCertificate {
+        der: cert.der().to_vec(),
+        key: zeroize::Zeroizing::new(key.serialize_der()),
+    };
+    fx.with(|vault| vault.lock().unwrap());
+    let conn = rusqlite::Connection::open(fx.dir.path().join("companion.db")).unwrap();
+    crate::common::key_raw(&conn, PASS).unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO companion_certificate (id, cert_der, key_pkcs8, created_at)
+         VALUES (1, ?1, ?2, 1700000000)",
+        rusqlite::params![certificate.der, certificate.key.as_slice()],
+    )
+    .unwrap();
+    conn.close().map_err(|(_, e)| e).unwrap();
+    fx.with(|vault| vault.unlock(PASS).unwrap());
+    certificate
+}
+
 impl Fixture {
     /// Run `f` with the vault locked by the mutex.
     pub fn with<T>(&self, f: impl FnOnce(&mut Vault) -> T) -> T {

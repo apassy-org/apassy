@@ -663,6 +663,7 @@ impl Entry<'_> {
                 "The statement is not the signature of this device over the next entry of the device list. Nothing changed.",
             ));
         }
+        super::list_authority::consume(tx, origin, caller, self.version, &message)?;
         Ok(message)
     }
 
@@ -761,6 +762,7 @@ fn append(
     request: &AccountListAppend,
     now: u64,
 ) -> RelayResult<Value> {
+    if let Some(result) = hub.directory.store.with(|conn| super::list_authority::receipt(conn, caller, request.version, "append", request))? { return Ok(result); }
     let op = request.op;
     if !op.of_section_16() {
         return Err(RelayError::invalid(
@@ -911,6 +913,8 @@ fn append(
                     "by": caller.device, "list_version": request.version,
                     "removed_from_store": removals.len()}),
         )?;
+        super::list_authority::remember(tx, caller, request.version, "append", request,
+            &AccountListAppended { version: request.version, op })?;
         Ok((removals, request.version))
     })?;
     hub.apply_removals(&removals, now);

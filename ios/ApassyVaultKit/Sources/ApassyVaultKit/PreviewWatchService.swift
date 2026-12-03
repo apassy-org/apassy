@@ -134,7 +134,8 @@ public actor PreviewWatchService: WatchService {
         return PreparedAccessAnswer(
             bytes: Base64URL.encode(Data("synthetic:\(request.id):\(choice.rawValue):\(now)".utf8)),
             time: now, digest: request.digest, needs_face_id: choice == .allow_once,
-            retry_before: min(now + 50, request.card.expires_at))
+            retry_before: min(now + 50, request.card.expires_at),
+      owner_approval: choice == .allow_once ? request.owner_approval : nil)
     }
 
     public func accessRequestAnswer(

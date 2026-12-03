@@ -168,9 +168,9 @@ fn connect_works_end_to_end_with_the_app_client() {
     let team = store.team_id.clone();
     let token = store_token(&c, &owner, &team);
     let signer = owner.signer().unwrap();
-    let sign = |message: &[u8]| signer.sign(message).unwrap();
+    let sign = |message: &[u8]| signer.sign_sync_head_pq(message).unwrap();
     let mut pusher = Pusher::new(&team, VAULT);
-    let pushed = pusher.try_push_with(&base, &token, 1, &sign, b"ciphertext version one");
+    let pushed = pusher.try_push_pq_with(&base, &token, 1, &sign, b"ciphertext version one");
     assert_eq!(pushed.status, 200, "{}", pushed.body);
     pusher.pushed(1, b"ciphertext version one");
     let pulled = send(
@@ -361,7 +361,7 @@ fn connect_works_end_to_end_with_the_app_client() {
         ("read_only", false)
     );
     assert!(view.plan.read_only_until.is_some() && view.plan.delete_at.is_some());
-    let refused = pusher.try_push_with(&base, &token, 1, &sign, b"ciphertext version two");
+    let refused = pusher.try_push_pq_with(&base, &token, 1, &sign, b"ciphertext version two");
     assert_eq!(
         (refused.status, refused.body["error"]["code"].as_str()),
         (403, Some("plan_required"))

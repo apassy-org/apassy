@@ -30,8 +30,9 @@ use crate::secret::SecretString;
 /// adds the feeds of the Macs and their actions (docs/SPEC.md section 27). Version 7
 /// adds the item list of an agent, `agent.items` (docs/SPEC.md section 30.4). Version 8
 /// adds the push handles of a node (`push_handle`, docs/SPEC.md section 32.5,
-/// push-gateway-v1 section 10).
-pub const SCHEMA_VERSION: i64 = 8;
+/// push-gateway-v1 section 10). Version 9 adds bounded approval enrollment capsules
+/// to pending device links.
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// `max_page_count` without a cap: SQLite clamps it to its own largest value.
 const NO_PAGE_CAP: u64 = 4_294_967_294;
@@ -115,6 +116,13 @@ CREATE TABLE device_link (
 CREATE INDEX device_link_key ON device_link(public_key);
 ALTER TABLE agent ADD COLUMN device_id INTEGER REFERENCES device(id);
 ";
+
+const APPROVAL_ENROLLMENT_SCHEMA: &str =
+    "ALTER TABLE device_link ADD COLUMN approval_enrollment TEXT;";
+
+const HOST_RELEASE_IDENTITY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS host_release_identity (
+  member_id INTEGER PRIMARY KEY REFERENCES member(id),
+  public_key BLOB NOT NULL CHECK(length(public_key)=1952), enrolled_at INTEGER NOT NULL);";
 
 const SYNC_SCHEMA: &str = "
 CREATE TABLE sync_head (
@@ -610,6 +618,18 @@ impl Store {
                 ))
             })?;
         }
+        if store.user_version()? == 8 {
+            let mut conn = store.lock();
+            write_pre(path, ".pre-v9")?;
+            let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate).map_err(db)?;
+            let has_enrollment: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('device_link') WHERE name = 'approval_enrollment')", [], |row| row.get(0)).map_err(db)?;
+            if !has_enrollment {
+                tx.execute_batch(APPROVAL_ENROLLMENT_SCHEMA).map_err(db)?;
+            }
+            tx.execute_batch(HOST_RELEASE_IDENTITY_SCHEMA).map_err(db)?;
+            tx.pragma_update(None, "user_version", 9).map_err(db)?;
+            tx.commit().map_err(db)?;
+        }
         Ok(store)
     }
 
@@ -728,7 +748,7 @@ impl Store {
     /// never reads it, so only the version changes: the handles stay for the next start of
     /// schema 8 (`migrate_v8`), and the devices of a node get no push until then.
     pub fn downgrade_to_v7(&self) -> RelayResult<()> {
-        if self.user_version()? != 8 {
+        if !matches!(self.user_version()?, 8 | 9) {
             return Err(RelayError::internal(
                 "Only a team file of schema version 8 goes back to version 7.",
             ));
@@ -744,7 +764,7 @@ impl Store {
     /// every list is cleared. The column stays, empty: the image of schema 6 never reads
     /// it, and `migrate_v7` keeps it. Returns the agents revoked.
     pub fn downgrade_to_v6(&self, now: u64) -> RelayResult<u64> {
-        if !matches!(self.user_version()?, 7 | 8) {
+        if !matches!(self.user_version()?, 7 | 8 | 9) {
             return Err(RelayError::internal(
                 "Only a team file of schema version 7 or 8 goes back to version 6.",
             ));
@@ -1122,7 +1142,7 @@ fn finish_open(conn: Connection) -> RelayResult<Connection> {
 /// The schema of a new team file.
 fn team_schema() -> String {
     format!(
-        "{SCHEMA}{DEVICE_SCHEMA}{SYNC_SCHEMA}{QUESTION_SCHEMA}{FEED_SCHEMA}{AGENT_ITEMS_SCHEMA}{PUSH_HANDLE_SCHEMA}PRAGMA user_version = 8;"
+        "{SCHEMA}{DEVICE_SCHEMA}{SYNC_SCHEMA}{QUESTION_SCHEMA}{FEED_SCHEMA}{AGENT_ITEMS_SCHEMA}{PUSH_HANDLE_SCHEMA}{APPROVAL_ENROLLMENT_SCHEMA}{HOST_RELEASE_IDENTITY_SCHEMA}PRAGMA user_version = 9;"
     )
 }
 
@@ -1465,7 +1485,7 @@ mod tests {
         let before = crate::now_unix();
         let store = Store::open_team(&path, &key).unwrap();
         let after = crate::now_unix();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         assert_eq!(fs::read(&backup).unwrap(), original);
         assert_eq!(
             fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
@@ -1559,7 +1579,7 @@ mod tests {
                 .unwrap()
                 .user_version()
                 .unwrap(),
-            8
+            9
         );
     }
 
@@ -1574,7 +1594,7 @@ mod tests {
         fs::write(dir.path().join("team.db.pre-v3.tmp"), b"a half temp copy").unwrap();
         let original = fs::read(&path).unwrap();
         let store = Store::open_team(&path, &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         assert_eq!(
             fs::read(dir.path().join("team.db.pre-v3")).unwrap(),
             original
@@ -1587,7 +1607,7 @@ mod tests {
                 .unwrap()
                 .user_version()
                 .unwrap(),
-            8
+            9
         );
         assert_eq!(
             fs::read(dir.path().join("team.db.pre-v3")).unwrap(),
@@ -1654,7 +1674,7 @@ mod tests {
         let original = fs::read(&path).unwrap();
         let store = Store::open_team(&path, &key).unwrap();
         // Version 3 goes through 4, 5, 6, and 7 to 8 in one start.
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         let backup = dir.path().join("team.db.pre-v4");
         assert_eq!(fs::read(&backup).unwrap(), original);
         assert_eq!(
@@ -1689,7 +1709,7 @@ mod tests {
                 .unwrap()
                 .user_version()
                 .unwrap(),
-            8
+            9
         );
         assert_eq!(fs::read(&backup).unwrap(), original);
     }
@@ -1727,7 +1747,7 @@ mod tests {
         v4_vault(&path, &key);
         let original = fs::read(&path).unwrap();
         let store = Store::open_team(&path, &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         let backup = dir.path().join("team.db.pre-v5");
         assert_eq!(fs::read(&backup).unwrap(), original);
         assert_eq!(
@@ -1792,7 +1812,7 @@ mod tests {
                 .unwrap()
                 .user_version()
                 .unwrap(),
-            8
+            9
         );
         assert_eq!(fs::read(&backup).unwrap(), original);
     }
@@ -1862,7 +1882,7 @@ mod tests {
         v5_vault(&path, &key);
         let original = fs::read(&path).unwrap();
         let store = Store::open_team(&path, &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         let backup = dir.path().join("team.db.pre-v6");
         assert_eq!(fs::read(&backup).unwrap(), original);
         assert_eq!(
@@ -1929,7 +1949,7 @@ mod tests {
                 .unwrap()
                 .user_version()
                 .unwrap(),
-            8
+            9
         );
         assert_eq!(fs::read(&backup).unwrap(), original);
     }
@@ -2008,7 +2028,7 @@ mod tests {
         v6_vault(&path, &key);
         let original = fs::read(&path).unwrap();
         let store = Store::open_team(&path, &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         let backup = dir.path().join("team.db.pre-v7");
         assert_eq!(fs::read(&backup).unwrap(), original);
         assert_eq!(
@@ -2079,7 +2099,7 @@ mod tests {
         drop(store);
         // The image of schema 8 moves it up again and keeps the empty column.
         let store = Store::open_team(&path, &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         store
             .with(|conn| {
                 assert_eq!(agent_items(conn, AgentId(2))?, None);
@@ -2127,7 +2147,7 @@ mod tests {
         drop(Store::create_team(&path, &key).unwrap());
         Store::open_at(&path, &key)
             .unwrap()
-            .with(|conn| conn.pragma_update(None, "user_version", 9).map_err(db))
+            .with(|conn| conn.pragma_update(None, "user_version", 10).map_err(db))
             .unwrap();
         let error = Store::open_team(&path, &key).err().unwrap();
         assert!(error.message.contains("unknown schema version"), "{error}");
@@ -2155,11 +2175,11 @@ mod tests {
     }
 
     #[test]
-    fn fresh_team_uses_v8_and_has_a_member_token_deadline() {
+    fn fresh_team_uses_v9_and_has_a_member_token_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let key = SecretString::new("new schema test passphrase".into());
         let store = Store::create_team(&dir.path().join("team.db"), &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         store
             .with(|conn| {
                 conn.execute(
@@ -2268,7 +2288,7 @@ mod tests {
         v7_vault(&path, &key);
         let original = fs::read(&path).unwrap();
         let store = Store::open_team(&path, &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         let backup = dir.path().join("team.db.pre-v8");
         assert_eq!(fs::read(&backup).unwrap(), original);
         assert_eq!(
@@ -2315,7 +2335,7 @@ mod tests {
         drop(store);
         // Up again: the table stays, without the handle of the revoked device.
         let store = Store::open_team(&path, &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         let devices: Vec<i64> = store
             .with(|conn| {
                 let mut statement = conn

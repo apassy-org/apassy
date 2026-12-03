@@ -43,8 +43,70 @@ private final class AccessSigner: AnswerSigner {
   }
 }
 
+/// Dispatch fixture only; cryptographic verification is covered by the Rust receiver tests.
+private final class PQAccessKeys: AccessOwnerApprovalKeys, AccessOwnerApprovalAttempt {
+  struct State { var calls = 0; var available = true; var fail = false; var cancelled = false }
+  let state = Mutex(State())
+  let key = Data(repeating: 7, count: 1952)
+  func publicKey(keyID: String) throws -> Data {
+    guard state.withLock({ $0.available }) else { throw CompanionKeyError.invalidKey }
+    return key
+  }
+  func attempt(keyID: String) throws -> any AccessOwnerApprovalAttempt { self }
+  func cancel() { state.withLock { $0.cancelled = true } }
+  func sign(request: RelayAccessRequest, prepared: PreparedAccessAnswer, reason: String) async throws -> Data {
+    try prepared.validateApproval(for: request, choice: .allow_once)
+    state.withLock { $0.calls += 1 }
+    if state.withLock({ $0.fail }) { throw CompanionKeyError.biometryChanged }
+    return Data("APQ2".utf8) + Data(repeating: 1, count: 3309)
+  }
+}
+
 @MainActor
 struct AccessRequestsModelTests {
+  private func pqFixture() async -> (PreviewVaultService, AccessSigner, PQAccessKeys, AccessRequestsModel, RelayAccessRequest) {
+    let service = PreviewVaultService()
+    let classical = AccessSigner()
+    let pq = PQAccessKeys()
+    let old = PreviewVaultService.sampleAccessRequest()
+    let enrollment = AccessOwnerApproval(account: "questions-vault:\(old.card.vault_id)",
+      team: old.card.team_id, vault: old.card.vault_id, device: "fixture-phone",
+      relay_device_id: 3, epoch: 1, key_id: UUID().uuidString,
+      public_key: Base64URL.encode(pq.key), role: "phone")
+    let row = RelayAccessRequest(vault_id: old.vault_id, card: old.card, digest: old.digest,
+      state: old.state, receipt: nil, answer_key: old.answer_key, owner_approval: enrollment)
+    await service.setAccessRequests([row])
+    let model = AccessRequestsModel(service: service, signers: SharedAnswerSigners(signer: classical), ownerKeys: pq)
+    await model.refresh()
+    return (service, classical, pq, model, row)
+  }
+
+  @Test func enrolledAllowUsesOnlyThePostQuantumSigner() async {
+    let (service, classical, pq, model, row) = await pqFixture()
+    await model.answer(row, choice: .allow_once)
+    #expect(pq.state.withLock { $0.calls } == 1)
+    #expect(pq.state.withLock { $0.cancelled })
+    #expect(classical.count == 0)
+    #expect(await service.accessPosts().first?.signature?.count == 3313)
+  }
+
+  @Test func enrolledMissingOrFailedHardwareNeverFallsBackToClassical() async {
+    for missing in [true, false] {
+      let (service, classical, pq, model, row) = await pqFixture()
+      pq.state.withLock { $0.available = !missing; $0.fail = !missing }
+      await model.answer(row, choice: .allow_once)
+      #expect(classical.count == 0)
+      #expect(await service.accessPosts().isEmpty)
+    }
+  }
+
+  @Test func strippingPreparedEnrollmentIsRejected() async throws {
+    let (service, _, _, _, row) = await pqFixture()
+    let prepared = try await service.accessRequestPrepare(row, choice: .allow_once)
+    let stripped = PreparedAccessAnswer(bytes: prepared.bytes, time: prepared.time, digest: prepared.digest,
+      needs_face_id: true, retry_before: prepared.retry_before)
+    #expect(throws: VaultError.self) { try stripped.validateApproval(for: row, choice: .allow_once) }
+  }
   private func fixture() async -> (
     PreviewVaultService, AccessSigner, AccessRequestsModel, RelayAccessRequest
   ) {

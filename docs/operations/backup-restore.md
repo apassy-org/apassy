@@ -42,7 +42,8 @@ Keep backups on a disk that only you can read. The Seatbelt profile for agents (
 1. Open Settings > Vault > Backup, and click "Restore from a backup". In "Backup file", type the path of the backup file.
 2. In "New vault file", type the path of a new file, or leave it empty for the default folder. Apassy does not overwrite a file.
 3. In "Passphrase", type the passphrase that the vault had at the time of the backup.
-4. Click "Restore".
+4. Review the notice: phone and Apple Watch approvals will be suspended in the restored vault. Each device needs a fresh owner-confirmed pairing before it can approve remotely. Your saved items and normal offline unlock remain available.
+5. Click "Restore".
 
 Apassy then does these steps:
 
@@ -55,6 +56,8 @@ Apassy then does these steps:
 7. It opens the restored file in the locked state. The restored file is a new vault in the vault list, with the name that you typed, or the name of its file ([several vaults](multiple-vaults.md)). An empty file path puts it in `~/Library/Application Support/Apassy/vaults/`. A vault that was open and unlocked closes after the restore, and its waiting runs end, as at a switch.
 
 ## 4. After a restore
+
+Phone and Apple Watch remote approval authority stays suspended, including when restoring a backup made before ML-DSA approval enrollment. Syncing current or delayed device rows does not lift this suspension. Pair each current device again with owner confirmation; only that newly enrolled device becomes authorized. Existing enrollment and revocation records remain in the file, and unrelated membership credentials and item data are preserved.
 
 The restored vault does not trust the agent authority in the backup. An old or changed backup can have wrong settings. For example, a connector can send the token to another host, or a production item can have a staging declaration.
 

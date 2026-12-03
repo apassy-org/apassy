@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use super::account::AccountState;
 use super::client::{ConnectClient, GroupMember, StoreDevice};
 use super::device_key::{LIST_NONE, peer_join_message, share_list_message};
+use super::list_authority;
 use super::trust::{self, ListEntry, Pin, Verified, point, valid_list_hash};
 use super::words::{
     ShareCode, key_fingerprint, share_fingerprint, share_safety_words, valid_account_id,
@@ -517,6 +518,15 @@ pub struct PeerPin {
     /// Connect served a list of another root: its keys sign nothing new here until the
     /// people compare new words.
     pub suspended: bool,
+    /// Root authorized by the owner comparison or a PQ-signed peer entry.
+    #[serde(default)]
+    pub pq_root: Option<list_authority::PeerRoot>,
+    /// Public-only PQ list pin and device bindings, persisted with the classical pin.
+    #[serde(default)]
+    pub pq_authority: Option<list_authority::State>,
+    /// Previously authenticated bindings retained only for anchored history.
+    #[serde(default)]
+    pub pq_left: Vec<list_authority::DeviceBinding>,
 }
 
 impl PeerPin {
@@ -531,6 +541,9 @@ impl PeerPin {
             known: Vec::new(),
             left: Vec::new(),
             suspended: false,
+            pq_root: None,
+            pq_authority: None,
+            pq_left: Vec::new(),
         }
     }
 
@@ -553,6 +566,28 @@ impl PeerPin {
             && (self.name.is_empty() || trust::valid_name(&self.name))
             && ((self.list_version == 0 && self.list_head.is_empty())
                 || (self.list_version > 0 && valid_list_hash(&self.list_head)))
+            && self.pq_root.as_ref().is_none_or(|root| {
+                root.account_id == self.account_id
+                    && root.identity == self.root
+                    && root.epoch > 0
+                    && decode_b64u(&root.public_key).is_some_and(|key| {
+                        key.len() == super::device_key::LOGIN_PQ_PUBLIC_BYTES
+                            && encode_b64u(&key) == root.public_key
+                    })
+            })
+            && self.pq_authority.as_ref().is_none_or(|authority| {
+                self.pq_root.as_ref().is_some_and(|root| {
+                    authority.pin.root_public_key == root.public_key
+                        && authority.pin.epoch == root.epoch
+                        && authority.pin.version == self.list_version
+                })
+            })
+            && self.pq_left.len() <= MAX_PEER_LEFT
+            && self.pq_left.iter().all(|binding| {
+                point(&binding.identity).is_some()
+                    && decode_b64u(&binding.public_key)
+                        .is_some_and(|key| key.len() == super::device_key::LOGIN_PQ_PUBLIC_BYTES)
+            })
             && self.known.len() <= MAX_PEER_KNOWN
             && self.left.len() <= MAX_PEER_LEFT
             && self
@@ -610,10 +645,23 @@ impl PeerPin {
         self.left != before
     }
 
+    fn retire_pq_authority(&mut self) {
+        if let Some(authority) = self.pq_authority.take() {
+            for binding in authority.live.into_iter().chain(authority.removed) {
+                if !self.pq_left.contains(&binding) {
+                    self.pq_left.push(binding);
+                }
+            }
+            bound_oldest(&mut self.pq_left, MAX_PEER_LEFT);
+        }
+    }
+
     /// The list that named this account names another root now (after a reset and new
     /// words): the old devices and the keys that left stay as keys that left, the new root
     /// starts with no list.
     fn repin(&mut self, root: &[u8]) {
+        self.retire_pq_authority();
+        let pq_left = std::mem::take(&mut self.pq_left);
         let mut left: Vec<String> = std::mem::take(&mut self.left);
         for key in std::mem::take(&mut self.known) {
             if !left.contains(&key) {
@@ -623,13 +671,14 @@ impl PeerPin {
         bound_oldest(&mut left, MAX_PEER_LEFT);
         *self = Self {
             left,
+            pq_left,
             ..Self::new(&self.account_id, root, self.via.as_deref())
         };
     }
 }
 
 /// Drop the oldest entries of `list` beyond `max`.
-fn bound_oldest(list: &mut Vec<String>, max: usize) {
+fn bound_oldest<T>(list: &mut Vec<T>, max: usize) {
     if list.len() > max {
         let extra = list.len() - max;
         list.drain(..extra);
@@ -805,6 +854,19 @@ pub(super) fn learn_own(state: &mut AccountState, own: &ListShares) -> bool {
             None => state.peers.push(PeerPin::new(account, root, None)),
         }
     }
+    if let Some(authority) = &state.pq_authority {
+        let roots = authority.peers.clone();
+        for pin in state.peers.iter_mut().filter(|pin| pin.via.is_none()) {
+            let root = roots
+                .iter()
+                .find(|root| root.account_id == pin.account_id && root.identity == pin.root)
+                .cloned();
+            if pin.pq_root != root {
+                pin.repin(&pin.root_key());
+                pin.pq_root = root;
+            }
+        }
+    }
     // The own stores: every store that the list ever shared, and those of the file.
     let mut own_teams: Vec<String> = own
         .ops
@@ -889,9 +951,26 @@ type VerifiedLists = HashMap<(String, Vec<u8>), Option<Verified>>;
 /// The lists verified within one refresh, by account and root: each list of a refresh is
 /// checked once, also when several pins take it.
 #[derive(Default)]
-pub(super) struct ListCache(RefCell<VerifiedLists>);
+pub(super) struct ListCache {
+    classical: RefCell<VerifiedLists>,
+    authorities: RefCell<HashMap<String, list_authority::Authority>>,
+    require_pq: bool,
+}
 
 impl ListCache {
+    fn new(require_pq: bool) -> Self {
+        Self {
+            require_pq,
+            ..Self::default()
+        }
+    }
+
+    fn insert_authority(&self, account: &str, authority: list_authority::Authority) {
+        self.authorities
+            .borrow_mut()
+            .insert(account.to_owned(), authority);
+    }
+
     fn verify(
         &self,
         origin: &str,
@@ -899,7 +978,7 @@ impl ListCache {
         root: &[u8],
         entries: &[ListEntry],
     ) -> Option<Verified> {
-        self.0
+        self.classical
             .borrow_mut()
             .entry((account.to_owned(), root.to_vec()))
             .or_insert_with(|| trust::verify_list(origin, account, root, entries))
@@ -928,6 +1007,34 @@ fn take_peer_list(
         pin.suspended = true;
         return (None, changed);
     }
+    if cache.require_pq || pin.pq_root.is_some() {
+        let Some(expected) = &pin.pq_root else {
+            return (None, false);
+        };
+        let authorities = cache.authorities.borrow();
+        let Some(authority) = authorities.get(&pin.account_id) else {
+            return (None, false);
+        };
+        let Some(verified) = verify_peer_authority(
+            origin,
+            &pin.account_id,
+            &root,
+            entries,
+            authority,
+            expected,
+            pin.pq_authority.as_ref(),
+        ) else {
+            return (None, false);
+        };
+        if !pin.pin().is_none_or(|held| held.accepts(&verified.list)) {
+            return (None, false);
+        }
+        let next = list_authority::State::from_verified(&verified, authority.checkpoint.clone());
+        let changed = pin.pq_authority.as_ref() != Some(&next);
+        pin.pq_authority = Some(next);
+        let changed = pin.learn(&verified.list) || changed;
+        return (Some(verified.list), changed);
+    }
     let Some(list) = cache
         .verify(origin, &pin.account_id, &root, entries)
         .filter(|list| pin.pin().is_none_or(|held| held.accepts(list)))
@@ -936,6 +1043,123 @@ fn take_peer_list(
     };
     let changed = pin.learn(&list);
     (Some(list), changed)
+}
+
+/// Verify a peer from a previously owner-authorized PQ root. A first read may
+/// establish a checkpoint only under that root; later reads must continue its pin.
+fn verify_peer_authority(
+    origin: &str,
+    account: &str,
+    root: &[u8],
+    entries: &[ListEntry],
+    authority: &list_authority::Authority,
+    expected: &list_authority::PeerRoot,
+    held: Option<&list_authority::State>,
+) -> Option<list_authority::Verified> {
+    if expected.account_id != account
+        || expected.identity != encode_b64u(root)
+        || expected.epoch != authority.checkpoint.epoch
+    {
+        return None;
+    }
+    let pin = if let Some(held) = held {
+        if held.pin.root_public_key != expected.public_key || held.pin.epoch != expected.epoch {
+            return None;
+        }
+        held.pin.clone()
+    } else {
+        let prefix = usize::try_from(authority.checkpoint.version).ok()?;
+        let local = trust::verify_list(origin, account, root, entries.get(..prefix)?)?;
+        list_authority::pin_checkpoint(
+            origin,
+            account,
+            &local,
+            &authority.checkpoint,
+            &authority.checkpoint.by,
+            &expected.public_key,
+        )?
+    };
+    list_authority::verify(origin, account, root, entries, authority, &pin)
+}
+
+/// Untrusted ceremony candidate: the returned root becomes trusted only after the
+/// two owners compare the PQ-bound words and the owner proof covers those words.
+fn ceremony_authority(
+    origin: &str,
+    account: &str,
+    root: &[u8],
+    entries: &[ListEntry],
+    authority: &list_authority::Authority,
+) -> Option<list_authority::State> {
+    let public = authority
+        .checkpoint
+        .devices
+        .iter()
+        .find(|binding| binding.identity == authority.checkpoint.by)?
+        .public_key
+        .clone();
+    let expected = list_authority::PeerRoot {
+        account_id: account.to_owned(),
+        identity: encode_b64u(root),
+        public_key: public,
+        epoch: authority.checkpoint.epoch,
+    };
+    let verified =
+        verify_peer_authority(origin, account, root, entries, authority, &expected, None)?;
+    Some(list_authority::State::from_verified(
+        &verified,
+        authority.checkpoint.clone(),
+    ))
+}
+
+fn peer_root(
+    account: &str,
+    root: &[u8],
+    authority: &list_authority::State,
+) -> list_authority::PeerRoot {
+    list_authority::PeerRoot {
+        account_id: account.to_owned(),
+        identity: encode_b64u(root),
+        public_key: authority.pin.root_public_key.clone(),
+        epoch: authority.pin.epoch,
+    }
+}
+
+/// Bind both independently held PQ roots, epochs and the exact device co-keys into
+/// the existing six-word comparison. The classical code still identifies the account.
+fn pq_share_words(
+    code: &str,
+    inviter: (&str, &[u8], &[u8]),
+    joiner: (&str, &[u8], &[u8]),
+    inviter_authority: &list_authority::State,
+    joiner_authority: &list_authority::State,
+) -> Option<String> {
+    fn root_bytes(root: &[u8], key: &[u8], authority: &list_authority::State) -> Option<Vec<u8>> {
+        let identity = encode_b64u(key);
+        let binding = authority
+            .live
+            .iter()
+            .find(|binding| binding.identity == identity)?;
+        let mut bytes = b"apassy-share-authority-v2\0".to_vec();
+        for field in [
+            root,
+            authority.pin.root_identity.as_bytes(),
+            authority.pin.root_public_key.as_bytes(),
+            &authority.pin.epoch.to_be_bytes(),
+            binding.public_key.as_bytes(),
+        ] {
+            bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(field);
+        }
+        Some(bytes)
+    }
+    let inviter_root = root_bytes(inviter.1, inviter.2, inviter_authority)?;
+    let joiner_root = root_bytes(joiner.1, joiner.2, joiner_authority)?;
+    Some(share_safety_words(
+        code,
+        (inviter.0, &inviter_root, inviter.2),
+        (joiner.0, &joiner_root, joiner.2),
+    ))
 }
 
 /// What [`learn_lists`] found.
@@ -1164,7 +1388,35 @@ pub(super) fn learn_lists_with(
             store.ended.retain(|account| !refused.contains(account));
         }
     }
+    // Co-member PQ roots come exclusively from the verified store owner's PQ list.
+    let owner_roots: BTreeMap<String, Vec<list_authority::PeerRoot>> = state
+        .peers
+        .iter()
+        .filter(|pin| pin.via.is_none())
+        .filter_map(|pin| {
+            Some((
+                pin.account_id.clone(),
+                pin.pq_authority.as_ref()?.peers.clone(),
+            ))
+        })
+        .collect();
     for pin in state.peers.iter_mut().filter(|pin| pin.via.is_some()) {
+        if cache.require_pq {
+            let root = pin
+                .via
+                .as_ref()
+                .and_then(|owner| owner_roots.get(owner))
+                .and_then(|roots| {
+                    roots
+                        .iter()
+                        .find(|root| root.account_id == pin.account_id && root.identity == pin.root)
+                })
+                .cloned();
+            if pin.pq_root != root {
+                pin.repin(&pin.root_key());
+                pin.pq_root = root;
+            }
+        }
         if let Some(entries) = served.get(&pin.account_id)
             && let (Some(list), _) = take_peer_list(pin, origin, entries, cache)
         {
@@ -1180,6 +1432,10 @@ pub(super) fn learn_lists_with(
     // serves a list of another root (the pin is suspended): a device that never read the
     // list of that root takes its keys as keys that left too.
     for pin in &mut state.peers {
+        // A legacy reset archive cannot grant any PQ signer binding.
+        if cache.require_pq || pin.pq_root.is_some() {
+            continue;
+        }
         let Some(entries) = reset.get(&pin.account_id) else {
             continue;
         };
@@ -1264,7 +1520,22 @@ fn push_new(into: &mut Vec<Vec<u8>>, keys: Vec<Vec<u8>>) {
 
 /// The keys of `pin` into `accepted` (its devices, when `live` and it is not suspended) and
 /// `left` (its keys that left; its devices when not live or suspended).
-fn take_keys(pin: &PeerPin, live: bool, accepted: &mut Vec<Vec<u8>>, left: &mut Vec<Vec<u8>>) {
+fn take_keys(
+    pin: &PeerPin,
+    live: bool,
+    accepted: &mut Vec<Vec<u8>>,
+    left: &mut Vec<Vec<u8>>,
+    pq: &mut Vec<crate::sync::SyncSignerKey>,
+) {
+    if let Some(authority) = &pin.pq_authority {
+        pq.extend(authority.signer_keys());
+    }
+    pq.extend(pin.pq_left.iter().filter_map(|binding| {
+        Some(crate::sync::SyncSignerKey {
+            identity: point(&binding.identity)?,
+            public_key: decode_b64u(&binding.public_key)?,
+        })
+    }));
     if live && !pin.suspended {
         push_new(accepted, keys(&pin.known));
     } else {
@@ -1290,23 +1561,28 @@ fn take_keys(pin: &PeerPin, live: bool, accepted: &mut Vec<Vec<u8>>, left: &mut 
 /// none of these lists signs nothing.
 pub fn store_signer_policy(state: &AccountState, team_id: &str) -> Option<StoreSigners> {
     let store = state.stores.iter().find(|store| store.team_id == team_id)?;
+    let mut pq = state
+        .pq_authority
+        .as_ref()
+        .map(list_authority::State::signer_keys)
+        .unwrap_or_default();
     let mut accepted = keys(&state.known);
     let mut left = keys(&state.left);
     let via = store.via();
     if let Some(owner) = via
         && let Some(pin) = pin_of(state, owner, None)
     {
-        take_keys(pin, true, &mut accepted, &mut left);
+        take_keys(pin, true, &mut accepted, &mut left, &mut pq);
     }
     let me = state.account_id.as_str();
     for member in store.members.iter().filter(|member| *member != me) {
         if let Some(pin) = pin_of(state, member, via) {
-            take_keys(pin, true, &mut accepted, &mut left);
+            take_keys(pin, true, &mut accepted, &mut left, &mut pq);
         }
     }
     for member in store.ended.iter().filter(|member| *member != me) {
         if let Some(pin) = pin_of(state, member, via) {
-            take_keys(pin, false, &mut accepted, &mut left);
+            take_keys(pin, false, &mut accepted, &mut left, &mut pq);
         }
     }
     if !store.is_own() && !store.members.iter().any(|member| member == me) {
@@ -1316,6 +1592,7 @@ pub fn store_signer_policy(state: &AccountState, team_id: &str) -> Option<StoreS
     }
     left.retain(|key| !accepted.contains(key));
     Some(StoreSigners {
+        pq,
         team_id: team_id.to_owned(),
         accepted,
         left,
@@ -1424,6 +1701,8 @@ struct VoidMark {
 /// `GET /v1/account/peers/{account_id}`.
 #[derive(Debug, Clone, Deserialize)]
 struct PeerView {
+    #[serde(skip)]
+    list_authority: Option<list_authority::Authority>,
     account_id: String,
     name: String,
     #[serde(default)]
@@ -1509,6 +1788,7 @@ pub struct ShareMemory {
     refused_claims: BTreeSet<String>,
     /// Account → the last list before its reset, as Connect served it last.
     reset: HashMap<String, Vec<ListEntry>>,
+    authorities: HashMap<String, list_authority::Authority>,
 }
 
 impl ShareMemory {
@@ -1771,6 +2051,7 @@ pub struct ShareRequest {
     pub words: String,
     pub expires_at: u64,
     list: Verified,
+    pq_authority: list_authority::State,
 }
 
 impl ShareRequest {
@@ -1804,6 +2085,7 @@ pub struct SharePeerJoin {
     pub words: String,
     pub expires_at: u64,
     list: Verified,
+    pq_authority: list_authority::State,
 }
 
 impl fmt::Debug for SharePeerJoin {
@@ -2131,6 +2413,17 @@ impl ConnectAccount {
         root: Option<&str>,
         team_id: Option<&str>,
     ) -> Result<(), ConnectError> {
+        self.share_entry_with_authority(op, peer_account, root, team_id, None)
+    }
+
+    fn share_entry_with_authority(
+        &mut self,
+        op: &str,
+        peer_account: Option<&str>,
+        root: Option<&str>,
+        team_id: Option<&str>,
+        peer_root: Option<list_authority::PeerRoot>,
+    ) -> Result<(), ConnectError> {
         let signer = self.signer()?;
         for round in 0..2 {
             self.verified_view()?;
@@ -2145,7 +2438,7 @@ impl ConnectAccount {
             if version > trust::MAX_LIST as u64 || (adds(op) && version > trust::MAX_ADD_VERSION) {
                 return Err(ConnectError::AccountLimit);
             }
-            let entry = ListEntry {
+            let mut entry = ListEntry {
                 version,
                 op: op.to_owned(),
                 key: None,
@@ -2177,6 +2470,7 @@ impl ConnectAccount {
                 team_id,
             )?;
             let statement = encode_b64u(&signature);
+            entry.signature = Some(statement.clone());
             let body = ListAppend {
                 version,
                 op,
@@ -2185,11 +2479,15 @@ impl ConnectAccount {
                 team_id,
                 statement: &statement,
             };
+            let pq = self.stage_pq_entry(&entry, None, peer_root.clone())?;
             match self.with_token(|client, token| client.append_list(token, &body)) {
                 Ok(answer) if answer.version == version => {
                     shares
                         .apply(&account_id, &entry, &hash)
                         .map_err(|_| ConnectError::Local)?;
+                    if let Some(pq) = &pq {
+                        self.advance_pq_entry(&entry, pq)?;
+                    }
                     let known = AccountState::keys(&self.state().known);
                     self.advance(version, &hash, &known, &[])?;
                     if learn_own(self.state_mut(), &shares) {
@@ -2217,7 +2515,20 @@ impl ConnectAccount {
         entries: &[ShareEntry],
         root: Option<&[u8]>,
         share: Option<&str>,
+        peer_root: Option<list_authority::PeerRoot>,
     ) -> Result<(), ConnectError> {
+        if let Some(expected) = &peer_root
+            && !entries.iter().any(|entry| entry.op == PEER)
+            && !self
+                .state()
+                .pq_authority
+                .as_ref()
+                .is_some_and(|own| own.peers.contains(expected))
+        {
+            // A comparison of a changed PQ root must not authorize a share under
+            // the old root merely because the classical root has not changed.
+            return Err(ConnectError::NotVerified);
+        }
         let head = self.state().list_version;
         for (index, entry) in entries.iter().enumerate() {
             let version = head + 1 + index as u64;
@@ -2234,11 +2545,12 @@ impl ConnectAccount {
                 JOIN => Some(share.ok_or(ConnectError::Invalid)?),
                 _ => None,
             };
-            self.share_entry(
+            self.share_entry_with_authority(
                 &entry.op,
                 entry.account.as_deref(),
                 root,
                 entry.team.as_deref(),
+                (entry.op == PEER).then(|| peer_root.clone()).flatten(),
             )?;
         }
         Ok(())
@@ -2247,7 +2559,8 @@ impl ConnectAccount {
     /// The list of the peer `account` from Connect, with the name and the device rows that
     /// Connect gives.
     fn read_peer(&mut self, account: &str) -> Result<PeerView, ConnectError> {
-        let view = self.with_token(|client, token| client.peer_view(token, account))?;
+        let mut view = self.with_token(|client, token| client.peer_view(token, account))?;
+        view.list_authority = Some(self.client().list_authority_for(account)?);
         if view.account_id != account {
             return Err(ConnectError::BadAnswer);
         }
@@ -2295,6 +2608,9 @@ impl ConnectAccount {
         {
             return Err(ConnectError::Invalid);
         }
+        if self.state().pq_authority.is_none() {
+            return Err(ConnectError::NotVerified);
+        }
         let code = ShareCode::generate(
             &self.state().account_id,
             &self.root_key(),
@@ -2326,9 +2642,15 @@ impl ConnectAccount {
         let view = self.read_peer(peer_account)?;
         let origin = self.client().origin().to_owned();
         let (me, my_root) = (self.state().account_id.clone(), self.root_key());
+        let cache = ListCache::new(true);
+        cache.insert_authority(
+            peer_account,
+            view.list_authority
+                .clone()
+                .ok_or(ConnectError::NotVerified)?,
+        );
         let pin = pin_mut(self.state_mut(), peer_account, None).ok_or(ConnectError::NotVerified)?;
-        let (list, changed) =
-            take_peer_list(pin, &origin, &view.device_list, &ListCache::default());
+        let (list, changed) = take_peer_list(pin, &origin, &view.device_list, &cache);
         if changed {
             self.save_state()?;
         }
@@ -2348,6 +2670,11 @@ impl ConnectAccount {
         let me = self.state().account_id.clone();
         let (my_root, my_key) = (self.root_key(), self.own_public_key());
         let hash = link.code.link_hash();
+        let my_authority = self
+            .state()
+            .pq_authority
+            .clone()
+            .ok_or(ConnectError::NotVerified)?;
         Ok(pending
             .into_iter()
             .filter(|join| join.link_id == link.link_id && join.account_id == link.peer_account)
@@ -2357,6 +2684,14 @@ impl ConnectAccount {
                     .first()
                     .and_then(|entry| entry.key.as_deref())
                     .and_then(point)?;
+                let authority = self.client().list_authority_for(&join.account_id).ok()?;
+                let pq_authority = ceremony_authority(
+                    &origin,
+                    &join.account_id,
+                    &root,
+                    &join.device_list,
+                    &authority,
+                )?;
                 let list = trust::verify_list(&origin, &join.account_id, &root, &join.device_list)?;
                 let key = point(&join.public_key).filter(|key| list.live.contains(key))?;
                 let message = peer_join_message(
@@ -2371,11 +2706,13 @@ impl ConnectAccount {
                 if !verify_signature(&key, &message, &signature) {
                     return None;
                 }
-                let words = share_safety_words(
+                let words = pq_share_words(
                     link.code.expose(),
                     (&me, &my_root, &my_key),
                     (&join.account_id, &root, &key),
-                );
+                    &my_authority,
+                    &pq_authority,
+                )?;
                 Some(ShareRequest {
                     join_id: join.join_id,
                     account_id: join.account_id,
@@ -2387,6 +2724,7 @@ impl ConnectAccount {
                     words,
                     expires_at: join.expires_at,
                     list,
+                    pq_authority,
                 })
             })
             .collect())
@@ -2503,11 +2841,17 @@ impl ConnectAccount {
         epoch: &[u8; 32],
     ) -> Result<ShareConfirmed, ConnectError> {
         let me = self.state().account_id.clone();
-        let words = share_safety_words(
+        let words = pq_share_words(
             link.code.expose(),
             (&me, &self.root_key(), &self.own_public_key()),
             (&request.account_id, &request.root, &request.public_key),
-        );
+            self.state()
+                .pq_authority
+                .as_ref()
+                .ok_or(ConnectError::NotVerified)?,
+            &request.pq_authority,
+        )
+        .ok_or(ConnectError::NotVerified)?;
         if words != request.words || request.account_id != link.peer_account {
             return Err(ConnectError::WordsMismatch);
         }
@@ -2519,8 +2863,22 @@ impl ConnectAccount {
             .map_err(ConnectError::OwnerCheck)?;
         drop(proof);
         let entries = share_entries_of(&action);
-        self.sign_entries(&entries, Some(&request.root), None)?;
-        self.pin_list(&request.account_id, &request.root, &request.list)?;
+        self.sign_entries(
+            &entries,
+            Some(&request.root),
+            None,
+            Some(peer_root(
+                &request.account_id,
+                &request.root,
+                &request.pq_authority,
+            )),
+        )?;
+        self.pin_list(
+            &request.account_id,
+            &request.root,
+            &request.list,
+            &request.pq_authority,
+        )?;
         self.add_peer_devices(&link.team_id, &request.account_id)
     }
 
@@ -2585,15 +2943,19 @@ impl ConnectAccount {
         if !self.is_pinned_peer(peer_account) {
             return Err(ConnectError::NotVerified);
         }
-        self.sign_entries(&share_entries_of(&action), None, None)?;
+        self.sign_entries(&share_entries_of(&action), None, None, None)?;
         self.add_peer_devices(team_id, peer_account)
     }
 
     /// Whether this account pinned `peer_account` itself and its list verifies: a share
     /// with it needs no words.
     pub fn is_pinned_peer(&self, peer_account: &str) -> bool {
-        pin_of(self.state(), peer_account, None)
-            .is_some_and(|pin| !pin.suspended && pin.list_version > 0)
+        pin_of(self.state(), peer_account, None).is_some_and(|pin| {
+            !pin.suspended
+                && pin.list_version > 0
+                && pin.pq_root.is_some()
+                && pin.pq_authority.is_some()
+        })
     }
 
     /// Whether `team_id` is a store that this account joined from another account (its
@@ -2612,7 +2974,17 @@ impl ConnectAccount {
         account: &str,
         root: &[u8],
         list: &Verified,
+        authority: &list_authority::State,
     ) -> Result<(), ConnectError> {
+        let expected = peer_root(account, root, authority);
+        if !self
+            .state()
+            .pq_authority
+            .as_ref()
+            .is_some_and(|own| own.peers.contains(&expected))
+        {
+            return Err(ConnectError::NotVerified);
+        }
         let state = self.state_mut();
         let pin = match pin_mut(state, account, None) {
             Some(pin) => pin,
@@ -2624,8 +2996,21 @@ impl ConnectAccount {
         if pin.root != encode_b64u(root) {
             pin.repin(root);
         }
+        if pin.pq_root.as_ref() != Some(&expected) {
+            pin.retire_pq_authority();
+        }
+        pin.pq_root = Some(expected);
         pin.suspended = false;
         if pin.pin().is_none_or(|held| held.accepts(list)) {
+            // The comparison authorizes the root, but never rolls a stored PQ pin back.
+            if pin.pq_authority.as_ref().is_some_and(|held| {
+                held.pin.version > authority.pin.version
+                    || (held.pin.version == authority.pin.version
+                        && held.pin.head != authority.pin.head)
+            }) {
+                return Err(ConnectError::NotVerified);
+            }
+            pin.pq_authority = Some(authority.clone());
             pin.learn(list);
         }
         self.save_state()
@@ -2640,8 +3025,15 @@ impl ConnectAccount {
     ) -> Result<ShareConfirmed, ConnectError> {
         let view = self.read_peer(peer_account)?;
         let origin = self.client().origin().to_owned();
+        let cache = ListCache::new(true);
+        cache.insert_authority(
+            peer_account,
+            view.list_authority
+                .clone()
+                .ok_or(ConnectError::NotVerified)?,
+        );
         let pin = pin_mut(self.state_mut(), peer_account, None).ok_or(ConnectError::NotVerified)?;
-        let (list, _) = take_peer_list(pin, &origin, &view.device_list, &ListCache::default());
+        let (list, _) = take_peer_list(pin, &origin, &view.device_list, &cache);
         let list = list.ok_or(ConnectError::NotVerified)?;
         self.save_state()?;
         let mut confirmed = ShareConfirmed {
@@ -2681,6 +3073,11 @@ impl ConnectAccount {
     /// answered."), and the answer is withdrawn. Show the six words.
     pub fn accept_code(&mut self, code: &str) -> Result<SharePeerJoin, ConnectError> {
         let code = ShareCode::parse(code).ok_or(ConnectError::Invalid)?;
+        let my_authority = self
+            .state()
+            .pq_authority
+            .clone()
+            .ok_or(ConnectError::NotVerified)?;
         if code.account_id() == self.state().account_id {
             return Err(ConnectError::Invalid);
         }
@@ -2714,20 +3111,33 @@ impl ConnectAccount {
                 if share_fingerprint(&root, &key) != code.fingerprint() {
                     return None;
                 }
+                let authority = self.client().list_authority_for(code.account_id()).ok()?;
+                let pq_authority = ceremony_authority(
+                    &origin,
+                    code.account_id(),
+                    &root,
+                    &answer.device_list,
+                    &authority,
+                )?;
                 let list =
                     trust::verify_list(&origin, code.account_id(), &root, &answer.device_list)?;
-                list.live.contains(&key).then_some((root, key, list))
+                list.live
+                    .contains(&key)
+                    .then_some((root, key, list, pq_authority))
             });
-        let Some((root, key, list)) = checked else {
+        let Some((root, key, list, pq_authority)) = checked else {
             let join_id = answer.join_id;
             let _ = self.with_token(|client, token| client.peer_join_end(token, join_id));
             return Err(ConnectError::ShareMismatch);
         };
-        let words = share_safety_words(
+        let words = pq_share_words(
             code.expose(),
             (code.account_id(), &root, &key),
             (&me, &my_root, signer.public_key()),
-        );
+            &pq_authority,
+            &my_authority,
+        )
+        .ok_or(ConnectError::ShareMismatch)?;
         Ok(SharePeerJoin {
             join_id: answer.join_id,
             account_id: code.account_id().to_owned(),
@@ -2739,6 +3149,7 @@ impl ConnectAccount {
             words,
             expires_at: answer.expires_at,
             list,
+            pq_authority,
             code,
         })
     }
@@ -2798,11 +3209,17 @@ impl ConnectAccount {
         epoch: &[u8; 32],
     ) -> Result<(), ConnectError> {
         let me = self.state().account_id.clone();
-        let words = share_safety_words(
+        let words = pq_share_words(
             join.code.expose(),
             (&join.account_id, &join.root, &join.inviter_key),
             (&me, &self.root_key(), &self.own_public_key()),
-        );
+            &join.pq_authority,
+            self.state()
+                .pq_authority
+                .as_ref()
+                .ok_or(ConnectError::NotVerified)?,
+        )
+        .ok_or(ConnectError::NotVerified)?;
         if words != join.words {
             return Err(ConnectError::WordsMismatch);
         }
@@ -2812,8 +3229,13 @@ impl ConnectAccount {
             .check(&action, epoch)
             .map_err(ConnectError::OwnerCheck)?;
         drop(proof);
-        self.sign_entries(&share_entries_of(&action), Some(&join.root), None)?;
-        self.pin_list(&join.account_id, &join.root, &join.list)
+        self.sign_entries(
+            &share_entries_of(&action),
+            Some(&join.root),
+            None,
+            Some(peer_root(&join.account_id, &join.root, &join.pq_authority)),
+        )?;
+        self.pin_list(&join.account_id, &join.root, &join.list, &join.pq_authority)
     }
 
     /// Withdraw this device's answer to a share code (the words differ, or the person
@@ -2878,7 +3300,7 @@ impl ConnectAccount {
             own = self.own_shares()?;
         }
         let origin = self.client().origin().to_owned();
-        let cache = ListCache::default();
+        let cache = ListCache::new(true);
         let ReadLists {
             served,
             reset,
@@ -3082,6 +3504,9 @@ impl ConnectAccount {
         let origin = self.client().origin().to_owned();
         let now = self.now();
         status.read.clear();
+        for (account, authority) in &self.share_memory().authorities {
+            cache.insert_authority(account, authority.clone());
+        }
         let mut served: BTreeMap<String, Vec<ListEntry>> = BTreeMap::new();
         let mut tried: BTreeSet<String> = BTreeSet::new();
         let mut stopped = now < self.share_memory().wait_until;
@@ -3153,6 +3578,20 @@ impl ConnectAccount {
                 for item in answer.accounts {
                     if !batch.contains(&item.account_id) {
                         continue;
+                    }
+                    if matches!(item.state.as_str(), "newer" | "same") {
+                        // Drop the current cached proof on omission/error: an answer must
+                        // never inherit authority from a different served list.
+                        cache.authorities.borrow_mut().remove(&item.account_id);
+                        self.share_memory().authorities.remove(&item.account_id);
+                        let Ok(authority) = self.client().list_authority_for(&item.account_id)
+                        else {
+                            continue;
+                        };
+                        cache.insert_authority(&item.account_id, authority.clone());
+                        self.share_memory()
+                            .authorities
+                            .insert(item.account_id.clone(), authority);
                     }
                     match item.state.as_str() {
                         "newer" => {
@@ -3641,9 +4080,15 @@ impl ConnectAccount {
         let view = self.read_peer(owner)?;
         let origin = self.client().origin().to_owned();
         let me = self.state().account_id.clone();
+        let cache = ListCache::new(true);
+        cache.insert_authority(
+            owner,
+            view.list_authority
+                .clone()
+                .ok_or(ConnectError::NotVerified)?,
+        );
         let pin = pin_mut(self.state_mut(), owner, None).ok_or(ConnectError::NotVerified)?;
-        let (list, changed) =
-            take_peer_list(pin, &origin, &view.device_list, &ListCache::default());
+        let (list, changed) = take_peer_list(pin, &origin, &view.device_list, &cache);
         if changed {
             self.save_state()?;
         }
@@ -3666,10 +4111,11 @@ impl ConnectAccount {
             &[ShareEntry::new(JOIN, Some(owner), Some(team_id))],
             None,
             Some(&share),
+            None,
         )?;
         // The co-members of the store: their lists before the first download.
         let own = self.own_shares()?;
-        let cache = ListCache::default();
+        let cache = ListCache::new(true);
         let mut status = ShareStatus::default();
         let ReadLists {
             mut served,
@@ -3817,3 +4263,6 @@ fn clean(text: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod pq_tests;

@@ -239,6 +239,7 @@ pub struct RemoteAccessAnswer {
     answer: wire::Answer,
     device: crate::vault::TrustedDevice,
     epoch: [u8; 32],
+    owner_approval: Option<crate::vault::OwnerApprovalEnrollment>,
 }
 impl RemoteAccessAnswer {
     pub fn verify(
@@ -272,17 +273,33 @@ impl RemoteAccessAnswer {
             Choice::Deny => &device.sign_key,
             Choice::AllowOnce => device.answer_key.as_ref().ok_or(wire::Error::Identity)?,
         };
-        answer.verify(&r.card, key, crate::vault::access_once::now())?;
+        let owner_approval = vault
+            .owner_approval_enrollment(&device.uuid)
+            .map_err(|_| wire::Error::Identity)?;
+        match (answer.kind, owner_approval.as_ref()) {
+            (Choice::AllowOnce, Some(enrollment)) => enrollment.verify_access(
+                device.kind,
+                &r.card,
+                &answer,
+                crate::vault::access_once::now(),
+            )?,
+            _ => answer.verify(&r.card, key, crate::vault::access_once::now())?,
+        }
         Ok(Self {
             id,
             digest: r.card.digest,
             answer,
             device,
             epoch: vault.epoch(),
+            owner_approval,
         })
     }
     pub fn commit(self, vault: &mut Vault) -> Result<(), wire::Error> {
         if self.epoch != vault.epoch()
+            || vault
+                .owner_approval_enrollment(&self.device.uuid)
+                .map_err(|_| wire::Error::Identity)?
+                != self.owner_approval
             || vault
                 .trusted_device(&self.device.uuid)
                 .ok()
@@ -313,14 +330,22 @@ impl RemoteAccessAnswer {
                 self.answer.kind,
                 receipt,
                 Some((
-                    crate::sync::sha256_hex(if self.answer.kind == Choice::Deny {
-                        &self.device.sign_key
-                    } else {
-                        self.device
-                            .answer_key
-                            .as_deref()
-                            .ok_or(wire::Error::Identity)?
-                    }),
+                    crate::sync::sha256_hex(
+                        if self.answer.kind == Choice::AllowOnce && self.owner_approval.is_some() {
+                            &self
+                                .owner_approval
+                                .as_ref()
+                                .ok_or(wire::Error::Identity)?
+                                .public_key
+                        } else if self.answer.kind == Choice::Deny {
+                            &self.device.sign_key
+                        } else {
+                            self.device
+                                .answer_key
+                                .as_deref()
+                                .ok_or(wire::Error::Identity)?
+                        },
+                    ),
                     serde_json::to_string(&self.device.relay_devices)
                         .map_err(|_| wire::Error::Identity)?,
                 )),
@@ -830,6 +855,110 @@ mod tests {
                 wire::Error::Identity,
                 "{choice:?}"
             );
+        }
+    }
+    #[test]
+    fn owner_approval_v2_enrollment_selects_only_mldsa_and_rechecks_revocation() {
+        use crate::questions::owner_approval_v2 as pq;
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        for kind in [TrustedDeviceKind::Iphone, TrustedDeviceKind::Watch] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (sign, legacy) = keys();
+            let pq_key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+            let (mut vault, id, enrollment) = open_request(&dir, |v| {
+                let uuid = device(v, kind, &sign, &legacy, TEAM);
+                let vault_id = v.sync_identity().unwrap().vault_id;
+                let enrollment = crate::vault::OwnerApprovalEnrollment {
+                    v: 2,
+                    account: format!("questions-vault:{vault_id}"),
+                    team: TEAM.into(),
+                    vault: vault_id,
+                    device: uuid,
+                    relay_device_id: 7,
+                    epoch: 1,
+                    key_id: new_device_uuid().unwrap(),
+                    public_key: pq_key.public_key().as_ref().to_vec(),
+                };
+                v.stage_owner_confirmed_approval_enrollment(enrollment.clone())
+                    .unwrap()
+                    .commit(v)
+                    .unwrap();
+                enrollment
+            });
+            let classical = signed(&vault, id, &enrollment.device, Choice::AllowOnce, &legacy);
+            assert!(RemoteAccessAnswer::verify(&vault, id, classical, 7).is_err());
+            let card = vault.scoped_access_request(id).unwrap().card;
+            let mut answer = wire::Answer::prepare(
+                &card,
+                &enrollment.device,
+                Choice::AllowOnce,
+                crate::vault::access_once::now(),
+            )
+            .unwrap();
+            answer.v = 2;
+            let message = answer.message(&card).unwrap();
+            let context = pq::Context {
+                account: &enrollment.account,
+                team: &enrollment.team,
+                vault: &enrollment.vault,
+                device: &enrollment.device,
+                role: if kind == TrustedDeviceKind::Watch {
+                    pq::Role::Watch
+                } else {
+                    pq::Role::Phone
+                },
+                purpose: pq::Purpose::AccessAllow,
+                epoch: enrollment.epoch,
+                expires: answer.expires_at,
+                prepared_message: &message,
+            };
+            let mut signature = vec![0; pq::SIGNATURE_BYTES];
+            pq_key
+                .sign(
+                    &context.transcript(&enrollment.public_key).unwrap(),
+                    &mut signature,
+                )
+                .unwrap();
+            answer.signature = encode_b64u(&pq::proof(&signature).unwrap());
+            // Correctly signed content for another authority or epoch is still refused.
+            let mut old_context = pq::Context {
+                account: "questions-vault:old-account",
+                ..context
+            };
+            pq_key
+                .sign(
+                    &old_context.transcript(&enrollment.public_key).unwrap(),
+                    &mut signature,
+                )
+                .unwrap();
+            let mut wrong = answer.clone();
+            wrong.signature = encode_b64u(&pq::proof(&signature).unwrap());
+            assert!(RemoteAccessAnswer::verify(&vault, id, wrong, 7).is_err());
+            old_context.account = &enrollment.account;
+            old_context.epoch = 2;
+            pq_key
+                .sign(
+                    &old_context.transcript(&enrollment.public_key).unwrap(),
+                    &mut signature,
+                )
+                .unwrap();
+            let mut wrong = answer.clone();
+            wrong.signature = encode_b64u(&pq::proof(&signature).unwrap());
+            assert!(RemoteAccessAnswer::verify(&vault, id, wrong, 7).is_err());
+            assert!(RemoteAccessAnswer::verify(&vault, id, answer.clone(), 8).is_err());
+            let verified = RemoteAccessAnswer::verify(&vault, id, answer.clone(), 7).unwrap();
+            if kind == TrustedDeviceKind::Iphone {
+                verified.commit(&mut vault).unwrap();
+                assert!(
+                    RemoteAccessAnswer::verify(&vault, id, answer, 7)
+                        .and_then(|replay| replay.commit(&mut vault))
+                        .is_err()
+                );
+            } else {
+                vault.remove_trusted_device(&enrollment.device).unwrap();
+                assert!(verified.commit(&mut vault).is_err());
+                assert!(RemoteAccessAnswer::verify(&vault, id, answer, 7).is_err());
+            }
         }
     }
 }

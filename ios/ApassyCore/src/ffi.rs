@@ -15,6 +15,9 @@ use apassy::connect::{DeviceKeyError, DeviceKeyStore};
 
 use crate::core::{Core, HistoryKeyError, HistoryKeyProvider, error_answer};
 
+mod companion;
+mod pinned_stream;
+
 type HistoryCallback = unsafe extern "C" fn(*mut c_void, *const c_char, bool, *mut u8) -> i32;
 type HttpSend = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
 type HttpCancel = unsafe extern "C" fn(*mut c_void, u64);

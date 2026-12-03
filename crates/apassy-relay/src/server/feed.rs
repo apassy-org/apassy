@@ -41,7 +41,7 @@ use crate::server::store::{db, to_i, to_u};
 
 /// The largest ciphertext of a feed, an action, and a settle (plaintext + 16).
 pub const MAX_FEED_BYTES: usize = 262_144;
-pub const MAX_ACTION_BYTES: usize = 4_112;
+pub const MAX_ACTION_BYTES: usize = 8_434;
 pub const MAX_SETTLE_BYTES: usize = 1_040;
 /// The largest `seq`: 2^53 - 1, so every client reads it as an exact number.
 pub const MAX_SEQ: u64 = (1 << 53) - 1;
@@ -1485,7 +1485,7 @@ mod tests {
     fn the_sizes_of_the_contract() {
         // Section 6.3: plaintext + 16; the body holds the b64u of the largest feed.
         assert_eq!(MAX_FEED_BYTES, 262_128 + 16);
-        assert_eq!(MAX_ACTION_BYTES, 4096 + 16);
+        assert_eq!(MAX_ACTION_BYTES, 8418 + 16);
         assert_eq!(MAX_SETTLE_BYTES, 1024 + 16);
         let text = encode_b64(&vec![0; MAX_FEED_BYTES]).len();
         assert_eq!(text, 349_526);

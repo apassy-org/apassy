@@ -114,9 +114,24 @@ extension CoreVaultService {
     }
 
     public func joinAttach(link: String, deviceName: String, answerKey: Data) async throws -> AttachInfo {
-        try await call(
-            "join_attach",
-            ["link": link, "device_name": deviceName, "answer_key": Base64URL.encode(answerKey)])
+        guard #available(macOS 26.0, iOS 26.0, *) else {
+            throw VaultError(.notAllowed, "Update this device to connect hardware approval keys.")
+        }
+        let enrollment = try await NativeOwnerApprovalEnrollment.create()
+        let prepared: PreparedOwnerApprovalEnrollment
+        let proof: Data
+        do {
+            try Task.checkCancellation()
+            prepared = try await call("approval_link_prepare", ["link": link, "device_name": deviceName,
+                "answer_key": Base64URL.encode(answerKey), "key_id": enrollment.id.uuidString.lowercased(),
+                "public_key": Base64URL.encode(enrollment.key.publicKey)])
+            proof = try await enrollment.sign(prepared)
+            try Task.checkCancellation()
+        } catch { enrollment.discardUnsubmitted(); throw error }
+        // Retain the identity after any uncertain submission: the owner may have confirmed it.
+        return try await call("join_attach", ["link": link, "device_name": deviceName,
+            "answer_key": Base64URL.encode(answerKey), "approval_prepared": prepared.prepared,
+            "approval_proof": Base64URL.encode(proof)])
     }
 
     public func joinAttachPoll() async throws -> AttachInfo { try await call("join_attach_poll") }

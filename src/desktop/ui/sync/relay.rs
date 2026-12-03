@@ -342,6 +342,7 @@ enum Reply {
         result: Result<(), String>,
     },
     Confirmed {
+        proof: OwnerProof,
         link: PendingLink,
         result: Result<DeviceView, SyncError>,
     },
@@ -1896,10 +1897,11 @@ impl DesktopApp {
                             if let (Some(channel), Some(client)) = (&add.channel, &add.via) {
                                 links.retain(|link| {
                                     channel
-                                        .mac_safety(
+                                        .mac_safety_with_enrollment(
                                             client.team_id(),
                                             &link.public_key,
                                             &link.device_name,
+                                            link.approval_enrollment.as_ref(),
                                         )
                                         .is_some()
                                 });
@@ -1911,7 +1913,11 @@ impl DesktopApp {
                     }
                 }
             }
-            Reply::Confirmed { link, result } => self.relay_confirmed(id, &link, result),
+            Reply::Confirmed {
+                link,
+                result,
+                proof,
+            } => self.relay_confirmed(id, &link, result, proof),
             Reply::Refused {
                 link_id,
                 name,
@@ -4066,6 +4072,10 @@ impl DesktopApp {
                 link_id,
                 device_name: link.device_name.clone(),
                 public_key: link.public_key.clone(),
+                approval_enrollment_digest: link
+                    .approval_enrollment
+                    .as_ref()
+                    .and_then(|e| e.digest()),
             }
         } else {
             OwnerRequest::ConfirmSyncDevice {
@@ -4073,6 +4083,10 @@ impl DesktopApp {
                 link_id,
                 device_name: link.device_name.clone(),
                 public_key: link.public_key.clone(),
+                approval_enrollment_digest: link
+                    .approval_enrollment
+                    .as_ref()
+                    .and_then(|e| e.digest()),
             }
         };
         self.ask_owner(request, ctx);
@@ -4099,10 +4113,29 @@ impl DesktopApp {
             self.set_err("This pairing code expired. Make a new code.");
             return;
         }
+        if let Some(enrollment) = &link.approval_enrollment {
+            let valid = add
+                .and_then(|a| a.channel.as_ref().zip(a.via.as_ref()))
+                .is_some_and(|(channel, client)| {
+                    channel.verify_approval_enrollment(
+                        client.team_id(),
+                        &link.public_key,
+                        &link.device_name,
+                        enrollment,
+                    )
+                });
+            if !valid {
+                self.set_err(
+                    "The approval key does not match this pairing code. Nothing was added.",
+                );
+                return;
+            }
+        }
         let expected = OwnerAction::ConfirmSyncDevice {
             link_id,
             device_name: link.device_name.clone(),
             public_key: link.public_key.clone(),
+            approval_enrollment_digest: link.approval_enrollment.as_ref().and_then(|e| e.digest()),
         };
         let relay = match via {
             Some(_) => None,
@@ -4135,7 +4168,11 @@ impl DesktopApp {
                 (None, Some(client)) => client.confirm_link(&link).map(team_device_view),
                 (None, None) => Err(SyncError::NotEnabled),
             };
-            Reply::Confirmed { link, result }
+            Reply::Confirmed {
+                link,
+                result,
+                proof,
+            }
         });
     }
 
@@ -4145,7 +4182,26 @@ impl DesktopApp {
         id: &str,
         link: &PendingLink,
         result: Result<DeviceView, SyncError>,
+        proof: OwnerProof,
     ) {
+        let expected = OwnerAction::ConfirmSyncDevice {
+            link_id: link.id,
+            device_name: link.device_name.clone(),
+            public_key: link.public_key.clone(),
+            approval_enrollment_digest: link.approval_enrollment.as_ref().and_then(|e| e.digest()),
+        };
+        if link.expires_at <= kit::now()
+            || !self.relay_open(id)
+            || !matches!(
+                self.owner_ui
+                    .session
+                    .with_vault(|vault| proof.check(&expected, &vault.epoch())),
+                Some(Ok(()))
+            )
+        {
+            self.set_err("The vault or pairing confirmation changed. Pair again with a new code.");
+            return;
+        }
         let link_id = link.id;
         let forget_link = |app: &mut Self| {
             if let Some(add) = app.sync.relay.add.as_mut().filter(|add| add.id == id) {
@@ -4204,10 +4260,14 @@ impl DesktopApp {
                             .and_then(|add| add.via.as_ref())
                             .map(|client| client.team_id().to_owned());
                         if let Some(team) = team {
-                            let sealed = self
-                                .owner_ui
-                                .session
-                                .with_vault(|vault| channel.seal(vault, &team, &link.public_key));
+                            let sealed = self.owner_ui.session.with_vault(|vault| {
+                                channel.seal_with_enrollment(
+                                    vault,
+                                    &team,
+                                    &link.public_key,
+                                    link.approval_enrollment.as_ref(),
+                                )
+                            });
                             match sealed {
                                 Some(Ok(sealed)) => {
                                     forget_link(self);
@@ -4306,13 +4366,24 @@ impl DesktopApp {
                 Some(team) => team,
                 None => vault.relay_device()?.ok_or(SyncError::NotEnabled)?.team_id,
             };
-            crate::relay::membership::register_linked_device(
-                vault,
-                &team,
-                device_id,
-                &link.device_name,
-                &link.public_key,
-            )?;
+            if let Some(enrollment) = &link.approval_enrollment {
+                crate::relay::membership::register_linked_device_enrolled(
+                    vault,
+                    &team,
+                    device_id,
+                    &link.device_name,
+                    &link.public_key,
+                    enrollment,
+                )?;
+            } else {
+                crate::relay::membership::register_linked_device(
+                    vault,
+                    &team,
+                    device_id,
+                    &link.device_name,
+                    &link.public_key,
+                )?;
+            }
             older = older_devices(
                 vault.trusted_devices()?,
                 &link.public_key,
@@ -6241,10 +6312,11 @@ pub(super) fn add_mac_sheet(
                     let bound_words = app.sync.relay.add.as_ref().and_then(|add| {
                         let channel = add.channel.as_ref()?;
                         let client = add.via.as_ref()?;
-                        channel.mac_safety(
+                        channel.mac_safety_with_enrollment(
                             client.team_id(),
                             &pending.public_key,
                             &pending.device_name,
+                            pending.approval_enrollment.as_ref(),
                         )
                     });
                     if watch {
@@ -6386,7 +6458,12 @@ fn questions_add_sheet(
         let add = app.sync.relay.add.as_ref()?;
         let channel = add.channel.as_ref()?;
         let client = add.via.as_ref()?;
-        channel.mac_safety(client.team_id(), &pending.public_key, &pending.device_name)
+        channel.mac_safety_with_enrollment(
+            client.team_id(),
+            &pending.public_key,
+            &pending.device_name,
+            pending.approval_enrollment.as_ref(),
+        )
     });
     let mut choice = None;
     let mut check = false;

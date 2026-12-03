@@ -12,11 +12,13 @@ import Synchronization
 /// followed. Each `send` blocks the calling thread of the core until the answer, the deadline of
 /// the request, or `cancel`. The request holds the bearer; no copy of it stays after `send`.
 ///
-/// A request to a pinned origin (a node on the tailnet, contract node-pairing-v1 section 4)
-/// carries the pin: it goes through a second session with TLS 1.3 only, and its task accepts
-/// only the leaf certificate with that pin, never the system trust store. Another certificate
-/// answers `pin_mismatch` before any request byte. Only the watch installs the transport; the
-/// type builds everywhere so that the macOS tests reach it.
+/// URLSession cannot prove the required hybrid key exchange and ML-DSA handshake.
+/// Pinned plaintext requests therefore stop before networking. The configured
+/// WatchCiphertextTransport carries Rust TLS records separately; ordinary Watch apps cannot use raw
+/// TCP, Network.framework, StreamTask or WebSocketTask (Apple TN3135). Only the Watch
+/// installs this external transport. HTTPS requests without a node pin are also
+/// refused: historical hosted Questions memberships have no stored node pin, and
+/// must not silently recover platform TLS when carrier configuration is absent.
 ///
 /// Both sessions keep the network settings of the system, proxies included: with the iPhone near,
 /// the watch reaches the internet through it. A request waits for a network path up to its
@@ -122,6 +124,12 @@ final class URLSessionCoreTransport: Sendable {
         // A pinned request is https with a pin of the contract's form, or it is not sent.
         if let pin = request.pin, url.scheme != "https" || !CorePin.isValid(pin) {
             return unsent("the pin of the request is not valid")
+        }
+        guard request.pin == nil else {
+            return unsent("strict post-quantum TLS requires a Watch-compatible byte transport; URLSession cannot authenticate it")
+        }
+        guard url.scheme != "https" else {
+            return unsent("strict post-quantum TLS requires trusted Watch carrier configuration; platform TLS is not a fallback")
         }
         let seconds = Double(min(max(request.timeout_ms, 1), 600_000)) / 1000
         var urlRequest = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: seconds)

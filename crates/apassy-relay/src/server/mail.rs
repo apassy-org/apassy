@@ -53,7 +53,7 @@ pub struct Mailer {
 impl Mailer {
     /// The client of `settings`: the system roots, plus `extra_roots_der` (tests).
     pub fn new(settings: &MailSettings) -> RelayResult<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = apassy::net::tls_crypto::external_provider();
         let verifier = if settings.extra_roots_der.is_empty() {
             rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
         } else {

@@ -697,6 +697,53 @@ pub fn register_linked_device(
     vault.trusted_device(&uuid)
 }
 
+/// Register a QR-bound new approval key only after the caller has checked the exact
+/// owner proof and `PairingChannel::verify_approval_enrollment`. Both records commit
+/// together; a failed enrollment never leaves a legacy-only approving device.
+pub(crate) fn register_linked_device_enrolled(
+    vault: &mut Vault,
+    team_id: &str,
+    relay_device_id: u64,
+    link_device_name: &str,
+    sign_key: &[u8],
+    enrollment: &crate::questions::device_link::ApprovalLinkEnrollment,
+) -> VaultResult<TrustedDevice> {
+    use crate::questions::device_link::{LinkedDeviceKind, split_linked_device_name};
+    let invalid = || crate::vault::VaultError::new(VaultErrorKind::InvalidInput);
+    let (name, found) = split_linked_device_name(link_device_name);
+    let (kind, answer_key) = found.ok_or_else(invalid)?;
+    let kind = match kind {
+        LinkedDeviceKind::Iphone => TrustedDeviceKind::Iphone,
+        LinkedDeviceKind::Watch => TrustedDeviceKind::Watch,
+    };
+    if !enrollment.valid_shape() {
+        return Err(invalid());
+    }
+    let uuid = new_device_uuid()?;
+    let vault_id = vault.sync_identity()?.vault_id;
+    let stored = crate::vault::OwnerApprovalEnrollment {
+        v: 2,
+        account: format!("questions-vault:{vault_id}"),
+        team: team_id.to_owned(),
+        vault: vault_id,
+        device: uuid.clone(),
+        relay_device_id,
+        epoch: enrollment.epoch,
+        key_id: enrollment.key_id.clone(),
+        public_key: enrollment.public_key_bytes().ok_or_else(invalid)?,
+    };
+    vault.register_owner_confirmed_approval_device(
+        &uuid,
+        &name,
+        kind,
+        sign_key,
+        &answer_key,
+        team_id,
+        relay_device_id,
+        stored,
+    )
+}
+
 /// Whether the questions membership of the vault is a notifications-only team: it has
 /// no other purpose, so no snapshot goes through it.
 pub fn questions_only(membership: &RelayMembership) -> bool {

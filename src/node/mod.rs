@@ -358,6 +358,10 @@ pub struct MoveDone {
 /// The node as the remote access block of Bouncer > Agents shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeStatus {
+    /// Active stored identity, also available when legacy TLS cannot start.
+    pub identity_pin: Option<String>,
+    /// A committed migration exists; Settings continues to show re-pair instructions.
+    pub identity_migrated: bool,
     pub tailscale: Tailscale,
     /// The public route switch of the open vault (off when no vault is open).
     pub route_on: bool,
@@ -485,6 +489,7 @@ pub struct CloudAgentView {
 }
 
 struct Running {
+    _identity_lease: crate::net::certificate::NodeIdentityLease,
     /// Each start has its own number, so that a check stops only the node it saw.
     serial: u64,
     shared: Arc<host::Shared>,
@@ -920,6 +925,8 @@ impl Node {
         };
         self.check_not_stopping()?;
         let (key, source, retired) = self.master_key()?;
+        let identity_lease = crate::net::certificate::NodeIdentityLease::acquire(&self.data_dir)
+            .map_err(|why| error("node_busy", why.to_string()))?;
         {
             let mut notes = lock(&self.notes);
             notes.keychain_fallback = source == KeySource::File;
@@ -1172,6 +1179,7 @@ impl Node {
             _ => None,
         };
         *lock(&self.running) = Some(Running {
+            _identity_lease: identity_lease,
             serial: self.serial.fetch_add(1, Ordering::SeqCst) + 1,
             shared,
             host: Some(host),
@@ -1436,8 +1444,13 @@ impl Node {
     /// Stop the running node; with `only`, only when it is the start of that number.
     fn stop_running(&self, only: Option<u64>) {
         self.stops_waiting.fetch_add(1, Ordering::SeqCst);
-        let one = lock(&self.start_lock);
+        let _one = lock(&self.start_lock);
         self.stops_waiting.fetch_sub(1, Ordering::SeqCst);
+        self.stop_running_locked(only);
+    }
+
+    /// The caller holds start_lock across stop and any following identity mutation.
+    fn stop_running_locked(&self, only: Option<u64>) {
         let running = {
             let mut running = lock(&self.running);
             if only.is_some_and(|serial| running.as_ref().map(|r| r.serial) != Some(serial)) {
@@ -1466,7 +1479,92 @@ impl Node {
         if running.funnel_on {
             let _ = self.funnel.disable(running.port);
         }
-        drop(one);
+    }
+
+    /// Explicit local-owner migration. No account or vault data is rewritten.
+    /// All route/session teardown completes before commit; a later ordinary start
+    /// uses the new identity. A lock/cancel/session change before commit refuses it.
+    pub fn migrate_identity(
+        &self,
+        vault: &SharedVault,
+        pin: &str,
+        proof: crate::broker::approvals::OwnerProof,
+    ) -> Result<crate::net::Pin, NodeError> {
+        use crate::broker::approvals::{CheckMethod, OwnerAction};
+        use crate::net::certificate::{NodeCertificate, NodeIdentityLease};
+        let expected = crate::net::pin::parse(pin).ok_or_else(|| {
+            error(
+                "invalid_pin",
+                "Confirm the complete node fingerprint shown in Settings.",
+            )
+        })?;
+        let action = OwnerAction::MigrateNodeIdentity {
+            pin: pin.to_owned(),
+        };
+        let check = |vault: &Vault| -> Result<(), NodeError> {
+            if vault.is_locked()
+                || !matches!(
+                    proof.method(),
+                    CheckMethod::TouchId | CheckMethod::Polkit | CheckMethod::Passphrase
+                )
+            {
+                return Err(error(
+                    "owner_required",
+                    "A fresh local owner check is required; nothing was replaced.",
+                ));
+            }
+            proof
+                .check(&action, &vault.epoch())
+                .map_err(|why| error("owner_required", why.message()))
+        };
+        let _one = lock(&self.start_lock);
+        {
+            let guard = lock(vault);
+            check(
+                guard
+                    .as_ref()
+                    .ok_or_else(|| error("vault_locked", "Unlock the vault first."))?,
+            )?;
+        }
+        let front = self.data_dir.join(tailnet::FRONT_DIR);
+        let storage = |why: crate::net::certificate::CertificateError| {
+            error("identity_failed", why.to_string())
+        };
+        let current = NodeCertificate::stored_pin(&front).map_err(storage)?;
+        let predecessor = NodeCertificate::migration_predecessor(&front).map_err(storage)?;
+        if current != Some(expected) && predecessor != Some(expected) {
+            return Err(error(
+                "identity_changed",
+                "The node fingerprint changed. Read it again and confirm the current identity; nothing was replaced.",
+            ));
+        }
+        // Unlike master_key(), this cannot create or retire a node when its key is missing.
+        let key = if let Some((key, _)) = lock(&self.key).as_ref() {
+            NodeSecret::new(key.to_string())
+        } else {
+            master_key::open_existing(self.keys.as_ref(), &self.data_dir)?
+        };
+        self.check_not_stopping()?;
+        self.stop_running_locked(None);
+        let lease = NodeIdentityLease::acquire(&self.data_dir).map_err(storage)?;
+        // Hold the vault session through the atomic commit. Teardown happened before
+        // this lock, since its workers may need the vault to finish.
+        let guard = lock(vault);
+        check(
+            guard
+                .as_ref()
+                .ok_or_else(|| error("vault_locked", "Unlock the vault first."))?,
+        )?;
+        self.check_not_stopping()?;
+        let (certificate, _) = NodeCertificate::migrate_legacy(
+            &lease,
+            key.expose().as_bytes(),
+            &crate::sync::device_name(),
+            expected,
+        )
+        .map_err(storage)?;
+        lock(&self.notes).failure = None;
+        Ok(certificate.pin)
     }
 
     /// Check the routes of a running node: when the tailnet name changed or the Funnel
@@ -1618,7 +1716,13 @@ impl Node {
         warnings.extend(lock(&self.notes).tailnet_notes.iter().cloned());
         let keychain_fallback = lock(&self.notes).keychain_fallback;
         let tailnet = self.tailnet_status(vault);
+        let identity =
+            crate::net::NodeCertificate::stored_identity(&self.data_dir.join(tailnet::FRONT_DIR))
+                .ok()
+                .flatten();
         NodeStatus {
+            identity_pin: identity.map(|(pin, _)| pin.text()),
+            identity_migrated: identity.is_some_and(|(_, predecessor)| predecessor.is_some()),
             tailscale,
             route_on,
             running,

@@ -247,6 +247,9 @@ impl JoinedDevice {
 /// The address of the relay membership `membership`: its origin with its pin and its
 /// alternatives when it keeps them (vault schema 28).
 pub fn membership_relay_url(membership: &RelayMembership) -> Result<RelayUrl, SyncError> {
+    if membership.uses_account_key() {
+        return Ok(RelayUrl::parse(&membership.relay_url)?.require_service_identity());
+    }
     let trust = TlsTrust::from_pin_text(membership.pin.as_deref())?;
     RelayUrl::parse_with_trust(&membership.relay_url, trust)?.alternatives(&membership.alt)
 }

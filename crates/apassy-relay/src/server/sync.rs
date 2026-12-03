@@ -34,6 +34,8 @@ use crate::sync_head::{HEAD_HEADER, MAX_SNAPSHOT_BYTES, SIGNATURE_HEADER, Signed
 
 /// The most chain entries in one answer.
 pub const MAX_CHAIN: u64 = 1000;
+/// 256 ML-DSA signatures plus metadata fit the unchanged 2 MiB response cap.
+pub const MAX_PQ_CHAIN: u64 = 256;
 /// The heads that maintenance keeps: the newest ones (`Limits::kept_heads`). The number is
 /// a fixed part of relay-sync-v1 (section 12), one constant with the client's check of a
 /// first download.
@@ -373,6 +375,11 @@ pub fn view(conn: &Connection, since: u64) -> RelayResult<SyncHeadView> {
             signers: Vec::new(),
         });
     };
+    let page_limit = if head.head.starts_with("apassy-relay-sync-head-v2-mldsa65\n") {
+        MAX_PQ_CHAIN
+    } else {
+        MAX_CHAIN
+    };
     let chain = {
         let mut statement = conn
             .prepare(&format!(
@@ -380,7 +387,7 @@ pub fn view(conn: &Connection, since: u64) -> RelayResult<SyncHeadView> {
             ))
             .map_err(db)?;
         let rows = statement
-            .query_map(params![to_i(since), to_i(MAX_CHAIN)], head_row)
+            .query_map(params![to_i(since), to_i(page_limit)], head_row)
             .map_err(db)?;
         rows.map(|row| row.map(|row| entry(&row)))
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -595,6 +602,25 @@ impl Drop for TempFile {
     }
 }
 
+/// Resolve an enrolled PQ key only for a currently authorized store device.
+fn account_sync_key(core: &Core, device: DeviceId) -> RelayResult<Option<Vec<u8>>> {
+    core.relay_store.with(|conn| {
+        if !crate::server::account::store_device_live(conn, &core.team, device.0)? {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT p.public_key FROM account_store_device s \
+             JOIN account_device d ON d.id = s.device_id AND d.account_id = s.account_id \
+             JOIN account_login_pq p ON p.device_id = d.id \
+             WHERE s.team_id = ?1 AND s.store_device = ?2 AND d.revoked_at IS NULL",
+            params![core.team.as_str(), to_i(device.0)],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db)
+    })
+}
+
 /// `PUT /v1/sync/snapshot` after the headers and the token passed: the checks of
 /// docs/SPEC.md section 24.3, in order, then the body, then the commit. `reauth` reads
 /// the caller again after the body. Nothing is stored unless every check passes.
@@ -682,9 +708,19 @@ pub fn push(
     let previous = latest
         .as_ref()
         .map_or(ZERO_HASH.to_vec(), |row| row.head_sha256.clone());
+    let signature_valid = if core.kind == crate::api::TeamKind::Account {
+        // A fresh account store and every later live write require PQ. The key is
+        // looked up through the enrolled account device, never from request headers.
+        let key = account_sync_key(core, device)?;
+        key.as_deref()
+            .is_some_and(|key| request.head.verifies_pq(key))
+    } else {
+        // Standalone legacy teams have their own explicit P-256 trust contract.
+        request.head.verifies(&public_key)
+    };
     let check = if head.team != core.team || head.device != device {
         Some("device")
-    } else if !request.head.verifies(&public_key) {
+    } else if !signature_valid {
         Some("signature")
     } else if head.version != version.saturating_add(1) {
         Some("version")
@@ -743,6 +779,14 @@ pub fn push(
     }
     // A device revoked while the body was on its way counts for this push too.
     if device_of(&reauth()?)? != device {
+        return Err(RelayError::unauthenticated().into());
+    }
+
+    if core.kind == crate::api::TeamKind::Account
+        && !account_sync_key(core, device)?
+            .as_deref()
+            .is_some_and(|key| request.head.verifies_pq(key))
+    {
         return Err(RelayError::unauthenticated().into());
     }
 
@@ -1129,6 +1173,32 @@ mod tests {
             pages += 1;
         }
         assert_eq!((since, pages), (2500, 3));
+    }
+
+    #[test]
+    fn pq_sync_history_pages_fit_the_existing_json_bound() {
+        let conn = team_with_heads(2500);
+        let head = crate::sync_head::tests::HEAD1.replacen(
+            crate::sync_head::HEAD_DOMAIN,
+            crate::sync_head::HEAD_DOMAIN_V2,
+            1,
+        );
+        conn.execute(
+            "UPDATE sync_head SET head = ?1, signature = ?2",
+            params![head, vec![7u8; 3309]],
+        )
+        .unwrap();
+        let mut since = 0;
+        let mut count = 0;
+        while since < 2500 {
+            let page = view(&conn, since).unwrap();
+            assert!(page.chain.len() <= MAX_PQ_CHAIN as usize);
+            assert!(serde_json::to_vec(&page).unwrap().len() < 2 * 1024 * 1024);
+            assert_eq!(page.chain_from, Some(since + 1));
+            since = page.chain.last().unwrap().version;
+            count += page.chain.len();
+        }
+        assert_eq!(count, 2500);
     }
 
     /// The answer says where the kept history starts: 1 while every head is kept; after

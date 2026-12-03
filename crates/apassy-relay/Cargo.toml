@@ -19,13 +19,16 @@ zeroize = "=1.9.0"
 # Exactly the core version and features: libsqlite3-sys is a `links` crate.
 rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "backup"] }
 getrandom = "=0.4.3"
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "ring", "std", "tls12"] }
 rustls-platform-verifier = "=0.7.0"
+# ML-DSA-65 Connect service signatures.
+aws-lc-rs = "=1.19.0"
 # Token hashes.
 sha2 = "=0.11.0"
 # Basic auth in the swap, and binary fields on the wire (URL-safe, no padding).
 base64 = "=0.23.1"
-# Host-held item keys: X25519, HKDF-SHA256, AES-256-GCM. Already in the lock through rustls.
+# X-Wing HPKE for per-run host releases. The existing stored item format uses ring AES-256-GCM.
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "chacha", "hkdfsha2"] }
 ring = "=0.17.14"
 # Response heads from upstream hosts.
 httparse = "=1.10.1"
@@ -45,7 +48,7 @@ qrcode = { version = "=0.14.1", default-features = false }
 
 [dev-dependencies]
 # A test certificate authority for the mock upstream (the core pin).
-rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tempfile = "=3.27.0"
 # tests/server_tunnel.rs: a client socket with a small receive buffer (a slow reader whose
 # kernel buffers do not hide the tunnel's window). The pin of the workspace's dev tests.

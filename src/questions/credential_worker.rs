@@ -526,7 +526,17 @@ fn apply(
     let Some(key) = key else {
         return refuse(vault, &name, "the device has no key for this answer");
     };
-    if answer.verify(card, &key, unix_now()).is_err() {
+    let verified = if sender.kind == TrustedDeviceKind::Iphone && answer.kind == Choice::Save {
+        vault
+            .owner_approval_enrollment(&sender.uuid)
+            .map_err(|_| protocol::Error::Identity)
+            .and_then(|enrollment| {
+                answer.verify_owner_save(card, &sender, enrollment.as_ref(), unix_now())
+            })
+    } else {
+        answer.verify(card, &key, unix_now())
+    };
+    if verified.is_err() {
         return refuse(
             vault,
             &name,

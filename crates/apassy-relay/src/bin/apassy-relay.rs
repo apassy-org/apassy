@@ -10,6 +10,7 @@
 //! the JSON of `admin`, and no secret goes to stderr.
 #![forbid(unsafe_code)]
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -38,6 +39,7 @@ const USAGE: &str = "Usage:
   apassy-relay connect-cutover [--dry-run | --confirm-delete-teams <plan>] [--backup <folder>]
   apassy-relay admin team-code [--hours <n>]
   apassy-relay admin node-code [--minutes <n>]
+  apassy-relay admin host-enroll <public-json-file> --fingerprint <owner-confirmed-sha256>
   apassy-relay admin teams
   apassy-relay admin readiness
   apassy-relay admin limits <team id> [--members <n>] [--items <n>] [--agents <n>]
@@ -174,6 +176,31 @@ fn parse_admin(args: &[String]) -> Result<Operator, String> {
     };
     let rest = &args[1..];
     match first.as_str() {
+        "host-enroll" => {
+            let [path, flag, fingerprint] = rest else {
+                return Err("host-enroll needs a public JSON file and --fingerprint confirmed independently with the owner.".into());
+            };
+            if flag != "--fingerprint" {
+                return Err(
+                    "Confirm the owner fingerprint independently with --fingerprint.".into(),
+                );
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)
+                .map_err(|_| "Cannot read host enrollment file.")?
+                .take(12 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "Cannot read host enrollment file.")?;
+            if bytes.len() > 12 * 1024 {
+                return Err("Host enrollment file is too large.".into());
+            }
+            let enrollment =
+                serde_json::from_slice(&bytes).map_err(|_| "Invalid host enrollment file.")?;
+            Ok(Operator::HostEnroll {
+                enrollment,
+                confirmed_fingerprint: fingerprint.clone(),
+            })
+        }
         "team-code" => {
             let flags = parse_flags(rest, &["--hours"])?;
             let hours = match &flags[0] {

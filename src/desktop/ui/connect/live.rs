@@ -91,6 +91,8 @@ pub(crate) enum Guarded {
     Delete,
     /// "New Recovery Code…" (connect-account-v1 section 9.1).
     NewRecoveryCode,
+    EnablePqLogin,
+    EnablePqAuthority,
     /// "Recover…" of the recovery of the account `account_id` (section 9): the code and
     /// the name stay in the sheet.
     Recover {
@@ -107,6 +109,7 @@ pub(crate) enum Guarded {
 /// What Connect said at the last refresh.
 #[derive(Debug, Clone)]
 struct Snapshot {
+    pq_login_ready: bool,
     view: AccountView,
     group: Option<GroupDetail>,
     /// Which keys may sign the heads of a vault store: from the trust store of the account
@@ -150,6 +153,9 @@ enum Outcome {
     Deleted(Result<Forgotten, ConnectError>),
     /// "New Recovery Code…": the account id, the words of the new code, shown once, and
     /// whether the account file recorded it.
+    PqLoginEnabled(Result<(), ConnectError>),
+    PqAuthorityPrepared(Result<OwnerAction, ConnectError>),
+    PqAuthorityEnabled(Result<(), ConnectError>),
     NewRecovery(Result<(String, Zeroizing<String>, bool), ConnectError>),
     /// "I Saved It" of the sheet of a recovery code: the mark of a code that nobody saw
     /// went.
@@ -192,6 +198,9 @@ impl Outcome {
             | Self::Refused(Err(error))
             | Self::Revoked(Err(error))
             | Self::Deleted(Err(error))
+            | Self::PqAuthorityPrepared(Err(error))
+            | Self::PqAuthorityEnabled(Err(error))
+            | Self::PqLoginEnabled(Err(error))
             | Self::NewRecovery(Err(error))
             | Self::RecoverySeen(Err(error))
             | Self::RecoveryChangeSeen(Err(error))
@@ -807,6 +816,7 @@ fn account_of(snapshot: &Snapshot, this_device: &str) -> Account {
     let adds_left =
         crate::connect::trust::MAX_ADD_VERSION.saturating_sub(view.device_list.len() as u64);
     Account {
+        protection: super::AccountProtection::Login,
         account_id: view.account_id.clone(),
         name: view.name.clone(),
         email: view.email.clone(),
@@ -829,6 +839,38 @@ fn account_of(snapshot: &Snapshot, this_device: &str) -> Account {
 }
 
 /// The view of the section now.
+fn protection(file: &AccountState, snapshot: &Snapshot) -> super::AccountProtection {
+    use super::AccountProtection;
+    if file.pq_authority.is_some() {
+        return if snapshot.view.list_verified {
+            AccountProtection::Ready
+        } else {
+            AccountProtection::Pending
+        };
+    }
+    if !snapshot.pq_login_ready {
+        return AccountProtection::Login;
+    }
+    if file.recovery_unseen || file.recovery_pending.is_some() {
+        return AccountProtection::SaveRecovery;
+    }
+    if !file
+        .recovery_key
+        .as_deref()
+        .and_then(crate::sync::decode_b64u)
+        .is_some_and(|key| crate::connect::words::is_pq_recovery_public_key(&key))
+    {
+        return AccountProtection::Recovery;
+    }
+    if file.known.len() != 1
+        || file.known.first() != Some(&file.public_key)
+        || !file.peers.is_empty()
+    {
+        return AccountProtection::OtherDevices;
+    }
+    AccountProtection::Checkpoint
+}
+
 pub(crate) fn view(app: &DesktopApp) -> ConnectView {
     let live = &app.ui.connect.live;
     let locked = app.owner_ui.session.epoch().is_none();
@@ -844,6 +886,7 @@ pub(crate) fn view(app: &DesktopApp) -> ConnectView {
         },
         (Some(file), SessionState::Open) => match (&live.snapshot, &live.unreachable) {
             (Some(snapshot), _) => Shown::Account(Account {
+                protection: protection(file, snapshot),
                 recovery_unseen: file.recovery_unseen,
                 recovered: live.recovered,
                 ..account_of(snapshot, &file.device_id)
@@ -1431,6 +1474,9 @@ fn refresh(app: &mut DesktopApp, ctx: &egui::Context) {
                 None
             };
             Ok(Snapshot {
+                pq_login_ready: account
+                    .signer()
+                    .is_ok_and(|signer| signer.login_pq_active()),
                 view,
                 group,
                 signers: crate::connect::signer_policy(account.state()),
@@ -1568,6 +1614,34 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, outcome: Outcome) {
                 .and_then(|file| file.recovery_pending.as_ref())
                 .map(|pending| pending.recovery_key.clone());
             live.error = Some(message(&error));
+        }
+        Outcome::PqAuthorityPrepared(Ok(OwnerAction::EnableConnectPqAuthority {
+            account_id,
+            list_version,
+            list_head,
+            root_fingerprint,
+        })) => {
+            if !locked {
+                live.guarded = Some(Guarded::EnablePqAuthority);
+                app.ask_owner(
+                    OwnerRequest::EnableConnectPqAuthority {
+                        account_id,
+                        list_version,
+                        list_head,
+                        root_fingerprint,
+                    },
+                    Some(ctx),
+                );
+            }
+        }
+        Outcome::PqAuthorityPrepared(Ok(_)) => live.error = Some(message(&ConnectError::Local)),
+        Outcome::PqAuthorityEnabled(Ok(())) => {
+            app.set_ok("The account authority checkpoint was verified. Your account and vault stores are preserved.");
+            refresh(app, ctx);
+        }
+        Outcome::PqLoginEnabled(Ok(())) => {
+            app.set_ok("Sign-in is strengthened. Continue with Account protection to save an updated recovery code and confirm the account checkpoint.");
+            refresh(app, ctx);
         }
         Outcome::RecoverySeen(Ok(())) | Outcome::RecoveryChangeSeen(Ok(())) => {
             refresh(app, ctx);
@@ -1828,6 +1902,9 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, outcome: Outcome) {
         | Outcome::Pending(Err(error))
         | Outcome::Confirmed(Err(error))
         | Outcome::Refused(Err(error))
+        | Outcome::PqAuthorityPrepared(Err(error))
+        | Outcome::PqAuthorityEnabled(Err(error))
+        | Outcome::PqLoginEnabled(Err(error))
         | Outcome::NewRecovery(Err(error))
         | Outcome::RecoverySeen(Err(error))
         | Outcome::RecoveryChangeSeen(Err(error))
@@ -1979,6 +2056,28 @@ fn run_guarded(
                         .delete(store.as_ref(), proof, &epoch)
                         .map(|(_, forgotten)| forgotten),
                 )
+            });
+        }
+        Guarded::EnablePqAuthority => {
+            let Some(store) = store else {
+                live.error = Some(message(&ConnectError::KeychainUnavailable));
+                return;
+            };
+            live.with_account(ctx, move |account| {
+                Outcome::PqAuthorityEnabled(account.enable_pq_authority(
+                    store.as_ref(),
+                    proof,
+                    &epoch,
+                ))
+            });
+        }
+        Guarded::EnablePqLogin => {
+            let Some(store) = store else {
+                live.error = Some(message(&ConnectError::KeychainUnavailable));
+                return;
+            };
+            live.with_account(ctx, move |account| {
+                Outcome::PqLoginEnabled(account.enable_pq_login(store.as_ref(), proof, &epoch))
             });
         }
         Guarded::NewRecoveryCode => {
@@ -2303,6 +2402,29 @@ pub(crate) fn act(app: &mut DesktopApp, ctx: &egui::Context, action: Action) {
             });
         }
         Action::Delete => app.ui.connect.sheet = Some(Sheet::Delete),
+        Action::EnablePqAuthority => {
+            let Some(store) = app.ui.connect.live.store() else {
+                return;
+            };
+            app.ui.connect.live.error = None;
+            app.ui.connect.live.with_account(ctx, move |account| {
+                Outcome::PqAuthorityPrepared(account.pq_authority_action(store.as_ref()))
+            });
+        }
+        Action::EnablePqLogin => {
+            let Some(file) = app.ui.connect.live.file().cloned() else {
+                return;
+            };
+            app.ui.connect.live.error = None;
+            app.ui.connect.live.guarded = Some(Guarded::EnablePqLogin);
+            app.ask_owner(
+                OwnerRequest::EnableConnectPqLogin {
+                    account_id: file.account_id,
+                    device_id: file.device_id,
+                },
+                Some(ctx),
+            );
+        }
         Action::NewRecoveryCode => {
             let Some(account) = account else {
                 return;

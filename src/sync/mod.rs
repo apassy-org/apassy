@@ -61,7 +61,7 @@ pub use relay::{
     LINK_UPDATE_TEXT, LinkCode, LinkKind, LinkRefusal, MAX_LINK_BYTES, MAX_NODE_NAME_CHARS,
     PIN_CHANGED_TEXT, PairedLink, PendingJoin, PendingLink, Receipt, RelayAdoptReport,
     RelayCallError, RelayConfig, RelayDownload, RelayEnableReport, RelayMember, RelayPoll,
-    RelaySync, RelayTransport, SignerPolicy, StoreSigners, clean_node_name, clear_relay_work,
+    RelaySync, RelayTransport, SignerPolicy, StoreSigners, SyncSignerKey, clean_node_name, clear_relay_work,
     encode_node_name, membership_relay_url,
 };
 pub use relay_crypto::{
@@ -71,9 +71,10 @@ pub use relay_crypto::{
 };
 pub use relay_http::{
     Cancel, DEFAULT_RELAY_URL, ExternalAnswer, ExternalRequest, HttpError, HttpTransport,
-    KEPT_DIAL_IDLE, KeptDials, MAX_ALTERNATIVES, NodeRoute, RelayUrl, TUNNEL_DIAL_PATH, TlsTrust,
-    TunnelDialer, TunnelPipe, TunnelRoute, clear_local_route, post_json, probe_direct,
-    set_http_transport, set_local_route, valid_node_id,
+    KEPT_DIAL_IDLE, KeptDials, MAX_ALTERNATIVES, NodeRoute, PinnedStreamTransport, RelayUrl,
+    TUNNEL_DIAL_PATH, TlsTrust, TunnelDialer, TunnelPipe, TunnelRoute, clear_local_route,
+    companion_exchange, post_json, probe_direct, set_http_transport, set_local_route,
+    set_pinned_stream_transport, valid_node_id,
 };
 pub use state::{ApprovedHead, SyncState, TransportKind};
 pub use transport::{FolderTransport, Precondition, Remote, RemoteHead, SyncTransport, Transport};

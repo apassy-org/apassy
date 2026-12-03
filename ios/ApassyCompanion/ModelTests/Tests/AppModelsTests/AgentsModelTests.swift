@@ -2,8 +2,29 @@ import ApassyCompanionKit
 import ApassyVaultKit
 import Foundation
 import Testing
+import Synchronization
 
 @testable import AppModels
+
+private final class FeedPQKeys: AccessOwnerApprovalKeys, AccessOwnerApprovalAttempt, @unchecked Sendable {
+    let publicKeyBytes = Data(repeating: 9, count: 1952)
+    let purposes = Mutex<[String]>([])
+    var count: Int { purposes.withLock { $0.count } }
+    func publicKey(keyID: String) throws -> Data { publicKeyBytes }
+    func attempt(keyID: String) throws -> any AccessOwnerApprovalAttempt { self }
+    func cancel() {}
+    func sign(request: RelayAccessRequest, prepared: PreparedAccessAnswer, reason: String) async throws -> Data {
+        throw VaultError(.notAllowed, "Wrong protocol for feed fixture")
+    }
+    func signAuthority(enrollment: AccessOwnerApproval, purpose: String, message: Data,
+                       expires: UInt64, reason: String) async throws -> Data {
+        guard purpose == "feed-remove", enrollment.role == "phone", !message.isEmpty else {
+            throw VaultError(.notAllowed, "Wrong feed proof context")
+        }
+        purposes.withLock { $0.append(purpose) }
+        return Data("synthetic-PQ-feed-proof".utf8)
+    }
+}
 
 /// The Agents tab on the relay feed (contract relay-feed-v1; ios-core-v1 section 5.12), with the
 /// synthetic feeds of the preview service: two Macs and two vaults. No value is real.
@@ -39,6 +60,29 @@ struct AgentsModelTests {
         func exception(_ entry: AgentEntry, _ kind: FeedExceptionKind) throws -> FeedException {
             try #require(entry.agent.exceptions.first { $0.kind == kind })
         }
+    }
+
+    @Test func enrolledFeedRemovalUsesThePQProvider() async throws {
+        let pq = FeedPQKeys()
+        let service = PreviewVaultService()
+        var feed = PreviewVaultService.sampleFeed()
+        let enrollment = AccessOwnerApproval(account: "questions-vault:synthetic-vault",
+            team: feed[0].teamID, vault: "synthetic-vault",
+            device: "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b", relay_device_id: 3, epoch: 1,
+            key_id: "00000000-0000-4000-8000-000000000001", public_key: Base64URL.encode(pq.publicKeyBytes), role: "phone")
+        feed[0].ownerApproval = enrollment
+        await service.setFeed(feed)
+        // An empty classical store makes an accidental fallback fail.
+        let model = AgentsModel(service: service, signers: TeamAnswerSigners(store: ScriptedKeyStore()),
+            retryInterval: .milliseconds(10), actionWait: 0, ownerKeys: pq)
+        await model.refresh()
+        let entry = try #require(model.sections.first { $0.vaultID == feed[0].vaultID }?.agents.first {
+            $0.agent.exceptions.contains { $0.kind == .never }
+        })
+        let exception = try #require(entry.agent.exceptions.first { $0.kind == .never })
+        await model.remove(exception, in: entry)
+        #expect(pq.count == 1)
+        #expect(await service.sentFeedActions().count == 1)
     }
 
     // MARK: States

@@ -2308,7 +2308,7 @@ fn respond_account(
     // Every answer of the routes of public links carries the marker (connect-share-v1
     // section 4): a client takes a 404 for a revoke as done only with it.
     let marker = links::is_account_links_path(path);
-    let (need, endpoint) = match account::route(method, path) {
+    let (need, endpoint) = match account::route(method, request.url()) {
         Ok(routed) => routed,
         Err(error) => {
             respond_error_marked(request, &error, marker);
@@ -2421,7 +2421,12 @@ fn respond_account(
         );
         return;
     }
-    let body = match read_body(&mut request, body_method) {
+    let max = if endpoint == account::AccountEndpoint::ListAuthorityInstall {
+        super::list_authority::MAX_CHECKPOINT_BODY
+    } else {
+        api::MAX_JSON_BODY
+    };
+    let body = match read_body_max(&mut request, body_method, max) {
         Ok(body) => body,
         Err(error) => {
             respond_error_marked(request, &error, marker);

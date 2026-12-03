@@ -3,13 +3,20 @@
 //! app: the origin rules of relay-sync-v1 section 3, the JSON envelope, the retries of
 //! `503 busy`, and the wait of a `429`.
 //!
+//! HTTPS requires an independently provisioned, exact-origin service leaf pin and
+//! strict hybrid TLS with an ML-DSA-65 identity before any HTTP bytes.
 //! Each call is one request with a 30-second deadline. The edge calls carry no
 //! `Authorization`; the others carry the account token, which only this client sends
 //! and only to its own origin (plan 0035 I-2). Results ignore unknown fields; the request
 //! bodies are exactly those of the contract. The answers are checked by the callers in
 //! [`super::account`].
 
+use std::collections::BTreeMap;
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
+
+use crate::broker::http::TlsClient;
+use crate::net::pin::{Pin, parse as parse_pin};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -55,6 +62,96 @@ pub fn set_configured_origin(origin: &str) {
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
         Some(origin.trim_end_matches('/').to_owned());
+}
+
+/// An origin-bound service identity delivered by the trusted installer, or verified
+/// out of band by the self-host owner. This is the full SHA-256 leaf DER hash in
+/// canonical base64url, never a short visual fingerprint or a value learned online.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectServiceIdentity {
+    pub origin: String,
+    pub leaf_sha256: String,
+}
+
+impl ConnectServiceIdentity {
+    fn checked(&self) -> Result<(String, Pin), ConnectError> {
+        let url = RelayUrl::parse(&self.origin).map_err(|_| ConnectError::Invalid)?;
+        if url.is_loopback() || url.as_str() != self.origin {
+            return Err(ConnectError::Invalid);
+        }
+        let pin = parse_pin(&self.leaf_sha256).ok_or(ConnectError::Invalid)?;
+        Ok((self.origin.clone(), pin))
+    }
+}
+
+fn service_identities() -> &'static RwLock<BTreeMap<String, Pin>> {
+    static IDENTITIES: OnceLock<RwLock<BTreeMap<String, Pin>>> = OnceLock::new();
+    IDENTITIES.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+/// Install or rotate a service identity from trusted local configuration. Native hosts
+/// call this before connecting, including after app relaunch. Callers must never fill
+/// this from a network response, a pairing URL, or a first connection's certificate.
+/// Replacing an origin's pin revokes the old pin for subsequent HTTP requests and
+/// WebSocket reconnects. Existing connections must be stopped by the host at rotation.
+pub fn install_service_identity(identity: &ConnectServiceIdentity) -> Result<(), ConnectError> {
+    let (origin, pin) = identity.checked()?;
+    service_identities()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(origin, pin);
+    Ok(())
+}
+
+fn identity_error(code: &str) -> ConnectError {
+    ConnectError::Refused {
+        status: 0,
+        code: code.to_owned(),
+    }
+}
+
+fn service_pin(origin: &str) -> Result<Pin, ConnectError> {
+    if let Some(pin) = service_identities()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(origin)
+        .copied()
+    {
+        return Ok(pin);
+    }
+    // Build-time configuration belongs to the trusted installer. The runtime override
+    // is explicit owner configuration for self-hosts, and cannot provision hosted trust.
+    let configured = if origin == super::DEFAULT_CONNECT_URL {
+        option_env!("APASSY_CONNECT_SERVICE_IDENTITY").map(str::to_owned)
+    } else {
+        std::env::var("APASSY_CONNECT_SERVICE_IDENTITY").ok()
+    };
+    if let Some(json) = configured {
+        let identity: ConnectServiceIdentity = serde_json::from_str(&json)
+            .map_err(|_| identity_error("connect_service_identity_invalid"))?;
+        let (bound, pin) = identity
+            .checked()
+            .map_err(|_| identity_error("connect_service_identity_invalid"))?;
+        if bound != origin {
+            return Err(identity_error("connect_service_identity_origin_mismatch"));
+        }
+        return Ok(pin);
+    }
+    Err(identity_error("connect_service_identity_missing"))
+}
+
+/// Strict TLS for the exact Connect origin, shared by HTTP and outer WebSockets.
+/// `None` is only the documented explicit `http://` loopback fixture. There is no
+/// platform-root fallback when a deployed service identity is absent or mismatched.
+pub fn service_tls(origin: &str) -> Result<Option<TlsClient>, ConnectError> {
+    let url = RelayUrl::parse(origin).map_err(|_| ConnectError::Invalid)?;
+    if url.is_loopback() {
+        return Ok(None);
+    }
+    TlsClient::pinned(&service_pin(url.as_str())?)
+        .map(Some)
+        .map_err(|_| identity_error("connect_service_tls_unavailable"))
 }
 
 /// The error of a failed call.
@@ -130,6 +227,10 @@ pub(super) struct CreateAccount<'a> {
     /// The root entry of the device list (version 1), signed by the new device key over
     /// its name.
     pub statement: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_pq_public_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_pq_signature: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -144,6 +245,8 @@ pub(super) struct TokenRequest<'a> {
     pub public_key: &'a str,
     pub nonce: &'a str,
     pub signature: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -170,6 +273,8 @@ struct RevokeRequest<'a> {
 
 #[derive(Serialize)]
 pub(super) struct JoinBody<'a> {
+    pub login_pq_public_key: &'a str,
+    pub login_pq_signature: &'a str,
     pub account_id: &'a str,
     pub link_hash: &'a str,
     pub device_name: &'a str,
@@ -219,6 +324,8 @@ pub(super) struct RecoverBody<'a> {
     /// The root entry of the new device list (version 1), signed by the new device key
     /// over its name.
     pub statement: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authority: Option<&'a super::words::RecoveryAuthority>,
 }
 
 /// `POST /v1/account/checkout` (connect-billing-v1 section 4): `people` only for Family,
@@ -285,6 +392,32 @@ pub(super) struct Challenge {
     /// `expires_at` of the answer is not read: Connect enforces it, and a Mac clock that
     /// is off must not stop a sign-in.
     pub origin: String,
+    #[serde(default)]
+    pub login_pq: Option<LoginPqChallenge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LoginPqChallenge {
+    pub version: u8,
+    pub device_id: String,
+    pub public_key: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct LoginPqEnrollment<'a> {
+    pub nonce: &'a str,
+    pub public_key: &'a str,
+    pub signature: &'a str,
+    pub pq_signature: &'a str,
+}
+
+#[derive(Deserialize)]
+pub(super) struct LoginPqEnrolled {
+    pub version: u8,
+    pub account_id: String,
+    pub device_id: String,
+    pub public_key: String,
 }
 
 /// `POST /v1/account/token`. The caller moves the token into a `Zeroizing` at once (the
@@ -444,6 +577,8 @@ pub(super) struct LinkAnswer {
 /// One entry of `GET /v1/account/devices/pending`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(super) struct PendingView {
+    #[serde(default)]
+    pub login_pq_public_key: Option<String>,
     pub join_id: u64,
     pub link_id: u64,
     pub device_name: String,
@@ -575,7 +710,7 @@ pub struct WellKnown {
 }
 
 impl WellKnown {
-    /// The Ed25519 keys of the document; a key of another algorithm or shape is left out.
+    /// The ML-DSA-65 keys of the document; a key of another algorithm or shape is left out.
     pub fn keys(&self) -> Vec<super::EntitlementKey> {
         self.keys
             .iter()
@@ -767,9 +902,19 @@ impl ConnectClient {
         self.url.as_str()
     }
 
+    pub(crate) fn authenticated_url(&self) -> Result<RelayUrl, ConnectError> {
+        if self.url.is_loopback() {
+            return Ok(self.url.clone());
+        }
+        self.url
+            .clone()
+            .with_service_identity(service_pin(self.origin())?)
+            .map_err(|_| ConnectError::Invalid)
+    }
+
     fn send<T: DeserializeOwned>(&self, mut request: Request<'_>) -> Result<T, ConnectError> {
         request.deadline = Some(Instant::now() + CALL_DEADLINE);
-        call(&self.url, &request).map_err(connect_error)
+        call(&self.authenticated_url()?, &request).map_err(connect_error)
     }
 
     /// `method path` with a JSON body on a route of the budget `scope` of section 16
@@ -784,7 +929,7 @@ impl ConnectClient {
     ) -> Result<T, ConnectError> {
         let mut request = json_request(method, path, bearer, body);
         request.deadline = Some(Instant::now() + CALL_DEADLINE);
-        call_in_scope(&self.url, &request, scope).map_err(connect_error)
+        call_in_scope(&self.authenticated_url()?, &request, scope).map_err(connect_error)
     }
 
     /// `GET path` on a route of the budget `scope` of section 16.
@@ -796,7 +941,7 @@ impl ConnectClient {
     ) -> Result<T, ConnectError> {
         let mut request = Request::new("GET", path.to_owned(), bearer);
         request.deadline = Some(Instant::now() + CALL_DEADLINE);
-        call_in_scope(&self.url, &request, scope).map_err(connect_error)
+        call_in_scope(&self.authenticated_url()?, &request, scope).map_err(connect_error)
     }
 
     fn post<T: DeserializeOwned>(
@@ -825,6 +970,64 @@ impl ConnectClient {
         self.post("/v1/account", None, body)
     }
 
+    pub(super) fn list_authority(&self, token: &str) -> Result<super::list_authority::Authority, ConnectError> {
+        self.list_authority_pages("/v1/account/list-authority", Some(token))
+    }
+
+    pub(super) fn list_authority_for(&self, account: &str) -> Result<super::list_authority::Authority, ConnectError> {
+        if !super::words::valid_account_id(account) { return Err(ConnectError::Invalid); }
+        self.list_authority_pages(&format!("/v1/account/list-authority/{account}"), None)
+    }
+
+    /// Each page stays under the normal response cap. The checkpoint must be identical
+    /// and proof versions contiguous across pages; a concurrent fork cannot be spliced.
+    fn list_authority_pages(&self, path: &str, bearer: Option<&str>) -> Result<super::list_authority::Authority, ConnectError> {
+        #[derive(Deserialize)]
+        struct Page {
+            checkpoint: super::list_authority::Checkpoint,
+            entries: Vec<super::list_authority::EntryProof>,
+            #[serde(default)]
+            next_version: Option<u64>,
+        }
+        let mut after = 0;
+        let mut result: Option<super::list_authority::Authority> = None;
+        loop {
+            let page: Page = self.get(&format!("{path}?after={after}"), bearer)?;
+            if page.entries.len() > 128 || page.checkpoint.version == 0 || page.checkpoint.version > super::trust::MAX_LIST as u64 { return Err(ConnectError::BadAnswer); }
+            let authority = result.get_or_insert_with(|| super::list_authority::Authority { checkpoint: page.checkpoint.clone(), entries: Vec::new() });
+            if authority.checkpoint != page.checkpoint { return Err(ConnectError::BadAnswer); }
+            for proof in page.entries {
+                let expected = authority.checkpoint.version + authority.entries.len() as u64 + 1;
+                if proof.version != expected || expected > super::trust::MAX_LIST as u64 { return Err(ConnectError::BadAnswer); }
+                authority.entries.push(proof);
+            }
+            match page.next_version {
+                None => return result.ok_or(ConnectError::BadAnswer),
+                Some(next) if next > after && next < super::trust::MAX_LIST as u64
+                    && authority.entries.last().is_some_and(|proof| proof.version == next) => after = next,
+                Some(_) => return Err(ConnectError::BadAnswer),
+            }
+        }
+    }
+
+    pub(super) fn checkpoint_authority(&self, token: &str, checkpoint: &super::list_authority::Checkpoint) -> Result<(), ConnectError> {
+        let _: serde_json::Value = self.post("/v1/account/list-authority", Some(token), checkpoint)?;
+        Ok(())
+    }
+
+    pub(super) fn stage_authority(&self, token: &str, stage: &super::list_authority::Stage) -> Result<(), ConnectError> {
+        let _: serde_json::Value = self.send(json_request("PUT", "/v1/account/list-authority", Some(token), stage))?;
+        Ok(())
+    }
+
+    pub(super) fn enroll_login_pq(
+        &self,
+        token: &str,
+        body: &LoginPqEnrollment<'_>,
+    ) -> Result<LoginPqEnrolled, ConnectError> {
+        self.post("/v1/account/login-pq", Some(token), body)
+    }
+
     pub(super) fn challenge(&self, body: &ChallengeRequest<'_>) -> Result<Challenge, ConnectError> {
         self.post("/v1/account/challenge", None, body)
     }
@@ -836,7 +1039,8 @@ impl ConnectClient {
     pub(super) fn token(&self, body: &TokenRequest<'_>) -> Result<TokenAnswer, ConnectError> {
         let mut request = json_request("POST", "/v1/account/token", None, body);
         request.deadline = Some(Instant::now() + CALL_DEADLINE);
-        call_without_busy_retries(&self.url, &request).map_err(|error| match error {
+        call_without_busy_retries(&self.authenticated_url()?, &request).map_err(|error| match error
+        {
             ApiError::Relay {
                 status: 403, code, ..
             } if code == "device_removed" => ConnectError::Revoked,
@@ -861,13 +1065,11 @@ impl ConnectClient {
     fn get_document<T: DeserializeOwned>(&self, path: &str) -> Result<T, ConnectError> {
         let mut request = Request::new("GET", path.to_owned(), None);
         request.deadline = Some(Instant::now() + CALL_DEADLINE);
-        let answer =
-            crate::sync::relay_http::exchange(&self.url, &request).map_err(
-                |error| match error {
-                    crate::sync::HttpError::Broken => ConnectError::Broken,
-                    _ => ConnectError::Offline,
-                },
-            )?;
+        let answer = crate::sync::relay_http::exchange(&self.authenticated_url()?, &request)
+            .map_err(|error| match error {
+                crate::sync::HttpError::Broken => ConnectError::Broken,
+                _ => ConnectError::Offline,
+            })?;
         let value: serde_json::Value =
             serde_json::from_slice(&answer.body).map_err(|_| ConnectError::Offline)?;
         if value.get("ok").is_some() {
@@ -1047,7 +1249,11 @@ impl ConnectClient {
         mut request: Request<'_>,
     ) -> (Result<T, ConnectError>, bool) {
         request.deadline = Some(Instant::now() + CALL_DEADLINE);
-        let (result, marked) = call_marked(&self.url, &request, super::link::LINKS_MARKER);
+        let url = match self.authenticated_url() {
+            Ok(url) => url,
+            Err(error) => return (Err(error), false),
+        };
+        let (result, marked) = call_marked(&url, &request, super::link::LINKS_MARKER);
         (result.map_err(connect_error), marked)
     }
 
@@ -1169,5 +1375,235 @@ impl ConnectClient {
             Some(token),
             &SeatsRequest { quantity },
         )
+    }
+}
+
+#[cfg(test)]
+mod service_identity_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn synthetic_service_bootstrap_rotation_and_wrong_leaf_send_no_bearer() {
+        let first = crate::net::NodeCertificate::generate("synthetic Connect first").unwrap();
+        let second = crate::net::NodeCertificate::generate("synthetic Connect rotated").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let client = ConnectClient::new(&origin).unwrap();
+        assert!(
+            client.authenticated_url().is_err(),
+            "no trust on first contact"
+        );
+        let first_config = crate::net::tls_front::server_config(&first.der, &first.key).unwrap();
+        let second_config = crate::net::tls_front::server_config(&second.der, &second.key).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut observed = Vec::new();
+            for config in [first_config, second_config.clone(), second_config] {
+                let (tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                let conn = rustls::ServerConnection::new(config).unwrap();
+                let mut stream = rustls::StreamOwned::new(conn, tcp);
+                let mut request = Vec::new();
+                loop {
+                    let mut byte = [0];
+                    match stream.read(&mut byte) {
+                        Ok(1) => request.push(byte[0]),
+                        _ => break,
+                    }
+                    if request.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if !request.is_empty() {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"ok\":true,\"result\":{}}");
+                    let _ = stream.flush();
+                }
+                observed.push(request);
+            }
+            observed
+        });
+        install_service_identity(&ConnectServiceIdentity {
+            origin: origin.clone(),
+            leaf_sha256: first.pin.text(),
+        })
+        .unwrap();
+        let url = client.authenticated_url().unwrap();
+        assert_eq!(url.pin(), Some(first.pin));
+        let _: serde_json::Value = client.get("/bootstrap", Some("synthetic-bearer")).unwrap();
+        // The replacement certificate is not trusted until an independent local update.
+        assert!(
+            client
+                .get::<serde_json::Value>("/wrong-leaf", Some("synthetic-bearer"))
+                .is_err()
+        );
+        install_service_identity(&ConnectServiceIdentity {
+            origin: origin.clone(),
+            leaf_sha256: second.pin.text(),
+        })
+        .unwrap();
+        assert_eq!(client.authenticated_url().unwrap().pin(), Some(second.pin));
+        let _: serde_json::Value = client.get("/rotated", Some("synthetic-bearer")).unwrap();
+        let observed = server.join().unwrap();
+        assert!(
+            observed[0]
+                .windows(b"synthetic-bearer".len())
+                .any(|w| w == b"synthetic-bearer")
+        );
+        assert!(
+            observed[1].is_empty(),
+            "wrong identity must receive no HTTP bytes"
+        );
+        assert!(!observed[2].is_empty());
+        service_identities().write().unwrap().remove(&origin);
+    }
+
+    #[test]
+    fn a_busy_retry_rechecks_rotated_service_trust_before_sending_the_bearer() {
+        let old = crate::net::NodeCertificate::generate("synthetic old service").unwrap();
+        let replacement =
+            crate::net::NodeCertificate::generate("synthetic rotated service").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
+        install_service_identity(&ConnectServiceIdentity {
+            origin: origin.clone(),
+            leaf_sha256: old.pin.text(),
+        })
+        .unwrap();
+        let config = crate::net::tls_front::server_config(&old.der, &old.key).unwrap();
+        let server_origin = origin.clone();
+        let server = std::thread::spawn(move || {
+            let mut observed = Vec::new();
+            for attempt in 0..2 {
+                let (tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut stream = rustls::StreamOwned::new(
+                    rustls::ServerConnection::new(config.clone()).unwrap(),
+                    tcp,
+                );
+                let mut request = Vec::new();
+                loop {
+                    let mut byte = [0];
+                    match stream.read(&mut byte) {
+                        Ok(1) => request.push(byte[0]),
+                        _ => break,
+                    }
+                    if request.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if attempt == 0 {
+                    // The client has captured the old URL already. Rotate before its
+                    // automatic retry, while the old service still presents its leaf.
+                    install_service_identity(&ConnectServiceIdentity {
+                        origin: server_origin.clone(),
+                        leaf_sha256: replacement.pin.text(),
+                    })
+                    .unwrap();
+                    let body = b"{\"ok\":false,\"error\":{\"code\":\"busy\"}}";
+                    write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nRetry-After: 1\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                    stream.write_all(body).unwrap();
+                    stream.flush().unwrap();
+                } else if !request.is_empty() {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"ok\":true,\"result\":{}}").unwrap();
+                    stream.flush().unwrap();
+                }
+                observed.push(request);
+            }
+            observed
+        });
+        let result = ConnectClient::new(&origin)
+            .unwrap()
+            .get::<serde_json::Value>("/v1/account", Some("synthetic-rotation-bearer"));
+        assert!(
+            result.is_err(),
+            "retired identity cannot authenticate a new retry"
+        );
+        let observed = server.join().unwrap();
+        assert!(!observed[0].is_empty());
+        assert!(
+            observed[1].is_empty(),
+            "the retired service must receive no retry HTTP bytes"
+        );
+        service_identities().write().unwrap().remove(&origin);
+    }
+
+    #[test]
+    fn no_built_in_placeholder_or_remote_plaintext_service_identity() {
+        if option_env!("APASSY_CONNECT_SERVICE_IDENTITY").is_none() {
+            assert!(matches!(service_tls(super::super::DEFAULT_CONNECT_URL),
+                Err(ConnectError::Refused { status: 0, code })
+                    if code == "connect_service_identity_missing"));
+        }
+        assert!(service_tls("http://connect.example:8443").is_err());
+    }
+
+    #[test]
+    fn service_identity_is_full_and_bound_to_one_exact_origin() {
+        let pin = Pin::of_certificate(b"synthetic provisioning format fixture");
+        let identity = ConnectServiceIdentity {
+            origin: "https://identity.example:443".to_owned(),
+            leaf_sha256: pin.text(),
+        };
+        assert!(
+            identity.checked().is_err(),
+            "configuration uses canonical origins"
+        );
+        for origin in [
+            "https://identity.example/path",
+            "http://127.0.0.1:8443",
+            "https://identity.example/",
+        ] {
+            assert!(
+                ConnectServiceIdentity {
+                    origin: origin.to_owned(),
+                    leaf_sha256: pin.text()
+                }
+                .checked()
+                .is_err()
+            );
+        }
+        assert!(
+            ConnectServiceIdentity {
+                origin: "https://identity.example".to_owned(),
+                leaf_sha256: "six short words are not a pin".to_owned()
+            }
+            .checked()
+            .is_err()
+        );
+        install_service_identity(&ConnectServiceIdentity {
+            origin: "https://identity.example".to_owned(),
+            leaf_sha256: pin.text(),
+        })
+        .unwrap();
+        assert_eq!(
+            ConnectClient::new("https://identity.example")
+                .unwrap()
+                .authenticated_url()
+                .unwrap()
+                .pin(),
+            Some(pin)
+        );
+        for origin in ["https://other.example", "https://identity.example:8443"] {
+            assert!(
+                ConnectClient::new(origin)
+                    .unwrap()
+                    .authenticated_url()
+                    .is_err()
+            );
+        }
+        service_identities()
+            .write()
+            .unwrap()
+            .remove("https://identity.example");
+        assert!(service_tls("http://127.0.0.1:8443").unwrap().is_none());
     }
 }
