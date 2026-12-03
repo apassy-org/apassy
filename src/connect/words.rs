@@ -276,6 +276,17 @@ pub fn share_fingerprint(root_key: &[u8], inviter_key: &[u8]) -> String {
     hex_lower(&digest[..FINGERPRINT_BYTES]).to_string()
 }
 
+/// Full SHA-256 commitment to the authenticated PQ root and inviting device
+/// transcripts. Length prefixes bind each contributor without delimiter ambiguity.
+pub fn share_fingerprint_v2(root_key: &[u8], inviter_key: &[u8]) -> String {
+    let mut message = b"apassy-connect share-keys v2\0".to_vec();
+    for value in [root_key, inviter_key] {
+        message.extend_from_slice(&(value.len() as u64).to_be_bytes());
+        message.extend_from_slice(value);
+    }
+    hex_lower(&sha256(&message)).to_string()
+}
+
 /// A share code: `apassy_shr_<account id>_<64 hex>_<32 hex fingerprint>` (section 16.2).
 /// The device of the account that shares makes it and keeps it in memory; it never reaches
 /// Connect, which sees only [`ShareCode::link_hash`]. The fingerprint
@@ -311,11 +322,35 @@ impl ShareCode {
         Ok(Self(text))
     }
 
-    /// A code that the person pasted or a QR code gave, trimmed. `None` outside the
-    /// grammar.
+    /// A new PQ bootstrap code. Callers supply the complete authenticated root and
+    /// device transcripts, including their classical identities and PQ public keys.
+    pub fn generate_v2(
+        account_id: &str,
+        root_key: &[u8],
+        inviter_key: &[u8],
+    ) -> Result<Self, ConnectError> {
+        if !valid_account_id(account_id) { return Err(ConnectError::Invalid); }
+        let secret = random::<LINK_BYTES>()?;
+        let mut text = Zeroizing::new(String::with_capacity(SHARE_PREFIX.len() + 14 + 1 + 64 + 1 + 64));
+        text.push_str(SHARE_PREFIX);
+        text.push_str(account_id);
+        text.push('_');
+        text.push_str(&hex_lower(&secret[..]));
+        text.push('_');
+        text.push_str(&share_fingerprint_v2(root_key, inviter_key));
+        Ok(Self(text))
+    }
+
+    /// Parse only full-length PQ commitments for a new sharing bootstrap.
+    pub fn parse_v2(text: &str) -> Option<Self> {
+        Self::parse(text).filter(|code| code.fingerprint().len() == 64)
+    }
+
+    /// A code that the person pasted or a QR code gave, trimmed. Historical short
+    /// fingerprints remain readable; a new bootstrap must use [`Self::parse_v2`].
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
-        if text.len() != LINK_CODE_LEN {
+        if text.len() != LINK_CODE_LEN && text.len() != LINK_CODE_LEN + 32 {
             return None;
         }
         let rest = text.strip_prefix(SHARE_PREFIX)?;
@@ -325,7 +360,7 @@ impl ShareCode {
         let fingerprint = rest.strip_prefix('_')?;
         (valid_account_id(account)
             && is_hex(secret, 64)
-            && is_hex(fingerprint, FINGERPRINT_BYTES * 2))
+            && is_hex(fingerprint, if text.len() == LINK_CODE_LEN { FINGERPRINT_BYTES * 2 } else { 64 }))
         .then(|| Self(Zeroizing::new(text.to_owned())))
     }
 
@@ -334,9 +369,9 @@ impl ShareCode {
         &self.0[SHARE_PREFIX.len()..SHARE_PREFIX.len() + 14]
     }
 
-    /// The key fingerprint inside the code: 32 lowercase hex characters.
+    /// The key fingerprint: 64 lowercase hex characters, or 32 in historical codes.
     pub fn fingerprint(&self) -> &str {
-        &self.0[LINK_CODE_LEN - FINGERPRINT_BYTES * 2..]
+        &self.0[SHARE_PREFIX.len() + 14 + 1 + 64 + 1..]
     }
 
     /// The text, for the Copy button and the QR code of "Share with…".

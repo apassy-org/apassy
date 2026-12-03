@@ -161,7 +161,23 @@ fn connect_works_end_to_end_with_the_app_client() {
         ("active", true, Some("family"))
     );
     assert_eq!(view.email.as_deref(), Some("person@example.test"));
-    assert!(owner.entitlement().expect("entitlement").is_some());
+    let known = owner.client().well_known().expect("v2 published keys");
+    assert_eq!(known.v, 2);
+    assert_eq!(known.origin, owner.client().origin());
+    assert_eq!(
+        known.keys()[0].public_key.len(),
+        apassy::connect::entitlement::PUBLIC_KEY_BYTES
+    );
+    {
+        let entitlement = owner.entitlement().expect("entitlement").expect("entitled");
+        assert_eq!(entitlement.claims().v, 2);
+        assert_eq!(entitlement.claims().acc, owner_id);
+        assert!(
+            entitlement.token().len() > 2048,
+            "the full ML-DSA token crosses the old size cap"
+        );
+        assert!(entitlement.token().len() <= apassy::connect::entitlement::MAX_TOKEN_CHARS);
+    }
 
     // 4. A vault store and a push signed with the app's account key.
     let store = owner.create_vault_store(VAULT, "Family").expect("store");

@@ -50,7 +50,7 @@ use super::device_key::{LIST_NONE, peer_join_message, share_list_message};
 use super::list_authority;
 use super::trust::{self, ListEntry, Pin, Verified, point, valid_list_hash};
 use super::words::{
-    ShareCode, key_fingerprint, share_fingerprint, share_safety_words, valid_account_id,
+    ShareCode, key_fingerprint, share_fingerprint_v2, share_safety_words, valid_account_id,
     valid_device_id,
 };
 use super::{ConnectAccount, ConnectError};
@@ -521,12 +521,16 @@ pub struct PeerPin {
     /// Root authorized by the owner comparison or a PQ-signed peer entry.
     #[serde(default)]
     pub pq_root: Option<list_authority::PeerRoot>,
-    /// Public-only PQ list pin and device bindings, persisted with the classical pin.
-    #[serde(default)]
+    /// Public-only PQ state is kept in a content-addressed, bounded peer cache.
+    /// Old inline files still deserialize; the next save moves it without changing trust.
+    #[serde(default, skip_serializing)]
     pub pq_authority: Option<list_authority::State>,
     /// Previously authenticated bindings retained only for anchored history.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub pq_left: Vec<list_authority::DeviceBinding>,
+    /// Content hash of the public peer cache; hydrated and cleared on account open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_cache: Option<String>,
 }
 
 impl PeerPin {
@@ -544,6 +548,7 @@ impl PeerPin {
             pq_root: None,
             pq_authority: None,
             pq_left: Vec::new(),
+            pq_cache: None,
         }
     }
 
@@ -1029,10 +1034,12 @@ fn take_peer_list(
         if !pin.pin().is_none_or(|held| held.accepts(&verified.list)) {
             return (None, false);
         }
-        let next = list_authority::State::from_verified(&verified, authority.checkpoint.clone());
+        let classical_changed = pin.learn(&verified.list);
+        let mut next = list_authority::State::from_verified(&verified, authority.checkpoint.clone());
+        next.removed.retain(|binding| pin.left.contains(&binding.identity));
         let changed = pin.pq_authority.as_ref() != Some(&next);
         pin.pq_authority = Some(next);
-        let changed = pin.learn(&verified.list) || changed;
+        let changed = classical_changed || changed;
         return (Some(verified.list), changed);
     }
     let Some(list) = cache
@@ -1123,6 +1130,14 @@ fn peer_root(
         public_key: authority.pin.root_public_key.clone(),
         epoch: authority.pin.epoch,
     }
+}
+
+/// The QR commits to the classical root, PQ root, authority epoch/checkpoint and
+/// the exact inviting device's classical identity and authenticated PQ co-key.
+fn pq_share_keys(root: &[u8], key: &[u8], authority: &list_authority::State) -> Option<(Vec<u8>, Vec<u8>)> {
+    let identity = encode_b64u(key);
+    let binding = authority.live.iter().find(|binding| binding.identity == identity)?;
+    Some((list_authority::link_root(&authority.pin, root), list_authority::link_device(key, &binding.public_key)))
 }
 
 /// Bind both independently held PQ roots, epochs and the exact device co-keys into
@@ -2608,14 +2623,11 @@ impl ConnectAccount {
         {
             return Err(ConnectError::Invalid);
         }
-        if self.state().pq_authority.is_none() {
-            return Err(ConnectError::NotVerified);
-        }
-        let code = ShareCode::generate(
-            &self.state().account_id,
-            &self.root_key(),
-            &self.own_public_key(),
-        )?;
+        self.verified_view()?;
+        let authority = self.state().pq_authority.as_ref().ok_or(ConnectError::NotVerified)?;
+        let (root, device) = pq_share_keys(&self.root_key(), &self.own_public_key(), authority)
+            .ok_or(ConnectError::NotVerified)?;
+        let code = ShareCode::generate_v2(&self.state().account_id, &root, &device)?;
         let hash = code.link_hash();
         let body = PeerLinkRequest {
             link_hash: &hash,
@@ -3072,7 +3084,7 @@ impl ConnectAccount {
     /// [`ConnectError::ShareMismatch`] ("The code does not match the account that
     /// answered."), and the answer is withdrawn. Show the six words.
     pub fn accept_code(&mut self, code: &str) -> Result<SharePeerJoin, ConnectError> {
-        let code = ShareCode::parse(code).ok_or(ConnectError::Invalid)?;
+        let code = ShareCode::parse_v2(code).ok_or(ConnectError::Invalid)?;
         let my_authority = self
             .state()
             .pq_authority
@@ -3108,9 +3120,6 @@ impl ConnectAccount {
                     .first()
                     .and_then(|entry| entry.key.as_deref())
                     .and_then(point)?;
-                if share_fingerprint(&root, &key) != code.fingerprint() {
-                    return None;
-                }
                 let authority = self.client().list_authority_for(code.account_id()).ok()?;
                 let pq_authority = ceremony_authority(
                     &origin,
@@ -3119,6 +3128,10 @@ impl ConnectAccount {
                     &answer.device_list,
                     &authority,
                 )?;
+                let (root_commitment, device_commitment) = pq_share_keys(&root, &key, &pq_authority)?;
+                if share_fingerprint_v2(&root_commitment, &device_commitment) != code.fingerprint() {
+                    return None;
+                }
                 let list =
                     trust::verify_list(&origin, code.account_id(), &root, &answer.device_list)?;
                 list.live

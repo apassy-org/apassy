@@ -37,6 +37,7 @@
 //! words and `OwnerAction::ConfirmConnectDevice`.
 
 pub mod account;
+mod authority_cache;
 pub mod client;
 pub mod device_key;
 pub mod entitlement;

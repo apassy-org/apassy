@@ -57,8 +57,8 @@ use super::entitlement::Entitlement;
 use super::share::{self, PeerPin, StoreShare};
 use super::trust::{self, MAX_KNOWN, MAX_LEFT, Pin, point, valid_list_hash};
 use super::words::{
-    LinkCode, RecoveryCode, key_fingerprint, new_account_id, safety_words,
-    valid_account_id, valid_device_id, valid_group_id,
+    LinkCode, RecoveryCode, key_fingerprint, new_account_id, safety_words, valid_account_id,
+    valid_device_id, valid_group_id,
 };
 use super::{ConnectError, PLATFORM, list_authority as pq};
 use crate::broker::approvals::{ConnectGroupChange, OwnerAction, OwnerProof};
@@ -348,7 +348,7 @@ pub fn forget_pending_creation_codes() {
 
 /// Write `text` at `path` with mode 0600, in a 0700 directory, through a temporary file
 /// and a rename.
-fn write_private(path: &Path, text: &[u8]) -> Result<(), ConnectError> {
+pub(super) fn write_private(path: &Path, text: &[u8]) -> Result<(), ConnectError> {
     let dir = path.parent().ok_or(ConnectError::Local)?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -395,6 +395,10 @@ fn clean_name(text: &str) -> Result<String, ConnectError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountState {
+    /// Compare-and-swap revision of the last committed account file; never sent or persisted.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub disk_revision: std::cell::RefCell<Option<String>>,
     /// Owner-pinned post-quantum account-list authority; absent only on legacy accounts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_authority: Option<super::list_authority::State>,
@@ -527,6 +531,7 @@ impl AccountState {
             .map(|key| trust::root_hash(origin, account_id, &key, device_name))
             .unwrap_or_default();
         Self {
+            disk_revision: Default::default(),
             pq_authority: None,
             v: STATE_VERSION,
             origin: origin.to_owned(),
@@ -586,7 +591,11 @@ impl AccountState {
             && self.pq_authority.as_ref().is_none_or(|authority| {
                 authority.is_valid(&self.origin, &self.account_id)
                     && authority.pin.version == self.list_version
-                    && authority.live.iter().map(|binding| &binding.identity).eq(self.known.iter())
+                    && authority
+                        .live
+                        .iter()
+                        .map(|binding| &binding.identity)
+                        .eq(self.known.iter())
             })
             && share::valid_state(&self.account_id, &self.peers, &self.stores)
             && self.recovery_key.as_deref().is_none_or(valid_recovery_key)
@@ -610,6 +619,7 @@ impl AccountState {
         if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
             return Err(ConnectError::Local);
         }
+        let cache_lock = super::authority_cache::lock(path)?;
         let mut text = Vec::new();
         fs::File::open(path)
             .and_then(|file| file.take(MAX_STATE_BYTES + 1).read_to_end(&mut text))
@@ -624,6 +634,11 @@ impl AccountState {
             Err(_) if Self::earlier_version(&text) => return Err(ConnectError::OldAccountFile),
             Err(_) => return Err(ConnectError::Local),
         };
+        state
+            .disk_revision
+            .replace(Some(super::device_key::list_hash(&text)));
+        super::authority_cache::hydrate(&mut state, path)?;
+        drop(cache_lock);
         // Version 3 is version 4 without peers and shared stores: it moves in place, and
         // the next write keeps version 4. This device does not join its account again.
         if state.v == STATE_VERSION_3 && state.peers.is_empty() && state.stores.is_empty() {
@@ -663,8 +678,15 @@ impl AccountState {
         if !self.is_valid() {
             return Err(ConnectError::Invalid);
         }
-        let text = serde_json::to_vec_pretty(self).map_err(|_| ConnectError::Local)?;
-        write_private(path, &text)
+        let _cache_lock = super::authority_cache::lock(path)?;
+        let text = super::authority_cache::encode(self, path)?;
+        write_private(path, &text)?;
+        fs::File::open(path.parent().ok_or(ConnectError::Local)?)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| ConnectError::Local)?;
+        self.disk_revision
+            .replace(Some(super::device_key::list_hash(&text)));
+        super::authority_cache::committed(path, &text)
     }
 }
 
@@ -683,12 +705,14 @@ pub fn forget_this_device(
     store: &dyn DeviceKeyStore,
     path: &Path,
 ) -> Result<Forgotten, ConnectError> {
+    let _cache_lock = super::authority_cache::lock(path)?;
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(_) => return Err(ConnectError::Local),
     }
     AccountSigner::forget(store)?;
+    super::authority_cache::forgotten(path)?;
     Ok(Forgotten(()))
 }
 
@@ -764,7 +788,10 @@ pub fn drop_stale_account_rows(vault: &mut Vault, state: &AccountState) -> Vault
 /// device it lists) adds a key.
 pub fn signer_policy(state: &AccountState) -> crate::sync::SignerPolicy {
     crate::sync::SignerPolicy {
-        pq: state.pq_authority.as_ref().map_or_else(Vec::new, |authority| authority.signer_keys()),
+        pq: state
+            .pq_authority
+            .as_ref()
+            .map_or_else(Vec::new, |authority| authority.signer_keys()),
         accepted: AccountState::keys(&state.known),
         left: AccountState::keys(&state.left),
         stores: share::shared_signers(state),
@@ -1076,7 +1103,9 @@ fn recovered_by_sign_in(
     };
     if let Some(authority) = &pending.authority {
         let required = challenge.login_pq.as_ref().ok_or(ConnectError::BadAnswer)?;
-        if required.public_key != authority.public_key { return Err(ConnectError::BadAnswer); }
+        if required.public_key != authority.public_key {
+            return Err(ConnectError::BadAnswer);
+        }
     }
     let (token, device_id) =
         match finish_sign_in(client, signer, &pending.account_id, challenge, None, now) {
@@ -1094,12 +1123,25 @@ fn recovered_by_sign_in(
         .filter(|list| list.name_of(own) == Some(pending.device_name.as_str()))
         .ok_or(ConnectError::BadAnswer)?;
     if let Some(authority) = &pending.authority {
-        let initial = super::words::recovery_authority_state(client.origin(), &pending.account_id,
-            &pending.public_key, &pending.device_name, &pending.statement, authority)
-            .ok_or(ConnectError::BadAnswer)?;
+        let initial = super::words::recovery_authority_state(
+            client.origin(),
+            &pending.account_id,
+            &pending.public_key,
+            &pending.device_name,
+            &pending.statement,
+            authority,
+        )
+        .ok_or(ConnectError::BadAnswer)?;
         let served = client.list_authority(token.value.as_str())?;
-        pq::verify(client.origin(), &pending.account_id, own, &view.device_list, &served, &initial.pin)
-            .ok_or(ConnectError::BadAnswer)?;
+        pq::verify(
+            client.origin(),
+            &pending.account_id,
+            own,
+            &view.device_list,
+            &served,
+            &initial.pin,
+        )
+        .ok_or(ConnectError::BadAnswer)?;
     }
     let recovery_key = view
         .recovery_key
@@ -1193,13 +1235,17 @@ impl ConnectAccount {
             // A lost checkpoint response after creation saved the local root already.
             // Resume exactly that root and still show the original in-memory code.
             let pending = PendingCreation::load(path, client.origin(), &state.public_key);
-            if pending.as_ref().is_none_or(|pending| pending.account_id != state.account_id) {
+            if pending
+                .as_ref()
+                .is_none_or(|pending| pending.account_id != state.account_id)
+            {
                 return Err(ConnectError::AccountExists);
             }
             let mut account = Self::open(store, path)?.ok_or(ConnectError::NoAccount)?;
             account.verified_view()?;
             PendingCreation::remove(path);
-            let code = take_pending_code(path, &state.account_id).ok_or(ConnectError::RecoveryCodeNotShown)?;
+            let code = take_pending_code(path, &state.account_id)
+                .ok_or(ConnectError::RecoveryCodeNotShown)?;
             return Ok((account, code));
         }
         let name = clean_name(name)?;
@@ -1351,24 +1397,66 @@ impl ConnectAccount {
         };
         let public = signer.login_pq_public_key().ok_or(ConnectError::KeyLost)?;
         let root_entry = trust::ListEntry {
-            version: 1, op: "root".to_owned(), key: Some(creation.public_key.clone()),
-            link_hash: None, name: Some(creation.device_name.clone()), by: creation.public_key.clone(),
-            signature: Some(creation.statement.clone()), account_id: None, root: None, team_id: None,
+            version: 1,
+            op: "root".to_owned(),
+            key: Some(creation.public_key.clone()),
+            link_hash: None,
+            name: Some(creation.device_name.clone()),
+            by: creation.public_key.clone(),
+            signature: Some(creation.statement.clone()),
+            account_id: None,
+            root: None,
+            team_id: None,
         };
-        let local = trust::verify_list(client.origin(), &creation.account_id, signer.public_key(), &[root_entry]).ok_or(ConnectError::NotVerified)?;
+        let local = trust::verify_list(
+            client.origin(),
+            &creation.account_id,
+            signer.public_key(),
+            &[root_entry],
+        )
+        .ok_or(ConnectError::NotVerified)?;
         let mut checkpoint = pq::Checkpoint {
-            epoch: 1, version: 1, head: state.list_head.clone(), by: creation.public_key.clone(),
-            devices: vec![pq::DeviceBinding { identity: creation.public_key.clone(), public_key: public.clone() }],
-            peers: Vec::new(), signature: String::new(),
+            epoch: 1,
+            version: 1,
+            head: state.list_head.clone(),
+            by: creation.public_key.clone(),
+            devices: vec![pq::DeviceBinding {
+                identity: creation.public_key.clone(),
+                public_key: public.clone(),
+            }],
+            peers: Vec::new(),
+            signature: String::new(),
         };
-        checkpoint.signature = encode_b64u(&signer.sign_list_authority(&pq::checkpoint_message(client.origin(), &creation.account_id, &checkpoint))?);
-        let pin = pq::pin_checkpoint(client.origin(), &creation.account_id, &local, &checkpoint, &creation.public_key, &public).ok_or(ConnectError::NotVerified)?;
-        state.pq_authority = Some(pq::State { pin, live: checkpoint.devices.clone(), removed: Vec::new(), peers: Vec::new(), checkpoint });
+        checkpoint.signature = encode_b64u(&signer.sign_list_authority(
+            &pq::checkpoint_message(client.origin(), &creation.account_id, &checkpoint),
+        )?);
+        let pin = pq::pin_checkpoint(
+            client.origin(),
+            &creation.account_id,
+            &local,
+            &checkpoint,
+            &creation.public_key,
+            &public,
+        )
+        .ok_or(ConnectError::NotVerified)?;
+        state.pq_authority = Some(pq::State {
+            pin,
+            live: checkpoint.devices.clone(),
+            removed: Vec::new(),
+            peers: Vec::new(),
+            checkpoint,
+        });
         // A failed save keeps the creation pending (and its code in memory): the next call
         // repeats it and writes the file.
         state.save(path)?;
         let mut account = Self::build(client, state, path, Arc::new(signer));
-        let checkpoint = account.state.pq_authority.as_ref().ok_or(ConnectError::NotVerified)?.checkpoint.clone();
+        let checkpoint = account
+            .state
+            .pq_authority
+            .as_ref()
+            .ok_or(ConnectError::NotVerified)?
+            .checkpoint
+            .clone();
         account.with_token(|client, token| client.checkpoint_authority(token, &checkpoint))?;
         account.verified_view()?;
         PendingCreation::remove(path);
@@ -1482,15 +1570,35 @@ impl ConnectAccount {
             let statement = encode_b64u(&root);
             let pq_public = signer.login_pq_public_key().ok_or(ConnectError::KeyLost)?;
             let mut checkpoint = pq::Checkpoint {
-                epoch: 1, version: 1, head, by: public_key.clone(),
-                devices: vec![pq::DeviceBinding { identity: public_key.clone(), public_key: pq_public.clone() }],
-                peers: Vec::new(), signature: String::new(),
+                epoch: 1,
+                version: 1,
+                head,
+                by: public_key.clone(),
+                devices: vec![pq::DeviceBinding {
+                    identity: public_key.clone(),
+                    public_key: pq_public.clone(),
+                }],
+                peers: Vec::new(),
+                signature: String::new(),
             };
             checkpoint.signature = encode_b64u(&signer.sign_list_authority(
-                &pq::checkpoint_message(client.origin(), &account_id, &checkpoint))?);
-            let mut authority = super::words::RecoveryAuthority { public_key: pq_public, signature: String::new(), checkpoint };
-            let recovery_message = super::words::recovery_authority_message(client.origin(),
-                &account_id, &device_name, PLATFORM, &public_key, &recovery_key, &statement, &authority);
+                &pq::checkpoint_message(client.origin(), &account_id, &checkpoint),
+            )?);
+            let mut authority = super::words::RecoveryAuthority {
+                public_key: pq_public,
+                signature: String::new(),
+                checkpoint,
+            };
+            let recovery_message = super::words::recovery_authority_message(
+                client.origin(),
+                &account_id,
+                &device_name,
+                PLATFORM,
+                &public_key,
+                &recovery_key,
+                &statement,
+                &authority,
+            );
             authority.signature = encode_b64u(&signer.sign_recovery_pq(&recovery_message)?);
             let pending = PendingRecovery {
                 v: STATE_VERSION,
@@ -1582,7 +1690,8 @@ impl ConnectAccount {
         pending: &PendingRecovery,
     ) -> Result<Settled, ConnectError> {
         let now = system_clock()();
-        if pending.authority.is_some() || now.saturating_sub(pending.sent_at) < RECOVER_REPEAT_SECS {
+        if pending.authority.is_some() || now.saturating_sub(pending.sent_at) < RECOVER_REPEAT_SECS
+        {
             match send_recovery(&client, pending) {
                 Ok(answer) => {
                     let (account, code, deleted) =
@@ -1596,8 +1705,15 @@ impl ConnectAccount {
         }
         match recovered_by_sign_in(&client, &signer, pending, now) {
             Ok(Some((device_id, recovery_key))) => {
-                let (account, code) =
-                    Self::write_recovered(client, signer, store, path, pending, &device_id, recovery_key)?;
+                let (account, code) = Self::write_recovered(
+                    client,
+                    signer,
+                    store,
+                    path,
+                    pending,
+                    &device_id,
+                    recovery_key,
+                )?;
                 Ok(Settled::Recovered(Box::new(account), code, None))
             }
             Ok(None) => {
@@ -1654,13 +1770,21 @@ impl ConnectAccount {
             if signer.login_pq_public_key().as_ref() != Some(&authority.public_key) {
                 return Err(ConnectError::KeyLost);
             }
-            let pinned = super::words::recovery_authority_state(client.origin(), &pending.account_id,
-                &pending.public_key, &pending.device_name, &pending.statement, authority)
-                .ok_or(ConnectError::BadAnswer)?;
+            let pinned = super::words::recovery_authority_state(
+                client.origin(),
+                &pending.account_id,
+                &pending.public_key,
+                &pending.device_name,
+                &pending.statement,
+                authority,
+            )
+            .ok_or(ConnectError::BadAnswer)?;
             signer.record_login_pq_active(store)?;
             signer = AccountSigner::open(store)?.ok_or(ConnectError::KeyLost)?;
             Some(pinned)
-        } else { None };
+        } else {
+            None
+        };
         let state = AccountState {
             pq_authority,
             recovery_unseen: true,
@@ -1910,22 +2034,39 @@ impl ConnectAccount {
         let Some(list) = verified else {
             view.list_verified = false;
             self.list = None;
-            if self.state.pq_authority.is_some() { return Err(ConnectError::NotVerified); }
+            if self.state.pq_authority.is_some() {
+                return Err(ConnectError::NotVerified);
+            }
             return Ok(());
         };
         if let Some(held) = self.state.pq_authority.clone() {
             let authority = match self.with_token(|client, token| client.list_authority(token)) {
                 Ok(authority) => authority,
                 Err(ConnectError::NotFound) if held.pin.version == held.checkpoint.version => {
-                    self.with_token(|client, token| client.checkpoint_authority(token, &held.checkpoint))?;
+                    self.with_token(|client, token| {
+                        client.checkpoint_authority(token, &held.checkpoint)
+                    })?;
                     self.with_token(|client, token| client.list_authority(token))?
                 }
                 Err(error) => return Err(error),
             };
-            let checked = pq::verify(self.client.origin(), &self.state.account_id, &self.root_key(), &view.device_list, &authority, &held.pin)
-                .filter(|verified| verified.live.iter().any(|binding| binding.identity == self.state.public_key))
-                .ok_or(ConnectError::NotVerified)?;
-            self.state.pq_authority = Some(pq::State::from_verified(&checked, authority.checkpoint));
+            let checked = pq::verify(
+                self.client.origin(),
+                &self.state.account_id,
+                &self.root_key(),
+                &view.device_list,
+                &authority,
+                &held.pin,
+            )
+            .filter(|verified| {
+                verified
+                    .live
+                    .iter()
+                    .any(|binding| binding.identity == self.state.public_key)
+            })
+            .ok_or(ConnectError::NotVerified)?;
+            self.state.pq_authority =
+                Some(pq::State::from_verified(&checked, authority.checkpoint));
         }
         view.list_verified = true;
         for device in &mut view.devices {
@@ -1961,30 +2102,75 @@ impl ConnectAccount {
 
     /// Stage exactly the intended next operation before its existing server mutation.
     /// Missing authority is an upgrade requirement, never permission to use P-256 alone.
-    pub(super) fn stage_pq_entry(&mut self, entry: &trust::ListEntry, new_device_key: Option<&str>, peer: Option<pq::PeerRoot>) -> Result<Option<(pq::EntryProof, String)>, ConnectError> {
-        let held = self.state.pq_authority.as_ref().ok_or(ConnectError::NotVerified)?;
-        if held.pin.version != self.state.list_version || entry.version != self.state.list_version + 1 {
+    pub(super) fn stage_pq_entry(
+        &mut self,
+        entry: &trust::ListEntry,
+        new_device_key: Option<&str>,
+        peer: Option<pq::PeerRoot>,
+    ) -> Result<Option<(pq::EntryProof, String)>, ConnectError> {
+        let held = self
+            .state
+            .pq_authority
+            .as_ref()
+            .ok_or(ConnectError::NotVerified)?;
+        if held.pin.version != self.state.list_version
+            || entry.version != self.state.list_version + 1
+        {
             return Err(ConnectError::NotVerified);
         }
         let signer = self.signer()?;
-        if !held.live.iter().any(|binding| binding.identity == signer.public_key_b64u() && Some(binding.public_key.clone()) == signer.login_pq_public_key()) {
+        if !held.live.iter().any(|binding| {
+            binding.identity == signer.public_key_b64u()
+                && Some(binding.public_key.clone()) == signer.login_pq_public_key()
+        }) {
             return Err(ConnectError::NotVerified);
         }
-        if (entry.op == "add") != new_device_key.is_some() || (entry.op == "peer") != peer.is_some() {
+        if (entry.op == "add") != new_device_key.is_some() || (entry.op == "peer") != peer.is_some()
+        {
             return Err(ConnectError::NotVerified);
         }
-        let legacy = pq::legacy_message(self.client.origin(), &self.state.account_id, &self.state.list_head, entry).ok_or(ConnectError::Invalid)?;
-        let mut proof = pq::EntryProof { epoch: held.pin.epoch, version: entry.version, public_key: new_device_key.map(str::to_owned), peer, signature: String::new() };
-        let message = pq::entry_message(self.client.origin(), &self.state.account_id, &held.pin.head, &legacy, &proof);
+        let legacy = pq::legacy_message(
+            self.client.origin(),
+            &self.state.account_id,
+            &self.state.list_head,
+            entry,
+        )
+        .ok_or(ConnectError::Invalid)?;
+        let mut proof = pq::EntryProof {
+            epoch: held.pin.epoch,
+            version: entry.version,
+            public_key: new_device_key.map(str::to_owned),
+            peer,
+            signature: String::new(),
+        };
+        let message = pq::entry_message(
+            self.client.origin(),
+            &self.state.account_id,
+            &held.pin.head,
+            &legacy,
+            &proof,
+        );
         proof.signature = encode_b64u(&signer.sign_list_authority(&message)?);
         let hash = super::device_key::list_hash(&message);
-        let stage = pq::Stage { entry: entry.clone(), proof: proof.clone() };
+        let stage = pq::Stage {
+            entry: entry.clone(),
+            proof: proof.clone(),
+        };
         self.with_token(|client, token| client.stage_authority(token, &stage))?;
         Ok(Some((proof, hash)))
     }
 
-    pub(super) fn advance_pq_entry(&mut self, entry: &trust::ListEntry, signed: &(pq::EntryProof, String)) -> Result<(), ConnectError> {
-        self.state.pq_authority.as_mut().ok_or(ConnectError::NotVerified)?.advance(entry, &signed.0, &signed.1).ok_or(ConnectError::NotVerified)
+    pub(super) fn advance_pq_entry(
+        &mut self,
+        entry: &trust::ListEntry,
+        signed: &(pq::EntryProof, String),
+    ) -> Result<(), ConnectError> {
+        self.state
+            .pq_authority
+            .as_mut()
+            .ok_or(ConnectError::NotVerified)?
+            .advance(entry, &signed.0, &signed.1)
+            .ok_or(ConnectError::NotVerified)
     }
 
     /// Forget the device list of the last view: the next view gives it again.
@@ -2064,8 +2250,21 @@ impl ConnectAccount {
                 name,
             )?;
             let statement = encode_b64u(&signature);
-            let entry = trust::ListEntry { version, op: op.to_owned(), key: Some(key_b64u.clone()), link_hash: link_hash.map(str::to_owned), name: name.map(str::to_owned), by: signer.public_key_b64u(), signature: Some(statement.clone()), account_id: None, root: None, team_id: None };
-            let pq_signed = self.stage_pq_entry(&entry, new_device_key, None)?.ok_or(ConnectError::NotVerified)?;
+            let entry = trust::ListEntry {
+                version,
+                op: op.to_owned(),
+                key: Some(key_b64u.clone()),
+                link_hash: link_hash.map(str::to_owned),
+                name: name.map(str::to_owned),
+                by: signer.public_key_b64u(),
+                signature: Some(statement.clone()),
+                account_id: None,
+                root: None,
+                team_id: None,
+            };
+            let pq_signed = self
+                .stage_pq_entry(&entry, new_device_key, None)?
+                .ok_or(ConnectError::NotVerified)?;
             match self.with_token(|client, token| send(client, token, (version, &statement))) {
                 Ok(answer) => {
                     let mut live = AccountState::keys(&self.state.known);
@@ -2175,52 +2374,121 @@ impl ConnectAccount {
     /// extension silently promoted to post-quantum authority.
     fn legacy_checkpoint(&mut self) -> Result<trust::Verified, ConnectError> {
         let view = self.with_token(|client, token| client.account(token))?;
-        if view.account_id != self.state.account_id { return Err(ConnectError::BadAnswer); }
-        if view.recovery_key != self.state.recovery_key { return Err(ConnectError::NotVerified); }
-        trust::verify_list(self.client.origin(), &self.state.account_id, &self.root_key(), &view.device_list)
-            .filter(|list| list.version == self.state.list_version && list.head() == self.state.list_head)
-            .filter(|list| list.live == vec![self.own_public_key()] && list.shares.peers.is_empty() && list.shares.joins.is_empty() && list.shares.shares.is_empty())
-            .ok_or(ConnectError::NotVerified)
+        if view.account_id != self.state.account_id {
+            return Err(ConnectError::BadAnswer);
+        }
+        if view.recovery_key != self.state.recovery_key {
+            return Err(ConnectError::NotVerified);
+        }
+        trust::verify_list(
+            self.client.origin(),
+            &self.state.account_id,
+            &self.root_key(),
+            &view.device_list,
+        )
+        .filter(|list| {
+            list.version == self.state.list_version && list.head() == self.state.list_head
+        })
+        .filter(|list| {
+            list.live == vec![self.own_public_key()]
+                && list.shares.peers.is_empty()
+                && list.shares.joins.is_empty()
+                && list.shares.shares.is_empty()
+        })
+        .ok_or(ConnectError::NotVerified)
     }
 
     /// Prepare a non-destructive upgrade of an existing single-device account. The
     /// owner approves the exact previously pinned head and this device's own PQ key.
     /// Existing multi-device/peer accounts require separate confirmed key transfers.
-    pub fn pq_authority_action(&mut self, store: &dyn DeviceKeyStore) -> Result<OwnerAction, ConnectError> {
-        if self.state.pq_authority.is_some() { return Err(ConnectError::Invalid); }
-        if self.state.recovery_unseen || self.state.recovery_pending.is_some()
-            || self.state.recovery_key.as_deref().and_then(decode_b64u).is_none_or(|key| !super::words::is_pq_recovery_public_key(&key))
-        { return Err(ConnectError::NotVerified); }
+    pub fn pq_authority_action(
+        &mut self,
+        store: &dyn DeviceKeyStore,
+    ) -> Result<OwnerAction, ConnectError> {
+        if self.state.pq_authority.is_some() {
+            return Err(ConnectError::Invalid);
+        }
+        if self.state.recovery_unseen
+            || self.state.recovery_pending.is_some()
+            || self
+                .state
+                .recovery_key
+                .as_deref()
+                .and_then(decode_b64u)
+                .is_none_or(|key| !super::words::is_pq_recovery_public_key(&key))
+        {
+            return Err(ConnectError::NotVerified);
+        }
         let local = self.legacy_checkpoint()?;
         let signer = AccountSigner::stage_login_pq(store, &self.state.public_key)?;
-        let public = signer.login_pq_public_key().and_then(|key| decode_b64u(&key)).ok_or(ConnectError::KeyLost)?;
+        let public = signer
+            .login_pq_public_key()
+            .and_then(|key| decode_b64u(&key))
+            .ok_or(ConnectError::KeyLost)?;
         self.signer = Some(Arc::new(signer));
         Ok(OwnerAction::EnableConnectPqAuthority {
-            account_id: self.state.account_id.clone(), list_version: local.version,
-            list_head: local.head().to_owned(), root_fingerprint: key_fingerprint(&public),
+            account_id: self.state.account_id.clone(),
+            list_version: local.version,
+            list_head: local.head().to_owned(),
+            root_fingerprint: key_fingerprint(&public),
         })
     }
 
     /// Install the exact owner-confirmed checkpoint without changing IDs, vault stores,
     /// local encrypted data or historical sync anchors. This is not account recovery.
-    pub fn enable_pq_authority(&mut self, store: &dyn DeviceKeyStore, proof: OwnerProof, epoch: &[u8; 32]) -> Result<(), ConnectError> {
+    pub fn enable_pq_authority(
+        &mut self,
+        store: &dyn DeviceKeyStore,
+        proof: OwnerProof,
+        epoch: &[u8; 32],
+    ) -> Result<(), ConnectError> {
         let action = self.pq_authority_action(store)?;
-        proof.check(&action, epoch).map_err(ConnectError::OwnerCheck)?;
+        proof
+            .check(&action, epoch)
+            .map_err(ConnectError::OwnerCheck)?;
         drop(proof);
         let local = self.legacy_checkpoint()?;
         let signer = self.signer()?;
-        if !signer.login_pq_active() { return Err(ConnectError::NotVerified); }
+        if !signer.login_pq_active() {
+            return Err(ConnectError::NotVerified);
+        }
         let public = signer.login_pq_public_key().ok_or(ConnectError::KeyLost)?;
         let mut checkpoint = pq::Checkpoint {
-            epoch: 1, version: local.version, head: local.head().to_owned(), by: self.state.public_key.clone(),
-            devices: vec![pq::DeviceBinding { identity: self.state.public_key.clone(), public_key: public.clone() }],
-            peers: Vec::new(), signature: String::new(),
+            epoch: 1,
+            version: local.version,
+            head: local.head().to_owned(),
+            by: self.state.public_key.clone(),
+            devices: vec![pq::DeviceBinding {
+                identity: self.state.public_key.clone(),
+                public_key: public.clone(),
+            }],
+            peers: Vec::new(),
+            signature: String::new(),
         };
-        checkpoint.signature = encode_b64u(&signer.sign_list_authority(&pq::checkpoint_message(self.client.origin(), &self.state.account_id, &checkpoint))?);
-        let pin = pq::pin_checkpoint(self.client.origin(), &self.state.account_id, &local, &checkpoint, &self.state.public_key, &public).ok_or(ConnectError::NotVerified)?;
+        checkpoint.signature = encode_b64u(&signer.sign_list_authority(
+            &pq::checkpoint_message(self.client.origin(), &self.state.account_id, &checkpoint),
+        )?);
+        let pin = pq::pin_checkpoint(
+            self.client.origin(),
+            &self.state.account_id,
+            &local,
+            &checkpoint,
+            &self.state.public_key,
+            &public,
+        )
+        .ok_or(ConnectError::NotVerified)?;
         // Durable minimum first; a lost POST can only retry this exact checkpoint.
-        self.state.pq_authority = Some(pq::State { pin, live: checkpoint.devices.clone(), removed: Vec::new(), peers: Vec::new(), checkpoint: checkpoint.clone() });
-        self.write_state()?;
+        self.state.pq_authority = Some(pq::State {
+            pin,
+            live: checkpoint.devices.clone(),
+            removed: Vec::new(),
+            peers: Vec::new(),
+            checkpoint: checkpoint.clone(),
+        });
+        if let Err(error) = self.write_state() {
+            self.state.pq_authority = None;
+            return Err(error);
+        }
         self.with_token(|client, token| client.checkpoint_authority(token, &checkpoint))?;
         self.verified_view()?;
         Ok(())
@@ -2613,8 +2881,15 @@ impl ConnectAccount {
     /// the keys that Connect gives it. The link works once and for 10 minutes.
     pub fn start_link(&mut self) -> Result<DeviceLink, ConnectError> {
         self.verified_view()?;
-        let authority = self.state.pq_authority.as_ref().ok_or(ConnectError::NotVerified)?;
-        let public = self.signer()?.login_pq_public_key().ok_or(ConnectError::KeyLost)?;
+        let authority = self
+            .state
+            .pq_authority
+            .as_ref()
+            .ok_or(ConnectError::NotVerified)?;
+        let public = self
+            .signer()?
+            .login_pq_public_key()
+            .ok_or(ConnectError::KeyLost)?;
         let root = pq::link_root(&authority.pin, &self.root_key());
         let confirmer = pq::link_device(&self.own_public_key(), &public);
         let code = LinkCode::generate_v2(&self.state.account_id, &root, &confirmer)?;
@@ -2633,7 +2908,10 @@ impl ConnectAccount {
     /// key did not sign for this link ([`Self::join_signed`]), is left out.
     pub fn pending_joins(&mut self, link: &DeviceLink) -> Result<Vec<PendingJoin>, ConnectError> {
         let pending = self.with_token(|client, token| client.pending(token))?;
-        let own_pq = self.signer()?.login_pq_public_key().ok_or(ConnectError::KeyLost)?;
+        let own_pq = self
+            .signer()?
+            .login_pq_public_key()
+            .ok_or(ConnectError::KeyLost)?;
         let own_key = pq::link_device(&self.own_public_key(), &own_pq);
         Ok(pending
             .into_iter()
@@ -2646,7 +2924,11 @@ impl ConnectAccount {
                     return None;
                 }
                 let pq_public = join.login_pq_public_key.as_deref()?;
-                if decode_b64u(pq_public).is_none_or(|key| key.len() != super::device_key::LOGIN_PQ_PUBLIC_BYTES) { return None; }
+                if decode_b64u(pq_public)
+                    .is_none_or(|key| key.len() != super::device_key::LOGIN_PQ_PUBLIC_BYTES)
+                {
+                    return None;
+                }
                 let joined_key = pq::link_device(&public_key, pq_public);
                 let words = safety_words(
                     &self.state.account_id,
@@ -2714,8 +2996,19 @@ impl ConnectAccount {
             || safety_words(
                 &self.state.account_id,
                 link.code.expose(),
-                &pq::link_device(&self.own_public_key(), &self.signer()?.login_pq_public_key().ok_or(ConnectError::KeyLost)?),
-                &pq::link_device(&join.public_key, join.login_pq_public_key.as_deref().ok_or(ConnectError::NotVerified)?),
+                &pq::link_device(
+                    &self.own_public_key(),
+                    &self
+                        .signer()?
+                        .login_pq_public_key()
+                        .ok_or(ConnectError::KeyLost)?,
+                ),
+                &pq::link_device(
+                    &join.public_key,
+                    join.login_pq_public_key
+                        .as_deref()
+                        .ok_or(ConnectError::NotVerified)?,
+                ),
             ) != join.words
         {
             return Err(ConnectError::WordsMismatch);
@@ -2807,9 +3100,13 @@ impl ConnectAccount {
             return Err(ConnectError::NotVerified);
         }
         let device_id = device.device_id.clone();
-        let answer = self.signed_change("remove", &key, (None, None), None, |client, token, entry| {
-            client.revoke(token, &device_id, entry)
-        })?;
+        let answer = self.signed_change(
+            "remove",
+            &key,
+            (None, None),
+            None,
+            |client, token, entry| client.revoke(token, &device_id, entry),
+        )?;
         if answer.device_id != device.device_id {
             return Err(ConnectError::BadAnswer);
         }
@@ -2846,7 +3143,7 @@ impl ConnectAccount {
         };
         let token = Zeroizing::new(answer.token);
         let known = self.client.well_known()?;
-        if known.v != 1 || known.origin.trim_end_matches('/') != self.client.origin() {
+        if known.v != 2 || known.origin.trim_end_matches('/') != self.client.origin() {
             return Err(ConnectError::BadAnswer);
         }
         let entitlement = Entitlement::checked(&token, &known.keys(), &self.state.account_id, now)
@@ -2913,7 +3210,9 @@ impl ConnectAccount {
             )?;
             let statement = encode_b64u(&signature);
             entry.signature = Some(statement.clone());
-            let pq_signed = self.stage_pq_entry(&entry, None, None)?.ok_or(ConnectError::NotVerified)?;
+            let pq_signed = self
+                .stage_pq_entry(&entry, None, None)?
+                .ok_or(ConnectError::NotVerified)?;
             let body = super::client::VaultCreate {
                 vault_id,
                 name,
@@ -3513,6 +3812,26 @@ fn leave_earlier_join(
         let list = trust::verify_list(client.origin(), account_id, &root, &view.device_list)
             .filter(|list| list.live.contains(&own))
             .ok_or(ConnectError::BadAnswer)?;
+        let held = earlier
+            .pq_authority
+            .as_ref()
+            .ok_or(ConnectError::NotVerified)?;
+        let authority = client.list_authority(token.value.as_str())?;
+        let checked = pq::verify(
+            client.origin(),
+            account_id,
+            &root,
+            &view.device_list,
+            &authority,
+            &held.pin,
+        )
+        .filter(|verified| {
+            verified.live.iter().any(|binding| {
+                binding.identity == public_key
+                    && Some(binding.public_key.clone()) == signer.login_pq_public_key()
+            })
+        })
+        .ok_or(ConnectError::NotVerified)?;
         let (signature, _) = signer.sign_list_entry(
             client.origin(),
             account_id,
@@ -3522,6 +3841,35 @@ fn leave_earlier_join(
             None,
             None,
         )?;
+        let entry = trust::ListEntry {
+            version: list.version + 1,
+            op: "remove".to_owned(),
+            key: Some(public_key.clone()),
+            link_hash: None,
+            name: None,
+            by: public_key.clone(),
+            signature: Some(encode_b64u(&signature)),
+            account_id: None,
+            root: None,
+            team_id: None,
+        };
+        let legacy = pq::legacy_message(client.origin(), account_id, list.head(), &entry)
+            .ok_or(ConnectError::Invalid)?;
+        let mut proof = pq::EntryProof {
+            epoch: checked.pin.epoch,
+            version: entry.version,
+            public_key: None,
+            peer: None,
+            signature: String::new(),
+        };
+        proof.signature = encode_b64u(&signer.sign_list_authority(&pq::entry_message(
+            client.origin(),
+            account_id,
+            &checked.pin.head,
+            &legacy,
+            &proof,
+        ))?);
+        client.stage_authority(token.value.as_str(), &pq::Stage { entry, proof })?;
         let answer = client.revoke(
             token.value.as_str(),
             &device_id,
@@ -3609,7 +3957,8 @@ impl JoinRequest {
                         drop(signer);
                         AccountSigner::forget(store)?;
                         let signer = AccountSigner::open_or_create(store)?;
-                        let signer = AccountSigner::stage_login_pq(store, &signer.public_key_b64u())?;
+                        let signer =
+                            AccountSigner::stage_login_pq(store, &signer.public_key_b64u())?;
                         signer.record_login_pq_active(store)?;
                         let signer = AccountSigner::open(store)?.ok_or(ConnectError::KeyLost)?;
                         match Self::ask(&client, signer, path, &code, &device_name, platform)? {
@@ -3648,7 +3997,14 @@ impl JoinRequest {
             device_name,
         )?);
         let pq_public = signer.login_pq_public_key().ok_or(ConnectError::KeyLost)?;
-        let pq_signature = encode_b64u(&signer.sign_list_authority(&pq::join_message(client.origin(), &account_id, &link_hash, &public_key, &pq_public, device_name))?);
+        let pq_signature = encode_b64u(&signer.sign_list_authority(&pq::join_message(
+            client.origin(),
+            &account_id,
+            &link_hash,
+            &public_key,
+            &pq_public,
+            device_name,
+        ))?);
         let body = JoinBody {
             login_pq_public_key: &pq_public,
             login_pq_signature: &pq_signature,
@@ -3664,19 +4020,53 @@ impl JoinRequest {
             Err(ConnectError::Conflict) => return Ok(Asked::KeyUsed(signer)),
             Err(error) => return Err(error),
         };
-        let confirmer_key = point(&answer.confirmer.public_key).ok_or(ConnectError::BadAnswer)?;
-        if answer.account_id != account_id || !valid_device_id(&answer.confirmer.device_id) {
-            return Err(ConnectError::BadAnswer);
-        }
-        let authority = client.list_authority_for(&account_id)?;
-        let root = answer.device_list.first().and_then(|entry| entry.key.as_deref()).and_then(point).ok_or(ConnectError::LinkMismatch)?;
-        let checked = pq::verify_link(client.origin(), &account_id, &root, &answer.device_list, &authority, &confirmer_key, code.fingerprint());
-        let Some(checked) = checked else {
-            let _ = cancel_join(client, &signer, &account_id, &link_hash);
-            return Err(ConnectError::LinkMismatch);
+        let checked_answer = (|| {
+            let confirmer_key =
+                point(&answer.confirmer.public_key).ok_or(ConnectError::BadAnswer)?;
+            if answer.account_id != account_id || !valid_device_id(&answer.confirmer.device_id) {
+                return Err(ConnectError::BadAnswer);
+            }
+            let authority = client.list_authority_for(&account_id)?;
+            let root = answer
+                .device_list
+                .first()
+                .and_then(|entry| entry.key.as_deref())
+                .and_then(point)
+                .ok_or(ConnectError::LinkMismatch)?;
+            let checked = pq::verify_link(
+                client.origin(),
+                &account_id,
+                &root,
+                &answer.device_list,
+                &authority,
+                &confirmer_key,
+                code.fingerprint(),
+            )
+            .ok_or(ConnectError::LinkMismatch)?;
+            Ok((confirmer_key, authority, root, checked))
+        })();
+        let (confirmer_key, authority, root, checked) = match checked_answer {
+            Ok(checked) => checked,
+            Err(error) => {
+                // The relay may already hold this exact pending request. Never leave
+                // it available for a late confirmation after rejecting its bootstrap.
+                let _ = cancel_join(client, &signer, &account_id, &link_hash);
+                return Err(error);
+            }
         };
-        let inviter_pq = checked.live.iter().find(|binding| binding.identity == answer.confirmer.public_key).ok_or(ConnectError::LinkMismatch)?.public_key.clone();
-        let words = safety_words(&account_id, code.expose(), &pq::link_device(&confirmer_key, &inviter_pq), &pq::link_device(signer.public_key(), &pq_public));
+        let inviter_pq = checked
+            .live
+            .iter()
+            .find(|binding| binding.identity == answer.confirmer.public_key)
+            .ok_or(ConnectError::LinkMismatch)?
+            .public_key
+            .clone();
+        let words = safety_words(
+            &account_id,
+            code.expose(),
+            &pq::link_device(&confirmer_key, &inviter_pq),
+            &pq::link_device(signer.public_key(), &pq_public),
+        );
         let list = checked.list.clone();
         let pq_authority = Some(pq::State::from_verified(&checked, authority.checkpoint));
         let request = Self {
@@ -3760,11 +4150,29 @@ impl JoinRequest {
             return Err(ConnectError::LinkMismatch);
         };
         let authority = client.list_authority_for(&account_id)?;
-        let (confirmer, checked) = list.live.iter().find_map(|key| {
-            pq::verify_link(client.origin(), &account_id, &root, &view.device_list, &authority, key, code.fingerprint()).map(|verified| (key.clone(), verified))
-        }).ok_or(ConnectError::LinkMismatch)?;
+        let (confirmer, checked) = list
+            .live
+            .iter()
+            .find_map(|key| {
+                pq::verify_link(
+                    client.origin(),
+                    &account_id,
+                    &root,
+                    &view.device_list,
+                    &authority,
+                    key,
+                    code.fingerprint(),
+                )
+                .map(|verified| (key.clone(), verified))
+            })
+            .ok_or(ConnectError::LinkMismatch)?;
         let pq_authority = Some(pq::State::from_verified(&checked, authority.checkpoint));
-        if !checked.live.iter().any(|binding| binding.identity == signer.public_key_b64u() && Some(binding.public_key.clone()) == signer.login_pq_public_key()) { return Err(ConnectError::LinkMismatch); }
+        if !checked.live.iter().any(|binding| {
+            binding.identity == signer.public_key_b64u()
+                && Some(binding.public_key.clone()) == signer.login_pq_public_key()
+        }) {
+            return Err(ConnectError::LinkMismatch);
+        }
         let own = signer.public_key().to_vec();
         let Some(name) = list
             .live
@@ -3812,7 +4220,9 @@ impl JoinRequest {
             return Ok(None);
         };
         let client = ConnectClient::new(&pending.origin)?;
-        if pending.pq_authority.is_none() { return Err(ConnectError::NotVerified); }
+        if pending.pq_authority.is_none() {
+            return Err(ConnectError::NotVerified);
+        }
         let signer = match AccountSigner::open(store)? {
             Some(signer) if signer.public_key_b64u() == pending.public_key => signer,
             _ => {
@@ -4007,12 +4417,28 @@ impl JoinRequest {
         })
         .filter(|list| list.name_of(own) == Some(self.device_name.as_str()))
         .ok_or(ConnectError::LinkMismatch)?;
-        let held = self.pq_authority.as_ref().ok_or(ConnectError::NotVerified)?;
+        let held = self
+            .pq_authority
+            .as_ref()
+            .ok_or(ConnectError::NotVerified)?;
         let authority = self.client.list_authority(token.value.as_str())?;
-        let checked = pq::verify(self.client.origin(), &account_id, &self.root, &view.device_list, &authority, &held.pin)
-            .filter(|verified| verified.live.iter().any(|binding| binding.identity == public_key && Some(binding.public_key.clone()) == self.signer.login_pq_public_key()))
-            .ok_or(ConnectError::LinkMismatch)?;
+        let checked = pq::verify(
+            self.client.origin(),
+            &account_id,
+            &self.root,
+            &view.device_list,
+            &authority,
+            &held.pin,
+        )
+        .filter(|verified| {
+            verified.live.iter().any(|binding| {
+                binding.identity == public_key
+                    && Some(binding.public_key.clone()) == self.signer.login_pq_public_key()
+            })
+        })
+        .ok_or(ConnectError::LinkMismatch)?;
         let state = AccountState {
+            disk_revision: Default::default(),
             pq_authority: Some(pq::State::from_verified(&checked, authority.checkpoint)),
             v: STATE_VERSION,
             origin: self.client.origin().to_owned(),
@@ -4104,6 +4530,7 @@ mod tests {
 
     fn state() -> AccountState {
         AccountState {
+            disk_revision: Default::default(),
             pq_authority: None,
             v: 4,
             origin: "https://connect.example.test".to_owned(),

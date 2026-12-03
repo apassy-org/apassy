@@ -439,7 +439,7 @@ impl Core {
                 let own = using.keys.own_row_as(self.role)?;
                 if answer.kind == access::Choice::AllowOnce {
                     answer.signature = input.signature.ok_or_else(unavailable)?;
-                    if let enrollment = &using.keys.owner_approval {
+                    if let Some(enrollment) = &using.keys.owner_approval {
                         enrollment
                             .verify_access(own.kind, &card, &answer, now())
                             .map_err(|_| unavailable())?;

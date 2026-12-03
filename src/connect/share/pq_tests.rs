@@ -388,3 +388,82 @@ fn repin_keeps_old_pq_bindings_only_for_anchored_history() {
     );
     assert!(pin.pq_authority.is_none());
 }
+
+#[test]
+fn pq_share_code_has_full_digest_and_strict_bootstrap_refuses_historical_truncation() {
+    let (root, device) = ([4; 65], [5; 65]);
+    let digest = share_fingerprint_v2(&root, &device);
+    assert_eq!(
+        digest,
+        "3ff3a7a8f9bef948fcc96ad16ca869352d0c56cc1038bde18d12bdd8d613add1"
+    );
+    let code = ShareCode::generate_v2("acc_aaaaaaaaab", &root, &device).unwrap();
+    assert_eq!(code.expose().len(), 155);
+    assert_eq!(code.fingerprint(), digest);
+    let parsed = ShareCode::parse_v2(&format!("  {}\n", code.expose())).unwrap();
+    assert_eq!(parsed.link_hash(), code.link_hash());
+    assert!(!format!("{code:?}").contains(code.expose()));
+    let prefix = format!("apassy_shr_acc_aaaaaaaaab_{}_", "ab".repeat(32));
+    for invalid in [
+        format!("{prefix}{}", &digest[..63]),
+        format!("{prefix}{digest}a"),
+        format!("{prefix}{}", digest.to_uppercase()),
+        format!("{prefix}{}z", &digest[..63]),
+        format!("apassy_shr_acc_aaaaaaaaab_{}_{digest}", "ab".repeat(31)),
+        format!("apassy_shr_acc_AAAAAAAAAB_{}_{digest}", "ab".repeat(32)),
+        format!("apassy_alk_acc_aaaaaaaaab_{}_{digest}", "ab".repeat(32)),
+    ] {
+        assert!(ShareCode::parse(&invalid).is_none());
+        assert!(ShareCode::parse_v2(&invalid).is_none());
+    }
+    let truncated = format!("{prefix}{}", &digest[..32]);
+    assert!(ShareCode::parse(&truncated).is_some());
+    assert!(ShareCode::parse_v2(&truncated).is_none());
+    let historical = ShareCode::generate("acc_aaaaaaaaab", &root, &device).unwrap();
+    assert!(ShareCode::parse(historical.expose()).is_some());
+    assert!(ShareCode::parse_v2(historical.expose()).is_none());
+    assert!(ShareCode::generate_v2("acc_invalid", &root, &device).is_err());
+    assert_ne!(digest, share_fingerprint_v2(&device, &root));
+    assert_ne!(digest, share_fingerprint_v2(&[3; 65], &device));
+    assert_ne!(digest, share_fingerprint_v2(&root, &[3; 65]));
+    assert_ne!(
+        share_fingerprint_v2(b"ab", b"c"),
+        share_fingerprint_v2(b"a", b"bc")
+    );
+}
+
+#[test]
+fn pq_share_qr_binds_each_authority_and_inviting_device_contributor() {
+    let peer = Fixture::new("acc_xxxxxxxxxb");
+    let root = peer.signer.public_key();
+    let fingerprint = |state: &list_authority::State| {
+        let (root, device) = pq_share_keys(root, root, state).unwrap();
+        share_fingerprint_v2(&root, &device)
+    };
+    let expected = fingerprint(&peer.state);
+    let mut changed = peer.state.clone();
+    changed.pin.root_public_key.push('A');
+    assert_ne!(expected, fingerprint(&changed));
+    changed = peer.state.clone();
+    changed.pin.root_identity.push('A');
+    assert_ne!(expected, fingerprint(&changed));
+    changed = peer.state.clone();
+    changed.pin.epoch += 1;
+    assert_ne!(expected, fingerprint(&changed));
+    changed = peer.state.clone();
+    changed.pin.checkpoint.push('A');
+    assert_ne!(expected, fingerprint(&changed));
+    changed = peer.state.clone();
+    changed.live[0].public_key.push('A');
+    assert_ne!(expected, fingerprint(&changed));
+    let (other_root, device) = pq_share_keys(&[4; 65], root, &peer.state).unwrap();
+    assert_ne!(expected, share_fingerprint_v2(&other_root, &device));
+    changed = peer.state.clone();
+    changed.live[0].identity = encode_b64u(&[4; 65]);
+    assert!(pq_share_keys(root, root, &changed).is_none());
+    let (root_commitment, other_device) = pq_share_keys(root, &[4; 65], &changed).unwrap();
+    assert_ne!(
+        expected,
+        share_fingerprint_v2(&root_commitment, &other_device)
+    );
+}

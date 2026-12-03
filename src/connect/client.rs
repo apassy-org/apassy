@@ -970,18 +970,30 @@ impl ConnectClient {
         self.post("/v1/account", None, body)
     }
 
-    pub(super) fn list_authority(&self, token: &str) -> Result<super::list_authority::Authority, ConnectError> {
+    pub(super) fn list_authority(
+        &self,
+        token: &str,
+    ) -> Result<super::list_authority::Authority, ConnectError> {
         self.list_authority_pages("/v1/account/list-authority", Some(token))
     }
 
-    pub(super) fn list_authority_for(&self, account: &str) -> Result<super::list_authority::Authority, ConnectError> {
-        if !super::words::valid_account_id(account) { return Err(ConnectError::Invalid); }
+    pub(super) fn list_authority_for(
+        &self,
+        account: &str,
+    ) -> Result<super::list_authority::Authority, ConnectError> {
+        if !super::words::valid_account_id(account) {
+            return Err(ConnectError::Invalid);
+        }
         self.list_authority_pages(&format!("/v1/account/list-authority/{account}"), None)
     }
 
     /// Each page stays under the normal response cap. The checkpoint must be identical
     /// and proof versions contiguous across pages; a concurrent fork cannot be spliced.
-    fn list_authority_pages(&self, path: &str, bearer: Option<&str>) -> Result<super::list_authority::Authority, ConnectError> {
+    fn list_authority_pages(
+        &self,
+        path: &str,
+        bearer: Option<&str>,
+    ) -> Result<super::list_authority::Authority, ConnectError> {
         #[derive(Deserialize)]
         struct Page {
             checkpoint: super::list_authority::Checkpoint,
@@ -993,30 +1005,64 @@ impl ConnectClient {
         let mut result: Option<super::list_authority::Authority> = None;
         loop {
             let page: Page = self.get(&format!("{path}?after={after}"), bearer)?;
-            if page.entries.len() > 128 || page.checkpoint.version == 0 || page.checkpoint.version > super::trust::MAX_LIST as u64 { return Err(ConnectError::BadAnswer); }
-            let authority = result.get_or_insert_with(|| super::list_authority::Authority { checkpoint: page.checkpoint.clone(), entries: Vec::new() });
-            if authority.checkpoint != page.checkpoint { return Err(ConnectError::BadAnswer); }
+            if page.entries.len() > 128
+                || page.checkpoint.version == 0
+                || page.checkpoint.version > super::trust::MAX_LIST as u64
+            {
+                return Err(ConnectError::BadAnswer);
+            }
+            let authority = result.get_or_insert_with(|| super::list_authority::Authority {
+                checkpoint: page.checkpoint.clone(),
+                entries: Vec::new(),
+            });
+            if authority.checkpoint != page.checkpoint {
+                return Err(ConnectError::BadAnswer);
+            }
             for proof in page.entries {
                 let expected = authority.checkpoint.version + authority.entries.len() as u64 + 1;
-                if proof.version != expected || expected > super::trust::MAX_LIST as u64 { return Err(ConnectError::BadAnswer); }
+                if proof.version != expected || expected > super::trust::MAX_LIST as u64 {
+                    return Err(ConnectError::BadAnswer);
+                }
                 authority.entries.push(proof);
             }
             match page.next_version {
                 None => return result.ok_or(ConnectError::BadAnswer),
-                Some(next) if next > after && next < super::trust::MAX_LIST as u64
-                    && authority.entries.last().is_some_and(|proof| proof.version == next) => after = next,
+                Some(next)
+                    if next > after
+                        && next < super::trust::MAX_LIST as u64
+                        && authority
+                            .entries
+                            .last()
+                            .is_some_and(|proof| proof.version == next) =>
+                {
+                    after = next
+                }
                 Some(_) => return Err(ConnectError::BadAnswer),
             }
         }
     }
 
-    pub(super) fn checkpoint_authority(&self, token: &str, checkpoint: &super::list_authority::Checkpoint) -> Result<(), ConnectError> {
-        let _: serde_json::Value = self.post("/v1/account/list-authority", Some(token), checkpoint)?;
+    pub(super) fn checkpoint_authority(
+        &self,
+        token: &str,
+        checkpoint: &super::list_authority::Checkpoint,
+    ) -> Result<(), ConnectError> {
+        let _: serde_json::Value =
+            self.post("/v1/account/list-authority", Some(token), checkpoint)?;
         Ok(())
     }
 
-    pub(super) fn stage_authority(&self, token: &str, stage: &super::list_authority::Stage) -> Result<(), ConnectError> {
-        let _: serde_json::Value = self.send(json_request("PUT", "/v1/account/list-authority", Some(token), stage))?;
+    pub(super) fn stage_authority(
+        &self,
+        token: &str,
+        stage: &super::list_authority::Stage,
+    ) -> Result<(), ConnectError> {
+        let _: serde_json::Value = self.send(json_request(
+            "PUT",
+            "/v1/account/list-authority",
+            Some(token),
+            stage,
+        ))?;
         Ok(())
     }
 
