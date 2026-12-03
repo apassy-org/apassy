@@ -223,8 +223,9 @@ fn go(app: &mut DesktopApp, place: Place) {
 pub(super) fn shortcuts(app: &mut DesktopApp, ctx: &egui::Context) {
     use eframe::egui::{Key, Modifiers};
 
+    // A check of the question window does not hold the lock: the lock ends it.
     #[cfg(feature = "vault")]
-    if app.owner.check.is_none() && kit::shortcut(ctx, Modifiers::COMMAND, Key::L) {
+    if !app.owner_check_in_main_window() && kit::shortcut(ctx, Modifiers::COMMAND, Key::L) {
         app.lock_vault(Some(ctx));
         return;
     }
@@ -232,7 +233,7 @@ pub(super) fn shortcuts(app: &mut DesktopApp, ctx: &egui::Context) {
     let busy = app.ui.sheet.is_some()
         || app.pending_delete
         || app.owner_ui.fresh_token.is_some()
-        || app.owner.check.is_some()
+        || app.owner_check_in_main_window()
         || app.learning.inspected.is_some();
     #[cfg(not(feature = "vault"))]
     let busy = app.ui.sheet.is_some() || app.pending_delete;
@@ -557,7 +558,7 @@ pub(super) fn sheets(app: &mut DesktopApp, ctx: &egui::Context) {
     };
     // Escape closes the top sheet, but not while the owner check is open over it.
     #[cfg(feature = "vault")]
-    let checking = app.owner.check.is_some();
+    let checking = app.owner_check_in_main_window();
     #[cfg(not(feature = "vault"))]
     let checking = false;
     #[cfg(feature = "vault")]

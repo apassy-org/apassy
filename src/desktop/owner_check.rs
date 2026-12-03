@@ -3210,6 +3210,17 @@ impl DesktopApp {
         self.owner.check.is_some()
     }
 
+    /// An owner check shows over the main window, so its keys belong to the check: Escape
+    /// does not close the sheet below it, and the shortcuts and ⌘S wait. The check of a
+    /// question that the question window shows is in that window only
+    /// (`ui::owner_check_view::draw`): the main window keeps its keyboard and menus.
+    pub(crate) fn owner_check_in_main_window(&self) -> bool {
+        self.owner
+            .check
+            .as_ref()
+            .is_some_and(|dialog| dialog.question.is_none())
+    }
+
     /// The owner acted on the check of the question window (typed or confirmed the
     /// passphrase, chose Touch ID, system authentication or "Use Passphrase"): it is no
     /// longer automatic, so a browser request is busy instead of ending it.
@@ -4602,6 +4613,13 @@ impl DesktopApp {
     /// Lock the vault. Waiting runs end and stay in the inbox. Typed secrets and their
     /// undo history are erased (key-memory review F1, F3).
     pub(crate) fn lock_vault(&mut self, ctx: Option<&egui::Context>) {
+        // The check of the question window ends first, as its Cancel ends it: Touch ID
+        // stops through its `AuthCancel`, and nothing is answered. Left open, it would
+        // outlive the session it was for and hold the unlock screen. A check over the
+        // main window stays as it was.
+        if self.owner.check.is_some() && !self.owner_check_in_main_window() {
+            self.close_owner_check(ctx);
+        }
         self.owner.unlock.auto_started = false;
         self.owner.unlock.unlocking = None;
         self.owner.unlock.check_generation = None;

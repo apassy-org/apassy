@@ -789,7 +789,7 @@ pub(super) fn native_menu_context(
     ctx: &egui::Context,
 ) -> super::native_menu::Context {
     let focus = ctx.memory(|memory| memory.focused());
-    let owner_busy = app.owner.check.is_some()
+    let owner_busy = app.owner_check_in_main_window()
         || app.owner_ui.fresh_token.is_some()
         || app.learning.inspected.is_some();
     let blocked = owner_busy
@@ -1096,7 +1096,7 @@ pub(crate) fn close_sheet(app: &mut DesktopApp, ctx: &egui::Context) {
 /// ⌘S in a sheet. It does nothing while the owner check is over the sheet.
 pub(crate) fn save_pressed(app: &DesktopApp, ctx: &egui::Context) -> bool {
     #[cfg(feature = "vault")]
-    if app.owner.check.is_some() {
+    if app.owner_check_in_main_window() {
         return false;
     }
     let _ = app;
