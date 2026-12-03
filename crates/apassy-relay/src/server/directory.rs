@@ -451,7 +451,8 @@ fn migrate_accounts(conn: &Connection) -> RelayResult<()> {
         add_share_marks(conn)?;
     }
     conn.execute_batch(LOGIN_PQ).map_err(db)?;
-    conn.execute_batch(super::list_authority::SCHEMA).map_err(db)?;
+    conn.execute_batch(super::list_authority::SCHEMA)
+        .map_err(db)?;
     conn.pragma_update(None, "user_version", DIRECTORY_VERSION)
         .map_err(db)
 }
@@ -466,7 +467,8 @@ fn finish_accounts_step(conn: &Connection) -> RelayResult<()> {
     add_share_marks(conn)?;
     add_rotation_device(conn)?;
     conn.execute_batch(LOGIN_PQ).map_err(db)?;
-    conn.execute_batch(super::list_authority::SCHEMA).map_err(db)
+    conn.execute_batch(super::list_authority::SCHEMA)
+        .map_err(db)
 }
 
 /// The SQL that `sqlite_master` holds for the table or index `name`, or `None`.

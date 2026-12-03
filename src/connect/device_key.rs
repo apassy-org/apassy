@@ -745,9 +745,15 @@ impl AccountSigner {
             return Err(ConnectError::TagRefused);
         }
         let mut signature = vec![0; LOGIN_PQ_SIGNATURE_BYTES];
-        let written = self.login_pq.as_ref().ok_or(ConnectError::KeyLost)?
-            .sign(message, &mut signature).map_err(|_| ConnectError::Local)?;
-        if written != LOGIN_PQ_SIGNATURE_BYTES { return Err(ConnectError::Local); }
+        let written = self
+            .login_pq
+            .as_ref()
+            .ok_or(ConnectError::KeyLost)?
+            .sign(message, &mut signature)
+            .map_err(|_| ConnectError::Local)?;
+        if written != LOGIN_PQ_SIGNATURE_BYTES {
+            return Err(ConnectError::Local);
+        }
         Ok(signature)
     }
 

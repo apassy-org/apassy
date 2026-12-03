@@ -656,6 +656,7 @@ impl QuestionsClient {
                     })
                     .map(|code| safety_words(&team, &code.code, &public_key));
                 Some(PendingLink {
+                    standalone_enrollment: None,
                     id: view.id,
                     device_name: view.device_name,
                     approval_enrollment: view.approval_enrollment,

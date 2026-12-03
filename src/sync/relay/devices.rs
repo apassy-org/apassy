@@ -147,6 +147,16 @@ pub struct PendingLink {
     /// before that code): it can only be refused.
     pub safety: Option<String>,
     pub approval_enrollment: Option<crate::questions::device_link::ApprovalLinkEnrollment>,
+    pub standalone_enrollment: Option<super::standalone_pair::Enrollment>,
+}
+
+impl PendingLink {
+    pub fn enrollment_digest(&self) -> Option<String> {
+        self.standalone_enrollment
+            .as_ref()
+            .and_then(|e| e.digest())
+            .or_else(|| self.approval_enrollment.as_ref().and_then(|e| e.digest()))
+    }
 }
 
 #[derive(Deserialize)]
@@ -160,6 +170,8 @@ struct LinkView {
     expires_at: u64,
     #[serde(default)]
     pub approval_enrollment: Option<crate::questions::device_link::ApprovalLinkEnrollment>,
+    #[serde(default)]
+    standalone_enrollment: Option<super::standalone_pair::Enrollment>,
 }
 
 /// `request` of a device call, bound to `session`: a lock ends it at once.
@@ -175,7 +187,7 @@ fn ended<T>(session: &Session, result: Result<T, ApiError>) -> Result<T, SyncErr
 
 impl RelaySync {
     /// The session of `key`: the one in memory, or one from the unlocked vault.
-    fn session_from(&self, key: KeySource<'_>) -> Result<Arc<Session>, SyncError> {
+    pub(super) fn session_from(&self, key: KeySource<'_>) -> Result<Arc<Session>, SyncError> {
         match key {
             KeySource::Vault(vault) => self.session(vault),
             KeySource::Memory => super::lock(&self.session)
@@ -194,6 +206,20 @@ impl RelaySync {
     /// `POST /v1/devices/links`: a new link code for another Mac.
     pub fn create_link<'a>(&self, key: impl Into<KeySource<'a>>) -> Result<LinkCode, SyncError> {
         let session = self.session_from(key.into())?;
+        if !session.key.is_account() {
+            session.require_standalone_sync()?;
+            let saved = super::super::standalone_store::platform_load_authenticated(
+                session.url.as_str(),
+                &session.team_id,
+                session.device_id().ok_or(SyncError::NotEnabled)?,
+                session.key.public_key(),
+            )
+            .map_err(|_| SyncError::StandaloneEnrollmentRequired)?
+            .ok_or(SyncError::StandaloneEnrollmentRequired)?;
+            if saved.owner.is_none() {
+                return Err(SyncError::StandaloneEnrollmentRequired);
+            }
+        }
         #[derive(Deserialize)]
         struct Created {
             secret: String,
@@ -265,6 +291,7 @@ impl RelaySync {
                 id: view.id,
                 device_name: view.device_name,
                 approval_enrollment: view.approval_enrollment,
+                standalone_enrollment: view.standalone_enrollment,
                 public_key,
                 created_at: view.created_at,
                 expires_at: view.expires_at,
@@ -283,6 +310,16 @@ impl RelaySync {
         link: &PendingLink,
     ) -> Result<DeviceView, SyncError> {
         let key = key.into();
+        if !self.session_from(key)?.key.is_account() {
+            return Err(SyncError::StandaloneEnrollmentRequired);
+        }
+        self.confirm_link_inner(key, link)
+    }
+    pub(super) fn confirm_link_inner(
+        &self,
+        key: KeySource<'_>,
+        link: &PendingLink,
+    ) -> Result<DeviceView, SyncError> {
         let safety = link
             .safety
             .as_deref()
@@ -298,7 +335,7 @@ impl RelaySync {
                         "POST",
                         &path,
                         Some(bearer),
-                        &serde_json::json!({"safety": safety, "approval_enrollment_digest": link.approval_enrollment.as_ref().and_then(|e|e.digest())}),
+                        &serde_json::json!({"safety": safety, "approval_enrollment_digest": link.enrollment_digest()}),
                     ),
                 ),
             )
@@ -355,6 +392,11 @@ impl RelaySync {
         device_id: u64,
     ) -> Result<(), SyncError> {
         let session = self.session_from(key.into())?;
+        if !session.key.is_account() {
+            // Removing a relay row cannot revoke a cryptographic writer. The owner
+            // must publish a signed registry revocation through the enrollment flow.
+            return Err(SyncError::StandaloneAuthorityChanged);
+        }
         session.ask_again();
         let path = format!("/v1/devices/{device_id}");
         ended(

@@ -926,6 +926,16 @@ pub enum OwnerRequest {
         account_id: String,
     },
     /// "New Recovery Code…" of the Apassy Connect account (section 9.1).
+    RevokeStandaloneSync {
+        vault: String,
+        device_id: u64,
+        device_name: String,
+        action: OwnerAction,
+    },
+    AuthorizeStandaloneSync {
+        vault: String,
+        action: OwnerAction,
+    },
     EnableConnectPqAuthority {
         account_id: String,
         list_version: u64,
@@ -1724,6 +1734,8 @@ impl OwnerRequest {
             Self::DeleteConnectAccount { account_id } => OwnerAction::DeleteConnectAccount {
                 account_id: account_id.clone(),
             },
+            Self::RevokeStandaloneSync { action, .. } => action.clone(),
+            Self::AuthorizeStandaloneSync { action, .. } => action.clone(),
             Self::EnableConnectPqAuthority {
                 account_id,
                 list_version,
@@ -2321,6 +2333,13 @@ impl OwnerRequest {
                 ..
             } => public_link_text(name, secrets, *expires_at, *one_time, addresses),
             Self::DeleteConnectAccount { .. } => "Delete your Apassy Connect account? The plan ends now, and every vault copy, device, and link of the account is deleted at Connect. Your vaults stay on your devices.".to_owned(),
+            Self::RevokeStandaloneSync { device_name, action, .. } => format!("Remove {device_name} from your node sync? Its local vault remains. This revokes its exact enrolled writer permanently. {action:?}"),
+            Self::AuthorizeStandaloneSync { action, .. } => match action {
+                OwnerAction::AuthorizeStandaloneSync { origin, transport_pin, team_id, device_id, identity, writer_fingerprint, root_fingerprint, epoch, checkpoint } => format!(
+                    "Authorize your node sync at {origin}? Transport pin: {transport_pin:?}. Team: {team_id}. Device: {device_id}. Identity: {identity}. Writer fingerprint: {writer_fingerprint}. Root fingerprint: {root_fingerprint}. Epoch: {epoch}. Locally verified checkpoint: {checkpoint:?}. Keep this root fingerprint to compare on the node when upgrading an existing team."
+                ),
+                _ => "This sync authority request is invalid.".to_owned(),
+            },
             Self::EnableConnectPqAuthority { account_id, list_version, list_head, root_fingerprint } => format!(
                 "Confirm this device's post-quantum account authority? Apassy verified account {account_id}, device history version {list_version}, head {list_head}. Confirm this device's root fingerprint: {root_fingerprint}. Your account and vault stores stay in place. This requires the recovery code you saved; it does not recover or delete the account."
             ),
@@ -3848,6 +3867,8 @@ impl DesktopApp {
             | OwnerRequest::ConfirmQuestionsDevice { vault, link_id, .. } => {
                 self.relay_confirm_link(&vault, link_id, proof);
             }
+            OwnerRequest::RevokeStandaloneSync { vault, device_id, device_name, .. } => self.relay_revoke_standalone(&vault, device_id, &device_name, proof),
+            OwnerRequest::AuthorizeStandaloneSync { vault, .. } => self.relay_authorize_standalone(&vault, proof),
             OwnerRequest::EnableRelayQuestions { relay_url, team_id } => {
                 self.questions_enable_with(relay_url, team_id, proof);
             }

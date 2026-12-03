@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 
 /// The fake relay names the sync module of the app `relay_api` in its parent module.
 #[cfg(feature = "vault")]
+use apassy::connect as connect_api;
+#[cfg(feature = "vault")]
 use apassy::sync as relay_api;
 
 #[cfg(feature = "vault")]

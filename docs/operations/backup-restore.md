@@ -59,6 +59,10 @@ Apassy then does these steps:
 
 Phone and Apple Watch remote approval authority stays suspended, including when restoring a backup made before ML-DSA approval enrollment. Syncing current or delayed device rows does not lift this suspension. Pair each current device again with owner confirmation; only that newly enrolled device becomes authorized. Existing enrollment and revocation records remain in the file, and unrelated membership credentials and item data are preserved.
 
+Standalone relay sync also pauses in a restored file until fresh owner-confirmed writer enrollment completes and the relay's authenticated authority is read back. This applies on the original Mac too: finding the original writer key in protected local storage does not authorize the restored copy. The active original vault, its protected keys, account-backed sync, encrypted contents, and offline unlock are unchanged. A normal sync merge cannot clear the restored file's marker; exporting a migration proposal alone cannot clear it either.
+
+This barrier applies to Apassy's supported **Restore** operation. A raw file clone that bypasses Restore and retains the same protected device state may be indistinguishable from the original; this does not claim raw-clone detection.
+
 The restored vault does not trust the agent authority in the backup. An old or changed backup can have wrong settings. For example, a connector can send the token to another host, or a production item can have a staging declaration.
 
 1. Unlock the restored vault.

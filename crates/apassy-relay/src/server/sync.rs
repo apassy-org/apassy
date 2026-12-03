@@ -158,6 +158,23 @@ pub fn is_snapshot_name(name: &str) -> bool {
         .is_some_and(|version| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Deliberately deleted ciphertext never resets the signed history/version floor.
+fn snapshot_deleted(conn: &Connection, version: u64) -> RelayResult<bool> {
+    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='standalone_sync_retention')",[],|r|r.get(0)).map_err(db)?;
+    if !exists {
+        return Ok(false);
+    }
+    let floor: Option<i64> = conn
+        .query_row(
+            "SELECT deleted_through FROM standalone_sync_retention WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db)?;
+    Ok(floor.is_some_and(|floor| version <= to_u(floor)))
+}
+
 /// Offline recovery check: current and previous heads must have regular snapshots
 /// of their declared length and SHA-256. Older heads are chain metadata: their
 /// snapshots are intentionally pruned by push (SPEC 24), so they need no file.
@@ -178,6 +195,9 @@ pub fn verify_snapshots(conn: &Connection, dir: &Path) -> RelayResult<()> {
         .map_err(db)?;
     for row in rows {
         let (version, size, digest) = row.map_err(db)?;
+        if snapshot_deleted(conn, version)? {
+            continue;
+        }
         let path = dir.join(format!("{version}.bin"));
         let failed = || {
             RelayError::internal(format!(
@@ -362,6 +382,7 @@ pub fn view(conn: &Connection, since: u64) -> RelayResult<SyncHeadView> {
     let receipts = receipts(conn)?;
     let Some(head) = current(conn)? else {
         return Ok(SyncHeadView {
+            snapshot_deleted: false,
             version: 0,
             head: None,
             signature: None,
@@ -411,6 +432,7 @@ pub fn view(conn: &Connection, since: u64) -> RelayResult<SyncHeadView> {
     let signers = signers(conn, &signed)?;
     let current = entry(&head);
     Ok(SyncHeadView {
+        snapshot_deleted: snapshot_deleted(conn, head.version)?,
         version: head.version,
         head: Some(current.head),
         signature: Some(current.signature),
@@ -715,8 +737,15 @@ pub fn push(
         key.as_deref()
             .is_some_and(|key| request.head.verifies_pq(key))
     } else {
-        // Standalone legacy teams have their own explicit P-256 trust contract.
-        request.head.verifies(&public_key)
+        core.store.with(|conn| {
+            super::standalone_authority::verifies_head_on(
+                core,
+                conn,
+                device,
+                &public_key,
+                &request.head,
+            )
+        })?
     };
     let check = if head.team != core.team || head.device != device {
         Some("device")
@@ -795,6 +824,11 @@ pub fn push(
         .sync_commit
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    // Registry activation also takes sync_commit. Recheck the token after that
+    // lock so a pre-activation lease cannot slip past the final writer check.
+    if device_of(&reauth()?)? != device {
+        return Err(RelayError::unauthenticated().into());
+    }
     let latest = core.store.with(current)?;
     let latest_version = latest.as_ref().map_or(0, |row| row.version);
     let latest_hash = latest
@@ -826,6 +860,17 @@ pub fn push(
             )
             .map_err(db)?;
         if !live {
+            return Err(RelayError::unauthenticated());
+        }
+        if core.kind != crate::api::TeamKind::Account
+            && !super::standalone_authority::verifies_head_on(
+                core,
+                tx,
+                device,
+                &public_key,
+                &request.head,
+            )?
+        {
             return Err(RelayError::unauthenticated());
         }
         tx.execute(
@@ -903,6 +948,9 @@ pub fn open_snapshot<'a>(
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let (latest, row) = core.store.with(|conn| {
+            if snapshot_deleted(conn, version)? {
+                return Err(missing());
+            }
             let row = conn
                 .query_row(
                     &format!("SELECT {HEAD_COLUMNS} FROM sync_head WHERE version = ?1"),
@@ -1056,7 +1104,13 @@ pub fn delete(core: &Core, by: &MemberAuth, if_match: u64, now: u64) -> SyncResu
     }
     core.store.tx(|tx| {
         crate::server::auth::require_member(tx, by, crate::server::auth::Need::Owner, now)?;
-        tx.execute("DELETE FROM sync_head", []).map_err(db)?;
+        if core.kind == crate::api::TeamKind::Account {
+            tx.execute("DELETE FROM sync_head", []).map_err(db)?;
+        } else {
+            // Preserve every signed chain byte. A subsequent owner upload advances
+            // this head instead of accepting an old version-1 signature again.
+            tx.execute("INSERT INTO standalone_sync_retention(id,deleted_through) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET deleted_through=max(deleted_through,excluded.deleted_through)", [to_i(latest)]).map_err(db)?;
+        }
         tx.execute("DELETE FROM sync_receipt", []).map_err(db)?;
         core.audit.write_on(
             tx,

@@ -32,6 +32,7 @@ pub mod qr;
 pub mod serve;
 pub mod service;
 pub mod status;
+pub mod sync_authority;
 pub mod team;
 pub mod up;
 
@@ -49,6 +50,8 @@ pub const USAGE: &str = "\
 apassy: the Apassy node without a window
 
 Commands
+  sync-authority --file FILE --confirm-root FULL_SHA256 [--json]
+                     Install the owner-authorized sync registry on this node.
   up [--port N] [--route direct|serve-tcp] [--push-gateway URL | --no-push]
      [--no-service] [--no-encrypt] [--no-pair] [--print-unit] [--json]
                      Check Tailscale, make the node's files, encrypt the key with
@@ -346,6 +349,7 @@ pub fn main(args: Vec<String>) -> i32 {
         "up" => up::command(rest),
         "uninstall" => up::uninstall(rest),
         "pair" => pair::command(rest),
+        "sync-authority" => sync_authority::command(rest),
         "status" => status::command(rest),
         "doctor" => doctor::command(rest),
         "help" | "--help" | "-h" => {

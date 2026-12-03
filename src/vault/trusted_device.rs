@@ -1727,7 +1727,7 @@ impl Vault {
     /// Only call after the existing owner-confirmation boundary has authenticated the
     /// full enrollment capsule and its ML-DSA proof of possession. Network bytes alone
     /// are not authorization. Staging itself never activates a key.
-    #[doc(hidden)]
+    #[cfg(test)]
     pub(crate) fn stage_owner_confirmed_approval_enrollment(
         &self,
         enrollment: OwnerApprovalEnrollment,
@@ -1756,6 +1756,7 @@ impl Vault {
     /// capsule. Callers must never pass an unverified relay advertisement here.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn register_owner_confirmed_approval_device(
         &mut self,
         uuid: &str,

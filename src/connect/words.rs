@@ -201,8 +201,14 @@ impl LinkCode {
     }
 
     /// New root-transfer code carrying a full cryptographic PQ root commitment.
-    pub fn generate_v2(account_id: &str, root_key: &[u8], confirmer_key: &[u8]) -> Result<Self, ConnectError> {
-        if !valid_account_id(account_id) { return Err(ConnectError::Invalid); }
+    pub fn generate_v2(
+        account_id: &str,
+        root_key: &[u8],
+        confirmer_key: &[u8],
+    ) -> Result<Self, ConnectError> {
+        if !valid_account_id(account_id) {
+            return Err(ConnectError::Invalid);
+        }
         let secret = random::<LINK_BYTES>()?;
         let mut text = Zeroizing::new(String::with_capacity(LINK_CODE_V2_LEN));
         text.push_str(LINK_PREFIX);
@@ -228,7 +234,14 @@ impl LinkCode {
         let fingerprint = rest.strip_prefix('_')?;
         (valid_account_id(account)
             && is_hex(secret, 64)
-            && is_hex(fingerprint, if text.len() == LINK_CODE_V2_LEN { 64 } else { FINGERPRINT_BYTES * 2 }))
+            && is_hex(
+                fingerprint,
+                if text.len() == LINK_CODE_V2_LEN {
+                    64
+                } else {
+                    FINGERPRINT_BYTES * 2
+                },
+            ))
         .then(|| Self(Zeroizing::new(text.to_owned())))
     }
 
@@ -287,11 +300,12 @@ pub fn share_fingerprint_v2(root_key: &[u8], inviter_key: &[u8]) -> String {
     hex_lower(&sha256(&message)).to_string()
 }
 
-/// A share code: `apassy_shr_<account id>_<64 hex>_<32 hex fingerprint>` (section 16.2).
-/// The device of the account that shares makes it and keeps it in memory; it never reaches
-/// Connect, which sees only [`ShareCode::link_hash`]. The fingerprint
-/// ([`share_fingerprint`]) lets the other account check the root and the inviting device
-/// that Connect names. Debug is redacted; the text is erased on drop.
+/// A share code: `apassy_shr_<account id>_<64 hex>_<64 hex fingerprint>`.
+/// Historical codes carry a 32-hex fingerprint and are never accepted for new PQ
+/// bootstraps. The sharing device keeps the code in memory; Connect sees only
+/// [`ShareCode::link_hash`]. The full fingerprint ([`share_fingerprint_v2`]) binds the
+/// authenticated root and inviting device transcripts. Debug is redacted; the text is
+/// erased on drop.
 pub struct ShareCode(Zeroizing<String>);
 
 impl fmt::Debug for ShareCode {
@@ -329,9 +343,13 @@ impl ShareCode {
         root_key: &[u8],
         inviter_key: &[u8],
     ) -> Result<Self, ConnectError> {
-        if !valid_account_id(account_id) { return Err(ConnectError::Invalid); }
+        if !valid_account_id(account_id) {
+            return Err(ConnectError::Invalid);
+        }
         let secret = random::<LINK_BYTES>()?;
-        let mut text = Zeroizing::new(String::with_capacity(SHARE_PREFIX.len() + 14 + 1 + 64 + 1 + 64));
+        let mut text = Zeroizing::new(String::with_capacity(
+            SHARE_PREFIX.len() + 14 + 1 + 64 + 1 + 64,
+        ));
         text.push_str(SHARE_PREFIX);
         text.push_str(account_id);
         text.push('_');
@@ -360,7 +378,14 @@ impl ShareCode {
         let fingerprint = rest.strip_prefix('_')?;
         (valid_account_id(account)
             && is_hex(secret, 64)
-            && is_hex(fingerprint, if text.len() == LINK_CODE_LEN { FINGERPRINT_BYTES * 2 } else { 64 }))
+            && is_hex(
+                fingerprint,
+                if text.len() == LINK_CODE_LEN {
+                    FINGERPRINT_BYTES * 2
+                } else {
+                    64
+                },
+            ))
         .then(|| Self(Zeroizing::new(text.to_owned())))
     }
 
@@ -487,10 +512,17 @@ impl RecoveryCode {
 
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
-        let encoded = text.strip_prefix(RECOVERY_PREFIX).map(|hex| (hex, RECOVERY_BYTES))
-            .or_else(|| text.strip_prefix(LEGACY_RECOVERY_PREFIX).map(|hex| (hex, 16)));
+        let encoded = text
+            .strip_prefix(RECOVERY_PREFIX)
+            .map(|hex| (hex, RECOVERY_BYTES))
+            .or_else(|| {
+                text.strip_prefix(LEGACY_RECOVERY_PREFIX)
+                    .map(|hex| (hex, 16))
+            });
         if let Some((hex, count)) = encoded {
-            if !is_hex(hex, count * 2) { return None; }
+            if !is_hex(hex, count * 2) {
+                return None;
+            }
             let mut bytes = Zeroizing::new(vec![0u8; count]);
             for (index, pair) in hex.as_bytes().chunks(2).enumerate() {
                 let digit = |byte: u8| match byte {
@@ -503,7 +535,9 @@ impl RecoveryCode {
         }
         let words = Zeroizing::new(text.to_lowercase());
         let count = words.split_whitespace().count();
-        if count != 16 && count != RECOVERY_BYTES { return None; }
+        if count != 16 && count != RECOVERY_BYTES {
+            return None;
+        }
         let mut bytes = Zeroizing::new(Vec::with_capacity(count));
         for word in words.split_whitespace() {
             bytes.push(u8::try_from(WORDS.iter().position(|known| *known == word)?).ok()?);
@@ -512,12 +546,21 @@ impl RecoveryCode {
     }
 
     pub fn words(&self) -> Zeroizing<String> {
-        Zeroizing::new(self.0.iter().map(|byte| WORDS[usize::from(*byte)])
-            .collect::<Vec<_>>().join(" "))
+        Zeroizing::new(
+            self.0
+                .iter()
+                .map(|byte| WORDS[usize::from(*byte)])
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
     }
 
     pub fn text(&self) -> Zeroizing<String> {
-        let prefix = if self.0.len() == 16 { LEGACY_RECOVERY_PREFIX } else { RECOVERY_PREFIX };
+        let prefix = if self.0.len() == 16 {
+            LEGACY_RECOVERY_PREFIX
+        } else {
+            RECOVERY_PREFIX
+        };
         let mut text = Zeroizing::new(String::from(prefix));
         text.push_str(&hex_lower(&self.0));
         text
@@ -655,10 +698,20 @@ pub fn recovery_authority_message(
     authority: &RecoveryAuthority,
 ) -> Vec<u8> {
     let mut message = RECOVER_AUTHORITY_TAG.to_vec();
-    let checkpoint = super::list_authority::checkpoint_message(origin, account, &authority.checkpoint);
-    for value in [origin.as_bytes(), account.as_bytes(), name.as_bytes(), platform.as_bytes(),
-        identity.as_bytes(), authority.public_key.as_bytes(), next_recovery.as_bytes(),
-        statement.as_bytes(), checkpoint.as_slice(), authority.checkpoint.signature.as_bytes()] {
+    let checkpoint =
+        super::list_authority::checkpoint_message(origin, account, &authority.checkpoint);
+    for value in [
+        origin.as_bytes(),
+        account.as_bytes(),
+        name.as_bytes(),
+        platform.as_bytes(),
+        identity.as_bytes(),
+        authority.public_key.as_bytes(),
+        next_recovery.as_bytes(),
+        statement.as_bytes(),
+        checkpoint.as_slice(),
+        authority.checkpoint.signature.as_bytes(),
+    ] {
         message.extend_from_slice(&(value.len() as u64).to_be_bytes());
         message.extend_from_slice(value);
     }
@@ -668,24 +721,56 @@ pub fn recovery_authority_message(
 /// Validate the new root from the recovering person's locally chosen device keys.
 /// The result is suitable for a durable pin, never a pin learned from a relay view.
 pub fn recovery_authority_state(
-    origin: &str, account: &str, identity: &str, name: &str, statement: &str,
+    origin: &str,
+    account: &str,
+    identity: &str,
+    name: &str,
+    statement: &str,
     authority: &RecoveryAuthority,
 ) -> Option<super::list_authority::State> {
     use super::{list_authority as pq, trust};
     let checkpoint = &authority.checkpoint;
-    if checkpoint.epoch != 1 || checkpoint.version != 1 || checkpoint.by != identity
-        || checkpoint.devices != [pq::DeviceBinding { identity: identity.to_owned(), public_key: authority.public_key.clone() }]
+    if checkpoint.epoch != 1
+        || checkpoint.version != 1
+        || checkpoint.by != identity
+        || checkpoint.devices
+            != [pq::DeviceBinding {
+                identity: identity.to_owned(),
+                public_key: authority.public_key.clone(),
+            }]
         || !checkpoint.peers.is_empty()
-    { return None; }
+    {
+        return None;
+    }
     let root = trust::point(identity)?;
     let entry = trust::ListEntry {
-        version: 1, op: "root".to_owned(), key: Some(identity.to_owned()), link_hash: None,
-        name: Some(name.to_owned()), by: identity.to_owned(), signature: Some(statement.to_owned()),
-        account_id: None, root: None, team_id: None,
+        version: 1,
+        op: "root".to_owned(),
+        key: Some(identity.to_owned()),
+        link_hash: None,
+        name: Some(name.to_owned()),
+        by: identity.to_owned(),
+        signature: Some(statement.to_owned()),
+        account_id: None,
+        root: None,
+        team_id: None,
     };
     let local = trust::verify_list(origin, account, &root, &[entry])?;
-    let pin = pq::pin_checkpoint(origin, account, &local, checkpoint, identity, &authority.public_key)?;
-    Some(pq::State { pin, checkpoint: checkpoint.clone(), live: checkpoint.devices.clone(), removed: Vec::new(), peers: Vec::new() })
+    let pin = pq::pin_checkpoint(
+        origin,
+        account,
+        &local,
+        checkpoint,
+        identity,
+        &authority.public_key,
+    )?;
+    Some(pq::State {
+        pin,
+        checkpoint: checkpoint.clone(),
+        live: checkpoint.devices.clone(),
+        removed: Vec::new(),
+        peers: Vec::new(),
+    })
 }
 
 /// The recovery signing key; historical Ed25519 material is never generated.
@@ -724,12 +809,17 @@ pub fn verify_recovery(public_key: &[u8], message: &[u8], signature: &[u8]) -> b
     if is_pq_recovery_public_key(public_key) {
         signature.len() == RECOVERY_SIGNATURE_BYTES
             && aws_lc_rs::signature::UnparsedPublicKey::new(
-                &aws_lc_rs::signature::ML_DSA_65, &public_key[RECOVERY_KEY_MAGIC.len()..])
-                .verify(&recovery_proof(message), signature).is_ok()
+                &aws_lc_rs::signature::ML_DSA_65,
+                &public_key[RECOVERY_KEY_MAGIC.len()..],
+            )
+            .verify(&recovery_proof(message), signature)
+            .is_ok()
     } else {
-        public_key.len() == 32 && signature.len() == 64
+        public_key.len() == 32
+            && signature.len() == 64
             && ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
-                .verify(message, signature).is_ok()
+                .verify(message, signature)
+                .is_ok()
     }
 }
 
@@ -747,11 +837,17 @@ impl RecoveryKey {
         let seed = Zeroizing::new(sha256(&message));
         if code.len() == 16 {
             Ed25519KeyPair::from_seed_unchecked(&seed[..])
-                .map(RecoveryPair::Legacy).map(Self).map_err(|_| ConnectError::Local)
+                .map(RecoveryPair::Legacy)
+                .map(Self)
+                .map_err(|_| ConnectError::Local)
         } else {
             aws_lc_rs::signature::PqdsaKeyPair::from_seed(
-                &aws_lc_rs::signature::ML_DSA_65_SIGNING, &seed[..])
-                .map(RecoveryPair::MlDsa65).map(Self).map_err(|_| ConnectError::Local)
+                &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+                &seed[..],
+            )
+            .map(RecoveryPair::MlDsa65)
+            .map(Self)
+            .map_err(|_| ConnectError::Local)
         }
     }
 
@@ -775,8 +871,10 @@ impl RecoveryKey {
     /// version and algorithm in the signed bytes. Signing failures propagate.
     pub fn sign_recover(&self, message: &[u8]) -> Result<Vec<u8>, ConnectError> {
         let tag = super::device_key::RECOVER_TAG.as_bytes();
-        let historical = message.len() > tag.len() && message.starts_with(tag) && message[tag.len()] == 0;
-        let authority = message.len() > RECOVER_AUTHORITY_TAG.len() && message.starts_with(RECOVER_AUTHORITY_TAG);
+        let historical =
+            message.len() > tag.len() && message.starts_with(tag) && message[tag.len()] == 0;
+        let authority = message.len() > RECOVER_AUTHORITY_TAG.len()
+            && message.starts_with(RECOVER_AUTHORITY_TAG);
         if (!historical && !authority) || message.len() > 64 * 1024 {
             return Err(ConnectError::TagRefused);
         }
@@ -784,9 +882,12 @@ impl RecoveryKey {
             RecoveryPair::Legacy(pair) => Ok(pair.sign(message).as_ref().to_vec()),
             RecoveryPair::MlDsa65(pair) => {
                 let mut signature = vec![0u8; RECOVERY_SIGNATURE_BYTES];
-                let written = pair.sign(&recovery_proof(message), &mut signature)
+                let written = pair
+                    .sign(&recovery_proof(message), &mut signature)
                     .map_err(|_| ConnectError::Local)?;
-                if written != RECOVERY_SIGNATURE_BYTES { return Err(ConnectError::Local); }
+                if written != RECOVERY_SIGNATURE_BYTES {
+                    return Err(ConnectError::Local);
+                }
                 Ok(signature)
             }
         }
@@ -1009,19 +1110,33 @@ mod tests {
         wrong_profile[7] ^= 1;
         assert!(!verify_recovery(&wrong_profile, message, &signature));
         // A raw ML-DSA signature lacks the application/version binding.
-        let RecoveryPair::MlDsa65(pair) = &key.0 else { panic!("PQ expected") };
+        let RecoveryPair::MlDsa65(pair) = &key.0 else {
+            panic!("PQ expected")
+        };
         let mut unbound = vec![0u8; RECOVERY_SIGNATURE_BYTES];
         pair.sign(message, &mut unbound).unwrap();
         assert!(!verify_recovery(&public, message, &unbound));
         let legacy = RecoveryCode::from_bytes([61u8; 16]);
         assert_eq!(legacy.words().split_whitespace().count(), 16);
-        assert_eq!(RecoveryCode::parse(&legacy.text()).unwrap().key().unwrap().public_key(),
-            legacy.key().unwrap().public_key());
+        assert_eq!(
+            RecoveryCode::parse(&legacy.text())
+                .unwrap()
+                .key()
+                .unwrap()
+                .public_key(),
+            legacy.key().unwrap().public_key()
+        );
         let legacy_signature = legacy.key().unwrap().sign_recover(message).unwrap();
         assert!(!verify_recovery(&public, message, &legacy_signature));
-        assert!(verify_recovery(&legacy.key().unwrap().public_key(), message, &legacy_signature));
+        assert!(verify_recovery(
+            &legacy.key().unwrap().public_key(),
+            message,
+            &legacy_signature
+        ));
         assert!(RecoveryCode::parse(&code.text().replace("apassy_rec2_", "apassy_rec_")).is_none());
-        assert!(RecoveryCode::parse(&legacy.text().replace("apassy_rec_", "apassy_rec2_")).is_none());
+        assert!(
+            RecoveryCode::parse(&legacy.text().replace("apassy_rec_", "apassy_rec2_")).is_none()
+        );
     }
 
     #[test]
@@ -1030,7 +1145,10 @@ mod tests {
         let words = code.words();
         assert_eq!(words.split(' ').count(), 32);
         let public = code.key().unwrap().public_key_b64u();
-        assert_eq!(crate::sync::decode_b64u(&public).unwrap().len(), RECOVERY_KEY_MAGIC.len() + RECOVERY_PUBLIC_BYTES);
+        assert_eq!(
+            crate::sync::decode_b64u(&public).unwrap().len(),
+            RECOVERY_KEY_MAGIC.len() + RECOVERY_PUBLIC_BYTES
+        );
         let typed = RecoveryCode::parse(&words.to_uppercase()).unwrap();
         assert_eq!(typed.key().unwrap().public_key_b64u(), public);
         let text = RecoveryCode::parse(&code.text()).unwrap();

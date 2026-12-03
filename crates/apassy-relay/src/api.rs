@@ -240,6 +240,10 @@ pub struct IssuedRef<'a> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TeamCreate {
+    #[serde(default)]
+    pub standalone_sync: bool,
+    #[serde(default)]
+    pub standalone_root: Option<StandaloneRoot>,
     pub code: SecretString,
     /// The team name. 1 to 64 bytes, no control character.
     pub team: String,
@@ -253,9 +257,22 @@ pub struct TeamCreate {
     pub public_key: Option<String>,
 }
 
+/// Owner-selected root, committed by the one-use fresh team creation boundary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandaloneRoot {
+    pub origin: String,
+    pub epoch: u64,
+    pub root_sha256: String,
+    pub root_public_key: String,
+}
+
 /// Write side of `TeamCreate`.
 #[derive(Debug, Serialize)]
 pub struct TeamCreateRef<'a> {
+    pub standalone_sync: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub standalone_root: Option<&'a StandaloneRoot>,
     pub code: &'a str,
     pub team: &'a str,
     pub owner: &'a str,
@@ -361,6 +378,8 @@ pub struct JoinRequestRef<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChallengeRequest {
+    #[serde(default)]
+    pub standalone_sync: bool,
     pub team_id: TeamId,
     /// base64url, 65 bytes.
     pub public_key: String,
@@ -369,6 +388,12 @@ pub struct ChallengeRequest {
 /// A one-time nonce to sign, valid for 60 seconds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Challenge {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<DeviceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_authority: Option<serde_json::Value>,
     /// base64url, 32 bytes.
     pub nonce: String,
     pub expires_at: u64,
@@ -381,6 +406,12 @@ pub struct Challenge {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TokenRequest {
+    #[serde(default)]
+    pub standalone_sync: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_authority_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_signature: Option<String>,
     pub team_id: TeamId,
     pub public_key: String,
     pub nonce: String,
@@ -472,6 +503,8 @@ pub struct LinkRequest {
     pub public_key: String,
     #[serde(default)]
     pub approval_enrollment: Option<apassy::questions::device_link::ApprovalLinkEnrollment>,
+    #[serde(default)]
+    pub standalone_enrollment: Option<apassy::sync::relay::standalone_pair::Enrollment>,
 }
 
 /// Write side of `LinkRequest`.
@@ -542,6 +575,8 @@ pub struct LinkView {
     pub public_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_enrollment: Option<apassy::questions::device_link::ApprovalLinkEnrollment>,
+    #[serde(default)]
+    pub standalone_enrollment: Option<apassy::sync::relay::standalone_pair::Enrollment>,
 }
 
 /// `POST /v1/joins/{id}/confirm` and `POST /v1/devices/links/{id}/confirm`: the two
@@ -1059,6 +1094,9 @@ pub struct SyncReceipt {
 /// verified, never from the unsigned fields next to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncHeadView {
+    /// Ciphertext was deliberately removed; signed metadata remains the replay floor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot_deleted: bool,
     pub version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
@@ -2117,6 +2155,7 @@ mod tests {
     #[test]
     fn sync_head_view_of_an_empty_team_has_three_fields() {
         let empty = SyncHeadView {
+            snapshot_deleted: false,
             version: 0,
             head: None,
             signature: None,

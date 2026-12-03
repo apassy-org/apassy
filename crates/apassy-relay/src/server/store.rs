@@ -537,7 +537,9 @@ impl Store {
 
     /// Creates the plain file of one vault store (`connect` mode, the team schema).
     pub fn create_team_plain(path: &Path, config: &RelayConfig) -> RelayResult<Self> {
-        Self::create_plain(path, config, &team_schema())
+        let store = Self::create_plain(path, config, &team_schema())?;
+        store.tx(|tx| super::joins::ensure_standalone_pair_schema(tx))?;
+        Ok(store)
     }
 
     /// Opens the plain file of one vault store. It is always of the current schema: a
@@ -549,12 +551,19 @@ impl Store {
                 "A plain team file has another schema version than this relay.",
             ));
         }
+        store.tx(|tx| {
+            tx.execute_batch(super::standalone_authority::SCHEMA)
+                .map_err(db)?;
+            super::joins::ensure_standalone_pair_schema(tx)
+        })?;
         Ok(store)
     }
 
     /// Creates the file of one team (the team schema).
     pub fn create_team(path: &Path, key: &SecretString) -> RelayResult<Self> {
-        Self::create_at(path, key, &team_schema())
+        let store = Self::create_at(path, key, &team_schema())?;
+        store.tx(|tx| super::joins::ensure_standalone_pair_schema(tx))?;
+        Ok(store)
     }
 
     /// Opens the file of one team and checks its schema version.
@@ -630,6 +639,11 @@ impl Store {
             tx.pragma_update(None, "user_version", 9).map_err(db)?;
             tx.commit().map_err(db)?;
         }
+        store.tx(|tx| {
+            tx.execute_batch(super::standalone_authority::SCHEMA)
+                .map_err(db)?;
+            super::joins::ensure_standalone_pair_schema(tx)
+        })?;
         Ok(store)
     }
 
@@ -1142,7 +1156,8 @@ fn finish_open(conn: Connection) -> RelayResult<Connection> {
 /// The schema of a new team file.
 fn team_schema() -> String {
     format!(
-        "{SCHEMA}{DEVICE_SCHEMA}{SYNC_SCHEMA}{QUESTION_SCHEMA}{FEED_SCHEMA}{AGENT_ITEMS_SCHEMA}{PUSH_HANDLE_SCHEMA}{APPROVAL_ENROLLMENT_SCHEMA}{HOST_RELEASE_IDENTITY_SCHEMA}PRAGMA user_version = 9;"
+        "{SCHEMA}{DEVICE_SCHEMA}{SYNC_SCHEMA}{QUESTION_SCHEMA}{FEED_SCHEMA}{AGENT_ITEMS_SCHEMA}{PUSH_HANDLE_SCHEMA}{APPROVAL_ENROLLMENT_SCHEMA}{HOST_RELEASE_IDENTITY_SCHEMA}{}PRAGMA user_version = 9;",
+        super::standalone_authority::SCHEMA
     )
 }
 

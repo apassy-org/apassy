@@ -102,6 +102,9 @@ const _: () = assert!(60 * TUNNEL_STREAM_FAILURES_MAX < TUNNEL_DEVICE_FAILURES_M
 pub enum Scope {
     /// Every route: the hosted relay, and the loopback listener of an embedded node.
     Node,
+    /// Explicit loopback-only staging service: existing Connect account, tunnel and
+    /// vault-sync routes. Never mounted by the normal Relay::start entry point.
+    PrelaunchConnect,
     /// `POST /mcp` and `/p/` only: the listener of an embedded node that Tailscale
     /// Funnel reaches. Every other request, `/healthz` included, is 404 `not_found`.
     Public,
@@ -157,6 +160,13 @@ impl Scope {
     pub fn serves(self, method: &str, path: &str) -> bool {
         match self {
             Self::Node => true,
+            Self::PrelaunchConnect => {
+                (method == "GET" && matches!(path, paths::HEALTH | "/v1/plans"))
+                    || account::route(method, path).is_ok()
+                    || tunnel_routes::route(method, path).is_ok()
+                    || route(method, path)
+                        .is_ok_and(|(_, endpoint)| endpoint.serves_in_connect_mode())
+            }
             Self::Public => {
                 (method == "POST" && path == paths::MCP) || path.starts_with(paths::PROXY_PREFIX)
             }
@@ -174,13 +184,14 @@ impl Scope {
     /// The MCP authorization flow is served on this listener (with `RelayConfig::oauth`):
     /// on the node and public listeners, never on the tailnet listener.
     pub fn serves_oauth(self) -> bool {
-        !matches!(self, Self::Tailnet { .. })
+        matches!(self, Self::Node | Self::Public)
     }
 
     /// The kind of the audit row of a listener at its limit.
     fn limit_kind(self) -> &'static str {
         match self {
             Self::Node => "auth_limit_node",
+            Self::PrelaunchConnect => "auth_limit_prelaunch",
             Self::Public => "auth_limit_public",
             Self::Tailnet { .. } => "auth_limit_tailnet",
         }
@@ -189,6 +200,7 @@ impl Scope {
     fn name(self) -> &'static str {
         match self {
             Self::Node => "node",
+            Self::PrelaunchConnect => "prelaunch_connect",
             Self::Public => "public",
             Self::Tailnet { .. } => "tailnet",
         }
@@ -700,6 +712,8 @@ pub enum Endpoint {
     HostRelease(u64),
     HostDeny(u64),
     Mcp,
+    StandaloneAuthorityGet,
+    StandaloneAuthorityInstall,
     SyncHead,
     SyncSnapshot,
     SyncPush,
@@ -966,6 +980,13 @@ pub fn route(method: &str, path: &str) -> RelayResult<Routed> {
             pick(method, &[("POST", Need::Owner, HostDeny(id(n)?))])
         }
         ["v1", "sync"] => pick(method, &[("DELETE", Need::Owner, SyncDelete)]),
+        ["v1", "standalone", "authority"] => pick(
+            method,
+            &[
+                ("GET", Need::Member, StandaloneAuthorityGet),
+                ("POST", Need::Edge, StandaloneAuthorityInstall),
+            ],
+        ),
         ["v1", "sync", "head"] => pick(method, &[("GET", Need::Member, SyncHead)]),
         ["v1", "sync", "snapshot"] => pick(
             method,
@@ -1276,7 +1297,7 @@ pub fn serve(serving: Serving) -> RelayResult<()> {
     // The maintenance of every team runs on its own thread, so many teams never slow the
     // accept loop. One for the relay: the public listener has none. The billing part has
     // a thread of its own: its Stripe calls never hold the teams' pass.
-    let maintenance = (scope == Scope::Node).then(|| {
+    let maintenance = matches!(scope, Scope::Node | Scope::PrelaunchConnect).then(|| {
         let (hub, stop) = (hub.clone(), stop.clone());
         std::thread::Builder::new()
             .name("relay-maintenance".to_string())
@@ -1673,6 +1694,37 @@ fn handle(hub: &Hub, proxy: Option<&Proxy>, listener: &Listener, mut request: Re
         Some((path, query)) => (path.to_string(), query.to_string()),
         None => (url.clone(), String::new()),
     };
+    if listener.scope == Scope::PrelaunchConnect {
+        // This profile has no trusted reverse proxy and never accepts public callers'
+        // assertions about the edge, source address, or origin. The TLS transport
+        // reaches only this restricted backend; its normal handlers still authorize.
+        let authority = hub.config.public_url.strip_prefix("https://").unwrap_or("");
+        let hosts: Vec<_> = request
+            .headers()
+            .iter()
+            .filter(|h| h.field.equiv("Host"))
+            .collect();
+        let forbidden = request.headers().iter().any(|h| {
+            let name = h.field.as_str().as_str().to_ascii_lowercase();
+            name.eq_ignore_ascii_case(EDGE_HEADER)
+                || name.eq_ignore_ascii_case(CLIENT_PREFIX_HEADER)
+                || name.eq_ignore_ascii_case(CLIENT_PREFIX_MAC_HEADER)
+                || name == "forwarded"
+                || name == "x-real-ip"
+                || name.starts_with("x-forwarded-")
+                || name.starts_with("cf-")
+        });
+        if forbidden || hosts.len() != 1 || hosts[0].value.as_str() != authority {
+            request.abort_input();
+            respond_error(
+                request,
+                &RelayError::invalid(
+                    "The staging service refuses forwarded metadata or a different Host.",
+                ),
+            );
+            return;
+        }
+    }
     // A relay that serves public links serves no service worker script, on any path
     // (connect-share-v1 section 5): a worker registered on this origin could see every
     // later open of a link. A browser names such a request with `Service-Worker: script`.
@@ -2064,6 +2116,23 @@ fn handle(hub: &Hub, proxy: Option<&Proxy>, listener: &Listener, mut request: Re
             return;
         }
     };
+    // A generic credential/host session has no standalone vault capability.
+    if core.kind != TeamKind::Account
+        && matches!(
+            endpoint,
+            Endpoint::SyncHead
+                | Endpoint::SyncSnapshot
+                | Endpoint::SyncPush
+                | Endpoint::SyncReceipt
+                | Endpoint::SyncDelete
+                | Endpoint::StandaloneAuthorityGet
+        )
+        && let Err(error) =
+            super::standalone_authority::authorize_session(&core, token.unwrap_or_default(), now)
+    {
+        respond_error(request, &error);
+        return;
+    }
     // A vault store of an account (connect-account-v1 section 8) serves relay sync only:
     // its devices come from their account, never from an invite or a device link, and it
     // has no items, agents, questions, feed, or push. Pushes need an entitled plan of the
@@ -2692,7 +2761,7 @@ fn wants_upgrade(request: &Request) -> bool {
 /// with the account routes.
 fn upgrade_allowed(hub: &Hub, scope: Scope, method: &str, path: &str) -> bool {
     hub.config.connect.accounts
-        && scope == Scope::Node
+        && matches!(scope, Scope::Node | Scope::PrelaunchConnect)
         && tunnel_routes::is_upgrade_route(method, path)
 }
 
@@ -2963,6 +3032,13 @@ fn dispatch_edge(
                 .team(&request.team_id)
                 .ok_or_else(RelayError::unauthenticated)?;
             devices::challenge_for(&core, &request, host, now)
+        }
+        Endpoint::StandaloneAuthorityInstall => {
+            let request: super::standalone_authority::InstallRequest = parse_body(body)?;
+            let core = hub
+                .team(&request.team_id)
+                .ok_or_else(RelayError::unauthenticated)?;
+            super::standalone_authority::install(&core, &request.records, now)
         }
         Endpoint::Token => {
             let request: TokenRequest = parse_body(body)?;
@@ -3411,6 +3487,10 @@ fn dispatch(
     }
     match endpoint {
         Me => admin::me(core, principal.ok_or_else(RelayError::unauthenticated)?),
+        StandaloneAuthorityGet => super::standalone_authority::get(core),
+        StandaloneAuthorityInstall => {
+            Err(RelayError::internal("This endpoint is served elsewhere."))
+        }
         DeviceEnroll => devices::enroll(core, member_of(principal)?, &parse_body(body)?, now),
         DeviceList => devices::list(core, member_of(principal)?),
         DeviceRevoke(id) => devices::revoke(core, member_of(principal)?, DeviceId(id), now),

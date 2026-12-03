@@ -93,7 +93,7 @@ pub(super) const CHILD_TABLES: [&str; 11] = [
 
 /// Tables that stay on each Mac. A pushed copy keeps only the default companion setting, and a merge never
 /// reads them from another copy.
-pub const LOCAL_TABLES: [&str; 41] = [
+pub const LOCAL_TABLES: [&str; 42] = [
     "agent",
     "grant_rule",
     "activity",
@@ -135,6 +135,7 @@ pub const LOCAL_TABLES: [&str; 41] = [
     "bouncer_host",
     "program_approval",
     "owner_approval_restore",
+    "standalone_sync_restore",
 ];
 
 /// Tables whose rows sync. `vault_meta` syncs as the one row of the file; its token

@@ -762,7 +762,11 @@ fn append(
     request: &AccountListAppend,
     now: u64,
 ) -> RelayResult<Value> {
-    if let Some(result) = hub.directory.store.with(|conn| super::list_authority::receipt(conn, caller, request.version, "append", request))? { return Ok(result); }
+    if let Some(result) = hub.directory.store.with(|conn| {
+        super::list_authority::receipt(conn, caller, request.version, "append", request)
+    })? {
+        return Ok(result);
+    }
     let op = request.op;
     if !op.of_section_16() {
         return Err(RelayError::invalid(

@@ -99,6 +99,17 @@ pub(crate) fn create_team_on_relay(
     device: &str,
     key: &DeviceKey,
 ) -> Result<CreatedTeam, SyncError> {
+    create_team_on_relay_with_root(url, team_code, team, device, key, None)
+}
+
+pub(crate) fn create_team_on_relay_with_root(
+    url: &RelayUrl,
+    team_code: &str,
+    team: &str,
+    device: &str,
+    key: &DeviceKey,
+    standalone_root: Option<&crate::sync::standalone_bootstrap::RootProposal>,
+) -> Result<CreatedTeam, SyncError> {
     #[derive(Serialize)]
     struct NewTeam<'a> {
         code: &'a str,
@@ -106,6 +117,9 @@ pub(crate) fn create_team_on_relay(
         owner: &'a str,
         device_name: &'a str,
         public_key: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        standalone_root: Option<&'a crate::sync::standalone_bootstrap::RootProposal>,
+        standalone_sync: bool,
     }
     #[derive(Deserialize)]
     struct Created {
@@ -124,6 +138,8 @@ pub(crate) fn create_team_on_relay(
                 owner: "owner",
                 device_name: &clean_name(device, "Mac"),
                 public_key: &key.public_key_b64u(),
+                standalone_root,
+                standalone_sync: standalone_root.is_some(),
             },
         ),
     )
@@ -700,6 +716,7 @@ pub fn register_linked_device(
 /// Register a QR-bound new approval key only after the caller has checked the exact
 /// owner proof and `PairingChannel::verify_approval_enrollment`. Both records commit
 /// together; a failed enrollment never leaves a legacy-only approving device.
+#[cfg(any(feature = "desktop", test))]
 pub(crate) fn register_linked_device_enrolled(
     vault: &mut Vault,
     team_id: &str,

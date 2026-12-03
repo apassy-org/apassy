@@ -541,6 +541,25 @@ pub enum OwnerAction {
     /// 9.1): the recovery key at Connect is replaced, and the old code stops working.
     /// Confirm this device's PQ authority over the exact locally verified legacy
     /// history checkpoint. Preserves account, device, store and vault contents.
+    /// Locally generated standalone sync root and writer, or an exact migration checkpoint.
+    RevokeStandaloneSync {
+        device_id: u64,
+        device_name: String,
+        identity: String,
+        root_fingerprint: String,
+        authority_head: String,
+    },
+    AuthorizeStandaloneSync {
+        origin: String,
+        transport_pin: Option<String>,
+        team_id: String,
+        device_id: u64,
+        identity: String,
+        writer_fingerprint: String,
+        root_fingerprint: String,
+        epoch: u64,
+        checkpoint: Option<(String, u64, String)>,
+    },
     EnableConnectPqAuthority {
         account_id: String,
         list_version: u64,
@@ -975,6 +994,8 @@ impl OwnerAction {
             Self::RevokeConnectDevice { .. } => "Remove a device from Apassy Connect",
             Self::CreatePublicLink { .. } => "Make a public link",
             Self::DeleteConnectAccount { .. } => "Delete the Apassy Connect account",
+            Self::RevokeStandaloneSync { .. } => "Remove a device from your node sync",
+            Self::AuthorizeStandaloneSync { .. } => "Confirm your node sync authority",
             Self::EnableConnectPqAuthority { .. } => "Confirm Connect account authority",
             Self::EnableConnectPqLogin { .. } => "Strengthen Connect sign-in",
             Self::NewRecoveryCode { .. } => "Make a new recovery code",
@@ -1297,6 +1318,10 @@ impl OwnerAction {
             Self::DeleteConnectAccount { .. } => {
                 "delete your Apassy Connect account, its vault stores, and its plan".to_owned()
             }
+            Self::RevokeStandaloneSync { device_name, .. } => format!("revoke sync authority for {device_name}"),
+            Self::AuthorizeStandaloneSync { origin, team_id, root_fingerprint, checkpoint, .. } => format!(
+                "authorize sync at {origin}, team {team_id}, under the full root fingerprint {root_fingerprint}; locally verified checkpoint {checkpoint:?}"
+            ),
             Self::EnableConnectPqAuthority { list_version, root_fingerprint, .. } => format!(
                 "confirm the locally verified Connect device history at version {list_version} under this device's post-quantum root {}; keep the account and its vault stores",
                 root_fingerprint.chars().filter(char::is_ascii_hexdigit).take(64).collect::<String>()
@@ -1523,6 +1548,12 @@ impl OwnerAction {
                 | Self::RevokeConnectDevice { .. }
                 | Self::CreatePublicLink { .. }
                 | Self::DeleteConnectAccount { .. }
+                | Self::RevokeStandaloneSync { .. }
+                | Self::ConfirmSyncDevice {
+                    approval_enrollment_digest: Some(_),
+                    ..
+                }
+                | Self::AuthorizeStandaloneSync { .. }
                 | Self::EnableConnectPqAuthority { .. }
                 | Self::EnableConnectPqLogin { .. }
                 | Self::NewRecoveryCode { .. }
@@ -3169,6 +3200,48 @@ mod evaluation_tests {
             ),
             Err(ProofRefusal::WrongAction)
         );
+        assert_eq!(
+            proof.check(&action, &[2; 32]),
+            Err(ProofRefusal::OtherSession)
+        );
+    }
+
+    #[test]
+    fn account_authority_checkpoint_consent_binds_every_field_and_requires_local_check() {
+        let action = OwnerAction::EnableConnectPqAuthority {
+            account_id: "acc_k7m2q4x3ca".into(),
+            list_version: 7,
+            list_head: "pinned-head".into(),
+            root_fingerprint: "1122 3344 5566".into(),
+        };
+        assert!(action.needs_fresh_local_check());
+        #[cfg(feature = "desktop")]
+        assert!(!LocalWindowSource::LocalOwner.permits(&action));
+        assert!(matches!(
+            remote_choice(&action, None),
+            Err(OwnerAuthError::RemoteUnsupported)
+        ));
+        let proof = OwnerProof::issue(action.clone(), CheckMethod::Passphrase, [1; 32]);
+        assert!(proof.check(&action, &[1; 32]).is_ok());
+        for (account_id, list_version, list_head, root_fingerprint) in [
+            ("acc_other", 7, "pinned-head", "1122 3344 5566"),
+            ("acc_k7m2q4x3ca", 8, "pinned-head", "1122 3344 5566"),
+            ("acc_k7m2q4x3ca", 7, "changed-head", "1122 3344 5566"),
+            ("acc_k7m2q4x3ca", 7, "pinned-head", "other-root"),
+        ] {
+            assert_eq!(
+                proof.check(
+                    &OwnerAction::EnableConnectPqAuthority {
+                        account_id: account_id.into(),
+                        list_version,
+                        list_head: list_head.into(),
+                        root_fingerprint: root_fingerprint.into(),
+                    },
+                    &[1; 32]
+                ),
+                Err(ProofRefusal::WrongAction)
+            );
+        }
         assert_eq!(
             proof.check(&action, &[2; 32]),
             Err(ProofRefusal::OtherSession)

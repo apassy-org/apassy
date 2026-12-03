@@ -298,6 +298,71 @@ impl PairingChannel {
         }
     }
 
+    pub(crate) fn standalone_legacy_safety(&self, recipient: &[u8]) -> Option<String> {
+        Some(crate::sync::relay_crypto::safety_words(
+            self.team_id()?,
+            link_code_of(&self.raw_link)?,
+            recipient,
+        ))
+    }
+    /// Domain-separated transcript for the standalone writer ceremony. The full QR
+    /// route and its secret capability participate independently of relay assertions.
+    pub(crate) fn standalone_transcript(
+        &self,
+        recipient: &[u8],
+        name: &str,
+        pq: &str,
+    ) -> Option<Vec<u8>> {
+        let team = self.team_id()?;
+        let mut out = b"apassy.standalone-sync.pairing.v2\0".to_vec();
+        for field in [self.aad(team, recipient, name).as_slice(), pq.as_bytes()] {
+            out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        // A public transcript must not expose the capability itself.
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, self.key.bytes());
+        out.extend_from_slice(ring::hmac::sign(&key, &out).as_ref());
+        Some(out)
+    }
+    pub(crate) fn standalone_qid(&self, part: usize) -> String {
+        let digest = ring::digest::digest(
+            &ring::digest::SHA256,
+            format!("apassy.standalone-sync.part.v2\0{}\0{part}", self.qid).as_bytes(),
+        );
+        encode_b64u(&digest.as_ref()[..16])
+    }
+    pub(crate) fn standalone_seal(
+        &self,
+        recipient: &[u8],
+        name: &str,
+        pq: &str,
+        part: usize,
+        plain: &[u8],
+    ) -> Option<Sealed> {
+        let wrapping = self.shared_key(self.mac_private.as_ref()?, recipient)?;
+        let mut aad = self.standalone_transcript(recipient, name, pq)?;
+        aad.extend_from_slice(&(part as u64).to_be_bytes());
+        let mut sealed = Sealed::new(&wrapping, &aad, plain)?;
+        sealed.key_id = "c011ec7000000002".into();
+        Some(sealed)
+    }
+    pub(crate) fn standalone_open(
+        &self,
+        recipient: &DeviceKey,
+        name: &str,
+        pq: &str,
+        part: usize,
+        sealed: &Sealed,
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        if sealed.key_id != "c011ec7000000002" {
+            return None;
+        }
+        let wrapping = self.shared_key(recipient.pkcs8()?, &self.mac_public)?;
+        let mut aad = self.standalone_transcript(recipient.public_key(), name, pq)?;
+        aad.extend_from_slice(&(part as u64).to_be_bytes());
+        let nonce = decode_b64u(&sealed.nonce)?.try_into().ok()?;
+        open(&wrapping, &nonce, &aad, &decode_b64u(&sealed.ciphertext)?)
+    }
     pub fn seal(&self, vault: &Vault, team: &str, recipient: &[u8]) -> VaultResult<Sealed> {
         self.seal_with_enrollment(vault, team, recipient, None)
     }

@@ -97,6 +97,19 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
         self.cloud = ICloudVaultTransfer(directory: dataDirectory, files: iCloudFiles, session: cloudSession)
         let keyStore = role == .app ? (historyKeyStore ?? KeychainHistoryKeyStore()) : nil
         self.historyKeyStore = keyStore
+        #if os(iOS)
+        if role == .app {
+            // Failure leaves standalone sync unavailable; opening an offline vault
+            // must not depend on provisioning its separate device authority store.
+            // iOS has no plaintext-file fallback. AutoFill and Watch never install it.
+            do { try StandaloneKeyStoreBridge.install(dataDirectory: dataDirectory) }
+            catch StandaloneKeyStoreBridge.StorageFailure.registrationConflict {
+                throw VaultError(.notAllowed, "The standalone device store belongs to another app data directory. Restart the app before changing its data directory.")
+            } catch {
+                // No factory was installed; iOS standalone operations fail closed.
+            }
+        }
+        #endif
         // The app always requires history guards. Storage becomes available only
         // after backup exclusion is verified; failure must not disable enforcement.
         var historyEnabled = false

@@ -2,8 +2,9 @@
 
 This contract changes authentication of Connect account vault-store heads. It does
 not change vault encryption, passphrases, snapshot bytes, vault IDs, account device
-P-256 identities, or historical heads. Standalone non-account relay sync retains
-its explicit relay-sync-v1 trust contract; it does not gain PQ authentication.
+P-256 identities, or historical heads. Ordinary standalone self-hosted sync uses the separate
+[standalone authority v2](standalone-sync-authority-v2.md) owner-root registry;
+Connect account authority must never be substituted for that enrollment.
 
 ## Wire and signer
 

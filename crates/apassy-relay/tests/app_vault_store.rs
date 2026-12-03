@@ -592,7 +592,12 @@ fn historical_account(relay: &TestRelay, device: &AppDevice) -> ConnectAccount {
         Ok(())
     }).unwrap();
     let mut state = AccountState::for_root(
-        &origin, account_id, device_id, device_name, &public, u64::try_from(at).unwrap(),
+        &origin,
+        account_id,
+        device_id,
+        device_name,
+        &public,
+        u64::try_from(at).unwrap(),
     );
     state.name = Some(name.to_string());
     state.recovery_key = Some(recovery);

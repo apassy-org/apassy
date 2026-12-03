@@ -58,6 +58,9 @@ impl fmt::Debug for RelayMember {
 }
 
 impl RelayMember {
+    pub(super) fn from_session(session: Arc<Session>) -> Self {
+        Self { session }
+    }
     /// The device `device_id` of `team_id` on `relay_url`, with its PKCS#8 key (a relay
     /// membership of the vault).
     pub fn new(
@@ -81,8 +84,9 @@ impl RelayMember {
             return Err(SyncError::Damaged);
         }
         let key = DeviceKey::from_pkcs8(key_pkcs8)?;
+        let session = Session::new(url, team_id, key, Some(device_id)).for_membership();
         Ok(Self {
-            session: Arc::new(Session::new(url, team_id, key, Some(device_id))),
+            session: Arc::new(session),
         })
     }
 

@@ -35,6 +35,9 @@ mod folder;
 pub(crate) mod relay;
 pub(crate) mod relay_crypto;
 pub(crate) mod relay_http;
+pub mod standalone_authority;
+pub mod standalone_bootstrap;
+pub mod standalone_store;
 mod state;
 mod transport;
 
@@ -61,8 +64,8 @@ pub use relay::{
     LINK_UPDATE_TEXT, LinkCode, LinkKind, LinkRefusal, MAX_LINK_BYTES, MAX_NODE_NAME_CHARS,
     PIN_CHANGED_TEXT, PairedLink, PendingJoin, PendingLink, Receipt, RelayAdoptReport,
     RelayCallError, RelayConfig, RelayDownload, RelayEnableReport, RelayMember, RelayPoll,
-    RelaySync, RelayTransport, SignerPolicy, StoreSigners, SyncSignerKey, clean_node_name, clear_relay_work,
-    encode_node_name, membership_relay_url,
+    RelaySync, RelayTransport, SignerPolicy, StoreSigners, SyncSignerKey, clean_node_name,
+    clear_relay_work, encode_node_name, membership_relay_url,
 };
 pub use relay_crypto::{
     DeviceKey, HeadFields, MAX_SNAPSHOT_BYTES, NO_PREVIOUS, SignedHead, WORDS, decode_b64u,
@@ -314,6 +317,8 @@ pub enum SyncError {
     /// recovered (connect-account-v1 section 9; [`RelaySync::store_deleted`]): nothing is
     /// asked of Connect for it any more.
     StoreDeleted,
+    /// Ciphertext was explicitly deleted; its signed version history remains.
+    RelayCopyDeleted,
     /// The relay serves an older copy than this Mac saw.
     StaleCopy,
     /// The relay serves a copy whose chain does not include this Mac's last change.
@@ -331,6 +336,10 @@ pub enum SyncError {
     /// The chain of a vault store holds an entry by a key that a device list fetched after
     /// the first refusal still does not hold. "Use the relay copy…" goes on from there.
     UnknownSigner,
+    /// No independently authenticated local standalone writer enrollment.
+    StandaloneEnrollmentRequired,
+    /// The relay and the locally authenticated standalone registry disagree.
+    StandaloneAuthorityChanged,
     /// The first download of a vault store: its head is signed by a device of a verified
     /// list, and an earlier entry of its chain by a key that no list verifies, also after
     /// the lists were read again (a person who shares the vault reset their account).
@@ -460,6 +469,9 @@ impl fmt::Display for SyncError {
             Self::RemovedFromRelay => f.write_str(
                 concat!("removed from the relay. This ", crate::computer!(), " keeps its vault. Turn relay sync off, then join again with a link from another ", crate::computer!()),
             ),
+            Self::RelayCopyDeleted => f.write_str(
+                "the relay copy was deleted. To upload this vault again, choose Replace with this Mac's vault; its signed version history will continue",
+            ),
             Self::StoreDeleted => f.write_str(
                 "the copy of this vault at Apassy Connect was deleted when the account was recovered",
             ),
@@ -477,6 +489,12 @@ impl fmt::Display for SyncError {
                 crate::computer!(),
                 " does not know yet; nothing was changed"
             )),
+            Self::StandaloneEnrollmentRequired => f.write_str(
+                "this device is not enrolled for this node. Authenticate the owner's full authority fingerprint and enroll this device; restoring a vault does not restore its writer authority",
+            ),
+            Self::StandaloneAuthorityChanged => f.write_str(
+                "the node's writer authority differs from this device's authenticated registry. Obtain the current signed enrollment from the owner and verify it before retrying",
+            ),
             Self::UnknownSigner => f.write_str(
                 "the relay copy has a change by a device that is not in the device list of this account. To go on, select “Use the relay copy…” in Settings > Vault > Sync",
             ),

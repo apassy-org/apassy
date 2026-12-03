@@ -529,7 +529,7 @@ fn restore(app: &mut DesktopApp, ui: &mut egui::Ui) {
 pub(super) fn restore_form(app: &mut DesktopApp, ui: &mut egui::Ui) -> bool {
     kit::paragraph(
         ui,
-        "Phone and Apple Watch approvals will be suspended in the restored vault. Pair each device again with owner confirmation before using remote approvals. Unlocking and viewing your saved items will still work.",
+        "Phone and Apple Watch approvals will be suspended in the restored vault. Pair each device again with owner confirmation before using remote approvals. Standalone relay sync also needs fresh writer enrollment. Unlocking and viewing your saved items will still work.",
         Font::Callout,
         kit::palette().secondary,
     );

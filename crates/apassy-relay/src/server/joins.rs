@@ -432,9 +432,10 @@ struct Link {
     safety: Option<String>,
     name: Option<String>,
     approval_enrollment: Option<String>,
+    standalone_enrollment: Option<String>,
 }
 
-const LINK_COLUMNS: &str = "l.id, l.member_id, m.name, m.role, l.expires_at, l.state, l.public_key, l.safety, l.device_name, l.approval_enrollment";
+const LINK_COLUMNS: &str = "l.id, l.member_id, m.name, m.role, l.expires_at, l.state, l.public_key, l.safety, l.device_name, l.approval_enrollment, l.standalone_enrollment";
 const LIVE_LINK: &str = "FROM device_link l JOIN member m ON m.id = l.member_id \
     JOIN device d ON d.id = l.made_by_device \
     WHERE m.revoked_at IS NULL AND d.revoked_at IS NULL AND d.member_id = m.id";
@@ -451,7 +452,17 @@ fn link_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Link> {
         safety: row.get(7)?,
         name: row.get(8)?,
         approval_enrollment: row.get(9)?,
+        standalone_enrollment: row.get(10)?,
     })
+}
+
+pub(super) fn ensure_standalone_pair_schema(conn: &Connection) -> RelayResult<()> {
+    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('device_link') WHERE name = 'standalone_enrollment')", [], |r|r.get(0)).map_err(db)?;
+    if !exists {
+        conn.execute_batch("ALTER TABLE device_link ADD COLUMN standalone_enrollment TEXT;")
+            .map_err(db)?;
+    }
+    Ok(())
 }
 
 pub fn link(core: &Core, request: &LinkRequest, now: u64) -> RelayResult<Value> {
@@ -468,6 +479,20 @@ pub fn link(core: &Core, request: &LinkRequest, now: u64) -> RelayResult<Value> 
                 .map_err(|_| RelayError::invalid("Invalid approval enrollment."))
         })
         .transpose()?;
+    if request.approval_enrollment.is_some() && request.standalone_enrollment.is_some() {
+        return Err(RelayError::invalid("Ambiguous enrollment purpose."));
+    }
+    let standalone = request
+        .standalone_enrollment
+        .as_ref()
+        .map(|e| {
+            if !e.valid_shape() {
+                return Err(RelayError::invalid("Invalid standalone enrollment."));
+            }
+            serde_json::to_string(e)
+                .map_err(|_| RelayError::invalid("Invalid standalone enrollment."))
+        })
+        .transpose()?;
     let code = request.code.expose();
     check_code(core, code, TokenKind::Link, link_invalid)?;
     let hash = token_hash(code);
@@ -476,7 +501,7 @@ pub fn link(core: &Core, request: &LinkRequest, now: u64) -> RelayResult<Value> 
             params![hash.0.as_slice()], link_row).optional().map_err(db)?.ok_or_else(link_invalid)?;
         if link.expires <= now { return Err(link_invalid()); }
         if link.state == "pending" && link.key.as_deref() == Some(key.as_slice()) {
-            if link.name.as_deref() != Some(name.as_str()) || link.approval_enrollment != enrollment { return Err(conflict("The pending enrollment differs.")); }
+            if link.name.as_deref() != Some(name.as_str()) || link.approval_enrollment != enrollment || link.standalone_enrollment.as_deref().and_then(|s|serde_json::from_str::<apassy::sync::relay::standalone_pair::Enrollment>(s).ok()).and_then(|e|e.digest()) != request.standalone_enrollment.as_ref().and_then(|e|e.digest()) { return Err(conflict("The pending enrollment differs.")); }
             return pending(core, tx, link.id, link.safety.unwrap_or_default(), link.expires, link.member_name);
         }
         if link.state != "open" { return Err(link_invalid()); }
@@ -484,8 +509,8 @@ pub fn link(core: &Core, request: &LinkRequest, now: u64) -> RelayResult<Value> 
         check_device_count(tx, link.member)?;
         let safety = safety_words(&core.team, code, &key);
         let expires = now.saturating_add(LINK_SECS);
-        tx.execute("UPDATE device_link SET device_name = ?1, public_key = ?2, safety = ?3, requested_at = ?4, expires_at = ?5, approval_enrollment = ?7, state = 'pending' WHERE id = ?6",
-            params![name, key, safety, to_i(now), to_i(expires), to_i(link.id), enrollment]).map_err(db)?;
+        tx.execute("UPDATE device_link SET device_name = ?1, public_key = ?2, safety = ?3, requested_at = ?4, expires_at = ?5, approval_enrollment = ?7, standalone_enrollment = ?8, state = 'pending' WHERE id = ?6",
+            params![name, key, safety, to_i(now), to_i(expires), to_i(link.id), enrollment, standalone]).map_err(db)?;
         pending(core, tx, link.id, safety, expires, link.member_name)
     })
 }
@@ -542,12 +567,13 @@ pub fn link_cancel(core: &Core, request: &LinkCancel, now: u64) -> RelayResult<V
 pub fn links_list(core: &Core, by: &MemberAuth, now: u64) -> RelayResult<Value> {
     core.store.with(|conn| {
         own_device(conn, by)?;
-        let mut statement = conn.prepare("SELECT id, device_name, requested_at, expires_at, public_key, approval_enrollment FROM device_link \
+        let mut statement = conn.prepare("SELECT id, device_name, requested_at, expires_at, public_key, approval_enrollment, standalone_enrollment FROM device_link \
             WHERE member_id = ?1 AND state = 'pending' AND expires_at > ?2 ORDER BY requested_at, id").map_err(db)?;
         let rows = statement.query_map(params![to_i(by.id.0), to_i(now)], |row| Ok(LinkView {
             id: to_u(row.get(0)?), device_name: row.get(1)?, created_at: to_u(row.get(2)?), expires_at: to_u(row.get(3)?),
             public_key: crate::hostkeys::encode_b64(&row.get::<_, Option<Vec<u8>>>(4)?.unwrap_or_default()),
             approval_enrollment: row.get::<_, Option<String>>(5)?.map(|s| serde_json::from_str(&s).map_err(|e| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
+            standalone_enrollment: row.get::<_, Option<String>>(6)?.map(|s| serde_json::from_str(&s).map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
         })).map_err(db)?;
         json_value(&rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?)
     })
@@ -579,15 +605,24 @@ pub fn links_confirm(
 ) -> RelayResult<Value> {
     core.store.tx(|tx| {
         crate::server::auth::require_member(tx, by, crate::server::auth::Need::Member, now)?;
-        let link = own_link(tx, by, id, now)?;
+        let retry = tx.query_row(&format!("SELECT {LINK_COLUMNS} {LIVE_LINK} AND l.id = ?1 AND l.member_id = ?2"), params![to_i(id),to_i(by.id.0)],link_row).optional().map_err(db)?;
+        let link = match retry {Some(link) if link.state=="confirmed" && link.expires>now => link, _ => own_link(tx,by,id,now)?};
         if !link.safety.as_deref().is_some_and(|words| device::same_safety(&request.safety, words)) { return Err(conflict("The safety words do not match.")); }
-        let stored_digest = link.approval_enrollment.as_deref().map(|text| {
+        let approval_digest = link.approval_enrollment.as_deref().map(|text| {
             serde_json::from_str::<apassy::questions::device_link::ApprovalLinkEnrollment>(text)
                 .ok().and_then(|e| e.digest()).ok_or_else(|| conflict("Invalid stored enrollment."))
         }).transpose()?;
+        let standalone_digest = link.standalone_enrollment.as_deref().map(|text| {
+            serde_json::from_str::<apassy::sync::relay::standalone_pair::Enrollment>(text).ok().and_then(|e|e.digest()).ok_or_else(||conflict("Invalid stored enrollment."))
+        }).transpose()?;
+        let stored_digest = standalone_digest.or(approval_digest);
         if request.approval_enrollment_digest != stored_digest { return Err(conflict("The approval enrollment differs.")); }
         let name = link.name.ok_or_else(|| RelayError::internal("The link has no device name."))?;
         let key = link.key.ok_or_else(|| RelayError::internal("The link has no public key."))?;
+        if link.state=="confirmed" {
+            let id: i64 = tx.query_row("SELECT d.id FROM device_link l JOIN device d ON d.id=l.device_id WHERE l.id=?1 AND d.member_id=?2 AND d.public_key=?3 AND d.revoked_at IS NULL",params![to_i(id),to_i(by.id.0),key],|r|r.get(0)).optional().map_err(db)?.ok_or_else(||conflict("Confirmed device no longer exists."))?;
+            return json_value(&view(tx, DeviceId(to_u(id)), by.device.as_ref().map(|d|d.id))?);
+        }
         let device = add_device(tx, by.id, &name, &key, now)?;
         tx.execute("UPDATE device_link SET state = 'confirmed', decided_at = ?1, device_id = ?2 WHERE id = ?3",
             params![to_i(now), to_i(device.0), to_i(id)]).map_err(db)?;

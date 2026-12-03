@@ -34,7 +34,8 @@ private final class MockCarrier: CarrierHTTP {
             if body == state.previous, let cached = state.cached { return cached }
             let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
             #expect(Set(object.keys) == ["version", "session", "sequence", "send_b64u", "receive_max", "wait_ms"])
-            let bytes = try #require(Base64URL.decode(try #require(object["send_b64u"] as? String)))
+            let encoded = try #require(object["send_b64u"] as? String)
+            let bytes = try #require(Base64URL.decode(encoded))
             state.sent += bytes.count
             let replyBytes = Data("synthetic TLS response".utf8)
             state.received += replyBytes.count

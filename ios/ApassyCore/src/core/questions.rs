@@ -572,7 +572,10 @@ impl StatusOut {
                 .as_ref()
                 .and_then(|own| own.answer_key.as_deref())
                 .map(encode_b64u),
-            owner_approval: keys.owner_approval.as_ref().map(|e| owner_approval_view(e, Role::App)),
+            owner_approval: keys
+                .owner_approval
+                .as_ref()
+                .map(|e| owner_approval_view(e, Role::App)),
             has_key: keys.key.is_some(),
             registered: keys.own.is_some(),
             removed: keys.is_removed(),
@@ -2523,7 +2526,15 @@ impl Core {
             time,
             answer_string: text,
             needs_face_id: choice.needs_face_id(),
-            owner_approval: if choice.needs_face_id() { using.keys.owner_approval.as_ref().map(|e| owner_approval_view(e,self.role)) } else {None},
+            owner_approval: if choice.needs_face_id() {
+                using
+                    .keys
+                    .owner_approval
+                    .as_ref()
+                    .map(|e| owner_approval_view(e, self.role))
+            } else {
+                None
+            },
         };
         Ok((
             prepared,
@@ -2582,7 +2593,15 @@ impl Core {
                 time,
                 answer_string: text,
                 needs_face_id: choice.needs_face_id(),
-                owner_approval: if choice.needs_face_id() { using.keys.owner_approval.as_ref().map(|e| owner_approval_view(e,self.role)) } else {None},
+                owner_approval: if choice.needs_face_id() {
+                    using
+                        .keys
+                        .owner_approval
+                        .as_ref()
+                        .map(|e| owner_approval_view(e, self.role))
+                } else {
+                    None
+                },
             },
             ConnectReady {
                 using,
@@ -2614,12 +2633,24 @@ impl Core {
                 .ok_or_else(|| CoreError::invalid("This answer needs Face ID."))?;
             let valid = if let Some(enrollment) = &keys.owner_approval {
                 apassy::questions::owner_approval_v2::verify_authority(
-                    enrollment, &ready.own, apassy::questions::owner_approval_v2::Purpose::ConnectAllow,
-                    &keys.team_id, prepared.answer_string.as_bytes(), time.saturating_add(61), &signature, now(),
-                ).is_ok()
-            } else { verify_signature(answer_key, prepared.answer_string.as_bytes(), &signature) };
+                    enrollment,
+                    &ready.own,
+                    apassy::questions::owner_approval_v2::Purpose::ConnectAllow,
+                    &keys.team_id,
+                    prepared.answer_string.as_bytes(),
+                    time.saturating_add(61),
+                    &signature,
+                    now(),
+                )
+                .is_ok()
+            } else {
+                verify_signature(answer_key, prepared.answer_string.as_bytes(), &signature)
+            };
             if !valid {
-                return Err(CoreError::new("not_registered", "The enrolled approval proof did not verify. Nothing was sent."));
+                return Err(CoreError::new(
+                    "not_registered",
+                    "The enrolled approval proof did not verify. Nothing was sent.",
+                ));
             }
             signature
         } else {
@@ -2667,7 +2698,9 @@ impl Core {
             if context.keys.is_removed() {
                 return Err(removed());
             }
-            if context.keys.owner_approval != keys.owner_approval { return Err(not_registered()); }
+            if context.keys.owner_approval != keys.owner_approval {
+                return Err(not_registered());
+            }
             if context
                 .records
                 .get(&ready.record.qid)
@@ -2759,12 +2792,24 @@ impl Core {
                 .ok_or_else(|| CoreError::invalid("This answer needs Face ID."))?;
             let valid = if let Some(enrollment) = &keys.owner_approval {
                 apassy::questions::owner_approval_v2::verify_authority(
-                    enrollment, &ready.own, apassy::questions::owner_approval_v2::Purpose::Question,
-                    &keys.team_id, prepared.answer_string.as_bytes(), time.saturating_add(61), &signature, now(),
-                ).is_ok()
-            } else { verify_signature(answer_key, prepared.answer_string.as_bytes(), &signature) };
+                    enrollment,
+                    &ready.own,
+                    apassy::questions::owner_approval_v2::Purpose::Question,
+                    &keys.team_id,
+                    prepared.answer_string.as_bytes(),
+                    time.saturating_add(61),
+                    &signature,
+                    now(),
+                )
+                .is_ok()
+            } else {
+                verify_signature(answer_key, prepared.answer_string.as_bytes(), &signature)
+            };
             if !valid {
-                return Err(CoreError::new("not_registered", "The enrolled approval proof did not verify. Nothing was sent."));
+                return Err(CoreError::new(
+                    "not_registered",
+                    "The enrolled approval proof did not verify. Nothing was sent.",
+                ));
             }
             signature
         } else {
@@ -2815,7 +2860,9 @@ impl Core {
             if context.keys.is_removed() {
                 return Err(removed());
             }
-            if context.keys.owner_approval != keys.owner_approval { return Err(not_registered()); }
+            if context.keys.owner_approval != keys.owner_approval {
+                return Err(not_registered());
+            }
             let mut journal = self.history_load_context(&ready.using.vault_id, context, now())?;
             // Another concurrent answer may have persisted its intent after preparation.
             if !journal.permits_answer(&ready.record.qid, &ready.digest, &ready.choice, time) {

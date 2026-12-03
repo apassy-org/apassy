@@ -364,12 +364,18 @@ pub fn route(method: &str, path: &str) -> RelayResult<(Need, AccountEndpoint)> {
     use AccountEndpoint::*;
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let authority_after = || -> RelayResult<u64> {
-        if query.is_empty() { return Ok(0); }
-        let value = query.strip_prefix("after=").ok_or_else(|| RelayError::invalid("Only after is accepted for authority pages."))?;
+        if query.is_empty() {
+            return Ok(0);
+        }
+        let value = query
+            .strip_prefix("after=")
+            .ok_or_else(|| RelayError::invalid("Only after is accepted for authority pages."))?;
         if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(RelayError::invalid("Invalid authority page cursor."));
         }
-        value.parse().map_err(|_| RelayError::invalid("Invalid authority page cursor."))
+        value
+            .parse()
+            .map_err(|_| RelayError::invalid("Invalid authority page cursor."))
     };
     let not_found = || RelayError::new(codes::NOT_FOUND, "No such path.");
     let wrong_method = || {
@@ -404,10 +410,20 @@ pub fn route(method: &str, path: &str) -> RelayResult<(Need, AccountEndpoint)> {
             ("POST", Need::Account, ListAuthorityInstall),
             ("PUT", Need::Account, ListAuthorityStage),
         ]),
-        ["v1", "account", "list-authority", account, "reset"] if is_connect_id(account, "acc_") =>
-            pick(vec![("GET", Need::Edge, ListAuthorityReset((*account).to_owned(), authority_after()?))]),
-        ["v1", "account", "list-authority", account] if is_connect_id(account, "acc_") =>
-            pick(vec![("GET", Need::Edge, ListAuthorityGet((*account).to_owned(), authority_after()?))]),
+        ["v1", "account", "list-authority", account, "reset"] if is_connect_id(account, "acc_") => {
+            pick(vec![(
+                "GET",
+                Need::Edge,
+                ListAuthorityReset((*account).to_owned(), authority_after()?),
+            )])
+        }
+        ["v1", "account", "list-authority", account] if is_connect_id(account, "acc_") => {
+            pick(vec![(
+                "GET",
+                Need::Edge,
+                ListAuthorityGet((*account).to_owned(), authority_after()?),
+            )])
+        }
         ["v1", "account", "login-pq"] => pick(vec![("POST", Need::Account, LoginPq)]),
         ["v1", "account", "recovery"] => pick(vec![("POST", Need::Account, RecoveryRotate)]),
         ["v1", "account", "entitlement"] => pick(vec![("GET", Need::Account, Entitlement)]),
@@ -1129,8 +1145,12 @@ pub fn dispatch_edge(
             recover(hub, &strict(body)?, prefix.unwrap_or(UNKNOWN_PREFIX), now)
         }
         AccountEndpoint::WellKnown => well_known(hub),
-        AccountEndpoint::ListAuthorityGet(account, after) => super::list_authority::get(hub, account, *after),
-        AccountEndpoint::ListAuthorityReset(account, after) => super::list_authority::get_reset(hub, account, *after),
+        AccountEndpoint::ListAuthorityGet(account, after) => {
+            super::list_authority::get(hub, account, *after)
+        }
+        AccountEndpoint::ListAuthorityReset(account, after) => {
+            super::list_authority::get_reset(hub, account, *after)
+        }
         _ => Err(RelayError::internal("Not an edge endpoint.")),
     }
 }
@@ -1149,9 +1169,15 @@ pub fn dispatch(
             no_body(body)?;
             delete_account(hub, caller, now)
         }
-        AccountEndpoint::ListAuthority(after) => super::list_authority::get(hub, &caller.account, *after),
-        AccountEndpoint::ListAuthorityInstall => super::list_authority::install(hub, caller, &strict(body)?),
-        AccountEndpoint::ListAuthorityStage => super::list_authority::stage(hub, caller, &strict(body)?),
+        AccountEndpoint::ListAuthority(after) => {
+            super::list_authority::get(hub, &caller.account, *after)
+        }
+        AccountEndpoint::ListAuthorityInstall => {
+            super::list_authority::install(hub, caller, &strict(body)?)
+        }
+        AccountEndpoint::ListAuthorityStage => {
+            super::list_authority::stage(hub, caller, &strict(body)?)
+        }
         AccountEndpoint::LoginPq => enroll_login_pq(hub, caller, &strict(body)?, now),
         AccountEndpoint::RecoveryRotate => recovery_rotate(hub, caller, &strict(body)?, now),
         AccountEndpoint::Link => link(hub, caller, &strict(body)?, now),
@@ -2554,7 +2580,11 @@ fn confirm(
     now: u64,
 ) -> RelayResult<Value> {
     let receipt_kind = format!("confirm/{join_id}");
-    if let Some(result) = hub.directory.store.with(|conn| super::list_authority::receipt(conn, caller, request.version, &receipt_kind, request))? { return Ok(result); }
+    if let Some(result) = hub.directory.store.with(|conn| {
+        super::list_authority::receipt(conn, caller, request.version, &receipt_kind, request)
+    })? {
+        return Ok(result);
+    }
     let public_key = public_key_of(&request.public_key)?;
     let statement = decode_b64(&request.statement, device::MAX_SIGNATURE_BYTES)
         .map_err(|_| RelayError::invalid("The statement is not valid."))?;
@@ -2676,7 +2706,11 @@ fn revoke(
     now: u64,
 ) -> RelayResult<Value> {
     let receipt_kind = format!("revoke/{device}");
-    if let Some(result) = hub.directory.store.with(|conn| super::list_authority::receipt(conn, caller, request.version, &receipt_kind, request))? { return Ok(result); }
+    if let Some(result) = hub.directory.store.with(|conn| {
+        super::list_authority::receipt(conn, caller, request.version, &receipt_kind, request)
+    })? {
+        return Ok(result);
+    }
     let statement = decode_b64(&request.statement, device::MAX_SIGNATURE_BYTES)
         .map_err(|_| RelayError::invalid("The statement is not valid."))?;
     let removals = hub.directory.store.tx(|tx| {
@@ -3182,7 +3216,11 @@ fn earlier_recovery(
              WHERE a.id = ?1 AND a.recover_hash = ?2 AND d.revoked_at IS NULL \
              AND (a.recovered_at > ?3 OR EXISTS (SELECT 1 FROM account_recovery_cleanup c \
              WHERE c.account_id = a.id AND c.recover_hash = a.recover_hash))",
-            params![account, hash.as_slice(), to_i(now.saturating_sub(RECOVER_RETRY_SECS))],
+            params![
+                account,
+                hash.as_slice(),
+                to_i(now.saturating_sub(RECOVER_RETRY_SECS))
+            ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -3194,29 +3232,83 @@ fn earlier_recovery(
     }))
 }
 
+/// A receipt and its credential/live snapshot must be read under one directory
+/// lock. Otherwise an identical winner can rotate the key between those reads,
+/// making the losing request verify the old proof against the replacement key.
+enum RecoverySnapshot {
+    Repeated(AccountRecovered),
+    Uncommitted(Option<(Vec<u8>, u64)>),
+}
+
+fn recovery_snapshot(
+    conn: &Connection,
+    account: &str,
+    hash: &[u8; 32],
+    now: u64,
+) -> RelayResult<RecoverySnapshot> {
+    if let Some(earlier) = earlier_recovery(conn, account, hash, now)? {
+        return Ok(RecoverySnapshot::Repeated(earlier));
+    }
+    let key: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT recovery_key FROM account WHERE id = ?1",
+            params![account],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db)?;
+    let stored = match key {
+        Some(key) => Some((key, live_devices(conn, account)?)),
+        None => None,
+    };
+    Ok(RecoverySnapshot::Uncommitted(stored))
+}
+
 /// Complete only the exact stores captured by a committed recovery. A process
 /// interruption can leave a job after its row was removed but before its files went.
 /// Serial draining plus reserved IDs prevents deleting a newly recreated store.
 fn drain_recovery_cleanup(hub: &Hub, only: Option<(&str, &[u8; 32])>, now: u64) -> RelayResult<()> {
-    let _guard = hub.accounts.recovery_cleanup.lock().unwrap_or_else(PoisonError::into_inner);
+    let _guard = hub
+        .accounts
+        .recovery_cleanup
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let jobs: Vec<(String, Vec<u8>, String)> = hub.directory.store.with(|conn| {
-        let mut query = conn.prepare("SELECT account_id, recover_hash, team_id FROM account_recovery_cleanup \
-            WHERE (?1 IS NULL OR account_id = ?1) AND (?2 IS NULL OR recover_hash = ?2) LIMIT 256").map_err(db)?;
-        let rows = query.query_map(params![only.map(|(account, _)| account), only.map(|(_, hash)| hash.as_slice())],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(db)?;
+        let mut query = conn
+            .prepare(
+                "SELECT account_id, recover_hash, team_id FROM account_recovery_cleanup \
+            WHERE (?1 IS NULL OR account_id = ?1) AND (?2 IS NULL OR recover_hash = ?2) LIMIT 256",
+            )
+            .map_err(db)?;
+        let rows = query
+            .query_map(
+                params![
+                    only.map(|(account, _)| account),
+                    only.map(|(_, hash)| hash.as_slice())
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(db)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db)
     })?;
     for (account, hash, id) in jobs {
-        let team = TeamId::parse(&id).ok_or_else(|| RelayError::internal("Invalid captured recovery store."))?;
+        let team = TeamId::parse(&id)
+            .ok_or_else(|| RelayError::internal("Invalid captured recovery store."))?;
         let held = hub.directory.team(&team)?;
         if let Some(row) = held {
             if row.kind != TeamKind::Account || row.account_id.as_deref() != Some(&account) {
-                return Err(RelayError::internal("Captured recovery store changed owner."));
+                return Err(RelayError::internal(
+                    "Captured recovery store changed owner.",
+                ));
             }
             // A second deletion path may have completed after the existence check.
             if let Err(error) = hub.delete_vault_store(&team, &actor(&account), now) {
-                if error.code != codes::NOT_FOUND { return Err(error); }
-                if hub.directory.team(&team)?.is_some() { return Err(error); }
+                if error.code != codes::NOT_FOUND {
+                    return Err(error);
+                }
+                if hub.directory.team(&team)?.is_some() {
+                    return Err(error);
+                }
                 crate::server::hub::remove_team_file(&hub.config, &team)?;
             }
         } else {
@@ -3288,19 +3380,42 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
         finish_recovery_cleanup(hub, &request.account_id, &hash, now)?;
         return to_value(&earlier);
     }
-    let authority = request.authority.as_ref().ok_or_else(|| RelayError::invalid("Recovery requires both new device keys and the exact PQ root."))?;
-    let pq_public = decode_b64(&authority.public_key, apassy::connect::device_key::LOGIN_PQ_PUBLIC_BYTES)
-        .map_err(|_| RelayError::invalid("Invalid recovery device PQ key."))?;
-    let pq_signature = decode_b64(&authority.signature, apassy::connect::device_key::LOGIN_PQ_SIGNATURE_BYTES)
-        .map_err(|_| RelayError::invalid("Invalid recovery device PQ proof."))?;
-    apassy::connect::words::recovery_authority_state(&hub.config.public_url, &request.account_id,
-        &request.public_key, &name, &request.statement, authority)
-        .ok_or_else(|| RelayError::invalid("The recovery checkpoint does not match the new root."))?;
-    let message = apassy::connect::words::recovery_authority_message(&hub.config.public_url,
-        &request.account_id, &name, request.platform.as_str(), &request.public_key,
-        &request.recovery_key, &request.statement, authority);
+    let authority = request.authority.as_ref().ok_or_else(|| {
+        RelayError::invalid("Recovery requires both new device keys and the exact PQ root.")
+    })?;
+    let pq_public = decode_b64(
+        &authority.public_key,
+        apassy::connect::device_key::LOGIN_PQ_PUBLIC_BYTES,
+    )
+    .map_err(|_| RelayError::invalid("Invalid recovery device PQ key."))?;
+    let pq_signature = decode_b64(
+        &authority.signature,
+        apassy::connect::device_key::LOGIN_PQ_SIGNATURE_BYTES,
+    )
+    .map_err(|_| RelayError::invalid("Invalid recovery device PQ proof."))?;
+    apassy::connect::words::recovery_authority_state(
+        &hub.config.public_url,
+        &request.account_id,
+        &request.public_key,
+        &name,
+        &request.statement,
+        authority,
+    )
+    .ok_or_else(|| RelayError::invalid("The recovery checkpoint does not match the new root."))?;
+    let message = apassy::connect::words::recovery_authority_message(
+        &hub.config.public_url,
+        &request.account_id,
+        &name,
+        request.platform.as_str(),
+        &request.public_key,
+        &request.recovery_key,
+        &request.statement,
+        authority,
+    );
     if !apassy::connect::device_key::verify_login_pq(&pq_public, &message, &pq_signature) {
-        return Err(RelayError::invalid("The new device PQ key did not sign this recovery."));
+        return Err(RelayError::invalid(
+            "The new device PQ key did not sign this recovery.",
+        ));
     }
     if !device::is_pq_recovery_key(&next_recovery) {
         return Err(RelayError::invalid(
@@ -3308,18 +3423,17 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
         ));
     }
     let tag = hub.accounts.prefix_tag(prefix);
-    let stored: Option<(Vec<u8>, u64)> = hub.directory.store.with(|conn| {
-        let key: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT recovery_key FROM account WHERE id = ?1",
-                params![request.account_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db)?;
-        key.map(|key| Ok((key, live_devices(conn, &request.account_id)?)))
-            .transpose()
-    })?;
+    let stored = match hub
+        .directory
+        .store
+        .with(|conn| recovery_snapshot(conn, &request.account_id, &hash, now))?
+    {
+        RecoverySnapshot::Repeated(earlier) => {
+            finish_recovery_cleanup(hub, &request.account_id, &hash, now)?;
+            return to_value(&earlier);
+        }
+        RecoverySnapshot::Uncommitted(stored) => stored,
+    };
     let recovery_signature = decode_b64(
         &request.recovery_signature,
         device::RECOVERY_SIGNATURE_BYTES,
@@ -3365,15 +3479,8 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
     if live != 0 {
         return Err(wrong());
     }
-    if hub
-        .directory
-        .store
-        .with(|conn| key_used(conn, &key_hash(&public_key)))?
-    {
-        return Err(conflict(
-            "This key is or was a device of an account. Make a new key.",
-        ));
-    }
+    // Key reuse is checked only in the transaction below, after its exact receipt
+    // lookup. A winner after our snapshot must not turn its identical retry into a conflict.
     let (device, deleted_stores) = hub.directory.store.tx(|tx| {
         // A concurrent identical request returns its committed result, and never
         // captures stores made after that recovery.
@@ -3444,7 +3551,10 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
         )?;
         Ok((device, deleted_stores))
     })?;
-    hub.accounts.state().tokens.retain(|_, token| token.account != request.account_id || token.device == device);
+    hub.accounts
+        .state()
+        .tokens
+        .retain(|_, token| token.account != request.account_id || token.device == device);
     finish_recovery_cleanup(hub, &request.account_id, &hash, now)?;
     to_value(&AccountRecovered {
         account_id: request.account_id.clone(),
@@ -3681,7 +3791,10 @@ fn well_known(hub: &Hub) -> RelayResult<Value> {
 /// end and the relay audit rows of accounts older than `ACCOUNT_AUDIT_RETENTION_SECS`.
 pub fn maintain(hub: &Hub, now: u64) {
     if let Err(error) = drain_recovery_cleanup(hub, None, now) {
-        eprintln!("apassy-relay: captured recovery stores still await cleanup: {}", error.message);
+        eprintln!(
+            "apassy-relay: captured recovery stores still await cleanup: {}",
+            error.message
+        );
     }
     if let Err(error) = hub.retry_store_removals(now) {
         eprintln!(
@@ -3867,6 +3980,57 @@ pub fn store_device_live(conn: &Connection, team: &TeamId, store_device: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_snapshot_observes_winning_receipt_before_the_replacement_credential() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE account(id TEXT PRIMARY KEY, recovery_key BLOB, recover_hash BLOB, recovered_at INTEGER, recover_device TEXT, recover_deleted INTEGER);
+            CREATE TABLE account_device(id TEXT PRIMARY KEY, account_id TEXT, revoked_at INTEGER);
+            CREATE TABLE account_recovery_cleanup(account_id TEXT, recover_hash BLOB);
+            INSERT INTO account(id,recovery_key) VALUES('acc_fixture',X'01');").unwrap();
+        let hash = [7u8; 32];
+        let at = 10_000;
+        // Request B's original cheap retry lookup misses request A's commit.
+        assert!(
+            earlier_recovery(&conn, "acc_fixture", &hash, at)
+                .unwrap()
+                .is_none()
+        );
+        // A commits the new key, live replacement device and exact body receipt.
+        conn.execute(
+            "INSERT INTO account_device VALUES('dev_new','acc_fixture',NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE account SET recovery_key=X'02',recover_hash=?1,recovered_at=?2,recover_device='dev_new',recover_deleted=1 WHERE id='acc_fixture'",
+            params![hash.as_slice(),at]).unwrap();
+        // B must not compare its old recovery proof against X'02' and count a failure.
+        let RecoverySnapshot::Repeated(answer) =
+            recovery_snapshot(&conn, "acc_fixture", &hash, at).unwrap()
+        else {
+            panic!("the exact winning receipt must precede the replacement-key snapshot")
+        };
+        assert_eq!(answer.device_id, "dev_new");
+        assert_eq!(answer.deleted_stores, 1);
+        // A different request never receives the winner's result.
+        let RecoverySnapshot::Uncommitted(Some((key, live))) =
+            recovery_snapshot(&conn, "acc_fixture", &[8; 32], at).unwrap()
+        else {
+            panic!("different request must verify current authority")
+        };
+        assert_eq!(key, vec![2]);
+        assert_eq!(live, 1);
+        assert!(matches!(
+            recovery_snapshot(&conn, "acc_fixture", &hash, at + RECOVER_RETRY_SECS + 1).unwrap(),
+            RecoverySnapshot::Uncommitted(_)
+        ));
+        conn.execute("UPDATE account_device SET revoked_at=?1", params![at + 1])
+            .unwrap();
+        assert!(matches!(
+            recovery_snapshot(&conn, "acc_fixture", &hash, at + 1).unwrap(),
+            RecoverySnapshot::Uncommitted(_)
+        ));
+    }
 
     #[test]
     fn routes_and_methods() {

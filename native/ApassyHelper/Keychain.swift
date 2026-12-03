@@ -134,9 +134,27 @@ func handleKeychainStore(_ request: Request) throws -> Fields {
     }
 
     let query = baseQuery(group: group, account: account)
-    let deleteStatus = SecItemDelete(query as CFDictionary)
-    if deleteStatus != errSecSuccess && deleteStatus != errSecItemNotFound {
-        throw keychainError(deleteStatus, "delete before store")
+    if account.hasPrefix("standalone-v1.") {
+        // The standalone sync record commits its co-key, root pin and checkpoint
+        // together. Updating only data preserves this device-only item's existing
+        // access control and avoids deleting the last usable record on a failed add.
+        let changes: Fields = [
+            kSecValueData as String: secret,
+            kSecAttrGeneric as String: stateHash,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return ["ok": true, "access_group": group]
+        }
+        if updateStatus != errSecItemNotFound {
+            throw keychainError(updateStatus, "update standalone sync key")
+        }
+    }
+    if !account.hasPrefix("standalone-v1.") {
+        let deleteStatus = SecItemDelete(query as CFDictionary)
+        if deleteStatus != errSecSuccess && deleteStatus != errSecItemNotFound {
+            throw keychainError(deleteStatus, "delete before store")
+        }
     }
 
     var add = query

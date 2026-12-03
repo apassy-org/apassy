@@ -58,6 +58,7 @@ mod schema35;
 mod schema36;
 mod schema37;
 mod short_lived;
+mod standalone_restore;
 pub mod stats;
 pub use connect::PendingConnect;
 mod suggestions;
@@ -1641,7 +1642,8 @@ fn prepare_restored(path: &Path, passphrase: &str) -> VaultResult<()> {
         // Keep data and membership credentials, but require fresh owner-confirmed
         // device enrollment before this restored file accepts remote approvals.
         conn.execute_batch(
-            "DELETE FROM owner_approval_restore; INSERT INTO owner_approval_restore VALUES ('*');",
+            "DELETE FROM owner_approval_restore; INSERT INTO owner_approval_restore VALUES ('*');
+             INSERT OR REPLACE INTO standalone_sync_restore VALUES (1);",
         )
         .map_err(|_| err(VaultErrorKind::Storage))?;
         merge::new_device(&conn)

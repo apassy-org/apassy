@@ -1035,8 +1035,10 @@ fn take_peer_list(
             return (None, false);
         }
         let classical_changed = pin.learn(&verified.list);
-        let mut next = list_authority::State::from_verified(&verified, authority.checkpoint.clone());
-        next.removed.retain(|binding| pin.left.contains(&binding.identity));
+        let mut next =
+            list_authority::State::from_verified(&verified, authority.checkpoint.clone());
+        next.removed
+            .retain(|binding| pin.left.contains(&binding.identity));
         let changed = pin.pq_authority.as_ref() != Some(&next);
         pin.pq_authority = Some(next);
         let changed = classical_changed || changed;
@@ -1134,10 +1136,20 @@ fn peer_root(
 
 /// The QR commits to the classical root, PQ root, authority epoch/checkpoint and
 /// the exact inviting device's classical identity and authenticated PQ co-key.
-fn pq_share_keys(root: &[u8], key: &[u8], authority: &list_authority::State) -> Option<(Vec<u8>, Vec<u8>)> {
+fn pq_share_keys(
+    root: &[u8],
+    key: &[u8],
+    authority: &list_authority::State,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     let identity = encode_b64u(key);
-    let binding = authority.live.iter().find(|binding| binding.identity == identity)?;
-    Some((list_authority::link_root(&authority.pin, root), list_authority::link_device(key, &binding.public_key)))
+    let binding = authority
+        .live
+        .iter()
+        .find(|binding| binding.identity == identity)?;
+    Some((
+        list_authority::link_root(&authority.pin, root),
+        list_authority::link_device(key, &binding.public_key),
+    ))
 }
 
 /// Bind both independently held PQ roots, epochs and the exact device co-keys into
@@ -2624,7 +2636,11 @@ impl ConnectAccount {
             return Err(ConnectError::Invalid);
         }
         self.verified_view()?;
-        let authority = self.state().pq_authority.as_ref().ok_or(ConnectError::NotVerified)?;
+        let authority = self
+            .state()
+            .pq_authority
+            .as_ref()
+            .ok_or(ConnectError::NotVerified)?;
         let (root, device) = pq_share_keys(&self.root_key(), &self.own_public_key(), authority)
             .ok_or(ConnectError::NotVerified)?;
         let code = ShareCode::generate_v2(&self.state().account_id, &root, &device)?;
@@ -3128,8 +3144,10 @@ impl ConnectAccount {
                     &answer.device_list,
                     &authority,
                 )?;
-                let (root_commitment, device_commitment) = pq_share_keys(&root, &key, &pq_authority)?;
-                if share_fingerprint_v2(&root_commitment, &device_commitment) != code.fingerprint() {
+                let (root_commitment, device_commitment) =
+                    pq_share_keys(&root, &key, &pq_authority)?;
+                if share_fingerprint_v2(&root_commitment, &device_commitment) != code.fingerprint()
+                {
                     return None;
                 }
                 let list =

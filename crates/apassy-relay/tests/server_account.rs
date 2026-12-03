@@ -4785,23 +4785,77 @@ fn open_plans_are_refused_beside_stripe() {
     assert!(with(&[key, accounts, ("APASSY_RELAY_ACCOUNT_PLANS", "free")]).is_err());
 }
 
+/// A vault store and its signed list entry that existed before PQ activation.
+/// Seed the real directory/file shape; never ask current endpoints to accept a
+/// classical-only membership mutation.
+fn seed_historical_recovery_store(c: &Connect, a: &Dev) -> TeamId {
+    let team = TeamId::parse(&new_team_id()).unwrap();
+    let public = a.key.public_key_b64();
+    let root = device::account_list_message(
+        c.origin(),
+        &a.account,
+        1,
+        device::LIST_NONE,
+        "root",
+        &public,
+        device::LIST_NONE,
+        "MacBook Pro",
+        &public,
+    );
+    let message = device::share_list_message(
+        c.origin(),
+        &a.account,
+        2,
+        &device::account_list_hash(&root),
+        "store",
+        device::LIST_NONE,
+        device::LIST_NONE,
+        team.as_str(),
+        &public,
+    );
+    let signature = a.key.sign(&message).unwrap();
+    c.relay.hub().create_vault_store(&a.account, &a.id, &a.key.public_key(), VAULT,
+        "Personal", &team, |tx| {
+            tx.execute("INSERT INTO account_list (account_id,version,op,by_key,signature,hash,created_at,team_id) VALUES (?1,2,'store',?2,?3,?4,?5,?6)",
+                rusqlite::params![a.account,a.key.public_key().as_slice(),signature,device::account_list_hash(&message),now() as i64,team.as_str()])
+                .map_err(apassy_relay::server::store::db).map(drop)
+        }, now()).unwrap();
+    team
+}
+
+/// The exact persisted legacy state after the last device had been revoked.
+/// This is fixture preparation, not acceptance of a v1 mutation by today's relay.
+fn seed_historical_recovery_removal(c: &Connect, a: &Dev) {
+    c.relay.hub().directory.store.tx(|tx| {
+        let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM account_list_authority WHERE account_id=?1) OR EXISTS(SELECT 1 FROM account_login_pq WHERE device_id=?2)",
+            rusqlite::params![a.account,a.id], |row| row.get(0)).unwrap();
+        assert!(!active, "the fixture must be genuine pre-activation state");
+        let (version, previous): (i64,String) = tx.query_row("SELECT version,hash FROM account_list WHERE account_id=?1 ORDER BY version DESC LIMIT 1",
+            [&a.account], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+        let public = a.key.public_key_b64();
+        let message = device::account_list_message(c.origin(), &a.account, version as u64 + 1,
+            &previous, "remove", &public, device::LIST_NONE, device::LIST_NONE, &public);
+        let signature = a.key.sign(&message).unwrap();
+        tx.execute("INSERT INTO account_list (account_id,version,op,key,by_key,signature,hash,created_at) VALUES (?1,?2,'remove',?3,?3,?4,?5,?6)",
+            rusqlite::params![a.account,version+1,a.key.public_key().as_slice(),signature,device::account_list_hash(&message),now() as i64]).unwrap();
+        tx.execute("UPDATE account_device SET revoked_at=?2 WHERE id=?1", rusqlite::params![a.id,now() as i64]).unwrap();
+        Ok(())
+    }).unwrap();
+}
+
 /// Migration changes only the recovery credential: the original vault and account
 /// devices remain available, retries do not rotate twice, and rollback is refused.
 #[test]
 fn legacy_recovery_rotation_preserves_vault_and_prevents_downgrade() {
     let c = start();
-    let a = create(&c);
-    c.plans.set(&a.account, entitled());
-    let token = sign_in(&c, &a);
-    let (team, _) = make_store(&c, &a, &token);
-    let before = c.ok("GET", "/v1/account/vaults", Some(&token), None);
     let legacy = [41u8; 16];
-    let legacy_public = recovery_key(&legacy).public_key();
-    let hex: String = legacy_public
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    c.edit_directory(&format!("UPDATE account SET recovery_key = X'{hex}'"));
+    let key = DeviceKey::generate().unwrap();
+    let historical = legacy_account_body(&c, &key, &legacy);
+    let a = seed_legacy_account(&c, key, &historical);
+    c.plans.set(&a.account, entitled());
+    let team = seed_historical_recovery_store(&c, &a);
+    let token = sign_in(&c, &a);
+    let before = c.ok("GET", "/v1/account/vaults", Some(&token), None);
     let next = [42u8; 32];
     // Historical lost rotation responses still settle without another write.
     let historical = rotate_body(&c, &a, &[40u8; 16], &legacy);
@@ -4831,7 +4885,7 @@ fn legacy_recovery_rotation_preserves_vault_and_prevents_downgrade() {
         "invalid_request",
     );
     // No legacy proof is accepted after activation, even with no live device.
-    revoke(&c, &a, &token, &a);
+    seed_historical_recovery_removal(&c, &a);
     let new_device = DeviceKey::generate().unwrap();
     c.fails(
         "POST",
@@ -4858,16 +4912,11 @@ fn legacy_recovery_rotation_preserves_vault_and_prevents_downgrade() {
 #[test]
 fn legacy_no_device_recovery_upgrades_and_new_legacy_accounts_are_refused() {
     let c = start();
-    let a = create(&c);
-    let token = sign_in(&c, &a);
     let legacy = [51u8; 16];
-    let hex: String = recovery_key(&legacy)
-        .public_key()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    c.edit_directory(&format!("UPDATE account SET recovery_key = X'{hex}'"));
-    revoke(&c, &a, &token, &a);
+    let key = DeviceKey::generate().unwrap();
+    let historical = legacy_account_body(&c, &key, &legacy);
+    let a = seed_legacy_account(&c, key, &historical);
+    seed_historical_recovery_removal(&c, &a);
     let device = DeviceKey::generate().unwrap();
     let next = [52u8; 32];
     c.fails(

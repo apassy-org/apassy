@@ -33,7 +33,7 @@ mod owner;
 /// True when `args` name a command of the node (`apassy_relay::node::main`).
 fn is_node_command(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
-        Some("serve" | "up" | "pair" | "team") => true,
+        Some("serve" | "up" | "pair" | "team" | "sync-authority") => true,
         Some("status" | "doctor") => cfg!(target_os = "linux") || !cfg!(feature = "window"),
         // Without the window there is no owner command line: the node prints its usage.
         _ => !cfg!(feature = "window"),
@@ -133,7 +133,13 @@ mod tests {
 
     #[test]
     fn node_commands_go_to_the_node() {
-        for command in ["serve", "up --port 8444", "pair --json", "team me"] {
+        for command in [
+            "serve",
+            "up --port 8444",
+            "pair --json",
+            "team me",
+            "sync-authority --file enrollment.json --confirm-root fingerprint",
+        ] {
             assert!(is_node_command(&words(command)), "{command}");
         }
         let linux_or_headless = cfg!(target_os = "linux") || !cfg!(feature = "window");

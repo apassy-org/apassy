@@ -51,8 +51,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::connect_api::{device_key, entitlement, list_authority as pq, trust, words};
 use super::relay_api::{decode_b64u, encode_b64u, sha256_hex};
-use apassy::connect::{device_key, list_authority as pq, trust, words};
 use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use serde_json::{Value, json};
 
@@ -509,6 +509,127 @@ impl FakeConnect {
             }
         });
         Self { url, shared }
+    }
+
+    /// Restore a synthetic persisted root from before login/list PQ authority existed.
+    /// This does not enable a legacy creation path on the HTTP fake.
+    pub fn seed_historical_root(
+        &self,
+        account: &str,
+        public: &[u8],
+        recovery: &[u8],
+        name: &str,
+        statement: &[u8],
+    ) -> String {
+        let mut state = lock(&self.shared);
+        assert!(account_id_form(account));
+        assert!(words::valid_recovery_public_key(recovery));
+        assert!(root_statement_verifies(
+            &state.origin,
+            account,
+            public,
+            name,
+            statement
+        ));
+        assert!(!state.accounts.contains_key(account));
+        let mut entry = Account {
+            authority: None,
+            before_reset_authority: None,
+            staged: BTreeMap::new(),
+            receipts: BTreeMap::new(),
+            name: "Historical owner".to_owned(),
+            created_at: 1000,
+            recovery_key: recovery.to_vec(),
+            recovered: None,
+            entitled: false,
+            plan: None,
+            customer: false,
+            list: Vec::new(),
+            hashes: Vec::new(),
+            before_reset: Vec::new(),
+        };
+        entry.start_list(&state.origin, account, public, name, statement);
+        state.accounts.insert(account.to_owned(), entry);
+        state.used_ids.insert(account.to_owned());
+        new_device(&mut state, account, name, "mac", public.to_vec(), None).id
+    }
+
+    /// Restore a successful historical v1 recovery, validating its original proofs.
+    /// The modern endpoint still refuses every fresh request without PQ authority.
+    pub fn seed_historical_accepted_recovery(&self, body: &Value) -> String {
+        assert!(strict(
+            body,
+            &[
+                "account_id",
+                "device_name",
+                "platform",
+                "public_key",
+                "recovery_key",
+                "signature",
+                "recovery_signature",
+                "statement"
+            ]
+        ));
+        let mut state = lock(&self.shared);
+        let account = text(body, "account_id");
+        let public = point(text(body, "public_key")).unwrap();
+        let recovery = decode_b64u(text(body, "recovery_key")).unwrap();
+        let message = joined(&[
+            "apassy-connect recover v1",
+            &state.origin,
+            account,
+            text(body, "public_key"),
+            text(body, "recovery_key"),
+        ]);
+        assert!(verify(
+            &public,
+            &message,
+            &decode_b64u(text(body, "signature")).unwrap()
+        ));
+        let statement = decode_b64u(text(body, "statement")).unwrap();
+        assert!(root_statement_verifies(
+            &state.origin,
+            account,
+            &public,
+            text(body, "device_name"),
+            &statement
+        ));
+        let entry = state.accounts.get(account).unwrap();
+        assert!(entry.authority.is_none());
+        assert!(
+            !state
+                .devices
+                .iter()
+                .any(|held| held.account == account && held.live)
+        );
+        assert!(words::verify_recovery(
+            &entry.recovery_key,
+            &message,
+            &decode_b64u(text(body, "recovery_signature")).unwrap()
+        ));
+        let origin = state.origin.clone();
+        let entry = state.accounts.get_mut(account).unwrap();
+        entry.before_reset = std::mem::take(&mut entry.list);
+        entry.start_list(
+            &origin,
+            account,
+            &public,
+            text(body, "device_name"),
+            &statement,
+        );
+        entry.recovery_key = recovery;
+        let device = new_device(
+            &mut state,
+            account,
+            text(body, "device_name"),
+            "mac",
+            public,
+            None,
+        );
+        let answer = json!({"account_id":account,"device_id":device.id,"deleted_stores":0});
+        state.accounts.get_mut(account).unwrap().recovered =
+            Some((body.clone(), answer, 1000, device.id.clone()));
+        device.id
     }
 
     /// A fake Connect whose vault stores are teams of `relay`: see the module
@@ -1837,7 +1958,7 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 return fail(400, "invalid_request");
             };
             let Some(recovery_key) = decode_b64u(text(&body, "recovery_key"))
-                .filter(|key| apassy::connect::words::is_pq_recovery_public_key(key))
+                .filter(|key| words::is_pq_recovery_public_key(key))
             else {
                 return fail(400, "invalid_request");
             };
@@ -2313,7 +2434,7 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 return fail(400, "invalid_request");
             };
             let Some(new_recovery_key) = decode_b64u(text(&body, "recovery_key"))
-                .filter(|key| apassy::connect::words::is_pq_recovery_public_key(key))
+                .filter(|key| words::is_pq_recovery_public_key(key))
             else {
                 return fail(400, "invalid_request");
             };
@@ -2609,9 +2730,9 @@ fn authenticated_inner(
             }
             let (Some(previous), Some(recovery_key)) = (
                 decode_b64u(text(body, "previous"))
-                    .filter(|key| apassy::connect::words::valid_recovery_public_key(key)),
+                    .filter(|key| words::valid_recovery_public_key(key)),
                 decode_b64u(text(body, "recovery_key"))
-                    .filter(|key| apassy::connect::words::is_pq_recovery_public_key(key)),
+                    .filter(|key| words::is_pq_recovery_public_key(key)),
             ) else {
                 return fail(400, "invalid_request");
             };
@@ -3050,7 +3171,7 @@ fn authenticated_inner(
             .expect("seed");
             let mut message = b"apassy-connect entitlement v2\0".to_vec();
             message.extend_from_slice(payload.as_bytes());
-            let mut signature = vec![0; apassy::connect::entitlement::SIGNATURE_BYTES];
+            let mut signature = vec![0; entitlement::SIGNATURE_BYTES];
             pair.sign(&message, &mut signature).unwrap();
             let signature = encode_b64u(&signature);
             let _ = origin;

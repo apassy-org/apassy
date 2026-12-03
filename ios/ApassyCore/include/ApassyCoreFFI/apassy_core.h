@@ -45,6 +45,21 @@ bool apassy_core_set_account_key_store(ApassyCore *_Nonnull core,
     apassy_account_key_read _Nonnull read, apassy_account_key_write _Nonnull write,
     apassy_account_key_delete _Nonnull delete_key, void *_Nullable context);
 
+/// Process-lived scoped standalone writer store, installed once before core_new.
+/// Identifier is exactly standalone-v1. + canonical base64url SHA256(binding), 57
+/// characters. Values are 1..3900 bytes. Read: 0 copied,1 missing,other unavailable;
+/// write: atomically update/add without delete-first,0 success; delete:0 deleted,1 absent.
+/// No callback retains buffers. The host provides device-only, nonsynchronizing
+/// Keychain storage and a private backup-excluded absolute support directory.
+typedef int32_t (*apassy_scoped_key_read)(void *_Nullable, const char *_Nonnull,
+    uint8_t *_Nonnull, size_t, size_t *_Nonnull);
+typedef int32_t (*apassy_scoped_key_write)(void *_Nullable, const char *_Nonnull,
+    const uint8_t *_Nonnull, size_t);
+typedef int32_t (*apassy_scoped_key_delete)(void *_Nullable, const char *_Nonnull);
+bool apassy_core_register_standalone_key_store(const char *_Nonnull data_dir,
+    apassy_scoped_key_read _Nonnull read, apassy_scoped_key_write _Nonnull write,
+    apassy_scoped_key_delete _Nonnull delete_key, void *_Nullable context);
+
 /// One call (contract section 4). Safe from several threads at once.
 char *_Nonnull apassy_core_call(ApassyCore *_Nonnull core, const char *_Nonnull request);
 

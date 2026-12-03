@@ -1191,8 +1191,8 @@ fn account_section(
             "Account protection",
             Some(rows::value(status.to_owned())),
             |ui| {
-                if let Some((label, chosen)) = button {
-                    if ui
+                if let Some((label, chosen)) = button
+                    && ui
                         .add_enabled_ui(
                             !view.locked
                                 && (account.list_verified
@@ -1201,9 +1201,8 @@ fn account_section(
                         )
                         .inner
                         .clicked()
-                    {
-                        *action = Some(chosen);
-                    }
+                {
+                    *action = Some(chosen);
                 }
             },
         );
