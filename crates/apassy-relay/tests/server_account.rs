@@ -314,7 +314,7 @@ fn seed_legacy_account(c: &Connect, key: DeviceKey, body: &Value) -> Dev {
     conn.execute_batch(&format!("PRAGMA key = '{}';", relay::VAULT_KEY))
         .unwrap();
     conn.busy_timeout(Duration::from_secs(10)).unwrap();
-    let at = now();
+    let at = i64::try_from(now()).unwrap();
     conn.execute(
         "INSERT INTO account (id,name,created_at,recovery_key,create_hash) VALUES (?1,?2,?3,?4,?5)",
         rusqlite::params![account, text("name"), at, recovery, hash.as_slice()],

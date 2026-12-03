@@ -2,14 +2,15 @@
 //! connect-account-v1, plan s7 unit M1), in the style of `fake_relay.rs`.
 //!
 //! It speaks plain HTTP/1.1 on 127.0.0.1, one thread per connection, keeps everything in
-//! memory, and checks what Connect checks with `ring` directly, not with the app's code:
+//! memory, and checks the strict HTTP bodies and classical signatures with `ring`.
+//! PQ checkpoints and chained mutation proofs use the public protocol verifier:
 //! the strict request bodies, the signatures of section 5 over its own origin, the
 //! one-use nonces (a challenge never ends another challenge), `403 device_removed` only
 //! after a valid sign-in signature of a key that was a device of the account, the links
 //! and joins of section 7 with the signed cancel, the signed device list (each `add` and
 //! `remove` signed by a device of the list over the hash of the entry before, a stale
 //! version `409`), the vault store devices with the key the caller verified, the
-//! recovery key and the Ed25519 recovery signature of section 9 (a repeat of the same
+//! versioned recovery key and replacement-root proofs of section 9 (a repeat of the same
 //! body answers the same result), and the entitlement token of section 10 (signed with
 //! the ML-DSA-65 synthetic seed, kid `ek_test_1`). It is not the relay crate
 //! (C1), which replaces it once C1 merges.
@@ -51,6 +52,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::relay_api::{decode_b64u, encode_b64u, sha256_hex};
+use apassy::connect::{device_key, list_authority as pq, trust, words};
 use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use serde_json::{Value, json};
 
@@ -121,6 +123,10 @@ struct Device {
 
 #[derive(Clone)]
 struct Account {
+    authority: Option<pq::Authority>,
+    before_reset_authority: Option<pq::Authority>,
+    staged: BTreeMap<u64, pq::Stage>,
+    receipts: BTreeMap<u64, (String, String, Value, Value)>,
     name: String,
     created_at: u64,
     /// The Ed25519 public key of the recovery code (32 bytes).
@@ -305,6 +311,7 @@ struct Link {
 }
 
 struct Join {
+    login_pq: Vec<u8>,
     id: u64,
     link_id: u64,
     account: String,
@@ -1134,6 +1141,8 @@ fn read_request(stream: &TcpStream) -> Option<Incoming> {
     // A snapshot for the relay of the stores comes whole.
     let cap = if relay_route(&path) {
         128 * 1024 * 1024
+    } else if path == "/v1/account/list-authority" {
+        256 * 1024
     } else {
         64 * 1024
     };
@@ -1465,6 +1474,325 @@ fn new_device(
     device
 }
 
+/// Match the real relay's immutable checkpoint and exact staged-operation contract.
+/// The application verifier checks the complete legacy/PQ chains in this synthetic fake.
+fn authority_verified(entry: &Account, origin: &str, account: &str) -> Option<pq::Verified> {
+    let authority = entry.authority.as_ref()?;
+    let list: Vec<trust::ListEntry> = serde_json::from_value(json!(entry.list)).ok()?;
+    let root = list.first()?.key.as_deref().and_then(trust::point)?;
+    let prefix = list.get(..usize::try_from(authority.checkpoint.version).ok()?)?;
+    let local = trust::verify_list(origin, account, &root, prefix)?;
+    let checkpoint = &authority.checkpoint;
+    let public = &checkpoint
+        .devices
+        .iter()
+        .find(|binding| binding.identity == checkpoint.by)?
+        .public_key;
+    let pin = pq::pin_checkpoint(origin, account, &local, checkpoint, &checkpoint.by, public)?;
+    pq::verify(origin, account, &root, &list, authority, &pin)
+}
+
+fn authority_page(entry: &Account, after: u64) -> Outgoing {
+    let Some(authority) = &entry.authority else {
+        return fail(404, "not_found");
+    };
+    let first = authority.checkpoint.version;
+    let cursor = if after == 0 { first } else { after };
+    if cursor < first || cursor > first + authority.entries.len() as u64 {
+        return fail(409, "conflict");
+    }
+    let start = (cursor - first) as usize;
+    let end = (start + 128).min(authority.entries.len());
+    let next = (end < authority.entries.len()).then_some(first + end as u64);
+    ok(
+        json!({"checkpoint":authority.checkpoint,"entries":authority.entries[start..end],"next_version":next}),
+    )
+}
+
+fn stage_authority(
+    state: &mut State,
+    origin: &str,
+    account: &str,
+    device: &str,
+    body: &Value,
+) -> Outgoing {
+    let Ok(stage) = serde_json::from_value::<pq::Stage>(body.clone()) else {
+        return fail(400, "invalid_request");
+    };
+    let Some(caller) = state
+        .devices
+        .iter()
+        .find(|held| held.id == device && held.live)
+    else {
+        return fail(401, "unauthenticated");
+    };
+    if stage.entry.by != encode_b64u(&caller.public_key) {
+        return fail(409, "conflict");
+    }
+    let Some(entry) = state.accounts.get(account) else {
+        return fail(401, "unauthenticated");
+    };
+    let Some(verified) = authority_verified(entry, origin, account) else {
+        return fail(409, "conflict");
+    };
+    if !verified.live.iter().any(|binding| {
+        binding.identity == stage.entry.by
+            && decode_b64u(&binding.public_key).as_ref() == caller.login_pq.as_ref()
+    }) {
+        return fail(409, "conflict");
+    }
+    if stage.entry.version <= verified.list.version {
+        let index = stage.entry.version.checked_sub(1).map(|v| v as usize);
+        let proof_index = stage
+            .entry
+            .version
+            .checked_sub(entry.authority.as_ref().unwrap().checkpoint.version + 1)
+            .map(|v| v as usize);
+        return if index
+            .and_then(|v| entry.list.get(v))
+            .and_then(|v| serde_json::from_value::<trust::ListEntry>(v.clone()).ok())
+            .as_ref()
+            == Some(&stage.entry)
+            && proof_index.and_then(|v| entry.authority.as_ref().unwrap().entries.get(v))
+                == Some(&stage.proof)
+        {
+            ok(json!({"version":stage.entry.version}))
+        } else {
+            fail(409, "conflict")
+        };
+    }
+    let mut list: Vec<trust::ListEntry> = serde_json::from_value(json!(entry.list)).unwrap();
+    list.push(stage.entry.clone());
+    let mut authority = entry.authority.clone().unwrap();
+    authority.entries.push(stage.proof.clone());
+    let root = list[0].key.as_deref().and_then(trust::point).unwrap();
+    if pq::verify(origin, account, &root, &list, &authority, &verified.pin).is_none() {
+        return fail(409, "conflict");
+    }
+    let version = stage.entry.version;
+    state
+        .accounts
+        .get_mut(account)
+        .unwrap()
+        .staged
+        .insert(version, stage);
+    ok(json!({"version":version}))
+}
+
+fn install_authority(
+    state: &mut State,
+    origin: &str,
+    account: &str,
+    device: &str,
+    body: &Value,
+) -> Outgoing {
+    let Ok(checkpoint) = serde_json::from_value::<pq::Checkpoint>(body.clone()) else {
+        return fail(400, "invalid_request");
+    };
+    let Some(caller) = state
+        .devices
+        .iter()
+        .find(|held| held.id == device && held.live)
+    else {
+        return fail(401, "unauthenticated");
+    };
+    let Some(entry) = state.accounts.get(account) else {
+        return fail(401, "unauthenticated");
+    };
+    if !words::is_pq_recovery_public_key(&entry.recovery_key) || caller.login_pq.is_none() {
+        return fail(409, "conflict");
+    }
+    if let Some(authority) = &entry.authority {
+        return if authority.checkpoint == checkpoint {
+            authority_page(entry, 0)
+        } else {
+            fail(409, "conflict")
+        };
+    }
+    let list: Vec<trust::ListEntry> = serde_json::from_value(json!(entry.list)).unwrap();
+    let Some(root) = list
+        .first()
+        .and_then(|e| e.key.as_deref())
+        .and_then(trust::point)
+    else {
+        return fail(409, "conflict");
+    };
+    let Some(local) = trust::verify_list(origin, account, &root, &list) else {
+        return fail(409, "conflict");
+    };
+    let public = encode_b64u(caller.login_pq.as_ref().unwrap());
+    if checkpoint.by != encode_b64u(&caller.public_key)
+        || pq::pin_checkpoint(
+            origin,
+            account,
+            &local,
+            &checkpoint,
+            &checkpoint.by,
+            &public,
+        )
+        .is_none()
+        || checkpoint.devices.iter().any(|binding| {
+            !state.devices.iter().any(|held| {
+                held.account == account
+                    && held.live
+                    && encode_b64u(&held.public_key) == binding.identity
+                    && held.login_pq.as_ref().map(|pq| encode_b64u(pq))
+                        == Some(binding.public_key.clone())
+            })
+        })
+    {
+        return fail(409, "conflict");
+    }
+    let entry = state.accounts.get_mut(account).unwrap();
+    entry.authority = Some(pq::Authority {
+        checkpoint,
+        entries: Vec::new(),
+    });
+    authority_page(entry, 0)
+}
+
+fn mutation_entry(
+    state: &State,
+    method: &str,
+    rest: &[&str],
+    body: &Value,
+    account: &str,
+    device: &str,
+) -> Option<trust::ListEntry> {
+    let version = body["version"].as_u64()?;
+    let caller = state.devices.iter().find(|entry| entry.id == device)?;
+    let mut entry = trust::ListEntry {
+        version,
+        op: String::new(),
+        key: None,
+        link_hash: None,
+        name: None,
+        by: encode_b64u(&caller.public_key),
+        signature: Some(text(body, "statement").to_owned()),
+        account_id: None,
+        root: None,
+        team_id: None,
+    };
+    match (method, rest) {
+        ("POST", ["list"]) => {
+            entry.op = text(body, "op").to_owned();
+            entry.account_id = body["account_id"].as_str().map(str::to_owned);
+            entry.root = body["root"].as_str().map(str::to_owned);
+            entry.team_id = body["team_id"].as_str().map(str::to_owned);
+        }
+        ("POST", ["vaults"])
+            if !state.stores.iter().any(|store| {
+                store.account == account && store.vault_id == text(body, "vault_id")
+            }) =>
+        {
+            entry.op = "store".to_owned();
+            entry.team_id = Some(text(body, "team_id").to_owned());
+        }
+        ("POST", ["devices", "pending", id, "confirm"]) => {
+            let join = state.joins.iter().find(|join| {
+                join.id == id.parse().unwrap_or(0) && join.state == JoinState::Pending
+            })?;
+            let link = state.links.iter().find(|link| link.id == join.link_id)?;
+            entry.op = "add".to_owned();
+            entry.key = Some(encode_b64u(&join.public_key));
+            entry.link_hash = Some(link.hash.clone());
+            entry.name = Some(join.name.clone());
+        }
+        ("DELETE", ["devices", target]) => {
+            let target = state
+                .devices
+                .iter()
+                .find(|held| held.id == *target && held.account == account && held.live)?;
+            entry.op = "remove".to_owned();
+            entry.key = Some(encode_b64u(&target.public_key));
+        }
+        _ => return None,
+    }
+    Some(entry)
+}
+
+fn authenticated(
+    state: &mut State,
+    method: &str,
+    rest: &[&str],
+    body: &Value,
+    account: &str,
+    device: &str,
+    origin: &str,
+) -> Outgoing {
+    if rest == ["list-authority"] {
+        return match method {
+            "POST" => install_authority(state, origin, account, device, body),
+            "PUT" => stage_authority(state, origin, account, device, body),
+            _ => fail(404, "not_found"),
+        };
+    }
+    let kind = format!("{method} {}", rest.join("/"));
+    if let Some(version) = body["version"].as_u64()
+        && let Some((actor, earlier_kind, earlier, result)) = state
+            .accounts
+            .get(account)
+            .and_then(|entry| entry.receipts.get(&version))
+    {
+        return if actor == device && earlier_kind == &kind && earlier == body {
+            ok(result.clone())
+        } else {
+            fail(409, "conflict")
+        };
+    }
+    let expected = mutation_entry(state, method, rest, body, account, device);
+    let staged = if let Some(expected) = &expected {
+        let Some(staged) = state
+            .accounts
+            .get(account)
+            .and_then(|entry| entry.staged.get(&expected.version))
+            .cloned()
+        else {
+            return fail(409, "conflict");
+        };
+        if staged.entry != *expected {
+            return fail(409, "conflict");
+        }
+        if expected.op == "add"
+            && !state.joins.iter().any(|join| {
+                join.state == JoinState::Pending
+                    && Some(encode_b64u(&join.public_key)) == expected.key
+                    && Some(encode_b64u(&join.login_pq)) == staged.proof.public_key
+            })
+        {
+            return fail(409, "conflict");
+        }
+        Some(staged)
+    } else {
+        None
+    };
+    let answer = authenticated_inner(state, method, rest, body, account, device, origin);
+    if answer.status == 200
+        && let Some(stage) = staged
+    {
+        let entry = state.accounts.get_mut(account).unwrap();
+        let actual: trust::ListEntry =
+            serde_json::from_value(entry.list.last().unwrap().clone()).unwrap();
+        assert_eq!(
+            actual, stage.entry,
+            "fake mutation consumes only its exact prevalidated stage"
+        );
+        entry.authority.as_mut().unwrap().entries.push(stage.proof);
+        entry.staged.remove(&stage.entry.version);
+        let envelope: Value = serde_json::from_slice(&answer.body).unwrap();
+        entry.receipts.insert(
+            stage.entry.version,
+            (
+                device.to_owned(),
+                kind,
+                body.clone(),
+                envelope["result"].clone(),
+            ),
+        );
+    }
+    answer
+}
+
 fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
     let segments: Vec<&str> = request.path.trim_start_matches('/').split('/').collect();
     let mut state = lock(shared);
@@ -1583,6 +1911,10 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             state.accounts.insert(
                 account_id.clone(),
                 Account {
+                    authority: None,
+                    before_reset_authority: None,
+                    staged: BTreeMap::new(),
+                    receipts: BTreeMap::new(),
                     name: text(&body, "name").to_owned(),
                     created_at: now(),
                     recovery_key,
@@ -1793,6 +2125,8 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 "platform",
                 "public_key",
                 "signature",
+                "login_pq_public_key",
+                "login_pq_signature",
             ];
             if !strict(&body, &keys) {
                 return fail(400, "invalid_request");
@@ -1815,6 +2149,23 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             ]);
             let signature = decode_b64u(text(&body, "signature")).unwrap_or_default();
             if !verify(&public_key, &message, &signature) {
+                return fail(400, "invalid_request");
+            }
+            let Some(login_pq) = decode_b64u(text(&body, "login_pq_public_key"))
+                .filter(|key| key.len() == device_key::LOGIN_PQ_PUBLIC_BYTES)
+            else {
+                return fail(400, "invalid_request");
+            };
+            let proof = decode_b64u(text(&body, "login_pq_signature")).unwrap_or_default();
+            let pq_message = pq::join_message(
+                &origin,
+                &account,
+                text(&body, "link_hash"),
+                text(&body, "public_key"),
+                text(&body, "login_pq_public_key"),
+                name,
+            );
+            if !device_key::verify_login_pq(&login_pq, &pq_message, &proof) {
                 return fail(400, "invalid_request");
             }
             let name = name.to_owned();
@@ -1859,6 +2210,7 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             state.next += 1;
             let join_id = state.next;
             state.joins.push(Join {
+                login_pq,
                 id: join_id,
                 link_id,
                 account: account.clone(),
@@ -1918,6 +2270,20 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             }
         }
         ("POST", ["v1", "account", "recover"]) => {
+            let account = text(&body, "account_id").to_owned();
+            if let Some((earlier, answer, at, device)) = state
+                .accounts
+                .get(&account)
+                .and_then(|entry| entry.recovered.clone())
+                && earlier == body
+                && now() < at + REPEAT_SECONDS
+                && state
+                    .devices
+                    .iter()
+                    .any(|entry| entry.id == device && entry.live)
+            {
+                return ok(answer);
+            }
             let keys = [
                 "account_id",
                 "device_name",
@@ -1928,9 +2294,20 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 "recovery_signature",
                 "statement",
             ];
-            if !strict(&body, &keys) {
+            if body.as_object().is_none_or(|map| {
+                map.len() != keys.len() + 1
+                    || !keys
+                        .iter()
+                        .all(|key| map.get(*key).is_some_and(Value::is_string))
+                    || !map.get("authority").is_some_and(Value::is_object)
+            }) {
                 return fail(400, "invalid_request");
             }
+            let Ok(authority) =
+                serde_json::from_value::<words::RecoveryAuthority>(body["authority"].clone())
+            else {
+                return fail(400, "invalid_request");
+            };
             let account = text(&body, "account_id").to_owned();
             let Some(public_key) = point(text(&body, "public_key")) else {
                 return fail(400, "invalid_request");
@@ -1974,6 +2351,33 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             {
                 return ok(answer);
             }
+            let Some(new_authority) = words::recovery_authority_state(
+                &origin,
+                &account,
+                text(&body, "public_key"),
+                text(&body, "device_name"),
+                text(&body, "statement"),
+                &authority,
+            ) else {
+                return fail(400, "invalid_request");
+            };
+            let recovery_message = words::recovery_authority_message(
+                &origin,
+                &account,
+                text(&body, "device_name"),
+                text(&body, "platform"),
+                text(&body, "public_key"),
+                text(&body, "recovery_key"),
+                text(&body, "statement"),
+                &authority,
+            );
+            let Some(new_pq) = decode_b64u(&authority.public_key) else {
+                return fail(400, "invalid_request");
+            };
+            let new_proof = decode_b64u(&authority.signature).unwrap_or_default();
+            if !device_key::verify_login_pq(&new_pq, &recovery_message, &new_proof) {
+                return fail(400, "invalid_request");
+            }
             state.recover_tries += 1;
             let recovery_signature =
                 decode_b64u(text(&body, "recovery_signature")).unwrap_or_default();
@@ -1982,11 +2386,12 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 .iter()
                 .any(|device| device.live && device.account == account);
             let proven = state.accounts.get(&account).is_some_and(|entry| {
-                apassy::connect::words::verify_recovery(
-                    &entry.recovery_key,
-                    &message,
-                    &recovery_signature,
-                )
+                (entry.authority.is_none() || words::is_pq_recovery_public_key(&entry.recovery_key))
+                    && words::verify_recovery(
+                        &entry.recovery_key,
+                        &recovery_message,
+                        &recovery_signature,
+                    )
             });
             if live || !proven {
                 return fail(403, "forbidden");
@@ -2020,6 +2425,13 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             state.stores.retain(|store| store.account != account);
             if let Some(entry) = state.accounts.get_mut(&account) {
                 entry.before_reset = std::mem::take(&mut entry.list);
+                entry.before_reset_authority = entry.authority.take();
+                entry.staged.clear();
+                entry.receipts.clear();
+                entry.authority = Some(pq::Authority {
+                    checkpoint: new_authority.checkpoint.clone(),
+                    entries: Vec::new(),
+                });
                 entry.start_list(
                     &origin,
                     &account,
@@ -2036,6 +2448,12 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 public_key,
                 None,
             );
+            state
+                .devices
+                .iter_mut()
+                .find(|held| held.id == device.id)
+                .unwrap()
+                .login_pq = Some(new_pq);
             let answer = json!({"account_id": account, "device_id": device.id,
                                 "deleted_stores": deleted});
             if let Some(entry) = state.accounts.get_mut(&account) {
@@ -2044,6 +2462,36 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 state.rotated.remove(&account);
             }
             ok(answer)
+        }
+        ("GET", ["v1", "account", "list-authority", account]) => {
+            let after = request
+                .target
+                .split_once('?')
+                .and_then(|(_, query)| {
+                    query
+                        .split('&')
+                        .find_map(|part| part.strip_prefix("after=").and_then(|v| v.parse().ok()))
+                })
+                .unwrap_or(0);
+            state.accounts.get(*account).map_or_else(
+                || fail(404, "not_found"),
+                |entry| authority_page(entry, after),
+            )
+        }
+        ("GET", ["v1", "account", "list-authority"]) => {
+            let Some((account, _)) = caller(&state, request) else {
+                return fail(401, "unauthenticated");
+            };
+            let after = request
+                .target
+                .split_once('?')
+                .and_then(|(_, query)| {
+                    query
+                        .split('&')
+                        .find_map(|part| part.strip_prefix("after=").and_then(|v| v.parse().ok()))
+                })
+                .unwrap_or(0);
+            authority_page(state.accounts.get(&account).unwrap(), after)
         }
         ("GET", ["v1", "plans"]) => ok(plans()),
         ("GET", [".well-known", "apassy-connect.json"]) => ok(json!({
@@ -2062,7 +2510,7 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
     }
 }
 
-fn authenticated(
+fn authenticated_inner(
     state: &mut State,
     method: &str,
     rest: &[&str],
@@ -2282,6 +2730,8 @@ fn authenticated(
                            "device_name": join.name, "platform": join.platform,
                            "public_key": encode_b64u(&join.public_key),
                            "signature": encode_b64u(&join.signature),
+                           "login_pq_public_key": encode_b64u(&join.login_pq),
+                           "login_pq_signature": join.body["login_pq_signature"],
                            "created_at": now(), "expires_at": now() + 600})
                 })
                 .map(|mut join| {
@@ -2380,6 +2830,12 @@ fn authenticated(
                 key,
                 Some(device.to_owned()),
             );
+            state
+                .devices
+                .iter_mut()
+                .find(|held| held.id == added.id)
+                .unwrap()
+                .login_pq = Some(state.joins[index].login_pq.clone());
             ok(device_view(state, &added))
         }
         ("DELETE", ["devices", target]) => {

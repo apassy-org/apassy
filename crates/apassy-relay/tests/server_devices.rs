@@ -7,6 +7,7 @@ mod relay;
 use apassy_relay::api::{ChallengeRequest, DeviceEnroll, TokenRequest};
 use apassy_relay::config::UpstreamOptions;
 use apassy_relay::device::{self, DeviceKey};
+use apassy_relay::error::codes;
 use apassy_relay::hostkeys;
 use apassy_relay::ids::TeamId;
 use apassy_relay::now_unix;
@@ -706,6 +707,7 @@ fn a_nonce_expires_at_60_seconds_and_an_access_token_at_900_seconds() {
     let core = relay.hub().team(&relay.team_id).unwrap();
     let now = now_unix();
     let request = ChallengeRequest {
+        standalone_sync: false,
         team_id: relay.team_id.clone(),
         public_key: key.public_key_b64(),
     };

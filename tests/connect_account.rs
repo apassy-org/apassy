@@ -1038,7 +1038,16 @@ fn adding_a_device_needs_the_owner_check_and_both_sides_show_the_same_words() {
     assert!(!format!("{link:?}").contains(link.code()));
     let code = LinkCode::parse(link.code()).expect("code");
     let root = decode_b64u(&account.state().root).unwrap();
-    assert_eq!(code.fingerprint(), link_fingerprint(&root, &root));
+    let authority = account.state().pq_authority.as_ref().unwrap();
+    let root_binding = apassy::connect::list_authority::link_root(&authority.pin, &root);
+    let device_binding = apassy::connect::list_authority::link_device(
+        &root,
+        &account.signer().unwrap().login_pq_public_key().unwrap(),
+    );
+    assert_eq!(
+        code.fingerprint(),
+        link_fingerprint(&root_binding, &device_binding)
+    );
     let mut request =
         JoinRequest::start(client(&connect), &b.store, &b.path, link.code(), "iPhone")
             .expect("join");
@@ -2118,7 +2127,8 @@ fn the_entitlement_token_is_checked_and_kept_in_memory() {
 // ---- Vault stores and relay sync (section 8). ----
 
 /// A vault store needs a plan; a vault row of key source `account` signs relay-sync-v1
-/// sign-ins and heads with the account key, and the fake relay verifies the head.
+/// sign-ins with the account identity; a standalone historical fake team verifies
+/// a historical P-256 head signed by that same identity.
 #[test]
 fn account_rows_sign_relay_heads_that_the_fake_relay_verifies() {
     let connect = FakeConnect::start();
@@ -2190,20 +2200,27 @@ fn account_rows_sign_relay_heads_that_the_fake_relay_verifies() {
     );
     let bearer = format!("Bearer {}", token["token"].as_str().unwrap());
 
-    // A head of version 1 signed with the account key: the fake relay checks it.
+    // This separately created standalone fake team exercises its explicit historical
+    // P-256 contract. Current account-store v2 writes are covered against the real
+    // relay in crates/apassy-relay/tests/app_vault_store.rs.
     let snapshot = b"synthetic ciphertext of the vault store".to_vec();
-    let head = signer
-        .sign_head(HeadFields {
-            vault_id: VAULT_ID.to_owned(),
-            version: 1,
-            snapshot_sha256: sha256_hex(&snapshot),
-            size: snapshot.len() as u64,
-            previous: NO_PREVIOUS.to_owned(),
-            team_id: team_id.clone(),
-            device_id,
-            time: 1_790_000_000,
-        })
-        .unwrap();
+    let fields = HeadFields {
+        vault_id: VAULT_ID.to_owned(),
+        version: 1,
+        snapshot_sha256: sha256_hex(&snapshot),
+        size: snapshot.len() as u64,
+        previous: NO_PREVIOUS.to_owned(),
+        team_id: team_id.clone(),
+        device_id,
+        time: 1_790_000_000,
+    };
+    let text = fields.text();
+    let signature = signer.sign(text.as_bytes()).unwrap();
+    let head = apassy::sync::SignedHead::from_wire(
+        &encode_b64u(text.as_bytes()),
+        &encode_b64u(&signature),
+    )
+    .unwrap();
     let pushed = http(
         &relay.url,
         "PUT",

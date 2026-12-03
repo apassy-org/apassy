@@ -576,7 +576,7 @@ fn historical_account(relay: &TestRelay, device: &AppDevice) -> ConnectAccount {
         statement: &statement,
     };
     let hash = Sha256::digest(serde_json::to_vec(&historical).unwrap());
-    let at = apassy_relay::now_unix();
+    let at = i64::try_from(apassy_relay::now_unix()).unwrap();
     relay.hub().directory.store.tx(|tx| {
         let db = apassy_relay::server::store::db;
         let public_bytes = decode_b64u(&public).unwrap();
@@ -639,6 +639,8 @@ fn historical_store(
     let team = TeamId::parse("t_legacytest").unwrap();
     let vault_id = vault.sync_identity().unwrap().vault_id;
     let at = apassy_relay::now_unix();
+    let sql_at = i64::try_from(at).unwrap();
+    let sql_version = i64::try_from(state.list_version + 1).unwrap();
     let message = apassy::connect::device_key::share_list_message(
         &state.origin,
         &state.account_id,
@@ -655,7 +657,7 @@ fn historical_store(
     relay.hub().create_vault_store(&state.account_id, &state.device_id, signer.public_key(),
         &vault_id, "Personal", &team, |tx| {
             tx.execute("INSERT INTO account_list (account_id,version,op,by_key,signature,hash,created_at,team_id) VALUES (?1,?2,'store',?3,?4,?5,?6,?7)",
-                rusqlite::params![state.account_id,state.list_version + 1,signer.public_key(),statement,list_hash,at,team.as_str()])
+                rusqlite::params![state.account_id,sql_version,signer.public_key(),statement,list_hash,sql_at,team.as_str()])
                 .map_err(apassy_relay::server::store::db)?;
             Ok(())
         }, at).unwrap();
@@ -692,7 +694,7 @@ fn historical_store(
     let head_hash = hex(&signed.hash());
     relay.hub().team(&team).unwrap().store.tx(|tx| {
         tx.execute("INSERT INTO sync_head (version,vault_id,snapshot_sha256,size,previous_sha256,head_sha256,device_id,head_time,head,signature,pushed_at) VALUES (1,?1,?2,?3,?4,?5,1,?6,?7,?8,?6)",
-            rusqlite::params![vault_id,copy.sha256.as_slice(),size,[0u8;32].as_slice(),parse_hex(&head_hash).unwrap().as_slice(),at,text,signature])
+            rusqlite::params![vault_id,copy.sha256.as_slice(),i64::try_from(size).unwrap(),[0u8;32].as_slice(),parse_hex(&head_hash).unwrap().as_slice(),sql_at,text,signature])
             .map_err(apassy_relay::server::store::db)?;
         Ok(())
     }).unwrap();
