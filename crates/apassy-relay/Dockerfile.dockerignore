@@ -2,7 +2,8 @@
 # files that `cargo build -p apassy-relay` reads go in: the workspace manifests and
 # lock, the Cargo settings, the core crate (its sources, rule packs, sandbox profiles,
 # and the test and example targets that its manifest names), the iOS core member, the
-# app member (Cargo loads every workspace member, even for `-p apassy-relay`), and
+# app member, the spawn member (Cargo loads every workspace member, even for
+# `-p apassy-relay`; scripts/tests/test_ci_relay_image_context.py checks them), and
 # this crate. rust-toolchain.toml stays out: the image already has Rust 1.97.0.
 *
 !Cargo.toml
@@ -19,6 +20,8 @@
 !crates/apassy-app/Cargo.toml
 !crates/apassy-app/src/
 !crates/apassy-app/tests/
+!crates/apassy-spawn/Cargo.toml
+!crates/apassy-spawn/src/
 !crates/apassy-relay/Cargo.toml
 !crates/apassy-relay/src/
 !crates/apassy-relay/vendor/
