@@ -591,8 +591,9 @@ fn historical_account(relay: &TestRelay, device: &AppDevice) -> ConnectAccount {
             rusqlite::params![account_id,public_bytes,device_name,root_signature,root_hash,at]).map_err(db)?;
         Ok(())
     }).unwrap();
-    let mut state =
-        AccountState::for_root(&origin, account_id, device_id, device_name, &public, at);
+    let mut state = AccountState::for_root(
+        &origin, account_id, device_id, device_name, &public, u64::try_from(at).unwrap(),
+    );
     state.name = Some(name.to_string());
     state.recovery_key = Some(recovery);
     std::fs::create_dir_all(device.path.parent().unwrap()).unwrap();

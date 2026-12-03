@@ -706,11 +706,11 @@ fn a_nonce_expires_at_60_seconds_and_an_access_token_at_900_seconds() {
     let (_, key, _) = enroll_owner(&mut relay);
     let core = relay.hub().team(&relay.team_id).unwrap();
     let now = now_unix();
-    let request = ChallengeRequest {
-        standalone_sync: false,
-        team_id: relay.team_id.clone(),
-        public_key: key.public_key_b64(),
-    };
+    let request: ChallengeRequest = serde_json::from_value(json!({
+        "team_id": relay.team_id,
+        "public_key": key.public_key_b64(),
+    }))
+    .unwrap();
     let nonce = devices::challenge(&core, &request, now).unwrap();
     assert_eq!(nonce["expires_at"], now + 60);
     let token_request: TokenRequest = serde_json::from_value(signed_request(
