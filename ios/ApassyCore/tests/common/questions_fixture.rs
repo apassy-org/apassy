@@ -7,9 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::questions_relay::QuestionsRelay;
+#[path = "../../../../tests/common/approval_fixture.rs"]
+pub mod approval_fixture;
+use apassy::questions::owner_approval_v2 as pq;
+use apassy::relay::pairing::PairingChannel;
 use apassy::sync::{DeviceKey, decode_b64u, encode_b64u};
 use apassy::vault::{TrustedDeviceKind, Vault};
 use apassy_core::{Core, HistoryKeyError, HistoryKeyProvider};
+use approval_fixture::ApprovalKey;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -168,6 +173,7 @@ pub(super) struct Setup {
     pub(super) relay: QuestionsRelay,
     pub(super) history_keys: Arc<SyntheticHistoryKeys>,
     pub(super) mac_key: DeviceKey,
+    pub(super) approval_key: ApprovalKey,
 }
 
 pub(super) fn setup() -> Setup {
@@ -235,6 +241,7 @@ pub(super) fn setup_with_history(history: bool) -> Setup {
         relay,
         history_keys,
         mac_key,
+        approval_key: ApprovalKey::new(),
     }
 }
 
@@ -251,83 +258,140 @@ pub(super) fn as_the_mac<T>(setup: &Setup, change: impl FnOnce(&mut Vault) -> T)
     out
 }
 
-/// The Mac confirmed the last link: it writes the row of the iPhone from the name and the
-/// key of the link (relay-questions-v1 section 5.2), and the row reaches the iPhone with
-/// the sync. Returns the UUID of the row.
-pub(super) fn mac_writes_the_row(setup: &Setup) -> String {
-    let (device_id, name, public_key) = setup.relay.confirmed().pop().expect("a confirmed link");
-    assert!(name.starts_with("Test iPhone ~"), "{name}");
-    assert!(name.len() <= 64);
-    as_the_mac(setup, |vault| {
-        apassy::relay::membership::register_linked_device(
-            vault,
-            TEAM,
-            device_id,
-            &name,
-            &public_key,
-        )
-        .expect("the row")
-        .expect("an iPhone")
-        .uuid
-    })
+/// Prepare and sign the normal QR-bound enrollment request, like the Swift host.
+/// The test key is software-only and provides no device/biometric acceptance evidence.
+pub(super) fn approval_start(core: &Core, key: &ApprovalKey, mut request: Value) -> Value {
+    let prepared = call(
+        core,
+        json!({
+            "op": "approval_link_prepare", "link": request["link"],
+            "device_name": request.get("device_name").or_else(|| request.get("name")),
+            "answer_key": request["answer_key"],
+            "key_id": apassy::relay::membership::new_device_uuid().unwrap(),
+            "public_key": encode_b64u(&key.public_key()),
+        }),
+    );
+    let message = decode_b64u(prepared["message"].as_str().unwrap()).unwrap();
+    request["approval_prepared"] = prepared["prepared"].clone();
+    request["approval_proof"] = json!(encode_b64u(&key.sign(&message)));
+    call(core, request)
 }
 
-/// Join the notifications-only team with the answer key `answer_public` (b64u): the
-/// relay device `device_id`. The iPhone writes no row; the Mac does.
+/// Bind an answer to the enrollment returned by the core, using the shipped proof codec.
+pub(super) fn approval_signature(
+    key: &ApprovalKey,
+    prepared: &Value,
+    purpose: pq::Purpose,
+    message: &[u8],
+    expires: u64,
+) -> String {
+    let mut enrollment = prepared["owner_approval"].clone();
+    let role = if enrollment["role"] == "watch" {
+        pq::Role::Watch
+    } else {
+        pq::Role::Phone
+    };
+    enrollment.as_object_mut().unwrap().remove("role");
+    enrollment["public_key"] =
+        json!(decode_b64u(enrollment["public_key"].as_str().unwrap()).unwrap());
+    let enrollment: apassy::vault::OwnerApprovalEnrollment =
+        serde_json::from_value(enrollment).unwrap();
+    encode_b64u(&key.proof(&enrollment, role, purpose, message, expires))
+}
+
+/// Enroll through the ordinary QR possession proof and exact local owner confirmation.
+/// The receiver gets the resulting trusted row through the authenticated key handoff.
 pub(super) fn attach_with(setup: &Setup, answer_public: &str, device_id: u64) -> String {
-    let (link, _) = setup.relay.link();
-    let waiting = call(
+    call(&setup.core, json!({"op": "lock"}));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mac.apassy");
+    std::fs::copy(&setup.file, &file).unwrap();
+    let mut mac = Vault::open(&file).unwrap();
+    mac.unlock(PASS).unwrap();
+    call(&setup.core, json!({"op": "unlock", "passphrase": PASS}));
+    let (raw, _) = setup.relay.link();
+    let channel = PairingChannel::generate(&raw).unwrap();
+    let link = channel.link(&raw);
+    let waiting = approval_start(
         &setup.core,
-        json!({"op": "join_attach", "link": link, "answer_key": answer_public}),
+        &setup.approval_key,
+        json!({"op": "join_attach", "link": link.as_str(), "answer_key": answer_public}),
     );
     assert_eq!(waiting["state"], "waiting");
-    assert_eq!(waiting["words"].as_array().unwrap().len(), 2);
-    let still = call(&setup.core, json!({"op": "join_attach_poll"}));
-    assert_eq!(still["state"], "waiting");
+    assert_eq!(waiting["words"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        call(&setup.core, json!({"op": "join_attach_poll"}))["state"],
+        "waiting"
+    );
     assert_eq!(setup.relay.confirm_links(), vec![device_id]);
+    assert_eq!(
+        call(&setup.core, json!({"op": "join_attach_poll"}))["state"],
+        "waiting",
+        "relay confirmation alone cannot enroll an approval key"
+    );
+    let pending = setup.relay.confirmed_link(device_id, &channel);
+    assert!(pending.device_name.starts_with("Test iPhone ~"));
+    // Use a separate Mac replica, as the product does. The phone learns authority only
+    // from the ordinary authenticated handoff, never from a test-only row mutation.
+    let row = approval_fixture::register(&mut mac, PASS, &channel, &pending, device_id);
+    let sealed = channel
+        .seal_with_enrollment(
+            &mac,
+            TEAM,
+            &pending.public_key,
+            pending.approval_enrollment.as_ref(),
+        )
+        .unwrap();
+    setup.relay.post_question(
+        channel.qid(),
+        &sealed.key_id,
+        &sealed.nonce,
+        &sealed.ciphertext,
+        super::questions_relay::now() + 600,
+    );
     let attached = call(&setup.core, json!({"op": "join_attach_poll"}));
     assert_eq!(attached["state"], "attached");
     let list = call(&setup.core, json!({"op": "questions_list"}));
-    assert_eq!(list["status"]["enabled"], true);
-    assert_eq!(list["status"]["team_id"], TEAM);
-    assert_eq!(list["status"]["relay_device_id"], device_id);
-    assert_eq!(list["status"]["has_key"], true);
-    // Until the row of the Mac syncs here, the iPhone is not registered and writes none.
-    assert_eq!(list["status"]["registered"], false);
-    assert_eq!(list["status"]["removed"], false);
-    assert_eq!(list["status"]["device_uuid"], Value::Null);
-    assert_eq!(list["status"]["answer_key"], Value::Null);
-    assert_eq!(
-        fails(
-            &setup.core,
-            json!({"op": "answer_key_register", "public_key": answer_public})
-        ),
-        "not_registered"
-    );
-    let iphones = as_the_mac(setup, |vault| {
-        vault
-            .trusted_devices()
-            .unwrap()
-            .into_iter()
-            .filter(|device| device.kind == TrustedDeviceKind::Iphone)
-            .count()
-    });
-    assert_eq!(iphones, 0, "the iPhone wrote no row");
-    let uuid = mac_writes_the_row(setup);
-    let list = call(&setup.core, json!({"op": "questions_list"}));
     assert_eq!(list["status"]["registered"], true);
-    assert_eq!(list["status"]["device_uuid"], uuid.as_str());
+    assert_eq!(list["status"]["device_uuid"], row.uuid);
     assert_eq!(list["status"]["answer_key"], answer_public);
-    let registered = call(
-        &setup.core,
-        json!({"op": "answer_key_register", "public_key": answer_public}),
-    );
-    assert_eq!(registered["device_uuid"], uuid.as_str());
-    assert_eq!(registered["relay_device_id"], device_id);
-    uuid
+    row.uuid
 }
 
-/// Join the notifications-only team with the answer key of the vectors.
+/// Join the notifications-only team with the presence key of the vectors.
 pub(super) fn attach(setup: &Setup) -> String {
     attach_with(setup, ANSWER_PUBLIC, 2)
+}
+
+/// Historical persisted state only: a pre-v2 phone remains readable and may deny.
+/// No owner approval enrollment is installed; every permission-increasing action
+/// must still be rejected by the normal product gate.
+pub(super) fn attach_legacy(setup: &Setup) -> String {
+    let (link, _) = setup.relay.link();
+    call(
+        &setup.core,
+        json!({"op":"join_attach", "link":link, "answer_key":ANSWER_PUBLIC}),
+    );
+    assert_eq!(setup.relay.confirm_links(), vec![2]);
+    assert_eq!(
+        call(&setup.core, json!({"op":"join_attach_poll"}))["state"],
+        "attached"
+    );
+    let (id, name, public) = setup.relay.confirmed().pop().unwrap();
+    let (name, answer) = apassy::questions::device_link::split_link_device_name(&name);
+    let uuid = apassy::relay::membership::new_device_uuid().unwrap();
+    as_the_mac(setup, |vault| {
+        vault
+            .register_trusted_device(
+                &uuid,
+                &name,
+                TrustedDeviceKind::Iphone,
+                &public,
+                answer.as_deref(),
+            )
+            .unwrap();
+        vault.set_trusted_device_relay_id(&uuid, TEAM, id).unwrap();
+        assert!(vault.owner_approval_enrollment(&uuid).unwrap().is_none());
+    });
+    uuid
 }

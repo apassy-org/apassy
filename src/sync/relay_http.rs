@@ -608,6 +608,17 @@ fn valid_ipv4_or_name(host: &str) -> bool {
 }
 
 impl RelayUrl {
+    /// Every remote endpoint of the first-party relay protocol has either an owner-
+    /// paired node pin or independently installed service trust. System Web PKI is
+    /// reserved for external providers in broker::http, never member credentials.
+    pub(crate) fn require_first_party_identity(self) -> Self {
+        if self.pin().is_none() {
+            self.require_service_identity()
+        } else {
+            self
+        }
+    }
+
     /// Bind an account-backed route to service trust without freezing a leaf pin in
     /// a long-lived sync session or in persisted node-pairing metadata. Every new
     /// network attempt resolves the independently configured identity again.
@@ -2311,10 +2322,10 @@ pub(crate) fn exchange(url: &RelayUrl, request: &Request<'_>) -> Result<Answer, 
 }
 
 /// One JSON `POST` without a bearer to `path` of a service that is not a relay: the push
-/// gateway of push-gateway-v1 (`POST /v1/handles`). System trust, as a relay origin; the
-/// whole call ends within `timeout`; the answer is read into memory (at most 2 MiB).
-/// Returns the status and the body, which is erased on drop. Through the external
-/// transport when the host installed one.
+/// gateway of push-gateway-v1 (`POST /v1/handles`). Remote HTTPS requires independently
+/// installed service trust before the APNs token or handle request leaves this device.
+/// The whole call ends within `timeout`; the answer is read into memory (at most 2 MiB).
+/// Returns the status and the body, which is erased on drop.
 pub fn post_json(
     origin: &RelayUrl,
     path: &str,
@@ -2327,7 +2338,8 @@ pub fn post_json(
     let mut request = Request::new("POST", path.to_owned(), None);
     request.body = Body::Json(Zeroizing::new(body.to_vec()));
     request.deadline = Some(Instant::now() + timeout);
-    let answer = exchange(origin, &request)?;
+    let origin = origin.clone().require_first_party_identity();
+    let answer = exchange(&origin, &request)?;
     Ok((answer.status, answer.body))
 }
 

@@ -71,6 +71,9 @@ pub const KID: &str = "ek_test_1";
 /// The check of a device link of a store: the store, the key of the device, and the
 /// device id that the relay would give it. True adds it.
 pub type StoreGuard = Arc<dyn Fn(&str, &[u8], u64) -> bool + Send + Sync>;
+/// Account-store head verification against committed Connect authority, never a
+/// key named by the incoming upload. Team, store device, original identity, text, proof.
+pub type StoreSyncVerifier = Arc<dyn Fn(&str, u64, &[u8], &str, &[u8]) -> bool + Send + Sync>;
 
 /// The relay that keeps the vault stores of [`FakeConnect::with_relay`].
 pub trait StoreRelay: Send + Sync {
@@ -94,6 +97,8 @@ pub trait StoreRelay: Send + Sync {
     fn set_team_sync_bytes(&self, team_id: &str, bytes: u64);
     /// The check of a device link of a store.
     fn set_store_guard(&self, guard: StoreGuard);
+    /// A strict account store accepts only a currently mapped, authenticated co-key.
+    fn set_store_sync_verifier(&self, verifier: StoreSyncVerifier);
 }
 
 /// The size limit of a store of an account that pushes: 64 MiB.
@@ -382,6 +387,7 @@ struct State {
     invites: Vec<Invite>,
     /// The relay of the vault stores ([`FakeConnect::with_relay`]).
     relay: Option<Arc<dyn StoreRelay>>,
+    sync_snapshot: Option<Arc<Mutex<StoreSyncMap>>>,
     /// The recovery-key rotations: the account and the device of each.
     rotations: Vec<(String, String)>,
     /// The last rotation of each account: its time and its device (section 9.1).
@@ -409,8 +415,55 @@ pub struct FakeConnect {
     shared: Arc<Mutex<State>>,
 }
 
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
+type StoreSyncMap = BTreeMap<(String, u64), (Vec<u8>, Vec<u8>)>;
+struct StateGuard<'a> {
+    held: MutexGuard<'a, State>,
+    dirty: bool,
+}
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.held
+    }
+}
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.dirty = true;
+        &mut self.held
+    }
+}
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let Some(snapshot) = &self.held.sync_snapshot else {
+            return;
+        };
+        let mut current = StoreSyncMap::new();
+        for store in &self.held.stores {
+            for (number, id) in &store.devices {
+                let Some(device) = self.held.devices.iter().find(|device| device.id == *id) else {
+                    continue;
+                };
+                if let Some(key) =
+                    store_sync_key(&self.held, &store.team_id, *number, &device.public_key)
+                {
+                    current.insert(
+                        (store.team_id.clone(), *number),
+                        (device.public_key.clone(), key),
+                    );
+                }
+            }
+        }
+        *snapshot.lock().unwrap_or_else(PoisonError::into_inner) = current;
+    }
+}
+fn lock(state: &Mutex<State>) -> StateGuard<'_> {
+    StateGuard {
+        held: state.lock().unwrap_or_else(PoisonError::into_inner),
+        dirty: false,
+    }
 }
 
 fn now() -> u64 {
@@ -641,6 +694,22 @@ impl FakeConnect {
         relay.set_store_guard(Arc::new(move |team, key, number| {
             weak.upgrade()
                 .is_some_and(|shared| store_link_allowed(&mut lock(&shared), team, key, number))
+        }));
+        let snapshot = Arc::new(Mutex::new(StoreSyncMap::new()));
+        lock(&connect.shared).sync_snapshot = Some(snapshot.clone());
+        relay.set_store_sync_verifier(Arc::new(move |team, number, identity, text, signature| {
+            let Some(fields) = apassy::sync::HeadFields::parse_v2(text) else {
+                return false;
+            };
+            if fields.team_id != team || fields.device_id != number {
+                return false;
+            }
+            let held = snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+            held.get(&(team.to_owned(), number))
+                .is_some_and(|(original, key)| {
+                    original == identity
+                        && device_key::verify_login_pq(key, text.as_bytes(), signature)
+                })
         }));
         lock(&connect.shared).relay = Some(relay);
         connect
@@ -1593,6 +1662,38 @@ fn new_device(
     };
     state.devices.push(device.clone());
     device
+}
+
+/// Verify only current store membership and the co-key authenticated by the
+/// independently signed account checkpoint and mutation chain.
+fn store_sync_key(state: &State, team: &str, number: u64, identity: &[u8]) -> Option<Vec<u8>> {
+    let store = state.stores.iter().find(|store| store.team_id == team)?;
+    let (_, device_id) = store.devices.iter().find(|(device, _)| *device == number)?;
+    let device = state
+        .devices
+        .iter()
+        .find(|held| held.id == *device_id && held.live && held.public_key == identity)?;
+    let account = state.accounts.get(&device.account)?;
+    let verified = authority_verified(account, &state.origin, &device.account)?;
+    if device.account != store.account {
+        if !same_group(state, &store.account, &device.account) {
+            return None;
+        }
+        let owner = state
+            .accounts
+            .get(&store.account)
+            .and_then(|owner| authority_verified(owner, &state.origin, &store.account))?;
+        let share = owner.list.shares.share_hash(team, &device.account)?;
+        if verified.list.shares.join_share(team, &store.account) != Some(share) {
+            return None;
+        }
+    }
+    let binding = verified
+        .live
+        .iter()
+        .find(|binding| binding.identity == encode_b64u(identity))?;
+    let key = decode_b64u(&binding.public_key)?;
+    (device.login_pq.as_ref() == Some(&key)).then_some(key)
 }
 
 /// Match the real relay's immutable checkpoint and exact staged-operation contract.

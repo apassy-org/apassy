@@ -152,8 +152,8 @@ digest of every value. Signing keys:
 
 | Device | `save` | `dismiss` |
 | --- | --- | --- |
-| iPhone | enrolled device: hardware ML-DSA-65 owner proof after Face ID, as below; unenrolled device: its per-team Secure Enclave `answer_key` with fresh Face ID, distinct from `sign_key` | its relay `sign_key` |
-| Another Mac | its relay `sign_key`, only after the owner check on that Mac (Touch ID or the passphrase) for `OwnerAction::SaveRemoteCredential` naming the exact `qid`, card digest, asker, and name | its relay `sign_key` |
+| iPhone | active enrolled device only: hardware ML-DSA-65 owner proof after Face ID, as below; missing enrollment requires reconnecting | its relay `sign_key` |
+| Another Mac | unsupported until a separately scoped Mac credential owner-proof adapter is enrolled; the relay bearer and a local check are insufficient | its relay `sign_key` |
 | Apple Watch | never: the watch shows no credential request, and the Mac refuses a `watch` row | never |
 
 For an explicitly enrolled iPhone, the answer has `v: 2`, and `signature` is canonical b64u
@@ -166,7 +166,12 @@ classical, stripped, wrong-epoch, wrong-route, or Watch proof cannot authorize a
 The iPhone pins the enrollment and trusted rows at preparation, compares them again before
 submission, and the Swift model compares the prepared enrollment with the authenticated list
 projection before invoking the hardware provider. Missing hardware never falls back to P-256.
-Unenrolled saves and all dismissals use v1; v2 is invalid for a dismissal or a Mac save.
+Unenrolled remote saves are refused before signing/sending with `owner_approval_required` and
+an instruction to reconnect with owner approval. Classical historical save data remains
+readable and independently verifiable but cannot grant live authority. All dismissals use v1;
+v2 is invalid for a dismissal or a Mac save. Available save routes are an enrolled iPhone or
+a direct local fill on the asking Mac. A remote Mac save is blocked at both sender and receiver;
+the local direct-fill route is unchanged.
 
 `time` is set just before the signature. Freshness at the asking Mac:
 `now-55 <= time <= now+5`, `created_at <= time < expires_at`, `now < expires_at`. The same signed

@@ -814,11 +814,7 @@ final class QuestionsModel {
                             message: Data(prepared.answerString.utf8), expires: UInt64(prepared.time) + 61, reason: reason)
                     } onCancel: { attempt.cancel() }
                 } else {
-                    guard let signer = signers.signer(team: row.teamID, registered: row.answerKey) else {
-                        throw VaultError(.notRegistered, Self.noKeyText)
-                    }
-                    signature = try await signer.sign(
-                        Data(prepared.answerString.utf8), reason: reason, everyTime: everyTime)
+                    throw VaultError(.notAllowed, "Reconnect this iPhone with owner approval to approve requests. Nothing was sent.")
                 }
             } else if prepared.ownerApproval != nil {
                 throw VaultError(.notAllowed, "This action does not use owner approval. Nothing was sent.")

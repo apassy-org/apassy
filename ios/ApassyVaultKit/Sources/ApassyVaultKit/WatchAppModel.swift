@@ -103,7 +103,8 @@ public final class WatchAppModel {
         service: (any WatchService)?, keys: any WatchAnswerKeys, replica: any WatchReplicaStore,
         deviceName: String, startupError: String? = nil, launchLink: String? = nil,
         progress: [String: WatchAnswerProgress] = [:], path: [WatchRoute] = [], showsSettings: Bool = false,
-        pollInterval: Duration = .seconds(2), retryDelays: [Duration] = [.seconds(2), .seconds(4)]
+        pollInterval: Duration = .seconds(2), retryDelays: [Duration] = [.seconds(2), .seconds(4)],
+        ownerKeys: any AccessOwnerApprovalKeys = EnclaveAccessOwnerApprovalKeys()
     ) {
         self.service = service
         self.keys = keys
@@ -114,7 +115,7 @@ public final class WatchAppModel {
         self.showsSettings = showsSettings
         self.pollInterval = pollInterval
         self.requests = WatchRequestsModel(
-            service: service ?? UnavailableWatchService(), keys: keys, progress: progress, retryDelays: retryDelays)
+            service: service ?? UnavailableWatchService(), keys: keys, progress: progress, retryDelays: retryDelays, ownerKeys: ownerKeys)
         if service == nil {
             screen = .unavailable(startupError ?? "Apassy couldn't open its data on this watch.")
         }

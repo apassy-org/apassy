@@ -33,6 +33,7 @@ public actor PreviewVaultService: VaultService {
     private var joinPin: String?
     /// Test support: the next `joinStart` fails with this error (a node that does not answer).
     var nextJoinError: VaultError?
+    private var nextJoinCancelError: VaultError?
     var items: [UInt64: Stored] = [:]
     var nextID: UInt64 = 100
     private var status: SyncStatus
@@ -395,6 +396,7 @@ public actor PreviewVaultService: VaultService {
 
     /// Test support: make the next `joinStart` fail with `error`.
     public func failNextJoin(_ error: VaultError) { nextJoinError = error }
+    public func failNextJoinCancel(_ error: VaultError) { nextJoinCancelError = error }
 
     /// The node and the pin of a device link with `&pin=` (node-pairing-v1 section 5), as the
     /// core reads them, without its checks: synthetic links only.
@@ -424,7 +426,13 @@ public actor PreviewVaultService: VaultService {
         return info
     }
 
-    public func joinCancel() async throws { join = nil }
+    public func joinCancel() async throws {
+        if let error = nextJoinCancelError {
+            nextJoinCancelError = nil
+            throw error
+        }
+        join = nil
+    }
 
     public func joinFinish(passphrase: String) async throws -> VaultEntry {
         guard join?.state == .ready else { throw VaultError(.invalidInput, "The Mac did not confirm this iPhone yet.") }

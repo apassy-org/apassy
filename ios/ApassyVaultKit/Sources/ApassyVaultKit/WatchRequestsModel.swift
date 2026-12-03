@@ -89,7 +89,7 @@ public final class WatchRequestsModel {
     public func allowBlock(for request: RelayAccessRequest) -> String? {
         if let allowOffReason { return allowOffReason }
         if !canSign { return "Allow once needs this watch unlocked on your wrist." }
-        if request.owner_approval == nil && request.answer_key == nil { return "Update Apassy on your Mac to connect this watch." }
+        if request.owner_approval == nil { return "Reconnect this watch with owner approval to allow access." }
         if !signable.contains(request.id) { return "Allow once is off: connect this watch again." }
         return nil
     }
@@ -142,7 +142,7 @@ public final class WatchRequestsModel {
                     && Base64URL.decode(enrolled.public_key) == state.ownerPublicKeys[enrolled.key_id]
                     && state.ownerPublicKeys[enrolled.key_id] != nil
             }
-            return WatchRequestRules.keyMatches(request, own: publicKeys[request.card.team_id])
+            return false
         }.map(\.id))
     }
 
@@ -324,7 +324,7 @@ public final class WatchRequestsModel {
                     attempt = OwnerWatchSigningAttempt(inner: try ownerKeys.attempt(keyID: enrolled.key_id),
                         request: current, prepared: prepared)
                 } else {
-                    attempt = keys.attempt(team: current.card.team_id)
+                    throw VaultError(.notAllowed, "Reconnect this watch with owner approval to allow access. Nothing was sent.")
                 }
                 self.attempt = attempt
                 // End the check at the deadline of the prepared bytes, even if the system is

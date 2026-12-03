@@ -269,6 +269,12 @@ impl Core {
         // The own row is of the kind of this device: `iphone`, or `watch` on an Apple
         // Watch (ADR 0039 section 2).
         let own = using.keys.own_row_as(self.role)?;
+        if input.kind == access::Choice::AllowOnce && using.keys.owner_approval.is_none() {
+            return Err(CoreError::new(
+                "owner_approval_required",
+                "Reconnect this device with owner approval to allow access. Nothing was sent.",
+            ));
+        }
         if own.relay_devices.get(&using.keys.team_id) != Some(&using.keys.device_id)
             || own.sign_key != using.member.public_key()
             || (input.kind == access::Choice::AllowOnce
@@ -372,7 +378,7 @@ impl Core {
                 let own = using.keys.own_row_as(self.role)?;
                 let mut answer = access::Answer::prepare(&card, &own.uuid, input.kind, now())
                     .map_err(|_| unavailable())?;
-                if input.kind == access::Choice::AllowOnce && using.keys.owner_approval.is_some() {
+                if input.kind == access::Choice::AllowOnce {
                     answer.v = 2;
                 }
                 let bytes = answer.message(&card).map_err(|_| unavailable())?;
@@ -439,22 +445,12 @@ impl Core {
                 let own = using.keys.own_row_as(self.role)?;
                 if answer.kind == access::Choice::AllowOnce {
                     answer.signature = input.signature.ok_or_else(unavailable)?;
-                    if let Some(enrollment) = &using.keys.owner_approval {
-                        enrollment
-                            .verify_access(own.kind, &card, &answer, now())
-                            .map_err(|_| unavailable())?;
-                    } else {
-                        if answer.v != 1 {
-                            return Err(unavailable());
-                        }
-                        answer
-                            .verify(
-                                &card,
-                                own.answer_key.as_deref().ok_or_else(unavailable)?,
-                                now(),
-                            )
-                            .map_err(|_| unavailable())?;
-                    }
+                    let enrollment = using.keys.owner_approval.as_ref().ok_or_else(||
+                        CoreError::new("owner_approval_required",
+                            "Reconnect this device with owner approval to allow access. Nothing was sent."))?;
+                    enrollment
+                        .verify_access(own.kind, &card, &answer, now())
+                        .map_err(|_| unavailable())?;
                 } else {
                     if input.signature.is_some() {
                         return Err(unavailable());

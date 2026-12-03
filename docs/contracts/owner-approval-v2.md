@@ -1,12 +1,17 @@
 # Experimental owner approval proof v2
 
-Status: source implementation for owner-reenrolled phone/Watch access Allow once
-and phone run/Connect approvals.
-The normal access path selects the proof suite from the persisted enrollment and
-refuses classical approvals for v2 devices. Existing owners retain their v1 keys
-until explicit owner-confirmed re-enrollment. Legacy
-unenrolled devices and other first-party operations are outside this cutover.
-Source changes alone do not meet the post-quantum launch gate.
+Status: source implementation of strict remote owner approvals. Ordinary receivers
+require an active ML-DSA enrollment for phone/Watch access Allow once, phone
+owner-required run answers, Connect Allow, credential Save and authority-increasing
+feed removal. Missing enrollment, a stripped proof or a valid classical approval
+cannot grant authority, including on an old vault. Existing P-256 keychain items
+remain untouched, but do not keep permission to grant remotely: those devices need
+explicit owner-confirmed re-enrollment. Denials and other non-grant actions retain
+their existing permitted relay-key paths. Local owner checks are unchanged.
+
+A separate remote Mac run route requires an independently owner-pinned protected
+standalone writer identity; a Questions membership or mutable device row alone is
+insufficient. Source changes alone do not meet the post-quantum launch gate.
 
 ## Implemented codec and hardware adapter
 
@@ -111,13 +116,29 @@ before applying the decision. Watch is refused for every run/Connect answer,
 including denials, before selecting any signing algorithm.
 
 Run/Connect denial and other non-authority actions continue to use the relay key;
-they do not invoke the biometric signer. Feed removal and credential saving are
-separate integration surfaces with their own `feed-remove` / `credential-save`
-purposes and checks. External website passkeys are unchanged.
+they do not invoke the biometric signer. Feed removal of `never` or `always_ask`
+rows requires an enrolled phone proof with purpose `feed-remove`; removing an
+`only` row remains a relay-key operation. Credential Save requires an enrolled
+phone proof with purpose `credential-save`. Neither surface admits remote Mac or
+Watch grants. External website passkeys are unchanged.
+
+The remote Mac run path uses a separate typed `AMR2` proof containing P-256 and
+ML-DSA signatures. Both live owner-gate entry points invoke
+`questions::mac_run_proof::verify_mac_run_live` outside the vault mutex. It snapshots
+the current session, forces a fresh authenticated standalone login/readback, then
+reacquires the mutex and rechecks the exact session and device mappings. It reloads
+the updated protected authority, checks its restore barrier, and requires authorized
+current sender and recipient writer identities. A protected but stale local roster
+alone cannot grant; the private in-vault helper refuses Mac grants. Its distinct transcript binds the authority root/epoch, origin,
+vault, team, sender and recipient identities, canonical run choice, question ID,
+digest and timestamp. Unsupported or unenrolled Mac memberships fail closed.
+The phone proof verifier never accepts a Mac proof. This route does not widen
+Watch permissions or authorize Mac Connect, credential Save or feed actions.
 
 Run/Connect keep the existing versioned answer plaintext and place the typed APQ2
-proof in its signature field. The enrolled registry selects the required algorithm;
-removing the APQ2 prefix or substituting a legacy proof cannot downgrade it. Local
+proof in its signature field. A remote phone grant always requires the enrolled
+registry and its required algorithm; removing the enrollment or APQ2 prefix, or
+substituting a legacy proof, cannot downgrade it. Local
 plaintext bounds are 16 KiB, accommodating a 3313-byte proof plus existing large
 action fields while fitting the relay's existing 16,400-byte ciphertext ceiling.
 
@@ -138,9 +159,11 @@ into one queue lease. The Swift `OwnerApprovalV2Tests` are also software-only.
 The phone/Watch model tests additionally exercise normal-path dispatch with explicit
 mock v2 signers, missing/failing hardware and stripped prepared enrollment. Phone
 Questions tests distinguish run and Connect domains and verify denial does not
-use a biometric signer. Mac verifier fixtures reject classical proofs for enrolled
-phone run/connect approvals, wrong epoch/question/domain, and every Watch run
-approval. The bounded-envelope test includes a large existing action field. These
+use a biometric signer. Receiver fixtures reject valid classical proofs both with
+and without enrollment, stripped trust/proofs, wrong epoch/question/domain, and
+every Watch run approval; permitted denials remain positive. Historical wire
+signature validation in a fixture establishes only historical cryptographic
+validity, never a live authorization path. The bounded-envelope test includes a large existing action field. These
 checks were added, not run by the implementation agent. Mock dispatch and software
 crypto are not hardware evidence. The coordinated disposable pairing plus Allow
 once test, exact-revision CI, and physical biometric/wrist checks remain required.

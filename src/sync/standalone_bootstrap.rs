@@ -18,6 +18,88 @@ pub struct RootProposal {
     pub root_public_key: String,
 }
 
+/// PQ possession proof for the codeless creation/recovery request. The legacy
+/// creation proof and nonce remain mandatory; this proof additionally binds the
+/// owner-selected full root, names and intended origin before server provisioning.
+pub fn codeless_bootstrap_message(
+    root: &RootProposal,
+    identity: &str,
+    team: &str,
+    device: &str,
+    recovery_nonce: Option<&str>,
+) -> Result<Vec<u8>, SyncError> {
+    if root.epoch == 0
+        || root_fingerprint(&root.root_public_key).map_err(invalid)? != root.root_sha256
+        || !RelayUrl::parse(&root.origin).is_ok_and(|url| url.as_str() == root.origin)
+        || team.is_empty()
+        || team.len() > 64
+        || team.chars().any(char::is_control)
+        || device.is_empty()
+        || device.len() > 64
+        || device.chars().any(char::is_control)
+    {
+        return Err(SyncError::StandaloneEnrollmentRequired);
+    }
+    let identity_bytes = super::decode_b64u(identity).ok_or(SyncError::Damaged)?;
+    if identity_bytes.len() != 65
+        || super::encode_b64u(&identity_bytes) != identity
+        || p256::PublicKey::from_sec1_bytes(&identity_bytes).is_err()
+    {
+        return Err(SyncError::Damaged);
+    }
+    if let Some(nonce) = recovery_nonce {
+        let bytes = super::decode_b64u(nonce).ok_or(SyncError::Damaged)?;
+        if bytes.len() != 32 || super::encode_b64u(&bytes) != nonce {
+            return Err(SyncError::Damaged);
+        }
+    }
+    let mut message = b"apassy.standalone-connect.v2\0".to_vec();
+    let epoch = root.epoch.to_be_bytes();
+    for field in [
+        root.origin.as_bytes(),
+        epoch.as_slice(),
+        root.root_sha256.as_bytes(),
+        root.root_public_key.as_bytes(),
+        identity.as_bytes(),
+        team.as_bytes(),
+        device.as_bytes(),
+        recovery_nonce.unwrap_or("").as_bytes(),
+    ] {
+        message.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        message.extend_from_slice(field);
+    }
+    if message.len() > 8192 {
+        return Err(SyncError::Damaged);
+    }
+    Ok(message)
+}
+
+pub fn verify_codeless_bootstrap(
+    root: &RootProposal,
+    identity: &str,
+    team: &str,
+    device: &str,
+    recovery_nonce: Option<&str>,
+    signature: &str,
+) -> bool {
+    let Ok(message) = codeless_bootstrap_message(root, identity, team, device, recovery_nonce)
+    else {
+        return false;
+    };
+    let (Some(key), Some(signature)) = (
+        super::decode_b64u(&root.root_public_key),
+        super::decode_b64u(signature),
+    ) else {
+        return false;
+    };
+    if signature.len() != super::standalone_authority::SIGNATURE_BYTES {
+        return false;
+    }
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ML_DSA_65, key)
+        .verify(&message, &signature)
+        .is_ok()
+}
+
 /// Transfer this public package to the node operator, then compare its full root
 /// fingerprint with the owner screen on the originating device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,7 +431,8 @@ impl PendingBootstrap {
         team: &str,
         device: &str,
     ) -> Result<(crate::relay::membership::CreatedTeam, super::relay::Session), SyncError> {
-        if self.existing.is_some()
+        if self.pending_scope.is_none()
+            || self.existing.is_some()
             || url.as_str() != self.url.as_str()
             || url.trust() != self.url.trust()
             || !*self.authorized.lock().map_err(invalid)?
@@ -364,6 +447,38 @@ impl PendingBootstrap {
             &self.key,
             Some(&self.proposal),
         )?;
+        self.finish_created(url, created)
+    }
+
+    pub(crate) fn create_codeless(
+        &self,
+        url: &RelayUrl,
+    ) -> Result<
+        (crate::relay::membership::CreatedTeam, super::relay::Session),
+        crate::relay::connect::ConnectError,
+    > {
+        if self.pending_scope.is_none()
+            || self.existing.is_some()
+            || url.as_str() != self.url.as_str()
+            || url.trust() != self.url.trust()
+            || !*self.authorized.lock().map_err(invalid)?
+        {
+            return Err(SyncError::StandaloneEnrollmentRequired.into());
+        }
+        let created = crate::relay::connect::create_connect_with_root(
+            url,
+            &self.key,
+            &self.proposal,
+            &self.owner,
+        )?;
+        self.finish_created(url, created).map_err(Into::into)
+    }
+
+    fn finish_created(
+        &self,
+        url: &RelayUrl,
+        created: crate::relay::membership::CreatedTeam,
+    ) -> Result<(crate::relay::membership::CreatedTeam, super::relay::Session), SyncError> {
         if let Some(saved) = super::standalone_store::platform_load_authenticated(
             url.as_str(),
             &created.team_id,
@@ -388,8 +503,8 @@ impl PendingBootstrap {
         let package = self.enrollment(&created.team_id, created.device_id, None)?;
         // Commit locally before the network install. An unanswered install retries
         // the identical signed bootstrap and does not create another authority.
-        let authority = self.persist(&package, created.device_id)?;
-        let _: serde_json::Value = super::relay::call(
+        self.persist(&package, created.device_id)?;
+        let received: OperatorEnrollment = super::relay::call(
             url,
             &super::relay::json_request(
                 "POST",
@@ -399,6 +514,18 @@ impl PendingBootstrap {
             ),
         )
         .map_err(super::relay::sync_error)?;
+        let verified = received.verify(&self.proposal.root_sha256)?;
+        if received.pin != package.pin
+            || !received.records.starts_with(&package.records)
+            || !verified.authorizes_writer(
+                created.device_id,
+                self.key.public_key(),
+                &self.writer.public_key(),
+            )
+        {
+            return Err(SyncError::StandaloneAuthorityChanged);
+        }
+        let authority = self.persist(&received, created.device_id)?;
         let key = DeviceKey::from_pkcs8(self.key.pkcs8().ok_or(SyncError::Damaged)?.clone())?;
         let session =
             super::relay::Session::new(url.clone(), &created.team_id, key, Some(created.device_id))
@@ -408,6 +535,7 @@ impl PendingBootstrap {
     /// The local operator has provisioned this root. Reinstalling the signed
     /// package is idempotent and verifies the returned full authority before the
     /// caller may clear its restore/re-enrollment barrier.
+    #[cfg(feature = "desktop")]
     pub(crate) fn activate_migration(&self, package: &OperatorEnrollment) -> Result<(), SyncError> {
         let (team_id, device_id, checkpoint) =
             self.existing.as_ref().ok_or(SyncError::NotEnabled)?;
@@ -466,6 +594,81 @@ mod tests {
     }
     fn proof(action: OwnerAction) -> OwnerProof {
         OwnerProof::issue_for_test(action, [7; 32], std::time::Instant::now())
+    }
+    #[test]
+    fn synthetic_codeless_root_proof_binds_origin_identity_labels_and_recovery_nonce() {
+        let pending = pending();
+        let public = pending.key.public_key_b64u();
+        let nonce = super::super::encode_b64u(&[9; 32]);
+        let message =
+            codeless_bootstrap_message(&pending.proposal, &public, "Vault", "Mac", Some(&nonce))
+                .unwrap();
+        let signature = pending.owner.sign_bootstrap_request(&message).unwrap();
+        assert!(verify_codeless_bootstrap(
+            &pending.proposal,
+            &public,
+            "Vault",
+            "Mac",
+            Some(&nonce),
+            &signature
+        ));
+        assert!(!verify_codeless_bootstrap(
+            &pending.proposal,
+            &public,
+            "Vault",
+            "Mac",
+            None,
+            &signature
+        ));
+        assert!(!verify_codeless_bootstrap(
+            &pending.proposal,
+            &public,
+            "Changed",
+            "Mac",
+            Some(&nonce),
+            &signature
+        ));
+        assert!(!verify_codeless_bootstrap(
+            &pending.proposal,
+            &public,
+            "Vault",
+            "Changed",
+            Some(&nonce),
+            &signature
+        ));
+        assert!(!verify_codeless_bootstrap(
+            &pending.proposal,
+            &DeviceKey::generate().unwrap().public_key_b64u(),
+            "Vault",
+            "Mac",
+            Some(&nonce),
+            &signature
+        ));
+        let mut replaced = pending.proposal.clone();
+        replaced.origin = "https://other.example".into();
+        assert!(!verify_codeless_bootstrap(
+            &replaced,
+            &public,
+            "Vault",
+            "Mac",
+            Some(&nonce),
+            &signature
+        ));
+        replaced = pending.proposal.clone();
+        replaced.epoch += 1;
+        assert!(!verify_codeless_bootstrap(
+            &replaced,
+            &public,
+            "Vault",
+            "Mac",
+            Some(&nonce),
+            &signature
+        ));
+        replaced = pending.proposal.clone();
+        replaced.root_sha256 = "aa".repeat(32);
+        assert!(
+            codeless_bootstrap_message(&replaced, &public, "Vault", "Mac", Some(&nonce)).is_err()
+        );
     }
     #[test]
     fn synthetic_durable_pending_preserves_keys_but_requires_fresh_consent() {

@@ -2333,7 +2333,7 @@ impl OwnerRequest {
                 ..
             } => public_link_text(name, secrets, *expires_at, *one_time, addresses),
             Self::DeleteConnectAccount { .. } => "Delete your Apassy Connect account? The plan ends now, and every vault copy, device, and link of the account is deleted at Connect. Your vaults stay on your devices.".to_owned(),
-            Self::RevokeStandaloneSync { device_name, action, .. } => format!("Remove {device_name} from your node sync? Its local vault remains. This revokes its exact enrolled writer permanently. {action:?}"),
+            Self::RevokeStandaloneSync { device_name, .. } => format!("Remove {device_name} from your node sync? Its local vault remains. This permanently revokes its enrolled sync key. Adding the device again requires a new pairing and your confirmation."),
             Self::AuthorizeStandaloneSync { action, .. } => match action {
                 OwnerAction::AuthorizeStandaloneSync { origin, transport_pin, team_id, device_id, identity, writer_fingerprint, root_fingerprint, epoch, checkpoint } => format!(
                     "Authorize your node sync at {origin}? Transport pin: {transport_pin:?}. Team: {team_id}. Device: {device_id}. Identity: {identity}. Writer fingerprint: {writer_fingerprint}. Root fingerprint: {root_fingerprint}. Epoch: {epoch}. Locally verified checkpoint: {checkpoint:?}. Keep this root fingerprint to compare on the node when upgrading an existing team."

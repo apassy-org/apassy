@@ -80,6 +80,9 @@ impl fake_connect::StoreRelay for crate::desktop::fake_relay::FakeRelay {
     fn set_store_guard(&self, guard: fake_connect::StoreGuard) {
         crate::desktop::fake_relay::FakeRelay::set_store_guard(self, guard);
     }
+    fn set_store_sync_verifier(&self, verifier: fake_connect::StoreSyncVerifier) {
+        crate::desktop::fake_relay::FakeRelay::set_store_sync_verifier(self, verifier);
+    }
 }
 
 const FIXTURES: &str = concat!(

@@ -472,6 +472,10 @@ pub enum OwnerAction {
     AnswerRemoteQuestion {
         qid: String,
         asker: String,
+        /// Exact destination identity and scope, independent of its display name.
+        asker_device: String,
+        asker_key: Vec<u8>,
+        team_id: String,
         answer: Box<OwnerAction>,
     },
     /// Send the values of a credential request of another Mac through the relay (ADR
@@ -483,6 +487,9 @@ pub enum OwnerAction {
         digest: String,
         asker: String,
         name: String,
+        values_digest: String,
+        expires_at: u64,
+        target_key: Vec<u8>,
     },
     /// Turn "Send questions through the relay" on for the open vault on this Mac
     /// (relay-questions-v1 section 12): a relay membership, the question key, and this
@@ -2562,34 +2569,16 @@ impl OwnerGate {
                 {
                     return Err(OwnerAuthError::RemoteUnsupported);
                 }
-                let (device, enrollment) = {
-                    let guard = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
-                    match guard.as_ref() {
-                        Some(vault) if !vault.is_locked() && vault.epoch() == epoch => (
-                            vault
-                                .trusted_device(&device_uuid)
-                                .map_err(|e| OwnerAuthError::Other(e.to_string()))?
-                                .ok_or(OwnerAuthError::RemoteRejected)?,
-                            vault
-                                .owner_approval_enrollment(&device_uuid)
-                                .map_err(|e| OwnerAuthError::Other(e.to_string()))?,
-                        ),
-                        _ => return Err(OwnerAuthError::SessionChanged),
-                    }
-                };
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |t| t.as_secs());
-                verify_remote_answer_enrolled(
-                    &device,
-                    enrollment.as_ref(),
+                verify_remote_answer_live(
+                    &self.vault,
+                    &epoch,
+                    &device_uuid,
                     &team_id,
                     &qid,
                     &choice,
                     &question_digest_v2_hex(&run),
                     time,
                     &signature,
-                    now,
                 )?;
             }
             #[cfg(target_os = "linux")]
@@ -2759,34 +2748,16 @@ impl OwnerGate {
         epoch: [u8; 32],
     ) -> Result<(), OwnerAuthError> {
         let (choice, run) = remote_choice(action, answer.correction_of)?;
-        let (device, enrollment) = {
-            let guard = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
-            match guard.as_ref() {
-                Some(vault) if !vault.is_locked() && vault.epoch() == epoch => (
-                    vault
-                        .trusted_device(answer.device_uuid)
-                        .map_err(|error| OwnerAuthError::Other(error.to_string()))?
-                        .ok_or(OwnerAuthError::RemoteRejected)?,
-                    vault
-                        .owner_approval_enrollment(answer.device_uuid)
-                        .map_err(|error| OwnerAuthError::Other(error.to_string()))?,
-                ),
-                _ => return Err(OwnerAuthError::SessionChanged),
-            }
-        };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs());
-        verify_remote_answer_enrolled(
-            &device,
-            enrollment.as_ref(),
+        verify_remote_answer_live(
+            &self.vault,
+            &epoch,
+            answer.device_uuid,
             answer.team_id,
             answer.qid,
             &choice,
             &question_digest_v2_hex(run),
             answer.time,
             answer.signature,
-            now,
         )
     }
 
@@ -2798,7 +2769,7 @@ impl OwnerGate {
     /// taken from the caller; a v2 action (a v1 action signs ids only and is refused),
     /// whose `names` are among those rebuilt from the vault's agent, item, and this Mac
     /// (`feed::names_in_vault`); the window; and the
-    /// signature of its answer key over the action string. Only this action makes a proof through `RemoteAction`,
+    /// enrolled ML-DSA proof over the action string. Only this action makes a proof through `RemoteAction`,
     /// and no other remote check makes a proof for it.
     fn check_remote_action(
         &self,
@@ -3003,24 +2974,121 @@ fn remote_choice<'a>(
     }
 }
 
-/// The key of `device` that signs `choice` (relay-questions-v1 section 5.3): the answer
-/// key of an iPhone for an answer that needs the owner check, else the relay key
-/// (`sign_key`). `None`: an iPhone without an answer key, and an Apple Watch for every
-/// answer: a watch answers access requests only (ADR 0039 §3).
+/// A Mac grant must refresh authenticated authority state without holding the vault
+/// mutex. Phone and non-grant proofs are verified within the current session guard.
+#[allow(clippy::too_many_arguments)]
+fn verify_remote_answer_live(
+    shared: &SharedVault,
+    epoch: &[u8; 32],
+    device_uuid: &str,
+    team: &str,
+    qid: &str,
+    choice: &Choice,
+    digest: &str,
+    time: u64,
+    signature: &[u8],
+) -> Result<(), OwnerAuthError> {
+    {
+        let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let vault = guard
+            .as_ref()
+            .filter(|vault| !vault.is_locked() && &vault.epoch() == epoch)
+            .ok_or(OwnerAuthError::SessionChanged)?;
+        let device = vault
+            .trusted_device(device_uuid)
+            .map_err(|error| OwnerAuthError::Other(error.to_string()))?
+            .ok_or(OwnerAuthError::RemoteRejected)?;
+        if device.kind != TrustedDeviceKind::Mac || !choice.needs_owner_check() {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |time| time.as_secs());
+            return verify_remote_answer_in_vault(
+                vault,
+                device_uuid,
+                team,
+                qid,
+                choice,
+                digest,
+                time,
+                signature,
+                now,
+            );
+        }
+    }
+    // The provider independently resnapshots, refreshes, and rechecks the exact session.
+    crate::questions::mac_run_proof::verify_mac_run_live(
+        shared,
+        epoch,
+        device_uuid,
+        team,
+        qid,
+        choice,
+        digest,
+        time,
+        signature,
+    )
+    .map_err(|error| match error {
+        crate::questions::mac_run_proof::Error::Stale => OwnerAuthError::RemoteStale,
+        _ => OwnerAuthError::RemoteRejected,
+    })
+}
+
+/// Called while the owner gate holds the unlocked vault for the checked session.
+/// Mac grants are deliberately refused here: only the live refresh provider may grant.
+#[allow(clippy::too_many_arguments)]
+fn verify_remote_answer_in_vault(
+    vault: &Vault,
+    device_uuid: &str,
+    team: &str,
+    qid: &str,
+    choice: &Choice,
+    digest: &str,
+    time: u64,
+    signature: &[u8],
+    now: u64,
+) -> Result<(), OwnerAuthError> {
+    let device = vault
+        .trusted_device(device_uuid)
+        .map_err(|error| OwnerAuthError::Other(error.to_string()))?
+        .ok_or(OwnerAuthError::RemoteRejected)?;
+    if device.kind == TrustedDeviceKind::Mac && choice.needs_owner_check() {
+        return Err(OwnerAuthError::RemoteRejected);
+    }
+    let enrollment = if choice.needs_owner_check() {
+        vault
+            .owner_approval_enrollment(device_uuid)
+            .map_err(|error| OwnerAuthError::Other(error.to_string()))?
+    } else {
+        None
+    };
+    verify_remote_answer_enrolled(
+        &device,
+        enrollment.as_ref(),
+        team,
+        qid,
+        choice,
+        digest,
+        time,
+        signature,
+        now,
+    )
+}
+
+/// Classical relay key for a non-authority answer only. Granting answers never use
+/// this selector; the live gate requires an independently verified PQ enrollment.
 pub fn remote_key<'a>(device: &'a TrustedDevice, choice: &Choice) -> Option<&'a [u8]> {
+    if choice.needs_owner_check() {
+        return None;
+    }
     match device.kind {
         TrustedDeviceKind::Watch => None,
-        TrustedDeviceKind::Iphone if choice.needs_owner_check() => device.answer_key.as_deref(),
         TrustedDeviceKind::Iphone | TrustedDeviceKind::Mac => Some(device.sign_key.as_slice()),
     }
 }
 
-/// Verify an answer through the relay at the time `now` (relay-questions-v1 sections
-/// 12.3 step 7 and 12.4): `now - 60 <= time <= now + 60`, then the signature over the
-/// answer string rebuilt from the device, the team, the question, `choice`, `digest`, and
-/// `time`, with the key of [`remote_key`]. A signature by the other key of the device is
-/// invalid. An Apple Watch is refused for every answer, as an unknown device is (ADR
-/// 0039 §3).
+/// Live verification without an enrolled approval identity: non-authority answers only.
+/// Owner-required run choices fail even when their historical P-256 signature is valid.
+/// An Apple Watch is refused for every run answer.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_remote_answer(
     device: &TrustedDevice,
@@ -3061,10 +3129,13 @@ pub fn verify_remote_answer_enrolled(
     let Some(text) = answer_string(&device.uuid, team_id, qid, choice, digest, time) else {
         return Err(OwnerAuthError::RemoteRejected);
     };
-    if device.kind == TrustedDeviceKind::Iphone
-        && choice.needs_owner_check()
-        && let Some(enrollment) = enrollment
-    {
+    if choice.needs_owner_check() {
+        // A remote Mac needs its independently anchored typed provider; a vault row alone
+        // is not approval authority. The live gate handles that route separately.
+        if device.kind != TrustedDeviceKind::Iphone {
+            return Err(OwnerAuthError::RemoteRejected);
+        }
+        let enrollment = enrollment.ok_or(OwnerAuthError::RemoteRejected)?;
         return crate::questions::owner_approval_v2::verify_authority(
             enrollment,
             device,
@@ -3089,10 +3160,9 @@ pub fn verify_remote_answer_enrolled(
 
 /// Verify an action of the feed at the time `now` (relay-feed-v1 sections 9.1, 9.4, and
 /// 9.5 step 8): `now - 60 <= time <= now + 60`, then the signature over the action
-/// string rebuilt from `signed` with the key of its kind: the answer key (Face ID) of an
-/// iPhone for the removal of a `never` or `always_ask` row, its relay key (`sign_key`)
-/// for an `only` row. A Mac and an Apple Watch (ADR 0039 §3) are no senders in v1, and a
-/// signature by the other key of the device is invalid.
+/// string rebuilt from `signed`. Without an enrollment this entry point accepts only
+/// removal of an `only` row, signed by the iPhone relay key. Authority-increasing
+/// removal requires the enrolled verifier. A Mac and an Apple Watch are refused.
 pub fn verify_remote_action(
     device: &TrustedDevice,
     signed: &crate::questions::feed::RemovalAction,
@@ -3102,7 +3172,7 @@ pub fn verify_remote_action(
     verify_remote_action_enrolled(device, None, signed, signature, now)
 }
 
-/// Registry-selected feed authority proof; no classical fallback after enrollment.
+/// Live feed authority always requires an active enrolled proof; no classical fallback.
 pub fn verify_remote_action_enrolled(
     device: &TrustedDevice,
     enrollment: Option<&crate::vault::OwnerApprovalEnrollment>,
@@ -3117,9 +3187,8 @@ pub fn verify_remote_action_enrolled(
     if device.kind != TrustedDeviceKind::Iphone || device.uuid != signed.by {
         return Err(OwnerAuthError::RemoteRejected);
     }
-    if signed.gives_authority()
-        && let Some(enrollment) = enrollment
-    {
+    if signed.gives_authority() {
+        let enrollment = enrollment.ok_or(OwnerAuthError::RemoteRejected)?;
         let text = signed.string().ok_or(OwnerAuthError::RemoteRejected)?;
         return crate::questions::owner_approval_v2::verify_authority(
             enrollment,
@@ -3133,15 +3202,10 @@ pub fn verify_remote_action_enrolled(
         )
         .map_err(|_| OwnerAuthError::RemoteRejected);
     }
-    let key = if signed.gives_authority() {
-        device.answer_key.as_deref()
-    } else {
-        Some(device.sign_key.as_slice())
-    };
-    let (Some(key), Some(text)) = (key, signed.string()) else {
+    let Some(text) = signed.string() else {
         return Err(OwnerAuthError::RemoteRejected);
     };
-    if verify_ecdsa(key, text.as_bytes(), signature) {
+    if verify_ecdsa(&device.sign_key, text.as_bytes(), signature) {
         Ok(())
     } else {
         Err(OwnerAuthError::RemoteRejected)
@@ -4188,6 +4252,9 @@ mod touch_id_title_tests {
         };
         let remote = |asker: &str, run: PendingRun| OwnerAction::AnswerRemoteQuestion {
             qid: "synthetic-qid".into(),
+            asker_device: "synthetic-target".into(),
+            asker_key: vec![4; 65],
+            team_id: "synthetic-team".into(),
             asker: asker.to_owned(),
             answer: Box::new(OwnerAction::ApproveRun(run)),
         };
@@ -4352,6 +4419,9 @@ mod touch_id_title_tests {
         assert!(asked.reason().ends_with(" on Synthetic Mac mini"));
         let other = OwnerAction::AnswerRemoteQuestion {
             qid: "synthetic-qid".into(),
+            asker_device: "synthetic-target".into(),
+            asker_key: vec![4; 65],
+            team_id: "synthetic-team".into(),
             asker: device.into(),
             answer: Box::new(OwnerAction::Reveal { item_id: 1 }),
         };
@@ -4407,6 +4477,9 @@ mod touch_id_title_tests {
         let approve = OwnerAction::ApproveRun(run);
         let remote = OwnerAction::AnswerRemoteQuestion {
             qid: "synthetic-qid".into(),
+            asker_device: "synthetic-target".into(),
+            asker_key: vec![4; 65],
+            team_id: "synthetic-team".into(),
             asker: "Synthetic Mac".into(),
             answer: Box::new(approve.clone()),
         };
@@ -4550,6 +4623,57 @@ mod watch_answer_tests {
     }
 
     #[test]
+    fn live_vault_gate_refuses_unenrolled_classical_grants_but_accepts_denials() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::create(&dir.path().join("strict.db"), "synthetic-pass").unwrap();
+        vault.unlock("synthetic-pass").unwrap();
+        for (index, kind) in [TrustedDeviceKind::Iphone, TrustedDeviceKind::Mac]
+            .into_iter()
+            .enumerate()
+        {
+            let relay = DeviceKey::generate().unwrap();
+            let classical = DeviceKey::generate().unwrap();
+            let uuid = crate::relay::membership::new_device_uuid().unwrap();
+            vault
+                .register_trusted_device(
+                    &uuid,
+                    "Synthetic",
+                    kind,
+                    relay.public_key(),
+                    Some(classical.public_key()),
+                )
+                .unwrap();
+            vault
+                .set_trusted_device_relay_id(&uuid, TEAM, 3 + index as u64)
+                .unwrap();
+            let choice = Choice::ApproveOnce;
+            let text = answer_string(&uuid, TEAM, QID, &choice, DIGEST, NOW).unwrap();
+            let key = if kind == TrustedDeviceKind::Mac {
+                &relay
+            } else {
+                &classical
+            };
+            let signature = key.sign(text.as_bytes()).unwrap();
+            assert!(verify_ecdsa(key.public_key(), text.as_bytes(), &signature));
+            assert_eq!(
+                verify_remote_answer_in_vault(
+                    &vault, &uuid, TEAM, QID, &choice, DIGEST, NOW, &signature, NOW
+                ),
+                Err(OwnerAuthError::RemoteRejected)
+            );
+            let choice = Choice::Deny;
+            let text = answer_string(&uuid, TEAM, QID, &choice, DIGEST, NOW).unwrap();
+            let signature = relay.sign(text.as_bytes()).unwrap();
+            assert_eq!(
+                verify_remote_answer_in_vault(
+                    &vault, &uuid, TEAM, QID, &choice, DIGEST, NOW, &signature, NOW
+                ),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
     fn a_watch_answers_no_run_question() {
         let sign = DeviceKey::generate().unwrap();
         let answer = DeviceKey::generate().unwrap();
@@ -4566,17 +4690,38 @@ mod watch_answer_tests {
                     "{choice:?}"
                 );
             }
-            // The same keys in an iPhone row: the key of the kind verifies.
+            // Historical signature validity does not grant live authority without enrollment.
             let key = if choice.needs_owner_check() {
                 &answer
             } else {
                 &sign
             };
             let signature = key.sign(text.as_bytes()).unwrap();
+            assert!(verify_ecdsa(key.public_key(), text.as_bytes(), &signature));
             assert_eq!(
                 verify_remote_answer(&phone, TEAM, QID, &choice, DIGEST, NOW, &signature, NOW),
-                Ok(()),
+                if choice.needs_owner_check() {
+                    Err(OwnerAuthError::RemoteRejected)
+                } else {
+                    Ok(())
+                },
                 "{choice:?}"
+            );
+            let mut mac = phone.clone();
+            mac.kind = TrustedDeviceKind::Mac;
+            let mac_signature = sign.sign(text.as_bytes()).unwrap();
+            assert!(verify_ecdsa(
+                sign.public_key(),
+                text.as_bytes(),
+                &mac_signature
+            ));
+            assert_eq!(
+                verify_remote_answer(&mac, TEAM, QID, &choice, DIGEST, NOW, &mac_signature, NOW),
+                if choice.needs_owner_check() {
+                    Err(OwnerAuthError::RemoteRejected)
+                } else {
+                    Ok(())
+                }
             );
         }
     }
@@ -4620,9 +4765,14 @@ mod watch_answer_tests {
                 &sign
             };
             let signature = key.sign(text.as_bytes()).unwrap();
+            assert!(verify_ecdsa(key.public_key(), text.as_bytes(), &signature));
             assert_eq!(
                 verify_remote_action(&phone, &removal, &signature, NOW),
-                Ok(()),
+                if removal.gives_authority() {
+                    Err(OwnerAuthError::RemoteRejected)
+                } else {
+                    Ok(())
+                },
                 "{kind:?}"
             );
         }
@@ -4681,6 +4831,13 @@ mod watch_answer_tests {
         };
         assert_eq!(verify(&phone, Some(&enrollment), &removal, &proof), Ok(()));
         assert!(verify(&phone, None, &removal, &proof).is_err());
+        let classical = legacy.sign(message.as_bytes()).unwrap();
+        assert!(verify_ecdsa(
+            legacy.public_key(),
+            message.as_bytes(),
+            &classical
+        ));
+        assert!(verify(&phone, None, &removal, &classical).is_err());
         assert!(
             verify(
                 &phone,
@@ -4748,6 +4905,11 @@ mod watch_answer_tests {
             };
             assert_eq!(verify(&phone, Some(&enrollment), QID, &proof), Ok(()));
             let classical = old.sign(text.as_bytes()).unwrap();
+            assert!(verify_ecdsa(old.public_key(), text.as_bytes(), &classical));
+            assert_eq!(
+                verify(&phone, None, QID, &classical),
+                Err(OwnerAuthError::RemoteRejected)
+            );
             assert_eq!(
                 verify(&phone, Some(&enrollment), QID, &classical),
                 Err(OwnerAuthError::RemoteRejected)

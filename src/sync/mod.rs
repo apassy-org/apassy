@@ -50,6 +50,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub use crate::net::pin::{PIN_TEXT_CHARS, Pin, parse as parse_pin};
+pub use crate::questions::device_link::ApprovalLinkEnrollment;
 pub use cloud::{CloudDownload, CloudFileStatus, CloudProbe, SystemCloud};
 pub use folder::{
     FOLDER_NAME, FolderEntry, PUSH_SUFFIX, SYNC_FILE_EXTENSION, SyncFolder, detect_folders_in,
@@ -59,6 +60,7 @@ pub use relay::connect::{
     ConnectEnableReport, MoveFailure, MoveRecord, MoveStep, StoreDeleted, StoreError, StorePlan,
     is_plan_refusal, store_deleted, waits_for_account,
 };
+pub use relay::standalone_pair::Enrollment as StandalonePairEnrollment;
 pub use relay::{
     DepartedHead, DeviceView, JoinedDevice, KEPT_HEADS, KeySource, LINK_INVALID_TEXT,
     LINK_UPDATE_TEXT, LinkCode, LinkKind, LinkRefusal, MAX_LINK_BYTES, MAX_NODE_NAME_CHARS,

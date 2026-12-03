@@ -18,6 +18,14 @@ Revised 2026-12-03. The owner is the only prelaunch user. The shipping baseline 
 
 The recorded vectors and tests in this branch use disposable accounts, vaults and keys. The owner's maintenance window starts after review of the integrated build, physical-device results, and a successfully restored encrypted backup. Keep the existing installation available until those checks pass.
 
+For an existing Connect account, count *devices* and check active shares as well as counting users. The candidate's in-place checkpoint requires one verified live device, a saved v2 recovery credential, and no active peer, join or share entries. Existing personal vault stores can stay. If the owner uses several devices, rehearse retiring the additional memberships on the working installation and re-pairing them using the new QR codes. Verify the resulting trust list before changing the service. An account with shared data needs its own rehearsed peer and store transition. [Checkpoint requirements](../../src/connect/account.rs) · [Backup and restore](../operations/backup-restore.md)
+
+Self-hosted vault sync has its own writer registry. The operator confirms its full root fingerprint during enrollment. After a restore, the device must verify the registry and complete a fresh owner check before writing. The staging Connect service accepts an operator-supplied ML-DSA certificate and listens on loopback. Connecting a production domain and preserving the public edge's request limits and authorization are separate deployment steps. [Standalone writer registry](../contracts/standalone-sync-authority-v2.md) · [Isolated Connect staging](../operations/connect-prelaunch-service.md)
+
+**Re-pair each device that can grant access.** Upgrading the account or enrolling a vault sync writer establishes a different permission. Use the Questions pairing flow to enroll each approving iPhone or Watch and check the owner-confirmed safety words. An old device can still read its local data. A new remote grant requires the proof for its specific action. Exercise Allow once and Deny separately, and verify that an old pairing cannot grant access after restoring a backup. [Owner approval and device roles](../contracts/owner-approval-v2.md)
+
+The isolated Connect test exercises real account authentication over the strict socket. A separate test uses the Watch carrier to transport an authenticated request. During development, 23 Swift tests ran against a linked candidate Rust library on macOS, and CryptoKit-generated access, run and Connect signatures verified in Rust. These checks cover protocol behavior. The physical-device run must still verify Face ID, biometric changes, wrist lock and independent Watch connectivity. [Staging service](../operations/connect-prelaunch-service.md) · [Watch carrier](../contracts/tls-http-carrier-v1.md)
+
 ## What must work on launch day
 
 | Operation | Baseline in 0.5.23 | Required outcome |

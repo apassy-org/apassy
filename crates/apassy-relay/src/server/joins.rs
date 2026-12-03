@@ -500,8 +500,15 @@ pub fn link(core: &Core, request: &LinkRequest, now: u64) -> RelayResult<Value> 
         let link = tx.query_row(&format!("SELECT {LINK_COLUMNS} {LIVE_LINK} AND l.code_hash = ?1"),
             params![hash.0.as_slice()], link_row).optional().map_err(db)?.ok_or_else(link_invalid)?;
         if link.expires <= now { return Err(link_invalid()); }
-        if link.state == "pending" && link.key.as_deref() == Some(key.as_slice()) {
-            if link.name.as_deref() != Some(name.as_str()) || link.approval_enrollment != enrollment || link.standalone_enrollment.as_deref().and_then(|s|serde_json::from_str::<apassy::sync::relay::standalone_pair::Enrollment>(s).ok()).and_then(|e|e.digest()) != request.standalone_enrollment.as_ref().and_then(|e|e.digest()) { return Err(conflict("The pending enrollment differs.")); }
+        if matches!(link.state.as_str(), "pending" | "confirmed") && link.key.as_deref() == Some(key.as_slice()) {
+            if link.name.as_deref() != Some(name.as_str()) || link.approval_enrollment != enrollment || link.standalone_enrollment.as_deref().and_then(|s|serde_json::from_str::<apassy::sync::StandalonePairEnrollment>(s).ok()).and_then(|e|e.digest()) != request.standalone_enrollment.as_ref().and_then(|e|e.digest()) { return Err(conflict("The pending enrollment differs.")); }
+            if link.state=="confirmed" {
+                let device:Option<i64>=tx.query_row("SELECT d.id FROM device_link l JOIN device d ON d.id=l.device_id JOIN member m ON m.id=d.member_id WHERE l.id=?1 AND d.member_id=?2 AND d.public_key=?3 AND d.revoked_at IS NULL AND m.revoked_at IS NULL",params![to_i(link.id),to_i(link.member.0),key],|r|r.get(0)).optional().map_err(db)?;
+                let id=device.ok_or_else(link_invalid)?;
+                if let Ok(authority)=super::standalone_authority::current(tx) {
+                    if authority.writer(to_u(id)).is_some() && authority.live_writer(to_u(id)).is_none() {return Err(link_invalid());}
+                }
+            }
             return pending(core, tx, link.id, link.safety.unwrap_or_default(), link.expires, link.member_name);
         }
         if link.state != "open" { return Err(link_invalid()); }
@@ -613,7 +620,7 @@ pub fn links_confirm(
                 .ok().and_then(|e| e.digest()).ok_or_else(|| conflict("Invalid stored enrollment."))
         }).transpose()?;
         let standalone_digest = link.standalone_enrollment.as_deref().map(|text| {
-            serde_json::from_str::<apassy::sync::relay::standalone_pair::Enrollment>(text).ok().and_then(|e|e.digest()).ok_or_else(||conflict("Invalid stored enrollment."))
+            serde_json::from_str::<apassy::sync::StandalonePairEnrollment>(text).ok().and_then(|e|e.digest()).ok_or_else(||conflict("Invalid stored enrollment."))
         }).transpose()?;
         let stored_digest = standalone_digest.or(approval_digest);
         if request.approval_enrollment_digest != stored_digest { return Err(conflict("The approval enrollment differs.")); }

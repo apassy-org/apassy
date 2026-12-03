@@ -150,6 +150,10 @@ impl From<SyncError> for CoreError {
                 "removed",
                 "The copy of this vault at Apassy Connect was deleted. The vault on this iPhone stays as it is.",
             ),
+            SyncError::RelayCopyDeleted => Self::new(
+                "relay_copy_deleted",
+                "The relay copy was explicitly deleted. Its signed history is retained, and this iPhone will not recreate or reset it automatically. Check the vault on the owner Mac.",
+            ),
             SyncError::StaleCopy => Self::new(
                 "stale_copy",
                 "The relay has an older copy than this iPhone saw.",
@@ -169,6 +173,14 @@ impl From<SyncError> for CoreError {
             SyncError::UnknownSigner => Self::new(
                 "forked_copy",
                 "The relay copy has a change by a device that is not in the device list of this account.",
+            ),
+            SyncError::StandaloneEnrollmentRequired => Self::new(
+                "standalone_enrollment_required",
+                "This iPhone has no protected writer enrollment for this standalone vault. Enroll it with a new code from the owner Mac. A restored vault cannot restore this authority.",
+            ),
+            SyncError::StandaloneAuthorityChanged => Self::new(
+                "standalone_authority_changed",
+                "The standalone device registry does not match the owner authority saved on this iPhone. Check the device on the owner Mac before retrying.",
             ),
             // The iPhone offers no step to take a copy without its earlier history: the
             // owner takes it on a Mac (connect-account-v1 section 16.8).

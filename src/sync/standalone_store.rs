@@ -6,7 +6,8 @@
 //! the complete old state or the complete new state. Unreferenced public files grant
 //! no authority. A missing protected record never enrolls a restored membership.
 //!
-//! macOS uses the same device-only, current-biometry Keychain helper as Connect.
+//! macOS uses a separate device-only, noninteractive Keychain service through the
+//! signed helper. It needs no biometric hardware and never reads Connect items.
 //! Linux uses Connect's owned 0600 key file in an owned 0700 directory; programs of
 //! the same Unix user can read that file. No vault table, backup, merge, or membership
 //! serialization ever contains this module's private material. iOS must inject its
@@ -30,7 +31,7 @@ const MAX_SECRET: usize = 3900;
 const MAX_PUBLIC: u64 = 2 * 1024 * 1024;
 const PENDING_MAGIC: &[u8] = b"apassy-standalone-pending-v1\n";
 /// Maximum caller payload; the protected envelope also authenticates its context.
-pub(crate) const MAX_PENDING_BYTES: usize = MAX_SECRET - PENDING_MAGIC.len() - 64;
+pub const MAX_PENDING_BYTES: usize = MAX_SECRET - PENDING_MAGIC.len() - 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreError {
@@ -41,6 +42,7 @@ pub enum StoreError {
     Lost,
     Io,
     Conflict,
+    Retired,
 }
 
 impl std::fmt::Display for StoreError {
@@ -53,6 +55,7 @@ impl std::fmt::Display for StoreError {
             Self::Lost => "the standalone sync key is missing or damaged; enroll this device with the owner again",
             Self::Io => "the standalone sync device store cannot be read or written",
             Self::Conflict => "the standalone sync authority conflicts with this device's checkpoint",
+            Self::Retired => "the owner retired this standalone sync device; enroll a new device to reconnect",
         })
     }
 }
@@ -110,7 +113,7 @@ fn platform(
     let account = protected_account(origin, team, device_id, identity)?;
     if let Some((dir, factory)) = PLATFORM.get() {
         return Store::in_directory(
-            &dir,
+            dir,
             origin,
             team,
             device_id,
@@ -212,24 +215,34 @@ pub(crate) fn platform_apply_authenticated_records(
     )
 }
 
+/// Persist only this device's terminal retirement from an isolated owner-signed
+/// proof. This cannot install another writer or advance the trusted registry.
+pub(crate) fn platform_persist_own_denial(
+    origin: &str,
+    team: &str,
+    device_id: u64,
+    identity: &[u8],
+    proof: &SignedRecord,
+) -> Result<(), StoreError> {
+    platform(origin, team, device_id, identity)?.persist_own_denial(proof)
+}
+
 /// Read a pending enrollment's exact private proposal. The digest must bind its
 /// purpose, canonical origin, trusted link/context, and intended local identity.
 /// Missing drafts are never created by a read, lock, cancellation, or failed HTTP call.
-pub(crate) fn platform_pending_read(
-    scope_digest: &str,
-) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+pub fn platform_pending_read(scope_digest: &str) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
     pending_platform(scope_digest)?.read()
 }
 
 /// Stage before the first network mutation. Existing identical bytes are an exact
 /// retry; different keys for the same context are a conflict and never replace them.
-pub(crate) fn platform_pending_store(scope_digest: &str, bytes: &[u8]) -> Result<(), StoreError> {
+pub fn platform_pending_store(scope_digest: &str, bytes: &[u8]) -> Result<(), StoreError> {
     pending_platform(scope_digest)?.store(bytes)
 }
 
 /// Call only after durable successful enrollment or explicit safe cancellation.
 /// An uncertain response, process lock, or ordinary Drop must retain the proposal.
-pub(crate) fn platform_pending_delete(scope_digest: &str) -> Result<bool, StoreError> {
+pub fn platform_pending_delete(scope_digest: &str) -> Result<bool, StoreError> {
     pending_platform(scope_digest)?.delete()
 }
 
@@ -355,7 +368,9 @@ impl PendingDraft {
                 Err(StoreError::Conflict)
             };
         }
-        let mut bytes = Zeroizing::new(PENDING_MAGIC.to_vec());
+        let mut bytes =
+            Zeroizing::new(Vec::with_capacity(PENDING_MAGIC.len() + 64 + payload.len()));
+        bytes.extend_from_slice(PENDING_MAGIC);
         bytes.extend_from_slice(self.digest.as_bytes());
         bytes.extend_from_slice(payload);
         self.protected.store(&bytes).map_err(key_error)?;
@@ -389,39 +404,21 @@ struct KeychainStore {
 #[cfg(all(target_os = "macos", not(test)))]
 impl DeviceKeyStore for KeychainStore {
     fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, DeviceKeyError> {
-        use crate::native::HelperErrorCode;
-        let state = self
-            .helper
-            .keychain_exists(&self.account)
-            .map_err(native_error)?;
-        if !state.exists {
-            return Ok(None);
-        }
-        if state.biometry_changed {
-            return Err(DeviceKeyError::Lost);
-        }
-        match self.helper.keychain_read(
-            &self.account,
-            "Allow Apassy to use this device's standalone sync key",
-        ) {
-            Ok(secret) => Ok(Some(Zeroizing::new(secret.expose().to_vec()))),
-            Err(error) if error.code() == Some(HelperErrorCode::NotFound) => Ok(None),
-            Err(error) if error.code() == Some(HelperErrorCode::BiometryChanged) => {
-                Err(DeviceKeyError::Lost)
-            }
-            Err(error) => Err(native_error(error)),
-        }
+        self.helper
+            .standalone_keychain_read(&self.account)
+            .map(|secret| secret.map(|secret| Zeroizing::new(secret.expose().to_vec())))
+            .map_err(native_error)
     }
     fn store(&self, bytes: &[u8]) -> Result<(), DeviceKeyError> {
         let secret = crate::native::KeychainSecret::new(bytes.to_vec())
             .map_err(|error| DeviceKeyError::Failed(error.to_string()))?;
         self.helper
-            .keychain_store(&self.account, &secret)
+            .standalone_keychain_store(&self.account, &secret)
             .map_err(native_error)
     }
     fn delete(&self) -> Result<bool, DeviceKeyError> {
         self.helper
-            .keychain_delete(&self.account)
+            .standalone_keychain_delete(&self.account)
             .map_err(native_error)
     }
 }
@@ -453,6 +450,8 @@ struct PublicRecord {
     pin: RootPin,
     root_public_key: String,
     records: Vec<SignedRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_denial: Option<SignedRecord>,
 }
 
 /// No serializer or private-key export: callers sign using these live handles.
@@ -546,8 +545,10 @@ impl Store {
             Ok(_) => {}
         }
         let _lock = self.lock()?;
-        self.load_unlocked()
-            .map(|value| value.map(|(_, credentials)| credentials))
+        self.load_unlocked().and_then(|value| match value {
+            Some((public, _)) if public.terminal_denial.is_some() => Err(StoreError::Retired),
+            value => Ok(value.map(|(_, credentials)| credentials)),
+        })
     }
 
     fn load_unlocked(&self) -> Result<Option<(PublicRecord, StoredCredentials)>, StoreError> {
@@ -596,6 +597,13 @@ impl Store {
         }) {
             return Err(StoreError::Invalid);
         }
+        if record.terminal_denial.as_ref().is_some_and(|proof| {
+            authority
+                .verify_retirement_receipt(proof, self.device_id)
+                .is_err()
+        }) {
+            return Err(StoreError::Invalid);
+        }
         Ok(authority)
     }
 
@@ -618,9 +626,13 @@ impl Store {
             pin: pin.clone(),
             root_public_key: root_public_key.to_owned(),
             records: records.to_vec(),
+            terminal_denial: None,
         };
         self.authenticate(&record, writer, owner)?;
         if let Some((old, credentials)) = self.load_unlocked()? {
+            if old.terminal_denial.is_some() {
+                return Err(StoreError::Retired);
+            }
             let old_records =
                 serde_json::to_value(&old.records).map_err(|_| StoreError::Invalid)?;
             let new_records =
@@ -650,6 +662,34 @@ impl Store {
         self.protected.store(&secret).map_err(key_error)?;
         let (_, stored) = self.load_unlocked()?.ok_or(StoreError::Lost)?;
         Ok(stored)
+    }
+
+    /// Keeps the signed log and checkpoint exactly as previously authenticated.
+    /// A missing suffix can delay roster knowledge, but cannot undo this own denial.
+    fn persist_own_denial(&self, proof: &SignedRecord) -> Result<(), StoreError> {
+        let _lock = self.lock()?;
+        let (mut public, credentials) = self.load_unlocked()?.ok_or(StoreError::Lost)?;
+        credentials
+            .authority
+            .verify_retirement_receipt(proof, self.device_id)
+            .map_err(|_| StoreError::Invalid)?;
+        if public.terminal_denial.is_some() {
+            return Ok(());
+        }
+        public.terminal_denial = Some(proof.clone());
+        let bytes = serde_json::to_vec(&public).map_err(|_| StoreError::Invalid)?;
+        if bytes.len() as u64 > MAX_PUBLIC {
+            return Err(StoreError::Invalid);
+        }
+        let hash = super::sha256_hex(&bytes);
+        let secret = encode_secret(&hash, &credentials.writer, credentials.owner.as_deref())?;
+        atomic_write(&self.dir, &format!("{hash}.json"), &bytes)?;
+        self.protected.store(&secret).map_err(key_error)?;
+        let (saved, _) = self.load_unlocked()?.ok_or(StoreError::Lost)?;
+        if saved.terminal_denial.is_none() {
+            return Err(StoreError::Lost);
+        }
+        Ok(())
     }
 }
 
@@ -759,7 +799,10 @@ fn encode_secret(
     {
         return Err(StoreError::Invalid);
     }
-    let mut bytes = Zeroizing::new(MAGIC.to_vec());
+    let mut bytes = Zeroizing::new(Vec::with_capacity(
+        MAGIC.len() + 68 + writer.len() + owner.len(),
+    ));
+    bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(hash.as_bytes());
     bytes.extend_from_slice(&(writer.len() as u16).to_be_bytes());
     bytes.extend_from_slice(&(owner.len() as u16).to_be_bytes());
@@ -810,7 +853,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const ORIGIN: &str = "https://standalone.example";
-    const TEAM: &str = "t_0123456789";
+    const TEAM: &str = "t_abcdefgh23";
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -1228,6 +1271,130 @@ mod tests {
         assert_ne!(
             account,
             protected_account(ORIGIN, TEAM, 7, &fixture.identity).unwrap()
+        );
+    }
+
+    #[test]
+    fn own_retirement_receipt_is_terminal_on_reopen_without_advancing_missing_roster() {
+        let mut fixture = Fixture::new();
+        let initial = fixture.save().unwrap();
+        let checkpoint = crate::sync::standalone_authority::Checkpoint {
+            vault_id: "0f3c2a10-5b7e-4d9a-8c21-6f0e4b1d9a77".into(),
+            version: 1,
+            head_sha256: "1".repeat(64),
+        };
+        let local_checkpoint = fixture
+            .root
+            .sign_record(
+                initial
+                    .authority
+                    .next_record(Action::Checkpoint {
+                        checkpoint: checkpoint.clone(),
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+        fixture.records.push(local_checkpoint);
+        let local = fixture.save().unwrap();
+        let mut remote = local.authority.clone();
+        let unseen = fixture
+            .root
+            .sign_record(
+                remote
+                    .next_record(Action::Checkpoint { checkpoint })
+                    .unwrap(),
+            )
+            .unwrap();
+        remote.apply(&[unseen]).unwrap();
+        let receipt = fixture
+            .root
+            .sign_record(remote.next_record(Action::Revoke { device_id: 7 }).unwrap())
+            .unwrap();
+
+        // A valid owner signature cannot target another device, scope, epoch or
+        // conflicting already accepted sequence, and another root cannot retire us.
+        let mut wrong = receipt.record.clone();
+        wrong.action = Action::Revoke { device_id: 8 };
+        assert_eq!(
+            fixture
+                .store
+                .persist_own_denial(&fixture.root.sign_record(wrong).unwrap())
+                .unwrap_err(),
+            StoreError::Invalid
+        );
+        let mut wrong = receipt.record.clone();
+        wrong.scope.origin = "https://other.example".into();
+        assert_eq!(
+            fixture
+                .store
+                .persist_own_denial(&fixture.root.sign_record(wrong).unwrap())
+                .unwrap_err(),
+            StoreError::Invalid
+        );
+        let mut wrong = receipt.record.clone();
+        wrong.epoch += 1;
+        assert_eq!(
+            fixture
+                .store
+                .persist_own_denial(&fixture.root.sign_record(wrong).unwrap())
+                .unwrap_err(),
+            StoreError::Invalid
+        );
+        let mut wrong = receipt.record.clone();
+        wrong.sequence = 2;
+        assert_eq!(
+            fixture
+                .store
+                .persist_own_denial(&fixture.root.sign_record(wrong).unwrap())
+                .unwrap_err(),
+            StoreError::Invalid
+        );
+        let other_root = SigningKey::generate().unwrap();
+        assert_eq!(
+            fixture
+                .store
+                .persist_own_denial(&other_root.sign_record(receipt.record.clone()).unwrap())
+                .unwrap_err(),
+            StoreError::Invalid
+        );
+        assert_eq!(
+            fixture
+                .store
+                .load_authenticated()
+                .unwrap()
+                .unwrap()
+                .authority,
+            local.authority
+        );
+
+        fixture.store.persist_own_denial(&receipt).unwrap();
+        fixture.store.persist_own_denial(&receipt).unwrap();
+        assert_eq!(
+            fixture.store.load_authenticated().unwrap_err(),
+            StoreError::Retired
+        );
+        let reopened = Store::in_directory(
+            fixture.dir.path(),
+            ORIGIN,
+            TEAM,
+            7,
+            &fixture.identity,
+            fixture.protected.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.load_authenticated().unwrap_err(),
+            StoreError::Retired
+        );
+        let (public, preserved) = reopened.load_unlocked().unwrap().unwrap();
+        assert_eq!(public.terminal_denial, Some(receipt));
+        assert_eq!(public.records, fixture.records);
+        assert_eq!(preserved.authority, local.authority);
+        assert_eq!(preserved.authority.sequence(), 2);
+        assert_eq!(fixture.save().unwrap_err(), StoreError::Retired);
+        assert_eq!(
+            reopened.load_authenticated().unwrap_err(),
+            StoreError::Retired
         );
     }
 }

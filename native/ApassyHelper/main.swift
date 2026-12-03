@@ -52,6 +52,12 @@ func handle(_ request: Request) throws -> Fields {
         return try handleKeychainDelete(request)
     case "keychain_exists":
         return try handleKeychainExists(request)
+    case "standalone_key_store":
+        return try handleStandaloneKeyStore(request)
+    case "standalone_key_read":
+        return try handleStandaloneKeyRead(request)
+    case "standalone_key_delete":
+        return try handleStandaloneKeyDelete(request)
     case "clipboard_write":
         return try handleClipboardWrite(request)
     case "clipboard_clear":

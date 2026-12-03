@@ -199,7 +199,7 @@ impl Pusher {
         let answer = put(
             &relay.url,
             mac,
-            push_headers(self.version, &text, &mac),
+            push_headers(self.version, &text, mac),
             body,
         );
         let result = answer.result();
@@ -1188,6 +1188,14 @@ fn receipts_show_in_the_head() {
     assert_eq!(receipts[0]["device_name"], "Mac mini");
     assert_eq!(receipts[0]["version"], 1);
     // A revoked device's receipt is not shown, and its token is 401.
+    first
+        .authority
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .revoke(&relay, second.id);
+    first.refresh(&relay);
     relay.ok(
         "DELETE",
         &format!("/v1/devices/{}", second.id),
@@ -1535,7 +1543,7 @@ fn a_device_removed_before_the_commit_gets_no_head() {
 #[test]
 fn a_new_device_cancels_its_pending_link() {
     let mut relay = start(UpstreamOptions::default());
-    let mut first = personal_team(&mut relay);
+    let first = personal_team(&mut relay);
     let team = team_of(&first.token);
     let link = |key: &DeviceKey| -> (String, Value) {
         let made = relay.ok("POST", "/v1/devices/links", &first.token, None);

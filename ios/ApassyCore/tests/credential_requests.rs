@@ -119,24 +119,63 @@ fn answer_key() -> DeviceKey {
     DeviceKey::from_raw(&unhex(ANSWER_PRIVATE), &decode_b64u(ANSWER_PUBLIC).unwrap()).unwrap()
 }
 
-/// The one posted answer, opened and verified with the Rust protocol and `key`.
-fn posted(s: &Setup, c: &credential::Card, key: &[u8]) -> credential::Answer {
+/// Open the exact ciphertext delivered to the asking Mac.
+fn posted(s: &Setup) -> credential::Answer {
     let answers = s.relay.answers();
     assert_eq!(answers.len(), 1);
     let stored = &answers[0];
     let aad = aad(&["apassy-question-v1", "answer", TEAM, QID, KEY_ID, "2"]);
     let plaintext = open(&QUESTION_KEY, &aad, &stored.nonce, &stored.ciphertext).unwrap();
-    let answer = credential::Answer::parse(&plaintext).unwrap();
+    credential::Answer::parse(&plaintext).unwrap()
+}
+
+fn posted_dismissal(s: &Setup, c: &credential::Card) -> credential::Answer {
+    let answer = posted(s);
+    assert_eq!(answer.kind, credential::Choice::Dismiss);
     answer
-        .verify(&verified(s, c), key, questions_relay::now())
+        .verify(
+            &verified(s, c),
+            &s.relay.device_key(2),
+            questions_relay::now(),
+        )
         .unwrap();
     answer
 }
 
 #[test]
-fn a_save_carries_every_value_signed_by_the_answer_key() {
+fn a_legacy_phone_reads_requests_but_must_reconnect_before_saving() {
+    let s = setup();
+    attach_legacy(&s);
+    let c = card(&s, QID, questions_relay::now());
+    let digest = publish(&s, &c, &s.mac_key);
+    let listed = rows(&s);
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0]["owner_approval"].is_null());
+    assert_eq!(listed[0]["card"]["name"], c.name);
+    let vault = selected(&s);
+    assert_eq!(
+        prepare_fails(&s, &vault, &digest, "save", values()),
+        "owner_approval_required"
+    );
+    assert!(s.relay.answers().is_empty());
+    let p = prepare(&s, &vault, &digest, "dismiss", json!([]));
+    assert_eq!(
+        call(&s.core, answer_request(&vault, &digest, "dismiss", &p))["sent"],
+        true
+    );
+    assert!(posted_dismissal(&s, &c).values.is_empty());
+}
+
+#[test]
+fn an_enrolled_save_carries_every_value_with_the_typed_owner_proof() {
     let s = setup();
     let uuid = attach(&s);
+    let (device, enrollment) = as_the_mac(&s, |vault| {
+        (
+            vault.trusted_device(&uuid).unwrap().unwrap(),
+            vault.owner_approval_enrollment(&uuid).unwrap().unwrap(),
+        )
+    });
     let c = card(&s, QID, questions_relay::now());
     let digest = publish(&s, &c, &s.mac_key);
     let listed = rows(&s);
@@ -192,6 +231,12 @@ fn a_save_carries_every_value_signed_by_the_answer_key() {
     assert_eq!(fails(&s.core, send.clone()), "credential_unavailable");
     send["signature"] = json!(encode_b64u(&answer_key().sign(&bytes).unwrap()));
     assert_eq!(fails(&s.core, send), "credential_unavailable");
+    // A fresh prepared enrolled save rejects even its genuine old P-256 answer key.
+    let p = prepare(&s, &vault, &digest, "save", values());
+    let bytes = decode_b64u(p["bytes"].as_str().unwrap()).unwrap();
+    let mut classical = answer_request(&vault, &digest, "save", &p);
+    classical["signature"] = json!(encode_b64u(&answer_key().sign(&bytes).unwrap()));
+    assert_eq!(fails(&s.core, classical), "credential_unavailable");
     // A save without a signature is refused.
     let p = prepare(&s, &vault, &digest, "save", values());
     assert_eq!(
@@ -200,17 +245,32 @@ fn a_save_carries_every_value_signed_by_the_answer_key() {
     );
     assert!(s.relay.answers().is_empty());
 
-    // With the answer key it goes out.
+    // With the enrolled ML-DSA-65 owner proof it goes out.
     let p = prepare(&s, &vault, &digest, "save", values());
     let bytes = decode_b64u(p["bytes"].as_str().unwrap()).unwrap();
     let mut send = answer_request(&vault, &digest, "save", &p);
-    send["signature"] = json!(encode_b64u(&answer_key().sign(&bytes).unwrap()));
+    send["signature"] = json!(approval_signature(
+        &s.approval_key,
+        &p,
+        apassy::questions::owner_approval_v2::Purpose::CredentialSave,
+        &bytes,
+        c.expires_at
+    ));
     let sent = call(&s.core, send.clone());
     assert_eq!(sent["sent"], true);
     assert!(!sent.to_string().contains(SECRET));
-    let answer = posted(&s, &c, &decode_b64u(ANSWER_PUBLIC).unwrap());
+    let answer = posted(&s);
+    answer
+        .verify_owner_save(
+            &verified(&s, &c),
+            &device,
+            Some(&enrollment),
+            questions_relay::now(),
+        )
+        .unwrap();
     assert_eq!(answer.by, uuid);
     assert_eq!(answer.kind, credential::Choice::Save);
+    assert_eq!(answer.v, 2);
     assert_eq!(answer.values.len(), 3);
     assert_eq!(answer.values[1].value.expose(), SECRET);
     assert_eq!(answer.values_digest, p["values_digest"].as_str().unwrap());
@@ -251,8 +311,7 @@ fn a_dismissal_has_no_value_and_no_face_id() {
         call(&s.core, answer_request(&vault, &digest, "dismiss", &p))["sent"],
         true
     );
-    let answer = posted(&s, &c, &s.relay.device_key(2));
-    assert_eq!(answer.kind, credential::Choice::Dismiss);
+    let answer = posted_dismissal(&s, &c);
     assert!(answer.values.is_empty());
 }
 
@@ -274,7 +333,13 @@ fn cancel_lock_and_three_uncertain_posts() {
     call(&s.core, json!({"op":"unlock","passphrase":PASS}));
     let mut send = answer_request(&vault, &digest, "save", &p);
     let bytes = decode_b64u(p["bytes"].as_str().unwrap()).unwrap();
-    send["signature"] = json!(encode_b64u(&answer_key().sign(&bytes).unwrap()));
+    send["signature"] = json!(approval_signature(
+        &s.approval_key,
+        &p,
+        apassy::questions::owner_approval_v2::Purpose::CredentialSave,
+        &bytes,
+        c.expires_at
+    ));
     assert_eq!(fails(&s.core, send), "credential_unavailable");
     assert!(s.relay.answers().is_empty());
     s.relay.lose_answer_replies(3);

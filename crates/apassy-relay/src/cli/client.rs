@@ -4,7 +4,6 @@
 //! request body or a response body lives in a `Zeroizing` string or a `SecretString`.
 
 use std::io::{Read, Write};
-use std::sync::Arc;
 use std::time::Duration;
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, TcpConnector, Transport,
@@ -203,7 +202,9 @@ impl Client {
         &self.base
     }
 
-    fn agent(&self, timeout: Duration) -> Result<ureq::Agent, RawError> {
+    /// Shared by first-party relay push senders; construct afresh for each attempt
+    /// so retired service identities and pooled sockets are not reused.
+    pub(crate) fn agent(&self, timeout: Duration) -> Result<ureq::Agent, RawError> {
         // Resolve enrolled identity before constructing a request with any credential.
         // This rejects unconfigured services and remote HTTP. Loopback is an explicit
         // local fixture/deployment exception in the shared service transport policy.
@@ -223,10 +224,9 @@ impl Client {
             .timeout_global(Some(timeout))
             .build();
         match tls {
-            Some(tls) => Ok(ureq::Agent::with_parts(
+            Some(_) => Ok(ureq::Agent::with_parts(
                 config,
                 TcpConnector::default().chain(ServiceTlsConnector {
-                    config: tls.client_config(),
                     origin: self.base.clone(),
                 }),
                 ureq::unversioned::resolver::DefaultResolver::default(),
@@ -386,7 +386,6 @@ impl Client {
 /// Handshake completes before ureq can write an HTTP header or body.
 #[derive(Debug)]
 struct ServiceTlsConnector {
-    config: Arc<rustls::ClientConfig>,
     origin: String,
 }
 
@@ -414,7 +413,12 @@ impl<In: Transport> Connector<In> for ServiceTlsConnector {
                 .to_owned(),
         )
         .map_err(|_| ureq::Error::Tls("Invalid service name"))?;
-        let mut conn = rustls::ClientConnection::new(self.config.clone(), name)?;
+        // A retry can open a fresh socket after trusted configuration rotates.
+        // Resolve again here; the agent's construction-time preflight is not a pin cache.
+        let tls = apassy::connect::client::service_tls(&self.origin)
+            .map_err(|_| ureq::Error::Tls("Service identity is not provisioned"))?
+            .ok_or(ureq::Error::Tls("Service identity requires HTTPS"))?;
+        let mut conn = rustls::ClientConnection::new(tls.client_config(), name)?;
         let mut sock = TransportAdapter::new(transport.boxed());
         sock.set_timeout(details.timeout);
         while conn.is_handshaking() {
@@ -624,6 +628,53 @@ mod tests {
             }
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn an_existing_agent_rechecks_service_rotation_before_a_new_socket() {
+        use apassy::connect::client::{ConnectServiceIdentity, install_service_identity};
+        let cert = apassy::net::NodeCertificate::generate("synthetic retired service").unwrap();
+        let tls = apassy::net::tls_front::server_config(&cert.der, &cert.key).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        install_service_identity(&ConnectServiceIdentity {
+            origin: origin.clone(),
+            leaf_sha256: cert.pin.text(),
+        })
+        .unwrap();
+        let agent = Client::new(&origin, None, None)
+            .agent(Duration::from_secs(3))
+            .unwrap();
+        install_service_identity(&ConnectServiceIdentity {
+            origin: origin.clone(),
+            leaf_sha256: apassy::net::pin::Pin::of_certificate(b"synthetic replacement leaf")
+                .text(),
+        })
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut stream =
+                rustls::StreamOwned::new(rustls::ServerConnection::new(tls).unwrap(), socket);
+            let mut application = [0; 1024];
+            assert!(
+                stream.read(&mut application).unwrap_or(0) == 0,
+                "agent constructed before rotation must send zero HTTP/auth to retired leaf"
+            );
+        });
+        let request = ureq::http::Request::builder()
+            .method("GET")
+            .uri(format!("{origin}/v1/host/requests"))
+            .header("Authorization", "Bearer synthetic old-agent token")
+            .body(())
+            .unwrap();
+        assert!(agent.run(request).is_err());
+        server.join().unwrap();
     }
 
     #[test]

@@ -154,6 +154,8 @@ pub struct Core {
     /// The relay sync of the selected vault, when it syncs through the relay.
     relay: Mutex<Option<RelaySync>>,
     join: Mutex<Option<join::Joining>>,
+    join_starting: Mutex<()>,
+    join_working: AtomicU64,
     /// Counts each start, cancel, and end of a join. A poll that ran while the join was
     /// replaced or cancelled gives its join up instead of putting it back.
     joins: AtomicU64,
@@ -329,6 +331,11 @@ impl Core {
                 .map(|client| client.origin().to_owned())
                 .map_err(|_| CoreError::invalid("The Apassy Connect address is not valid."))?,
         };
+        // The shared Rust build embeds the same bounded installer list as desktop
+        // and CLI. Real phone/watch constructors need no process-environment bridge.
+        apassy::connect::client::validate_installer_service_identities().map_err(|_| {
+            CoreError::invalid("The first-party service identity list is not valid.")
+        })?;
         if let Some(identity) = &config.connect_service_identity {
             if identity.origin != connect_origin {
                 return Err(CoreError::invalid(
@@ -366,6 +373,8 @@ impl Core {
             closes: AtomicU64::new(0),
             relay: Mutex::new(None),
             join: Mutex::new(None),
+            join_starting: Mutex::new(()),
+            join_working: AtomicU64::new(0),
             joins: AtomicU64::new(0),
             status: Mutex::new(sync::Memory::default()),
             icloud_pending: Mutex::new(None),
@@ -929,6 +938,9 @@ impl Core {
 
     /// Close the vault and end its relay sync calls (see [`Closing`]).
     fn close(&self, closing: Closing) {
+        if closing != Closing::Switch {
+            self.suspend_join();
+        }
         if let Some(relay) = guard(&self.relay).as_ref() {
             relay.forget();
         }

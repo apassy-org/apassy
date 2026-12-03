@@ -475,7 +475,8 @@ pub fn head(
         let seen = core.notify.current();
         let view = core.store.with(|conn| view(conn, since))?;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if view.version != since || remaining.is_zero() || core.stopping() {
+        if view.version != since || view.snapshot_deleted || remaining.is_zero() || core.stopping()
+        {
             return Ok(view);
         }
         core.notify

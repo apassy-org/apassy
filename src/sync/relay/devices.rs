@@ -219,6 +219,7 @@ impl RelaySync {
             if saved.owner.is_none() {
                 return Err(SyncError::StandaloneEnrollmentRequired);
             }
+            session.publish_authority(&saved.authority)?;
         }
         #[derive(Deserialize)]
         struct Created {
@@ -391,25 +392,52 @@ impl RelaySync {
         key: impl Into<KeySource<'a>>,
         device_id: u64,
     ) -> Result<(), SyncError> {
-        let session = self.session_from(key.into())?;
-        if !session.key.is_account() {
-            // Removing a relay row cannot revoke a cryptographic writer. The owner
-            // must publish a signed registry revocation through the enrollment flow.
-            return Err(SyncError::StandaloneAuthorityChanged);
+        let session = match key.into() {
+            KeySource::Vault(vault) => {
+                return self.prepare_device_removal(vault)?.execute(device_id);
+            }
+            KeySource::Memory => self.session_from(KeySource::Memory)?,
+        };
+        super::standalone_pair::DeviceRemoval::new(session).execute(device_id)
+    }
+
+    /// Capture only the device identity needed to finish a removal. A revoked
+    /// standalone writer cannot open a sync transport, so teardown must not require
+    /// one. This plan grants no writer authority and performs no network calls.
+    pub fn prepare_device_removal(
+        &self,
+        vault: &Vault,
+    ) -> Result<super::standalone_pair::DeviceRemoval, SyncError> {
+        self.require_unlocked(vault)?;
+        let state = self.require_state()?;
+        let row = vault.relay_device()?.ok_or(SyncError::NotEnabled)?;
+        if state.team_id.as_deref() != Some(row.team_id.as_str())
+            || state.device_id != Some(row.device_id)
+            || state.relay_url.as_deref() != Some(row.relay_url.as_str())
+            || state.vault_id != vault.sync_identity()?.vault_id
+        {
+            return Err(SyncError::WrongVault);
         }
-        session.ask_again();
-        let path = format!("/v1/devices/{device_id}");
-        ended(
-            &session,
-            session.authed(|bearer| {
-                call::<IgnoredAny>(
-                    &session.url,
-                    &bound(&session, Request::new("DELETE", path.clone(), Some(bearer))),
-                )
-            }),
-        )?;
-        *super::lock(&session.devices) = None;
-        Ok(())
+        if row.uses_account_key() {
+            return Ok(super::standalone_pair::DeviceRemoval::new(
+                self.session(vault)?,
+            ));
+        }
+        let url = self.config.relay_url()?;
+        if url.as_str() != row.relay_url {
+            return Err(SyncError::WrongVault);
+        }
+        let url = super::membership_url(vault, url, &row.team_id)?;
+        let key = crate::sync::DeviceKey::from_pkcs8(row.key_pkcs8)?;
+        if key.public_key() != row.public_key {
+            return Err(SyncError::Damaged);
+        }
+        let session =
+            Arc::new(Session::new(url, &row.team_id, key, Some(row.device_id)).for_membership());
+        Ok(super::standalone_pair::DeviceRemoval::with_cached(
+            session,
+            super::lock(&self.session).clone(),
+        ))
     }
 
     /// The receipts of the current version: which device merged which version, for
@@ -457,4 +485,22 @@ impl RelaySync {
         )?;
         Ok(deleted.last_version)
     }
+}
+
+/// A membership DELETE is valid only for an account device, or after the caller
+/// independently verified that the target standalone writer was already revoked.
+pub(super) fn remove_device_on(session: &Session, device_id: u64) -> Result<(), SyncError> {
+    session.ask_again();
+    let path = format!("/v1/devices/{device_id}");
+    ended(
+        session,
+        session.authed(|bearer| {
+            call::<IgnoredAny>(
+                &session.url,
+                &bound(session, Request::new("DELETE", path.clone(), Some(bearer))),
+            )
+        }),
+    )?;
+    *super::lock(&session.devices) = None;
+    Ok(())
 }

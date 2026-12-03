@@ -16,6 +16,8 @@ use apassy::sync as relay_api;
 pub mod fake_connect;
 #[cfg(feature = "vault")]
 pub mod fake_relay;
+#[cfg(feature = "vault")]
+pub mod standalone_sync;
 
 /// The fake relay keeps the vault stores of the fake Connect (plan s7 unit M3).
 #[cfg(feature = "vault")]
@@ -46,6 +48,9 @@ impl fake_connect::StoreRelay for fake_relay::FakeRelay {
     }
     fn set_store_guard(&self, guard: fake_connect::StoreGuard) {
         fake_relay::FakeRelay::set_store_guard(self, guard);
+    }
+    fn set_store_sync_verifier(&self, verifier: fake_connect::StoreSyncVerifier) {
+        fake_relay::FakeRelay::set_store_sync_verifier(self, verifier);
     }
 }
 

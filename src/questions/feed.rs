@@ -94,7 +94,14 @@ pub const REMOVE_EXCEPTION: &str = "remove_exception";
 
 /// The largest plaintexts (section 6.3).
 pub const MAX_FEED_BYTES: usize = 262_128;
-pub const MAX_ACTION_BYTES: usize = 8418;
+const LEGACY_ACTION_BYTES: usize = 4096;
+const LEGACY_SIGNATURE_TEXT_BYTES: usize = 96;
+/// Canonical unpadded b64u of APQ2 plus one ML-DSA-65 signature.
+const OWNER_SIGNATURE_TEXT_BYTES: usize =
+    ((4 + super::owner_approval_v2::SIGNATURE_BYTES) * 4 + 2) / 3;
+/// Only the signature wrapper grows; action fields retain the original budget.
+pub const MAX_ACTION_BYTES: usize =
+    LEGACY_ACTION_BYTES + OWNER_SIGNATURE_TEXT_BYTES - LEGACY_SIGNATURE_TEXT_BYTES;
 pub const MAX_SETTLE_BYTES: usize = 1024;
 /// The plaintext of a feed behind a Worker older than the contract (section 14.2): 95 KiB,
 /// so the body (the b64u of the ciphertext and the other fields) stays within the old
@@ -917,7 +924,7 @@ pub struct ActionBody {
     /// v2: the digest of the names the owner saw (section 9.3). Absent in v1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub names: Option<String>,
-    /// The DER ECDSA signature over the action string, as b64u.
+    /// Canonical b64u: an enrolled APQ2 owner proof, or a relay signature for tightening.
     pub signature: String,
 }
 
@@ -951,7 +958,7 @@ impl ActionBody {
     /// The plaintext: one JSON object, at most [`MAX_ACTION_BYTES`].
     pub fn to_plaintext(&self) -> Option<Zeroizing<Vec<u8>>> {
         let bytes = Zeroizing::new(serde_json::to_vec(self).ok()?);
-        (bytes.len() <= MAX_ACTION_BYTES).then_some(bytes)
+        (bytes.len() <= MAX_ACTION_BYTES && self.within_field_budget(bytes.len())).then_some(bytes)
     }
 
     /// Parse an action plaintext: exactly the fields, the kind of v1, and either `v` 1
@@ -965,7 +972,19 @@ impl ActionBody {
             None => body.v == VERSION,
             Some(names) => body.v == ACTION_VERSION_NAMES && valid_names(names),
         };
-        (version && body.kind == REMOVE_EXCEPTION).then_some(body)
+        let canonical_bytes = serde_json::to_vec(&body).ok()?;
+        (version
+            && body.kind == REMOVE_EXCEPTION
+            && body.within_field_budget(canonical_bytes.len()))
+        .then_some(body)
+    }
+
+    fn within_field_budget(&self, encoded_len: usize) -> bool {
+        self.signature.len() <= OWNER_SIGNATURE_TEXT_BYTES
+            && encoded_len
+                .saturating_sub(self.signature.len())
+                .saturating_add(LEGACY_SIGNATURE_TEXT_BYTES)
+                <= LEGACY_ACTION_BYTES
     }
 
     /// The signed fields of the body for `team_id`, when each has its form. The

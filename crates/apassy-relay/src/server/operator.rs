@@ -114,7 +114,7 @@ pub fn run(hub: &Hub, command: &Command, now: u64) -> RelayResult<Value> {
             enrollment.verify(confirmed_fingerprint)
                 .map_err(|_| RelayError::invalid("The full root fingerprint or signed writer registry does not match the owner device."))?;
             let team = TeamId::parse(&enrollment.pin.scope.team_id)
-                .map_err(|_| RelayError::invalid("The enrollment team is invalid."))?;
+                .ok_or_else(|| RelayError::invalid("The enrollment team is invalid."))?;
             let core = hub
                 .team(&team)
                 .ok_or_else(|| RelayError::not_found("team"))?;

@@ -408,6 +408,45 @@ impl Authority {
         self.live_writer(device_id)
             .is_some_and(|writer| writer.identity == encode_b64u(legacy) && writer.public_key == pq)
     }
+    /// An isolated owner signature may only retire this exact known immutable
+    /// writer. It conveys no roster, sequence, checkpoint or authorization update.
+    pub(crate) fn verify_retirement_receipt(
+        &self,
+        signed: &SignedRecord,
+        device_id: u64,
+    ) -> Result<()> {
+        if self.writer(device_id).is_none()
+            || signed.record.action != (Action::Revoke { device_id })
+        {
+            return Err(AuthorityError::WriterConflict);
+        }
+        if signed.record.scope != self.pin.scope || signed.record.epoch != self.pin.epoch {
+            return Err(AuthorityError::ScopeMismatch);
+        }
+        signed.verify(&public_key(&self.root_public_key)?)?;
+        let enrollment = self
+            .records
+            .iter()
+            .find(|signed| match &signed.record.action {
+                Action::Bootstrap { writer, .. } | Action::Add { writer } => {
+                    writer.device_id == device_id
+                }
+                _ => false,
+            });
+        if !enrollment.is_some_and(|entry| signed.record.sequence > entry.record.sequence) {
+            return Err(AuthorityError::RollbackOrFork);
+        }
+        if signed.record.sequence <= self.sequence {
+            let known = self
+                .records
+                .get((signed.record.sequence - 1) as usize)
+                .ok_or(AuthorityError::RollbackOrFork)?;
+            if known.hash()? != signed.hash()? {
+                return Err(AuthorityError::RollbackOrFork);
+            }
+        }
+        Ok(())
+    }
     pub fn next_record(&self, action: Action) -> Result<Record> {
         let record = Record {
             version: VERSION,
@@ -506,6 +545,7 @@ impl Authority {
             candidate.sequence = record.sequence;
             candidate.head_hash = hash;
             candidate.records.push(signed.clone());
+            candidate.check_revocation_capacity(MAX_RECORDS, MAX_LOG_BYTES)?;
         }
         // Retrying the current exact record is idempotent; an older advertised
         // head was refused before processing and cannot reduce local knowledge.
@@ -516,6 +556,40 @@ impl Authority {
             return Err(AuthorityError::Limit);
         }
         *self = candidate;
+        Ok(())
+    }
+    /// Every accepted prefix retains room to revoke all its live writers. Use the
+    /// widest permitted sequence so decimal growth cannot consume the byte reserve.
+    fn check_revocation_capacity(&self, record_limit: usize, byte_limit: usize) -> Result<()> {
+        let mut count = self.records.len();
+        let mut bytes = serde_json::to_vec(&self.records)
+            .map_err(|_| AuthorityError::Invalid)?
+            .len();
+        let signature = encode_b64u(&[0; SIGNATURE_BYTES]);
+        for enrolled in self.writers.iter().filter(|writer| !writer.revoked) {
+            let revocation = SignedRecord {
+                record: Record {
+                    version: VERSION,
+                    scope: self.pin.scope.clone(),
+                    epoch: self.pin.epoch,
+                    sequence: i64::MAX as u64,
+                    previous: ZERO_HASH.to_owned(),
+                    action: Action::Revoke {
+                        device_id: enrolled.writer.device_id,
+                    },
+                },
+                signature: signature.clone(),
+            };
+            count = count.checked_add(1).ok_or(AuthorityError::Limit)?;
+            // The existing serialized array includes its brackets; each appended
+            // signed revocation needs its own bytes and one separating comma.
+            bytes = bytes
+                .checked_add(revocation.encode()?.len() + 1)
+                .ok_or(AuthorityError::Limit)?;
+        }
+        if count > record_limit || bytes > byte_limit {
+            return Err(AuthorityError::Limit);
+        }
         Ok(())
     }
     fn add(&mut self, writer: &Writer) -> Result<()> {
@@ -554,6 +628,59 @@ impl Authority {
         }
         policy
     }
+    /// Verify a private retirement request only for a terminally revoked writer
+    /// and a prefix that included its enrollment but no post-retirement history.
+    pub fn verify_retirement_request(
+        &self,
+        device_id: u64,
+        authority_head: &str,
+        nonce: &str,
+        proof: &str,
+    ) -> bool {
+        let Some(writer) = self.writer(device_id) else {
+            return false;
+        };
+        let enrolled = self
+            .records
+            .iter()
+            .find_map(|record| match &record.record.action {
+                Action::Bootstrap { writer, .. } | Action::Add { writer }
+                    if writer.device_id == device_id =>
+                {
+                    Some(record.record.sequence)
+                }
+                _ => None,
+            });
+        let revoked = self
+            .records
+            .iter()
+            .find_map(|record| match record.record.action {
+                Action::Revoke { device_id: target } if target == device_id => {
+                    Some(record.record.sequence)
+                }
+                _ => None,
+            });
+        let known = self.records.iter().find_map(|record| {
+            record
+                .hash()
+                .is_ok_and(|hash| hash == authority_head)
+                .then_some(record.record.sequence)
+        });
+        let (Some(enrolled), Some(revoked), Some(known)) = (enrolled, revoked, known) else {
+            return false;
+        };
+        if known < enrolled || known > revoked {
+            return false;
+        }
+        let Ok(message) = retirement_message(&self.pin, writer, authority_head, nonce) else {
+            return false;
+        };
+        let Ok(public) = public_key(&writer.public_key) else {
+            return false;
+        };
+        verify(&public, &message, proof).is_ok()
+    }
+
     pub fn verify_login(
         &self,
         device_id: u64,
@@ -600,6 +727,43 @@ impl Authority {
 
 /// Length-prefixed fields make an unambiguous exact origin/team/device/nonce/current
 /// authority binding. The authority hash already commits to its epoch and root log.
+/// Typed, role-specific possession proof for a private terminal retirement receipt.
+/// No part of this message authorizes login, roster access, or a vault operation.
+pub fn retirement_message(
+    pin: &RootPin,
+    writer: &Writer,
+    authority_head: &str,
+    nonce: &str,
+) -> Result<Vec<u8>> {
+    pin.validate()?;
+    writer.validate()?;
+    if !is_hash_hex(authority_head)
+        || nonce.len() != 43
+        || decode_b64u(nonce).is_none_or(|bytes| bytes.len() != 32 || encode_b64u(&bytes) != nonce)
+    {
+        return Err(AuthorityError::Invalid);
+    }
+    let mut bytes = b"apassy.standalone-sync.retirement.v2.mldsa65\0".to_vec();
+    for field in [
+        pin.scope.origin.as_bytes(),
+        pin.scope.team_id.as_bytes(),
+        pin.root_sha256.as_bytes(),
+        writer.identity.as_bytes(),
+        writer.public_key.as_bytes(),
+        authority_head.as_bytes(),
+        nonce.as_bytes(),
+    ] {
+        bytes.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(field);
+    }
+    bytes.extend_from_slice(&pin.epoch.to_be_bytes());
+    bytes.extend_from_slice(&writer.device_id.to_be_bytes());
+    if bytes.len() > 8192 {
+        return Err(AuthorityError::Limit);
+    }
+    Ok(bytes)
+}
+
 pub fn login_message(
     scope: &Scope,
     device_id: u64,
@@ -679,6 +843,23 @@ impl SigningKey {
         }
         Ok(proof)
     }
+    /// A remote Mac run grant, after the Questions caller checked its fresh local
+    /// owner proof. The typed transcript binds the separate Mac-run role and target.
+    pub(crate) fn sign_mac_run(
+        &self,
+        message: &crate::questions::mac_run_proof::MacRunTranscript,
+    ) -> Result<Vec<u8>> {
+        self.sign_bytes(message.as_bytes())
+    }
+
+    /// Credential-only typed co-signature; no arbitrary bytes or other approval role.
+    pub(crate) fn sign_mac_credential(
+        &self,
+        message: &crate::questions::mac_credential_proof::MacCredentialTranscript,
+    ) -> Result<Vec<u8>> {
+        self.sign_bytes(message.as_bytes())
+    }
+
     pub fn sign_record(&self, record: Record) -> Result<SignedRecord> {
         let signature = encode_b64u(&self.sign_bytes(&record.signing_bytes()?)?);
         let signed = SignedRecord { record, signature };
@@ -710,6 +891,33 @@ impl SigningKey {
             return Err(AuthorityError::Limit);
         }
         Ok(encode_b64u(&self.sign_bytes(message)?))
+    }
+
+    /// Sign a bounded standalone creation transcript with its distinct role domain.
+    pub(crate) fn sign_bootstrap_request(&self, message: &[u8]) -> Result<String> {
+        const DOMAIN: &[u8] = b"apassy.standalone-connect.v2\0";
+        if !message.starts_with(DOMAIN) || message.len() <= DOMAIN.len() {
+            return Err(AuthorityError::Invalid);
+        }
+        if message.len() > 8192 {
+            return Err(AuthorityError::Limit);
+        }
+        Ok(encode_b64u(&self.sign_bytes(message)?))
+    }
+
+    /// Sign a typed private retirement request with this enrolled co-key only.
+    pub fn sign_retirement(
+        &self,
+        pin: &RootPin,
+        writer: &Writer,
+        authority_head: &str,
+        nonce: &str,
+    ) -> Result<String> {
+        if self.public_key() != writer.public_key {
+            return Err(AuthorityError::WriterConflict);
+        }
+        let message = retirement_message(pin, writer, authority_head, nonce)?;
+        Ok(encode_b64u(&self.sign_bytes(&message)?))
     }
 
     pub fn sign_head(&self, fields: HeadFields) -> Result<SignedHead> {
@@ -775,6 +983,149 @@ mod tests {
             device_id: 7,
             time: 1_790_000_000,
         }
+    }
+
+    #[test]
+    fn retirement_proof_is_private_scoped_and_limited_to_own_enrolled_prefix() {
+        let mut f = fixture(None);
+        let writer = f.authority.writer(7).unwrap().clone();
+        let enrolled_head = f.authority.head_hash().to_owned();
+        let nonce = encode_b64u(&[9; 32]);
+        let proof = f
+            .key
+            .sign_retirement(f.authority.pin(), &writer, &enrolled_head, &nonce)
+            .unwrap();
+        assert!(
+            !f.authority
+                .verify_retirement_request(7, &enrolled_head, &nonce, &proof),
+            "live writer has no retirement capability"
+        );
+        assert!(
+            key(9)
+                .sign_retirement(f.authority.pin(), &writer, &enrolled_head, &nonce)
+                .is_err()
+        );
+        let revoke = f
+            .owner
+            .sign_record(
+                f.authority
+                    .next_record(Action::Revoke { device_id: 7 })
+                    .unwrap(),
+            )
+            .unwrap();
+        f.authority.apply(&[revoke]).unwrap();
+        assert!(
+            f.authority
+                .verify_retirement_request(7, &enrolled_head, &nonce, &proof)
+        );
+        assert!(
+            !f.authority
+                .verify_retirement_request(8, &enrolled_head, &nonce, &proof)
+        );
+        assert!(!f.authority.verify_retirement_request(
+            7,
+            &enrolled_head,
+            &encode_b64u(&[8; 32]),
+            &proof
+        ));
+        assert!(
+            !f.authority
+                .verify_retirement_request(7, ZERO_HASH, &nonce, &proof)
+        );
+        let mut pin = f.authority.pin().clone();
+        pin.scope.origin = "https://substituted.example".into();
+        let swapped = f
+            .key
+            .sign_retirement(&pin, &writer, &enrolled_head, &nonce)
+            .unwrap();
+        assert!(
+            !f.authority
+                .verify_retirement_request(7, &enrolled_head, &nonce, &swapped)
+        );
+        pin = f.authority.pin().clone();
+        pin.epoch += 1;
+        let swapped = f
+            .key
+            .sign_retirement(&pin, &writer, &enrolled_head, &nonce)
+            .unwrap();
+        assert!(
+            !f.authority
+                .verify_retirement_request(7, &enrolled_head, &nonce, &swapped)
+        );
+        assert!(
+            retirement_message(
+                f.authority.pin(),
+                &writer,
+                &enrolled_head,
+                &format!("{nonce}=")
+            )
+            .is_err()
+        );
+        let later = f
+            .owner
+            .sign_record(
+                f.authority
+                    .next_record(Action::Checkpoint {
+                        checkpoint: Checkpoint {
+                            vault_id: VAULT.into(),
+                            version: 1,
+                            head_sha256: sha256_hex(b"synthetic checkpoint"),
+                        },
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+        f.authority.apply(&[later]).unwrap();
+        let post = f
+            .key
+            .sign_retirement(f.authority.pin(), &writer, f.authority.head_hash(), &nonce)
+            .unwrap();
+        assert!(
+            !f.authority
+                .verify_retirement_request(7, f.authority.head_hash(), &nonce, &post),
+            "revoked keys cannot query later registry states"
+        );
+        assert!(
+            f.authority
+                .verify_retirement_request(7, &enrolled_head, &nonce, &proof)
+        );
+    }
+
+    #[test]
+    fn role_signers_refuse_cross_role_empty_and_oversized_messages() {
+        let signer = key(6);
+        let pairing = b"apassy.standalone-sync.pairing.v2\0synthetic transcript";
+        let bootstrap = b"apassy.standalone-connect.v2\0synthetic transcript";
+        assert!(signer.sign_standalone_pairing(pairing).is_ok());
+        assert!(signer.sign_bootstrap_request(bootstrap).is_ok());
+        assert_eq!(
+            signer.sign_standalone_pairing(bootstrap),
+            Err(AuthorityError::Invalid)
+        );
+        assert_eq!(
+            signer.sign_bootstrap_request(pairing),
+            Err(AuthorityError::Invalid)
+        );
+        assert_eq!(
+            signer.sign_standalone_pairing(b"apassy.standalone-sync.pairing.v2\0"),
+            Err(AuthorityError::Invalid)
+        );
+        assert_eq!(
+            signer.sign_bootstrap_request(b"apassy.standalone-connect.v2\0"),
+            Err(AuthorityError::Invalid)
+        );
+        let mut oversized = pairing.to_vec();
+        oversized.resize(8193, b'x');
+        assert_eq!(
+            signer.sign_standalone_pairing(&oversized),
+            Err(AuthorityError::Limit)
+        );
+        let mut oversized = bootstrap.to_vec();
+        oversized.resize(8193, b'x');
+        assert_eq!(
+            signer.sign_bootstrap_request(&oversized),
+            Err(AuthorityError::Limit)
+        );
     }
 
     #[test]
@@ -1031,6 +1382,115 @@ mod tests {
     }
 
     #[test]
+    fn standalone_authority_reserves_exact_capacity_to_revoke_every_live_writer() {
+        let mut f = fixture(None);
+        let second_identity = DeviceKey::generate().unwrap();
+        let second_key = key(3);
+        let add = f
+            .owner
+            .sign_record(
+                f.authority
+                    .next_record(Action::Add {
+                        writer: Writer {
+                            device_id: 8,
+                            identity: second_identity.public_key_b64u(),
+                            public_key: second_key.public_key(),
+                        },
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+        f.authority.apply(&[add]).unwrap();
+        let checkpoint = Checkpoint {
+            vault_id: VAULT.into(),
+            version: 1,
+            head_sha256: ZERO_HASH.into(),
+        };
+        while f.authority.records().len() < MAX_RECORDS - 2 {
+            let signed = f
+                .owner
+                .sign_record(
+                    f.authority
+                        .next_record(Action::Checkpoint {
+                            checkpoint: checkpoint.clone(),
+                        })
+                        .unwrap(),
+                )
+                .unwrap();
+            f.authority.apply(&[signed]).unwrap();
+        }
+        // Compute the exact reserved JSON-array byte boundary independently by
+        // appending the two widest permitted signed revocations to a fixture copy.
+        let mut reserved_log = f.authority.records().to_vec();
+        for device_id in [7, 8] {
+            let mut record = f
+                .authority
+                .next_record(Action::Revoke { device_id })
+                .unwrap();
+            record.sequence = i64::MAX as u64;
+            reserved_log.push(SignedRecord {
+                record,
+                signature: encode_b64u(&[0; SIGNATURE_BYTES]),
+            });
+        }
+        let exact_bytes = serde_json::to_vec(&reserved_log).unwrap().len();
+        assert!(exact_bytes < MAX_LOG_BYTES);
+        assert_eq!(
+            f.authority
+                .check_revocation_capacity(MAX_RECORDS, exact_bytes),
+            Ok(())
+        );
+        assert_eq!(
+            f.authority
+                .check_revocation_capacity(MAX_RECORDS, exact_bytes - 1),
+            Err(AuthorityError::Limit)
+        );
+        assert_eq!(
+            f.authority
+                .check_revocation_capacity(MAX_RECORDS - 1, MAX_LOG_BYTES),
+            Err(AuthorityError::Limit)
+        );
+
+        let before = f.authority.clone();
+        let overflow = f
+            .owner
+            .sign_record(
+                f.authority
+                    .next_record(Action::Checkpoint { checkpoint })
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(f.authority.apply(&[overflow]), Err(AuthorityError::Limit));
+        assert_eq!(f.authority, before);
+        let retry = f.authority.records().last().unwrap().clone();
+        f.authority.apply(&[retry]).unwrap();
+        assert_eq!(f.authority, before);
+        for device_id in [7, 8] {
+            let revoke = f
+                .owner
+                .sign_record(
+                    f.authority
+                        .next_record(Action::Revoke { device_id })
+                        .unwrap(),
+                )
+                .unwrap();
+            f.authority.apply(&[revoke.clone()]).unwrap();
+            assert!(f.authority.live_writer(device_id).is_none());
+            let revoked = f.authority.clone();
+            f.authority.apply(&[revoke]).unwrap();
+            assert_eq!(f.authority, revoked);
+        }
+        assert_eq!(f.authority.records().len(), MAX_RECORDS);
+        let reopened = Authority::bootstrap(
+            f.authority.pin().clone(),
+            &f.owner.public_key(),
+            f.authority.records(),
+        )
+        .unwrap();
+        assert_eq!(reopened, f.authority);
+    }
+
+    #[test]
     fn standalone_authority_canonical_decoding_and_resource_bounds_are_strict() {
         let f = fixture(None);
         let signed = &f.authority.records()[0];
@@ -1040,7 +1500,7 @@ mod tests {
         spaced.extend_from_slice(&bytes);
         assert_eq!(SignedRecord::decode(&spaced), Err(AuthorityError::Invalid));
         let mut extra = serde_json::to_value(signed).unwrap();
-        extra["verifying_key"] = serde_json::json!(key(9).public_key());
+        extra["verifying_key"] = serde_json::json!("unexpected field");
         assert_eq!(
             SignedRecord::decode(&serde_json::to_vec(&extra).unwrap()),
             Err(AuthorityError::Invalid)

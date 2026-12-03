@@ -6,7 +6,7 @@ import Testing
 
 @testable import AppModels
 
-private final class AccessSigner: AnswerSigner {
+private final class AccessSigner: AnswerSigner, AccessOwnerApprovalKeys, AccessOwnerApprovalAttempt {
   struct State {
     var count = 0
     var ordinary = 0
@@ -15,11 +15,30 @@ private final class AccessSigner: AnswerSigner {
     var supported = true
     var failure: CompanionKeyError?
     var context: ApprovalAuthentication?
+    var cancelled = false
+    var legacyAccess = 0
   }
   let state = Mutex(State())
   var canSignAccess: Bool { state.withLock { $0.supported } }
   var count: Int { state.withLock { $0.count } }
-  var invalidated: Bool { state.withLock { $0.context?.isCancelled == true } }
+  var invalidated: Bool { state.withLock { $0.cancelled } }
+  let pqKey = Data(repeating: 6, count: 1952)
+  func publicKey(keyID: String) throws -> Data {
+    guard state.withLock({ $0.supported }) else { throw CompanionKeyError.invalidKey }
+    return pqKey
+  }
+  func attempt(keyID: String) throws -> any AccessOwnerApprovalAttempt {
+    state.withLock { $0.cancelled = false }
+    return self
+  }
+  func cancel() { state.withLock { $0.cancelled = true } }
+  func sign(request: RelayAccessRequest, prepared: PreparedAccessAnswer, reason: String) async throws -> Data {
+    try prepared.validateApproval(for: request, choice: .allow_once)
+    state.withLock { $0.count += 1 }
+    while state.withLock({ $0.held }) { try await Task.sleep(for: .milliseconds(1)) }
+    if let error = state.withLock({ $0.failure }) { throw error }
+    return Data("APQ2".utf8) + Data(repeating: 2, count: 3309)
+  }
   func publicKey() throws -> Data { Data([4] + [UInt8](repeating: 1, count: 64)) }
   func renew() throws -> Data {
     state.withLock { $0.renewals += 1 }
@@ -33,7 +52,7 @@ private final class AccessSigner: AnswerSigner {
     async throws -> Data
   {
     state.withLock {
-      $0.count += 1
+      $0.legacyAccess += 1
       $0.context = authentication
     }
     // Deliberately return even after cancellation: the model must discard stale completion.
@@ -107,14 +126,38 @@ struct AccessRequestsModelTests {
       needs_face_id: true, retry_before: prepared.retry_before)
     #expect(throws: VaultError.self) { try stripped.validateApproval(for: row, choice: .allow_once) }
   }
+  private func enrolled(_ row: RelayAccessRequest, signer: AccessSigner) -> RelayAccessRequest {
+    let enrollment = AccessOwnerApproval(account: "questions-vault:\(row.card.vault_id)",
+      team: row.card.team_id, vault: row.card.vault_id, device: "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+      relay_device_id: 3, epoch: 1, key_id: "00000000-0000-4000-8000-000000000001",
+      public_key: Base64URL.encode(signer.pqKey), role: "phone")
+    return RelayAccessRequest(vault_id: row.vault_id, card: row.card, digest: row.digest,
+      state: row.state, receipt: row.receipt, answer_key: row.answer_key, owner_approval: enrollment)
+  }
+
+  @Test func missingEnrollmentRefusesAllowWithoutInvokingEitherSigner() async {
+    let service = PreviewVaultService()
+    let signer = AccessSigner()
+    let row = PreviewVaultService.sampleAccessRequest()
+    await service.setAccessRequests([row])
+    let model = AccessRequestsModel(service: service, signers: SharedAnswerSigners(signer: signer), ownerKeys: signer)
+    await model.refresh()
+    #expect(!model.canAllow(row))
+    await model.answer(row, choice: .allow_once)
+    #expect(signer.count == 0 && signer.state.withLock { $0.legacyAccess + $0.ordinary } == 0)
+    #expect(await service.accessPosts().isEmpty)
+    await model.answer(row, choice: .deny)
+    #expect(await service.accessPosts().first?.choice == .deny)
+  }
+
   private func fixture() async -> (
     PreviewVaultService, AccessSigner, AccessRequestsModel, RelayAccessRequest
   ) {
     let service = PreviewVaultService()
     let signer = AccessSigner()
-    let row = PreviewVaultService.sampleAccessRequest()
+    let row = enrolled(PreviewVaultService.sampleAccessRequest(), signer: signer)
     await service.setAccessRequests([row])
-    let model = AccessRequestsModel(service: service, signers: SharedAnswerSigners(signer: signer))
+    let model = AccessRequestsModel(service: service, signers: SharedAnswerSigners(signer: signer), ownerKeys: signer)
     await model.refresh()
     return (service, signer, model, row)
   }
@@ -141,7 +184,7 @@ struct AccessRequestsModelTests {
     _ = try await signer.sign(Data("unlock".utf8), reason: "unlock")
     await model.answer(row, choice: .allow_once)
     #expect(signer.count == 1 && signer.invalidated)
-    let next = PreviewVaultService.sampleAccessRequest(requestID: "82")
+    let next = enrolled(PreviewVaultService.sampleAccessRequest(requestID: "82"), signer: signer)
     await service.setAccessRequests([next])
     await model.refresh()
     await model.answer(next, choice: .allow_once)
@@ -186,7 +229,7 @@ struct AccessRequestsModelTests {
   }
   @Test func expiryInvalidatesPendingFaceIDBeforeTheSignerReturns() async {
     let (service, signer, model, _) = await fixture()
-    let row = PreviewVaultService.sampleAccessRequest(expiresIn: 2)
+    let row = enrolled(PreviewVaultService.sampleAccessRequest(expiresIn: 2), signer: signer)
     await service.setAccessRequests([row])
     await model.refresh()
     signer.state.withLock { $0.held = true }

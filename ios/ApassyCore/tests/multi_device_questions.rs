@@ -21,6 +21,15 @@
 #[path = "../../../tests/common/fake_relay.rs"]
 mod fake_relay;
 
+#[path = "common/questions_fixture.rs"]
+mod questions_fixture;
+#[path = "common/questions_relay.rs"]
+mod questions_relay;
+#[path = "common/standalone_fixture.rs"]
+mod standalone_fixture;
+use apassy::relay::pairing::PairingChannel;
+use questions_fixture::{approval_fixture, approval_signature, approval_start};
+
 /// The fake relay reads the app's sync module under this name.
 use apassy::sync as relay_api;
 
@@ -38,8 +47,8 @@ use apassy::broker::approvals::{
 use apassy::broker::project::Project;
 use apassy::contracts::CredentialKind;
 use apassy::questions::{QuestionsConfig, QuestionsWorker};
-use apassy::relay::membership::{enable_questions, register_linked_device};
-use apassy::sync::{DeviceKey, PendingJoin, RelayConfig, RelaySync, decode_b64u, encode_b64u};
+use apassy::relay::membership::enable_questions;
+use apassy::sync::{DeviceKey, PendingJoin, RelayConfig, RelaySync, encode_b64u};
 use apassy::vault::{Field, ItemDraft, SecretValue, Vault};
 use apassy_core::Core;
 use fake_relay::FakeRelay;
@@ -48,7 +57,6 @@ use tempfile::TempDir;
 
 const PASS: &str = "synthetic-multi-host-pass";
 /// The answer key of the contract test vectors (relay-questions-v1 section 20).
-const ANSWER_PRIVATE: &str = "bb684f0551ffd30d7040500bc8fa0d83efd5dbde18ea1e253f098b6ddfca5f1b";
 const ANSWER_PUBLIC: &str =
     "BAotqUNjRqTfgIY4YuJGS5yZV2N5Jat0I5dFMlv29IqSFmgkZk2dzWe-n2AcgOt933rMrBOrK054Bc7RwNTeyts";
 const WAIT: Duration = Duration::from_secs(20);
@@ -59,17 +67,6 @@ fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
-}
-
-fn unhex(text: &str) -> Vec<u8> {
-    (0..text.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
-        .collect()
-}
-
-fn contract_answer_key() -> DeviceKey {
-    DeviceKey::from_raw(&unhex(ANSWER_PRIVATE), &decode_b64u(ANSWER_PUBLIC).unwrap()).unwrap()
 }
 
 fn secret_item(title: &str, token: &str) -> ItemDraft {
@@ -145,6 +142,7 @@ fn run(ids: [u64; 2]) -> PendingRun {
 /// questions waiter.
 struct Mac {
     name: &'static str,
+    vault_name: String,
     sync: RelaySync,
     vault: SharedVault,
     queue: Arc<ApprovalQueue>,
@@ -181,13 +179,20 @@ impl Mac {
             .id;
         let api = vault.add(secret_item("API token", "SYNTH-api")).unwrap().id;
         let agent = vault.register_agent("claude-code").unwrap().0.id;
-        let report = sync
-            .create_team(&mut vault, vault_name, &relay.team_code(), name)
-            .unwrap();
+        let report = standalone_fixture::create_team(
+            &sync,
+            &mut vault,
+            PASS,
+            vault_name,
+            &relay.team_code(),
+            name,
+        )
+        .unwrap();
         enable_questions(&mut vault, name).unwrap();
         sync.sync(&mut vault).unwrap();
         Self {
             name,
+            vault_name: vault_name.to_owned(),
             sync,
             vault: Arc::new(Mutex::new(Some(vault))),
             queue: Arc::new(ApprovalQueue::new()),
@@ -206,9 +211,20 @@ impl Mac {
         // `data` holds the download of the join.
         let joined = first.with(|vault| {
             let code = first.sync.create_link(&*vault).unwrap();
-            let pending = PendingJoin::request(&code.link, "", name).unwrap();
+            let channel = PairingChannel::generate(&code.link).unwrap();
+            let qr = channel.link(&code.link);
+            let writer =
+                Arc::new(apassy::sync::standalone_authority::SigningKey::generate().unwrap());
+            let pending = PendingJoin::request_standalone_with_key(
+                &qr,
+                "",
+                name,
+                DeviceKey::generate().unwrap(),
+                writer,
+            )
+            .unwrap();
             let links = first.sync.pending_links(&*vault, Some(&code)).unwrap();
-            first.sync.confirm_link(&*vault, &links[0]).unwrap();
+            standalone_fixture::confirm(&first.sync, vault, PASS, &links[0], &channel);
             pending.poll().unwrap().expect("confirmed")
         });
         let download = joined.download(&data.join("sync")).unwrap();
@@ -220,6 +236,7 @@ impl Mac {
         let agent = vault.register_agent("claude-code").unwrap().0.id;
         Self {
             name,
+            vault_name: first.vault_name.clone(),
             sync,
             vault: Arc::new(Mutex::new(Some(vault))),
             queue: Arc::new(ApprovalQueue::new()),
@@ -265,42 +282,74 @@ impl Mac {
         })
     }
 
-    /// "Add a device…" on this Mac for an iPhone: a new link, and after the owner check
-    /// the confirmation, which writes the row of the iPhone from the keys of its link
-    /// (`relay_register_linked` in the app). The vault then syncs, so the row reaches
-    /// the relay copy that the iPhone downloads.
-    fn add_iphone(&self, phone: &Core, answer_public: &str) {
-        let code = self.with(|vault| self.sync.create_link(&*vault).unwrap());
-        let started = call(
+    /// The phone imports the ordinary iCloud snapshot, then independently enrolls
+    /// approvals through Questions pairing. Its approval identity is not a sync writer.
+    fn add_iphone(&self, phone: &Phone, answer_public: &str) {
+        let transfer = phone
+            .data
+            .join("icloud-transfer")
+            .join(apassy::relay::membership::new_device_uuid().unwrap());
+        fs::create_dir_all(&transfer).unwrap();
+        let input = transfer.join("input.apassy");
+        self.with(|vault| vault.write_sync_copy(&input, self.name).unwrap());
+        call(
             phone,
-            json!({"op": "join_start", "link": code.link.as_str(), "answer_key": answer_public}),
+            json!({"op":"icloud_import", "name":self.vault_name,
+            "passphrase":PASS, "input_path":input}),
         );
-        assert_eq!(started["state"], "waiting", "{started}");
+        let client = self.with(|vault| {
+            let membership = apassy::relay::membership::questions_membership(vault)
+                .unwrap()
+                .unwrap();
+            apassy::questions::QuestionsClient::from_membership(&membership).unwrap()
+        });
+        let code = client.create_link().unwrap();
+        let channel = PairingChannel::generate(&code.link).unwrap();
+        let qr = channel.link(&code.link);
+        let started = approval_start(
+            phone,
+            &phone.approval_key,
+            json!({"op":"join_attach", "link":qr.as_str(), "answer_key":answer_public}),
+        );
+        assert_eq!(started["state"], "waiting");
         self.with(|vault| {
-            let links = self.sync.pending_links(&*vault, Some(&code)).unwrap();
-            assert_eq!(links.len(), 1, "one waiting link");
-            let device = self.sync.confirm_link(&*vault, &links[0]).unwrap();
-            register_linked_device(
-                vault,
-                &self.team,
-                device.id,
-                &links[0].device_name,
-                &links[0].public_key,
-            )
-            .unwrap()
-            .expect("an iPhone row");
+            let links = client.pending_links(Some(&code)).unwrap();
+            assert_eq!(links.len(), 1);
+            let expected = channel
+                .mac_safety_with_enrollment(
+                    &self.team,
+                    &links[0].public_key,
+                    &links[0].device_name,
+                    links[0].approval_enrollment.as_ref(),
+                )
+                .unwrap();
+            assert_eq!(
+                started["words"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|w| w.as_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                expected
+            );
+            let device = client.confirm_link(&links[0]).unwrap();
+            approval_fixture::register(vault, PASS, &channel, &links[0], device.id);
+            let sealed = channel
+                .seal_with_enrollment(
+                    vault,
+                    &self.team,
+                    &links[0].public_key,
+                    links[0].approval_enrollment.as_ref(),
+                )
+                .unwrap();
+            channel.send(&client, now() + 600, &sealed).unwrap();
             self.sync.sync(vault).unwrap();
         });
-        let start = Instant::now();
-        loop {
-            let polled = call(phone, json!({"op": "join_poll"}));
-            if polled["state"] == "ready" {
-                break;
-            }
-            assert!(start.elapsed() < WAIT, "the join never got ready: {polled}");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        call(phone, json!({"op": "join_finish", "passphrase": PASS}));
+        assert_eq!(
+            call(phone, json!({"op":"join_attach_poll"}))["state"],
+            "attached"
+        );
     }
 }
 
@@ -310,11 +359,26 @@ fn settled(handle: JoinHandle<Result<Settled, QuestionRefusal>>) -> Settled {
 
 // ---- The iPhones. ----
 
-fn phone(root: &Path, dir: &str, name: &str) -> Core {
+struct Phone {
+    core: Core,
+    data: PathBuf,
+    approval_key: approval_fixture::ApprovalKey,
+}
+impl std::ops::Deref for Phone {
+    type Target = Core;
+    fn deref(&self) -> &Core {
+        &self.core
+    }
+}
+fn phone(root: &Path, dir: &str, name: &str) -> Phone {
     let data = root.join(dir);
     fs::create_dir_all(&data).unwrap();
     let config = json!({"data_dir": data, "device_name": name, "role": "app"});
-    Core::new(&config.to_string()).expect("core")
+    Phone {
+        core: Core::new(&config.to_string()).expect("core"),
+        data,
+        approval_key: approval_fixture::ApprovalKey::new(),
+    }
 }
 
 fn call(core: &Core, request: Value) -> Value {
@@ -367,16 +431,22 @@ fn settled_question(phone: &Core, qid: &str) -> Value {
     }
 }
 
-/// "Allow Once": the core builds the answer string, Face ID signs it with `key` (the
-/// test signs as the Secure Enclave would), and the core sends it. `extra` goes into
-/// both calls (the vault of the question for A2).
-fn allow_once(phone: &Core, qid: &str, key: &DeviceKey, extra: &Value) -> Value {
+/// "Allow Once": the core prepares the scoped transcript and the synthetic enrolled
+/// ML-DSA key signs it. This verifies the wire flow, not physical Face ID or Secure
+/// Enclave behavior. `extra` selects the vault for A2 in both calls.
+fn allow_once(phone: &Phone, qid: &str, extra: &Value) -> Value {
     let mut request = json!({"op": "question_answer_string", "qid": qid, "kind": "approve_once"});
     merge(&mut request, extra);
     let prepared = call(phone, request);
     assert_eq!(prepared["needs_face_id"], true);
     let text = prepared["answer_string"].as_str().unwrap();
-    let signature = encode_b64u(&key.sign(text.as_bytes()).unwrap());
+    let signature = approval_signature(
+        &phone.approval_key,
+        &prepared,
+        apassy::questions::owner_approval_v2::Purpose::Question,
+        text.as_bytes(),
+        prepared["time"].as_u64().unwrap() + 61,
+    );
     let mut request = json!({"op": "question_answer", "qid": qid, "kind": "approve_once",
                              "time": prepared["time"], "signature": signature});
     merge(&mut request, extra);
@@ -405,7 +475,7 @@ fn asker_of(question: &Value) -> &str {
 // ---- A1: one iPhone, two Macs of one vault. ----
 
 /// Mac A and Mac B hold one vault (relay sync) and are both in its questions team. One
-/// iPhone joins the vault through "Add a device…" on Mac A. A question of each Mac
+/// iPhone imports the vault through iCloud and pairs approvals on Mac A. A question of each Mac
 /// reaches the iPhone; the iPhone allows the one of Mac A with Face ID and denies the
 /// one of Mac B; each Mac takes the answer meant for it, and the iPhone reads both
 /// settles.
@@ -449,12 +519,7 @@ fn a1_one_iphone_answers_the_questions_of_two_macs_of_one_vault() {
         .find(|question| asker_of(question) == "Synthetic Mac mini")
         .expect("the question of Mac B");
 
-    allow_once(
-        &iphone,
-        from_a["qid"].as_str().unwrap(),
-        &contract_answer_key(),
-        &json!({}),
-    );
+    allow_once(&iphone, from_a["qid"].as_str().unwrap(), &json!({}));
     deny(&iphone, from_b["qid"].as_str().unwrap(), &json!({}));
     let ended_a = settled(waiting_a);
     assert_eq!(ended_a.outcome, ApprovalOutcome::Approved);
@@ -507,7 +572,7 @@ fn b1_two_iphones_get_each_question_and_the_first_answer_settles_it_on_both() {
     let qid = on_one[0]["qid"].as_str().unwrap().to_owned();
     assert_eq!(on_two[0]["qid"], qid.as_str(), "the same question");
 
-    allow_once(&one, &qid, &contract_answer_key(), &json!({}));
+    allow_once(&one, &qid, &json!({}));
     let ended = settled(waiting);
     assert_eq!(ended.outcome, ApprovalOutcome::Approved);
     assert_eq!(ended.method, Some(CheckMethod::Remote));
@@ -535,7 +600,7 @@ fn b1_two_iphones_get_each_question_and_the_first_answer_settles_it_on_both() {
         }
         assert!(start.elapsed() < WAIT, "no second question");
     };
-    allow_once(&two, next["qid"].as_str().unwrap(), &key_two, &json!({}));
+    allow_once(&two, next["qid"].as_str().unwrap(), &json!({}));
     assert_eq!(settled(waiting).outcome, ApprovalOutcome::Approved);
     let seen = settled_question(&one, next["qid"].as_str().unwrap());
     assert_eq!(seen["settle"]["device_name"], "Phone Two", "{seen}");
@@ -616,7 +681,6 @@ fn a2_the_iphone_lists_and_answers_the_questions_of_every_vault() {
     allow_once(
         &iphone,
         from_b["qid"].as_str().unwrap(),
-        &contract_answer_key(),
         &json!({"vault_id": work}),
     );
     assert_eq!(settled(waiting_a).outcome, ApprovalOutcome::Denied);
@@ -691,7 +755,7 @@ struct TwoVaults {
     relay: FakeRelay,
     mac_a: Mac,
     mac_b: Mac,
-    iphone: Core,
+    iphone: Phone,
     personal: String,
     work: String,
 }
@@ -865,12 +929,7 @@ fn selecting_another_vault_keeps_the_questions_of_both() {
         .expect("the question of Personal");
     // Without `vault_id` the core finds the vault of the question.
     deny(iphone, from_b["qid"].as_str().unwrap(), &json!({}));
-    allow_once(
-        iphone,
-        from_a["qid"].as_str().unwrap(),
-        &contract_answer_key(),
-        &json!({}),
-    );
+    allow_once(iphone, from_a["qid"].as_str().unwrap(), &json!({}));
     assert_eq!(settled(waiting_b).outcome, ApprovalOutcome::Denied);
     assert_eq!(settled(waiting_a).outcome, ApprovalOutcome::Approved);
     // One long poll covers both vaults.
@@ -1223,14 +1282,33 @@ fn removing_a_vault_clears_its_push_token_now_or_at_the_next_read() {
         teams(&setup.relay),
         sorted(vec![setup.mac_a.team.clone(), setup.mac_b.team.clone()])
     );
-    // "Personal" is not selected: the device stays on the relay (`force`), and its
-    // token goes; the relay fails the first try.
+    let personal_device = setup
+        .relay
+        .push_tokens()
+        .into_iter()
+        .find(|(team, _, _)| team == &setup.mac_a.team)
+        .unwrap()
+        .1;
+    let personal_before = setup.relay.team_devices(&setup.mac_a.team);
+    let work_before = setup.relay.team_devices(&setup.mac_b.team);
+    assert!(personal_before.iter().any(|(id, _)| *id == personal_device));
+    // The phone imported an iCloud copy, so there is no sync membership to leave.
+    // Its separate Questions device stays live until its push token can be removed.
+    // "Personal" is not selected; the first push deletion fails and must be retried.
     setup.relay.fail_next("DELETE /v1/push/token", 1, 500);
     let removed = call(
         iphone,
         json!({"op": "remove_vault", "vault_id": setup.personal, "force": true}),
     );
-    assert_eq!(removed["left_relay"], false);
+    assert_eq!(
+        removed["left_relay"], true,
+        "there was no relay-sync membership"
+    );
+    assert_eq!(
+        setup.relay.team_devices(&setup.mac_a.team),
+        personal_before,
+        "do not remove the Questions device before its push token is cleared"
+    );
     assert_eq!(
         teams(&setup.relay),
         sorted(vec![setup.mac_a.team.clone(), setup.mac_b.team.clone()]),
@@ -1238,4 +1316,18 @@ fn removing_a_vault_clears_its_push_token_now_or_at_the_next_read() {
     );
     call(iphone, json!({"op": "questions_list"}));
     assert_eq!(teams(&setup.relay), vec![setup.mac_b.team.clone()]);
+    let remaining_personal: Vec<_> = personal_before
+        .into_iter()
+        .filter(|(id, _)| *id != personal_device)
+        .collect();
+    assert_eq!(
+        setup.relay.team_devices(&setup.mac_a.team),
+        remaining_personal,
+        "the retry removes only this phone's Questions device, leaving the Mac live"
+    );
+    assert_eq!(
+        setup.relay.team_devices(&setup.mac_b.team),
+        work_before,
+        "the other vault's Questions membership stays live"
+    );
 }

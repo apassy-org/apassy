@@ -21,6 +21,13 @@ use zeroize::Zeroizing;
 
 /// Reserved transport marker; never a request for an owner decision.
 pub const HANDOFF_KEY_ID: &str = "c011ec7000000001";
+/// Reserved standalone writer bootstrap transport marker; never an owner question.
+pub const STANDALONE_HANDOFF_KEY_ID: &str = "c011ec7000000002";
+/// Recognize only the two exact pairing protocols, never arbitrary unreadable cards.
+pub fn is_pairing_control_key(key_id: &str) -> bool {
+    matches!(key_id, HANDOFF_KEY_ID | STANDALONE_HANDOFF_KEY_ID)
+}
+
 const MARK: &str = "&handoff=";
 
 #[derive(Clone)]
@@ -343,7 +350,28 @@ impl PairingChannel {
         let mut aad = self.standalone_transcript(recipient, name, pq)?;
         aad.extend_from_slice(&(part as u64).to_be_bytes());
         let mut sealed = Sealed::new(&wrapping, &aad, plain)?;
-        sealed.key_id = "c011ec7000000002".into();
+        sealed.key_id = STANDALONE_HANDOFF_KEY_ID.into();
+        Some(sealed)
+    }
+    /// The asking device settles its transport record as published, not as owner
+    /// consent or recipient acknowledgement. A unique transcript-derived key and
+    /// fixed plaintext make retries byte-identical without nonce reuse across data.
+    pub(crate) fn standalone_published(
+        &self,
+        recipient: &[u8],
+        name: &str,
+        pq: &str,
+        part: usize,
+    ) -> Option<Sealed> {
+        let wrapping = self.shared_key(self.mac_private.as_ref()?, recipient)?;
+        let mut aad = b"apassy.standalone-sync.published.v2\0".to_vec();
+        aad.extend_from_slice(&self.standalone_transcript(recipient, name, pq)?);
+        aad.extend_from_slice(&(part as u64).to_be_bytes());
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, wrapping.bytes());
+        let derived = ring::hmac::sign(&key, &aad);
+        let key = QuestionKey::from_bytes(derived.as_ref().try_into().ok()?);
+        let mut sealed = Sealed::with_nonce(&key, &[0; 12], &aad, b"published");
+        sealed.key_id = STANDALONE_HANDOFF_KEY_ID.into();
         Some(sealed)
     }
     pub(crate) fn standalone_open(
@@ -354,7 +382,7 @@ impl PairingChannel {
         part: usize,
         sealed: &Sealed,
     ) -> Option<Zeroizing<Vec<u8>>> {
-        if sealed.key_id != "c011ec7000000002" {
+        if sealed.key_id != STANDALONE_HANDOFF_KEY_ID {
             return None;
         }
         let wrapping = self.shared_key(recipient.pkcs8()?, &self.mac_public)?;
@@ -385,14 +413,14 @@ impl PairingChannel {
             crate::vault::TrustedDeviceKind::Watch => {
                 crate::questions::device_link::watch_link_device_name(&device.name, answer_key)
             }
-            crate::vault::TrustedDeviceKind::Iphone | crate::vault::TrustedDeviceKind::Mac => {
+            crate::vault::TrustedDeviceKind::Iphone => {
                 crate::questions::device_link::link_device_name(&device.name, answer_key)
             }
+            crate::vault::TrustedDeviceKind::Mac => None,
         }
         .ok_or_else(|| crate::vault::VaultError::new(VaultErrorKind::InvalidInput))?;
         let stored = vault.owner_approval_enrollment(&device.uuid)?;
         let name = match (enrollment, stored.as_ref()) {
-            (None, None) => name,
             (Some(enrollment), Some(stored))
                 if self.verify_approval_enrollment(team, recipient, &name, enrollment)
                     && enrollment.public_key_bytes().as_deref()
@@ -411,7 +439,7 @@ impl PairingChannel {
             .ok_or_else(|| crate::vault::VaultError::new(VaultErrorKind::InvalidInput))?;
         let (key, at, by) = vault.question_key_for_handoff()?;
         let handoff = Handoff {
-            v: if enrollment.is_some() { 2 } else { 1 },
+            v: 2,
             owner_approvals: stored.into_iter().collect(),
             vault_id: vault.sync_identity()?.vault_id,
             team_id: team.to_owned(),
@@ -616,7 +644,7 @@ pub fn pairing_route(
 mod tests {
     use super::*;
     use crate::questions::device_link::{link_device_name, watch_link_device_name};
-    use crate::relay::membership::{enable_questions, register_linked_device};
+    use crate::relay::membership::{enable_questions, register_approval_device};
     use crate::vault::{RelayDevice, TrustedDeviceKind};
 
     const PASS: &str = "synthetic-pairing-pass";
@@ -644,6 +672,58 @@ mod tests {
         assert_eq!(written, signature.len());
         enrollment.proof = encode_b64u(&signature);
         enrollment
+    }
+
+    fn owner_enroll(
+        mut vault: Vault,
+        channel: &PairingChannel,
+        recipient: &DeviceKey,
+        name: &str,
+        enrollment: &crate::questions::device_link::ApprovalLinkEnrollment,
+        id: u64,
+    ) -> (Vault, TrustedDevice) {
+        use crate::broker::approvals::{OwnerAction, OwnerCheck, OwnerGate};
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let link = crate::sync::PendingLink {
+            id: 17,
+            device_name: name.to_owned(),
+            public_key: recipient.public_key().to_vec(),
+            created_at: now,
+            expires_at: now + 300,
+            safety: channel.mac_safety_with_enrollment(
+                TEAM,
+                recipient.public_key(),
+                name,
+                Some(enrollment),
+            ),
+            approval_enrollment: Some(enrollment.clone()),
+            standalone_enrollment: None,
+        };
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(vault)));
+        let gate = OwnerGate::new(shared.clone(), None);
+        let action = OwnerAction::ConfirmSyncDevice {
+            link_id: link.id,
+            device_name: link.device_name.clone(),
+            public_key: link.public_key.clone(),
+            approval_enrollment_digest: link.enrollment_digest(),
+        };
+        let proof = gate
+            .authorize(action, OwnerCheck::passphrase(PASS))
+            .unwrap();
+        vault = shared.lock().unwrap().take().unwrap();
+        let before = vault.trusted_devices().unwrap();
+        let mut malformed = link.clone();
+        malformed.approval_enrollment.as_mut().unwrap().proof = encode_b64u(&[0; 3309]);
+        assert!(register_approval_device(&mut vault, channel, &malformed, id, &proof).is_err());
+        let mut absent = link.clone();
+        absent.approval_enrollment = None;
+        assert!(register_approval_device(&mut vault, channel, &absent, id, &proof).is_err());
+        assert_eq!(vault.trusted_devices().unwrap(), before);
+        let row = register_approval_device(&mut vault, channel, &link, id, &proof).unwrap();
+        (vault, row)
     }
 
     #[test]
@@ -790,15 +870,7 @@ mod tests {
                 &name,
                 &enrollment
             ));
-            let device = crate::relay::membership::register_linked_device_enrolled(
-                &mut vault,
-                TEAM,
-                9,
-                &name,
-                recipient.public_key(),
-                &enrollment,
-            )
-            .unwrap();
+            let (vault, device) = owner_enroll(vault, &channel, &recipient, &name, &enrollment, 9);
             let stored = vault
                 .owner_approval_enrollment(&device.uuid)
                 .unwrap()
@@ -880,13 +952,15 @@ mod tests {
         let relay_key = DeviceKey::generate().unwrap();
         let answer_key = DeviceKey::generate().unwrap();
         let name = watch_link_device_name("Test Watch", answer_key.public_key()).unwrap();
-        let row = register_linked_device(&mut vault, TEAM, 9, &name, relay_key.public_key())
-            .unwrap()
-            .unwrap();
+        let enrollment = enrollment_fixture(&channel, &relay_key, &name);
+        let (vault, row) = owner_enroll(vault, &channel, &relay_key, &name, &enrollment, 9);
         assert_eq!(row.kind, TrustedDeviceKind::Watch);
         assert_eq!(row.name, "Test Watch");
         assert_eq!(row.answer_key.as_deref(), Some(answer_key.public_key()));
-        let sealed = channel.seal(&vault, TEAM, relay_key.public_key()).unwrap();
+        let sealed = channel
+            .seal_with_enrollment(&vault, TEAM, relay_key.public_key(), Some(&enrollment))
+            .unwrap();
+        let bound_name = format!("{name}\0approval-v2:{}", enrollment.digest().unwrap());
         assert_eq!(sealed.key_id, HANDOFF_KEY_ID);
 
         // The watch side: the channel of the scanned link, its relay key, its own name.
@@ -899,7 +973,7 @@ mod tests {
         let plain = open(
             &wrapping,
             &nonce,
-            &watch.aad(TEAM, relay_key.public_key(), &name),
+            &watch.aad(TEAM, relay_key.public_key(), &bound_name),
             &cipher,
         )
         .unwrap();
@@ -923,118 +997,54 @@ mod tests {
         );
     }
 
-    /// An iPhone on 0.5.15 knows only the kinds `mac` and `iphone` and drops a handoff
-    /// that it cannot parse. A handoff to an iPhone from a vault with a watch leaves the
-    /// watch row out, so the old iPhone reads it; a handoff to the watch keeps it.
+    /// Historical rows remain readable, but neither an old vault nor a kind changed
+    /// to `mac` can regain an approval secret through the phone/Watch handoff.
     #[test]
-    fn an_iphone_handoff_leaves_out_watch_rows_and_parses_on_0_5_15() {
-        #[derive(serde::Deserialize, PartialEq, Debug)]
-        #[serde(rename_all = "lowercase")]
-        enum OldKind {
-            Mac,
-            Iphone,
-        }
-        #[derive(serde::Deserialize)]
-        struct OldDevice {
-            kind: OldKind,
-            sign_key: Vec<u8>,
-        }
-        #[derive(serde::Deserialize)]
-        struct OldHandoff {
-            v: u8,
-            recipient: Vec<u8>,
-            devices: Vec<OldDevice>,
-        }
-
+    fn historical_phone_watch_and_reclassified_mac_rows_get_no_new_handoff() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut vault = Vault::create(&dir.path().join("p.db"), PASS).unwrap();
+        let mut vault = Vault::create(&dir.path().join("historical.db"), PASS).unwrap();
         vault.unlock(PASS).unwrap();
-        let mac = DeviceKey::generate().unwrap();
-        vault
-            .set_relay_device(&RelayDevice {
-                relay_url: "https://relay.example.test".to_owned(),
-                team_id: TEAM.to_owned(),
-                device_id: 2,
-                public_key: mac.public_key().to_vec(),
-                key_pkcs8: mac.pkcs8().unwrap().clone(),
-                created_at: 0,
-                account_key: false,
-            })
-            .unwrap();
-        enable_questions(&mut vault, "Synthetic Mac").unwrap();
+        vault.ensure_question_key().unwrap();
         let raw = format!(
             "https://relay.example.test/link#apassy_lnk_{TEAM}_{}",
             "cd".repeat(32)
         );
-
-        // A watch that is already in the team.
-        let watch_relay = DeviceKey::generate().unwrap();
-        let watch_answer = DeviceKey::generate().unwrap();
-        let watch_name = watch_link_device_name("Test Watch", watch_answer.public_key()).unwrap();
-        let watch_row =
-            register_linked_device(&mut vault, TEAM, 9, &watch_name, watch_relay.public_key())
-                .unwrap()
-                .unwrap();
-        assert_eq!(watch_row.kind, TrustedDeviceKind::Watch);
-        // The iPhone that joins now.
-        let phone_relay = DeviceKey::generate().unwrap();
-        let phone_answer = DeviceKey::generate().unwrap();
-        let phone_name = link_device_name("Test iPhone", phone_answer.public_key()).unwrap();
-        let phone_row =
-            register_linked_device(&mut vault, TEAM, 10, &phone_name, phone_relay.public_key())
-                .unwrap()
-                .unwrap();
-        assert_eq!(phone_row.kind, TrustedDeviceKind::Iphone);
-
-        let open_as = |channel: &PairingChannel, key: &DeviceKey, name: &str| {
-            let sealed = channel.seal(&vault, TEAM, key.public_key()).unwrap();
-            let (_, peer) = PairingChannel::parse(&channel.link(&raw)).unwrap();
-            let wrapping = peer
-                .shared_key(key.pkcs8().unwrap(), &peer.mac_public)
-                .unwrap();
-            let nonce: [u8; 12] = decode_b64u(&sealed.nonce).unwrap().try_into().unwrap();
-            let cipher = decode_b64u(&sealed.ciphertext).unwrap();
-            open(
-                &wrapping,
-                &nonce,
-                &peer.aad(TEAM, key.public_key(), name),
-                &cipher,
-            )
-            .unwrap()
-        };
-
-        // To the iPhone: no watch row, and the 0.5.15 kind set parses it.
         let channel = PairingChannel::generate(&raw).unwrap();
-        let plain = open_as(&channel, &phone_relay, &phone_name);
-        let handoff: Handoff = serde_json::from_slice(&plain).unwrap();
-        assert!(
-            handoff
-                .devices
-                .iter()
-                .all(|d| d.kind != TrustedDeviceKind::Watch)
-        );
-        assert!(
-            !handoff
-                .devices
-                .iter()
-                .any(|d| d.sign_key == watch_relay.public_key())
-        );
-        let old: OldHandoff = serde_json::from_slice(&plain).unwrap();
-        assert_eq!(old.v, 1);
-        assert_eq!(old.recipient, phone_relay.public_key());
-        assert!(
-            old.devices
-                .iter()
-                .any(|d| { d.kind == OldKind::Iphone && d.sign_key == phone_relay.public_key() })
-        );
-
-        // To the watch: the watch row stays.
-        let channel = PairingChannel::generate(&raw).unwrap();
-        let plain = open_as(&channel, &watch_relay, &watch_name);
-        let handoff: Handoff = serde_json::from_slice(&plain).unwrap();
-        assert!(handoff.devices.iter().any(|d| {
-            d.kind == TrustedDeviceKind::Watch && d.sign_key == watch_relay.public_key()
-        }));
+        for (number, kind) in [
+            TrustedDeviceKind::Iphone,
+            TrustedDeviceKind::Watch,
+            TrustedDeviceKind::Mac,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let recipient = DeviceKey::generate().unwrap();
+            let answer = DeviceKey::generate().unwrap();
+            let uuid = crate::relay::membership::new_device_uuid().unwrap();
+            // Explicit historical fixture: the test verifies refusal, never releases keys.
+            vault
+                .register_trusted_device(
+                    &uuid,
+                    "Historical device",
+                    kind,
+                    recipient.public_key(),
+                    Some(answer.public_key()),
+                )
+                .unwrap();
+            vault
+                .set_trusted_device_relay_id(&uuid, TEAM, number as u64 + 1)
+                .unwrap();
+            vault.lock().unwrap();
+            vault.unlock(PASS).unwrap();
+            assert_eq!(vault.trusted_device(&uuid).unwrap().unwrap().kind, kind);
+            assert!(channel.seal(&vault, TEAM, recipient.public_key()).is_err());
+            assert!(
+                channel
+                    .seal_with_enrollment(&vault, TEAM, recipient.public_key(), None)
+                    .is_err()
+            );
+        }
+        assert_eq!(vault.trusted_devices().unwrap().len(), 3);
     }
 
     const PIN: &str = "u7Ri74l_xMBm74XnZDWpOC6Z4p6n4aUqwWmsV6firLE";

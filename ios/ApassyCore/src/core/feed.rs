@@ -33,9 +33,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use zeroize::Zeroizing;
 
-use apassy::sync::{
-    Cancel, RelayCallError, RelayMember, SyncError, decode_b64u, encode_b64u, verify_signature,
-};
+#[cfg(test)]
+use apassy::sync::verify_signature;
+use apassy::sync::{Cancel, RelayCallError, RelayMember, SyncError, decode_b64u, encode_b64u};
 use apassy::vault::{TrustedDevice, TrustedDeviceKind, Vault};
 
 use super::config::write_private;
@@ -57,7 +57,7 @@ const NAMES_MARK: u8 = b'\n';
 /// The largest plaintexts and the largest feed ciphertext (section 6.3).
 const MAX_FEED_BYTES: usize = 262_128;
 const MAX_FEED_CIPHERTEXT: usize = 262_144;
-const MAX_ACTION_BYTES: usize = 8_418;
+const MAX_ACTION_BYTES: usize = apassy::questions::feed::MAX_ACTION_BYTES;
 const MAX_SETTLE_BYTES: usize = 1_024;
 /// The largest `seq` (section 4).
 const MAX_SEQ: u64 = (1 << 53) - 1;
@@ -206,8 +206,6 @@ struct Pending {
     /// The name of the Mac's row, for the texts.
     mac_name: String,
     target: Target,
-    /// The answer key of this iPhone's row when the string was made.
-    answer_key: Option<Vec<u8>>,
     owner_approval: Option<apassy::vault::OwnerApprovalEnrollment>,
     /// The digest of the names that the action string signs.
     names: String,
@@ -1086,6 +1084,7 @@ fn not_prepared() -> CoreError {
 /// of this iPhone's row when the string was made, `row_key` the one it holds now: two
 /// keys are a real change of the key (`not_registered`); a signature that does not verify
 /// with the unchanged key is not of this string (`invalid_input`).
+#[cfg(test)]
 fn face_id_signature(
     prepared_key: Option<&[u8]>,
     row_key: Option<&[u8]>,
@@ -1914,6 +1913,12 @@ impl Core {
             ));
         }
         let needs_face_id = exception.kind != "only";
+        if needs_face_id && using.keys.owner_approval.is_none() {
+            return Err(CoreError::new(
+                "owner_approval_required",
+                "Reconnect this iPhone with owner approval to remove this rule. Nothing was sent.",
+            ));
+        }
         if needs_face_id && own.answer_key.is_none() {
             return Err(CoreError::new(
                 "not_registered",
@@ -1973,7 +1978,6 @@ impl Core {
                 to_device,
                 mac_name,
                 target,
-                answer_key: own.answer_key.clone(),
                 owner_approval: using.keys.owner_approval.clone(),
                 names,
             },
@@ -2119,7 +2123,13 @@ impl Core {
         {
             return Err(not_prepared());
         }
-        let signature = if pending.prepared.needs_face_id && keys.owner_approval.is_some() {
+        if pending.prepared.needs_face_id && keys.owner_approval.is_none() {
+            return Err(CoreError::new(
+                "owner_approval_required",
+                "Reconnect this iPhone with owner approval to remove this rule. Nothing was sent.",
+            ));
+        }
+        let signature = if pending.prepared.needs_face_id {
             let enrollment = keys.owner_approval.as_ref().ok_or_else(not_prepared)?;
             let proof = input
                 .signature
@@ -2141,13 +2151,6 @@ impl Core {
             )
             .map_err(|_| not_prepared())?;
             proof
-        } else if pending.prepared.needs_face_id {
-            face_id_signature(
-                pending.answer_key.as_deref(),
-                own.answer_key.as_deref(),
-                text,
-                input.signature.as_deref(),
-            )?
         } else {
             if input.signature.is_some() {
                 return Err(CoreError::invalid("This action is signed by the core."));
@@ -2173,7 +2176,10 @@ impl Core {
             &pending.names,
             &encode_b64u(&signature),
         ));
-        if plaintext.is_empty() || plaintext.len() > MAX_ACTION_BYTES {
+        if plaintext.is_empty()
+            || plaintext.len() > MAX_ACTION_BYTES
+            || apassy::questions::feed::ActionBody::parse(&plaintext).is_none()
+        {
             return Err(CoreError::new(
                 "too_large",
                 "The action is too large for the relay.",

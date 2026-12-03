@@ -364,6 +364,17 @@ pub fn require_writer_revoked_on(conn: &Connection, devices: &[DeviceId]) -> Rel
         return Ok(());
     }
     let authority = current(conn)?;
+    for device in devices {
+        if authority.writer(device.0).is_none() {
+            let pending: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM device_link WHERE device_id=?1 AND state='confirmed' AND standalone_enrollment IS NOT NULL)", [to_i(device.0)], |r|r.get(0)).map_err(db)?;
+            if pending {
+                return Err(RelayError::new(
+                    codes::CONFLICT,
+                    "Finish the owner-signed admission, then revoke this pending sync writer before removing it.",
+                ));
+            }
+        }
+    }
     if devices
         .iter()
         .any(|id| authority.live_writer(id.0).is_some())
@@ -374,4 +385,255 @@ pub fn require_writer_revoked_on(conn: &Connection, devices: &[DeviceId]) -> Rel
         ));
     }
     Ok(())
+}
+
+/// Retirement is a separate, denial-only capability. A public root fingerprint,
+/// ordinary sign-in, or a stale bearer token cannot obtain this private receipt.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetirementChallengeRequest {
+    pub team_id: TeamId,
+    pub device_id: u64,
+    pub public_key: String,
+    pub authority_head: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetirementRequest {
+    pub team_id: TeamId,
+    pub device_id: u64,
+    pub public_key: String,
+    pub authority_head: String,
+    pub nonce: String,
+    pub signature: String,
+}
+const RETIREMENT_TTL: u64 = 60;
+const RETIREMENT_CAP: usize = 1000;
+const RETIREMENT_PER_DEVICE: u32 = 30;
+#[derive(Default)]
+struct RetirementNonces {
+    key: Option<ring::hmac::Key>,
+    clock: super::account::NonceClock,
+    issued: std::collections::HashMap<[u8; 32], (u64, u32)>,
+    used: std::collections::HashMap<[u8; 32], u64>,
+}
+fn retirement_nonces() -> &'static std::sync::Mutex<RetirementNonces> {
+    static NONCES: std::sync::OnceLock<std::sync::Mutex<RetirementNonces>> =
+        std::sync::OnceLock::new();
+    NONCES.get_or_init(Default::default)
+}
+fn retirement_claim(
+    team: &TeamId,
+    device: u64,
+    public: &str,
+    head: &str,
+) -> RelayResult<(Vec<u8>, [u8; 32])> {
+    use sha2::Digest;
+    if device == 0
+        || device > i64::MAX as u64
+        || head.len() != 64
+        || !head
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(RelayError::unauthenticated());
+    }
+    let key =
+        crate::device::decode_public_key(public).map_err(|_| RelayError::unauthenticated())?;
+    if encode_b64(&key) != public {
+        return Err(RelayError::unauthenticated());
+    }
+    let mut binding = b"apassy.standalone-retirement-nonce.v2\0".to_vec();
+    binding.extend_from_slice(team.as_str().as_bytes());
+    binding.extend_from_slice(&device.to_be_bytes());
+    binding.extend_from_slice(&key);
+    // Rate key deliberately excludes the claimed head: varying it cannot reset a
+    // device's window. Unknown identities have the same challenge response shape.
+    let rate_key = sha2::Sha256::digest(&binding).into();
+    binding.extend_from_slice(head.as_bytes());
+    Ok((binding, rate_key))
+}
+impl RetirementNonces {
+    fn key(&mut self) -> RelayResult<ring::hmac::Key> {
+        if let Some(key) = &self.key {
+            return Ok(key.clone());
+        }
+        let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::fill(bytes.as_mut_slice())
+            .map_err(|_| RelayError::internal("The system has no random source."))?;
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, bytes.as_slice());
+        self.key = Some(key.clone());
+        Ok(key)
+    }
+    fn mac(key: &ring::hmac::Key, binding: &[u8], head: &[u8]) -> [u8; 16] {
+        let mut context = ring::hmac::Context::with_key(key);
+        context.update(binding);
+        context.update(head);
+        let mut mac = [0; 16];
+        mac.copy_from_slice(&context.sign().as_ref()[..16]);
+        mac
+    }
+    fn issue(&mut self, binding: &[u8], rate_key: [u8; 32], now: u64) -> RelayResult<Value> {
+        let now = self.clock.tick(now);
+        self.issued.retain(|_, (expiry, _)| *expiry > now);
+        if !self.issued.contains_key(&rate_key) && self.issued.len() >= RETIREMENT_CAP {
+            return Err(RelayError::new(
+                codes::BUSY,
+                "The retirement challenge table is full.",
+            ));
+        }
+        let counter = self
+            .issued
+            .entry(rate_key)
+            .or_insert((now.saturating_add(RETIREMENT_TTL), 0));
+        if counter.1 >= RETIREMENT_PER_DEVICE {
+            return Err(RelayError::new(
+                codes::RATE_LIMITED,
+                "Too many retirement challenges. Try again in a minute.",
+            ));
+        }
+        counter.1 += 1;
+        let expires_at = u32::try_from(now.saturating_add(RETIREMENT_TTL))
+            .map_err(|_| RelayError::internal("The clock is past the nonce format."))?;
+        let key = self.key()?;
+        let mut nonce = [0u8; 32];
+        getrandom::fill(&mut nonce[..12])
+            .map_err(|_| RelayError::internal("The system has no random source."))?;
+        nonce[12..16].copy_from_slice(&expires_at.to_be_bytes());
+        let mac = Self::mac(&key, binding, &nonce[..16]);
+        nonce[16..].copy_from_slice(&mac);
+        Ok(json!({"nonce":encode_b64(&nonce),"expires_at":expires_at}))
+    }
+    fn consume(&mut self, binding: &[u8], text: &str, now: u64) -> RelayResult<()> {
+        let now = self.clock.tick(now);
+        let bytes: [u8; 32] = decode_b64(text, 32)
+            .map_err(|_| RelayError::unauthenticated())?
+            .try_into()
+            .map_err(|_| RelayError::unauthenticated())?;
+        if encode_b64(&bytes) != text {
+            return Err(RelayError::unauthenticated());
+        }
+        let key = self.key.as_ref().ok_or_else(RelayError::unauthenticated)?;
+        if !crate::secret::same_bytes(&Self::mac(key, binding, &bytes[..16]), &bytes[16..]) {
+            return Err(RelayError::unauthenticated());
+        }
+        let expiry = u64::from(u32::from_be_bytes(
+            bytes[12..16]
+                .try_into()
+                .map_err(|_| RelayError::unauthenticated())?,
+        ));
+        if expiry <= now || expiry > now.saturating_add(RETIREMENT_TTL) {
+            return Err(RelayError::unauthenticated());
+        }
+        self.used.retain(|_, expiry| *expiry > now);
+        if self.used.contains_key(&bytes) {
+            return Err(RelayError::unauthenticated());
+        }
+        if self.used.len() >= RETIREMENT_CAP {
+            return Err(RelayError::new(
+                codes::BUSY,
+                "The retirement nonce table is full.",
+            ));
+        }
+        self.used.insert(bytes, expiry);
+        Ok(())
+    }
+}
+/// Existence-independent: no team, device, member, or authority lookup is made.
+pub fn retirement_challenge(request: &RetirementChallengeRequest, now: u64) -> RelayResult<Value> {
+    let (binding, rate_key) = retirement_claim(
+        &request.team_id,
+        request.device_id,
+        &request.public_key,
+        &request.authority_head,
+    )?;
+    retirement_nonces()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .issue(&binding, rate_key, now)
+}
+/// A historical enrolled co-key can retrieve only its own already committed,
+/// owner-signed terminal revocation. This never grants a session or vault access.
+pub fn retirement(
+    core: Option<&Core>,
+    request: &RetirementRequest,
+    now: u64,
+) -> RelayResult<Value> {
+    let (binding, _) = retirement_claim(
+        &request.team_id,
+        request.device_id,
+        &request.public_key,
+        &request.authority_head,
+    )?;
+    retirement_nonces()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .consume(&binding, &request.nonce, now)?;
+    let core = core
+        .filter(|core| {
+            core.team == request.team_id && core.kind != TeamKind::Account && !core.stopping()
+        })
+        .ok_or_else(RelayError::unauthenticated)?;
+    core.store.with(|conn| {
+        let state=load(conn)?.ok_or_else(RelayError::unauthenticated)?;
+        scoped(core,&state).map_err(|_|RelayError::unauthenticated())?;
+        let authority=current(conn).map_err(|_|RelayError::unauthenticated())?;
+        let writer=authority.writer(request.device_id).ok_or_else(RelayError::unauthenticated)?;
+        if writer.identity!=request.public_key || authority.live_writer(request.device_id).is_some() {return Err(RelayError::unauthenticated());}
+        // The known prefix must have included this immutable device. We never use
+        // a caller's supplied key as a verification key or return a registry suffix.
+        let enrolled=state.records.iter().find(|record|match &record.record.action {
+            pq::Action::Bootstrap{writer,..}|pq::Action::Add{writer}=>writer.device_id==request.device_id,
+            _=>false,
+        }).ok_or_else(RelayError::unauthenticated)?.record.sequence;
+        let known=state.records.iter().find(|record|record.hash().is_ok_and(|hash|hash==request.authority_head)).ok_or_else(RelayError::unauthenticated)?.record.sequence;
+        if known<enrolled || !authority.verify_retirement_request(request.device_id,&request.authority_head,&request.nonce,&request.signature) {return Err(RelayError::unauthenticated());}
+        let identity=crate::device::decode_public_key(&request.public_key).map_err(|_|RelayError::unauthenticated())?;
+        let removed: Option<bool> = conn.query_row("SELECT d.revoked_at IS NOT NULL OR m.revoked_at IS NOT NULL FROM device d JOIN member m ON m.id=d.member_id WHERE d.id=?1 AND d.public_key=?2",params![to_i(request.device_id),identity.as_slice()],|r|r.get(0)).optional().map_err(db)?;
+        if !removed.ok_or_else(RelayError::unauthenticated)? {
+            return Err(RelayError::new(codes::CONFLICT,"The owner must finish removing this revoked device before you can clear its local membership."));
+        }
+        let record=state.records.iter().find(|record|matches!(record.record.action,pq::Action::Revoke{device_id} if device_id==request.device_id)).ok_or_else(RelayError::unauthenticated)?;
+        Ok(json!({"record":record}))
+    })
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    #[test]
+    fn retirement_nonces_are_claim_bound_expiring_single_use_and_rate_bounded() {
+        let identity = crate::device::DeviceKey::generate().unwrap();
+        let team = TeamId::parse("t_7k2m5q4x3c").unwrap();
+        let (binding, rate) =
+            retirement_claim(&team, 2, &identity.public_key_b64(), pq::ZERO_HASH).unwrap();
+        let (other, other_rate) =
+            retirement_claim(&team, 2, &identity.public_key_b64(), &"1".repeat(64)).unwrap();
+        assert_eq!(
+            rate, other_rate,
+            "changing head cannot bypass identity rate limit"
+        );
+        let mut state = RetirementNonces::default();
+        let challenge = state.issue(&binding, rate, 1000).unwrap();
+        let nonce = challenge["nonce"].as_str().unwrap();
+        assert!(state.consume(&other, nonce, 1001).is_err());
+        state.consume(&binding, nonce, 1001).unwrap();
+        assert!(state.consume(&binding, nonce, 1001).is_err());
+        let challenge = state.issue(&binding, rate, 1001).unwrap();
+        assert!(
+            state
+                .consume(&binding, challenge["nonce"].as_str().unwrap(), 1061)
+                .is_err()
+        );
+        for _ in 0..RETIREMENT_PER_DEVICE {
+            state.issue(&binding, rate, 1061).unwrap();
+        }
+        assert_eq!(
+            state.issue(&other, other_rate, 1061).unwrap_err().code,
+            codes::RATE_LIMITED
+        );
+        assert!(state.issued.len() <= RETIREMENT_CAP);
+        assert!(state.used.len() <= RETIREMENT_CAP);
+    }
 }

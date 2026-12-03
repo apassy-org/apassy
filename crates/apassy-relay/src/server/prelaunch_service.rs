@@ -252,6 +252,12 @@ impl Service {
                             {
                                 continue;
                             }
+                            // BSD sockets inherit O_NONBLOCK from the accepting
+                            // listener. The existing TLS pump uses bounded blocking
+                            // reads; normalize this exactly as the node front does.
+                            if socket.set_nonblocking(false).is_err() {
+                                continue;
+                            }
                             let Ok(closer) = socket.try_clone() else {
                                 continue;
                             };
@@ -411,6 +417,16 @@ mod tests {
         options.initialize().unwrap();
         let service = Service::start_bound(&options, listener).unwrap();
         apassy::connect::client::install_service_identity(&service.identity).unwrap();
+        assert_eq!(
+            request(&service, "/healthz", "", None),
+            200,
+            "strict staging TLS front must reach its restricted HTTP handler"
+        );
+        assert_eq!(
+            request(&service, "/v1/account", "", Some(b"{}")),
+            400,
+            "account creation must reach the real validation handler"
+        );
         // The real core performs creation, dual account sign-in and its authenticated
         // account view through the shipped TLS front and the existing HTTP handlers.
         let (mut account, _recovery) = ConnectAccount::create(

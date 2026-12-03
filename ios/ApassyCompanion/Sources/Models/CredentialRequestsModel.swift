@@ -135,10 +135,7 @@ final class CredentialRequestsModel {
         && enrolled.vault == request.card.vault_id
         && (try? ownerKeys.publicKey(keyID: enrolled.key_id)) == publicKey
     }
-    guard let key = request.answer_key.flatMap(Base64URL.decode),
-      let signer = signers.signer(team: request.card.team_id, registered: key)
-    else { return false }
-    return signer.canSignAccess
+    return false
   }
 
   func actionable(_ request: RelayCredentialRequest, at date: Date = .now) -> Bool {
@@ -182,7 +179,7 @@ final class CredentialRequestsModel {
       return
     }
     guard canSign(request) else {
-      messages[request.id] = "Save needs Face ID on this iPhone. Paste it on \(request.card.asker.name)."
+      messages[request.id] = "Reconnect this iPhone with owner approval to save credentials, or paste on \(request.card.asker.name). Nothing was sent."
       return
     }
     await answer(request, choice: .save)
@@ -263,19 +260,7 @@ final class CredentialRequestsModel {
             reason: "save \(ApprovalPrompt.shortName(card.name)) for \(ApprovalPrompt.shortName(card.agent.name))")
         } onCancel: { attempt.cancel() }
       } else if choice == .save {
-        guard let key = request.answer_key.flatMap(Base64URL.decode),
-          let signer = signers.signer(team: card.team_id, registered: key),
-          try signer.publicKey() == key
-        else { throw CompanionKeyError.biometryChanged }
-        messages[request.id] = "Face ID…"
-        // The name of the credential and the agent: never a value.
-        let reason =
-          "save \(ApprovalPrompt.shortName(card.name)) for \(ApprovalPrompt.shortName(card.agent.name))"
-        signature = try await withTaskCancellationHandler {
-          try await signer.signAccess(bytes, reason: reason, authentication: auth)
-        } onCancel: {
-          auth.cancel()
-        }
+        throw VaultError(.notAllowed, "Reconnect this iPhone with owner approval to save credentials. Nothing was sent.")
       } else {
         signature = nil
       }

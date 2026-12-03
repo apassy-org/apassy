@@ -7,7 +7,7 @@ import Testing
 @testable import AppModels
 
 /// An answer key in memory: it counts the signatures and their reasons, and fails as told.
-final class ScriptedSigner: AnswerSigner {
+final class ScriptedSigner: AnswerSigner, AccessOwnerApprovalKeys, AccessOwnerApprovalAttempt {
     private struct State {
         var key = Data([4] + [UInt8](repeating: 1, count: 64))
         var reasons: [String] = []
@@ -25,6 +25,27 @@ final class ScriptedSigner: AnswerSigner {
     var everyTime: [Bool] { state.withLock { $0.everyTime } }
     var renewals: Int { state.withLock { $0.renewals } }
     var key: Data { state.withLock { $0.key } }
+
+    let pqKey = Data(repeating: 8, count: 1952)
+    var enrollment: AccessOwnerApproval {
+        AccessOwnerApproval(account: "questions-vault:fixture-vault", team: "t_7k2m5q4x3c",
+            vault: "fixture-vault", device: "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b", relay_device_id: 3,
+            epoch: 1, key_id: "00000000-0000-4000-8000-000000000001", public_key: Base64URL.encode(pqKey), role: "phone")
+    }
+    func publicKey(keyID: String) throws -> Data { pqKey }
+    func attempt(keyID: String) throws -> any AccessOwnerApprovalAttempt { self }
+    func cancel() {}
+    func sign(request: RelayAccessRequest, prepared: PreparedAccessAnswer, reason: String) async throws -> Data {
+        throw CompanionKeyError.invalidKey
+    }
+    // Dispatch/lifecycle fixture only. Rust and codec tests validate real ML-DSA proofs.
+    func signAuthority(enrollment: AccessOwnerApproval, purpose: String, message: Data, expires: UInt64, reason: String) async throws -> Data {
+        #expect(enrollment == self.enrollment)
+        #expect(purpose == "question" || purpose == "connect-allow")
+        state.withLock { $0.everyTime.append(true) }
+        _ = try await sign(message, reason: reason)
+        return Data("APQ2".utf8) + Data(repeating: 4, count: 3309)
+    }
 
     func fail(with error: CompanionKeyError?) { state.withLock { $0.failure = error } }
 
@@ -246,13 +267,15 @@ struct QuestionsModelTests {
             defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
             model = QuestionsModel(
-                service: service, signer: signer, push: push, deviceName: "Test iPhone", defaults: defaults,
-                now: now, retryInterval: .milliseconds(10), onCompanionCode: onCompanionCode)
+                service: service, signers: SharedAnswerSigners(signer: signer), push: push, deviceName: "Test iPhone", defaults: defaults,
+                now: now, retryInterval: .milliseconds(10), onCompanionCode: onCompanionCode, ownerKeys: signer)
         }
 
         func withQuestion() async -> RemoteQuestion {
             let question = PreviewVaultService.sampleQuestion()
             await service.setQuestions(enabled: true, questions: [question])
+            await model.refresh()
+            await service.setQuestionsOwnerApproval(signer.enrollment)
             await model.refresh()
             return question
         }
@@ -359,13 +382,13 @@ struct QuestionsModelTests {
         ])
         let sent = await fixture.service.sentAnswers()
         #expect(sent.map(\.answer.kind) == [.approveAsDevelopment])
-        #expect(sent[0].signature == Data("signature".utf8))
+        #expect(sent[0].signature == Data("APQ2".utf8) + Data(repeating: 4, count: 3309))
         #expect(fixture.model.delivery(for: question) == .sent(.approveAsDevelopment))
         #expect(fixture.model.deliveryText(for: fixture.model.questions[0])
             == QuestionsModel.sentText)
     }
 
-    @Test("a production request asks for Face ID at each answer; a development one may use the window")
+    @Test("enrolled production and development grants each use a fresh owner attempt")
     func productionAsksEveryTime() async throws {
         let fixture = Fixture()
         let question = await fixture.withQuestion()
@@ -388,9 +411,10 @@ struct QuestionsModelTests {
         var routine = PreviewVaultService.sampleQuestion()
         routine.card = development
         await other.service.setQuestions(enabled: true, questions: [routine])
+        await other.service.setQuestionsOwnerApproval(other.signer.enrollment)
         await other.model.refresh()
         await other.model.send(AnswerBar.make(for: development).primary!, for: other.model.questions[0])
-        #expect(other.signer.everyTime == [false])
+        #expect(other.signer.everyTime == [true])
     }
 
     @Test("Deny and the stricter answers go without Face ID")
@@ -409,6 +433,24 @@ struct QuestionsModelTests {
         }
     }
 
+    @Test("missing enrollment refuses run and Connect grants without signing; Deny remains available")
+    func missingEnrollmentRefusesGrants() async {
+        for connect in [false, true] {
+            let fixture = Fixture()
+            let question = connect ? PreviewVaultService.sampleConnectQuestion() : PreviewVaultService.sampleQuestion()
+            await fixture.service.setQuestions(enabled: true, questions: [question], answerKey: fixture.signer.key)
+            await fixture.model.refresh()
+            if connect { await fixture.model.answerConnect(allow: true, for: question) }
+            else { await fixture.model.send(AnswerBar.make(for: question.card!).primary!, for: question) }
+            #expect(fixture.signer.reasons.isEmpty && fixture.signer.everyTime.isEmpty)
+            #expect(await fixture.service.sentAnswers().isEmpty)
+            if connect { await fixture.model.answerConnect(allow: false, for: question) }
+            else { await fixture.model.send(AnswerBar.make(for: question.card!).deny, for: question) }
+            #expect(await fixture.service.sentAnswers().first?.signature == nil)
+            #expect(await fixture.service.sentAnswers().count == 1)
+        }
+    }
+
     @Test("a cancelled Face ID sends nothing")
     func cancelledFaceID() async {
         let fixture = Fixture()
@@ -419,22 +461,22 @@ struct QuestionsModelTests {
         #expect(fixture.model.delivery(for: question) == nil)
     }
 
-    @Test("a new Face ID enrollment makes a new answer key but does not register it")
+    @Test("changed biometry refuses an enrolled grant without silently replacing its key")
     func biometryChanged() async {
         let fixture = Fixture()
         let question = await fixture.withQuestion()
         fixture.signer.fail(with: .biometryChanged)
         await fixture.model.send(AnswerBar.make(for: question.card!).secondaryApproval!, for: fixture.model.questions[0])
         #expect(await fixture.service.sentAnswers().isEmpty)
-        #expect(fixture.signer.renewals == 1)
+        #expect(fixture.signer.renewals == 0)
         #expect(await fixture.service.answerKeyRegistrations() == 1)
-        #expect(await fixture.service.registeredAnswerKey() != fixture.signer.key)
+        #expect(await fixture.service.registeredAnswerKey() == fixture.signer.key)
         guard case .failed(let message) = fixture.model.delivery(for: question) else {
             Issue.record("no failure shown")
             return
         }
         #expect(message.contains("Face ID changed"))
-        #expect(message.contains("remove this iPhone in Settings"))
+        #expect(message.contains("Reconnect it with owner confirmation"))
     }
 
     @Test("a network failure sends the same answer again; a settled question says so")
@@ -741,8 +783,8 @@ struct QuestionsModelTests {
         let question = PreviewVaultService.sampleQuestion()
         await service.install(question)
         let signer = ScriptedSigner()
-        let model = QuestionsModel(service: service, signer: signer, push: nil,
-            deviceName: "Synthetic iPhone", retryInterval: .milliseconds(1))
+        let model = QuestionsModel(service: service, signers: SharedAnswerSigners(signer: signer), push: nil,
+            deviceName: "Synthetic iPhone", retryInterval: .milliseconds(1), ownerKeys: signer)
         await model.refresh()
         let sending = Task { await model.send(AnswerBar.make(for: question.card!).secondaryApproval!, for: question) }
         await service.waitForPost()
@@ -1180,6 +1222,7 @@ private actor AttemptedAnswerService: VaultService {
     func install(_ question: RemoteQuestion) async {
         self.question = question
         await inner.setQuestions(enabled: true, questions: [question])
+        await inner.setQuestionsOwnerApproval(ScriptedSigner().enrollment)
     }
     func questionsList() async throws -> QuestionsList { try await inner.questionsList() }
     func answerKeyRegister(publicKey: Data) async throws -> AnswerKeyRegistration {

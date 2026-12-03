@@ -211,7 +211,7 @@ struct CoreTransportPinTests {
         let task = Task {
             withUnsafeCurrentTask { $0?.cancel() }
             do { _ = try await transport.send(cancelledRequest); Issue.record("cancelled request succeeded") }
-            catch { #expect(error == .cancelled) }
+            catch { #expect((error as? TransportFailure) == .cancelled) }
         }
         await task.value
         #expect(server.requests.isEmpty)

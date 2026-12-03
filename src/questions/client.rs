@@ -242,6 +242,10 @@ impl QuestionsClient {
         Ok(client)
     }
 
+    pub(crate) fn origin(&self) -> &str {
+        self.member.url().as_str()
+    }
+
     pub fn team_id(&self) -> &str {
         self.member.team_id()
     }

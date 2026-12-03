@@ -108,11 +108,7 @@ final class AccessRequestsModel {
             let own = try? ownerKeys.publicKey(keyID: enrolled.key_id) else { return false }
       return key == own
     }
-    guard unavailable == nil, request.card.valid_answers.contains(.allow_once),
-      let key = request.answer_key.flatMap(Base64URL.decode),
-      let signer = signers.signer(team: request.card.team_id, registered: key)
-    else { return false }
-    return signer.canSignAccess
+    return false
   }
   func actionable(_ request: RelayAccessRequest, at date: Date = .now) -> Bool {
     unavailable == nil
@@ -136,7 +132,9 @@ final class AccessRequestsModel {
       return
     }
     if choice == .allow_once, !canAllow(request) {
-      messages[request.id] = "Allow once needs Face ID on this iPhone. Deny or review on the Mac."
+      messages[request.id] = request.owner_approval == nil
+        ? "Reconnect this iPhone with owner approval to allow access. Deny or review on the Mac."
+        : "Allow once needs Face ID on this iPhone. Deny or review on the Mac."
       return
     }
     generation += 1
@@ -160,7 +158,7 @@ final class AccessRequestsModel {
       let prepared = try await service.accessRequestPrepare(request, choice: choice)
       guard current == generation, prepared.digest == request.digest,
         prepared.needs_face_id == (choice == .allow_once),
-        let bytes = Base64URL.decode(prepared.bytes)
+        Base64URL.decode(prepared.bytes) != nil
       else { return }
       try prepared.validateApproval(for: request, choice: choice)
       let started = ContinuousClock.now
@@ -188,20 +186,7 @@ final class AccessRequestsModel {
             reason: "allow one scoped use attempt by \(ApprovalPrompt.shortName(request.card.agent.name))")
         } onCancel: { attempt.cancel() }
       } else if choice == .allow_once {
-        guard let key = request.answer_key.flatMap(Base64URL.decode),
-          let signer = signers.signer(team: request.card.team_id, registered: key),
-          try signer.publicKey() == key
-        else { throw CompanionKeyError.biometryChanged }
-        messages[request.id] = "Face ID — allow one scoped use attempt"
-        signature = try await withTaskCancellationHandler {
-          try await signer.signAccess(
-            bytes,
-            reason:
-              "allow one scoped use attempt by \(ApprovalPrompt.shortName(request.card.agent.name))",
-            authentication: auth)
-        } onCancel: {
-          auth.cancel()
-        }
+        throw VaultError(.notAllowed, "Reconnect this iPhone with owner approval to allow access. Nothing was sent.")
       } else {
         signature = nil
       }

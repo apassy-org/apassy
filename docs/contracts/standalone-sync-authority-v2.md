@@ -112,9 +112,14 @@ writer can sign v2 heads, but cannot enroll another writer or restore a revoked 
 The reusable protocol caps each signed record at 8192 JSON bytes, each verified
 log at 128 records and 1 MiB, and all historical/live writers at 64. PKCS#8 input is
 bounded to 4096 bytes; it is stored only through protected device-local persistence.
-Exceeding a limit fails closed without replacing keys or truncating history.
-Capacity exhaustion requires a separately approved authority lifecycle operation;
-this module supplies no implicit rollover or relay-controlled reset.
+Every accepted log prefix reserves one record and the worst-case encoded signed
+revocation bytes (including its JSON separator) for each remaining live writer.
+Checkpoint and enrollment records cannot consume that reserve; terminal
+revocations can use it even at the capacity boundary. Exceeding a limit fails
+atomically without replacing keys or truncating history, and exact retries remain
+idempotent. Exhausting unreserved capacity requires a separately approved
+authority lifecycle operation; this module supplies no implicit rollover or
+relay-controlled reset.
 
 These limits leave room inside the existing 2 MiB HTTP response bound and do not
 increase the vault snapshot or HTTP header bounds. They are resource limits, not
@@ -128,3 +133,11 @@ validation pass; source tests alone are not runtime, device or live deployment
 acceptance. Like any pinned append-only log, a reader detects rollback relative to
 what it has already learned; it cannot discover an update withheld from all of its
 trusted channels solely from an old but authentic record.
+
+The ordinary client integration fixtures in `tests/relay_sync.rs` use the actual
+owner gate, a disposable device-only store, root precommit at team creation, and
+an authenticated QR handoff for each new writer. The fake relay checks scoped
+login proofs and live ML-DSA heads; its legacy Questions profile grants no access
+to strict sync. Signed fork and pagination fixtures use their own enrolled
+synthetic co-keys. Explicit P-256 contract vectors and a post-activation classical
+head remain historical wire bytes and must never become live-write exceptions.

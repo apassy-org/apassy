@@ -258,7 +258,7 @@ pub struct TeamCreate {
 }
 
 /// Owner-selected root, committed by the one-use fresh team creation boundary.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StandaloneRoot {
     pub origin: String,
@@ -318,6 +318,12 @@ pub struct TeamCreatedRef<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectCreate {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standalone_sync: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_root: Option<StandaloneRoot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_signature: Option<String>,
     /// `1`.
     pub v: u32,
     /// The team name. 1 to 64 bytes, no control character.
@@ -504,7 +510,7 @@ pub struct LinkRequest {
     #[serde(default)]
     pub approval_enrollment: Option<apassy::questions::device_link::ApprovalLinkEnrollment>,
     #[serde(default)]
-    pub standalone_enrollment: Option<apassy::sync::relay::standalone_pair::Enrollment>,
+    pub standalone_enrollment: Option<apassy::sync::StandalonePairEnrollment>,
 }
 
 /// Write side of `LinkRequest`.
@@ -576,7 +582,7 @@ pub struct LinkView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_enrollment: Option<apassy::questions::device_link::ApprovalLinkEnrollment>,
     #[serde(default)]
-    pub standalone_enrollment: Option<apassy::sync::relay::standalone_pair::Enrollment>,
+    pub standalone_enrollment: Option<apassy::sync::StandalonePairEnrollment>,
 }
 
 /// `POST /v1/joins/{id}/confirm` and `POST /v1/devices/links/{id}/confirm`: the two

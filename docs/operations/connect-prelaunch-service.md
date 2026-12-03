@@ -57,6 +57,44 @@ through the trusted operator channel. Install that object in the native host's
 `APASSY_CONNECT_SERVICE_IDENTITY` configuration. Never obtain it from the service's
 first TLS connection. Set the client origin to exactly the object’s origin.
 
+For an installer with several first-party origins, supply
+`APASSY_FIRST_PARTY_SERVICE_IDENTITIES` **at Rust compile time** as a JSON array
+of those verified `{ "origin", "leaf_sha256" }` objects. For example, collect the
+public objects into an operator-owned `service-identities.json` outside the
+checkout and export its exact JSON to that build input before building the
+shared Rust core for each desktop/CLI/phone/watch target. This is public trust
+material, never a private key. The signed phone/watch binary embeds it; it does
+not depend on an environment variable being present on an installed device.
+The real `CoreVaultService` and `WatchCoreService` constructors use this same core;
+no extra Swift property or downloaded configuration is needed.
+
+The list accepts at most 32 entries and 16 KiB of combined JSON. Every origin
+must be canonical HTTPS (no path, trailing slash or explicit default `:443`),
+and every fingerprint must be the full canonical SHA-256 leaf hash. Duplicate
+origins, malformed entries, or excess limits reject the entire list before use.
+The legacy compile-time `APASSY_CONNECT_SERVICE_IDENTITY` single object still
+works; an origin repeated across both formats is rejected too. Trusted native
+hosts may atomically rotate a validated batch with `install_service_identities`;
+the existing single-object `connect_service_identity` core input still requires
+the configured Connect origin to match exactly.
+
+The plural process environment variable is never read at runtime. The legacy
+singular runtime variable remains an explicit self-host owner configuration and
+must match the requested origin. It cannot provide trust for the reserved hosted
+`apassy-relay.wyderka.cc`, `apassy.wyderka.cc` or its subdomains, including push,
+on any port. Hosted trust comes from the embedded installer input or an explicitly
+trusted host installation. No hosted deployment fingerprint is supplied here.
+
+The same requirement applies to unpinned first-party Questions memberships,
+relay membership sign-in, and push gateway/Worker requests, including restored
+memberships and queued retries. Paired nodes retain their independently paired
+full leaf pin; explicit HTTP loopback fixtures remain local. Provision each
+service origin independently through the trusted host installer (or the explicit
+self-host configuration above). No production service pin is supplied by this
+repository. A push Worker behind ordinary Web PKI cannot currently accept these
+strict clients: its operator must provide the reviewed strict TLS endpoint or
+ciphertext carrier before push is available. External provider TLS is separate.
+
 `serve` runs until Enter or stdin EOF and then stops its connections and relay.
 The TLS bind is always loopback. A separately authorized fixed-target ciphertext
 carrier can target that local listener; it must preserve the configured logical

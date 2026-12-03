@@ -18,8 +18,9 @@
 //!   `GET /v1/questions`), opens and checks each card ([`open_question`]), and keeps the
 //!   open ones in the view ([`QuestionsView::remote`]): Decisions lists them next to the
 //!   questions of this Mac. [`QuestionsWorker::answering`] gives what it takes to answer
-//!   one from this Mac ([`RemoteAnswering::send`], signed with the relay key of this Mac,
-//!   an approving answer only with a fresh owner check).
+//!   one from this Mac ([`RemoteAnswering::send`], signed with the relay key of this Mac;
+//!   an approving answer additionally requires an independently enrolled writer co-key
+//!   and a fresh local owner check).
 //!
 //! Three more threads carry the feeds of the agents (contract relay-feed-v1): the
 //! publisher (`super::feed`), which puts the sealed feed of this Mac on the relay after a
@@ -538,7 +539,7 @@ impl Remote {
         let mut invalid = false;
         let mut deferred: Option<u64> = None;
         for record in &list.questions {
-            if record.key_id == crate::relay::pairing::HANDOFF_KEY_ID
+            if crate::relay::pairing::is_pairing_control_key(&record.key_id)
                 || record.state != "open"
                 || record.expires_at <= now
             {
@@ -679,16 +680,49 @@ impl RemoteAnswering {
         choice: Choice,
         proof: Option<OwnerProof>,
     ) -> Result<AnswerReceipt, AnswerError> {
-        let result = answer_from_mac(
-            &self.client,
-            &self.question,
-            &self.by,
-            choice,
-            unix_now(),
-            &self.keys,
-            proof,
-            &self.epoch,
-        );
+        let result = if choice.needs_owner_check() {
+            let shared = self.shared.upgrade().ok_or(AnswerError::Gone)?;
+            if proof.is_none() {
+                return Err(AnswerError::NeedsOwnerCheck);
+            }
+            let (prepared, signature) = super::mac_run_proof::with_fresh_authority(
+                &shared.vault,
+                &self.epoch,
+                &self.by,
+                &self.question.team_id,
+                |vault, _, _, _| {
+                    Ok(super::mac_run_proof::prepare_mac_run(
+                        vault,
+                        &self.client,
+                        &self.question,
+                        &self.by,
+                        choice,
+                        unix_now(),
+                        proof,
+                        &self.epoch,
+                    ))
+                },
+            )
+            .map_err(|_| AnswerError::PostQuantumEnrollmentRequired)??;
+            super::answer::send_answer(
+                &self.client,
+                &self.question,
+                &prepared,
+                &signature,
+                &self.keys,
+            )
+        } else {
+            answer_from_mac(
+                &self.client,
+                &self.question,
+                &self.by,
+                choice,
+                unix_now(),
+                &self.keys,
+                proof,
+                &self.epoch,
+            )
+        };
         if let Some(shared) = self.shared.upgrade() {
             match &result {
                 // No receipt yet: the asking Mac checks the answer, and only the run going
@@ -714,7 +748,6 @@ pub struct CredentialAnswering {
     /// The trusted device UUID of this Mac.
     by: String,
     keys: Vec<QuestionKey>,
-    epoch: [u8; 32],
     shared: Weak<Shared>,
 }
 
@@ -751,14 +784,13 @@ impl CredentialAnswering {
         &self,
         choice: super::credential_request::Choice,
         values: Vec<super::credential_request::AnswerValue>,
-        proof: Option<OwnerProof>,
+        _proof: Option<OwnerProof>,
     ) -> Result<AnswerReceipt, AnswerError> {
         use super::credential_request::{Answer, Choice, Error};
         if choice == Choice::Save {
-            proof
-                .ok_or(AnswerError::NeedsOwnerCheck)?
-                .check(&self.owner_action(), &self.epoch)
-                .map_err(|_| AnswerError::NeedsOwnerCheck)?;
+            // The relay bearer and a local UI check do not supply an independently
+            // enrolled remote owner proof. Direct fills on the asking Mac still work.
+            return Err(AnswerError::Unbuildable);
         }
         let card = &self.remote.card;
         let mut answer = Answer::prepare(card, &self.by, choice, values, unix_now()).map_err(
@@ -2565,7 +2597,6 @@ impl Shared {
             remote,
             by: active.me.uuid.clone(),
             keys: key.into_iter().collect(),
-            epoch: active.epoch,
             shared: Arc::downgrade(me),
         })
     }
@@ -2814,6 +2845,28 @@ mod receive_tests {
             settled_at: None,
             settle: None,
         }
+    }
+
+    #[test]
+    fn exact_pairing_control_markers_never_become_unreadable_user_questions() {
+        let now = 1_790_000_000;
+        let mut remote = Remote::default();
+        let mut old = sealed_record(1, now);
+        old.key_id = crate::relay::pairing::HANDOFF_KEY_ID.into();
+        let mut standalone = sealed_record(2, now);
+        standalone.key_id = crate::relay::pairing::STANDALONE_HANDOFF_KEY_ID.into();
+        let genuine = sealed_record(3, now);
+        let list = QuestionList {
+            seq: 3,
+            questions: vec![old, standalone, genuine.clone()],
+        };
+        assert!(!remote.receive_list(&list, 0, "t_synthetic1", &[], &[], now));
+        assert_eq!(remote.since, 3);
+        assert_eq!(remote.pending.len(), 1);
+        assert_eq!(
+            remote.pending.get(&genuine.qid).unwrap().reason,
+            Unreadable::NoKey
+        );
     }
 
     #[test]

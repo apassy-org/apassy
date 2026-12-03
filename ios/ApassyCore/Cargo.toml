@@ -27,6 +27,8 @@ default = ["openssl"]
 openssl = ["apassy/openssl"]
 
 [dev-dependencies]
+# Synthetic ML-DSA owner enrollment and proof fixtures use the workspace version.
+aws-lc-rs = "=1.19.0"
 # tests/connect_dial.rs (plan s7 unit I2): the loopback Connect is the relay crate's own
 # server with the account routes and the tunnel. A workspace member, no new crate.
 apassy-relay = { path = "../../crates/apassy-relay" }

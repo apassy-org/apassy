@@ -359,6 +359,10 @@ final class AgentsModel {
         if !entry.registered {
             return "This iPhone can remove exceptions once the vault has synced from the Mac that confirmed it."
         }
+        if exception.kind.needsFaceID,
+            vaults.first(where: { $0.vaultID == entry.vaultID })?.ownerApproval == nil {
+            return "Reconnect this iPhone with owner approval to remove this rule."
+        }
         if exception.kind.needsFaceID, !entry.answerKey {
             return "Connect this iPhone again on a Mac to use Face ID here."
         }
@@ -525,15 +529,7 @@ final class AgentsModel {
                     reason: prepared.faceIDReason.isEmpty ? Self.faceIDReason(agent: agent) : prepared.faceIDReason)
             } onCancel: { attempt.cancel() }
         }
-        let registered = registeredKey(vaultID, prepared.teamID)
-        guard let signer = signers.signer(team: prepared.teamID, registered: registered) else {
-            throw VaultError(.notRegistered, QuestionsModel.noKeyText)
-        }
-        if let registered, try signer.publicKey() != registered {
-            throw VaultError(.notRegistered, QuestionsModel.keyChangedText)
-        }
-        let reason = prepared.faceIDReason.isEmpty ? Self.faceIDReason(agent: agent) : prepared.faceIDReason
-        return try await signer.sign(Data(prepared.actionString.utf8), reason: reason)
+        throw VaultError(.notAllowed, "Reconnect this iPhone with owner approval to remove this rule. Nothing was sent.")
     }
 
     /// The reason of the Face ID prompt when the core gives none (contract section 5.12).

@@ -373,7 +373,7 @@ struct JoinFlowView: View {
             if model.offersICloud {
                 Button {
                     Task {
-                        await model.endJoin()
+                        guard await model.endJoin() else { return }
                         root?.approvalsFromICloud()
                     }
                 } label: {

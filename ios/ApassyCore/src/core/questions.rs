@@ -2219,7 +2219,7 @@ impl Core {
                     continue;
                 }
                 last = last.max(record.seq);
-                if record.key_id == apassy::relay::pairing::HANDOFF_KEY_ID {
+                if apassy::relay::pairing::is_pairing_control_key(&record.key_id) {
                     continue;
                 }
                 if let Some(old) = context.records.get(&record.qid) {
@@ -2499,6 +2499,12 @@ impl Core {
             &card,
         )
         .map_err(CoreError::invalid)?;
+        if choice.needs_face_id() && using.keys.owner_approval.is_none() {
+            return Err(CoreError::new(
+                "owner_approval_required",
+                "Reconnect this iPhone with owner approval to approve requests. Nothing was sent.",
+            ));
+        }
         if self.request_history_enabled || self.request_history_required {
             let mut state = guard(&self.questions);
             let context = state.context_mut(&using.vault_id, &using.member)?;
@@ -2573,6 +2579,12 @@ impl Core {
         }
         let choice = ConnectChoice::parse(&answer.kind)
             .ok_or_else(|| CoreError::invalid("This question does not offer this answer."))?;
+        if choice.needs_face_id() && using.keys.owner_approval.is_none() {
+            return Err(CoreError::new(
+                "owner_approval_required",
+                "Reconnect this iPhone with owner approval to allow Connect requests. Nothing was sent.",
+            ));
+        }
         if record.answered.is_some() {
             return Err(CoreError::new(
                 "already_answered",
@@ -2625,27 +2637,25 @@ impl Core {
         let member = &ready.using.member;
         let keys = &ready.using.keys;
         let signature = if prepared.needs_face_id {
-            let answer_key = ready.own.answer_key.as_deref().ok_or_else(not_registered)?;
+            let enrollment = keys.owner_approval.as_ref().ok_or_else(||
+                CoreError::new("owner_approval_required",
+                    "Reconnect this iPhone with owner approval to approve requests. Nothing was sent."))?;
             let signature = answer
                 .signature
                 .as_deref()
                 .and_then(decode_b64u)
                 .ok_or_else(|| CoreError::invalid("This answer needs Face ID."))?;
-            let valid = if let Some(enrollment) = &keys.owner_approval {
-                apassy::questions::owner_approval_v2::verify_authority(
-                    enrollment,
-                    &ready.own,
-                    apassy::questions::owner_approval_v2::Purpose::ConnectAllow,
-                    &keys.team_id,
-                    prepared.answer_string.as_bytes(),
-                    time.saturating_add(61),
-                    &signature,
-                    now(),
-                )
-                .is_ok()
-            } else {
-                verify_signature(answer_key, prepared.answer_string.as_bytes(), &signature)
-            };
+            let valid = apassy::questions::owner_approval_v2::verify_authority(
+                enrollment,
+                &ready.own,
+                apassy::questions::owner_approval_v2::Purpose::ConnectAllow,
+                &keys.team_id,
+                prepared.answer_string.as_bytes(),
+                time.saturating_add(61),
+                &signature,
+                now(),
+            )
+            .is_ok();
             if !valid {
                 return Err(CoreError::new(
                     "not_registered",
@@ -2784,27 +2794,25 @@ impl Core {
         let member = &ready.using.member;
         let keys = &ready.using.keys;
         let signature = if prepared.needs_face_id {
-            let answer_key = ready.own.answer_key.as_deref().ok_or_else(not_registered)?;
+            let enrollment = keys.owner_approval.as_ref().ok_or_else(||
+                CoreError::new("owner_approval_required",
+                    "Reconnect this iPhone with owner approval to approve requests. Nothing was sent."))?;
             let signature = answer
                 .signature
                 .as_deref()
                 .and_then(decode_b64u)
                 .ok_or_else(|| CoreError::invalid("This answer needs Face ID."))?;
-            let valid = if let Some(enrollment) = &keys.owner_approval {
-                apassy::questions::owner_approval_v2::verify_authority(
-                    enrollment,
-                    &ready.own,
-                    apassy::questions::owner_approval_v2::Purpose::Question,
-                    &keys.team_id,
-                    prepared.answer_string.as_bytes(),
-                    time.saturating_add(61),
-                    &signature,
-                    now(),
-                )
-                .is_ok()
-            } else {
-                verify_signature(answer_key, prepared.answer_string.as_bytes(), &signature)
-            };
+            let valid = apassy::questions::owner_approval_v2::verify_authority(
+                enrollment,
+                &ready.own,
+                apassy::questions::owner_approval_v2::Purpose::Question,
+                &keys.team_id,
+                prepared.answer_string.as_bytes(),
+                time.saturating_add(61),
+                &signature,
+                now(),
+            )
+            .is_ok();
             if !valid {
                 return Err(CoreError::new(
                     "not_registered",

@@ -41,7 +41,9 @@ use crate::server::store::{db, to_i, to_u};
 
 /// The largest ciphertext of a feed, an action, and a settle (plaintext + 16).
 pub const MAX_FEED_BYTES: usize = 262_144;
-pub const MAX_ACTION_BYTES: usize = 8_434;
+// Original action budget plus b64u(APQ2 || ML-DSA-65) minus old DER text,
+// plus the unchanged AEAD tag. Keep relay-feed-v1 section 6.3 in sync.
+pub const MAX_ACTION_BYTES: usize = 4096 + ((4 + 3309) * 4 + 2) / 3 - 96 + 16;
 pub const MAX_SETTLE_BYTES: usize = 1_040;
 /// The largest `seq`: 2^53 - 1, so every client reads it as an exact number.
 pub const MAX_SEQ: u64 = (1 << 53) - 1;

@@ -1756,7 +1756,6 @@ impl Vault {
     /// capsule. Callers must never pass an unverified relay advertisement here.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn register_owner_confirmed_approval_device(
         &mut self,
         uuid: &str,

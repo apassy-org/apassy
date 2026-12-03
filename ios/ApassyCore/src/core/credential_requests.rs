@@ -193,6 +193,12 @@ impl Core {
             return Err(unavailable());
         }
         let own = using.keys.own_row_as(self.role)?;
+        if kind == credential::Choice::Save && using.keys.owner_approval.is_none() {
+            return Err(CoreError::new(
+                "owner_approval_required",
+                "Reconnect this iPhone with owner approval to save credentials. Nothing was sent.",
+            ));
+        }
         if own.relay_devices.get(&using.keys.team_id) != Some(&using.keys.device_id)
             || own.sign_key != using.member.public_key()
             || (kind == credential::Choice::Save

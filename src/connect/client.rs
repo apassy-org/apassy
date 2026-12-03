@@ -96,11 +96,53 @@ fn service_identities() -> &'static RwLock<BTreeMap<String, Pin>> {
 /// Replacing an origin's pin revokes the old pin for subsequent HTTP requests and
 /// WebSocket reconnects. Existing connections must be stopped by the host at rotation.
 pub fn install_service_identity(identity: &ConnectServiceIdentity) -> Result<(), ConnectError> {
-    let (origin, pin) = identity.checked()?;
+    install_service_identities(std::slice::from_ref(identity))
+}
+
+/// Maximum size of a trusted installer list (public origins and pins only).
+const MAX_SERVICE_IDENTITIES: usize = 32;
+const MAX_SERVICE_IDENTITIES_BYTES: usize = 16 * 1024;
+
+fn checked_service_identities(
+    identities: &[ConnectServiceIdentity],
+) -> Result<BTreeMap<String, Pin>, ConnectError> {
+    if identities.len() > MAX_SERVICE_IDENTITIES
+        || identities
+            .iter()
+            .map(|identity| {
+                identity
+                    .origin
+                    .len()
+                    .saturating_add(identity.leaf_sha256.len())
+            })
+            .try_fold(0usize, |total, length| total.checked_add(length))
+            .is_none_or(|length| length > MAX_SERVICE_IDENTITIES_BYTES)
+    {
+        return Err(identity_error("connect_service_identity_invalid"));
+    }
+    let mut checked = BTreeMap::new();
+    for identity in identities {
+        let (origin, pin) = identity
+            .checked()
+            .map_err(|_| identity_error("connect_service_identity_invalid"))?;
+        if checked.insert(origin, pin).is_some() {
+            return Err(identity_error("connect_service_identity_duplicate"));
+        }
+    }
+    Ok(checked)
+}
+
+/// Atomically install a bounded list from a trusted native host. Validate every
+/// entry before replacing any pin. Existing identities outside the list remain.
+/// The same trust rules as [`install_service_identity`] apply to every entry.
+pub fn install_service_identities(
+    identities: &[ConnectServiceIdentity],
+) -> Result<(), ConnectError> {
+    let checked = checked_service_identities(identities)?;
     service_identities()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(origin, pin);
+        .extend(checked);
     Ok(())
 }
 
@@ -111,7 +153,76 @@ fn identity_error(code: &str) -> ConnectError {
     }
 }
 
+// Both inputs are compile-time installer data, shared by desktop, relay CLI and
+// the Rust core linked into the signed phone/watch apps. Process environment with
+// the plural name is deliberately never read.
+fn build_service_identities(
+    list: Option<&str>,
+    single: Option<&str>,
+) -> Result<BTreeMap<String, Pin>, ConnectError> {
+    let total = list
+        .map_or(0, str::len)
+        .saturating_add(single.map_or(0, str::len));
+    if total > MAX_SERVICE_IDENTITIES_BYTES {
+        return Err(identity_error("connect_service_identity_invalid"));
+    }
+    let mut entries: Vec<ConnectServiceIdentity> = match list {
+        Some(json) => serde_json::from_str(json)
+            .map_err(|_| identity_error("connect_service_identity_invalid"))?,
+        None => Vec::new(),
+    };
+    if let Some(json) = single {
+        entries.push(
+            serde_json::from_str(json)
+                .map_err(|_| identity_error("connect_service_identity_invalid"))?,
+        );
+    }
+    checked_service_identities(&entries)
+}
+
+/// Validate the complete embedded installer input before a native core starts.
+/// It installs no runtime override and never learns identities from the network.
+pub fn validate_installer_service_identities() -> Result<(), ConnectError> {
+    build_service_identities(
+        option_env!("APASSY_FIRST_PARTY_SERVICE_IDENTITIES"),
+        option_env!("APASSY_CONNECT_SERVICE_IDENTITY"),
+    )
+    .map(|_| ())
+}
+
+fn hosted_service_origin(origin: &str) -> bool {
+    let authority = origin.strip_prefix("https://").unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    host == "apassy-relay.wyderka.cc"
+        || host == "apassy.wyderka.cc"
+        || host.ends_with(".apassy.wyderka.cc")
+}
+
+fn runtime_service_pin(origin: &str, json: &str) -> Result<Pin, ConnectError> {
+    if hosted_service_origin(origin) {
+        return Err(identity_error("connect_service_identity_missing"));
+    }
+    if json.len() > MAX_SERVICE_IDENTITIES_BYTES {
+        return Err(identity_error("connect_service_identity_invalid"));
+    }
+    let identity: ConnectServiceIdentity = serde_json::from_str(json)
+        .map_err(|_| identity_error("connect_service_identity_invalid"))?;
+    let (bound, pin) = identity
+        .checked()
+        .map_err(|_| identity_error("connect_service_identity_invalid"))?;
+    if bound != origin {
+        return Err(identity_error("connect_service_identity_origin_mismatch"));
+    }
+    Ok(pin)
+}
+
 fn service_pin(origin: &str) -> Result<Pin, ConnectError> {
+    // Validate the full installer list even when the requested origin is an earlier
+    // valid entry. Malformed/duplicate trailing entries can never partly provision it.
+    let built = build_service_identities(
+        option_env!("APASSY_FIRST_PARTY_SERVICE_IDENTITIES"),
+        option_env!("APASSY_CONNECT_SERVICE_IDENTITY"),
+    )?;
     if let Some(pin) = service_identities()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -120,23 +231,15 @@ fn service_pin(origin: &str) -> Result<Pin, ConnectError> {
     {
         return Ok(pin);
     }
-    // Build-time configuration belongs to the trusted installer. The runtime override
-    // is explicit owner configuration for self-hosts, and cannot provision hosted trust.
-    let configured = if origin == super::DEFAULT_CONNECT_URL {
-        option_env!("APASSY_CONNECT_SERVICE_IDENTITY").map(str::to_owned)
-    } else {
-        std::env::var("APASSY_CONNECT_SERVICE_IDENTITY").ok()
-    };
-    if let Some(json) = configured {
-        let identity: ConnectServiceIdentity = serde_json::from_str(&json)
-            .map_err(|_| identity_error("connect_service_identity_invalid"))?;
-        let (bound, pin) = identity
-            .checked()
-            .map_err(|_| identity_error("connect_service_identity_invalid"))?;
-        if bound != origin {
-            return Err(identity_error("connect_service_identity_origin_mismatch"));
-        }
-        return Ok(pin);
+    if let Some(pin) = built.get(origin) {
+        return Ok(*pin);
+    }
+    // Runtime overrides are owner configuration for self-hosts only. Hosted Connect,
+    // Questions and push never accept pins from a process-environment override.
+    if !hosted_service_origin(origin)
+        && let Ok(json) = std::env::var("APASSY_CONNECT_SERVICE_IDENTITY")
+    {
+        return runtime_service_pin(origin, &json);
     }
     Err(identity_error("connect_service_identity_missing"))
 }
@@ -1427,6 +1530,102 @@ impl ConnectClient {
 #[cfg(test)]
 mod service_identity_tests {
     use super::*;
+
+    #[test]
+    fn installer_list_is_bounded_exact_and_validated_as_one_unit() {
+        let identity = |origin: &str| ConnectServiceIdentity {
+            origin: origin.to_owned(),
+            leaf_sha256: Pin::of_certificate(origin.as_bytes()).text(),
+        };
+        let connect = identity(super::super::DEFAULT_CONNECT_URL);
+        let push = identity("https://push.apassy.wyderka.cc");
+        let json = serde_json::to_string(&[&connect, &push]).unwrap();
+        let valid = build_service_identities(Some(&json), None).unwrap();
+        assert_eq!(valid.len(), 2);
+        assert_eq!(valid[&push.origin], push.checked().unwrap().1);
+        let singular = serde_json::to_string(&connect).unwrap();
+        assert_eq!(
+            build_service_identities(None, Some(&singular))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            build_service_identities(Some(&json), Some(&singular)).is_err(),
+            "duplicate across formats"
+        );
+        let duplicate = serde_json::to_string(&[&push, &push]).unwrap();
+        assert!(build_service_identities(Some(&duplicate), None).is_err());
+        for malformed in [
+            "[",
+            "{}",
+            "null",
+            r#"[{"origin":"https://push.apassy.wyderka.cc","leaf_sha256":"short"}]"#,
+        ] {
+            assert!(build_service_identities(Some(malformed), None).is_err());
+        }
+        let noncanonical =
+            serde_json::to_string(&[identity("https://identity.example:443")]).unwrap();
+        assert!(build_service_identities(Some(&noncanonical), None).is_err());
+        let oversized = " ".repeat(MAX_SERVICE_IDENTITIES_BYTES + 1);
+        assert!(build_service_identities(Some(&oversized), None).is_err());
+        let excess: Vec<_> = (0..=MAX_SERVICE_IDENTITIES)
+            .map(|index| identity(&format!("https://identity-{index}.example")))
+            .collect();
+        assert!(checked_service_identities(&excess).is_err());
+        for origin in [
+            connect.origin.as_str(),
+            push.origin.as_str(),
+            "https://push.apassy.wyderka.cc:8443",
+        ] {
+            let json = serde_json::to_string(&identity(origin)).unwrap();
+            assert!(
+                runtime_service_pin(origin, &json).is_err(),
+                "runtime cannot provision hosted origin"
+            );
+        }
+        let self_host = identity("https://owner-service.example:9443");
+        let json = serde_json::to_string(&self_host).unwrap();
+        assert_eq!(
+            runtime_service_pin(&self_host.origin, &json).unwrap(),
+            self_host.checked().unwrap().1
+        );
+        assert!(runtime_service_pin("https://other-owner.example:9443", &json).is_err());
+    }
+
+    #[test]
+    fn trusted_host_list_rotation_is_atomic_on_invalid_or_duplicate_entries() {
+        let origin = "https://atomic-service-list.example";
+        let before = ConnectServiceIdentity {
+            origin: origin.into(),
+            leaf_sha256: Pin::of_certificate(b"old synthetic leaf").text(),
+        };
+        let after = ConnectServiceIdentity {
+            origin: origin.into(),
+            leaf_sha256: Pin::of_certificate(b"new synthetic leaf").text(),
+        };
+        install_service_identity(&before).unwrap();
+        let malformed = ConnectServiceIdentity {
+            origin: "https://invalid-service-list.example".into(),
+            leaf_sha256: "short".into(),
+        };
+        assert!(install_service_identities(&[after.clone(), malformed]).is_err());
+        assert_eq!(
+            service_identities().read().unwrap()[origin],
+            before.checked().unwrap().1
+        );
+        assert!(install_service_identities(&[after.clone(), after.clone()]).is_err());
+        assert_eq!(
+            service_identities().read().unwrap()[origin],
+            before.checked().unwrap().1
+        );
+        install_service_identities(&[after.clone()]).unwrap();
+        assert_eq!(
+            service_identities().read().unwrap()[origin],
+            after.checked().unwrap().1
+        );
+        service_identities().write().unwrap().remove(origin);
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -1584,7 +1783,9 @@ mod service_identity_tests {
 
     #[test]
     fn no_built_in_placeholder_or_remote_plaintext_service_identity() {
-        if option_env!("APASSY_CONNECT_SERVICE_IDENTITY").is_none() {
+        if option_env!("APASSY_CONNECT_SERVICE_IDENTITY").is_none()
+            && option_env!("APASSY_FIRST_PARTY_SERVICE_IDENTITIES").is_none()
+        {
             assert!(matches!(service_tls(super::super::DEFAULT_CONNECT_URL),
                 Err(ConnectError::Refused { status: 0, code })
                     if code == "connect_service_identity_missing"));

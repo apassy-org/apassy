@@ -396,6 +396,10 @@ fn call_marked_with<T: DeserializeOwned>(
     scope: Option<&str>,
     marker: Option<&str>,
 ) -> (Result<T, ApiError>, bool) {
+    // This dispatcher is only for the first-party relay protocol, including the
+    // first join/create call before a Session exists. Preserve paired node pins.
+    let authenticated = url.clone().require_first_party_identity();
+    let url = &authenticated;
     let key = scope.map_or_else(|| url.as_str().to_owned(), |scope| scope_key(url, scope));
     let mut attempt = 0;
     loop {
@@ -727,7 +731,7 @@ impl Session {
         device_id: Option<u64>,
     ) -> Self {
         Self {
-            url,
+            url: url.require_first_party_identity(),
             team_id: team_id.to_owned(),
             key: key.into(),
             device_id: Mutex::new(device_id),
@@ -981,10 +985,10 @@ impl Session {
     /// `Relay(JoinPending)`.
     fn sign_in(&self, deadline: Option<Instant>) -> Result<Token, ApiError> {
         let public_key = self.key.public_key_b64u();
-        if self.uses_standalone_sync() {
-            if let Some(device_id) = self.device_id() {
-                self.load_standalone_authority(device_id)?;
-            }
+        if self.uses_standalone_sync()
+            && let Some(device_id) = self.device_id()
+        {
+            self.load_standalone_authority(device_id)?;
         }
         let mut request = json_request(
             "POST",
@@ -3747,6 +3751,10 @@ impl RelaySync {
 
     /// Create a standalone team only after the owner approved the generated local
     /// root and writer keys. Persist its authenticated registry before the first login.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the setup separately binds the vault slot, team invitation and owner proof"
+    )]
     pub fn create_team_standalone_shared(
         &self,
         slot: &Mutex<Option<Vault>>,
@@ -3761,7 +3769,13 @@ impl RelaySync {
         if self.state()?.is_some() {
             return Err(SyncError::AlreadyEnabled);
         }
-        let mut vault = SharedSlot { slot, accept };
+        let expected = pending.action();
+        let authorized_accept =
+            |vault: &Vault| accept(vault) && proof.check(&expected, &vault.epoch()).is_ok();
+        let mut vault = SharedSlot {
+            slot,
+            accept: authorized_accept,
+        };
         let local = vault.with(|vault| {
             self.require_unlocked(vault)?;
             pending.authorize(proof, &vault.epoch())?;
@@ -3778,6 +3792,48 @@ impl RelaySync {
             self.finish_enable(&mut vault, Arc::new(session), &local.vault_id, team, None)?;
         // Enrollment is committed. A failed cleanup must not report it as failed or
         // cause another team to be created; the retry record remains device-protected.
+        let _ = pending.forget_pending();
+        Ok(report)
+    }
+
+    /// Owner-approved fresh codeless setup on a self-host deployment whose existing
+    /// free-Connect policy permits it. Existing memberships/legacy pending attempts
+    /// never silently create a second team or acquire a new root through recovery.
+    pub fn create_team_standalone_codeless_shared(
+        &self,
+        slot: &Mutex<Option<Vault>>,
+        accept: impl Fn(&Vault) -> bool,
+        vault_name: &str,
+        pending: &super::standalone_bootstrap::PendingBootstrap,
+        proof: &crate::broker::approvals::OwnerProof,
+    ) -> Result<RelayEnableReport, crate::relay::connect::ConnectError> {
+        let _run = self.run_shared()?;
+        if self.state()?.is_some() {
+            return Err(SyncError::AlreadyEnabled.into());
+        }
+        let mut vault = SharedSlot { slot, accept };
+        let local = vault.with(|vault| {
+            self.require_unlocked(vault)?;
+            if vault.pending_connect()?.is_some()
+                || crate::relay::membership::existing_questions_team(vault)?.is_some()
+            {
+                return Err(SyncError::StandaloneEnrollmentRequired);
+            }
+            pending.authorize(proof, &vault.epoch())?;
+            Ok(vault.sync_identity()?)
+        })?;
+        let url = self.config.relay_url()?;
+        if crate::relay::membership::on_hosted_relay(url.as_str()) {
+            return Err(SyncError::Relay(RelayRefusal::FreeEnded).into());
+        }
+        let (_, session) = pending.create_codeless(&url)?;
+        let report = self.finish_enable(
+            &mut vault,
+            Arc::new(session),
+            &local.vault_id,
+            clean_name(vault_name, "Vault"),
+            None,
+        )?;
         let _ = pending.forget_pending();
         Ok(report)
     }
@@ -4489,10 +4545,10 @@ impl PendingJoin {
         }
         match self.session.bearer(None) {
             Ok(_) => {
-                if let Some(pending) = &self.standalone {
-                    if !pending.receive(&self.session)? {
-                        return waiting();
-                    }
+                if let Some(pending) = &self.standalone
+                    && !pending.receive(&self.session)?
+                {
+                    return waiting();
                 }
                 *lock(&self.retry) = (Instant::now(), Duration::ZERO);
                 Ok(Some(JoinedDevice {
@@ -5295,11 +5351,15 @@ mod tests {
         ));
         *lock(&sync.session) = Some(Arc::clone(&session));
         assert!(Arc::ptr_eq(&sync.session(&vault).unwrap(), &session));
-        vault
-            .conn_ref()
-            .unwrap()
-            .execute("INSERT INTO standalone_sync_restore VALUES(1)", [])
-            .unwrap();
+        let backup = dir.path().join("backup.db");
+        vault.backup(&backup).unwrap();
+        let mut vault = Vault::restore(
+            &backup,
+            &dir.path().join("restored-copy.db"),
+            "synthetic-session-restore-pass",
+        )
+        .unwrap();
+        vault.unlock("synthetic-session-restore-pass").unwrap();
         assert!(matches!(
             sync.session(&vault),
             Err(SyncError::StandaloneEnrollmentRequired)

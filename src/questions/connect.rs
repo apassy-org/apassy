@@ -309,14 +309,11 @@ fn judge_answer_enrolled(
     {
         return refuse(&name, "the answer is too old");
     }
-    let key = match choice {
-        ConnectChoice::Allow => device.answer_key.as_deref(),
-        ConnectChoice::Deny => Some(device.sign_key.as_slice()),
-    };
     let text = connect_answer_string(&body.by, team_id, qid, choice, digest, body.time);
-    let valid = if choice == ConnectChoice::Allow
-        && let Some(enrollment) = enrollments.get(&device.uuid)
-    {
+    let valid = if choice == ConnectChoice::Allow {
+        let Some(enrollment) = enrollments.get(&device.uuid) else {
+            return refuse(&name, "owner approval enrollment is required");
+        };
         text.as_ref().is_some_and(|text| {
             crate::questions::owner_approval_v2::verify_authority(
                 enrollment,
@@ -331,7 +328,7 @@ fn judge_answer_enrolled(
             .is_ok()
         })
     } else {
-        matches!((key, text), (Some(key), Some(text)) if verify_ecdsa(key, text.as_bytes(), &signature))
+        text.is_some_and(|text| verify_ecdsa(&device.sign_key, text.as_bytes(), &signature))
     };
     if valid {
         Ok(Verified {
@@ -650,8 +647,9 @@ impl Shared {
                     Ok(Some(enrollment)) => {
                         enrollments.insert(device.uuid.clone(), enrollment);
                     }
-                    Ok(None) => {}
-                    Err(_) => return false,
+                    // An unavailable or invalid enrollment cannot grant, but must not
+                    // block an otherwise authenticated denial.
+                    Ok(None) | Err(_) => {}
                 }
             }
             (devices, enrollments)
@@ -699,11 +697,12 @@ impl Shared {
                         .flatten()
                         .as_ref()
                         == Some(&verified.device)
-                        && vault
-                            .owner_approval_enrollment(&verified.device.uuid)
-                            .is_ok_and(|current| {
-                                current.as_ref() == enrollments.get(&verified.device.uuid)
-                            })
+                        && (verified.choice == ConnectChoice::Deny
+                            || vault
+                                .owner_approval_enrollment(&verified.device.uuid)
+                                .is_ok_and(|current| {
+                                    current.as_ref() == enrollments.get(&verified.device.uuid)
+                                }))
                 })
             };
             if !live {
@@ -887,14 +886,30 @@ mod tests {
     }
 
     #[test]
-    fn allow_needs_the_face_id_answer_key_and_deny_the_relay_key() {
+    fn unenrolled_classical_allow_is_refused_and_deny_keeps_its_relay_key() {
         let phone = phone(TrustedDeviceKind::Iphone);
         let devices = [phone.row.clone()];
         let allow = signed(&phone, &phone.answer, ConnectChoice::Allow, &digest(), NOW);
-        let verified = judge(&record(&allow, QID, 3), &devices, NOW).unwrap();
-        assert_eq!(verified.choice, ConnectChoice::Allow);
-        assert_eq!(verified.device.uuid, phone.row.uuid);
-        assert_eq!(verified.time, NOW);
+        let historical = connect_answer_string(
+            &phone.row.uuid,
+            TEAM,
+            QID,
+            ConnectChoice::Allow,
+            &digest(),
+            NOW,
+        )
+        .unwrap();
+        assert!(verify_ecdsa(
+            phone.answer.public_key(),
+            historical.as_bytes(),
+            &decode_b64u(&allow.signature).unwrap()
+        ));
+        assert_eq!(
+            judge(&record(&allow, QID, 3), &devices, NOW)
+                .unwrap_err()
+                .reason,
+            "owner approval enrollment is required"
+        );
         let deny = signed(&phone, &phone.relay, ConnectChoice::Deny, &digest(), NOW);
         assert_eq!(
             judge(&record(&deny, QID, 3), &devices, NOW).unwrap().choice,
@@ -906,7 +921,7 @@ mod tests {
             judge(&record(&forged, QID, 3), &devices, NOW)
                 .unwrap_err()
                 .reason,
-            "its signature does not verify"
+            "owner approval enrollment is required"
         );
         // A Deny signature does not make an Allow.
         let mut swapped = deny.clone();
@@ -926,12 +941,12 @@ mod tests {
     fn a_replayed_stale_or_moved_answer_does_not_count() {
         let phone = phone(TrustedDeviceKind::Iphone);
         let devices = [phone.row.clone()];
-        let allow = signed(&phone, &phone.answer, ConnectChoice::Allow, &digest(), NOW);
+        let deny = signed(&phone, &phone.relay, ConnectChoice::Deny, &digest(), NOW);
         // In its window, both ways, and not after it.
-        assert!(judge(&record(&allow, QID, 3), &devices, NOW + 60).is_ok());
-        assert!(judge(&record(&allow, QID, 3), &devices, NOW - 60).is_ok());
+        assert!(judge(&record(&deny, QID, 3), &devices, NOW + 60).is_ok());
+        assert!(judge(&record(&deny, QID, 3), &devices, NOW - 60).is_ok());
         assert_eq!(
-            judge(&record(&allow, QID, 3), &devices, NOW + 61)
+            judge(&record(&deny, QID, 3), &devices, NOW + 61)
                 .unwrap_err()
                 .reason,
             "the answer is too old"
@@ -944,7 +959,7 @@ mod tests {
                 other,
                 &key(),
                 &digest(),
-                &record(&allow, other, 3),
+                &record(&deny, other, 3),
                 &devices,
                 NOW
             )
@@ -953,7 +968,7 @@ mod tests {
             "it has a bad form"
         );
         // Moved to another device number by the relay: the AAD does not open.
-        let moved = record(&allow, QID, 3);
+        let moved = record(&deny, QID, 3);
         let mut restamped = moved.clone();
         restamped.device_id = 4;
         assert_eq!(
@@ -967,8 +982,8 @@ mod tests {
         // Another card (another digest).
         let changed = signed(
             &phone,
-            &phone.answer,
-            ConnectChoice::Allow,
+            &phone.relay,
+            ConnectChoice::Deny,
             &"0".repeat(64),
             NOW,
         );
@@ -979,7 +994,7 @@ mod tests {
             "the request changed"
         );
         // A run answer is no connect answer.
-        let mut run = allow.clone();
+        let mut run = deny.clone();
         run.kind = "approve_once".to_owned();
         assert_eq!(
             judge(&record(&run, QID, 3), &devices, NOW)
@@ -987,7 +1002,7 @@ mod tests {
                 .reason,
             "it has a bad form"
         );
-        let mut garbage = record(&allow, QID, 3);
+        let mut garbage = record(&deny, QID, 3);
         garbage.ciphertext = encode_b64u(b"not an envelope of this question");
         assert!(judge(&garbage, &devices, NOW).is_err());
     }
@@ -1121,6 +1136,19 @@ mod tests {
                 NOW,
             );
             assert_eq!(result.is_ok(), purpose == pq::Purpose::ConnectAllow);
+            assert!(
+                judge_answer(
+                    TEAM,
+                    QID,
+                    &key(),
+                    &digest(),
+                    &record(&body, QID, 3),
+                    std::slice::from_ref(&phone.row),
+                    NOW
+                )
+                .is_err(),
+                "stripped enrollment must refuse even a valid PQ proof"
+            );
         }
         let classical = signed(&phone, &phone.answer, ConnectChoice::Allow, &digest(), NOW);
         assert!(

@@ -1223,7 +1223,7 @@ fn a_structured_approval_link_is_immutable_and_requires_the_full_confirmed_diges
 /// possession proof; allocating the classical device row grants no sync authority.
 #[test]
 fn standalone_link_binds_writer_key_and_retries_confirm_without_allocating_again() {
-    use apassy::sync::{encode_b64u, relay::standalone_pair::Enrollment};
+    use apassy::sync::{StandalonePairEnrollment as Enrollment, encode_b64u};
     let mut relay = start(UpstreamOptions::default());
     enroll_owner(&mut relay);
     let key = DeviceKey::generate().unwrap();

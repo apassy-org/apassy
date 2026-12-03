@@ -10,7 +10,11 @@
 //! the key of the contract test vectors. Mac A also lists the questions of Mac B and
 //! answers them from its own waiter, as Decisions does.
 
-use crate::common::fake_relay;
+#[path = "common/approval_fixture.rs"]
+mod approval_fixture;
+
+use crate::common::{fake_relay, standalone_sync};
+use apassy::relay::pairing::PairingChannel;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -56,6 +60,8 @@ const TEAM: &str = "t_7k2m5q4x3c";
 const QID: &str = "oKGio6SlpqeoqaqrrK2urw";
 const PHONE_UUID: &str = "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
 const ASKER_UUID: &str = "0b7e5c3a-9d1f-4a2b-8c6d-4e0f1a2b3c4d";
+// Exact reserved standalone pairing transport marker, never a user question.
+const STANDALONE_HANDOFF_KEY_ID: &str = "c011ec7000000002";
 const ANSWER_PRIVATE: &str = "bb684f0551ffd30d7040500bc8fa0d83efd5dbde18ea1e253f098b6ddfca5f1b";
 const ANSWER_PUBLIC: &str =
     "BAotqUNjRqTfgIY4YuJGS5yZV2N5Jat0I5dFMlv29IqSFmgkZk2dzWe-n2AcgOt933rMrBOrK054Bc7RwNTeyts";
@@ -92,14 +98,16 @@ fn access_spam_reserves_relay_capacity_for_execution_and_connect() {
             assert!(result.ok, "{result:?}");
         }
     });
-    wait_until(|| w.relay.questions_posted() >= 1);
-    // The relay permits ten open questions from this asking device. Eight
-    // concurrent broker operations and a Connect handoff need the other nine.
+    wait_until(|| w.questions_posted() >= 1);
+    // The relay permits ten open questions from this asking device. The strict
+    // enrollment capsule already occupies one; this one access card leaves eight
+    // slots available, including the execution question tested below.
     std::thread::sleep(Duration::from_millis(750));
-    assert_eq!(w.relay.questions_posted(), 1);
+    assert_eq!(w.questions_posted(), 1);
+    assert_eq!(w.relay.questions_posted(), w.setup_question_count + 1);
     let waiting = w.ask(w.run(vec![AnswerKind::Once]), Duration::from_secs(60));
     wait_until(|| !w.worker.view().posted.is_empty());
-    assert_eq!(w.relay.questions_posted(), 2);
+    assert_eq!(w.questions_posted(), 2);
     assert!(w.queue.deny(w.queue.pending()[0].id));
     let _ = waiting.join().unwrap();
 }
@@ -184,11 +192,18 @@ fn access_cards_and_both_signed_choices_use_the_unchanged_fake_carrier() {
         )
         .unwrap();
         let mut answer = access::Answer::prepare(&verified, &phone.uuid, choice, now()).unwrap();
+        if choice == access::Choice::AllowOnce {
+            answer.v = 2;
+        }
         let message = answer.message(&verified).unwrap();
         answer.signature = encode_b64u(&if choice == access::Choice::Deny {
             phone.client.sign(&message).unwrap()
         } else {
-            answer_key().sign(&message).unwrap()
+            phone.owner_signature(
+                &message,
+                apassy::questions::owner_approval_v2::Purpose::AccessAllow,
+                answer.expires_at,
+            )
         });
         let bytes = serde_json::to_vec(&answer).unwrap();
         let sealed = Sealed::new(
@@ -282,9 +297,16 @@ fn two_iphones_and_local_denial_share_one_arbiter() {
         .into_iter()
         .map(|(phone, choice)| {
             let mut answer = access::Answer::prepare(&card, &phone.uuid, choice, now()).unwrap();
+            if choice == access::Choice::AllowOnce {
+                answer.v = 2;
+            }
             let bytes = answer.message(&card).unwrap();
             answer.signature = encode_b64u(&if choice == access::Choice::AllowOnce {
-                answer_key().sign(&bytes).unwrap()
+                phone.owner_signature(
+                    &bytes,
+                    apassy::questions::owner_approval_v2::Purpose::AccessAllow,
+                    answer.expires_at,
+                )
             } else {
                 phone.client.sign(&bytes).unwrap()
             });
@@ -371,11 +393,12 @@ fn changed_answer_key_mapping_or_revocation_invalidates_a_prepared_remote_proof(
             let mut answer =
                 access::Answer::prepare(&r.card, &phone.uuid, access::Choice::AllowOnce, now())
                     .unwrap();
-            answer.signature = encode_b64u(
-                &answer_key()
-                    .sign(&answer.message(&r.card).unwrap())
-                    .unwrap(),
-            );
+            answer.v = 2;
+            answer.signature = encode_b64u(&phone.owner_signature(
+                &answer.message(&r.card).unwrap(),
+                apassy::questions::owner_approval_v2::Purpose::AccessAllow,
+                answer.expires_at,
+            ));
             let proof = apassy::broker::access_once::RemoteAccessAnswer::verify(
                 v,
                 id,
@@ -394,7 +417,12 @@ fn changed_answer_key_mapping_or_revocation_invalidates_a_prepared_remote_proof(
                         &old.sign_key,
                         Some(new.public_key()),
                     )
-                    .unwrap();
+                    .expect_err("an enrolled phone cannot replace its owner-confirmed key");
+                    assert_eq!(v.trusted_device(&phone.uuid).unwrap().unwrap(), old);
+                    proof
+                        .commit(v)
+                        .expect("refused key mutation preserves valid bound proof");
+                    return;
                 }
                 1 => {
                     v.set_trusted_device_relay_id(
@@ -739,8 +767,8 @@ fn the_asker_takes_the_vector_answer_only_in_its_window() {
                 &signature,
                 clock
             ),
-            Ok(()),
-            "{clock}"
+            Err(apassy::broker::approvals::OwnerAuthError::RemoteRejected),
+            "historical P256 grant has no current enrollment at {clock}"
         );
     }
     let check = |device: &TrustedDevice, choice: &Choice, digest: &str, clock| {
@@ -834,6 +862,7 @@ struct World {
     team: String,
     agent: u64,
     items: [u64; 2],
+    setup_question_count: usize,
 }
 
 /// The production cadences with the 2 s floors of the lister, the reader, and the access
@@ -865,21 +894,56 @@ fn world(enable: bool) -> World {
         .expect("add")
         .id;
     let agent = vault_a.register_agent("claude-code").expect("agent").0.id;
-    let report = a
-        .sync
-        .create_team(
-            &mut vault_a,
-            "Personal",
-            &relay.team_code(),
-            "Synthetic MacBook",
-        )
-        .expect("create team");
+    let report = standalone_sync::create_team(
+        &a.sync,
+        &mut vault_a,
+        PASS,
+        "Personal",
+        &relay.team_code(),
+        "Synthetic MacBook",
+    )
+    .expect("create team");
     let team = report.link.team_id.clone();
     let code = a.sync.create_link(&vault_a).expect("link");
-    let pending = PendingJoin::request(&code.link, "", "Synthetic Mac mini").expect("request");
+    let channel = PairingChannel::generate(&code.link).unwrap();
+    let pending = PendingJoin::request_standalone_with_key(
+        &channel.link(&code.link),
+        "",
+        "Synthetic Mac mini",
+        DeviceKey::generate().unwrap(),
+        Arc::new(apassy::sync::standalone_authority::SigningKey::generate().unwrap()),
+    )
+    .expect("request");
     let links = a.sync.pending_links(&vault_a, Some(&code)).expect("links");
-    a.sync.confirm_link(&vault_a, &links[0]).expect("confirm");
+    let action = apassy::broker::approvals::OwnerAction::ConfirmSyncDevice {
+        link_id: links[0].id,
+        device_name: links[0].device_name.clone(),
+        public_key: links[0].public_key.clone(),
+        approval_enrollment_digest: links[0].enrollment_digest(),
+    };
+    standalone_sync::with_owner(&mut vault_a, PASS, action, |shared, proof| {
+        let held = shared.lock().unwrap();
+        let vault = held.as_ref().unwrap();
+        a.sync
+            .confirm_standalone_link(vault.into(), &links[0], &channel, proof, &vault.epoch())
+            .expect("confirm");
+    });
     let joined = pending.poll().expect("poll").expect("confirmed");
+    // Strict enrollment transports its independently checked root/head over the
+    // opaque Questions carrier. Account for these exact setup records separately
+    // from the user decisions each test is about; retain their real relay capacity.
+    let setup_records = QuestionsClient::from_member(joined.member())
+        .list(0, Duration::ZERO)
+        .unwrap()
+        .questions;
+    assert_eq!(setup_records.len(), 1, "one bounded root/head capsule");
+    assert!(
+        setup_records
+            .iter()
+            .all(|record| record.key_id == STANDALONE_HANDOFF_KEY_ID && record.state == "open")
+    );
+    let setup_question_count = setup_records.len();
+    assert_eq!(relay.questions_posted(), setup_question_count);
     let download = joined.download(&b.data.join("sync")).expect("download");
     let (mut vault_b, _) = b.sync.adopt(&joined, &download, PASS).expect("adopt");
     vault_b.unlock(PASS).expect("unlock");
@@ -924,10 +988,19 @@ fn world(enable: bool) -> World {
         team,
         agent,
         items: [shop, api],
+        setup_question_count,
     }
 }
 
 impl World {
+    /// User questions posted after the independently verified enrollment capsule.
+    fn questions_posted(&self) -> usize {
+        self.relay
+            .questions_posted()
+            .checked_sub(self.setup_question_count)
+            .unwrap()
+    }
+
     fn run(&self, valid_answers: Vec<AnswerKind>) -> PendingRun {
         contract_run(0, self.items, valid_answers)
     }
@@ -965,6 +1038,8 @@ impl World {
                 .find(|device| device.sign_key == membership.public_key)
                 .expect("B is registered");
             Answerer {
+                pq: None,
+                enrollment: None,
                 client: QuestionsClient::from_membership(&membership).expect("client"),
                 keys: vec![vault.question_key().unwrap().unwrap()],
                 devices: vault.trusted_devices().unwrap(),
@@ -981,37 +1056,31 @@ impl World {
         self.iphone_named(PHONE_UUID, "Test iPhone")
     }
 
-    fn iphone_named(&self, uuid: &str, name: &str) -> Answerer {
-        let key = DeviceKey::generate().expect("key");
-        let public = key.public_key().to_vec();
-        let joined = {
-            let guard = self.shared_a.lock().unwrap();
-            let vault = guard.as_ref().unwrap();
-            let code = self.a.sync.create_link(vault).expect("link");
-            let pending = PendingJoin::request_with_key(&code.link, "", name, key).expect("join");
-            let links = self
-                .a
-                .sync
-                .pending_links(vault, Some(&code))
-                .expect("links");
-            self.a.sync.confirm_link(vault, &links[0]).expect("confirm");
-            pending.poll().expect("poll").expect("confirmed")
-        };
-        let device_id = joined.device_id();
-        self.with_a(|vault| {
-            vault
-                .register_trusted_device(
-                    uuid,
-                    name,
-                    TrustedDeviceKind::Iphone,
-                    &public,
-                    Some(&decode_b64u(ANSWER_PUBLIC).unwrap()),
-                )
-                .expect("register");
-            vault
-                .set_trusted_device_relay_id(uuid, &self.team, device_id)
-                .expect("relay id");
+    fn iphone_named(&self, _uuid: &str, name: &str) -> Answerer {
+        let relay_key = DeviceKey::generate().unwrap();
+        let answer = answer_key();
+        let link_name =
+            apassy::questions::device_link::link_device_name(name, answer.public_key()).unwrap();
+        let client = self.with_a(|vault| {
+            QuestionsClient::from_membership(&questions_membership(vault).unwrap().unwrap())
+                .unwrap()
         });
+        let code = client.create_link().unwrap();
+        let channel = apassy::relay::pairing::PairingChannel::generate(&code.link).unwrap();
+        let qr = channel.link(&code.link);
+        let pq = approval_fixture::ApprovalKey::new();
+        let capsule = pq.capsule(&channel, &self.team, relay_key.public_key(), &link_name);
+        let pending =
+            PendingJoin::request_via_enrolled(&qr, "", &link_name, relay_key, None, &capsule)
+                .unwrap();
+        let links = client.pending_links(Some(&code)).unwrap();
+        let added = client.confirm_link(&links[0]).unwrap();
+        let joined = pending.poll().unwrap().unwrap();
+        let row = self
+            .with_a(|vault| approval_fixture::register(vault, PASS, &channel, &links[0], added.id));
+        let uuid = row.uuid;
+        let enrollment =
+            self.with_a(|vault| vault.owner_approval_enrollment(&uuid).unwrap().unwrap());
         let (keys, devices) = self.with_a(|vault| {
             (
                 vec![vault.question_key().unwrap().unwrap()],
@@ -1019,11 +1088,13 @@ impl World {
             )
         });
         Answerer {
+            pq: Some(pq),
+            enrollment: Some(enrollment),
             // The device of the join, with its key in memory (`JoinedDevice::member`).
             client: QuestionsClient::from_member(joined.member()),
             keys,
             devices,
-            uuid: uuid.to_owned(),
+            uuid,
             team: self.team.clone(),
         }
     }
@@ -1087,6 +1158,8 @@ impl World {
 }
 
 struct Answerer {
+    pq: Option<approval_fixture::ApprovalKey>,
+    enrollment: Option<apassy::vault::OwnerApprovalEnrollment>,
     client: QuestionsClient,
     keys: Vec<QuestionKey>,
     devices: Vec<TrustedDevice>,
@@ -1100,11 +1173,11 @@ impl Answerer {
         let start = Instant::now();
         loop {
             let list = self.client.list(0, Duration::from_secs(2)).expect("list");
-            if let Some(record) = list
-                .questions
-                .iter()
-                .find(|record| record.state == "open" && !seen.contains(&record.qid))
-            {
+            if let Some(record) = list.questions.iter().find(|record| {
+                record.state == "open"
+                    && record.key_id != STANDALONE_HANDOFF_KEY_ID
+                    && !seen.contains(&record.qid)
+            }) {
                 return open_question(record, &self.team, &self.keys, &self.devices, now())
                     .expect("the card opens");
             }
@@ -1143,6 +1216,35 @@ impl Answerer {
         self.client.post_answer(qid, &sealed)
     }
 
+    fn owner_signature(
+        &self,
+        message: &[u8],
+        purpose: apassy::questions::owner_approval_v2::Purpose,
+        expires: u64,
+    ) -> Vec<u8> {
+        self.pq.as_ref().expect("enrolled phone key").proof(
+            self.enrollment.as_ref().unwrap(),
+            apassy::questions::owner_approval_v2::Role::Phone,
+            purpose,
+            message,
+            expires,
+        )
+    }
+    fn question_signature(&self, message: &[u8]) -> Vec<u8> {
+        let time = std::str::from_utf8(message)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        self.owner_signature(
+            message,
+            apassy::questions::owner_approval_v2::Purpose::Question,
+            time.saturating_add(61),
+        )
+    }
+
     fn sign(&self, message: &[u8]) -> Vec<u8> {
         self.client.sign(message).expect("sign")
     }
@@ -1172,11 +1274,7 @@ fn questions_through_the_relay_are_off_by_default() {
     let waiting = world.ask(world.run(vec![AnswerKind::Once]), Duration::from_secs(1));
     let ended = settled(waiting);
     assert_eq!(ended.outcome, ApprovalOutcome::TimedOut);
-    assert_eq!(
-        world.relay.questions_posted(),
-        0,
-        "nothing went to the relay"
-    );
+    assert_eq!(world.questions_posted(), 0, "nothing went to the relay");
     assert!(!world.worker.view().on);
     world.with_a(|vault| assert!(vault.question_key().unwrap().is_none()));
 }
@@ -1214,17 +1312,20 @@ fn two_macs_round_trip() {
         AnswerError::NeedsOwnerCheck
     );
     let (proof, epoch) = world.proof_b(&opened, &choice);
-    answer_from_mac(
-        &b.client,
-        &opened,
-        &b.uuid,
-        choice.clone(),
-        now(),
-        &b.keys,
-        Some(proof),
-        &epoch,
-    )
-    .expect("sent");
+    let (prepared, signature) = world.with_b(|vault| {
+        apassy::questions::mac_run_proof::prepare_mac_run(
+            vault,
+            &b.client,
+            &opened,
+            &b.uuid,
+            choice.clone(),
+            now(),
+            Some(proof),
+            &epoch,
+        )
+        .expect("protected Mac writer proof")
+    });
+    send_answer(&b.client, &opened, &prepared, &signature, &b.keys).expect("sent");
     let ended = settled(waiting);
     assert_eq!(ended.outcome, ApprovalOutcome::Approved);
     assert_eq!(ended.method, Some(CheckMethod::Remote));
@@ -1328,7 +1429,7 @@ fn two_macs_round_trip() {
         project_key: "/tmp/synthetic-shop/.git".to_owned(),
     };
     // The relay key of the iPhone is not its answer key.
-    let wrong = prepare_answer(&opened, PHONE_UUID, choice.clone(), now()).unwrap();
+    let wrong = prepare_answer(&opened, &phone.uuid, choice.clone(), now()).unwrap();
     send_answer(
         &phone.client,
         &opened,
@@ -1343,8 +1444,8 @@ fn two_macs_round_trip() {
         lines[0], "An answer from Test iPhone did not count: its signature does not verify.",
         "{lines:?}"
     );
-    let good = prepare_answer(&opened, PHONE_UUID, choice, now()).unwrap();
-    let signature = answer_key().sign(good.text.as_bytes()).unwrap();
+    let good = prepare_answer(&opened, &phone.uuid, choice, now()).unwrap();
+    let signature = phone.question_signature(good.text.as_bytes());
     send_answer(&phone.client, &opened, &good, &signature, &phone.keys).expect("sent");
     let ended = settled(waiting);
     assert_eq!(
@@ -1386,8 +1487,8 @@ fn two_macs_round_trip() {
     )
     .unwrap();
     let opened_phone = phone.next(&seen);
-    let approve = prepare_answer(&opened_phone, PHONE_UUID, Choice::ApproveOnce, now()).unwrap();
-    let signature = answer_key().sign(approve.text.as_bytes()).unwrap();
+    let approve = prepare_answer(&opened_phone, &phone.uuid, Choice::ApproveOnce, now()).unwrap();
+    let signature = phone.question_signature(approve.text.as_bytes());
     send_answer(
         &phone.client,
         &opened_phone,
@@ -1582,7 +1683,7 @@ fn invalid_answers_are_refused_and_logged() {
         }
     }
     // A valid stricter answer, signed with the relay key without an owner check.
-    let never = prepare_answer(&opened_phone, PHONE_UUID, Choice::NeverForAgent, now()).unwrap();
+    let never = prepare_answer(&opened_phone, &phone.uuid, Choice::NeverForAgent, now()).unwrap();
     send_answer(
         &phone.client,
         &opened_phone,
@@ -1605,7 +1706,7 @@ fn invalid_answers_are_refused_and_logged() {
     let opened = phone.next(&seen);
     let original = prepare_answer(
         &opened,
-        PHONE_UUID,
+        &phone.uuid,
         Choice::DenyWithComment {
             comment: "No".into(),
         },
@@ -1629,13 +1730,13 @@ fn invalid_answers_are_refused_and_logged() {
         "the changed comment must not settle"
     );
     assert_eq!(
-        prepare_answer(&opened, PHONE_UUID, Choice::Approve, now()).unwrap_err(),
+        prepare_answer(&opened, &phone.uuid, Choice::Approve, now()).unwrap_err(),
         AnswerError::NotOffered
     );
-    let mut unoffered = prepare_answer(&opened, PHONE_UUID, Choice::Deny, now()).unwrap();
+    let mut unoffered = prepare_answer(&opened, &phone.uuid, Choice::Deny, now()).unwrap();
     unoffered.choice = Choice::Approve;
     unoffered.text = answer_string(
-        PHONE_UUID,
+        &phone.uuid,
         &world.team,
         &opened.record.qid,
         &unoffered.choice,
@@ -1643,7 +1744,7 @@ fn invalid_answers_are_refused_and_logged() {
         unoffered.time,
     )
     .unwrap();
-    let signature = answer_key().sign(unoffered.text.as_bytes()).unwrap();
+    let signature = phone.question_signature(unoffered.text.as_bytes());
     send_answer(&phone.client, &opened, &unoffered, &signature, &phone.keys).unwrap();
     // Activity is newest first: the two lines of this question are the first two.
     let lines = world.wait_refused(8);
@@ -1662,7 +1763,7 @@ fn invalid_answers_are_refused_and_logged() {
     );
     assert_eq!(world.queue.pending().len(), 1, "the run still waits");
     assert!(!waiting.is_finished(), "the unoffered kind must not settle");
-    let deny = prepare_answer(&opened, PHONE_UUID, Choice::Deny, now()).unwrap();
+    let deny = prepare_answer(&opened, &phone.uuid, Choice::Deny, now()).unwrap();
     send_answer(
         &phone.client,
         &opened,
@@ -1697,8 +1798,8 @@ fn the_first_valid_answer_wins() {
     )
     .unwrap();
     let opened_phone = phone.next(&[]);
-    let approve = prepare_answer(&opened_phone, PHONE_UUID, Choice::ApproveOnce, now()).unwrap();
-    let signature = answer_key().sign(approve.text.as_bytes()).unwrap();
+    let approve = prepare_answer(&opened_phone, &phone.uuid, Choice::ApproveOnce, now()).unwrap();
+    let signature = phone.question_signature(approve.text.as_bytes());
     send_answer(
         &phone.client,
         &opened_phone,
@@ -1722,6 +1823,127 @@ fn the_first_valid_answer_wins() {
         world.refused_lines().is_empty(),
         "the second is not refused"
     );
+}
+
+/// An origin-published root revocation ends a prepared Mac grant before mutable
+/// device rows are cleaned up. A cached Questions bearer is not live authority.
+#[test]
+fn a_prepared_mac_grant_is_refused_after_origin_root_revocation() {
+    use apassy::sync::standalone_authority::{Action, Authority, RootPin, SignedRecord};
+    use apassy::sync::{RelayUrl, post_json};
+    use serde_json::{Value, json};
+    let world = world(true);
+    let b = world.mac_b();
+    let prepare = |opened: &OpenedQuestion| {
+        let choice = Choice::ApproveOnce;
+        let (proof, epoch) = world.proof_b(opened, &choice);
+        world.with_b(|vault| {
+            apassy::questions::mac_run_proof::prepare_mac_run(
+                vault,
+                &b.client,
+                opened,
+                &b.uuid,
+                choice,
+                now(),
+                Some(proof),
+                &epoch,
+            )
+            .expect("current protected writer prepares the grant")
+        })
+    };
+
+    // Establish a real positive using the same protected co-key and receiver route.
+    let first_waiting = world.ask(world.run(contract_answers()), Duration::from_secs(60));
+    let first = b.next(&[]);
+    let (answer, proof) = prepare(&first);
+    send_answer(&b.client, &first, &answer, &proof, &b.keys).unwrap();
+    assert_eq!(settled(first_waiting).outcome, ApprovalOutcome::Approved);
+    world.wait_answered(1);
+
+    let waiting = world.ask(world.run(contract_answers()), Duration::from_secs(60));
+    let opened = b.next(std::slice::from_ref(&first.record.qid));
+    let (prepared, signature) = prepare(&opened);
+    let sender = world.with_a(|vault| vault.trusted_device(&b.uuid).unwrap().unwrap());
+    let sender_id = b.client.device_id().unwrap();
+    let owner = world.with_a(standalone_sync::owner);
+    let root_membership = world.with_a(|vault| questions_membership(vault).unwrap().unwrap());
+    let origin = RelayUrl::parse(&world.relay.url).unwrap();
+    let post = |path: &str, body: Value| {
+        let (status, bytes) = post_json(
+            &origin,
+            path,
+            &serde_json::to_vec(&body).unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(envelope["ok"], true);
+        envelope["result"].clone()
+    };
+    let challenge = post(
+        "/v1/auth/challenge",
+        json!({
+            "team_id": world.team,
+            "public_key": encode_b64u(&root_membership.public_key),
+            "standalone_sync": true,
+        }),
+    );
+    let known = &challenge["standalone_authority"];
+    let pin: RootPin = serde_json::from_value(known["pin"].clone()).unwrap();
+    let records: Vec<SignedRecord> = serde_json::from_value(known["records"].clone()).unwrap();
+    assert_eq!(
+        known["root_public_key"].as_str(),
+        Some(owner.public_key().as_str())
+    );
+    let mut authority = Authority::bootstrap(pin, &owner.public_key(), &records).unwrap();
+    assert!(authority.live_writer(sender_id).is_some());
+    let revoke = owner
+        .sign_record(
+            authority
+                .next_record(Action::Revoke {
+                    device_id: sender_id,
+                })
+                .unwrap(),
+        )
+        .unwrap();
+    authority.apply(std::slice::from_ref(&revoke)).unwrap();
+    assert!(authority.live_writer(sender_id).is_none());
+    let published = post(
+        "/v1/standalone/authority",
+        json!({
+            "team_id": world.team, "records": [revoke],
+        }),
+    );
+    assert_eq!(
+        published["records"].as_array().unwrap().len(),
+        authority.records().len()
+    );
+    // Publish only the signed registry change. Both mutable rows deliberately stay.
+    assert_eq!(
+        world.with_a(|vault| vault.trusted_device(&b.uuid).unwrap().unwrap()),
+        sender
+    );
+    assert!(world.relay.devices().contains(&sender_id));
+
+    send_answer(&b.client, &opened, &prepared, &signature, &b.keys).unwrap();
+    let refused = world.wait_refused(1);
+    assert!(
+        refused[0].starts_with("An answer from Synthetic Mac mini did not count:"),
+        "{refused:?}"
+    );
+    assert_eq!(world.queue.pending().len(), 1);
+    assert!(
+        !waiting.is_finished(),
+        "the revoked grant cannot release the run"
+    );
+    assert_eq!(
+        world.with_a(|vault| vault.trusted_device(&b.uuid).unwrap().unwrap()),
+        sender
+    );
+    assert!(world.relay.devices().contains(&sender_id));
+    assert!(world.queue.deny(world.queue.pending()[0].id));
+    assert_eq!(settled(waiting).outcome, ApprovalOutcome::Denied);
 }
 
 /// A question ends with its wait: the settle says so and a late answer is "Already
@@ -1807,11 +2029,11 @@ fn removing_a_device_rotates_the_question_key() {
     let (membership, phone_id) = world.with_a(|vault| {
         let membership = questions_membership(vault).unwrap().unwrap();
         let id = vault
-            .trusted_device(PHONE_UUID)
+            .trusted_device(&phone.uuid)
             .unwrap()
             .unwrap()
             .relay_devices[&world.team];
-        assert!(vault.remove_trusted_device_and_rotate(PHONE_UUID).unwrap());
+        assert!(vault.remove_trusted_device_and_rotate(&phone.uuid).unwrap());
         (membership, id)
     });
     assert!(
@@ -1821,8 +2043,8 @@ fn removing_a_device_rotates_the_question_key() {
     let new_key = world.with_a(|vault| vault.question_key().unwrap().unwrap().key_id());
     assert_ne!(new_key, old_key);
     // The removed iPhone's approval does not count.
-    let approve = prepare_answer(&phone_first, PHONE_UUID, Choice::ApproveOnce, now()).unwrap();
-    let signature = answer_key().sign(approve.text.as_bytes()).unwrap();
+    let approve = prepare_answer(&phone_first, &phone.uuid, Choice::ApproveOnce, now()).unwrap();
+    let signature = phone.question_signature(approve.text.as_bytes());
     send_answer(
         &phone.client,
         &phone_first,
@@ -1854,11 +2076,11 @@ fn removing_a_device_rotates_the_question_key() {
         let start = Instant::now();
         loop {
             let list = phone.client.list(0, Duration::from_secs(1)).unwrap();
-            if let Some(record) = list
-                .questions
-                .into_iter()
-                .find(|record| record.state == "open" && record.qid != first.record.qid)
-            {
+            if let Some(record) = list.questions.into_iter().find(|record| {
+                record.state == "open"
+                    && record.key_id != STANDALONE_HANDOFF_KEY_ID
+                    && record.qid != first.record.qid
+            }) {
                 break record;
             }
             assert!(start.elapsed() < Duration::from_secs(20));
@@ -1945,9 +2167,9 @@ fn current_remote_kinds_settle_with_signed_comments_and_guarded_classification()
                 .iter()
                 .any(|kind| kind == choice.kind())
         );
-        let prepared = prepare_answer(&opened, PHONE_UUID, choice.clone(), now()).unwrap();
+        let prepared = prepare_answer(&opened, &phone.uuid, choice.clone(), now()).unwrap();
         let signature = if choice.needs_owner_check() {
-            answer_key().sign(prepared.text.as_bytes()).unwrap()
+            phone.question_signature(prepared.text.as_bytes())
         } else {
             phone.sign(prepared.text.as_bytes())
         };
@@ -1994,9 +2216,9 @@ fn an_answer_through_the_relay_names_its_device() {
         } else {
             Choice::Deny
         };
-        let prepared = prepare_answer(&opened, PHONE_UUID, choice, now()).unwrap();
+        let prepared = prepare_answer(&opened, &phone.uuid, choice, now()).unwrap();
         let signature = if approve {
-            answer_key().sign(prepared.text.as_bytes()).unwrap()
+            phone.question_signature(prepared.text.as_bytes())
         } else {
             phone.sign(prepared.text.as_bytes())
         };
@@ -2144,7 +2366,7 @@ fn assert_original_remote_question(world: &World, posted: &apassy::questions::cl
         "retrying a card never authorizes an approval"
     );
     assert_eq!(world.relay.answer_count(QID), 0);
-    assert_eq!(world.relay.questions_posted(), 1, "B never reposted");
+    assert_eq!(world.questions_posted(), 1, "B never reposted");
     assert_eq!(world.relay.question_state(QID).as_deref(), Some("open"));
 }
 
@@ -2285,7 +2507,7 @@ fn a_settled_unreadable_remote_question_never_reappears_after_key_sync() {
     );
     assert!(view.receive_problem.is_none());
     assert_eq!(world.relay.question_state(QID).as_deref(), Some("settled"));
-    assert_eq!(world.relay.questions_posted(), 1);
+    assert_eq!(world.questions_posted(), 1);
     assert_eq!(world.relay.answer_count(QID), 0);
 }
 
@@ -2370,7 +2592,7 @@ fn a_question_of_mac_b_shows_on_mac_a_and_its_answers_reach_b() {
     assert_eq!(remote.question.run.agent, "claude-code");
     assert_eq!(remote.question.record.to, "member");
     assert!(remote.sent.is_none());
-    assert_eq!(world.relay.questions_posted(), 1, "only B asked");
+    assert_eq!(world.questions_posted(), 1, "only B asked");
 
     // Without the owner check of Mac A, no approving answer goes.
     let answering = world.worker.answering(remote.id).expect("answering");
@@ -2640,7 +2862,25 @@ fn a_replayed_correction_does_not_undo_a_newer_one() {
             &choice,
             &opened.card.digest,
             time,
-            &b.sign(text.as_bytes()),
+            &if choice.needs_owner_check() {
+                let (proof, epoch) = world.proof_b(&opened, &choice);
+                world.with_b(|vault| {
+                    apassy::questions::mac_run_proof::prepare_mac_run(
+                        vault,
+                        &b.client,
+                        &opened,
+                        &b.uuid,
+                        choice.clone(),
+                        time,
+                        Some(proof),
+                        &epoch,
+                    )
+                    .expect("protected Mac correction")
+                    .1
+                })
+            } else {
+                b.sign(text.as_bytes())
+            },
         );
         Sealed::new(
             &b.keys[0],
@@ -2718,8 +2958,8 @@ fn a_reordered_correction_of_another_device_does_not_count() {
         item_id: item,
         environment: RemoteEnvironment::Development,
     };
-    let early = prepare_answer(&opened_phone, PHONE_UUID, development, at - 5).unwrap();
-    let signature = answer_key().sign(early.text.as_bytes()).unwrap();
+    let early = prepare_answer(&opened_phone, &phone.uuid, development, at - 5).unwrap();
+    let signature = phone.question_signature(early.text.as_bytes());
     send_answer(
         &phone.client,
         &opened_phone,
@@ -2785,7 +3025,7 @@ fn an_old_relay_without_questions_keeps_them_on_this_mac() {
         .filter(|line| line == UNSUPPORTED)
         .collect();
     assert_eq!(lines.len(), 1, "once in Activity");
-    assert_eq!(world.relay.questions_posted(), 0);
+    assert_eq!(world.questions_posted(), 0);
     assert!(world.queue.deny(world.queue.pending()[0].id));
     assert_eq!(settled(second).outcome, ApprovalOutcome::Denied);
 }
@@ -2912,7 +3152,23 @@ fn an_iphone_link_carries_its_answer_key_and_the_mac_writes_its_row() {
     let relay_public = relay_key.public_key().to_vec();
     let answer_public = decode_b64u(ANSWER_PUBLIC).unwrap();
     let name = link_device_name("Test iPhone", &answer_public).unwrap();
-    let pending = PendingJoin::request_with_key(&code.link, "", &name, relay_key).expect("join");
+    let channel = PairingChannel::generate(&code.link).unwrap();
+    let pq = approval_fixture::ApprovalKey::new();
+    let capsule = pq.capsule(
+        &channel,
+        &cloud.membership.team_id,
+        relay_key.public_key(),
+        &name,
+    );
+    let pending = PendingJoin::request_via_enrolled(
+        &channel.link(&code.link),
+        "",
+        &name,
+        relay_key,
+        None,
+        &capsule,
+    )
+    .expect("join");
     let links = client_a.pending_links(Some(&code)).expect("links");
     assert_eq!(
         links[0].device_name, name,
@@ -2923,15 +3179,7 @@ fn an_iphone_link_carries_its_answer_key_and_the_mac_writes_its_row() {
     let row = {
         let mut guard = cloud.shared_a.lock().unwrap();
         let vault = guard.as_mut().unwrap();
-        register_linked_device(
-            vault,
-            &cloud.membership.team_id,
-            device.id,
-            &links[0].device_name,
-            &links[0].public_key,
-        )
-        .expect("row")
-        .expect("an iPhone")
+        approval_fixture::register(vault, PASS, &channel, &links[0], device.id)
     };
     assert_eq!(row.kind, TrustedDeviceKind::Iphone);
     assert_eq!(row.name, "Test iPhone");
@@ -2984,6 +3232,8 @@ fn an_iphone_link_carries_its_answer_key_and_the_mac_writes_its_row() {
         let guard = cloud.shared_a.lock().unwrap();
         let vault = guard.as_ref().unwrap();
         Answerer {
+            pq: Some(pq),
+            enrollment: Some(vault.owner_approval_enrollment(&row.uuid).unwrap().unwrap()),
             client: QuestionsClient::from_member(joined.member()),
             keys: vec![vault.question_key().unwrap().unwrap()],
             devices: vault.trusted_devices().unwrap(),
@@ -2993,7 +3243,7 @@ fn an_iphone_link_carries_its_answer_key_and_the_mac_writes_its_row() {
     };
     let opened = phone.next(&[]);
     let approve = prepare_answer(&opened, &phone.uuid, Choice::ApproveOnce, now()).unwrap();
-    let signature = answer_key().sign(approve.text.as_bytes()).unwrap();
+    let signature = phone.question_signature(approve.text.as_bytes());
     send_answer(&phone.client, &opened, &approve, &signature, &phone.keys).unwrap();
     let ended = settled(waiting);
     assert_eq!(ended.outcome, ApprovalOutcome::Approved);
@@ -3295,8 +3545,27 @@ mod credential_requests {
         answer
     }
 
-    fn sign_with_answer_key(message: &[u8]) -> Vec<u8> {
-        answer_key().sign(message).expect("sign")
+    /// A v2 save from the exact phone enrolled by the real owner-confirmed fixture.
+    fn owner_save(
+        card: &VerifiedCard,
+        phone: &Answerer,
+        values: Vec<AnswerValue>,
+        time: u64,
+    ) -> credential::Answer {
+        let mut answer =
+            credential::Answer::prepare(card, &phone.uuid, credential::Choice::Save, values, time)
+                .unwrap();
+        answer.v = 2;
+        sign_owner_save(card, phone, &mut answer);
+        answer
+    }
+
+    fn sign_owner_save(card: &VerifiedCard, phone: &Answerer, answer: &mut credential::Answer) {
+        answer.signature = encode_b64u(&phone.owner_signature(
+            &answer.message(card).unwrap(),
+            apassy::questions::owner_approval_v2::Purpose::CredentialSave,
+            answer.expires_at,
+        ));
     }
 
     impl World {
@@ -3329,47 +3598,62 @@ mod credential_requests {
         /// `answer_public` as its answer key.
         fn device_named(
             &self,
-            uuid: &str,
+            _uuid: &str,
             name: &str,
             kind: TrustedDeviceKind,
             answer_public: &[u8],
         ) -> Answerer {
-            let key = DeviceKey::generate().expect("key");
-            let public = key.public_key().to_vec();
-            let joined = {
-                let guard = self.shared_a.lock().unwrap();
-                let vault = guard.as_ref().unwrap();
-                let code = self.a.sync.create_link(vault).expect("link");
-                let pending =
-                    PendingJoin::request_with_key(&code.link, "", name, key).expect("join");
-                let links = self
-                    .a
-                    .sync
-                    .pending_links(vault, Some(&code))
-                    .expect("links");
-                self.a.sync.confirm_link(vault, &links[0]).expect("confirm");
-                pending.poll().expect("poll").expect("confirmed")
-            };
-            let device_id = joined.device_id();
-            self.with_a(|vault| {
-                vault
-                    .register_trusted_device(uuid, name, kind, &public, Some(answer_public))
-                    .expect("register");
-                vault
-                    .set_trusted_device_relay_id(uuid, &self.team, device_id)
-                    .expect("relay id");
+            let relay_key = DeviceKey::generate().expect("key");
+            let link_name = match kind {
+                TrustedDeviceKind::Iphone => {
+                    apassy::questions::device_link::link_device_name(name, answer_public)
+                }
+                TrustedDeviceKind::Watch => {
+                    apassy::questions::device_link::watch_link_device_name(name, answer_public)
+                }
+                TrustedDeviceKind::Mac => panic!("a Mac has no phone/Watch approval enrollment"),
+            }
+            .unwrap();
+            let client = self.with_a(|vault| {
+                QuestionsClient::from_membership(&questions_membership(vault).unwrap().unwrap())
+                    .unwrap()
             });
-            let (keys, devices) = self.with_a(|vault| {
+            let code = client.create_link().unwrap();
+            let channel = PairingChannel::generate(&code.link).unwrap();
+            let pq = approval_fixture::ApprovalKey::new();
+            let capsule = pq.capsule(&channel, &self.team, relay_key.public_key(), &link_name);
+            let pending = PendingJoin::request_via_enrolled(
+                &channel.link(&code.link),
+                "",
+                &link_name,
+                relay_key,
+                None,
+                &capsule,
+            )
+            .unwrap();
+            let links = client.pending_links(Some(&code)).unwrap();
+            let added = client.confirm_link(&links[0]).unwrap();
+            let joined = pending.poll().unwrap().unwrap();
+            let device = self.with_a(|vault| {
+                approval_fixture::register(vault, PASS, &channel, &links[0], added.id)
+            });
+            let (enrollment, keys, devices) = self.with_a(|vault| {
                 (
+                    vault
+                        .owner_approval_enrollment(&device.uuid)
+                        .unwrap()
+                        .unwrap(),
                     vec![vault.question_key().unwrap().unwrap()],
                     vault.trusted_devices().unwrap(),
                 )
             });
             Answerer {
+                pq: Some(pq),
+                enrollment: Some(enrollment),
                 client: QuestionsClient::from_member(joined.member()),
                 keys,
                 devices,
-                uuid: uuid.to_owned(),
+                uuid: device.uuid,
                 team: self.team.clone(),
             }
         }
@@ -3509,8 +3793,9 @@ mod credential_requests {
             TrustedDeviceKind::Iphone,
             &decode_b64u(ANSWER_PUBLIC).unwrap(),
         );
-        let request = world.credential_request("Synthetic OAuth client");
+        let request = world.credential_request("Synthetic rejected signatures");
         let card = phone.next_credential(&vault_id, &[]);
+        let mut seen = vec![card.card.qid.clone()];
         assert_eq!(
             card.card.request_fields().unwrap(),
             fields(),
@@ -3523,31 +3808,57 @@ mod credential_requests {
         let save = credential::Choice::Save;
 
         // 1. A save signed with the relay key instead of the Face ID answer key.
-        let wrong_key = signed(&card, PHONE_UUID, save, values(CLIENT_SECRET), now(), |m| {
-            phone.sign(m)
-        });
-        phone
-            .post_credential(&card, &wrong_key)
-            .expect("relay takes it");
-        // 2. The digest of another card.
-        let mut other_digest =
-            credential::Answer::prepare(&card, PHONE_UUID, save, values(CLIENT_SECRET), now())
-                .unwrap();
-        other_digest.digest = "0".repeat(64);
-        other_digest.signature =
-            encode_b64u(&sign_with_answer_key(&other_digest.message(&card).unwrap()));
-        phone
-            .post_credential(&card, &other_digest)
-            .expect("relay takes it");
-        // 3. A value changed after the signature.
-        let mut changed = signed(
+        let wrong_key = signed(
             &card,
-            PHONE_UUID,
+            &phone.uuid,
             save,
             values(CLIENT_SECRET),
             now(),
-            sign_with_answer_key,
+            |m| phone.sign(m),
         );
+        phone
+            .post_credential(&card, &wrong_key)
+            .expect("relay takes it");
+        // A historical P-256 answer-key proof also cannot grant a Save.
+        let classical = signed(
+            &card,
+            &phone.uuid,
+            save,
+            values(CLIENT_SECRET),
+            now(),
+            |m| answer_key().sign(m).unwrap(),
+        );
+        phone
+            .post_credential(&card, &classical)
+            .expect("relay takes it");
+        // 2. A valid PQ signature that names another card's digest.
+        let mut other_digest = owner_save(&card, &phone, values(CLIENT_SECRET), now());
+        other_digest.digest = "0".repeat(64);
+        sign_owner_save(&card, &phone, &mut other_digest);
+        phone
+            .post_credential(&card, &other_digest)
+            .expect("relay takes it");
+        // A sender gets only three attempts per question. Keep all rejection cases,
+        // but give the independent context cases their own request and answer budget.
+        world.wait_credential_lines(3);
+        assert_eq!(world.request_state(request), CredentialRequestState::Open);
+        let rejected_signatures = request;
+        // The worker deliberately publishes only one credential card at a time.
+        // Dismiss locally after proving rejection, then let its normal settle free it.
+        world.with_a(|vault| {
+            vault
+                .settle_credential_request(
+                    request,
+                    apassy::vault::agent_items::RequestOutcome::Dismissed,
+                )
+                .unwrap()
+        });
+        let request = world.credential_request("Synthetic rejected contexts");
+        let card = phone.next_credential(&vault_id, &seen);
+        seen.push(card.card.qid.clone());
+        assert_eq!(card.card.request_id, request.to_string());
+        // 3. A value changed after a legitimate PQ signature.
+        let mut changed = owner_save(&card, &phone, values(CLIENT_SECRET), now());
         changed.values[1].value = SecretText::new("FAKE-changed-after-signing".into());
         phone
             .post_credential(&card, &changed)
@@ -3555,11 +3866,11 @@ mod credential_requests {
         // 4. An Apple Watch: it cannot paste, and the Mac refuses its row.
         let from_watch = signed(
             &card,
-            WATCH_UUID,
+            &watch.uuid,
             save,
             values(CLIENT_SECRET),
             now(),
-            sign_with_answer_key,
+            |m| answer_key().sign(m).unwrap(),
         );
         watch
             .post_credential(&card, &from_watch)
@@ -3581,44 +3892,23 @@ mod credential_requests {
             .client
             .post_answer(&card.card.qid, &sealed)
             .expect("relay takes it");
-        // 5. A removed iPhone.
-        world.with_a(|vault| assert!(vault.remove_trusted_device(REMOVED_UUID).unwrap()));
-        let from_removed = signed(
-            &card,
-            REMOVED_UUID,
-            save,
-            values(CLIENT_SECRET),
-            now(),
-            |m| removed_key.sign(m).unwrap(),
-        );
+        // 5. A removed enrolled iPhone with a valid PQ proof remains refused.
+        let from_removed = owner_save(&card, &removed, values(CLIENT_SECRET), now());
+        world.with_a(|vault| assert!(vault.remove_trusted_device(&removed.uuid).unwrap()));
         removed
             .post_credential(&card, &from_removed)
             .expect("relay takes it");
-        // 6. The answer of the iPhone, posted by another device.
-        let relayed = signed(
-            &card,
-            PHONE_UUID,
-            save,
-            values(CLIENT_SECRET),
-            now(),
-            sign_with_answer_key,
-        );
+        // 6. A valid phone proof posted by a different stamped relay device.
+        let relayed = owner_save(&card, &phone, values(CLIENT_SECRET), now());
         other
             .post_credential(&card, &relayed)
             .expect("relay takes it");
-        // 7. A signature from the future.
-        let early = signed(
-            &card,
-            OTHER_UUID,
-            save,
-            values(CLIENT_SECRET),
-            now() + 60,
-            sign_with_answer_key,
-        );
+        // 7. A valid PQ signature with a future timestamp.
+        let early = owner_save(&card, &other, values(CLIENT_SECRET), now() + 60);
         other
             .post_credential(&card, &early)
             .expect("relay takes it");
-        let lines = world.wait_credential_lines(8);
+        let lines = world.wait_credential_lines(9);
         assert!(
             lines.iter().all(|line| line.contains("did not count")),
             "{lines:?}"
@@ -3633,15 +3923,30 @@ mod credential_requests {
         );
         assert_eq!(world.request_state(request), CredentialRequestState::Open);
 
-        // 8. The valid answer: every value is saved as one item with its variables.
-        let good = signed(
-            &card,
-            OTHER_UUID,
-            save,
-            values(CLIENT_SECRET),
-            now(),
-            sign_with_answer_key,
+        assert_eq!(
+            world.request_state(rejected_signatures),
+            CredentialRequestState::Dismissed
         );
+        world.with_a(|vault| {
+            vault
+                .settle_credential_request(
+                    request,
+                    apassy::vault::agent_items::RequestOutcome::Dismissed,
+                )
+                .unwrap()
+        });
+        assert_eq!(
+            world.request_state(request),
+            CredentialRequestState::Dismissed
+        );
+
+        // 8. A separate legitimate request has an untouched answer budget. Every value
+        // is saved as one item with its variables; none of the rejected requests saved.
+        let request = world.credential_request("Synthetic OAuth client");
+        let card = phone.next_credential(&vault_id, &seen);
+        seen.push(card.card.qid.clone());
+        assert_eq!(card.card.request_id, request.to_string());
+        let good = owner_save(&card, &other, values(CLIENT_SECRET), now());
         other.post_credential(&card, &good).expect("relay takes it");
         let start = Instant::now();
         while world.request_state(request) == CredentialRequestState::Open {
@@ -3701,12 +4006,12 @@ mod credential_requests {
             assert!(start.elapsed() < Duration::from_secs(20), "no settle");
         };
         assert_eq!(receipt.outcome, credential::Outcome::Saved);
-        assert_eq!(receipt.answered_by, OTHER_UUID);
+        assert_eq!(receipt.answered_by, other.uuid);
         assert_eq!(receipt.device_kind, credential::DeviceKind::Iphone);
 
         // 9. A replay of the good answer for a new card of a new request never counts.
         let second = world.credential_request("Synthetic second client");
-        let next = phone.next_credential(&vault_id, std::slice::from_ref(&card.card.qid));
+        let next = phone.next_credential(&vault_id, &seen);
         assert_eq!(next.card.request_id, second.to_string());
         let lines = world.credential_lines().len();
         // The same device posts it again: the card digest and the qid in it differ.
@@ -3784,10 +4089,10 @@ mod credential_requests {
         assert_eq!(world.request_state(request), CredentialRequestState::Open);
     }
 
-    /// A credential request of Mac B shows on Mac A with its fields; Mac A answers with
-    /// its relay key only after the owner check, and B opens the values from the answer.
+    /// Another Mac can read the card and dismiss it. A local owner check does not
+    /// enroll that Mac for remote Save, so neither checked nor unchecked Save is sent.
     #[test]
-    fn another_mac_answers_a_credential_request_after_its_owner_check() {
+    fn another_mac_refuses_remote_save_even_after_its_owner_check() {
         let world = world(true);
         let vault_id = world.vault_id();
         let b = world.mac_b();
@@ -3843,20 +4148,34 @@ mod credential_requests {
             .worker
             .credential_answering(shown.id)
             .expect("answering");
-        // A save needs the owner check of this Mac.
+        // No independently enrolled PQ Mac approval identity exists for this route.
         assert_eq!(
             answering
                 .send(credential::Choice::Save, values(CLIENT_SECRET), None)
                 .unwrap_err(),
-            AnswerError::NeedsOwnerCheck
+            AnswerError::Unbuildable
         );
         let proof = OwnerGate::new(Arc::clone(&world.shared_a), None)
             .authorize(answering.owner_action(), OwnerCheck::passphrase(PASS))
             .expect("owner check on A");
+        assert_eq!(
+            answering
+                .send(credential::Choice::Save, values(CLIENT_SECRET), Some(proof))
+                .unwrap_err(),
+            AnswerError::Unbuildable
+        );
+        let refused = b
+            .client
+            .answers(&qid, 0, Duration::from_secs(2))
+            .expect("answers");
+        assert!(
+            refused.answers.is_empty(),
+            "a refused Save must send no values"
+        );
         answering
-            .send(credential::Choice::Save, values(CLIENT_SECRET), Some(proof))
-            .expect("sent");
-        // B opens the values and checks the signature with A's relay key.
+            .send(credential::Choice::Dismiss, Vec::new(), None)
+            .expect("a Mac can dismiss without granting authority");
+        // B can still read the non-authority dismissal signed with A's relay key.
         let answers = b
             .client
             .answers(&qid, 0, Duration::from_secs(2))
@@ -3883,7 +4202,8 @@ mod credential_requests {
         answer
             .verify(&verified, &mac_a.sign_key, now())
             .expect("A signed it");
-        assert_eq!(answer.values[1].value.expose(), CLIENT_SECRET);
+        assert_eq!(answer.kind, credential::Choice::Dismiss);
+        assert!(answer.values.is_empty());
         assert!(!format!("{answer:?}").contains(CLIENT_SECRET));
     }
 }

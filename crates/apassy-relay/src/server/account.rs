@@ -4003,7 +4003,7 @@ mod tests {
         )
         .unwrap();
         conn.execute("UPDATE account SET recovery_key=X'02',recover_hash=?1,recovered_at=?2,recover_device='dev_new',recover_deleted=1 WHERE id='acc_fixture'",
-            params![hash.as_slice(),at]).unwrap();
+            params![hash.as_slice(),i64::try_from(at).unwrap()]).unwrap();
         // B must not compare its old recovery proof against X'02' and count a failure.
         let RecoverySnapshot::Repeated(answer) =
             recovery_snapshot(&conn, "acc_fixture", &hash, at).unwrap()
@@ -4024,8 +4024,11 @@ mod tests {
             recovery_snapshot(&conn, "acc_fixture", &hash, at + RECOVER_RETRY_SECS + 1).unwrap(),
             RecoverySnapshot::Uncommitted(_)
         ));
-        conn.execute("UPDATE account_device SET revoked_at=?1", params![at + 1])
-            .unwrap();
+        conn.execute(
+            "UPDATE account_device SET revoked_at=?1",
+            params![i64::try_from(at + 1).unwrap()],
+        )
+        .unwrap();
         assert!(matches!(
             recovery_snapshot(&conn, "acc_fixture", &hash, at + 1).unwrap(),
             RecoverySnapshot::Uncommitted(_)

@@ -635,12 +635,12 @@ impl Answer {
             .saturating_sub(self.signature.len())
             .saturating_add(96)
             > MAX_LEGACY_ANSWER_BYTES
-            || self.signature.len() > 4418
+            || self.signature.len() > (super::mac_credential_proof::MAX_PROOF_BYTES * 4).div_ceil(3)
         {
             return Err(Error::Bounds);
         }
         if self.protocol != PROTOCOL
-            || !matches!((self.v, self.kind), (1, _) | (2, Choice::Save))
+            || !matches!((self.v, self.kind), (1, _) | (2 | 3, Choice::Save))
             || self.part != "answer"
             || self.qid != c.qid
             || self.request_id != c.request_id
@@ -695,7 +695,8 @@ impl Answer {
         Ok(())
     }
 
-    /// Check the answer and its signature with the key of the answering device.
+    /// Historical v1 cryptography and non-authority dismissals only. This check is not
+    /// permission to apply a save: live saves must use `verify_owner_save` and enrollment.
     pub fn verify(&self, card: &VerifiedCard, key: &[u8], now: u64) -> Result<(), Error> {
         if self.v != 1 {
             return Err(Error::Identity);
@@ -726,33 +727,25 @@ impl Answer {
         {
             return Err(Error::Identity);
         }
-        if let Some(enrollment) = enrollment {
-            if self.v != 2 {
-                return Err(Error::Identity);
-            }
-            if enrollment.vault != card.card.vault_id {
-                return Err(Error::Identity);
-            }
-            let proof = canonical_b64(&self.signature).ok_or(Error::Malformed)?;
-            super::owner_approval_v2::verify_authority(
-                enrollment,
-                device,
-                super::owner_approval_v2::Purpose::CredentialSave,
-                &card.card.team_id,
-                &self.message(card)?,
-                self.expires_at,
-                &proof,
-                now,
-            )
-            .map_err(|_| Error::Signature)
-        } else {
-            let key = device
-                .answer_key
-                .as_deref()
-                .filter(|key| *key != device.sign_key.as_slice())
-                .ok_or(Error::Identity)?;
-            self.verify(card, key, now)
+        let enrollment = enrollment.ok_or(Error::Identity)?;
+        if self.v != 2 {
+            return Err(Error::Identity);
         }
+        if enrollment.vault != card.card.vault_id {
+            return Err(Error::Identity);
+        }
+        let proof = canonical_b64(&self.signature).ok_or(Error::Malformed)?;
+        super::owner_approval_v2::verify_authority(
+            enrollment,
+            device,
+            super::owner_approval_v2::Purpose::CredentialSave,
+            &card.card.team_id,
+            &self.message(card)?,
+            self.expires_at,
+            &proof,
+            now,
+        )
+        .map_err(|_| Error::Signature)
     }
 
     /// The same signed answer may be posted again until this time.
@@ -917,7 +910,9 @@ mod tests {
         );
         assert!(answer.verify_owner_save(&card, &phone, None, now).is_err());
         answer.v = 1;
-        assert_eq!(answer.verify_owner_save(&card, &phone, None, now), Ok(()));
+        assert!(answer.verify_owner_save(&card, &phone, None, now).is_err());
+        // Historical data remains decodable/verifiable; it grants no live authority.
+        assert_eq!(answer.verify(&card, legacy.public_key(), now), Ok(()));
     }
 
     #[test]
@@ -931,7 +926,8 @@ mod tests {
         answer.values[0].value = SecretText::new(value);
         answer.values_digest = hex(&values_digest(&answer.values).unwrap());
         assert_eq!(answer.check(&card, answer.time), Ok(()));
-        answer.signature = "A".repeat(4418);
+        answer.signature =
+            "A".repeat((super::mac_credential_proof::MAX_PROOF_BYTES * 4).div_ceil(3));
         assert_eq!(answer.check(&card, answer.time), Ok(()));
         assert!(padded(&serde_json::to_vec(&answer).unwrap()).is_ok());
         answer.signature.push('A');

@@ -714,6 +714,8 @@ pub enum Endpoint {
     Mcp,
     StandaloneAuthorityGet,
     StandaloneAuthorityInstall,
+    StandaloneRetirementChallenge,
+    StandaloneRetirement,
     SyncHead,
     SyncSnapshot,
     SyncPush,
@@ -987,6 +989,13 @@ pub fn route(method: &str, path: &str) -> RelayResult<Routed> {
                 ("POST", Need::Edge, StandaloneAuthorityInstall),
             ],
         ),
+        ["v1", "standalone", "retirement", "challenge"] => pick(
+            method,
+            &[("POST", Need::Edge, StandaloneRetirementChallenge)],
+        ),
+        ["v1", "standalone", "retirement"] => {
+            pick(method, &[("POST", Need::Edge, StandaloneRetirement)])
+        }
         ["v1", "sync", "head"] => pick(method, &[("GET", Need::Member, SyncHead)]),
         ["v1", "sync", "snapshot"] => pick(
             method,
@@ -1963,6 +1972,9 @@ fn handle(hub: &Hub, proxy: Option<&Proxy>, listener: &Listener, mut request: Re
             | Endpoint::Token
             | Endpoint::Link
             | Endpoint::LinkCancel
+            | Endpoint::StandaloneAuthorityInstall
+            | Endpoint::StandaloneRetirementChallenge
+            | Endpoint::StandaloneRetirement
     ) {
         let authorization = header_value(&request, "Authorization");
         if auth::bearer(authorization.as_deref()).is_some() {
@@ -3033,6 +3045,14 @@ fn dispatch_edge(
                 .ok_or_else(RelayError::unauthenticated)?;
             devices::challenge_for(&core, &request, host, now)
         }
+        Endpoint::StandaloneRetirementChallenge => {
+            super::standalone_authority::retirement_challenge(&parse_body(body)?, now)
+        }
+        Endpoint::StandaloneRetirement => {
+            let request: super::standalone_authority::RetirementRequest = parse_body(body)?;
+            let core = hub.team(&request.team_id);
+            super::standalone_authority::retirement(core.as_deref(), &request, now)
+        }
         Endpoint::StandaloneAuthorityInstall => {
             let request: super::standalone_authority::InstallRequest = parse_body(body)?;
             let core = hub
@@ -3488,7 +3508,7 @@ fn dispatch(
     match endpoint {
         Me => admin::me(core, principal.ok_or_else(RelayError::unauthenticated)?),
         StandaloneAuthorityGet => super::standalone_authority::get(core),
-        StandaloneAuthorityInstall => {
+        StandaloneAuthorityInstall | StandaloneRetirementChallenge | StandaloneRetirement => {
             Err(RelayError::internal("This endpoint is served elsewhere."))
         }
         DeviceEnroll => devices::enroll(core, member_of(principal)?, &parse_body(body)?, now),

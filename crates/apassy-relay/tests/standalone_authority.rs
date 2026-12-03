@@ -57,6 +57,31 @@ fn login(
     let granted=server.ok("POST","/v1/auth/token","",Some(&json!({"team_id":team,"public_key":key.public_key_b64(),"nonce":nonce,"signature":encode_b64(&signature),"standalone_sync":true,"standalone_authority_head":authority.head_hash(),"standalone_signature":proof})));
     granted["token"].as_str().unwrap().to_string()
 }
+fn retirement_request(
+    server: &relay::TestRelay,
+    authority: &Authority,
+    device_id: u64,
+    key: &SigningKey,
+) -> Value {
+    let writer = authority.writer(device_id).unwrap();
+    let claim = json!({"team_id":authority.pin().scope.team_id,"device_id":device_id,"public_key":writer.identity,"authority_head":authority.head_hash()});
+    let challenge = server.ok(
+        "POST",
+        "/v1/standalone/retirement/challenge",
+        "",
+        Some(&claim),
+    );
+    assert_eq!(challenge.as_object().unwrap().len(), 2);
+    let nonce = challenge["nonce"].as_str().unwrap();
+    let proof = key
+        .sign_retirement(authority.pin(), writer, authority.head_hash(), nonce)
+        .unwrap();
+    let mut request = claim;
+    request["nonce"] = json!(nonce);
+    request["signature"] = json!(proof);
+    request
+}
+
 fn push(server: &relay::TestRelay, token: &str, head: &SignedHead, bytes: &[u8]) -> u16 {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -193,6 +218,20 @@ fn fresh_create_pair_push_and_revoke_require_root_and_current_co_key() {
     install(&server, &team, &[add.clone()]);
     authority.apply(&[add]).unwrap();
     let peer_token = login(&server, &team, &peer, &peer_pq, &authority);
+    let peer_prefix = authority.clone();
+    let active_retirement = retirement_request(&server, &peer_prefix, peer_id, &peer_pq);
+    assert_eq!(
+        server
+            .call(
+                "POST",
+                "/v1/standalone/retirement",
+                None,
+                Some(&active_retirement)
+            )
+            .0,
+        401,
+        "an active writer cannot manufacture a retirement receipt"
+    );
     let mut second_fields = first.fields.clone();
     second_fields.version = 2;
     second_fields.previous = first.hash();
@@ -220,7 +259,15 @@ fn fresh_create_pair_push_and_revoke_require_root_and_current_co_key() {
         )
         .unwrap();
     install(&server, &team, &[revoke.clone()]);
-    authority.apply(&[revoke]).unwrap();
+    authority.apply(&[revoke.clone()]).unwrap();
+    let unfinished = retirement_request(&server, &peer_prefix, peer_id, &peer_pq);
+    assert_eq!(
+        server
+            .call("POST", "/v1/standalone/retirement", None, Some(&unfinished))
+            .0,
+        409,
+        "root revocation alone is not SQL membership removal"
+    );
     assert_eq!(
         server
             .call("GET", "/v1/sync/head", Some(&peer_token), None)
@@ -234,6 +281,70 @@ fn fresh_create_pair_push_and_revoke_require_root_and_current_co_key() {
         &format!("/v1/devices/{peer_id}"),
         &owner_token,
         None,
+    );
+    let mut fingerprint_only = retirement_request(&server, &peer_prefix, peer_id, &peer_pq);
+    fingerprint_only["signature"] = json!(peer_prefix.pin().root_sha256);
+    assert_eq!(
+        server
+            .call(
+                "POST",
+                "/v1/standalone/retirement",
+                None,
+                Some(&fingerprint_only)
+            )
+            .0,
+        401,
+        "a public fingerprint grants no retirement read capability"
+    );
+    let request = retirement_request(&server, &peer_prefix, peer_id, &peer_pq);
+    let mut cross_team = request.clone();
+    cross_team["team_id"] = json!(server.team_id);
+    assert_eq!(
+        server
+            .call("POST", "/v1/standalone/retirement", None, Some(&cross_team))
+            .0,
+        401
+    );
+    let mut cross_device = request.clone();
+    cross_device["device_id"] = json!(id);
+    assert_eq!(
+        server
+            .call(
+                "POST",
+                "/v1/standalone/retirement",
+                None,
+                Some(&cross_device)
+            )
+            .0,
+        401
+    );
+    let receipt = server.ok("POST", "/v1/standalone/retirement", "", Some(&request));
+    assert_eq!(
+        receipt.as_object().unwrap().len(),
+        1,
+        "no other memberships, roots, names or tokens"
+    );
+    assert_eq!(receipt["record"], serde_json::to_value(&revoke).unwrap());
+    assert_eq!(
+        server
+            .call("POST", "/v1/standalone/retirement", None, Some(&request))
+            .0,
+        401,
+        "one-use nonce"
+    );
+    assert_eq!(
+        server
+            .call("GET", "/v1/sync/head", Some(&peer_token), None)
+            .0,
+        401,
+        "receipt never restores a session"
+    );
+    let unknown = DeviceKey::generate().unwrap();
+    let absent = server.ok("POST", "/v1/standalone/retirement/challenge", "", Some(&json!({"team_id":server.team_id,"device_id":999999,"public_key":unknown.public_key_b64(),"authority_head":pq::ZERO_HASH})));
+    assert_eq!(
+        absent.as_object().unwrap().len(),
+        2,
+        "challenge reveals no enrollment status"
     );
     let (deleted_status, _) = server.call_with_headers(
         "DELETE",
@@ -360,4 +471,173 @@ fn protected_legacy_activation_is_atomic_and_anchors_exact_persisted_history() {
     cross.record.scope.team_id = "t_7k2m5q4x3c".into();
     assert!(standalone_authority::install(&core, &[cross], apassy_relay::now_unix()).is_err());
     assert_eq!(standalone_authority::get(&core).unwrap(), before);
+}
+
+fn codeless_request(
+    server: &relay::TestRelay,
+    identity: &DeviceKey,
+    root: &SigningKey,
+    nonce: Option<&str>,
+) -> Value {
+    let proposal = apassy::sync::standalone_bootstrap::RootProposal {
+        origin: server.config.public_url.clone(),
+        epoch: 1,
+        root_sha256: pq::root_fingerprint(&root.public_key()).unwrap(),
+        root_public_key: root.public_key(),
+    };
+    let public = identity.public_key_b64();
+    let legacy = match nonce {
+        Some(nonce) => device::connect_recovery_message(&proposal.origin, &public, nonce),
+        None => device::connect_message(&proposal.origin, &public),
+    };
+    let message = apassy::sync::standalone_bootstrap::codeless_bootstrap_message(
+        &proposal,
+        &public,
+        "Codeless vault",
+        "Owner device",
+        nonce,
+    )
+    .unwrap();
+    let pair = aws_lc_rs::signature::PqdsaKeyPair::from_pkcs8(
+        &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+        &root.pkcs8().unwrap(),
+    )
+    .unwrap();
+    let mut proof = vec![0u8; pq::SIGNATURE_BYTES];
+    assert_eq!(pair.sign(&message, &mut proof).unwrap(), proof.len());
+    json!({"v":1,"team":"Codeless vault","device_name":"Owner device","public_key":public,"signature":encode_b64(&identity.sign(&legacy).unwrap()),"recovery_nonce":nonce,"standalone_sync":true,"standalone_root":proposal,"standalone_signature":encode_b64(&proof)})
+}
+
+#[test]
+fn codeless_creation_precommits_root_and_recovery_cannot_rebind_or_adopt_legacy() {
+    let server = relay::start(Default::default());
+    let identity = DeviceKey::generate().unwrap();
+    let root = SigningKey::generate().unwrap();
+    let request = codeless_request(&server, &identity, &root, None);
+    let mut unsigned = request.clone();
+    unsigned
+        .as_object_mut()
+        .unwrap()
+        .remove("standalone_signature");
+    assert_eq!(
+        server.call("POST", "/v1/connect", None, Some(&unsigned)).0,
+        401
+    );
+    let made = server.ok("POST", "/v1/connect", "", Some(&request));
+    let team: TeamId = serde_json::from_value(made["team_id"].clone()).unwrap();
+    let core = server.hub().team(&team).unwrap();
+    let state = core
+        .store
+        .with(standalone_authority::load)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.root_public_key, root.public_key());
+    assert!(state.records.is_empty());
+    // Codeless creation pins only the root; publication must pass the same real
+    // root-signed HTTP activation path as code-based creation before sync login.
+    let writer = SigningKey::generate().unwrap();
+    let record = root
+        .sign_record(
+            Record::bootstrap(
+                &state.pin,
+                Writer {
+                    device_id: made["device_id"].as_u64().unwrap(),
+                    identity: identity.public_key_b64(),
+                    public_key: writer.public_key(),
+                },
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let authority =
+        Authority::bootstrap(state.pin.clone(), &root.public_key(), &[record.clone()]).unwrap();
+    install(&server, &team, &[record]);
+    let token = login(&server, &team, &identity, &writer, &authority);
+    assert_eq!(
+        server.call("GET", "/v1/sync/head", Some(&token), None).0,
+        200
+    );
+    assert_ne!(
+        server.call("POST", "/v1/connect", None, Some(&request)).0,
+        200,
+        "no key-used nonce bypass"
+    );
+    let challenge = server.ok(
+        "POST",
+        "/v1/connect/challenge",
+        "",
+        Some(&json!({"public_key":identity.public_key_b64()})),
+    );
+    let recovery = codeless_request(
+        &server,
+        &identity,
+        &root,
+        Some(challenge["nonce"].as_str().unwrap()),
+    );
+    assert_eq!(server.ok("POST", "/v1/connect", "", Some(&recovery)), made);
+    assert_eq!(
+        server.call("POST", "/v1/connect", None, Some(&recovery)).0,
+        401,
+        "nonce replay"
+    );
+    let impostor_root = SigningKey::generate().unwrap();
+    let challenge = server.ok(
+        "POST",
+        "/v1/connect/challenge",
+        "",
+        Some(&json!({"public_key":identity.public_key_b64()})),
+    );
+    let rebind = codeless_request(
+        &server,
+        &identity,
+        &impostor_root,
+        Some(challenge["nonce"].as_str().unwrap()),
+    );
+    assert_eq!(
+        server.call("POST", "/v1/connect", None, Some(&rebind)).0,
+        401
+    );
+    assert_eq!(
+        core.store
+            .with(standalone_authority::load)
+            .unwrap()
+            .unwrap()
+            .root_public_key,
+        root.public_key()
+    );
+    let legacy_identity = DeviceKey::generate().unwrap();
+    let mut legacy = codeless_request(&server, &legacy_identity, &root, None);
+    for field in ["standalone_sync", "standalone_root", "standalone_signature"] {
+        legacy.as_object_mut().unwrap().remove(field);
+    }
+    let legacy_team = server.ok("POST", "/v1/connect", "", Some(&legacy));
+    let challenge = server.ok(
+        "POST",
+        "/v1/connect/challenge",
+        "",
+        Some(&json!({"public_key":legacy_identity.public_key_b64()})),
+    );
+    let adopt = codeless_request(
+        &server,
+        &legacy_identity,
+        &root,
+        Some(challenge["nonce"].as_str().unwrap()),
+    );
+    assert_eq!(
+        server.call("POST", "/v1/connect", None, Some(&adopt)).0,
+        401,
+        "legacy adoption needs local operator"
+    );
+    let legacy_id: TeamId = serde_json::from_value(legacy_team["team_id"].clone()).unwrap();
+    assert!(
+        server
+            .hub()
+            .team(&legacy_id)
+            .unwrap()
+            .store
+            .with(standalone_authority::load)
+            .unwrap()
+            .is_none()
+    );
 }

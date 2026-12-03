@@ -242,6 +242,7 @@ version = "0.5.23"
 dependencies = [
  "apassy",
  "apassy-relay",
+ "aws-lc-rs",
  "getrandom 0.4.3",
  "ring",
  "rusqlite",
