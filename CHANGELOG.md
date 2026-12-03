@@ -4,6 +4,46 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+## [0.5.23] - 2026-12-03
+
+### Added
+
+- **Use Strong Password on sign-up forms:** on a sign-up form, the extension's menu and the toolbar popup offer **Use Strong Password**. Apassy makes the password and saves the login after the owner check; only then does the extension fill the password and its confirmation. The popup keeps the login field you clicked last, so opening it no longer says "Focus the login field".
+- **Touch ID starts in the question window:** when the small question window shows a question whose **Allow once** needs the owner check, Touch ID starts by itself (without Touch ID, a passphrase field). A passed check answers **Allow once** for exactly that run; Cancel answers nothing. The window stays above every app, on every Space and beside full-screen apps.
+- **Credential requests on every device:** a request of an agent for a credential names its fields, and your iPhone (with Face ID) or another Mac can answer it. The values go sealed and signed to the asking Mac, which saves them ([ADR 0049](docs/adr/0049-credential-requests-everywhere.md)).
+- **Allow This Program:** a capture with a known token command of a program you installed, such as `gh auth token` from Homebrew, offers **Allow This Program** on the Mac. The same command then runs without a question until the program changes. Scripts, `aws` and `vault` ask each time. The agent's page lists these programs, each with **Forget**.
+- **Passkeys and tokens that stop working say so:** Settings › Tools › Passkeys on a Mac shows whether macOS AutoFill uses Apassy, with **Open System Settings…** when it does not. The extension's badge says why a passkey went to the browser. A run with an expired agent token shows "Token expired" with **Reconnect…**, not "Refused by policy".
+
+### Changed
+
+- **Settings › Devices is one list:** this Mac, your iPhones with their Apple Watches, other Macs, your own servers and the devices of your Apassy Connect account, each with **Remove Device…**. **Add a Device…** is a short guide: what you add, the code to scan, the safety words. The direct connection (Tailscale), your own server and Wi-Fi pairing are under **How devices connect**.
+- **One scanner on the iPhone:** every scanner takes every Apassy code and opens the flow for it. A code that is not Apassy's points to **Add a Device…** on the Mac.
+- **Production goes to the bouncer once you allow it:** a production credential with write access asks until you choose **Allow production in <project>** for that kind of action. After that, the bouncer decides each run with a stricter bar (0.9). A delete, a rule flag, another host and a remote bouncer brain still ask each time ([ADR 0048](docs/adr/0048-production-goes-to-the-bouncer.md)).
+- **Remote-controlled browsers say why they ask:** in a browser with remote debugging on, every fill and save still asks for a fresh owner check, and the owner window, the Touch ID prompt and the extension now say that the browser allows remote control.
+- **The extension's menu is smaller:** only the logins, with the Apassy mark in the field. A site without logins shows "No logins for this site" and **Open Apassy**. Primary buttons are readable in light and dark mode.
+- **Browsers on a Mac:** the extension works in Helium, Google Chrome (all channels), Brave, Microsoft Edge, Arc and Vivaldi. Chromium is not supported on a Mac, and setup removes the Chromium file of an older Apassy.
+- **`apassy login` always asks:** a CLI session asks for a fresh owner check, also inside **How often to ask**.
+- **Saving a login on the iPhone** no longer shows Apple's "Save Password?".
+
+### Fixed
+
+- The question window is no longer black, and its text keeps a margin.
+- While the question window checks the owner, the main window's keys, shortcuts and menus work, and a lock ends that check without answering.
+- ApassyNotify no longer starts every second: it looks for clicks only while a notification can wait.
+- A bouncer brain left running by an earlier Apassy, which refused the new key ("status 401"), is replaced, and the brain now stops with its Apassy.
+- A removed device stays "revoking" until the relay confirms it.
+
+### Security
+
+- Browser connections and the Mac's helpers are checked before any secret work. Captures read files only inside the agent's project and run the content that was checked. The sandboxes deny more container and editor sockets. The updater checks the staged app again right before it installs. The relay proxy limits its interim responses and connection work.
+
+### Upgrade notes
+
+- **Update every device together.** The vault schema goes from 35 to 36 (a local table of allowed programs). A Mac or iPhone of 0.5.22 or older refuses a vault copy of schema 36 until it updates.
+- The first unlock after this update, on a Mac that sends questions through the relay, finishes revoking devices that were removed earlier but that the relay still lists. On a Mac that is not an owner of the team, Settings › Devices shows such a device as revoking until an owner Mac finishes it.
+- The relay team schema stays 8, and the relay directory stays 1006. The relay proxy and the Linux node change; the edge Worker has no change but the version.
+- New contract relay-credential-request-v1; browser-v1 adds the optional `asks_each_time`; ios-core-v1 adds the credential request calls; the bouncer policy is `apassy-bouncer-v10`.
+
 ## [0.5.22] - 2026-12-01
 
 ### Added
