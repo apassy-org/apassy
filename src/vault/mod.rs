@@ -189,6 +189,12 @@ const SQLCIPHER4_KDF_ITER: i64 = 256_000;
 const SQLCIPHER4_PAGE_SIZE: i64 = 4096;
 const SQLCIPHER4_HMAC: &str = "HMAC_SHA512";
 const SQLCIPHER4_KDF: &str = "PBKDF2_HMAC_SHA512";
+// The Watch builds bundled SQLCipher without vendored OpenSSL (ADR 0039).
+const SQLCIPHER_PROVIDER: &str = if cfg!(all(target_vendor = "apple", not(feature = "openssl"))) {
+    "commoncrypto"
+} else {
+    "openssl"
+};
 
 const OPEN_EXISTING: OpenFlags =
     OpenFlags::SQLITE_OPEN_READ_WRITE.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
@@ -1147,7 +1153,7 @@ fn verify_cipher_defaults(conn: &Connection) -> VaultResult<()> {
         || kdf_algorithm != SQLCIPHER4_KDF
         || use_hmac != 1
         || plaintext_header_size != 0
-        || !provider.eq_ignore_ascii_case("openssl")
+        || !provider.eq_ignore_ascii_case(SQLCIPHER_PROVIDER)
     {
         return Err(err(VaultErrorKind::Storage));
     }

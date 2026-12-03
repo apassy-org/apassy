@@ -29,9 +29,9 @@ openssl = ["apassy/openssl"]
 [dev-dependencies]
 # tests/connect_dial.rs (plan s7 unit I2): the loopback Connect is the relay crate's own
 # server with the account routes and the tunnel. A workspace member, no new crate.
-apassy-relay = { path = "../../crates/apassy-relay" }
+apassy-relay = { path = "../../crates/apassy-relay", default-features = false }
 tempfile = "=3.27.0"
-rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"] }
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled-sqlcipher"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
