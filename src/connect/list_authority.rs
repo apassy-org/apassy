@@ -394,9 +394,60 @@ impl State {
             pin: verified.pin.clone(),
             checkpoint,
             live: verified.live.clone(),
-            removed: verified.removed.clone(),
+            removed: verified
+                .removed
+                .iter()
+                .rev()
+                .take(trust::MAX_LEFT)
+                .rev()
+                .cloned()
+                .collect(),
             peers: verified.peers.clone(),
         }
+    }
+
+    /// Public-cache shape and root proof. Live membership is established only by
+    /// `verify`; this check prevents inconsistent persisted pins from being reopened.
+    pub fn is_valid(&self, origin: &str, account: &str) -> bool {
+        if self.checkpoint.version == 0
+            || self.pin.epoch == 0
+            || self.pin.epoch != self.checkpoint.epoch
+            || self.pin.root_identity != self.checkpoint.by
+            || self.pin.version < self.checkpoint.version
+            || self.pin.version > trust::MAX_LIST as u64
+            || !trust::valid_list_hash(&self.pin.head)
+            || !trust::valid_list_hash(&self.checkpoint.head)
+            || self.live.len() > trust::MAX_LIVE
+            || self.removed.len() > trust::MAX_LEFT
+            || self.peers.len() > share::MAX_PEERS
+            || self.checkpoint.devices.len() > trust::MAX_LIVE
+            || self.checkpoint.peers.len() > share::MAX_PEERS
+        {
+            return false;
+        }
+        let message = checkpoint_message(origin, account, &self.checkpoint);
+        if device_key::list_hash(&message) != self.pin.checkpoint
+            || !signature(
+                &self.pin.root_public_key,
+                &message,
+                &self.checkpoint.signature,
+            )
+        {
+            return false;
+        }
+        let bindings: Vec<_> = self.live.iter().chain(&self.removed).collect();
+        bindings.iter().enumerate().all(|(index, binding)| {
+            identity(&binding.identity)
+                && public_key(&binding.public_key).is_some()
+                && !bindings[..index].iter().any(|other| {
+                    other.identity == binding.identity || other.public_key == binding.public_key
+                })
+        }) && self.peers.iter().enumerate().all(|(index, peer)| {
+            valid_peer(peer)
+                && !self.peers[..index]
+                    .iter()
+                    .any(|other| other.account_id == peer.account_id)
+        })
     }
 
     pub fn signer_keys(&self) -> Vec<crate::sync::SyncSignerKey> {
@@ -495,6 +546,9 @@ impl State {
                 .retain(|peer| Some(&peer.account_id) != entry.account_id.as_ref()),
             _ => {}
         }
+        if self.removed.len() > trust::MAX_LEFT {
+            self.removed.drain(..self.removed.len() - trust::MAX_LEFT);
+        }
         self.pin.version = entry.version;
         self.pin.head = head.to_owned();
         Some(())
@@ -537,7 +591,7 @@ pub fn verify_link(
         .find(|binding| trust::point(&binding.identity).as_deref() == Some(confirmer))?;
     let transcript = link_root(&pin, legacy_root);
     let confirmer_transcript = link_device(confirmer, &confirmer_key.public_key);
-    (super::words::link_fingerprint(&transcript, &confirmer_transcript) == fingerprint)
+    (super::words::link_fingerprint_v2(&transcript, &confirmer_transcript) == fingerprint)
         .then_some(verified)
 }
 
@@ -870,7 +924,20 @@ mod tests {
         let root_key = signer();
         let (entries, authority, pin) = root(&root_key);
         let public = root_key.login_pq_public_key().unwrap();
-        let fingerprint = crate::connect::words::link_fingerprint(
+        let code = crate::connect::words::LinkCode::generate_v2(
+            ACCOUNT,
+            &link_root(&pin, root_key.public_key()),
+            &link_device(root_key.public_key(), &public),
+        )
+        .unwrap();
+        assert_eq!(code.fingerprint().len(), 64);
+        assert_eq!(
+            crate::connect::words::LinkCode::parse(code.expose())
+                .unwrap()
+                .fingerprint(),
+            code.fingerprint()
+        );
+        let fingerprint = crate::connect::words::link_fingerprint_v2(
             &link_root(&pin, root_key.public_key()),
             &link_device(root_key.public_key(), &public),
         );
@@ -901,7 +968,7 @@ mod tests {
             .is_none()
         );
         let other = signer();
-        let substituted = crate::connect::words::link_fingerprint(
+        let substituted = crate::connect::words::link_fingerprint_v2(
             &link_root(&pin, root_key.public_key()),
             &link_device(root_key.public_key(), &other.login_pq_public_key().unwrap()),
         );

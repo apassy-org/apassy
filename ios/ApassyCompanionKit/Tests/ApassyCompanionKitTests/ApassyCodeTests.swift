@@ -30,6 +30,8 @@ struct ApassyCodeTests {
 
     // src/connect/words.rs
     static let connect =
+        "apassy_alk_acc_k7m2q4x3ca_\(String(repeating: "cd", count: 32))_\(String(repeating: "ab", count: 32))"
+    static let legacyConnect =
         "apassy_alk_acc_k7m2q4x3ca_\(String(repeating: "cd", count: 32))_\(String(repeating: "ab", count: 16))"
 
     @Test("the Mac's Wi-Fi companion link is a Wi-Fi pairing, with its Mac")
@@ -68,11 +70,29 @@ struct ApassyCodeTests {
         #expect(ApassyCode.classify("note\n\(Self.fullLink)") == .notApassy)
     }
 
-    @Test("the Connect code of the Mac is a Connect code")
+    @Test("full-digest and historical Connect codes reach the core for verification")
     func connect() {
-        #expect(ApassyCode.classify("\(Self.connect)\n") == .connect(Self.connect))
-        #expect(ApassyCode.connectCode(Self.connect) == Self.connect)
-        #expect(ApassyCode.classify(Self.connect).problem == nil)
+        for code in [Self.connect, Self.legacyConnect] {
+            #expect(ApassyCode.classify(" \(code)\n") == .connect(code))
+            #expect(ApassyCode.connectCode(" \(code)\n") == code)
+            #expect(ApassyCode.classify(code).problem == nil)
+        }
+    }
+
+    @Test("Connect rejects malformed digest lengths", arguments: [0, 31, 33, 63, 65, 96])
+    func malformedConnectDigestLength(length: Int) {
+        let code = "apassy_alk_acc_k7m2q4x3ca_\(String(repeating: "cd", count: 32))_\(String(repeating: "a", count: length))"
+        #expect(ApassyCode.connectCode(code) == nil)
+        #expect(ApassyCode.classify(code) == .unusable(ApassyCode.connectInvalidText))
+    }
+
+    @Test("Connect digests must remain lowercase hex", arguments: [32, 64])
+    func malformedConnectDigest(length: Int) {
+        for suffix in ["g", "A", "_", "é"] {
+            let code = "apassy_alk_acc_k7m2q4x3ca_\(String(repeating: "cd", count: 32))_\(String(repeating: "a", count: length - 1))\(suffix)"
+            #expect(ApassyCode.connectCode(code) == nil)
+            #expect(ApassyCode.classify(code) == .unusable(ApassyCode.connectInvalidText))
+        }
     }
 
     @Test("a node pairing code keeps its own note, bare or as a link")

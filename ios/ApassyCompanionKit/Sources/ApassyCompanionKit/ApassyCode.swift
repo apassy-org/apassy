@@ -4,7 +4,7 @@
 //
 //     apassy://pair?v=1&h=…&p=…&c=…&s=…&n=…&e=…                       Wi-Fi companion (src/companion/link.rs)
 //     https://<relay>/link#apassy_lnk_<team>_<hex>[&pin=…][&handoff=…]  relay device link (src/sync/relay/link.rs)
-//     apassy_alk_acc_<10 base32>_<64 hex>_<32 hex>                      Apassy Connect (src/connect/words.rs)
+//     apassy_alk_acc_<10 base32>_<64 hex>_<64 hex>                    Apassy Connect (src/connect/words.rs)
 //     https://<node>/pair#apassy_tcd_<64 hex>&pin=…                     node pairing (src/sync/relay/link.rs)
 //
 // Every scanner of the app asks `ApassyCode.classify` first and sends the code to the flow of its
@@ -108,9 +108,10 @@ public enum ApassyCode: Equatable, Sendable {
         return .notApassy
     }
 
-    /// Whether `text` is a Connect code, `apassy_alk_<account id>_<64 hex>_<32 hex>`: the account
-    /// id, the secret, and the fingerprint of the keys, 123 characters in all. Returns the trimmed
-    /// code, or nil. The core checks it again.
+    /// Whether `text` has the Connect code form, `apassy_alk_<account id>_<64 hex>_<64 hex>`:
+    /// the account id, the secret, and the full key digest. Historical 32-hex fingerprints are
+    /// recognized too; recognition does not authorize a join. The core checks the code and its
+    /// protocol version. Returns the trimmed code, or nil.
     public static func connectCode(_ text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix(connectPrefix) else { return nil }
@@ -122,7 +123,7 @@ public enum ApassyCode: Equatable, Sendable {
             rest.dropFirst(14).first == "_"
         else { return nil }
         let tail = rest.dropFirst(15)
-        guard tail.count == 64 + 1 + 32 else { return nil }
+        guard tail.count == 64 + 1 + 64 || tail.count == 64 + 1 + 32 else { return nil }
         let secret = tail.prefix(64)
         let fingerprint = tail.dropFirst(65)
         guard secret.allSatisfy(hex.contains), tail.dropFirst(64).first == "_", fingerprint.allSatisfy(hex.contains)

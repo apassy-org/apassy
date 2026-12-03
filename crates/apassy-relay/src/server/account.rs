@@ -3210,7 +3210,7 @@ fn drain_recovery_cleanup(hub: &Hub, only: Option<(&str, &[u8; 32])>, now: u64) 
         let team = TeamId::parse(&id).ok_or_else(|| RelayError::internal("Invalid captured recovery store."))?;
         let held = hub.directory.team(&team)?;
         if let Some(row) = held {
-            if row.kind != crate::server::directory::TeamKind::Account || row.account_id.as_deref() != Some(&account) {
+            if row.kind != TeamKind::Account || row.account_id.as_deref() != Some(&account) {
                 return Err(RelayError::internal("Captured recovery store changed owner."));
             }
             // A second deletion path may have completed after the existence check.
@@ -3400,6 +3400,10 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
             return Err(wrong());
         }
         if key_used(tx, &key_hash(&public_key))? { return Err(key_used_error()); }
+        let pending_cleanup: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM account_recovery_cleanup WHERE account_id = ?1)",
+            params![request.account_id], |row| row.get(0)).map_err(db)?;
+        if pending_cleanup { return Err(busy("An earlier recovery is still removing its captured stores. Retry later.")); }
         let stores = owned_stores(tx, &request.account_id)?;
         // Old devices are already all revoked. Retire their outstanding invitations
         // and bearer authority together with the new root and immutable login key.
@@ -3408,9 +3412,6 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
         tx.execute("INSERT INTO account_login_pq(device_id, public_key) VALUES (?1, ?2)", params![device, pq_public]).map_err(db)?;
         crate::server::list_authority::reset_for_recovery(tx, &request.account_id)?;
         start_list(tx, &hub.config.public_url, &request.account_id, &root, now)?;
-        crate::server::list_authority::install_on(tx, &hub.config.public_url,
-            &AccountCaller { account: request.account_id.clone(), device: device.clone(), public_key: public_key.clone() },
-            &authority.checkpoint)?;
         for team in &stores {
             tx.execute("INSERT OR IGNORE INTO account_recovery_cleanup(account_id,recover_hash,team_id) VALUES (?1,?2,?3)",
                 params![request.account_id, hash.as_slice(), team.as_str()]).map_err(db)?;
@@ -3430,6 +3431,9 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
             ],
         )
         .map_err(db)?;
+        crate::server::list_authority::install_on(tx, &hub.config.public_url,
+            &AccountCaller { account: request.account_id.clone(), device: device.clone(), public_key: public_key.to_vec() },
+            &authority.checkpoint)?;
         hub.directory.audit.write_on(
             tx,
             now,
@@ -3440,7 +3444,7 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
         )?;
         Ok((device, deleted_stores))
     })?;
-    hub.accounts.state().tokens.retain(|_, token| token.account != request.account_id);
+    hub.accounts.state().tokens.retain(|_, token| token.account != request.account_id || token.device == device);
     finish_recovery_cleanup(hub, &request.account_id, &hash, now)?;
     to_value(&AccountRecovered {
         account_id: request.account_id.clone(),

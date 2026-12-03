@@ -825,6 +825,19 @@ fn owner_enabled_pq_login_preserves_account_store_and_vault_after_reopen() {
     assert_eq!(account.state().public_key, state_before.public_key);
     assert_eq!(account.state().root, state_before.root);
     assert_eq!(account.state().list_head, state_before.list_head);
+    assert!(
+        account.pq_authority_action(&a.store).is_err(),
+        "legacy recovery must be upgraded before the list minimum is installed"
+    );
+    let (proof, epoch) = owner.proof(account.new_recovery_code_action());
+    let rotated = account.new_recovery_code(proof, &epoch).unwrap();
+    assert!(rotated.recorded);
+    assert!(
+        account.pq_authority_action(&a.store).is_err(),
+        "unacknowledged recovery code is not an upgrade checkpoint"
+    );
+    account.recovery_code_seen().unwrap();
+    drop(rotated);
     let (proof, epoch) = owner.proof(account.pq_authority_action(&a.store).unwrap());
     account
         .enable_pq_authority(&a.store, proof, &epoch)

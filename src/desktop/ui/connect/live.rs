@@ -46,7 +46,7 @@ use super::{
     Account, Action, ConnectView, DELETED, Device, FORGOT, Group, JOIN_POLL_EVERY, LEFT, Member,
     Offer, POLL_EVERY, Plan, Plans, Price, REMOVED_NOTE, Sheet, SheetChoice, Shown, WAIT_AT_MOST,
 };
-use crate::broker::approvals::{ConnectGroupChange, OwnerProof};
+use crate::broker::approvals::{ConnectGroupChange, OwnerAction, OwnerProof};
 use crate::connect::{
     AccountSession, AccountSigner, AccountState, AccountView, CheckoutRequest, ConnectAccount,
     ConnectClient, ConnectError, DeviceKeyStore, DeviceLink, Follow, Forgotten, GroupDetail,
@@ -110,6 +110,9 @@ pub(crate) enum Guarded {
 #[derive(Debug, Clone)]
 struct Snapshot {
     pq_login_ready: bool,
+    pq_authority_pin: Option<crate::connect::list_authority::Pin>,
+    pq_checkpoint_eligible: bool,
+    legacy_checkpoint: (u64, String),
     view: AccountView,
     group: Option<GroupDetail>,
     /// Which keys may sign the heads of a vault store: from the trust store of the account
@@ -841,8 +844,10 @@ fn account_of(snapshot: &Snapshot, this_device: &str) -> Account {
 /// The view of the section now.
 fn protection(file: &AccountState, snapshot: &Snapshot) -> super::AccountProtection {
     use super::AccountProtection;
-    if file.pq_authority.is_some() {
-        return if snapshot.view.list_verified {
+    if let Some(authority) = &file.pq_authority {
+        return if snapshot.view.list_verified
+            && snapshot.pq_authority_pin.as_ref() == Some(&authority.pin)
+        {
             AccountProtection::Ready
         } else {
             AccountProtection::Pending
@@ -854,6 +859,9 @@ fn protection(file: &AccountState, snapshot: &Snapshot) -> super::AccountProtect
     if file.recovery_unseen || file.recovery_pending.is_some() {
         return AccountProtection::SaveRecovery;
     }
+    if snapshot.view.recovery_key != file.recovery_key {
+        return AccountProtection::Recovery;
+    }
     if !file
         .recovery_key
         .as_deref()
@@ -862,9 +870,9 @@ fn protection(file: &AccountState, snapshot: &Snapshot) -> super::AccountProtect
     {
         return AccountProtection::Recovery;
     }
-    if file.known.len() != 1
-        || file.known.first() != Some(&file.public_key)
-        || !file.peers.is_empty()
+    if !snapshot.pq_checkpoint_eligible
+        || snapshot.legacy_checkpoint.0 != file.list_version
+        || snapshot.legacy_checkpoint.1 != file.list_head
     {
         return AccountProtection::OtherDevices;
     }
@@ -1473,10 +1481,27 @@ fn refresh(app: &mut DesktopApp, ctx: &egui::Context) {
             } else {
                 None
             };
+            let pq_checkpoint_eligible = account.verified_list().is_some_and(|list| {
+                list.live.len() == 1
+                    && crate::sync::encode_b64u(&list.live[0]) == account.state().public_key
+                    && list.shares.peers.is_empty()
+                    && list.shares.shares.is_empty()
+                    && list.shares.joins.is_empty()
+            });
             Ok(Snapshot {
+                pq_checkpoint_eligible,
+                legacy_checkpoint: (
+                    account.state().list_version,
+                    account.state().list_head.clone(),
+                ),
                 pq_login_ready: account
                     .signer()
                     .is_ok_and(|signer| signer.login_pq_active()),
+                pq_authority_pin: account
+                    .state()
+                    .pq_authority
+                    .as_ref()
+                    .map(|state| state.pin.clone()),
                 view,
                 group,
                 signers: crate::connect::signer_policy(account.state()),

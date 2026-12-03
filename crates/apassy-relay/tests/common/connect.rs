@@ -298,12 +298,45 @@ impl Connect {
     /// Sign the exact next legacy entry under the fixture's independently held PQ key.
     /// Existing entries only supply the hash chain; they never supply private material.
     pub fn stage_entry(&self, by: &Dev, entry: trust::ListEntry) -> (u16, Value) {
-        let fetched = self.call("GET", "/v1/account/list-authority", Some(&by.token), None);
-        if fetched.0 != 200 {
-            return fetched;
+        #[derive(serde::Deserialize)]
+        struct Page {
+            checkpoint: list_authority::Checkpoint,
+            entries: Vec<list_authority::EntryProof>,
+            #[serde(default)]
+            next_version: Option<u64>,
         }
-        let authority: list_authority::Authority =
-            serde_json::from_value(fetched.1["result"].clone()).unwrap();
+        let mut after = 0;
+        let mut authority: Option<list_authority::Authority> = None;
+        loop {
+            let fetched = self.call(
+                "GET",
+                &format!("/v1/account/list-authority?after={after}"),
+                Some(&by.token),
+                None,
+            );
+            if fetched.0 != 200 {
+                return fetched;
+            }
+            let page: Page = serde_json::from_value(fetched.1["result"].clone()).unwrap();
+            let assembled = authority.get_or_insert_with(|| list_authority::Authority {
+                checkpoint: page.checkpoint.clone(),
+                entries: Vec::new(),
+            });
+            assert_eq!(
+                assembled.checkpoint, page.checkpoint,
+                "one immutable checkpoint across pages"
+            );
+            assembled.entries.extend(page.entries);
+            assert!(assembled.entries.len() <= trust::MAX_LIST);
+            match page.next_version {
+                Some(next) => {
+                    assert!(next > after);
+                    after = next;
+                }
+                None => break,
+            }
+        }
+        let authority = authority.unwrap();
         let fetched = self.call("GET", "/v1/account", Some(&by.token), None);
         if fetched.0 != 200 {
             return fetched;

@@ -497,8 +497,10 @@ export default {
     // minute in each budget).
     const isPeerRead =
       (request.method === "POST" && url.pathname === PEER_LISTS_PATH) ||
-      (request.method === "GET" && PEER_VIEW_PATH.test(url.pathname));
-    const isPeers = url.pathname === ACCOUNT_LIST_PATH || url.pathname.startsWith(PEERS_PREFIX);
+      (request.method === "GET" && (PEER_VIEW_PATH.test(url.pathname) ||
+        /^\/v1\/account\/list-authority(?:\/acc_[a-z2-7]{10}(?:\/reset)?)?$/.test(url.pathname)));
+    const isPeers = url.pathname === ACCOUNT_LIST_PATH || url.pathname.startsWith(PEERS_PREFIX) ||
+      url.pathname === "/v1/account/list-authority" || isPeerRead;
     const limiter = limiterFor(request.method, url.pathname, env);
     if (limiter || isConnect || isAccount || isDial || isNode || isPeers || isLinkOpen || isLinkCode || linkWrite) {
       // Fail open if a binding is missing or fails: the relay itself checks codes, keys, and

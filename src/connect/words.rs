@@ -44,6 +44,7 @@ const LINK_BYTES: usize = 32;
 const FINGERPRINT_BYTES: usize = 16;
 /// The length of a link code: the prefix, the account id, the secret, the fingerprint.
 const LINK_CODE_LEN: usize = 11 + 14 + 1 + 64 + 1 + 32;
+const LINK_CODE_V2_LEN: usize = 11 + 14 + 1 + 64 + 1 + 64;
 /// The random bytes of a recovery code.
 pub const RECOVERY_BYTES: usize = 32;
 /// Version and algorithm identifier, carried inside the canonical b64u public key.
@@ -153,6 +154,17 @@ pub fn link_fingerprint(root_key: &[u8], confirmer_key: &[u8]) -> String {
     hex_lower(&digest[..FINGERPRINT_BYTES]).to_string()
 }
 
+/// Full SHA-256 commitment used by post-quantum root transfers (128-bit generic
+/// quantum preimage strength). Historical truncated fingerprints remain parseable.
+pub fn link_fingerprint_v2(root_key: &[u8], confirmer_key: &[u8]) -> String {
+    let mut message = b"apassy-connect link-keys v2\0".to_vec();
+    for value in [root_key, confirmer_key] {
+        message.extend_from_slice(&(value.len() as u64).to_be_bytes());
+        message.extend_from_slice(value);
+    }
+    hex_lower(&sha256(&message)).to_string()
+}
+
 /// A link code: `apassy_alk_<account id>_<64 hex>_<32 hex fingerprint>` (section 2). The
 /// device that adds a device makes it and keeps it in memory; it never reaches Connect,
 /// which sees only [`LinkCode::link_hash`]. The fingerprint ([`link_fingerprint`]) lets
@@ -188,11 +200,25 @@ impl LinkCode {
         Ok(Self(text))
     }
 
+    /// New root-transfer code carrying a full cryptographic PQ root commitment.
+    pub fn generate_v2(account_id: &str, root_key: &[u8], confirmer_key: &[u8]) -> Result<Self, ConnectError> {
+        if !valid_account_id(account_id) { return Err(ConnectError::Invalid); }
+        let secret = random::<LINK_BYTES>()?;
+        let mut text = Zeroizing::new(String::with_capacity(LINK_CODE_V2_LEN));
+        text.push_str(LINK_PREFIX);
+        text.push_str(account_id);
+        text.push('_');
+        text.push_str(&hex_lower(&secret[..]));
+        text.push('_');
+        text.push_str(&link_fingerprint_v2(root_key, confirmer_key));
+        Ok(Self(text))
+    }
+
     /// A code that the person pasted or a QR code gave, trimmed. `None` outside the
     /// grammar of section 2.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
-        if text.len() != LINK_CODE_LEN {
+        if text.len() != LINK_CODE_LEN && text.len() != LINK_CODE_V2_LEN {
             return None;
         }
         let rest = text.strip_prefix(LINK_PREFIX)?;
@@ -202,7 +228,7 @@ impl LinkCode {
         let fingerprint = rest.strip_prefix('_')?;
         (valid_account_id(account)
             && is_hex(secret, 64)
-            && is_hex(fingerprint, FINGERPRINT_BYTES * 2))
+            && is_hex(fingerprint, if text.len() == LINK_CODE_V2_LEN { 64 } else { FINGERPRINT_BYTES * 2 }))
         .then(|| Self(Zeroizing::new(text.to_owned())))
     }
 
@@ -213,7 +239,7 @@ impl LinkCode {
 
     /// The key fingerprint inside the code: 32 lowercase hex characters.
     pub fn fingerprint(&self) -> &str {
-        &self.0[LINK_CODE_LEN - FINGERPRINT_BYTES * 2..]
+        &self.0[LINK_PREFIX.len() + 14 + 1 + 64 + 1..]
     }
 
     /// The text, for the Copy button and the QR code of "Add a Device…".

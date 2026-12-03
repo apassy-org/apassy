@@ -4164,3 +4164,68 @@ fn a_replaced_recovery_code_says_more_behind_its_info_button() {
         assert!(text.contains(line), "{line} in {text}");
     }
 }
+
+#[test]
+fn account_protection_steps_require_explicit_actions_and_stop_when_locked() {
+    use super::connect::AccountProtection;
+    for (step, label, expected) in [
+        (
+            AccountProtection::Login,
+            "Strengthen sign-in…",
+            Action::EnablePqLogin,
+        ),
+        (
+            AccountProtection::Recovery,
+            super::connect::NEW_CODE,
+            Action::NewRecoveryCode,
+        ),
+        (
+            AccountProtection::SaveRecovery,
+            super::connect::NEW_CODE,
+            Action::NewRecoveryCode,
+        ),
+        (
+            AccountProtection::Checkpoint,
+            "Confirm authority…",
+            Action::EnablePqAuthority,
+        ),
+        (
+            AccountProtection::Pending,
+            super::connect::ASK_AGAIN,
+            Action::SignIn,
+        ),
+    ] {
+        for locked in [false, true] {
+            let mut account = menu_account(false, true);
+            account.protection = step;
+            let view = menu_view(account, locked, false);
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                nodes = section_frame(&ctx, &view, Vec::new()).1;
+            }
+            assert_eq!(
+                click_node(&ctx, &view, &nodes, label),
+                (!locked).then(|| expected.clone()),
+                "{step:?}"
+            );
+        }
+    }
+    let request = crate::desktop::owner_check::OwnerRequest::EnableConnectPqAuthority {
+        account_id: "acc_k7m2q4x3ca".into(),
+        list_version: 7,
+        list_head: "verified-head".into(),
+        root_fingerprint: "1122 3344 5566".into(),
+    };
+    assert_eq!(
+        request.action(),
+        crate::broker::approvals::OwnerAction::EnableConnectPqAuthority {
+            account_id: "acc_k7m2q4x3ca".into(),
+            list_version: 7,
+            list_head: "verified-head".into(),
+            root_fingerprint: "1122 3344 5566".into(),
+        }
+    );
+    assert!(request.action().needs_fresh_local_check());
+}

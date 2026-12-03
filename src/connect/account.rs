@@ -583,6 +583,11 @@ impl AccountState {
                 .iter()
                 .chain(&self.left)
                 .all(|key| point(key).is_some())
+            && self.pq_authority.as_ref().is_none_or(|authority| {
+                authority.is_valid(&self.origin, &self.account_id)
+                    && authority.pin.version == self.list_version
+                    && authority.live.iter().map(|binding| &binding.identity).eq(self.known.iter())
+            })
             && share::valid_state(&self.account_id, &self.peers, &self.stores)
             && self.recovery_key.as_deref().is_none_or(valid_recovery_key)
             && self.recovery_pending.as_ref().is_none_or(|pending| {
@@ -2612,7 +2617,7 @@ impl ConnectAccount {
         let public = self.signer()?.login_pq_public_key().ok_or(ConnectError::KeyLost)?;
         let root = pq::link_root(&authority.pin, &self.root_key());
         let confirmer = pq::link_device(&self.own_public_key(), &public);
-        let code = LinkCode::generate(&self.state.account_id, &root, &confirmer)?;
+        let code = LinkCode::generate_v2(&self.state.account_id, &root, &confirmer)?;
         let hash = code.link_hash();
         let answer = self.with_token(|client, token| client.link(token, &hash))?;
         Ok(DeviceLink {

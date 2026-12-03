@@ -669,7 +669,6 @@ impl Group {
     }
 }
 
-/// The account at Connect, as `GET /v1/account` and `GET /v1/account/group` showed it.
 /// The next explicit owner step, derived from local pins and verified account state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AccountProtection {
@@ -682,6 +681,7 @@ pub(crate) enum AccountProtection {
     OtherDevices,
 }
 
+/// The account at Connect, as `GET /v1/account` and `GET /v1/account/group` showed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Account {
     pub(crate) protection: AccountProtection,
@@ -1179,7 +1179,7 @@ fn account_section(
             ),
             AccountProtection::Pending => (
                 "Waiting for verified readback",
-                Some((ASK_AGAIN, Action::AskAgain)),
+                Some((ASK_AGAIN, Action::SignIn)),
             ),
             AccountProtection::Ready => ("Post-quantum authority verified", None),
             AccountProtection::OtherDevices => (
@@ -1193,9 +1193,12 @@ fn account_section(
             |ui| {
                 if let Some((label, chosen)) = button {
                     if ui
-                        .add_enabled_ui(!view.locked && account.list_verified, |ui| {
-                            named_button(ui, label, label, Style::Bordered)
-                        })
+                        .add_enabled_ui(
+                            !view.locked
+                                && (account.list_verified
+                                    || account.protection == AccountProtection::Pending),
+                            |ui| named_button(ui, label, label, Style::Bordered),
+                        )
                         .inner
                         .clicked()
                     {
