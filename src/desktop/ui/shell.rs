@@ -223,8 +223,9 @@ fn go(app: &mut DesktopApp, place: Place) {
 pub(super) fn shortcuts(app: &mut DesktopApp, ctx: &egui::Context) {
     use eframe::egui::{Key, Modifiers};
 
+    // A check of the question window does not hold the lock: the lock ends it.
     #[cfg(feature = "vault")]
-    if app.owner.check.is_none() && kit::shortcut(ctx, Modifiers::COMMAND, Key::L) {
+    if !app.owner_check_in_main_window() && kit::shortcut(ctx, Modifiers::COMMAND, Key::L) {
         app.lock_vault(Some(ctx));
         return;
     }

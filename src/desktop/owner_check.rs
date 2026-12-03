@@ -4613,6 +4613,13 @@ impl DesktopApp {
     /// Lock the vault. Waiting runs end and stay in the inbox. Typed secrets and their
     /// undo history are erased (key-memory review F1, F3).
     pub(crate) fn lock_vault(&mut self, ctx: Option<&egui::Context>) {
+        // The check of the question window ends first, as its Cancel ends it: Touch ID
+        // stops through its `AuthCancel`, and nothing is answered. Left open, it would
+        // outlive the session it was for and hold the unlock screen. A check over the
+        // main window stays as it was.
+        if self.owner.check.is_some() && !self.owner_check_in_main_window() {
+            self.close_owner_check(ctx);
+        }
         self.owner.unlock.auto_started = false;
         self.owner.unlock.unlocking = None;
         self.owner.unlock.check_generation = None;

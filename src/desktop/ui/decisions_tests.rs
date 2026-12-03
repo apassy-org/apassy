@@ -4271,6 +4271,53 @@ mod window_check {
         waiter.join().unwrap().unwrap();
     }
 
+    /// A lock ends the check of the window as its Cancel does: Touch ID stops, and
+    /// nothing approves the question, which ends as a lock ends every waiting question.
+    /// ⌘L locks, and so does a screen lock or a sleep (every lock path calls
+    /// `lock_vault`). A check over the main window still holds ⌘L.
+    #[test]
+    fn a_lock_ends_the_check_of_the_window_and_answers_nothing() {
+        use crate::broker::approvals::ApprovalOutcome;
+        use crate::desktop::auto_lock::LockPolicy;
+        use egui::{Key, Modifiers};
+        let dir = TempDir::new().unwrap();
+        let (mut app, item_id) = unlocked_app_with_item(&dir);
+        let queue = queue_of(&mut app, &dir);
+        let screen = WindowScreen::new();
+        let outcome = |waiter: Waiter| waiter.join().unwrap().expect("settled").outcome;
+
+        app.prepare_owner(OwnerRequest::Reveal { item_id }, None, false);
+        screen.press_in_main(&mut app, Key::L, Modifiers::COMMAND);
+        assert!(
+            !app.owner_ui.session.is_locked(),
+            "a check over the main window"
+        );
+        app.close_owner_check(None);
+
+        let (waiter, _) = guarded(&app, &queue, item_id, 1, "Codex");
+        screen.frames(&mut app, 3);
+        assert_eq!(open_check(&app).and_then(|(_, auto)| auto), Some(true));
+        let (_send, cancel) = touch_id_running(&mut app, Err(OwnerAuthError::TouchIdCancelled));
+        screen.press_in_main(&mut app, Key::L, Modifiers::COMMAND);
+        assert!(app.owner_ui.session.is_locked(), "⌘L locks");
+        assert!(app.owner.check.is_none(), "the check ends");
+        assert!(cancel.is_cancelled(), "Touch ID stops");
+        assert_eq!(outcome(waiter), ApprovalOutcome::Invalidated);
+
+        app.owner_ui.session.unlock(PASS).expect("unlock");
+        let (waiter, _) = guarded(&app, &queue, item_id, 1, "Codex");
+        screen.frames(&mut app, 3);
+        assert_eq!(open_check(&app).and_then(|(_, auto)| auto), Some(true));
+        app.auto_lock.policy = LockPolicy::Session;
+        app.poll_auto_lock(&screen.ctx);
+        assert!(!app.owner_ui.session.is_locked());
+        app.auto_lock.source.record(None, true);
+        app.poll_auto_lock(&screen.ctx);
+        assert!(app.owner_ui.session.is_locked(), "a screen lock locks");
+        assert!(app.owner.check.is_none(), "the check ends");
+        assert_eq!(outcome(waiter), ApprovalOutcome::Invalidated);
+    }
+
     /// A passed check whose question went before the next frame (answered on another
     /// device): its result is ready when the frame starts, and still nothing is
     /// answered, no other question is approved, and the owner window is not seeded. The
