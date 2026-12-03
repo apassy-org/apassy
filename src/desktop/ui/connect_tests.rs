@@ -1864,7 +1864,7 @@ fn mac_connect_texts_are_unchanged() {
         ),
         (
             ConnectError::KeyLost,
-            "This Mac's Apassy Connect key is gone (the Touch ID fingerprints changed). Add this Mac again from another device, or recover the account.",
+            "This Mac can no longer use its Apassy Connect key. Add this Mac again from another device, or recover the account.",
         ),
         (
             ConnectError::KeychainUnavailable,
@@ -1872,7 +1872,7 @@ fn mac_connect_texts_are_unchanged() {
         ),
         (
             ConnectError::Cancelled,
-            "Touch ID was cancelled. Nothing changed.",
+            "Authentication was cancelled. Try again to continue.",
         ),
         (
             ConnectError::AccountExists,
