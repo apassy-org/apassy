@@ -68,7 +68,8 @@ mod decisions_tests;
 mod demo;
 #[cfg(feature = "vault")]
 mod detail_rows;
-/// Settings > Devices: the node of this Mac, every device, and the Wi-Fi notice.
+/// Settings › Devices: one list of every device, the guide of "Add a Device…", and "How
+/// devices connect".
 pub(crate) mod devices;
 /// Find duplicates and merge them (`src/vault/dedup.rs`).
 #[cfg(feature = "vault")]

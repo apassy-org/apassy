@@ -244,10 +244,10 @@ pub(crate) fn deleted_copy_words(why: StoreDeleted) -> &'static str {
 pub(crate) fn ended_copy_words(why: PathEnded) -> String {
     let head = match why {
         PathEnded::FreeEnded => format!(
-            "Relay sync on apassy-relay.wyderka.cc ended with Apassy {}.",
+            "Relay sync on the old hosted server ended with Apassy {}.",
             crate::relay::membership::FREE_RELAY_PATHS_END_VERSION
         ),
-        PathEnded::Retired => "apassy-relay.wyderka.cc no longer keeps relay copies.".to_owned(),
+        PathEnded::Retired => "The old hosted server no longer keeps relay copies.".to_owned(),
     };
     format!(
         concat!(

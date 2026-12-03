@@ -21,8 +21,8 @@ use zeroize::Zeroizing;
 use super::connect::live::{self, Guarded};
 use super::connect::{
     Account, Action, CONTINUE_BROWSER, ConnectView, DELETE_TITLE, FORGET_THIS_MAC, LOADING_PRICES,
-    MANAGE_BILLING, NOT_ON_CONNECT, NOT_VERIFIED, PRICES_FAILED, Plan, Plans, REMOVED, SELF_HOST,
-    Sheet, SheetChoice, Shown, TEXTS, TRY_AGAIN, fallback_name, money, plan_note,
+    MANAGE_BILLING, NOT_ON_CONNECT, PRICES_FAILED, Plan, Plans, REMOVED, SELF_HOST, Sheet,
+    SheetChoice, Shown, TEXTS, TRY_AGAIN, fallback_name, money, plan_note,
 };
 use super::owner_tests::{PASS, collect, confirm_with, input, unlocked_app_with_item};
 use crate::connect::{
@@ -771,7 +771,8 @@ fn a_removed_mac_keeps_its_key_until_the_owner_confirms_the_forget() {
     assert!(!file.exists());
 }
 
-/// A device that this Mac cannot verify shows "Not verified" in its row.
+/// A device that this Mac cannot verify shows "Not verified" in its row of the one list of
+/// Settings › Devices, with no "Remove Device…"; Settings › Connect lists no devices.
 #[test]
 fn a_device_that_is_not_verified_says_so() {
     let dir = TempDir::new().expect("temp dir");
@@ -799,7 +800,24 @@ fn a_device_that_is_not_verified_says_so() {
             .any(|device| device.this && device.verified)
     );
     let painted = text(&ctx, &mut app);
-    assert!(painted.contains(NOT_VERIFIED), "{painted}");
+    assert!(!painted.contains("Mac Studio"), "{painted}");
+    assert!(painted.contains(super::connect::DEVICES_ROW), "{painted}");
+    super::open_settings(&mut app, super::SettingsSection::Devices);
+    let mut painted = String::new();
+    for _ in 0..3 {
+        let output = ctx.run_ui(input(0.0, Vec::new()), |ui| super::draw(&mut app, ui));
+        painted.clear();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut painted);
+        }
+        output.drop_without_applying_deltas();
+    }
+    assert!(painted.contains("Mac Studio"), "{painted}");
+    assert!(painted.contains("Not verified"), "{painted}");
+    assert!(
+        !painted.contains(super::devices::REMOVE_DEVICE),
+        "nothing to remove before it verifies: {painted}"
+    );
 }
 
 // ---- Families and teams. ----
@@ -1805,23 +1823,19 @@ fn mac_connect_texts_are_unchanged() {
     use super::connect::*;
     for (text, before) in [
         (ADD_THIS_MAC, "Add This Mac…"),
-        (
-            ADD_LEAD,
-            "Scan this code with the iPhone, or paste it on the other Mac.",
-        ),
-        (FORGET_TITLE, "Forget This Mac?"),
+        (FORGET_TITLE, "Remove This Mac?"),
         (
             REMOVED_NOTE,
-            "Apassy Connect removed this Mac from its account. Forget this Mac here.",
+            "Apassy Connect removed this Mac from its account. Remove it here too.",
         ),
-        (FORGET_THIS_MAC, "Forget This Mac…"),
+        (FORGET_THIS_MAC, "Remove This Mac…"),
         (
             FORGET_REMOVED_LEAD,
             "The Connect key and the account file of this Mac are deleted, and the vault copies of the account stop syncing on this Mac. To come back, add it from another device.",
         ),
         (
             FORGET_LEAD,
-            "This Mac leaves your Connect account, and its Connect key is deleted. To come back, add it from another device.",
+            "This Mac leaves your Apassy Connect account, and its key is deleted. To come back, add it from another device.",
         ),
         (JOIN_ACCOUNT_TITLE, "Add This Mac to an Account"),
         (JOINED_TITLE, "This Mac Is Added"),
@@ -3824,7 +3838,7 @@ fn click_node(
 fn the_account_menu_opens_and_its_items_act() {
     use super::connect::{MORE_ACCOUNT, NEW_RECOVERY};
     const COPY: &str = "Copy Account ID acc_k7m2q4x3ca";
-    const FORGET: &str = concat!("Forget This ", crate::computer_cap!(), "…");
+    const FORGET: &str = concat!("Remove This ", crate::computer_cap!(), "…");
     const DELETE: &str = "Delete Account…";
     let press = |view: &ConnectView, item: &str| {
         let ctx = egui::Context::default();
@@ -3943,9 +3957,9 @@ fn section_descriptions(ctx: &egui::Context, view: &ConnectView) -> Vec<(String,
     found
 }
 
-/// The facts that moved from a second line to the hover text stay readable: a device row
-/// describes its kind, the day it was added, and its key; a member row its role and since
-/// when, or Pending.
+/// The facts that moved from a second line to the hover text stay readable: a member row
+/// describes its role and since when, or Pending. The devices of the account are rows of
+/// Settings › Devices (their facts: `settings_tests`), not of this section.
 #[test]
 fn account_rows_describe_their_facts() {
     let mut account = menu_account(false, true);
@@ -3971,8 +3985,11 @@ fn account_rows_describe_their_facts() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let found = section_descriptions(&ctx, &view);
+    assert!(
+        !found.iter().any(|(name, _)| name == "Laptop"),
+        "no device rows here: {found:?}"
+    );
     for (label, description) in [
-        ("Laptop", "Mac · Added 21 Sep 2026 · Key 3f0a 91c2 7be4"),
         ("Ola", "Member · Since 21 Sep 2026"),
         ("Jan", "Admin · Pending"),
     ] {

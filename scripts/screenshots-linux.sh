@@ -162,9 +162,10 @@ demo_part() {
     14g 14h T2 T3 T4 T5 T6 T7; do
     demo_frame "connect-demo-$code" APASSY_DEMO_DEVICES=1 APASSY_DEMO_CONNECT="$code"
   done
-  # Settings › Devices: the frames of docs/design/devices-settings-mockup.html.
-  for code in 1 2a 2b 2c 3a 3b 3c 3d 3f 3g 3h 4 4b 4c 4d 4d+ 5a 5b 5c 6a 6b 6d 7 \
-    9a 9b 9c 9d 9d+ 9e R; do
+  # Settings › Devices: the one list, "How devices connect", and each step of the guide
+  # of "Add a Device…" (src/desktop/ui/demo.rs, DEVICES_FRAMES).
+  for code in 1 7 A A7 3a 3b 3d 3g 3h 4 4b 4c 4d 5a 5b 5c 5d 6a 9c 9d \
+    G1 G2i G3i G4i G2w G3w G4w G2m G3m G4m G0; do
     name="devices-demo-${code/+/-later}"
     demo_frame "$name" APASSY_DEMO_DEVICES="$code"
   done

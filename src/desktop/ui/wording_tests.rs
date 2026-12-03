@@ -687,7 +687,7 @@ fn linux_screens_use_the_linux_words() {
         "Quit Apassy",
         "Apassy does not update itself on Linux",
         "Add This Computer…",
-        "Forget This Computer?",
+        "Remove This Computer?",
         "This Computer",
         "Connect unreachable",
     ] {
@@ -743,7 +743,7 @@ fn mac_views_keep_their_mac_words() {
         "⌘H stays the macOS shortcut for \"Hide Apassy\", so showing values uses ⌘⇧H.",
         "This Mac",
         "Add This Mac…",
-        "Forget This Mac?",
+        "Remove This Mac?",
     ] {
         assert!(all.contains(expected), "no screen shows {expected:?}");
     }

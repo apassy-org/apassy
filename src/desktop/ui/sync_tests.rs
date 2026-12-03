@@ -1254,7 +1254,7 @@ fn a_vault_on_connect_is_named_apassy_connect() {
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
-    // Open Connect…, not the relay's device links.
+    // Open Devices…, not the relay's device links.
     for refused in [
         "Apassy relay",
         "Saved to the relay",
@@ -3258,8 +3258,8 @@ fn questions_through_a_notifications_only_team_need_the_owner_check() {
     );
     let text = frames(&mut a);
     for expected in [
-        "Get approvals on your iPhone",
-        "Relay address",
+        super::sync::questions::OWN_SERVER_TITLE,
+        "Server address",
         concat!("Name of this ", crate::computer!()),
         "Connect…",
     ] {
@@ -3305,7 +3305,7 @@ fn questions_through_a_notifications_only_team_need_the_owner_check() {
     assert!(
         request
             .describe()
-            .starts_with("Connect this vault to the Apassy relay"),
+            .starts_with("Connect this vault to the server at"),
         "{}",
         request.describe()
     );
@@ -3369,10 +3369,7 @@ fn questions_through_a_notifications_only_team_need_the_owner_check() {
         Some(&membership.device_id)
     );
     let text = frames(&mut a);
-    assert!(
-        text.contains(concat!("Add an iPhone or a ", crate::computer!(), "…")),
-        "{text}"
-    );
+    assert!(text.contains(super::devices::ADD_DEVICE), "{text}");
 
     // Off: no check; the membership and its key go, and the vault keeps its sync.
     a.questions_turn_off();
@@ -3419,7 +3416,13 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
     a.questions_settle_for_test();
     let membership = questions_of(&a).expect("on");
 
-    a.questions_add_iphone(None);
+    // "Add a Device…" › iPhone: the guide picks the vault's team on this server.
+    super::devices::guide_pick_for_test(
+        &mut a,
+        &egui::Context::default(),
+        super::devices::AddKind::Iphone,
+    );
+    assert_eq!(a.ui.devices.adding, Some(super::devices::AddKind::Iphone));
     assert!(
         matches!(
             &a.ui.sheet,
@@ -3437,17 +3440,16 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
         )),
         "{link}"
     );
-    // Frame 2a of the Devices mockup, through hosted Connect: "via Apassy relay".
+    // Step 2 of the guide for an iPhone: the code to scan, no link to copy.
     for expected in [
-        super::devices::ADD_TITLE,
-        super::devices::ADD_LEAD,
-        "via Apassy relay",
+        super::devices::SCAN_TITLE,
+        super::devices::SCAN_IPHONE,
         super::devices::EXPIRES_IN,
         "Cancel",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
-    for gone in ["Copy link", "Copy", super::devices::PASTE_ON_MAC] {
+    for gone in ["Copy link", "Copy", "Apassy relay", "via "] {
         assert!(
             !text.contains(gone),
             "Connect must not copy its capability to the pasteboard: {gone}: {text}"
@@ -3478,20 +3480,17 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
         "legacy wire proof"
     );
     let text = frames(&mut a);
-    // Frame 2b: the device, the two safety words, Kind and Route, Refuse and Confirm….
+    // Step 3 of the guide: the device, the six safety words, Refuse and Confirm….
     for expected in [
         super::devices::join_title("Test iPhone").as_str(),
-        "Confirm only if the iPhone shows these words.",
-        "Kind",
-        "iPhone",
-        "via Apassy relay",
+        super::devices::WORDS_LEAD,
         "Refuse",
         "Confirm…",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
     assert!(!text.contains(&link_name), "the key is not shown: {text}");
-    assert!(text.contains(&pending.safety), "{text}");
+    assert!(shows_words(&text, &pending.safety), "{text}");
 
     // "Confirm…" opens the owner check for exactly this iPhone.
     a.relay_ask_confirm_for_test(links[0].id);
@@ -3584,17 +3583,16 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
         Some(&joined.device_id())
     );
     a.ui.sheet = None;
-    // Settings > Devices of N7 (Devices mockup, frame 1): the row of the iPhone with its
-    // route and "Revoke…" for a device on the relay; its kind and role are the hover
-    // text of the row.
+    // Settings › Devices: the row of the iPhone with how it connects and "Remove
+    // Device…"; its kind and role are the hover text of the row.
     super::open_settings(&mut a, super::SettingsSection::Devices);
     let text = frames(&mut a);
     a.questions_settle_for_test();
     // This Mac's row has the name of the machine, not its device name on the relay.
     for expected in [
-        concat!("This ", crate::computer!()),
+        super::devices::THIS_DEVICE,
         "Test iPhone",
-        "Revoke…",
+        super::devices::REMOVE_DEVICE,
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
@@ -3865,9 +3863,8 @@ fn connect_watch_from_devices(relay_sync: bool) {
     let text = frames(&mut a);
     for expected in [
         super::devices::join_title("Test Watch").as_str(),
-        "Apple Watch",
-        "This watch can allow an access request once while it is unlocked on a wrist. It cannot approve runs or change access.",
-        "Confirm only if the iPhone shows these words.",
+        super::devices::WATCH_LINE,
+        super::devices::WORDS_LEAD,
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
@@ -3876,7 +3873,7 @@ fn connect_watch_from_devices(relay_sync: bool) {
         !text.contains("an iPhone that answers with Face ID"),
         "a watch is no iPhone: {text}"
     );
-    assert!(text.contains(&pending.safety), "{text}");
+    assert!(shows_words(&text, &pending.safety), "{text}");
 
     // The owner check is the same check, for exactly this link; its words name the watch.
     a.relay_ask_confirm_for_test(links[0].id);
@@ -4038,7 +4035,7 @@ fn a_second_mac_joins_the_questions_team_with_a_link() {
         }
     );
     super::open_settings(&mut b, super::SettingsSection::Devices);
-    // "Add an iPhone or a Mac…" of Devices (plan S2–S3, unit N7) joins the team.
+    // "Add a Device…" of Devices joins the team first on a Mac that is not in it.
     b.questions_add_iphone(None);
     let text = frames(&mut b);
     for expected in ["Join the questions of “Personal”", "Join…"] {
@@ -4102,7 +4099,7 @@ fn a_second_mac_joins_the_questions_team_with_a_link() {
     assert_eq!(words.split_whitespace().count(), 6);
     let text = frames(&mut a);
     assert!(
-        text.contains(&words),
+        shows_words(&text, &words),
         "both devices authenticate the same transcript: {text}"
     );
     a.relay_ask_confirm_for_test(links[0].id);
@@ -4178,7 +4175,10 @@ fn connect_onboarding_checks_the_owner_then_continues_to_iphone_pairing() {
     super::open_settings(&mut app, super::SettingsSection::Devices);
     app.questions_add_iphone(None);
     let text = frames(&mut app);
-    assert!(text.contains("Get approvals on your iPhone"), "{text}");
+    assert!(
+        text.contains(super::sync::questions::OWN_SERVER_TITLE),
+        "{text}"
+    );
     assert!(!text.contains("Team code"), "{text}");
     let entry = app.vault_list.registry.get(&id).unwrap().clone();
     app.questions_ask_new_team(
@@ -4260,6 +4260,11 @@ fn add_questions_membership(app: &mut DesktopApp, url: &str) {
         .expect("membership");
 }
 
+/// Every safety word of `words` is painted: step 3 of the guide shows them as chips.
+fn shows_words(text: &str, words: &str) -> bool {
+    words.split_whitespace().all(|word| text.contains(word))
+}
+
 #[test]
 fn the_free_connect_notice_says_connect_and_the_free_choice() {
     use super::sync::questions::free_approvals_notice;
@@ -4274,9 +4279,13 @@ fn the_free_connect_notice_says_connect_and_the_free_choice() {
         // FLOW-05: 0.5.21 is past the end of the free paths; no release is promised.
         assert!(!notice.contains("0.5."), "{notice}");
         assert!(!notice.contains("No account"), "{notice}");
-        assert!(notice.contains("apassy-relay.wyderka.cc"), "{notice}");
-        // Both choices: Tailscale with this Mac as the node (free), or Connect (paid).
-        assert!(notice.contains("free over Tailscale"), "{notice}");
+        // The UI names no host of the hosted server.
+        assert!(!notice.contains("apassy-relay.wyderka.cc"), "{notice}");
+        // Both choices: the direct connection (free), or Apassy Connect (paid).
+        assert!(
+            notice.contains("direct connection (Tailscale), free"),
+            "{notice}"
+        );
         assert!(notice.contains("Apassy Connect (paid)"), "{notice}");
         // Plans section 5: no price, no other plan name, no promise that it stays free.
         for banned in [
@@ -4315,7 +4324,7 @@ fn the_free_connect_notice_says_connect_and_the_free_choice() {
 }
 
 /// FLOW-05: the two sheets of the hosted relay promise no free relay and name no release
-/// that is past: "Get approvals on your iPhone" and "Apassy relay" of Sync.
+/// that is past: "Use Your Own Server" of Devices and "Apassy relay" of Sync.
 #[test]
 fn the_hosted_relay_sheets_promise_no_free_relay() {
     let folders = folders();
@@ -4326,7 +4335,10 @@ fn the_hosted_relay_sheets_promise_no_free_relay() {
     app.sync_open_sheet(SyncSheet::QuestionsTeam { id: id.clone() }, None);
     app.sync.relay.url_input = crate::sync::DEFAULT_RELAY_URL.to_owned();
     let text = frames(&mut app);
-    assert!(text.contains("Get approvals on your iPhone"), "{text}");
+    assert!(
+        text.contains(super::sync::questions::OWN_SERVER_TITLE),
+        "{text}"
+    );
     assert!(text.contains("need Apassy Connect (paid)"), "{text}");
     super::open_settings(&mut app, super::SettingsSection::Vault);
     app.sync_open_sheet(SyncSheet::RelaySetup { id }, None);
@@ -5201,7 +5213,7 @@ fn questions_with_phone_and_watch(
     (a, membership, devices)
 }
 
-/// Revoke… of Settings > Devices for `devices`, through its owner check.
+/// Remove Device… of Settings > Devices for `devices`, through its owner check.
 fn revoke_hosted(a: &mut DesktopApp, team_id: &str, devices: &[(String, u64)]) {
     use crate::broker::approvals::OwnerCheck;
     use crate::desktop::owner_check::OwnerRequest;
@@ -5237,7 +5249,7 @@ fn hosted_target(row: &super::devices::DeviceEntry) -> Option<(String, Option<u6
 }
 
 /// A failed revoke is kept by the device, never by its name. A new iPhone with the name
-/// of an old one whose revoke failed is not marked "Not revoked. Try Again" (its Try
+/// of an old one whose revoke failed is not marked "Not revoked" (its Try
 /// Again would revoke the new one). The row that is marked is the failed device, and its
 /// Try Again revokes only that device, not a new one of the same name.
 #[test]
@@ -5307,7 +5319,7 @@ fn a_failed_revoke_never_marks_a_new_device_of_the_same_name() {
         Some(("phone-new-1".to_owned(), Some(phone_number)))
     );
     assert!(!phones[0].failed, "the new iPhone is not the failed device");
-    assert_eq!(phones[0].button(), Some("Revoke…"));
+    assert_eq!(phones[0].button(), Some(super::devices::REMOVE_DEVICE));
 
     // The old watch: its relay revocation fails. Only its row says Try Again.
     relay.fail_next("DELETE /v1/devices/", 1, 500);
@@ -5442,8 +5454,162 @@ fn a_hosted_revoke_says_revoked_only_after_the_relay_confirms_each_device() {
     assert_eq!(relay.count("DELETE /v1/devices/"), 2);
 }
 
+/// Settings › Devices while a removal waits for the relay: the iPhone and its watch stay
+/// in the list with "Revoking on the relay" and no button, never "revoked", and the
+/// header does not count them; the same device of the Apassy Connect account is due only
+/// once the relay confirmed both.
+#[test]
+fn the_devices_pane_lists_a_removal_until_the_relay_confirms_it() {
+    use super::devices::{NOT_REVOKED, REMOVE_DEVICE, REVOKING};
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    let gate = relay.hold("DELETE /v1/devices/", Duration::from_secs(60));
+    // Remove Device… of an iPhone that is also in the Apassy Connect account.
+    a.ui.devices.then_account = Some("dev_phone".to_owned());
+    revoke_hosted(&mut a, &membership.team_id, &devices);
+    assert_eq!(
+        a.status_text,
+        "Synthetic iPhone can no longer answer. Revoking it on the relay…"
+    );
+    assert!(a.ui.devices.then_account.is_none(), "the revoke keeps it");
+    assert!(
+        a.ui.devices.accounts_due.is_empty(),
+        "the account device waits for the relay"
+    );
+    super::open_settings(&mut a, super::SettingsSection::Devices);
+    let text = frames(&mut a);
+    for expected in ["Synthetic iPhone", "Synthetic Watch"] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    assert_eq!(text.matches(REVOKING).count(), 2, "{text}");
+    assert!(!text.contains(NOT_REVOKED), "{text}");
+    assert!(!text.contains(REMOVE_DEVICE), "no button: {text}");
+    let view = super::devices::view_for_test(&a);
+    let pending: Vec<_> = view.devices.iter().filter(|row| row.revoking()).collect();
+    assert_eq!(pending.len(), 2, "{:?}", view.devices);
+    assert!(
+        pending
+            .iter()
+            .all(|row| !row.failed && row.waiting() && row.button().is_none()),
+        "{pending:?}"
+    );
+    assert_eq!(
+        view.status_line(),
+        concat!("This ", crate::computer!(), " only"),
+        "the removed devices are not counted"
+    );
+    assert!(a.ui.devices.accounts_due.is_empty());
+
+    gate.release();
+    a.questions_settle_for_test();
+    assert_eq!(a.status_text, "Synthetic iPhone revoked");
+    assert_eq!(
+        a.ui.devices.accounts_due.iter().collect::<Vec<_>>(),
+        ["dev_phone"]
+    );
+    for (_, id) in &devices {
+        assert!(!live_on_relay(&relay, &membership.team_id, *id));
+    }
+    assert!(
+        super::devices::view_for_test(&a)
+            .devices
+            .iter()
+            .all(|row| !row.revoking()),
+        "no row waits any more"
+    );
+}
+
+/// A removal that the relay did not confirm never removes the same device of the Apassy
+/// Connect account: the row says "Not revoked", with Try Again, instead.
+#[test]
+fn an_unconfirmed_removal_never_removes_the_account_device() {
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    // A cancelled owner check removes nothing, also not the account device.
+    a.ui.devices.then_account = Some("dev_phone".to_owned());
+    a.ask_owner(
+        crate::desktop::owner_check::OwnerRequest::RevokeNodeDevice(
+            super::devices::RevokeRequest {
+                team_id: membership.team_id.clone(),
+                devices: devices
+                    .iter()
+                    .map(|(uuid, id)| (*id, uuid.clone()))
+                    .collect(),
+                device_name: "Synthetic iPhone".to_owned(),
+                node: false,
+                linux_vault: None,
+            },
+        ),
+        None,
+    );
+    a.close_owner_check(None);
+    super::open_settings(&mut a, super::SettingsSection::Devices);
+    frames(&mut a);
+    assert!(
+        a.owner.check.is_none(),
+        "no owner check of the account device"
+    );
+    assert!(a.ui.devices.accounts_due.is_empty());
+
+    relay.fail_next("DELETE /v1/devices/", 1, 500);
+    a.ui.devices.then_account = Some("dev_phone".to_owned());
+    revoke_hosted(&mut a, &membership.team_id, &devices);
+    a.questions_settle_for_test();
+    assert!(
+        a.status_text.starts_with(
+            "Synthetic iPhone can no longer answer, but the relay did not revoke it yet."
+        ),
+        "{}",
+        a.status_text
+    );
+    assert!(a.ui.devices.then_account.is_none());
+    assert!(a.ui.devices.accounts_due.is_empty(), "never due");
+    super::open_settings(&mut a, super::SettingsSection::Devices);
+    let text = frames(&mut a);
+    for expected in [super::devices::NOT_REVOKED, "Try Again"] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    assert!(a.ui.devices.accounts_due.is_empty());
+}
+
+/// A device removed by an older version (its relay revocation never went) that the relay
+/// still lists shows as waiting after the unlock, and goes to the relay then.
+#[test]
+fn a_device_removed_before_shows_as_waiting_and_goes_at_the_unlock() {
+    let folders = folders();
+    let relay = fake_relay::FakeRelay::start();
+    let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
+    let (phone, phone_id) = devices[0].clone();
+    a.owner_ui
+        .session
+        .with_vault(|vault| {
+            assert!(
+                vault
+                    .remove_trusted_device_and_rotate(&phone)
+                    .expect("remove")
+            );
+        })
+        .expect("open");
+    let gate = relay.hold("DELETE /v1/devices/", Duration::from_secs(60));
+    lock(&mut a);
+    unlock(&mut a, PASS);
+    super::open_settings(&mut a, super::SettingsSection::Devices);
+    let text = frames(&mut a);
+    assert!(text.contains("Synthetic iPhone"), "{text}");
+    assert_eq!(text.matches(super::devices::REVOKING).count(), 1, "{text}");
+    assert!(live_on_relay(&relay, &membership.team_id, phone_id));
+    gate.release();
+    a.questions_settle_for_test();
+    assert!(!live_on_relay(&relay, &membership.team_id, phone_id));
+    assert!(a.questions_unconfirmed_revocations().is_empty());
+    let text = frames(&mut a);
+    assert!(!text.contains(super::devices::REVOKING), "{text}");
+}
+
 /// A relay revocation that fails is never a success: the device can no longer answer,
-/// the removed row keeps the revocation, Devices lists it with "Not revoked. Try Again",
+/// the removed row keeps the revocation, Devices lists it with "Not revoked" and Try Again,
 /// and it goes again by itself only after a wait that doubles. The next vault session
 /// (also after a quit) and Try Again send it at once, until the relay confirms.
 #[test]
@@ -5489,7 +5655,7 @@ fn a_failed_hosted_revocation_stays_pending_until_the_relay_confirms() {
     }
     super::open_settings(&mut a, super::SettingsSection::Devices);
     let text = frames(&mut a);
-    for expected in [left.name.as_str(), "Not revoked. Try Again"] {
+    for expected in [left.name.as_str(), super::devices::NOT_REVOKED, "Try Again"] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
 
@@ -5550,7 +5716,7 @@ fn a_failed_hosted_revocation_stays_pending_until_the_relay_confirms() {
     assert!(a.questions_unconfirmed_revocations().is_empty());
     assert!(!live_on_relay(&relay, &team, left.relay_device_id));
     let text = frames(&mut a);
-    assert!(!text.contains("Not revoked. Try Again"), "{text}");
+    assert!(!text.contains(super::devices::NOT_REVOKED), "{text}");
 }
 
 /// A `404` is never a confirmation: the relay says it also to a member that may not

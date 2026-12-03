@@ -123,12 +123,15 @@ const JOIN_POLL_EVERY: Duration = Duration::from_secs(2);
 pub(crate) const REMOVED_SYNC: &str = concat!(
     "This ",
     crate::computer!(),
-    " was removed from the questions of this vault. To answer and ask through the relay again, turn relay sync off and join the vault again from another ",
+    " was removed from the requests of this vault. To get them again, turn sync off and join the vault again from another ",
     crate::computer!(),
     ": that gives this ",
     crate::computer!(),
     " a new key."
 );
+
+/// The title of the sheet of a team on a server that the owner runs.
+pub(crate) const OWN_SERVER_TITLE: &str = "Use Your Own Server";
 
 /// The note after the confirmation of "Move Approvals to Connect": the old path stays
 /// until the first approval went through the new route (plan s7 unit M5).
@@ -142,12 +145,8 @@ pub(crate) const CONNECT_MOVE_WAITS: &str = "Approvals now go through Apassy Con
 /// new Connect team. A relay that the owner runs gets no notice.
 pub(crate) fn free_approvals_notice(relay_url: &str) -> Option<String> {
     on_hosted_relay(relay_url).then(|| {
-        concat!(
-            "Approvals through apassy-relay.wyderka.cc need Apassy Connect (paid). Or keep them free over Tailscale with this ",
-            crate::computer!(),
-            " as the node."
-        )
-        .to_owned()
+        "Approvals through this server need Apassy Connect (paid). Or use the direct connection (Tailscale), free."
+            .to_owned()
     })
 }
 
@@ -302,6 +301,9 @@ struct RevokeGroup {
     failed: Option<String>,
     /// Why the vault did not record a revocation that the relay confirmed.
     unsaved: Option<String>,
+    /// The same device in the Apassy Connect account (its account device ID): its
+    /// removal is due only when the relay confirmed each device of this revoke.
+    then_account: Option<String>,
 }
 
 /// How one pending revocation of a revoke ended without its record in the vault.
@@ -962,7 +964,7 @@ impl DesktopApp {
             return self.set_err(concat!(
                 "Turn on Apassy Connect for this ",
                 crate::computer!(),
-                " first (Bouncer › Agents). The approvals of this vault then move to Apassy Connect."
+                " first. The approvals of this vault then move to Apassy Connect."
             ));
         }
         let origin = self.questions_node_origin().unwrap_or_default();
@@ -1008,9 +1010,7 @@ impl DesktopApp {
         match undone {
             Some(Ok(Some(_))) => {
                 self.wake_questions();
-                self.set_ok(
-                    "Approvals go through apassy-relay.wyderka.cc again. Nothing else changed.",
-                );
+                self.set_ok("Approvals go through the old server again. Nothing else changed.");
             }
             Some(Ok(None)) => {}
             Some(Err(text)) => self.set_err(format!("Nothing changed. {text}")),
@@ -1035,10 +1035,10 @@ impl DesktopApp {
             self.sync.relay.questions.retiring = None;
             match done {
                 Some(Ok(true)) => self.set_ok(
-                    "The first approval went through Apassy Connect. The old devices left apassy-relay.wyderka.cc.",
+                    "The first approval went through Apassy Connect. The old devices are removed from the old server.",
                 ),
                 Some(Ok(false)) => self.set_ok(
-                    "The first approval went through Apassy Connect. The old entry may stay on apassy-relay.wyderka.cc; it carries nothing.",
+                    "The first approval went through Apassy Connect. The old server may still list the old devices; it carries nothing.",
                 ),
                 Some(Err(text)) => self.set_note(format!(
                     "Approvals go through Apassy Connect. The old path stays for now: {text}"
@@ -1106,7 +1106,7 @@ impl DesktopApp {
     pub(crate) fn questions_move_to_node(&mut self, ctx: Option<&egui::Context>) {
         if !self.questions_can_move() {
             return self.set_err(
-                concat!("Turn on “Reachable on your tailnet” first. The approvals of this vault then move to this ", crate::computer!(), "."),
+                concat!("Turn on the direct connection (Tailscale) first. The approvals of this vault then move to this ", crate::computer!(), "."),
             );
         }
         let origin = self.questions_node_origin().unwrap_or_default();
@@ -1336,7 +1336,7 @@ impl DesktopApp {
                 self.set_ok(concat!(
                     "Approvals now go through this ",
                     crate::computer!(),
-                    " on your tailnet. Scan the pairing code with Apassy on your iPhone."
+                    ". Scan the code with Apassy on your iPhone."
                 ));
                 if open {
                     self.questions_add_iphone(Some(ctx));
@@ -1439,13 +1439,13 @@ impl DesktopApp {
                     self.set_ok(concat!(
                         "Approvals now go through this ",
                         crate::computer!(),
-                        " on your tailnet. The old devices left the Apassy relay."
+                        ". The old devices are removed from the old server."
                     ));
                 } else {
                     self.set_ok(concat!(
                         "Approvals now go through this ",
                         crate::computer!(),
-                        " on your tailnet."
+                        "."
                     ));
                 }
             }
@@ -1470,6 +1470,12 @@ impl DesktopApp {
             Some(id) => self.sync_open_sheet(SyncSheet::QuestionsTeam { id }, ctx),
             None => self.set_err("Open a vault of the list first."),
         }
+    }
+
+    /// "Set Up…" of your own server in Settings › Devices: the sheet of a team on a server
+    /// that the owner runs (or the join of the vault's team), never this Mac's node.
+    pub(crate) fn questions_own_server(&mut self, ctx: Option<&egui::Context>) {
+        self.questions_open_team_sheet(ctx);
     }
 
     /// "Send questions through the relay" goes off: no check, it takes authority away.
@@ -1632,7 +1638,7 @@ impl DesktopApp {
             .to_owned());
         }
         let (url, code) = PendingJoin::parse_link(&link, DEFAULT_RELAY_URL)
-            .map_err(|_| "This is not a device link of the Apassy relay.".to_owned())?;
+            .map_err(|_| "This is not a device link of this vault.".to_owned())?;
         if link_code_team(&code) != Some(team_id) {
             return Err(concat!(
                 "This link is of another team. Make the link on a ",
@@ -2209,8 +2215,14 @@ impl DesktopApp {
     /// device; otherwise that it waits, and the end of the revoke says the rest. When a
     /// device could not be removed, the revoke ends with that refusal and never says
     /// "revoked" later: the removals that happened still go to the relay, and Devices
-    /// lists each until the relay confirms it. Returns false then.
-    pub(crate) fn questions_revoke_devices(&mut self, name: &str, uuids: &[String]) -> bool {
+    /// lists each until the relay confirms it. Returns false then. `then_account`, the
+    /// same device in the Apassy Connect account, is due only after "revoked".
+    pub(crate) fn questions_revoke_devices(
+        &mut self,
+        name: &str,
+        uuids: &[String],
+        then_account: Option<String>,
+    ) -> bool {
         let mut waiting = BTreeSet::new();
         let mut refused = None;
         let mut removed = false;
@@ -2250,9 +2262,13 @@ impl DesktopApp {
         }
         if waiting.is_empty() {
             self.set_ok(format!("{name} revoked"));
+            self.ui.devices.accounts_due.extend(then_account);
             return true;
         }
         self.questions_track_revoke(name.to_owned(), RevokeWords::Devices, waiting.clone());
+        if let Some(group) = self.sync.relay.questions.revoke_groups.last_mut() {
+            group.then_account = then_account;
+        }
         self.set_note(format!(
             "{name} can no longer answer. Revoking it on the relay…"
         ));
@@ -2452,6 +2468,7 @@ impl DesktopApp {
             waiting,
             failed: None,
             unsaved: None,
+            then_account: None,
         });
     }
 
@@ -2768,6 +2785,7 @@ impl DesktopApp {
                 open.push(group);
                 continue;
             }
+            let then_account = group.then_account.take();
             let name = &group.name;
             let mac = crate::computer!();
             match (group.words, &group.failed, &group.unsaved) {
@@ -2780,7 +2798,10 @@ impl DesktopApp {
                 (RevokeWords::Questions, None, Some(words)) => self.set_err(format!(
                     "The relay removed the device of “{name}”, but this {mac} could not record it. {words}"
                 )),
-                (RevokeWords::Devices, None, None) => self.set_ok(format!("{name} revoked")),
+                (RevokeWords::Devices, None, None) => {
+                    self.set_ok(format!("{name} revoked"));
+                    self.ui.devices.accounts_due.extend(then_account);
+                }
                 (RevokeWords::Devices, Some(words), _) => self.set_err(format!(
                     "{name} can no longer answer, but the relay did not revoke it yet. {words}"
                 )),
@@ -2866,26 +2887,20 @@ pub(super) fn team_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &Vaul
     let response = kit::sheet(ctx, "questions-relay-team", 520.0, |ui| {
         kit::sheet_title(
             ui,
-            "Get approvals on your iPhone",
-            Some(
-                "Connect your iPhone to approve requests from this vault on any network. Your vault keeps syncing as it does now.",
-            ),
+            OWN_SERVER_TITLE,
+            Some("Requests of this vault go through a server that you run."),
         );
         kit::section(
             ui,
             None,
-            Some(concat!(
-                "Apassy saves a connection key in this encrypted vault before connecting. Then scan the pairing code on your iPhone and compare the safety words. Connecting needs ",
-                crate::owner_check!(),
-                "."
-            )),
+            Some(concat!("Connecting needs ", crate::owner_check!(), ".")),
             |s| {
-                s.field("Relay address", |ui| {
+                s.field("Server address", |ui| {
                     kit::text_input(
                         ui,
                         &mut app.sync.relay.url_input,
                         "questions-relay-url",
-                        DEFAULT_RELAY_URL,
+                        "https://relay.example.com",
                     )
                 });
                 s.field(concat!("Name of this ", crate::computer!()), |ui| {
@@ -2899,12 +2914,7 @@ pub(super) fn team_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &Vaul
             },
         );
         let typed = app.sync.relay.url_input.trim();
-        let address = if typed.is_empty() {
-            DEFAULT_RELAY_URL
-        } else {
-            typed
-        };
-        if let Some(notice) = free_approvals_notice(address) {
+        if let Some(notice) = free_approvals_notice(typed) {
             kit::tone_note(ui, notice, Tone::Neutral);
         }
         if busy {
@@ -2917,7 +2927,7 @@ pub(super) fn team_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &Vaul
             ui,
             |_| {},
             |ui| {
-                ui.add_enabled_ui(!busy, |ui| {
+                ui.add_enabled_ui(!busy && !app.sync.relay.url_input.trim().is_empty(), |ui| {
                     turn_on = kit::button(ui, "Connect…", Style::Prominent).clicked();
                 });
                 cancel = kit::button(ui, "Cancel", Style::Bordered).clicked();
@@ -2927,7 +2937,7 @@ pub(super) fn team_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &Vaul
     if !busy && app.owner.check.is_none() && super::super::save_pressed(app, ctx) {
         turn_on = true;
     }
-    if turn_on && !busy {
+    if turn_on && !busy && !app.sync.relay.url_input.trim().is_empty() {
         let (url, device) = (
             app.sync.relay.url_input.clone(),
             app.sync.relay.device_input.clone(),
@@ -2976,15 +2986,9 @@ fn join_sheet(
             ui,
             &format!("Join the questions of “{}”", entry.name),
             Some(concat!(
-                "This vault already sends its questions through a team on the relay, so this ",
+                "Paste the link of Add a Device… from a ",
                 crate::computer!(),
-                " joins that team. On a ",
-                crate::computer!(),
-                " that has “Send questions through the relay” on, open Settings > Devices, select “Add an iPhone or a ",
-                crate::computer!(),
-                "…”, and paste its link here. Joining needs Touch ID or your passphrase here, and a confirmation on the other ",
-                crate::computer!(),
-                "."
+                " of this vault."
             )),
         );
         if !joining {
@@ -2997,19 +3001,9 @@ fn join_sheet(
         match &words {
             Some(words) => super::relay::safety_lines(
                 ui,
-                concat!(
-                    "Waiting for the other ",
-                    crate::computer!(),
-                    "… Both ",
-                    crate::computers!(),
-                    " show:"
-                ),
+                super::super::devices::WORDS_LEAD,
                 words,
-                concat!(
-                    "Confirm on the other ",
-                    crate::computer!(),
-                    " only if it shows the same words."
-                ),
+                concat!("Then confirm on the other ", crate::computer!(), "."),
             ),
             None if joining => {
                 kit::tone_note(ui, "Apassy sends the link to the relay…", Tone::Accent);

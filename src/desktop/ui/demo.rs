@@ -1505,184 +1505,109 @@ fn bouncer_events(now: u64, waiting: bool) -> Vec<super::bouncer::LogEvent> {
     events
 }
 
-// ---- Settings > Devices (mockup docs/design/devices-settings-mockup.html). ----
+// ---- Settings › Devices (finding DESK-18 of the UI review of 0.5.21). ----
 
-/// The frame of the Devices mockup that Settings > Devices shows in the demo build. The
-/// menu at the top of the section picks it, and `APASSY_DEMO_DEVICES` (1, 2a, 2b, 2c, 3a,
-/// 3b, 3c, 3d, 3f, 3g, 3h, 4, 4b, 4c, 4d, 4d+, 5a, 5b, 5c, 6a, 6b, 6d, 7, 9a, 9b, 9c, 9d,
-/// 9d+, 9e, R) sets it at
-/// start and opens the section, for screenshots. 3e and 6c are frame 1 with the ⓘ of the switch or of Wi-Fi Pairing open.
-/// Frames 2a–2c and 4b–4d are the steps of the add and move sheets, drawn by the same
-/// functions as the vault build (`devices::link_step` and the others); "4d+" is frame 1
-/// after "Later" of 4d, and "R" frame 1 with the Relay group (not in the mockup).
+/// The frames of Settings › Devices in the demo build: the code of `APASSY_DEMO_DEVICES`
+/// and the label of the menu at the top of the section. `APASSY_DEMO_DEVICES` opens the
+/// section at a frame once, for screenshots. Frames G0 to G4m are the steps of the guide
+/// of "Add a Device…", drawn by the same functions as the vault build
+/// (`devices::choose_step` and the others); 4b to 4d are the sheets of a move of "How
+/// devices connect".
+const DEVICES_FRAMES: &[(&str, &str)] = &[
+    ("1", "Every Device"),
+    ("7", "Only This Computer"),
+    ("A", "How Devices Connect"),
+    ("A7", "How Devices Connect, Nothing Set Up"),
+    ("3a", "Direct Connection, No Tailscale"),
+    ("3b", "Direct Connection, Not Connected"),
+    ("3d", "Direct Connection Starting"),
+    ("3g", "Port in Use"),
+    ("3h", "Address Changed"),
+    ("4", "Move Approvals"),
+    ("4b", "Move Sheet"),
+    ("4c", "Approvals Moved"),
+    ("4d", "Old Devices Still Listed"),
+    ("5a", "Remove an iPhone"),
+    ("5b", "Remove a Computer"),
+    ("5c", "After a Removal"),
+    ("5d", "Revoking on the Relay"),
+    ("6a", "Wi-Fi Notice"),
+    ("9c", "Moving to Apassy Connect"),
+    ("9d", "Free Approvals Ended"),
+    ("G1", "Add: What Are You Adding?"),
+    ("G2i", "Add an iPhone: Code"),
+    ("G3i", "Add an iPhone: Words"),
+    ("G4i", "Add an iPhone: Added"),
+    ("G2w", "Add an Apple Watch: Code"),
+    ("G3w", "Add an Apple Watch: Words"),
+    ("G4w", "Add an Apple Watch: Added"),
+    ("G2m", "Add a Computer: Code"),
+    ("G3m", "Add a Computer: Words"),
+    ("G4m", "Add a Computer: Added"),
+    ("G0", "Add: Set Up Apassy Connect"),
+];
+
+/// A frame of Settings › Devices in the demo build: an index of [`DEVICES_FRAMES`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub(crate) enum DevicesFrame {
-    /// 1: the route on, every kind of device, the Wi-Fi group.
-    #[default]
-    TailnetOn,
-    /// 3a.
-    NoTailscale,
-    /// 3b.
-    NotConnected,
-    /// 3c.
-    RouteOff,
-    /// 3d.
-    Starting,
-    /// 3f.
-    Locked,
-    /// 3g.
-    PortTaken,
-    /// 3h.
-    AddressChanged,
-    /// 2a: the link of "Add an iPhone or a Mac…".
-    AddLink,
-    /// 2b: the safety words.
-    AddWords,
-    /// 2c: the device was added.
-    Added,
-    /// 4: the approvals go through Apassy relay.
-    Move,
-    /// 4b: the move sheet.
-    MoveSheet,
-    /// 4c: the approvals moved.
-    Moved,
-    /// 4d: the old entry is still on Apassy relay.
-    OldEntry,
-    /// After "Later" of 4d: the row in the This Mac group.
-    OldEntryRow,
-    /// 5a: Revoke an iPhone with a watch.
-    RevokeIphone,
-    /// 5b: Revoke another Mac.
-    RevokeMac,
-    /// 5c: after the revoke.
-    AfterRevoke,
-    /// 6a: the Wi-Fi notice with the route on.
-    NoticeTailnet,
-    /// 6b: the Wi-Fi notice without the route.
-    NoticeRelay,
-    /// 6d: the Wi-Fi group of the next release.
-    NextVersion,
-    /// 7: first run, no Tailscale.
-    FirstRun,
-    /// Frame 1 with the Relay group: the questions through the relay, the feed, the
-    /// other Macs, and the end of the free approvals.
-    Relay,
-    /// 9a: the approvals through Apassy relay, both moves offered.
-    ConnectBoth,
-    /// 9b: the node on Apassy Connect without the tailnet route.
-    ConnectOnly,
-    /// 9c: the move to Apassy Connect waits for its first approval.
-    ConnectPending,
-    /// 9d: the hosted relay ended the free approvals (`410 free_connect_ended`).
-    RelayEnded,
-    /// 9d+: the hosted relay serves Apassy Connect only (`410 hosted_retired`).
-    RelayRetired,
-    /// 9e: a device that reaches this Mac through Apassy Connect.
-    ViaConnect,
-}
+pub(crate) struct DevicesFrame(usize);
 
 impl DevicesFrame {
-    const ALL: [Self; 30] = [
-        Self::TailnetOn,
-        Self::AddLink,
-        Self::AddWords,
-        Self::Added,
-        Self::NoTailscale,
-        Self::NotConnected,
-        Self::RouteOff,
-        Self::Starting,
-        Self::Locked,
-        Self::PortTaken,
-        Self::AddressChanged,
-        Self::Move,
-        Self::MoveSheet,
-        Self::Moved,
-        Self::OldEntry,
-        Self::OldEntryRow,
-        Self::RevokeIphone,
-        Self::RevokeMac,
-        Self::AfterRevoke,
-        Self::NoticeTailnet,
-        Self::NoticeRelay,
-        Self::NextVersion,
-        Self::FirstRun,
-        Self::Relay,
-        Self::ConnectBoth,
-        Self::ConnectOnly,
-        Self::ConnectPending,
-        Self::RelayEnded,
-        Self::RelayRetired,
-        Self::ViaConnect,
-    ];
+    fn code(self) -> &'static str {
+        DEVICES_FRAMES[self.0].0
+    }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::TailnetOn => "Frame 1: Tailnet On",
-            Self::NoTailscale => "Frame 3a: No Tailscale",
-            Self::NotConnected => "Frame 3b: Not Connected",
-            Self::RouteOff => "Frame 3c: Route Off",
-            Self::Starting => "Frame 3d: Starting",
-            Self::Locked => "Frame 3f: Vault Locked",
-            Self::PortTaken => "Frame 3g: Port in Use",
-            Self::AddressChanged => "Frame 3h: Address Changed",
-            Self::AddLink => "Frame 2a: Add, the Link",
-            Self::AddWords => "Frame 2b: Add, the Words",
-            Self::Added => "Frame 2c: Added",
-            Self::Move => "Frame 4: Move Approvals",
-            Self::MoveSheet => "Frame 4b: Move Sheet",
-            Self::Moved => "Frame 4c: Approvals Moved",
-            Self::OldEntry => "Frame 4d: Old Entry on Relay",
-            Self::OldEntryRow => "Frame 4d+: After Later",
-            Self::RevokeIphone => "Frame 5a: Revoke iPhone",
-            Self::RevokeMac => "Frame 5b: Revoke Mac",
-            Self::AfterRevoke => "Frame 5c: After Revoke",
-            Self::NoticeTailnet => "Frame 6a: Notice, Tailnet",
-            Self::NoticeRelay => "Frame 6b: Notice, Relay",
-            Self::NextVersion => "Frame 6d: Next Version",
-            Self::FirstRun => "Frame 7: First Run",
-            Self::Relay => "Frame R: Relay Group",
-            Self::ConnectBoth => "Frame 9a: Both Moves",
-            Self::ConnectOnly => "Frame 9b: Connect Without Tailscale",
-            Self::ConnectPending => "Frame 9c: Waits for the First Approval",
-            Self::RelayEnded => "Frame 9d: Free Approvals Ended",
-            Self::RelayRetired => "Frame 9d+: Hosted Relay Retired",
-            Self::ViaConnect => "Frame 9e: A Device Through Connect",
-        }
+    fn label(self) -> String {
+        let (code, label) = DEVICES_FRAMES[self.0];
+        format!("Frame {code}: {label}")
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        DEVICES_FRAMES
+            .iter()
+            .position(|(known, _)| *known == code)
+            .map(Self)
     }
 
     /// The frame of `APASSY_DEMO_DEVICES`.
     fn from_env() -> Option<Self> {
         let value = std::env::var("APASSY_DEMO_DEVICES").ok()?;
-        let value = value.trim();
-        Self::ALL.into_iter().find(|frame| {
-            let number = frame.label().trim_start_matches("Frame ");
-            number.split(':').next() == Some(value)
-        })
+        Self::from_code(value.trim())
+    }
+
+    /// "How devices connect" is open in this frame.
+    fn advanced(self) -> bool {
+        matches!(
+            self.code(),
+            "A" | "A7" | "3a" | "3b" | "3d" | "3g" | "3h" | "4" | "9c"
+        )
+    }
+
+    /// A step of the guide or of a move, drawn over frame 1.
+    fn step(self) -> bool {
+        let code = self.code();
+        code.starts_with('G') || matches!(code, "4b" | "4c" | "4d")
     }
 }
 
-/// "Now" of the Devices fixtures: Tue 3 Nov 2026, 14:20 UTC, as the mockup.
+/// "Now" of the Devices fixtures: Tue 3 Nov 2026, 14:20 UTC.
 const DEVICES_NOW: u64 = 1_793_715_600;
 /// 12 Sep 2026: the Wi-Fi iPhone paired.
 const WIFI_PAIRED: u64 = 1_789_203_600;
+/// The six safety words of the fixtures.
+const DEMO_WORDS: &str = "amber falcon river stone maple orbit";
 
 fn demo_device(
     name: &str,
     kind: super::devices::Kind,
-    role: &str,
+    roles: &[&str],
     route: Option<super::devices::Route>,
     ago: Option<u64>,
     target: super::devices::Target,
 ) -> super::devices::DeviceEntry {
-    super::devices::DeviceEntry {
-        name: name.to_owned(),
-        kind,
-        roles: vec![role.to_owned()],
-        route,
-        last_contact: ago.map(|ago| DEVICES_NOW - ago),
-        target,
-        failed: false,
-    }
+    let mut device = super::devices::DeviceEntry::new(name, kind, route, target);
+    device.roles = roles.iter().map(|role| (*role).to_owned()).collect();
+    device.last_contact = ago.map(|ago| DEVICES_NOW - ago);
+    device
 }
 
 fn node_target(id: u64) -> super::devices::Target {
@@ -1701,38 +1626,23 @@ fn hosted_target(uuid: &str) -> super::devices::Target {
     }
 }
 
-/// The view of a frame of the Devices mockup. Synthetic data only.
+/// The view of a frame. Synthetic data only.
 pub(crate) fn devices_view(frame: DevicesFrame) -> super::devices::DevicesView {
     use super::devices::{
-        Address, DevicesView, Kind, NodeProblem, NodeState, OtherMacsRow, Questions, RelayView,
-        Route, Target, WifiDevice, WifiEnd, WifiView,
+        AccountDevice, Address, DevicesView, Ended, Kind, Legacy, NodeProblem, NodeState,
+        OwnServerView, Questions, RequestsView, Route, Target, WifiDevice, WifiEnd, WifiView,
     };
+    let code = frame.code();
     let address = |ipv4: &str| Address {
         ipv4: ipv4.to_owned(),
         origin: format!("https://{ipv4}:8444"),
         port: 8444,
         words: Some("harbor lemon quartz otter cedar mango".to_owned()),
     };
-    let moving = matches!(
-        frame,
-        DevicesFrame::Move
-            | DevicesFrame::MoveSheet
-            | DevicesFrame::ConnectBoth
-            | DevicesFrame::ConnectOnly
-            | DevicesFrame::ConnectPending
-            | DevicesFrame::RelayEnded
-            | DevicesFrame::RelayRetired
-    );
-    let first_run = frame == DevicesFrame::FirstRun;
-    let (approvals, phone_route) = if moving {
-        ("Asks for approvals", Route::Relay)
-    } else if frame == DevicesFrame::ViaConnect {
-        ("Hosts approvals", Route::Connect)
-    } else {
-        ("Hosts approvals", Route::Mac)
-    };
-    // This computer: a Mac mini on macOS, a Linux desktop on Linux (its kind reads
-    // "Computer" there). The other Macs of the fixture are Macs on both.
+    let first_run = matches!(code, "7" | "A7" | "G0");
+    let legacy = code == "9d";
+    // This computer: a Mac mini on macOS, a Linux desktop on Linux. The other Macs of the
+    // fixture are Macs on both.
     let this_name = if cfg!(target_os = "linux") {
         "Linux desktop"
     } else {
@@ -1741,17 +1651,18 @@ pub(crate) fn devices_view(frame: DevicesFrame) -> super::devices::DevicesView {
     let this_mac = demo_device(
         this_name,
         Kind::Mac,
-        if first_run {
-            "Asks for approvals"
-        } else {
-            approvals
-        },
+        &["Hosts approvals", "Key 3f0a 91c2 7be4"],
         None,
-        Some(0),
+        None,
         Target::ThisMac,
     );
+    let phone_route = if legacy {
+        Route::Hosted
+    } else {
+        Route::Connect
+    };
     let phone_target = |id, uuid| {
-        if moving {
+        if legacy {
             hosted_target(uuid)
         } else {
             node_target(id)
@@ -1759,11 +1670,21 @@ pub(crate) fn devices_view(frame: DevicesFrame) -> super::devices::DevicesView {
     };
     let mut devices = vec![this_mac];
     if !first_run {
+        let macbook = demo_device(
+            "MacBook Pro",
+            Kind::Mac,
+            &["Added 22 Sep 2026", "Key c815 2d6e a093"],
+            Some(Route::Connect),
+            Some(2 * 60),
+            Target::Account(AccountDevice {
+                id: "dev_macbook".to_owned(),
+            }),
+        );
         devices.extend([
             demo_device(
                 "Alex's iPhone",
                 Kind::Iphone,
-                "Approves runs",
+                &["Approves runs"],
                 Some(phone_route),
                 Some(10),
                 phone_target(2, "iphone"),
@@ -1771,83 +1692,88 @@ pub(crate) fn devices_view(frame: DevicesFrame) -> super::devices::DevicesView {
             demo_device(
                 "Alex's Apple Watch",
                 Kind::Watch,
-                "Sees requests",
+                &["Sees requests"],
                 Some(phone_route),
-                Some(if moving { 9 * 60 } else { 4 * 60 }),
+                Some(4 * 60),
                 phone_target(3, "watch"),
             ),
-            demo_device(
-                "MacBook Pro",
-                Kind::Mac,
-                "Syncs Personal",
-                Some(Route::Relay),
-                Some(2 * 60),
-                hosted_target("macbook"),
-            ),
+            macbook,
             demo_device(
                 "Mac mini (studio)",
                 Kind::Mac,
-                "Syncs Personal",
-                Some(Route::Relay),
+                &["Syncs Personal"],
+                Some(Route::OwnServer),
                 Some(3_600),
                 hosted_target("studio"),
             ),
-        ]);
-        if !moving {
-            devices.push(demo_device(
+            demo_device(
                 "build-box",
                 Kind::LinuxNode,
-                "Syncs Acme team",
-                Some(Route::Tailnet),
+                &["Syncs Acme team"],
+                Some(Route::OwnServer),
                 Some(5 * 60),
                 Target::Linux {
                     vault: "acme".to_owned(),
                     team_id: "t_acme".to_owned(),
                     device_id: 7,
-                    origin: "https://100.88.4.20:8444".to_owned(),
                 },
-            ));
-        }
+            ),
+        ]);
     }
-    if frame == DevicesFrame::AfterRevoke {
+    if matches!(code, "5c" | "5d") {
         devices.retain(|device| device.kind != Kind::Iphone && device.kind != Kind::Watch);
-        devices.retain(|device| device.name != "Mac mini (studio)");
-        for device in &mut devices {
-            device.last_contact = None;
-        }
-        if let Some(this_mac) = devices.first_mut() {
-            this_mac.last_contact = Some(DEVICES_NOW);
-        }
     }
-    let (node, problem) = match frame {
-        DevicesFrame::NoTailscale | DevicesFrame::FirstRun => (NodeState::Missing, None),
-        DevicesFrame::NotConnected => (NodeState::NotConnected, None),
-        DevicesFrame::RouteOff | DevicesFrame::NoticeRelay | DevicesFrame::ConnectOnly => {
-            (NodeState::Off, None)
-        }
-        DevicesFrame::Starting => (NodeState::On { address: None }, None),
-        DevicesFrame::Locked => (NodeState::Locked, None),
-        DevicesFrame::PortTaken => (
+    // An iPhone and its watch removed from a team on another server: the relay has not
+    // confirmed the iPhone yet, and did not revoke the watch.
+    if code == "5d" {
+        let pending = |name: &str, kind: Kind, uuid: &str, failed: bool| {
+            let mut device = demo_device(
+                name,
+                kind,
+                &[super::devices::REVOKING],
+                Some(Route::OwnServer),
+                None,
+                hosted_target(uuid),
+            );
+            device.failed = failed;
+            device
+        };
+        devices.splice(
+            1..1,
+            [
+                pending("Alex's iPhone", Kind::Iphone, "iphone", false),
+                pending("Alex's Apple Watch", Kind::Watch, "watch", true),
+            ],
+        );
+    }
+    let direct_on = matches!(code, "A" | "3a" | "3b" | "3d" | "3g" | "3h" | "4");
+    let (node, problem) = match code {
+        "3a" => (NodeState::Missing, None),
+        "3b" => (NodeState::NotConnected, None),
+        "3d" => (NodeState::On { address: None }, None),
+        "3g" => (
             NodeState::On { address: None },
             Some(NodeProblem::PortTaken {
                 port: 8444,
                 before_pairing: true,
             }),
         ),
-        DevicesFrame::AddressChanged => (
+        "3h" => (
             NodeState::On {
                 address: Some(address("100.77.20.5")),
             },
             Some(NodeProblem::AddressChanged),
         ),
-        _ => (
+        _ if direct_on => (
             NodeState::On {
                 address: Some(address("100.101.7.12")),
             },
             None,
         ),
+        // Without the direct connection, Tailscale is not installed: no line says so.
+        _ => (NodeState::Missing, None),
     };
-    let wifi = (!moving && !first_run).then(|| WifiView {
+    let wifi = (!first_run).then(|| WifiView {
         listening: true,
         starting: false,
         failed: None,
@@ -1857,71 +1783,42 @@ pub(crate) fn devices_view(frame: DevicesFrame) -> super::devices::DevicesView {
             paired_at: WIFI_PAIRED,
             last_seen_at: Some(DEVICES_NOW - 3 * 3_600),
         }],
-        end: if frame == DevicesFrame::NextVersion {
-            WifiEnd::NextVersion
-        } else {
-            WifiEnd::TwoVersions
-        },
+        end: WifiEnd::TwoVersions,
     });
-    let ended = match frame {
-        DevicesFrame::RelayEnded => Some((super::devices::Ended::Free, "0.5.20".to_owned())),
-        DevicesFrame::RelayRetired => Some((super::devices::Ended::Retired, "0.5.20".to_owned())),
-        _ => None,
-    };
-    let relay = (frame == DevicesFrame::Relay || ended.is_some()).then(|| RelayView {
-        questions: if ended.is_some() {
+    let requests = Some(RequestsView {
+        questions: if first_run {
+            Questions::NeedsTeam
+        } else if legacy {
             Questions::Ended
         } else {
             Questions::On
         },
-        feed_shown: ended.is_none(),
-        other_macs: Some(OtherMacsRow {
-            relay: true,
-            removed: false,
-        }),
-        free_end: ended.is_none().then(|| "0.5.20".to_owned()),
-        can_move: ended.is_some(),
-        can_move_connect: ended.is_some(),
-        ended,
+        feed_shown: true,
     });
     DevicesView {
         node,
         problem,
-        locked: frame == DevicesFrame::Locked,
-        // As the vault build: the same choices for this group and the Relay group.
-        can_move: matches!(
-            frame,
-            DevicesFrame::Move
-                | DevicesFrame::MoveSheet
-                | DevicesFrame::ConnectBoth
-                | DevicesFrame::RelayEnded
-                | DevicesFrame::RelayRetired
-        ),
-        can_move_connect: matches!(
-            frame,
-            DevicesFrame::ConnectBoth
-                | DevicesFrame::ConnectOnly
-                | DevicesFrame::RelayEnded
-                | DevicesFrame::RelayRetired
-        ),
-        connect_pending: frame == DevicesFrame::ConnectPending,
+        locked: false,
+        direct_on,
+        can_move: code == "4",
+        can_move_connect: code == "4",
+        connect_pending: code == "9c",
         devices,
         notes: Vec::new(),
         wifi,
-        relay,
-        old_relay_entry: frame == DevicesFrame::OldEntryRow,
+        requests,
+        own_server: Some(OwnServerView {
+            host: None,
+            can_set_up: first_run,
+        }),
+        legacy: legacy.then(|| Legacy {
+            ended: Some(Ended::Free),
+            version: "0.5.20".to_owned(),
+            blocks: true,
+        }),
+        old_server_entry: false,
+        advanced: frame.advanced(),
         now: DEVICES_NOW,
-    }
-}
-
-/// The link of frames 2a and 4b: the node origin of the mockup, 9:41 left.
-fn demo_link_step() -> super::devices::LinkStep {
-    super::devices::LinkStep {
-        route: super::devices::Route::Mac,
-        shown: Some(super::devices::shown_link(
-            "https://100.101.7.12:8444/link#apassy_lnk_demo",
-        )),
-        seconds_left: Some(9 * 60 + 41),
     }
 }
 
@@ -1965,141 +1862,216 @@ fn demo_qr(ui: &mut egui::Ui, size: f32) {
     }
 }
 
-/// Frames 2a–2c and 4b–4d: the steps of the add and move sheets, from fixtures. Returns
-/// the frame that the choice leads to.
+/// The code of step 2 for `kind`: 9:41 left.
+fn demo_code_step(kind: super::devices::AddKind) -> super::devices::CodeStep {
+    use super::devices::AddKind;
+    super::devices::CodeStep {
+        kind,
+        account: kind == AddKind::Mac,
+        shown: (kind == AddKind::Mac).then(|| "apassy_alk_acc_k7m2q4x3ca_0123…".to_owned()),
+        seconds_left: Some(9 * 60 + 41),
+    }
+}
+
+/// The steps of the guide and of a move, from fixtures. Returns the frame that the choice
+/// leads to.
 fn demo_step_sheet(ctx: &egui::Context, frame: DevicesFrame) -> Option<DevicesFrame> {
-    use super::devices::{self, Kind, MovePhase, Route, StepChoice};
+    use super::devices::{self, AddKind, AddedFacts, Kind, MovePhase, StepChoice};
+    let code = frame.code();
     let mut choice = None;
-    let response = kit::sheet(ctx, "demo-devices-step", 440.0, |ui| {
-        choice = match frame {
-            DevicesFrame::AddLink => {
-                devices::link_step(ui, &demo_link_step(), |ui| demo_qr(ui, 180.0), |_| {})
-            }
-            DevicesFrame::AddWords => devices::join_step(
+    let response = kit::sheet(ctx, "demo-devices-step", 420.0, |ui| {
+        choice = match code {
+            "G1" => devices::choose_step(ui),
+            "G0" => devices::setup_step(ui),
+            "G2i" => devices::code_step(
                 ui,
-                "Alex's iPhone",
-                Kind::Iphone,
-                "amber falcon",
-                Route::Mac,
+                &demo_code_step(AddKind::Iphone),
+                |ui| demo_qr(ui, 180.0),
+                |_| {},
+            ),
+            "G2w" => devices::code_step(
+                ui,
+                &demo_code_step(AddKind::Watch),
+                |ui| demo_qr(ui, 180.0),
+                |_| {},
+            ),
+            "G2m" => devices::code_step(
+                ui,
+                &demo_code_step(AddKind::Mac),
+                |ui| demo_qr(ui, 180.0),
+                |ui| {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        kit::spinner(ui, 12.0);
+                        ui.label(devices::rows::value(super::connect::ADD_WAITING));
+                    });
+                },
+            ),
+            "G3i" => {
+                devices::words_step(ui, "Alex's iPhone", Kind::Iphone, DEMO_WORDS, true, |_| {})
+            }
+            "G3w" => devices::words_step(
+                ui,
+                "Alex's Apple Watch",
+                Kind::Watch,
+                DEMO_WORDS,
                 true,
                 |_| {},
             ),
-            DevicesFrame::Added => devices::added_step(ui, "Alex's iPhone", false, true, |_| {}),
-            DevicesFrame::MoveSheet => devices::move_step(
+            "G3m" => devices::words_step(ui, "MacBook Pro", Kind::Mac, DEMO_WORDS, true, |_| {}),
+            "G4i" => devices::added_step(
+                ui,
+                "Alex's iPhone",
+                Kind::Iphone,
+                &AddedFacts::default(),
+                |_| {},
+            ),
+            "G4w" => devices::added_step(
+                ui,
+                "Alex's Apple Watch",
+                Kind::Watch,
+                &AddedFacts::default(),
+                |_| {},
+            ),
+            "G4m" => devices::added_step(
+                ui,
+                "MacBook Pro",
+                Kind::Mac,
+                &AddedFacts {
+                    offer_sync: true,
+                    ..AddedFacts::default()
+                },
+                |_| {},
+            ),
+            "4b" => devices::move_step(
                 ui,
                 "Alex's iPhone",
                 MovePhase::Scan,
-                Some(&demo_link_step()),
+                Some(&demo_code_step(AddKind::Iphone)),
                 |ui| demo_qr(ui, 140.0),
                 |_| {},
             ),
-            DevicesFrame::Moved => devices::moved_step(
+            "4c" => devices::moved_step(
                 ui,
                 &["Alex's iPhone".to_owned()],
                 true,
                 &["Alex's Apple Watch".to_owned()],
             ),
-            DevicesFrame::OldEntry => devices::old_entry_step(ui, false),
+            "4d" => devices::old_entry_step(ui, false),
             _ => None,
         };
     });
     let choice = choice.or(response.escape.then_some(StepChoice::Cancel))?;
-    Some(match (frame, choice) {
-        (DevicesFrame::AddLink, StepChoice::Copy) => {
-            ctx.copy_text("https://100.101.7.12:8444/link#apassy_lnk_demo".to_owned());
-            return None;
-        }
-        (DevicesFrame::AddWords, StepChoice::Confirm) => DevicesFrame::Added,
-        (DevicesFrame::MoveSheet, StepChoice::Cancel) => DevicesFrame::Move,
-        (DevicesFrame::OldEntry, StepChoice::Later) => DevicesFrame::OldEntryRow,
-        _ => DevicesFrame::TailnetOn,
-    })
+    let next = match (code, choice) {
+        (_, StepChoice::Copy) => return None,
+        (_, StepChoice::Kind(AddKind::Iphone)) => "G2i",
+        (_, StepChoice::Kind(AddKind::Watch)) => "G2w",
+        (_, StepChoice::Kind(AddKind::Mac)) => "G2m",
+        ("G3i", StepChoice::Confirm) => "G4i",
+        ("G3w", StepChoice::Confirm) => "G4w",
+        ("G3m", StepChoice::Confirm) => "G4m",
+        ("4b", StepChoice::Cancel) => "4",
+        _ => "1",
+    };
+    DevicesFrame::from_code(next)
 }
 
-/// The status line of Settings > Devices in the demo build.
+/// The status line of Settings › Devices in the demo build.
 pub(super) fn devices_status(app: &DesktopApp) -> String {
     devices_view(app.ui.devices.demo).status_line()
 }
 
-/// Pick a frame of the Devices mockup, with its sheet.
+/// Pick a frame, with its sheet.
 fn select_devices_frame(app: &mut DesktopApp, frame: DevicesFrame) {
     use super::devices::{DevicesSheet, Kind, WatchChoice};
     app.ui.devices.demo = frame;
+    app.ui.devices.advanced = frame.advanced();
     let view = devices_view(frame);
     let find = |kind: Kind| view.devices.iter().position(|device| device.kind == kind);
-    app.ui.devices.sheet = match frame {
-        DevicesFrame::RevokeIphone => find(Kind::Iphone).map(|index| DevicesSheet::Revoke {
+    app.ui.devices.sheet = match frame.code() {
+        "5a" => find(Kind::Iphone).map(|index| DevicesSheet::Remove {
             device: view.devices[index].clone(),
             vault: None,
             watches: find(Kind::Watch)
                 .map(|index| WatchChoice {
                     index,
                     name: view.devices[index].name.clone(),
-                    revoke: true,
+                    remove: true,
                 })
                 .into_iter()
                 .collect(),
         }),
-        DevicesFrame::RevokeMac => view
+        "5b" => view
             .devices
             .iter()
-            .find(|device| device.name == "MacBook Pro")
-            .map(|device| DevicesSheet::Revoke {
+            .find(|device| device.name == "Mac mini (studio)")
+            .map(|device| DevicesSheet::Remove {
                 device: device.clone(),
                 vault: Some("Personal".to_owned()),
                 watches: Vec::new(),
             }),
-        DevicesFrame::NoticeTailnet => Some(DevicesSheet::WifiNotice { tailnet: true }),
-        DevicesFrame::NoticeRelay => Some(DevicesSheet::WifiNotice { tailnet: false }),
+        "6a" => Some(DevicesSheet::WifiNotice { tailnet: false }),
         _ => None,
     };
-    if frame == DevicesFrame::AfterRevoke {
-        app.set_ok("Alex's iPhone revoked");
+    match frame.code() {
+        "5c" => app.set_ok("Alex's iPhone revoked"),
+        "5d" => app.set_note("Alex's iPhone can no longer answer. Revoking it on the relay…"),
+        _ => {}
     }
 }
 
-/// Settings > Devices in the demo build: the frame menu and the frame.
+/// Settings › Devices in the demo build: the frame menu and the frame.
 pub(super) fn devices_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
     use super::devices::{self, Action, Kind, rows};
     ui.add_space(8.0);
     let mut frame = app.ui.devices.demo;
-    let options: Vec<(DevicesFrame, String)> = DevicesFrame::ALL
-        .iter()
-        .map(|frame| (*frame, frame.label().to_owned()))
+    let options: Vec<(DevicesFrame, String)> = (0..DEVICES_FRAMES.len())
+        .map(|index| (DevicesFrame(index), DevicesFrame(index).label()))
         .collect();
     let shown = frame.label();
-    kit::picker(ui, "demo-devices-frame", &mut frame, &options, shown, 240.0);
+    kit::picker(
+        ui,
+        "demo-devices-frame",
+        &mut frame,
+        &options,
+        shown.as_str(),
+        260.0,
+    );
     if frame != app.ui.devices.demo {
         select_devices_frame(app, frame);
     }
-    let view = devices_view(app.ui.devices.demo);
+    let mut view = devices_view(app.ui.devices.demo);
+    view.advanced = app.ui.devices.advanced;
     let action = devices::draw(ui, &view, |g| {
         g.labeled("Notifications", rows::value("On"));
     });
     let next = match action {
-        Some(Action::SetRoute(true)) => Some(DevicesFrame::TailnetOn),
-        Some(Action::SetRoute(false)) => Some(DevicesFrame::RouteOff),
-        Some(Action::CheckAgain) => Some(DevicesFrame::TailnetOn),
-        Some(Action::Revoke(index)) => match view.devices.get(index).map(|device| device.kind) {
-            Some(Kind::Iphone) => Some(DevicesFrame::RevokeIphone),
-            Some(Kind::Mac) => Some(DevicesFrame::RevokeMac),
+        Some(Action::Advanced(open)) => {
+            app.ui.devices.advanced = open;
+            None
+        }
+        Some(Action::SetRoute(true)) => Some("A"),
+        Some(Action::SetRoute(false)) => Some("A7"),
+        Some(Action::Remove(index)) => match view.devices.get(index).map(|device| device.kind) {
+            Some(Kind::Iphone) => Some("5a"),
+            Some(Kind::Mac) => Some("5b"),
             _ => None,
         },
         Some(Action::Copy(origin)) => {
             ui.ctx().copy_text(origin);
             None
         }
-        Some(Action::Add) => Some(DevicesFrame::AddLink),
-        Some(Action::Move | Action::PairAgain) => Some(DevicesFrame::MoveSheet),
+        Some(Action::Add) => Some("G1"),
+        Some(Action::Move | Action::PairAgain) => Some("4b"),
+        Some(Action::MoveConnect) => Some("9c"),
         _ => None,
     };
-    if let Some(next) = next {
+    if let Some(next) = next.and_then(DevicesFrame::from_code) {
         select_devices_frame(app, next);
     }
 }
 
-/// The sheets of the Devices frames 2a–2c, 4b–4d, 5a, 5b, 6a, and 6b, and
-/// `APASSY_DEMO_DEVICES`.
+/// The sheets of the Devices frames, and `APASSY_DEMO_DEVICES`.
 pub(super) fn devices_overlays(app: &mut DesktopApp, ctx: &egui::Context) {
     use super::devices::{Choice, DevicesSheet};
     use std::sync::Once;
@@ -2111,15 +2083,7 @@ pub(super) fn devices_overlays(app: &mut DesktopApp, ctx: &egui::Context) {
         }
     });
     let frame = app.ui.devices.demo;
-    if matches!(
-        frame,
-        DevicesFrame::AddLink
-            | DevicesFrame::AddWords
-            | DevicesFrame::Added
-            | DevicesFrame::MoveSheet
-            | DevicesFrame::Moved
-            | DevicesFrame::OldEntry
-    ) {
+    if frame.step() {
         if let Some(next) = demo_step_sheet(ctx, frame) {
             select_devices_frame(app, next);
         }
@@ -2129,17 +2093,17 @@ pub(super) fn devices_overlays(app: &mut DesktopApp, ctx: &egui::Context) {
         return;
     };
     let (choice, escape, sheet) = match sheet {
-        DevicesSheet::Revoke {
+        DevicesSheet::Remove {
             device,
             vault,
             mut watches,
         } => {
             let (choice, escape) =
-                super::devices::revoke_sheet(ctx, &device, vault.as_deref(), &mut watches);
+                super::devices::removal_sheet(ctx, &device, vault.as_deref(), &mut watches);
             (
                 choice,
                 escape,
-                DevicesSheet::Revoke {
+                DevicesSheet::Remove {
                     device,
                     vault,
                     watches,
@@ -2150,12 +2114,18 @@ pub(super) fn devices_overlays(app: &mut DesktopApp, ctx: &egui::Context) {
             let (choice, escape) = super::devices::wifi_notice(ctx, tailnet);
             (choice, escape, DevicesSheet::WifiNotice { tailnet })
         }
-        DevicesSheet::Linux { .. } => (Some(Choice::Cancel), false, sheet),
+        DevicesSheet::Guide(_) => (Some(Choice::Cancel), false, sheet),
     };
-    match choice.or(escape.then_some(Choice::Cancel)) {
-        Some(Choice::Confirm) => select_devices_frame(app, DevicesFrame::AfterRevoke),
-        Some(_) => select_devices_frame(app, DevicesFrame::TailnetOn),
-        None => app.ui.devices.sheet = Some(sheet),
+    let next = match choice.or(escape.then_some(Choice::Cancel)) {
+        Some(Choice::Confirm) => "5c",
+        Some(_) => "1",
+        None => {
+            app.ui.devices.sheet = Some(sheet);
+            return;
+        }
+    };
+    if let Some(next) = DevicesFrame::from_code(next) {
+        select_devices_frame(app, next);
     }
 }
 

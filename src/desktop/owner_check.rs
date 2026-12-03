@@ -2178,10 +2178,10 @@ impl OwnerRequest {
             Self::ConfirmSyncDevice { device_name, .. } => match crate::questions::device_link::split_linked_device_name(device_name) {
                 // The kind is visible before Touch ID (ADR 0039 §2).
                 (name, Some((crate::questions::device_link::LinkedDeviceKind::Watch, _))) => format!(
-                    "Connect Apple Watch “{name}” to the sync of this vault through the Apassy relay. This watch can allow an access request once while it is unlocked on a wrist. It cannot approve runs or change access. It still needs the passphrase to open the vault."
+                    "Connect Apple Watch “{name}” to the sync of this vault. This watch can allow an access request once while it is unlocked on a wrist. It cannot approve runs or change access. It still needs the passphrase to open the vault."
                 ),
                 _ => format!(
-                    "Add the device \"{device_name}\" to the sync of this vault through the Apassy relay. It gets the encrypted copy and can send changes. It still needs the passphrase to open the vault."
+                    "Add the device \"{device_name}\" to the sync of this vault. It gets the encrypted copy and can send changes. It still needs the passphrase to open the vault."
                 ),
             },
             Self::ConfirmQuestionsDevice { device_name, .. } => {
@@ -2189,15 +2189,15 @@ impl OwnerRequest {
                     crate::questions::device_link::split_linked_device_name(device_name);
                 if let Some((crate::questions::device_link::LinkedDeviceKind::Watch, _)) = found {
                     format!(
-                        "Connect Apple Watch “{name}” to the questions of this vault through the Apassy relay. This watch can allow an access request once while it is unlocked on a wrist. It cannot approve runs or change access. It gets no vault and no secret value through the relay."
+                        "Connect Apple Watch “{name}” to the questions of this vault. This watch can allow an access request once while it is unlocked on a wrist. It cannot approve runs or change access. It gets no vault and no secret value this way."
                     )
                 } else if found.is_some() {
                     format!(
-                        "Add the iPhone \"{name}\" to the questions of this vault through the Apassy relay. It can then see the questions of your agents and answer them with Face ID; Apassy keeps its keys in the vault. It gets no vault and no secret value through the relay."
+                        "Add the iPhone \"{name}\" to the questions of this vault. It can then see the questions of your agents and answer them with Face ID; Apassy keeps its keys in the vault. It gets no vault and no secret value this way."
                     )
                 } else {
                     format!(
-                        concat!("Add the ", crate::computer!(), " \"{name}\" to the questions of this vault through the Apassy relay. It can then see the questions of your agents and answer them after ", crate::touch_id_on_it!(), ". It gets no vault and no secret value through the relay.")
+                        concat!("Add the ", crate::computer!(), " \"{name}\" to the questions of this vault. It can then see the questions of your agents and answer them after ", crate::touch_id_on_it!(), ". It gets no vault and no secret value this way.")
                     , name = name)
                 }
             }
@@ -2206,9 +2206,9 @@ impl OwnerRequest {
                 team_id: Some(_),
             } => format!(
                 concat!(
-                    "Send the questions of this vault through the Apassy relay at {relay_url}. Your other devices of this vault can then answer them, and ",
+                    "Send the questions of this vault through the server at {relay_url}. Your other devices of this vault can then answer them, and ",
                     crate::allow_there!(),
-                    ". The relay sees no command and no credential."
+                    ". The server sees no command and no credential."
                 ),
                 relay_url = relay_url
             ),
@@ -2217,9 +2217,9 @@ impl OwnerRequest {
                 team_id: None,
             } => format!(
                 concat!(
-                    "Connect this vault to the Apassy relay at {relay_url} for iPhone approvals. Your other devices of this vault can then answer the questions, and ",
+                    "Connect this vault to the server at {relay_url} for iPhone approvals. Your other devices of this vault can then answer the questions, and ",
                     crate::allow_there!(),
-                    ". The relay sees no command and no credential."
+                    ". The server sees no command and no credential."
                 ),
                 relay_url = relay_url
             ),
@@ -2259,7 +2259,7 @@ impl OwnerRequest {
                 this_device: true,
                 ..
             } => format!(
-                concat!("Forget this ", crate::computer!(), " (\u{201c}{}\u{201d}, key {}) in your Apassy Connect account? It leaves every vault copy at Connect, signs out, and its Connect key is deleted. Your vaults stay on this ", crate::computer!(), "."),
+                concat!("Remove this ", crate::computer!(), " (\u{201c}{}\u{201d}, key {}) from your Apassy Connect account? It leaves every vault copy there, signs out, and its key is deleted. Your vaults stay on this ", crate::computer!(), "."),
                 page_text(device_name),
                 page_text(fingerprint).replace(' ', "\u{a0}")
             ),
@@ -2268,7 +2268,7 @@ impl OwnerRequest {
                 fingerprint,
                 ..
             } => format!(
-                "Revoke \u{201c}{}\u{201d} (key {})? It leaves your Apassy Connect account and every vault copy at Connect, and signs out at once. Its key fingerprint is shown in Settings › Connect on that device.",
+                "Remove \u{201c}{}\u{201d} (key {}) from your Apassy Connect account? It leaves every vault copy there, and signs out at once. Each device shows its key in Settings › Devices.",
                 page_text(device_name),
                 page_text(fingerprint).replace(' ', "\u{a0}")
             ),
@@ -2545,14 +2545,14 @@ impl OwnerRequest {
                     "Change your Apassy Connect plan to {quantity} people or seats? Stripe charges the difference."
                 ),
             },
-            Self::SetTailnetRoute { on: true } => concat!("Make this ", crate::computer!(), " reachable on your tailnet. Your iPhone and ", crate::computers!(), " then reach it directly over Tailscale. Only devices on your tailnet can connect, and each signs in with its own key.").to_owned(),
-            Self::SetTailnetRoute { on: false } => concat!("Stop the tailnet route of this ", crate::computer!(), ". Approvals then go through Apassy relay.").to_owned(),
+            Self::SetTailnetRoute { on: true } => concat!("Turn on the direct connection (Tailscale) of this ", crate::computer!(), ". Your iPhone and ", crate::computers!(), " then reach it directly over Tailscale. Only devices on your tailnet can connect, and each signs in with its own key.").to_owned(),
+            Self::SetTailnetRoute { on: false } => concat!("Turn off the direct connection (Tailscale) of this ", crate::computer!(), ".").to_owned(),
             Self::RevokeNodeDevice(request) if request.linux_vault.is_some() => format!(
-                concat!("Revoke \"{}\". This ", crate::computer!(), " stops syncing through it. Its copy stays there."),
+                concat!("Remove \"{}\". This ", crate::computer!(), " stops syncing through it. Its copy stays there."),
                 page_text(&request.device_name)
             ),
             Self::RevokeNodeDevice(request) => format!(
-                "Revoke \"{}\". It can no longer see or answer questions. To use it again, pair it again.",
+                "Remove \"{}\". It can no longer see or answer requests. To use it again, add it again.",
                 page_text(&request.device_name)
             ),
             Self::AllowConnect {

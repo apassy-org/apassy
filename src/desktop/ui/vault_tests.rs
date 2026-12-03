@@ -250,14 +250,14 @@ fn settings_show_the_groups_of_the_selected_section_only() {
         (
             SettingsSection::Devices,
             &[
-                concat!("This ", crate::computer!()),
-                "Reachable on Your Tailnet",
-                concat!("Add an iPhone or a ", crate::computer!(), "…"),
+                concat!("This ", crate::computer_cap!()),
+                "Add a Device…",
+                "How devices connect",
             ][..],
             &[
                 "Back up now…",
                 "Change passphrase…",
-                concat!("Other ", crate::computers!()),
+                "Reachable on Your Tailnet",
                 "Pair an iPhone",
             ][..],
         ),

@@ -1,19 +1,19 @@
 //! Headless tests of Settings as a view of the window (ADR 0026 §3): the gear and ⌘,
 //! open it, the list column names each section, a click selects one, a sidebar click
 //! leaves; each section shows its groups at a tall and at the minimum window size;
-//! Devices (plan S2–S3, unit N7): each frame of its mockup, the device list with Revoke…
-//! and its owner check, and the route switch behind the owner check; and a sheet of
-//! Settings over the window. Synthetic values only; the relay is the in-process fake
+//! Devices (DESK-18 of the UI review of 0.5.21): the one list with Remove Device… and its
+//! owner check, the guide of "Add a Device…" and its route, "How devices connect" with
+//! the direct connection behind the owner check; and a sheet of Settings over the window. Synthetic values only; the relay is the in-process fake
 //! relay on 127.0.0.1.
 
 use eframe::egui::{self, Event, Key, Modifiers, Pos2, RawInput, Rect, Vec2};
 use tempfile::TempDir;
 
 use super::super::devices::{
-    self, ADD_DEVICE, Address, DeviceEntry, DevicesSheet, DevicesView, Kind, NodeProblem,
-    NodeState, ONLY_THIS_MAC, OtherMacsRow, Questions, ROUTE_LOCKED, ROUTE_OFF, ROUTE_SWITCH,
-    RelayView, Route, Target, WIFI_GROUP, WIFI_LISTEN, WIFI_NOTICE_TITLE, WifiDevice, WifiEnd,
-    WifiView,
+    self, ADD_DEVICE, ADVANCED, AccountDevice, AddKind, Address, DeviceEntry, DevicesSheet,
+    DevicesView, GuideStep, Kind, NodeProblem, NodeState, OwnServerView, Questions, REMOVE_DEVICE,
+    RequestsView, Route, THIS_DEVICE, Target, WIFI_GROUP, WIFI_LISTEN, WIFI_NOTICE_TITLE,
+    WifiDevice, WifiEnd, WifiView,
 };
 use super::super::owner_tests::{PASS, WRONG, unlocked_app_with_item};
 use super::super::settings_view::SettingsSection;
@@ -179,20 +179,14 @@ fn cases() -> [(
         ),
         (
             SettingsSection::Devices,
-            &[
-                concat!("This ", crate::computer!()),
-                ROUTE_SWITCH,
-                "Notifications",
-                ADD_DEVICE,
-                ONLY_THIS_MAC,
-            ],
+            &[ADD_DEVICE, THIS_DEVICE, "Notifications", ADVANCED],
             &[
                 "Back up now…",
                 "Pair an iPhone",
                 "Allow the iPhone app on this network",
                 WIFI_GROUP,
-                concat!("Other ", crate::computers!()),
-                "Questions reach every device.",
+                "Tailscale is not",
+                "Apassy relay",
                 "Get approvals on your iPhone",
                 "None paired",
             ],
@@ -423,9 +417,8 @@ fn joined(texts: &[(String, Rect)]) -> String {
         .join("\n")
 }
 
-/// Tue 3 Nov 2026, 14:20 UTC, as the mockup.
+/// Tue 3 Nov 2026, 14:20 UTC.
 const NOW: u64 = 1_793_715_600;
-const MOVE: &str = devices::MOVE_APPROVALS;
 
 fn entry(
     name: &str,
@@ -435,28 +428,21 @@ fn entry(
     ago: u64,
     target: Target,
 ) -> DeviceEntry {
-    DeviceEntry {
-        name: name.to_owned(),
-        kind,
-        roles: vec![role.to_owned()],
-        route,
-        last_contact: Some(NOW - ago),
-        target,
-        failed: false,
-    }
+    let mut entry = DeviceEntry::new(name, kind, route, target);
+    entry.roles = vec![role.to_owned()];
+    entry.last_contact = Some(NOW - ago);
+    entry
 }
 
-/// The view of frame 1 of the mockup: the route on, every kind of device, Wi-Fi Pairing.
+/// Every kind of device and route: this Mac, an iPhone and its watch over the direct
+/// connection, a Mac of the Apassy Connect account, a Mac and a Linux node on the owner's
+/// own server, the direct connection on, and Wi-Fi pairing. "How devices connect" is
+/// closed.
 fn frame_one() -> DevicesView {
     let node = |id| Target::Node {
         team_id: "t_node".to_owned(),
         id,
         uuid: None,
-    };
-    let hosted = |uuid: &str| Target::Hosted {
-        team_id: "t_sync".to_owned(),
-        id: None,
-        uuid: uuid.to_owned(),
     };
     DevicesView {
         node: NodeState::On {
@@ -469,6 +455,7 @@ fn frame_one() -> DevicesView {
         },
         problem: None,
         locked: false,
+        direct_on: true,
         can_move: false,
         can_move_connect: false,
         connect_pending: false,
@@ -485,7 +472,7 @@ fn frame_one() -> DevicesView {
                 "Rafal's iPhone",
                 Kind::Iphone,
                 "Approves runs",
-                Some(Route::Mac),
+                Some(Route::Direct),
                 10,
                 node(2),
             ),
@@ -493,37 +480,42 @@ fn frame_one() -> DevicesView {
                 "Rafal's Apple Watch",
                 Kind::Watch,
                 "Sees requests",
-                Some(Route::Mac),
+                Some(Route::Direct),
                 240,
                 node(3),
             ),
             entry(
                 "MacBook Pro",
                 Kind::Mac,
-                "Syncs Personal",
-                Some(Route::Relay),
+                "Added 22 Sep 2026",
+                Some(Route::Connect),
                 120,
-                hosted("mbp"),
+                Target::Account(AccountDevice {
+                    id: "dev_macbook".to_owned(),
+                }),
             ),
             entry(
                 "Mac mini (studio)",
                 Kind::Mac,
                 "Syncs Personal",
-                Some(Route::Relay),
+                Some(Route::OwnServer),
                 3_600,
-                hosted("studio"),
+                Target::Hosted {
+                    team_id: "t_sync".to_owned(),
+                    id: None,
+                    uuid: "studio".to_owned(),
+                },
             ),
             entry(
                 "build-box",
                 Kind::LinuxNode,
                 "Syncs Acme team",
-                Some(Route::Tailnet),
+                Some(Route::OwnServer),
                 300,
                 Target::Linux {
                     vault: "acme".to_owned(),
                     team_id: "t_acme".to_owned(),
                     device_id: 7,
-                    origin: "https://100.88.4.20:8444".to_owned(),
                 },
             ),
         ],
@@ -541,81 +533,110 @@ fn frame_one() -> DevicesView {
             }],
             end: WifiEnd::TwoVersions,
         }),
-        relay: None,
-        old_relay_entry: false,
+        requests: Some(RequestsView {
+            questions: Questions::On,
+            feed_shown: true,
+        }),
+        own_server: Some(OwnServerView {
+            host: None,
+            can_set_up: false,
+        }),
+        legacy: None,
+        old_server_entry: false,
+        advanced: false,
         now: NOW,
     }
 }
 
-/// Frame 1 of the mockup: the texts of the node group, the device list with its route
-/// words, last contacts, and buttons, the one add button, and the Wi-Fi group in its
-/// notice state with no "Pair an iPhone".
+/// `view` with "How devices connect" open.
+fn opened(view: DevicesView) -> DevicesView {
+    DevicesView {
+        advanced: true,
+        ..view
+    }
+}
+
+/// The pane: one list with one plain line of how each device connects, its last contact,
+/// "Remove Device…" on each row but this Mac's, one "Add a Device…", and "How devices
+/// connect" closed: no address, no safety words, no Tailscale, no Wi-Fi group, and no
+/// word of a relay.
 #[test]
-fn devices_frame_one_draws_the_mockup() {
+fn devices_pane_draws_one_list_and_one_button() {
     let view = frame_one();
-    assert_eq!(view.status_line(), "Tailnet on · 6 devices");
-    let text = view_texts(&view);
+    assert_eq!(view.status_line(), "6 devices");
+    let rects = view_rects(&view);
+    let text = joined(&rects);
     for expected in [
-        concat!("This ", crate::computer!()),
-        ROUTE_SWITCH,
-        "Address",
-        "100.101.7.12:8444",
-        "Copy",
-        "Node Words",
-        "harbor lemon quartz otter cedar mango",
-        "Notifications",
-        "Devices",
+        THIS_DEVICE,
         "Mac mini (office)",
-        concat!("via your ", crate::computer!()),
-        "via Apassy relay",
-        "Tailnet",
+        "Rafal's iPhone",
+        "Rafal's Apple Watch",
+        "MacBook Pro",
+        "Mac mini (studio)",
+        "build-box",
+        devices::DIRECT,
+        "Connected through Apassy Connect",
+        devices::OWN_SERVER,
         "Now",
         "4 min ago",
         "2 min ago",
         "1 h ago",
         "5 min ago",
-        "Revoke…",
-        "Details…",
+        REMOVE_DEVICE,
         ADD_DEVICE,
-        WIFI_GROUP,
-        "Wi-Fi pairing ends in two versions.",
-        WIFI_LISTEN,
-        "3 h ago",
-        "Remove…",
-        "Reset Pairing…",
+        "Notifications",
+        ADVANCED,
     ] {
-        assert!(text.contains(expected), "frame 1 shows {expected}: {text}");
+        assert!(text.contains(expected), "the pane shows {expected}: {text}");
     }
-    // One line for each device: the kind and the roles, and the day of a Wi-Fi pairing,
-    // are hover texts; the Port has its place in the Address.
+    assert_eq!(text.matches(REMOVE_DEVICE).count(), 5, "{text}");
+    assert_eq!(text.matches(ADD_DEVICE).count(), 1, "{text}");
     for gone in [
-        "Pair an iPhone",
-        "Pair…",
-        "Allow the iPhone app on this network",
-        MOVE,
-        ONLY_THIS_MAC,
-        "Get approvals on your iPhone",
-        "Port",
+        "Address",
+        "100.101.7.12",
+        devices::SAFETY_WORDS,
+        "harbor lemon",
+        WIFI_GROUP,
+        "Tailscale is not",
+        "relay",
+        "Revoke",
+        "Forget",
+        "Details…",
+        "Node Words",
+        "tailnet",
+        "via ",
+        devices::REQUESTS,
+        devices::SHOW_AGENTS,
         "iPhone · Approves runs",
-        "Linux node · Syncs Acme team",
-        "Paired 12 Sep",
+        "Wi-Fi pairing ends",
     ] {
-        assert!(!text.contains(gone), "frame 1 has no {gone}: {text}");
+        assert!(!text.contains(gone), "the pane has no {gone}: {text}");
     }
-    // This Mac has no button; four node and relay devices have Revoke…, the Linux node
-    // has Details….
-    assert_eq!(text.matches("Revoke…").count(), 4, "{text}");
-    assert_eq!(text.matches("Details…").count(), 1, "{text}");
+    // The watch sits under its iPhone, indented.
+    let phone = rect_of(&rects, "Rafal's iPhone");
+    let watch = rect_of(&rects, "Rafal's Apple Watch");
+    assert!(watch.top() > phone.bottom(), "{watch:?} {phone:?}");
+    assert!(watch.left() > phone.left() + 10.0, "{watch:?} {phone:?}");
+    // Every line of a row is one line under its name.
+    let line = rect_of(&rects, "Connected through Apassy Connect");
+    let name = rect_of(&rects, "MacBook Pro");
+    assert!(line.top() >= name.bottom() - 1.0, "{line:?} {name:?}");
+    assert!((line.left() - name.left()).abs() < 1.0, "{line:?} {name:?}");
 }
 
-/// Frame 3: the This Mac group in each state, one line and at most one button for each
-/// problem; frame 4: the move row; frame 6d; and frame 7: only this Mac.
+/// "How devices connect": the direct connection with its address and safety words, its
+/// problems only while the owner has it on, your own server, the approvals, and Wi-Fi
+/// pairing.
 #[test]
-fn devices_node_states_draw_the_mockup() {
+fn devices_advanced_holds_the_routes() {
     let with = |node: NodeState, problem: Option<NodeProblem>| DevicesView {
         node,
         problem,
-        ..frame_one()
+        ..opened(frame_one())
+    };
+    let off = |node: NodeState| DevicesView {
+        direct_on: false,
+        ..with(node, None)
     };
     let address = |ipv4: &str| Address {
         ipv4: ipv4.to_owned(),
@@ -626,44 +647,74 @@ fn devices_node_states_draw_the_mockup() {
     let only_this_mac = || frame_one().devices.into_iter().take(1).collect::<Vec<_>>();
     let cases: Vec<(&str, DevicesView, Vec<&str>, Vec<&str>)> = vec![
         (
-            "3a",
-            with(NodeState::Missing, None),
-            vec![ROUTE_OFF, "Tailscale is not installed.", "Get Tailscale…"],
-            vec!["Address", "Node Words"],
+            "on",
+            opened(frame_one()),
+            vec![
+                devices::DIRECT,
+                "Address",
+                "100.101.7.12:8444",
+                "Copy",
+                devices::SAFETY_WORDS,
+                "harbor lemon quartz otter cedar mango",
+                devices::APPROVALS,
+                devices::REQUESTS,
+                devices::SHOW_AGENTS,
+                WIFI_GROUP,
+                "Wi-Fi pairing ends in two versions.",
+                WIFI_LISTEN,
+                "3 h ago",
+                "Reset Pairing…",
+            ],
+            vec!["Port", "Paired 12 Sep", "Tailscale is not", "relay"],
         ),
         (
-            "3b",
+            "no Tailscale, on",
+            with(NodeState::Missing, None),
+            vec!["Tailscale is not installed.", "Get Tailscale…"],
+            vec!["Address", devices::SAFETY_WORDS],
+        ),
+        (
+            "no Tailscale, off",
+            off(NodeState::Missing),
+            vec![devices::DIRECT],
+            vec!["Tailscale is not", "Get Tailscale…", "Address"],
+        ),
+        (
+            "not connected, on",
             with(NodeState::NotConnected, None),
-            vec![ROUTE_OFF, "Tailscale is not connected.", "Check Again"],
+            vec!["Tailscale is not connected.", "Check Again"],
             vec!["Address", "Get Tailscale…"],
         ),
         (
-            "3c",
-            with(NodeState::Off, None),
-            vec![
-                ROUTE_OFF,
-                "Notifications",
-                concat!("via your ", crate::computer!()),
-            ],
-            vec!["Address", "Port", "Node Words"],
+            "not connected, off",
+            off(NodeState::NotConnected),
+            vec![devices::DIRECT],
+            vec!["Tailscale is not", "Check Again"],
         ),
         (
-            "3d",
+            "off",
+            off(NodeState::Off),
+            vec![devices::DIRECT, devices::REQUESTS],
+            vec!["Address", devices::SAFETY_WORDS, "Tailscale is"],
+        ),
+        (
+            "starting",
             with(NodeState::On { address: None }, None),
-            vec![ROUTE_SWITCH, "Address", "Starting…"],
-            vec!["Node Words", "Copy"],
+            vec!["Address", "Starting…"],
+            vec![devices::SAFETY_WORDS, "Copy"],
         ),
         (
-            "3f",
+            "locked",
             DevicesView {
                 locked: true,
+                direct_on: false,
                 ..with(NodeState::Locked, None)
             },
-            vec![ROUTE_LOCKED],
-            vec!["Node Words", "Copy", "Address"],
+            vec![devices::DIRECT_LOCKED],
+            vec![devices::SAFETY_WORDS, "Copy", "Address"],
         ),
         (
-            "3g",
+            "port taken",
             with(
                 NodeState::On { address: None },
                 Some(NodeProblem::PortTaken {
@@ -671,11 +722,11 @@ fn devices_node_states_draw_the_mockup() {
                     before_pairing: true,
                 }),
             ),
-            vec![ROUTE_SWITCH, "Another app uses port 8444.", "Use Port 8445"],
+            vec!["Another app uses port 8444.", "Use Port 8445"],
             vec!["Starting…", "Address"],
         ),
         (
-            "3g after the first pairing",
+            "port taken after the first device",
             with(
                 NodeState::On { address: None },
                 Some(NodeProblem::PortTaken {
@@ -687,7 +738,7 @@ fn devices_node_states_draw_the_mockup() {
             vec!["Use Port 8445"],
         ),
         (
-            "3h",
+            "address changed",
             with(
                 NodeState::On {
                     address: Some(address("100.77.20.5")),
@@ -696,82 +747,94 @@ fn devices_node_states_draw_the_mockup() {
             ),
             vec![
                 "100.77.20.5",
-                "The address changed. Paired devices must pair again.",
-                "Pair Again…",
+                "The address changed. Add your devices again.",
+                "Add Again…",
             ],
-            vec!["Node Words", "Port"],
+            vec![devices::SAFETY_WORDS, "Port"],
         ),
         (
-            "4",
-            DevicesView {
-                can_move: true,
-                ..frame_one()
-            },
-            vec!["Approvals go through Apassy relay", MOVE, ADD_DEVICE],
-            vec![],
-        ),
-        (
-            "6d",
+            "next version of Wi-Fi",
             DevicesView {
                 wifi: frame_one().wifi.map(|wifi| WifiView {
                     end: WifiEnd::NextVersion,
                     ..wifi
                 }),
-                ..frame_one()
+                ..opened(frame_one())
             },
             vec!["Wi-Fi pairing ends in the next version."],
             vec!["Wi-Fi pairing ends in two versions."],
         ),
         (
-            "7",
+            "first run",
             DevicesView {
                 devices: only_this_mac(),
                 wifi: None,
-                ..with(NodeState::Missing, None)
+                requests: Some(RequestsView {
+                    questions: Questions::NeedsTeam,
+                    feed_shown: true,
+                }),
+                own_server: Some(OwnServerView {
+                    host: None,
+                    can_set_up: true,
+                }),
+                ..off(NodeState::Missing)
             },
             vec![
-                "Tailscale is not installed.",
-                "Get Tailscale…",
                 "Mac mini (office)",
-                ONLY_THIS_MAC,
                 ADD_DEVICE,
+                devices::DIRECT,
+                devices::OWN_SERVER,
+                devices::USE_OWN_SERVER,
             ],
-            vec![WIFI_GROUP, "Revoke…", "Details…"],
+            vec![
+                WIFI_GROUP,
+                REMOVE_DEVICE,
+                "Tailscale is",
+                devices::APPROVALS,
+                devices::REQUESTS,
+            ],
+        ),
+        (
+            "a team on your own server",
+            DevicesView {
+                own_server: Some(OwnServerView {
+                    host: Some("relay.example.com".to_owned()),
+                    can_set_up: false,
+                }),
+                ..opened(frame_one())
+            },
+            vec![devices::OWN_SERVER, "relay.example.com"],
+            vec![devices::USE_OWN_SERVER],
         ),
     ];
-    for (frame, view, shown, hidden) in cases {
+    for (case, view, shown, hidden) in cases {
         let text = view_texts(&view);
         for expected in shown {
-            assert!(text.contains(expected), "{frame} shows {expected}: {text}");
+            assert!(text.contains(expected), "{case} shows {expected}: {text}");
         }
         for unexpected in hidden {
             assert!(
                 !text.contains(unexpected),
-                "{frame} hides {unexpected}: {text}"
+                "{case} hides {unexpected}: {text}"
             );
         }
     }
     let first_run = DevicesView {
         devices: only_this_mac(),
-        node: NodeState::Missing,
         ..frame_one()
     };
     assert_eq!(
         first_run.status_line(),
         concat!("This ", crate::computer!(), " only")
     );
-    let off = DevicesView {
-        node: NodeState::Off,
-        ..frame_one()
-    };
-    assert_eq!(off.status_line(), "6 devices");
 }
 
-/// The last contact reads "Now" under a minute, then "4 min ago", "3 h ago",
-/// "Yesterday", "12 Sep"; a device row says `<Kind> · <Role>[ · <Role>]`; the host of an
-/// origin is its address.
+/// The words of the pane and of the guide follow the glossary of the UI review: Apassy
+/// Connect with both words, "your own server", "direct connection (Tailscale)", "safety
+/// words", "Remove Device"; no relay, no host name, no Revoke or Forget; one short line
+/// per step. The last contact reads "Now", "4 min ago", "3 h ago", "Yesterday", "12 Sep".
 #[test]
-fn devices_words_follow_the_mockup() {
+fn devices_words_follow_the_glossary() {
     use devices::{day_month, last_contact, origin_host};
     assert_eq!(last_contact(NOW - 59, NOW), "Now");
     assert_eq!(last_contact(NOW - 240, NOW), "4 min ago");
@@ -786,7 +849,7 @@ fn devices_words_follow_the_mockup() {
         "MacBook Pro",
         Kind::Mac,
         "Syncs Personal",
-        Some(Route::Relay),
+        Some(Route::OwnServer),
         0,
         Target::ThisMac,
     );
@@ -799,27 +862,162 @@ fn devices_words_follow_the_mockup() {
         )
     );
     assert_eq!(device.button(), None);
+    let mut other = DeviceEntry::new(
+        "MacBook Pro",
+        Kind::Mac,
+        Some(Route::Connect),
+        Target::Account(AccountDevice {
+            id: "dev".to_owned(),
+        }),
+    );
+    assert_eq!(other.button(), Some(REMOVE_DEVICE));
+    other.failed = true;
+    assert_eq!(other.button(), Some("Try Again"));
+    other.failed = false;
+    other.unverified = true;
+    assert_eq!(other.button(), None, "nothing to remove before it verifies");
+    assert_eq!(other.line().map(|(line, _)| line), Some("Not verified"));
     assert_eq!(origin_host("https://100.101.7.12:8444"), "100.101.7.12");
     assert_eq!(
         origin_host("https://build-box.tail0.ts.net"),
         "build-box.tail0.ts.net"
     );
     assert_eq!(
-        [Route::Mac, Route::Relay, Route::Tailnet, Route::Wifi].map(Route::words),
         [
-            concat!("via your ", crate::computer!()),
-            "via Apassy relay",
-            "Tailnet",
-            "Wi-Fi"
+            Route::Direct,
+            Route::Connect,
+            Route::Hosted,
+            Route::OwnServer
+        ]
+        .map(Route::line),
+        [
+            "Direct connection (Tailscale)",
+            "Connected through Apassy Connect",
+            "Needs Apassy Connect",
+            "Your own server",
         ]
     );
+    let legacy = [
+        devices::legacy_line(None, "0.5.20"),
+        devices::legacy_line(Some(devices::Ended::Free), "0.5.20"),
+        devices::legacy_line(Some(devices::Ended::Retired), "0.5.20"),
+    ];
+    assert_eq!(legacy[0], "Free approvals ended with Apassy 0.5.20.");
+    let mut texts: Vec<String> = [
+        ADD_DEVICE,
+        REMOVE_DEVICE,
+        THIS_DEVICE,
+        ADVANCED,
+        devices::DIRECT,
+        devices::DIRECT_LOCKED,
+        devices::SAFETY_WORDS,
+        devices::OWN_SERVER,
+        devices::USE_OWN_SERVER,
+        devices::USE_OWN_SERVER_SPOKEN,
+        devices::APPROVALS,
+        devices::MOVE_ROW,
+        devices::MOVE_HERE,
+        devices::MOVE_TO_CONNECT,
+        devices::MOVE_TO_CONNECT_SPOKEN,
+        devices::CONNECT_PENDING,
+        devices::CONNECT_PENDING_NOTE,
+        devices::OLD_SERVER_ENTRY,
+        devices::REQUESTS,
+        devices::REQUESTS_OFF,
+        devices::REQUESTS_JOIN,
+        devices::REQUESTS_REMOVED,
+        devices::REQUESTS_REMOVED_SYNC,
+        devices::REQUESTS_REMOVED_SYNC_FIX,
+        devices::REQUESTS_LOCKED,
+        devices::REQUESTS_ENDED,
+        devices::SHOW_AGENTS,
+        devices::SHOW_AGENTS_NOTE,
+        devices::ADD_TITLE,
+        devices::CHOOSE_LEAD,
+        devices::SCAN_TITLE,
+        devices::SCAN_IPHONE,
+        devices::SCAN_WATCH,
+        devices::PASTE_TITLE,
+        devices::PASTE_TEAM,
+        devices::PASTE_ACCOUNT,
+        devices::EXPIRES_IN,
+        devices::CODE_EXPIRED,
+        devices::NEW_CODE,
+        devices::WORDS_LEAD,
+        devices::WATCH_LINE,
+        devices::DIRECT_NOTE,
+        devices::KEEP_VAULT,
+        devices::TURN_ON_SYNC,
+        devices::CONNECTING,
+        devices::CONNECT_FAILED,
+        devices::SETUP_TITLE,
+        devices::SETUP_LEAD,
+        devices::SET_UP_CONNECT,
+        devices::MOVE_TITLE,
+        devices::MOVE_LEAD,
+        devices::MOVE_STEP_TEAM,
+        devices::MOVE_STEP_WORDS,
+        devices::MOVE_STEP_REMOVE,
+        devices::MOVED_TITLE,
+        devices::MOVED_LEAD,
+        devices::MOVED_REMOVED,
+        devices::OLD_ENTRY_TITLE,
+        devices::OLD_ENTRY_LEAD,
+        devices::OLD_ENTRY_NOTE,
+        devices::FINISHING,
+    ]
+    .iter()
+    .map(|text| (*text).to_owned())
+    .collect();
+    texts.extend(devices::WORDS_HELP.iter().map(|line| (*line).to_owned()));
+    texts.extend(legacy);
+    for route in [
+        Route::Direct,
+        Route::Connect,
+        Route::Hosted,
+        Route::OwnServer,
+    ] {
+        texts.push(route.line().to_owned());
+    }
+    for text in &texts {
+        let lower = text.to_lowercase();
+        for banned in [
+            "relay",
+            "apassy-relay",
+            "wyderka",
+            "revoke",
+            "forget",
+            "node words",
+            "tailnet",
+            "pair again",
+        ] {
+            assert!(!lower.contains(banned), "{banned} in {text}");
+        }
+        // "Connect" names the paid service with both words ("Connected" and "Connecting"
+        // are other words; "Settings › Connect" names the section).
+        for (at, _) in text.match_indices("Connect") {
+            let other_word = text[at + "Connect".len()..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphabetic);
+            assert!(
+                other_word || text[..at].ends_with("Apassy ") || text[..at].ends_with("› "),
+                "Connect alone in {text}"
+            );
+        }
+        // One short line, no paragraph: 16 words at most.
+        let words = text
+            .split_whitespace()
+            .filter(|word| word.chars().any(char::is_alphanumeric))
+            .count();
+        assert!(words <= 16, "{words} words: {text}");
+    }
 }
 
-/// The sheets of frame 5 and frame 6: Revoke of an iPhone with its watch and of another
-/// Mac, Details… of a Linux node, and the once-only Wi-Fi notice with and without the
-/// route.
+/// The removal sheet of every route ("Remove <Device>?", one line, the watches of an
+/// iPhone, "Remove Device"), and the once-only Wi-Fi notice.
 #[test]
-fn devices_sheets_draw_the_mockup() {
+fn devices_removal_and_notice_sheets() {
     let sheet_texts = |sheet: DevicesSheet| {
         let ctx = egui::Context::default();
         let mut texts = Vec::new();
@@ -829,19 +1027,19 @@ fn devices_sheets_draw_the_mockup() {
                 ..Default::default()
             };
             let output = ctx.run_ui(input, |ui| match &sheet {
-                DevicesSheet::Revoke {
+                DevicesSheet::Remove {
                     device,
                     vault,
                     watches,
                 } => {
                     let mut watches = watches.clone();
-                    devices::revoke_sheet(ui.ctx(), device, vault.as_deref(), &mut watches);
-                }
-                DevicesSheet::Linux { device, vault } => {
-                    devices::linux_sheet(ui.ctx(), device, vault, "https://100.88.4.20:8444");
+                    devices::removal_sheet(ui.ctx(), device, vault.as_deref(), &mut watches);
                 }
                 DevicesSheet::WifiNotice { tailnet } => {
                     devices::wifi_notice(ui.ctx(), *tailnet);
+                }
+                DevicesSheet::Guide(step) => {
+                    devices::guide_sheet(ui.ctx(), *step);
                 }
             });
             texts.clear();
@@ -853,73 +1051,56 @@ fn devices_sheets_draw_the_mockup() {
         joined(&texts)
     };
     let view = frame_one();
-    let text = sheet_texts(DevicesSheet::Revoke {
+    let remove = |index: usize, vault: Option<&str>| DevicesSheet::Remove {
+        device: view.devices[index].clone(),
+        vault: vault.map(str::to_owned),
+        watches: Vec::new(),
+    };
+    let text = sheet_texts(DevicesSheet::Remove {
         device: view.devices[1].clone(),
         vault: None,
         watches: vec![devices::WatchChoice {
             index: 2,
             name: "Rafal's Apple Watch".to_owned(),
-            revoke: true,
+            remove: true,
         }],
     });
     for expected in [
-        "Revoke Rafal's iPhone?",
-        "It can no longer see or answer questions.",
-        "To use it again, pair it again.",
-        "Also revoke Rafal's Apple Watch",
+        "Remove Rafal's iPhone?",
+        "It can no longer see or answer requests.",
+        "Also remove Rafal's Apple Watch",
         "Cancel",
-        "Revoke",
+        "Remove Device",
     ] {
-        assert!(text.contains(expected), "5a shows {expected}: {text}");
+        assert!(text.contains(expected), "an iPhone: {expected}: {text}");
     }
-    let text = sheet_texts(DevicesSheet::Revoke {
-        device: view.devices[3].clone(),
-        vault: Some("Personal".to_owned()),
-        watches: Vec::new(),
-    });
-    for expected in [
-        "Revoke MacBook Pro?",
-        "It stops syncing Personal and seeing approvals.",
-        concat!(
-            "Its copy of the vault stays on that ",
-            crate::computer!(),
-            "."
+    for (sheet, expected) in [
+        (
+            remove(4, Some("Personal")),
+            "It stops syncing Personal and seeing requests.",
+        ),
+        (remove(3, None), "It leaves your Apassy Connect account."),
+        (
+            remove(5, Some("Acme team")),
+            concat!(
+                "This ",
+                crate::computer!(),
+                " stops syncing Acme team through it."
+            ),
         ),
     ] {
-        assert!(text.contains(expected), "5b shows {expected}: {text}");
-    }
-    assert!(!text.contains("Also revoke"), "{text}");
-    let text = sheet_texts(DevicesSheet::Linux {
-        device: view.devices[5].clone(),
-        vault: "Acme team".to_owned(),
-    });
-    for expected in [
-        "build-box",
-        "Linux node",
-        "Tailnet",
-        "100.88.4.20",
-        "Revoke…",
-        "Done",
-    ] {
-        assert!(text.contains(expected), "Details… shows {expected}: {text}");
+        let text = sheet_texts(sheet);
+        assert!(text.contains(expected), "{expected}: {text}");
+        assert!(text.contains("Remove Device"), "{text}");
+        assert!(!text.contains("Also remove"), "{text}");
+        assert!(!text.contains("Revoke"), "{text}");
     }
     for (tailnet, way) in [
         (
             true,
-            concat!(
-                "The iPhone app now reaches this ",
-                crate::computer!(),
-                " through your tailnet."
-            ),
+            "Your iPhone can use the direct connection (Tailscale) instead.",
         ),
-        (
-            false,
-            concat!(
-                "The iPhone app now reaches this ",
-                crate::computer!(),
-                " through Apassy relay."
-            ),
-        ),
+        (false, "Add your iPhone again with Add a Device…."),
     ] {
         let text = sheet_texts(DevicesSheet::WifiNotice { tailnet });
         for expected in [
@@ -929,212 +1110,297 @@ fn devices_sheets_draw_the_mockup() {
             "OK",
             "Open Devices",
         ] {
-            assert!(text.contains(expected), "6a/6b shows {expected}: {text}");
+            assert!(
+                text.contains(expected),
+                "the notice shows {expected}: {text}"
+            );
         }
+        assert!(!text.contains("relay"), "{text}");
+    }
+    // The steps of the guide that the pane draws itself.
+    let text = sheet_texts(DevicesSheet::Guide(GuideStep::Choose));
+    for expected in [
+        "Step 1 of 3",
+        devices::ADD_TITLE,
+        devices::CHOOSE_LEAD,
+        "iPhone",
+        "Apple Watch",
+        crate::computer_cap!(),
+        "Cancel",
+    ] {
+        assert!(text.contains(expected), "step 1: {expected}: {text}");
+    }
+    let text = sheet_texts(DevicesSheet::Guide(GuideStep::Setup));
+    for expected in [
+        devices::SETUP_TITLE,
+        devices::SETUP_LEAD,
+        devices::SET_UP_CONNECT,
+        "Cancel",
+    ] {
+        assert!(text.contains(expected), "no route: {expected}: {text}");
+    }
+    let text = sheet_texts(DevicesSheet::Guide(GuideStep::Starting {
+        kind: AddKind::Iphone,
+        failed: false,
+    }));
+    assert!(text.contains(devices::CONNECTING), "{text}");
+    assert!(!text.contains("Try Again"), "{text}");
+    let text = sheet_texts(DevicesSheet::Guide(GuideStep::Starting {
+        kind: AddKind::Iphone,
+        failed: true,
+    }));
+    for expected in [devices::CONNECT_FAILED, "Try Again", "Cancel"] {
+        assert!(text.contains(expected), "{expected}: {text}");
     }
 }
 
-/// The Relay group restores what the old Relay and Other Macs groups did, in the layout
-/// of the mockup: "Send Questions Through the Relay" in each state of the vault, "Show
-/// Agents on My Other Devices" only while it is on, the other Macs of a synced vault with
-/// Devices… and Add a Mac…, and the end of the free approvals (ADR 0037 D14). Frame 1 of
-/// the mockup itself has no Relay group. Frame 4d after "Later" keeps its row.
+/// "How devices connect" › Approvals: "Send Requests to My Devices" in each state of the
+/// vault (none while the vault has no team), "Show Agents on My Other Devices" only while
+/// it is on, the moves, a move that waits for Apassy Connect, an old entry, and the old
+/// hosted team's one line with one action: above the list while it blocks every way to
+/// add a device, in Approvals otherwise.
 #[test]
-fn devices_relay_group_restores_the_relay_and_the_other_macs() {
+fn devices_approvals_hold_requests_moves_and_the_old_team() {
     use devices::{
-        ADD_MAC, OLD_RELAY_ENTRY, OTHER_MACS, OTHER_MACS_DEVICES, RELAY_GROUP, RELAY_QUESTIONS,
-        RELAY_QUESTIONS_REMOVED_SYNC_FIX, SHOW_AGENTS, SHOW_AGENTS_NOTE,
+        APPROVALS, CONNECT_PENDING, CONNECT_PENDING_NOTE, CONNECT_UNDO, Legacy, MOVE_HERE,
+        MOVE_ROW, MOVE_TO_CONNECT, OLD_SERVER_ENTRY, REQUESTS, REQUESTS_REMOVED_SYNC_FIX,
+        SHOW_AGENTS, SHOW_AGENTS_NOTE, legacy_line,
     };
-    let frame = view_texts(&frame_one());
-    for gone in [
-        RELAY_GROUP,
-        RELAY_QUESTIONS,
-        SHOW_AGENTS,
-        OTHER_MACS,
-        OLD_RELAY_ENTRY,
-    ] {
-        assert!(!frame.contains(gone), "frame 1 has no {gone}: {frame}");
-    }
-    let with = |questions: Questions, other_macs: Option<OtherMacsRow>, free: bool| DevicesView {
-        relay: Some(RelayView {
+    let with = |questions: Questions| DevicesView {
+        requests: Some(RequestsView {
             questions,
             feed_shown: true,
-            other_macs,
-            free_end: free.then(|| "0.5.20".to_owned()),
-            ended: None,
-            can_move: false,
-            can_move_connect: false,
         }),
-        ..frame_one()
+        ..opened(frame_one())
     };
     for questions in [
         Questions::On,
         Questions::CanTurnOn,
-        Questions::NeedsTeam,
         Questions::JoinTeam,
         Questions::Removed,
         Questions::RemovedSync,
         Questions::Locked,
+        Questions::Ended,
     ] {
-        let text = view_texts(&with(questions, None, false));
-        let (subline, _) = questions.subline();
-        for expected in [RELAY_GROUP, RELAY_QUESTIONS] {
+        let text = view_texts(&with(questions));
+        for expected in [APPROVALS, REQUESTS] {
             assert!(text.contains(expected), "{questions:?}: {expected}: {text}");
         }
-        // A switch that is on says nothing more; its words are the first line of ⓘ.
+        let (subline, _) = questions.subline();
         assert_eq!(
-            text.contains(subline),
-            questions != Questions::On,
-            "{questions:?}: {subline}: {text}"
+            subline.is_none(),
+            questions == Questions::On,
+            "{questions:?}"
         );
+        if let Some(subline) = subline {
+            assert!(text.contains(subline), "{questions:?}: {subline}: {text}");
+        }
         assert_eq!(
             text.contains(SHOW_AGENTS),
             questions == Questions::On,
-            "the feed switch only while the questions are on: {questions:?}: {text}"
+            "the feed switch only while the requests are on: {questions:?}: {text}"
         );
         assert!(!text.contains(SHOW_AGENTS_NOTE), "{text}");
         assert_eq!(
-            text.contains(RELAY_QUESTIONS_REMOVED_SYNC_FIX),
+            text.contains(REQUESTS_REMOVED_SYNC_FIX),
             questions == Questions::RemovedSync,
             "{text}"
         );
-        assert!(!text.contains(OTHER_MACS), "{text}");
-        // One add button and one blue button, as before.
         assert_eq!(text.matches(ADD_DEVICE).count(), 1, "{text}");
     }
-    // FLOW-05: no line promises that the hosted relay needs no account.
-    assert!(!devices::RELAY_QUESTIONS_NEW_TEAM.contains("account"));
-    for words in ["End-to-end encrypted.", "Off.", "on any network."] {
-        assert!(
-            [
-                devices::RELAY_QUESTIONS_ON,
-                devices::RELAY_QUESTIONS_OFF,
-                devices::RELAY_QUESTIONS_NEW_TEAM,
-            ]
-            .iter()
-            .any(|line| line.contains(words))
-        );
-    }
-    // Each line of the group has 12 words or fewer.
-    for line in [
-        devices::RELAY_QUESTIONS_ON,
-        devices::RELAY_QUESTIONS_OFF,
-        devices::RELAY_QUESTIONS_NEW_TEAM,
-        devices::RELAY_QUESTIONS_JOIN,
-        devices::RELAY_QUESTIONS_REMOVED,
-        devices::RELAY_QUESTIONS_REMOVED_SYNC,
-        RELAY_QUESTIONS_REMOVED_SYNC_FIX,
-        devices::RELAY_QUESTIONS_LOCKED,
-        SHOW_AGENTS_NOTE,
-    ] {
-        assert!(line.split_whitespace().count() <= 12, "{line}");
-    }
-
-    // The other Macs of a vault that syncs through the relay, and the D14 notice.
-    let text = view_texts(&with(
-        Questions::On,
-        Some(OtherMacsRow {
-            relay: true,
-            removed: false,
-        }),
-        true,
-    ));
-    for expected in [
-        OTHER_MACS,
-        OTHER_MACS_DEVICES,
-        ADD_MAC,
-        devices::free_end_line("0.5.20").as_str(),
-    ] {
-        assert!(text.contains(expected), "{expected}: {text}");
-    }
-    // A folder sync has no row here: Vault › Sync names the folder.
-    let text = view_texts(&with(
-        Questions::CanTurnOn,
-        Some(OtherMacsRow {
-            relay: false,
-            removed: false,
-        }),
-        false,
-    ));
-    assert!(!text.contains(OTHER_MACS), "{text}");
-    assert!(!text.contains(ADD_MAC), "{text}");
-    // A Mac that the relay removed: the row says so, without buttons.
-    let text = view_texts(&with(
-        Questions::CanTurnOn,
-        Some(OtherMacsRow {
-            relay: false,
-            removed: true,
-        }),
-        false,
-    ));
-    assert!(text.contains(OTHER_MACS), "{text}");
-    assert!(text.contains(devices::OTHER_MACS_REMOVED), "{text}");
-    assert!(!text.contains(ADD_MAC), "{text}");
-    assert!(!text.contains("Free approvals"), "{text}");
-
-    // Frame 4d after "Later": the row in the This Mac group.
-    let text = view_texts(&DevicesView {
-        old_relay_entry: true,
-        ..frame_one()
-    });
-    assert!(text.contains(OLD_RELAY_ENTRY), "{text}");
-}
-
-/// A route that is off says "Approvals go through Apassy relay." only while the
-/// questions of the vault go through it (or the vault is locked); otherwise they stay on
-/// this Mac. The own row of the list carries the title-case badge "This Mac", and the
-/// move button reads "Move to This Mac…" in title case.
-#[test]
-fn devices_route_off_line_follows_the_questions() {
-    let with = |questions: Option<Questions>| DevicesView {
-        node: NodeState::Off,
-        relay: questions.map(|questions| RelayView {
-            questions,
-            feed_shown: true,
-            other_macs: None,
-            free_end: None,
-            ended: None,
-            can_move: false,
-            can_move_connect: false,
-        }),
-        ..frame_one()
-    };
-    for (questions, line) in [
-        (None, ROUTE_OFF),
-        (Some(Questions::On), ROUTE_OFF),
-        (Some(Questions::Locked), ROUTE_OFF),
-        (Some(Questions::NeedsTeam), devices::ROUTE_OFF_HERE),
-        (Some(Questions::CanTurnOn), devices::ROUTE_OFF_HERE),
-        (Some(Questions::JoinTeam), devices::ROUTE_OFF_HERE),
-        (Some(Questions::Removed), devices::ROUTE_OFF_HERE),
-        (Some(Questions::RemovedSync), devices::ROUTE_OFF_HERE),
-        (Some(Questions::Ended), devices::ROUTE_OFF_HERE),
-    ] {
-        let text = view_texts(&with(questions));
-        assert!(text.contains(line), "{questions:?}: {line}: {text}");
-        let other = if line == ROUTE_OFF {
-            devices::ROUTE_OFF_HERE
-        } else {
-            ROUTE_OFF
-        };
-        assert!(!text.contains(other), "{questions:?}: {other}: {text}");
-    }
+    // No team: the guide makes one; no switch, and no empty group.
+    let text = view_texts(&with(Questions::NeedsTeam));
+    assert!(!text.contains(REQUESTS), "{text}");
+    assert!(!text.contains(APPROVALS), "{text}");
+    // Closed: none of it.
     let text = view_texts(&frame_one());
     assert!(
-        text.contains(concat!("This ", crate::computer_cap!())),
-        "the badge in title case: {text}"
+        !text.contains(REQUESTS) && !text.contains(APPROVALS),
+        "{text}"
+    );
+
+    // Both moves on one row, the move to Apassy Connect on the right.
+    let both = DevicesView {
+        can_move: true,
+        can_move_connect: true,
+        ..opened(frame_one())
+    };
+    let rects = view_rects(&both);
+    let text = joined(&rects);
+    for expected in [MOVE_ROW, MOVE_HERE, MOVE_TO_CONNECT] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    let here = rect_of(&rects, MOVE_HERE);
+    let connect = rect_of(&rects, MOVE_TO_CONNECT);
+    assert!((here.center().y - connect.center().y).abs() < 2.0);
+    assert!(connect.left() > here.right(), "{connect:?} {here:?}");
+    // Without the direct connection, the move to Apassy Connect alone.
+    let text = view_texts(&DevicesView {
+        node: NodeState::Off,
+        direct_on: false,
+        can_move: true,
+        can_move_connect: true,
+        ..opened(frame_one())
+    });
+    assert!(text.contains(MOVE_TO_CONNECT), "{text}");
+    assert!(!text.contains(MOVE_HERE), "{text}");
+    // A move that waits for its first approval through Apassy Connect.
+    let text = view_texts(&DevicesView {
+        connect_pending: true,
+        ..opened(frame_one())
+    });
+    for expected in [CONNECT_PENDING, CONNECT_PENDING_NOTE, CONNECT_UNDO] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    // A move that left the old devices on the old server.
+    let text = view_texts(&DevicesView {
+        old_server_entry: true,
+        ..opened(frame_one())
+    });
+    assert!(text.contains(OLD_SERVER_ENTRY), "{text}");
+
+    // The old hosted team: in Approvals while another way can add a device.
+    let legacy = |blocks: bool| Legacy {
+        ended: Some(devices::Ended::Free),
+        version: "0.5.20".to_owned(),
+        blocks,
+    };
+    let line = legacy_line(Some(devices::Ended::Free), "0.5.20");
+    let text = view_texts(&DevicesView {
+        legacy: Some(legacy(false)),
+        can_move: true,
+        can_move_connect: true,
+        requests: Some(RequestsView {
+            questions: Questions::Ended,
+            feed_shown: true,
+        }),
+        ..frame_one()
+    });
+    assert!(!text.contains(&line), "closed: no line: {text}");
+    let rects = view_rects(&DevicesView {
+        legacy: Some(legacy(false)),
+        can_move: true,
+        can_move_connect: true,
+        ..opened(frame_one())
+    });
+    let text = joined(&rects);
+    assert!(text.contains(&line), "{text}");
+    assert_eq!(
+        text.matches(MOVE_TO_CONNECT).count(),
+        1,
+        "one action: {text}"
+    );
+    assert!(!text.contains(MOVE_ROW), "the line has the move: {text}");
+    assert!(
+        rect_of(&rects, &line).top() > rect_of(&rects, ADD_DEVICE).bottom(),
+        "in How devices connect"
+    );
+    // Above the list while it blocks: also while "How devices connect" is closed.
+    let rects = view_rects(&DevicesView {
+        legacy: Some(legacy(true)),
+        ..frame_one()
+    });
+    let text = joined(&rects);
+    assert_eq!(text.matches(&line).count(), 1, "{text}");
+    assert_eq!(text.matches(MOVE_TO_CONNECT).count(), 1, "{text}");
+    assert!(
+        rect_of(&rects, &line).bottom() < rect_of(&rects, "Mac mini (office)").top(),
+        "above the list: {text}"
+    );
+    assert!(!text.contains("relay"), "{text}");
+}
+
+/// Apassy picks the route of "Add a Device…": Apassy Connect when this Mac is on it (the
+/// account for a Mac, this Mac's node for an iPhone or an Apple Watch, after its Apassy
+/// Connect route starts), else the team that the vault uses (the owner's own server
+/// stays), else the direct connection, else "Set Up Apassy Connect…". A Mac that is not
+/// in the vault's team joins it first.
+#[test]
+fn add_route_picks_connect_then_the_team_then_the_direct_connection() {
+    use devices::{AddRoute, RouteFacts, TeamPlace, add_route};
+    let none = RouteFacts::default();
+    let connect = RouteFacts {
+        connect: true,
+        connect_route: true,
+        connect_running: true,
+        ..none
+    };
+    let starting = RouteFacts {
+        connect_running: false,
+        ..connect
+    };
+    let direct = RouteFacts {
+        direct: true,
+        ..none
+    };
+    let team = |place, facts: RouteFacts| RouteFacts {
+        team: Some(place),
+        ..facts
+    };
+    for kind in AddKind::ALL {
+        assert_eq!(add_route(kind, none), AddRoute::Setup, "{kind:?}");
+        assert_eq!(add_route(kind, direct), AddRoute::NewTeam, "{kind:?}");
+        assert_eq!(
+            add_route(
+                kind,
+                RouteFacts {
+                    join_team: true,
+                    ..connect
+                }
+            ),
+            AddRoute::JoinTeam,
+            "{kind:?}"
+        );
+    }
+    for kind in [AddKind::Iphone, AddKind::Watch] {
+        assert_eq!(add_route(kind, connect), AddRoute::NewTeam);
+        assert_eq!(add_route(kind, starting), AddRoute::StartConnect);
+        assert_eq!(
+            add_route(kind, team(TeamPlace::Node, connect)),
+            AddRoute::Team
+        );
+        assert_eq!(
+            add_route(kind, team(TeamPlace::Node, starting)),
+            AddRoute::StartConnect
+        );
+        assert_eq!(add_route(kind, team(TeamPlace::Node, none)), AddRoute::Team);
+        assert_eq!(
+            add_route(kind, team(TeamPlace::OwnServer, connect)),
+            AddRoute::Team,
+            "your own server stays the owner's choice"
+        );
+        assert_eq!(
+            add_route(kind, team(TeamPlace::Hosted, connect)),
+            AddRoute::MoveToConnect
+        );
+        assert_eq!(
+            add_route(kind, team(TeamPlace::Hosted, direct)),
+            AddRoute::MoveHere
+        );
+        assert_eq!(
+            add_route(kind, team(TeamPlace::Hosted, none)),
+            AddRoute::Setup
+        );
+        // An account whose node has no Apassy Connect route: the other ways.
+        let no_route = RouteFacts {
+            connect: true,
+            ..direct
+        };
+        assert_eq!(add_route(kind, no_route), AddRoute::NewTeam);
+    }
+    assert_eq!(add_route(AddKind::Mac, connect), AddRoute::Account);
+    assert_eq!(add_route(AddKind::Mac, starting), AddRoute::Account);
+    assert_eq!(
+        add_route(AddKind::Mac, team(TeamPlace::Hosted, connect)),
+        AddRoute::Account
     );
     assert_eq!(
-        devices::MOVE_APPROVALS,
-        concat!("Move to This ", crate::computer_cap!(), "…")
-    );
-    assert_eq!(
-        devices::MOVE_TITLE,
-        concat!("Move Approvals to This ", crate::computer_cap!())
+        add_route(AddKind::Mac, team(TeamPlace::Node, none)),
+        AddRoute::Team
     );
 }
 
-/// The texts of the steps of the add and move sheets, inside a sheet.
+/// The texts of a sheet step, inside a sheet.
 fn step_texts(draw: impl Fn(&mut egui::Ui)) -> String {
     joined(&step_rects(draw))
 }
@@ -1181,295 +1447,193 @@ fn fake_qr(ui: &mut egui::Ui) {
     );
 }
 
-/// Frames 2a and 4b: the route chip sits under the QR code, centered on it.
+/// Steps 2 and 3 and the end of the guide, and the move of "How devices connect": one
+/// short line per step, the same six words on every route, the code to scan for an
+/// iPhone and an Apple Watch, the link or code to paste for a Mac, and "Turn On Sync" at
+/// the end of a Mac whose vault does not sync.
 #[test]
-fn devices_route_chip_sits_under_the_qr_code() {
-    use devices::{LinkStep, MovePhase};
-    let node = LinkStep {
-        route: Route::Mac,
-        shown: Some(devices::shown_link("https://100.101.7.12:8444/link#code")),
+fn guide_steps_have_one_line_each() {
+    use devices::{AddedFacts, CodeStep, MovePhase};
+    let code = |kind: AddKind, account: bool| CodeStep {
+        kind,
+        account,
+        shown: (kind == AddKind::Mac).then(|| {
+            if account {
+                "apassy_alk_acc_k7m2q4x3ca_0123…".to_owned()
+            } else {
+                devices::shown_link("https://100.101.7.12:8444/link#code&pin=x")
+            }
+        }),
         seconds_left: Some(9 * 60 + 41),
     };
-    let add = step_rects(|ui| {
-        devices::link_step(ui, &node, fake_qr, |_| {});
+    // Step 2 of an iPhone: the code above the countdown, no field.
+    let rects = step_rects(|ui| {
+        devices::code_step(ui, &code(AddKind::Iphone, false), fake_qr, |_| {});
     });
-    let moving = step_rects(|ui| {
+    let text = joined(&rects);
+    for expected in [
+        "Step 2 of 3",
+        devices::SCAN_TITLE,
+        devices::SCAN_IPHONE,
+        "QR",
+        devices::EXPIRES_IN,
+        "9:41",
+        "Cancel",
+    ] {
+        assert!(text.contains(expected), "iPhone: {expected}: {text}");
+    }
+    for gone in ["Link", "Copy", "via ", "Tailscale"] {
+        assert!(!text.contains(gone), "iPhone: {gone}: {text}");
+    }
+    assert!(rect_of(&rects, "QR").bottom() < rect_of(&rects, devices::EXPIRES_IN).top());
+    // An Apple Watch: the iPhone scans for it.
+    let text = step_texts(|ui| {
+        devices::code_step(ui, &code(AddKind::Watch, false), fake_qr, |_| {});
+    });
+    for expected in [devices::SCAN_TITLE, devices::SCAN_WATCH, "QR"] {
+        assert!(text.contains(expected), "watch: {expected}: {text}");
+    }
+    // A Mac pastes: the link of the vault's team, or the code of the account.
+    let text = step_texts(|ui| {
+        devices::code_step(ui, &code(AddKind::Mac, false), fake_qr, |_| {});
+    });
+    for expected in [
+        devices::PASTE_TITLE,
+        devices::PASTE_TEAM,
+        "Link",
+        "https://100.101.7.12:8444/link#…",
+        "Copy",
+    ] {
+        assert!(text.contains(expected), "Mac: {expected}: {text}");
+    }
+    assert!(!text.contains("QR") && !text.contains("pin=x"), "{text}");
+    let text = step_texts(|ui| {
+        devices::code_step(ui, &code(AddKind::Mac, true), fake_qr, |_| {});
+    });
+    for expected in [
+        devices::PASTE_ACCOUNT,
+        "Code",
+        "apassy_alk_acc_k7m2q4x3ca_0123…",
+    ] {
+        assert!(text.contains(expected), "account: {expected}: {text}");
+    }
+    // Expired: "The code expired." and New Code only.
+    let text = step_texts(|ui| {
+        let expired = CodeStep {
+            seconds_left: Some(0),
+            ..code(AddKind::Iphone, false)
+        };
+        devices::code_step(ui, &expired, fake_qr, |_| {});
+    });
+    assert!(text.contains(devices::CODE_EXPIRED), "{text}");
+    assert!(text.contains(devices::NEW_CODE), "{text}");
+    for gone in ["Cancel", devices::EXPIRES_IN, "QR", devices::SCAN_IPHONE] {
+        assert!(!text.contains(gone), "expired: {gone}: {text}");
+    }
+    // Step 3: the six words, the same on every route.
+    let words = "amber falcon river stone maple orbit";
+    for (name, kind) in [
+        ("Rafal's iPhone", Kind::Iphone),
+        ("Rafal's Apple Watch", Kind::Watch),
+        ("MacBook Pro", Kind::Mac),
+    ] {
+        let text = step_texts(|ui| {
+            devices::words_step(ui, name, kind, words, true, |_| {});
+        });
+        for expected in [
+            "Step 3 of 3",
+            devices::join_title(name).as_str(),
+            devices::WORDS_LEAD,
+            "Refuse",
+            "Confirm…",
+        ] {
+            assert!(text.contains(expected), "{name}: {expected}: {text}");
+        }
+        for word in words.split_whitespace() {
+            assert!(text.contains(word), "{name}: {word}: {text}");
+        }
+        assert_eq!(
+            text.contains(devices::WATCH_LINE),
+            kind == Kind::Watch,
+            "{text}"
+        );
+    }
+    // The end.
+    let added = |name: &str, kind: Kind, facts: AddedFacts| {
+        step_texts(|ui| {
+            devices::added_step(ui, name, kind, &facts, |_| {});
+        })
+    };
+    let text = added("Rafal's iPhone", Kind::Iphone, AddedFacts::default());
+    assert!(text.contains("Rafal's iPhone Is Added"), "{text}");
+    assert!(text.contains("Done"), "{text}");
+    for gone in ["Tailscale", devices::KEEP_VAULT, devices::TURN_ON_SYNC] {
+        assert!(!text.contains(gone), "{gone}: {text}");
+    }
+    let text = added(
+        "Rafal's iPhone",
+        Kind::Iphone,
+        AddedFacts {
+            direct: true,
+            ..AddedFacts::default()
+        },
+    );
+    assert!(text.contains(devices::DIRECT_NOTE), "{text}");
+    let text = added("Rafal's Apple Watch", Kind::Watch, AddedFacts::default());
+    assert!(text.contains(devices::WATCH_LINE), "{text}");
+    let text = added(
+        "MacBook Pro",
+        Kind::Mac,
+        AddedFacts {
+            offer_sync: true,
+            ..AddedFacts::default()
+        },
+    );
+    for expected in [
+        "MacBook Pro Is Added",
+        devices::KEEP_VAULT,
+        devices::TURN_ON_SYNC,
+        "Done",
+    ] {
+        assert!(text.contains(expected), "Mac: {expected}: {text}");
+    }
+    let text = added(
+        "Rafal's iPhone",
+        Kind::Iphone,
+        AddedFacts {
+            watches: vec!["Rafal's Apple Watch".to_owned()],
+            ..AddedFacts::default()
+        },
+    );
+    assert!(
+        text.contains("Add Rafal's Apple Watch again from the iPhone."),
+        "{text}"
+    );
+    let text = step_texts(|ui| devices::finishing_step(ui, |_| {}));
+    assert!(text.contains(devices::FINISHING), "{text}");
+
+    // The move of "How devices connect", while the iPhone scans and after the join.
+    let text = step_texts(|ui| {
         devices::move_step(
             ui,
             "Rafal's iPhone",
             MovePhase::Scan,
-            Some(&node),
+            Some(&code(AddKind::Iphone, false)),
             fake_qr,
             |_| {},
         );
     });
-    for (frame, texts) in [("2a", &add), ("4b", &moving)] {
-        let qr = rect_of(texts, "QR");
-        let chip = rect_of(texts, concat!("via your ", crate::computer!()));
-        assert!(
-            chip.top() > qr.bottom() + 40.0,
-            "{frame}: the chip is under the QR code: {chip:?} {qr:?}"
-        );
-        assert!(
-            (chip.center().x - qr.center().x).abs() < 2.0,
-            "{frame}: the chip is centered on the QR code: {chip:?} {qr:?}"
-        );
-    }
-    // Expired: no QR code, the chip stays under the lead.
-    let expired = LinkStep {
-        seconds_left: Some(0),
-        ..node
-    };
-    let texts = step_rects(|ui| {
-        devices::link_step(ui, &expired, fake_qr, |_| {});
-    });
-    assert!(!joined(&texts).contains("QR"), "{}", joined(&texts));
-    assert!(
-        joined(&texts).contains(concat!("via your ", crate::computer!())),
-        "{}",
-        joined(&texts)
-    );
-}
-
-/// "Devices ⓘ" has the space of a group label above it, and its group starts at the same
-/// distance under it as the group under "This Mac": no second space between the label
-/// and the rows. The top of the group is measured, not the text: a one-line device row
-/// centers its name on the taller glyph.
-#[test]
-fn devices_rows_follow_their_label_as_under_this_mac() {
-    let (texts, boxes) = view_boxes(&frame_one());
-    let this_mac = rect_of(&texts, concat!("This ", crate::computer!()));
-    let reachable = rect_of(&texts, devices::ROUTE_SWITCH);
-    let first = rect_of(&texts, "Mac mini (office)");
-    // The group label: the last "Devices" above the first row.
-    let label = texts
-        .iter()
-        .rev()
-        .find(|(text, rect)| text == "Devices" && rect.bottom() < first.top())
-        .map(|(_, rect)| *rect)
-        .expect("the Devices label");
-    // The top of the group under a label: the highest painted rectangle between the
-    // label and the first text of the group.
-    let group_box = |label: Rect, first: Rect| {
-        boxes
-            .iter()
-            .copied()
-            .filter(|rect| rect.top() >= label.bottom() && rect.top() <= first.top())
-            .min_by(|a, b| a.top().total_cmp(&b.top()))
-    };
-    // The five painted rectangles with the smallest top at or below the label, for the
-    // failure message.
-    let highest = |label: Rect| {
-        let mut below: Vec<Rect> = boxes
-            .iter()
-            .copied()
-            .filter(|rect| rect.top() >= label.bottom())
-            .collect();
-        below.sort_by(|a, b| a.top().total_cmp(&b.top()));
-        below.truncate(5);
-        below
-    };
-    let this_mac_box = group_box(this_mac, reachable);
-    let devices_box = group_box(label, first);
-    // From the top of each label, not the bottom: the rectangles are the glyphs' painted
-    // bounds, and their bottom follows the letters. On Linux the label is "This computer",
-    // whose "p" reaches 2 points under the baseline, while "Devices" has no descender.
-    let under_this_mac = this_mac_box.map_or(f32::INFINITY, |rect| rect.top()) - this_mac.top();
-    let under_devices = devices_box.map_or(f32::INFINITY, |rect| rect.top()) - label.top();
-    assert!(
-        under_this_mac.is_finite() && under_devices.is_finite(),
-        "a group under each label: {under_this_mac} {under_devices}"
-    );
-    assert!(
-        (under_devices - under_this_mac).abs() <= 1.0,
-        "the groups follow their labels: {under_devices} vs {under_this_mac}\n\
-         This Mac: label {this_mac:?}, selected {this_mac_box:?}, first text {reachable:?}, \
-         highest five {:?}\n\
-         Devices: label {label:?}, selected {devices_box:?}, first text {first:?}, \
-         highest five {:?}",
-        highest(this_mac),
-        highest(label),
-    );
-}
-
-/// The painted texts of the Devices section with their rectangles, and the rectangles of
-/// its filled shapes (the group boxes, the glyph tiles).
-fn view_boxes(view: &DevicesView) -> (Vec<(String, Rect)>, Vec<Rect>) {
-    fn rects(shape: &egui::Shape, out: &mut Vec<Rect>) {
-        match shape {
-            egui::Shape::Rect(rect) => out.push(rect.rect),
-            egui::Shape::Vec(nested) => nested.iter().for_each(|inner| rects(inner, out)),
-            _ => {}
-        }
-    }
-    let ctx = egui::Context::default();
-    let mut texts = Vec::new();
-    let mut boxes = Vec::new();
-    for _ in 0..3 {
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 2400.0))),
-            ..Default::default()
-        };
-        let output = ctx.run_ui(input, |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                devices::draw(ui, view, |g| {
-                    g.labeled("Notifications", super::rows::value("On"));
-                });
-            });
-        });
-        texts.clear();
-        boxes.clear();
-        for clipped in &output.shapes {
-            texts_of(&clipped.shape, clipped.clip_rect, &mut texts);
-            rects(&clipped.shape, &mut boxes);
-        }
-        output.drop_without_applying_deltas();
-    }
-    (texts, boxes)
-}
-
-/// Frames 2a–2c and 4b–4d use the exact texts of the mockup table.
-#[test]
-fn devices_add_and_move_sheets_use_the_mockup_texts() {
-    use devices::{LinkStep, MovePhase};
-    let node = LinkStep {
-        route: Route::Mac,
-        shown: Some(devices::shown_link(
-            "https://100.101.7.12:8444/link#code&pin=x",
-        )),
-        seconds_left: Some(9 * 60 + 41),
-    };
-    // 2a.
-    let text = step_texts(|ui| {
-        devices::link_step(ui, &node, |_| {}, |_| {});
-    });
     for expected in [
-        "Add a Device",
-        "Scan with the Apassy app on the iPhone.",
-        concat!("via your ", crate::computer!()),
-        "Link",
-        "https://100.101.7.12:8444/link#…",
-        "Copy",
-        "Expires In",
-        "9:41",
-        concat!("On a ", crate::computer!(), ", paste the link instead."),
-        "Cancel",
-    ] {
-        assert!(text.contains(expected), "2a: {expected}: {text}");
-    }
-    assert!(!text.contains("pin=x"), "the field shows no secret: {text}");
-    // 2a through hosted Connect: the chip only changes, and nothing goes to the pasteboard.
-    let hosted = LinkStep {
-        route: Route::Relay,
-        shown: None,
-        ..node.clone()
-    };
-    let text = step_texts(|ui| {
-        devices::link_step(ui, &hosted, |_| {}, |_| {});
-    });
-    assert!(text.contains("via Apassy relay"), "{text}");
-    for gone in [
-        "Copy",
-        concat!("On a ", crate::computer!(), ", paste the link instead."),
-    ] {
-        assert!(!text.contains(gone), "{gone}: {text}");
-    }
-    // 2a expired: "The link expired." and New Link only.
-    let expired = LinkStep {
-        seconds_left: Some(0),
-        ..node.clone()
-    };
-    let text = step_texts(|ui| {
-        devices::link_step(ui, &expired, |_| {}, |_| {});
-    });
-    assert!(text.contains("The link expired."), "{text}");
-    assert!(text.contains("New Link"), "{text}");
-    for gone in [
-        "Cancel",
-        "Expires In",
-        "Scan with the Apassy app on the iPhone.",
-    ] {
-        assert!(!text.contains(gone), "{gone}: {text}");
-    }
-    // 2b, for an iPhone and for a Mac.
-    let text = step_texts(|ui| {
-        devices::join_step(
-            ui,
-            "Rafal's iPhone",
-            Kind::Iphone,
-            "amber falcon",
-            Route::Mac,
-            true,
-            |_| {},
-        );
-    });
-    for expected in [
-        "Rafal's iPhone Wants to Join",
-        "Confirm only if the iPhone shows these words.",
-        "amber falcon",
-        "Kind",
-        "iPhone",
-        "Route",
-        concat!("via your ", crate::computer!()),
-        "Refuse",
-        "Confirm…",
-    ] {
-        assert!(text.contains(expected), "2b: {expected}: {text}");
-    }
-    assert_eq!(
-        devices::join_lead(Kind::Mac),
-        concat!(
-            "Confirm only if the ",
-            crate::computer!(),
-            " shows these words."
-        )
-    );
-    // 2c: the Tailscale line only for a node device.
-    let text = step_texts(|ui| {
-        devices::added_step(ui, "Rafal's iPhone", false, true, |_| {});
-    });
-    for expected in [
-        "Rafal's iPhone Added",
-        concat!("It approves runs through this ", crate::computer!(), "."),
-        concat!(
-            "The iPhone needs Tailscale on to reach this ",
-            crate::computer!(),
-            "."
-        ),
-        "Done",
-    ] {
-        assert!(text.contains(expected), "2c: {expected}: {text}");
-    }
-    let text = step_texts(|ui| {
-        devices::added_step(ui, "Rafal's iPhone", false, false, |_| {});
-    });
-    assert!(!text.contains("Tailscale"), "{text}");
-    // 4b while the iPhone scans, and after the join (no Cancel).
-    let text = step_texts(|ui| {
-        devices::move_step(
-            ui,
-            "Rafal's iPhone",
-            MovePhase::Scan,
-            Some(&node),
-            |_| {},
-            |_| {},
-        );
-    });
-    for expected in [
-        concat!("Move Approvals to This ", crate::computer_cap!()),
-        concat!(
-            "Your iPhone pairs again, with this ",
-            crate::computer!(),
-            "."
-        ),
-        "Approvals team made here",
+        devices::MOVE_TITLE,
+        devices::MOVE_LEAD,
+        devices::MOVE_STEP_TEAM,
         "Scan with Rafal's iPhone",
-        "Then check the words on both.",
-        "Remove from Apassy relay",
-        concat!("via your ", crate::computer!()),
+        devices::MOVE_STEP_WORDS,
+        devices::MOVE_STEP_REMOVE,
+        "QR",
         "Cancel",
     ] {
-        assert!(text.contains(expected), "4b: {expected}: {text}");
+        assert!(text.contains(expected), "move: {expected}: {text}");
     }
     let text = step_texts(|ui| {
         devices::move_step(
@@ -1477,13 +1641,12 @@ fn devices_add_and_move_sheets_use_the_mockup_texts() {
             "Rafal's iPhone",
             MovePhase::Removing,
             None,
-            |_| {},
+            fake_qr,
             |_| {},
         );
     });
-    assert!(text.contains("Remove from Apassy relay"), "{text}");
+    assert!(text.contains(devices::MOVE_STEP_REMOVE), "{text}");
     assert!(!text.contains("Cancel"), "no cancel after the join: {text}");
-    // 4c.
     let text = step_texts(|ui| {
         devices::moved_step(
             ui,
@@ -1493,41 +1656,33 @@ fn devices_add_and_move_sheets_use_the_mockup_texts() {
         );
     });
     for expected in [
-        "Approvals Moved",
-        concat!("Questions now go through this ", crate::computer!(), "."),
+        devices::MOVED_TITLE,
+        devices::MOVED_LEAD,
         "Rafal's iPhone",
-        concat!("via your ", crate::computer!()),
-        "Removed from Apassy relay",
-        "Pair Rafal's Apple Watch again from the iPhone.",
+        devices::MOVED_REMOVED,
+        "Add Rafal's Apple Watch again from the iPhone.",
         "Done",
     ] {
-        assert!(text.contains(expected), "4c: {expected}: {text}");
+        assert!(text.contains(expected), "moved: {expected}: {text}");
     }
     let text = step_texts(|ui| {
         devices::moved_step(ui, &["Rafal's iPhone".to_owned()], false, &[]);
     });
-    for gone in ["Removed from Apassy relay", "Pair "] {
-        assert!(
-            !text.contains(gone),
-            "4c without a removal or a watch: {gone}: {text}"
-        );
+    for gone in [devices::MOVED_REMOVED, "again from the iPhone"] {
+        assert!(!text.contains(gone), "{gone}: {text}");
     }
-    // 4d.
     let text = step_texts(|ui| {
         devices::old_entry_step(ui, false);
     });
     for expected in [
-        "Old Entry Still on Relay",
-        concat!("Approvals already use this ", crate::computer!(), "."),
-        "Apassy relay did not answer the removal.",
+        devices::OLD_ENTRY_TITLE,
+        devices::OLD_ENTRY_LEAD,
+        devices::OLD_ENTRY_NOTE,
         "Later",
     ] {
-        assert!(text.contains(expected), "4d: {expected}: {text}");
+        assert!(text.contains(expected), "old entry: {expected}: {text}");
     }
-    assert!(
-        !text.contains("Try Again"),
-        "no hosted team to ask again: {text}"
-    );
+    assert!(!text.contains("Try Again"), "{text}");
     let text = step_texts(|ui| {
         devices::old_entry_step(ui, true);
     });
@@ -1568,18 +1723,8 @@ fn switch_in(ctx: &egui::Context, app: &mut DesktopApp, label: &str) -> Option<(
     found
 }
 
-/// "Send Questions Through the Relay" in Settings > Devices: on opens the owner check
-/// for exactly the relay sync team and changes nothing before it passes; then "Show
-/// Agents on My Other Devices" shows and its switch keeps the choice; off needs no check
-/// and keeps relay sync.
-#[test]
-fn the_relay_switch_needs_the_owner_check_and_off_needs_none() {
-    use crate::relay::membership::{QuestionsAvailability, questions_availability};
-    use devices::{RELAY_QUESTIONS, SHOW_AGENTS};
-    let relay = fake_relay::FakeRelay::start();
-    let dir = TempDir::new().expect("temp dir");
-    let (mut app, _) = unlocked_app_with_item(&dir);
-    super::super::open_settings(&mut app, SettingsSection::Devices);
+/// Gives the open vault a relay sync team on the fake relay (a server of the owner).
+fn sync_team(app: &DesktopApp, relay: &fake_relay::FakeRelay) {
     let vault = app.owner_ui.session.shared_vault();
     let key = crate::sync::DeviceKey::generate().expect("key");
     vault
@@ -1597,6 +1742,23 @@ fn the_relay_switch_needs_the_owner_check_and_off_needs_none() {
             account_key: false,
         })
         .expect("relay row");
+}
+
+/// "Send Requests to My Devices" in "How devices connect": on opens the owner check for
+/// exactly the sync team and changes nothing before it passes; then "Show Agents on My
+/// Other Devices" shows and its switch keeps the choice; off needs no check and keeps
+/// sync.
+#[test]
+fn the_requests_switch_needs_the_owner_check_and_off_needs_none() {
+    use crate::relay::membership::{QuestionsAvailability, questions_availability};
+    use devices::{REQUESTS, SHOW_AGENTS};
+    let relay = fake_relay::FakeRelay::start();
+    let dir = TempDir::new().expect("temp dir");
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    super::super::open_settings(&mut app, SettingsSection::Devices);
+    app.ui.devices.advanced = true;
+    sync_team(&app, &relay);
+    let vault = app.owner_ui.session.shared_vault();
     let availability = |app: &DesktopApp| {
         let shared = app.owner_ui.session.shared_vault();
         let guard = shared.lock().unwrap();
@@ -1606,9 +1768,9 @@ fn the_relay_switch_needs_the_owner_check_and_off_needs_none() {
     ctx.enable_accesskit();
     let mut switch = None;
     for _ in 0..3 {
-        switch = switch_in(&ctx, &mut app, RELAY_QUESTIONS);
+        switch = switch_in(&ctx, &mut app, REQUESTS);
     }
-    let (at, on, disabled) = switch.expect("the relay switch is in the AccessKit tree");
+    let (at, on, disabled) = switch.expect("the requests switch is in the AccessKit tree");
     assert!(!on && !disabled, "off, and it can move");
     assert!(
         switch_in(&ctx, &mut app, SHOW_AGENTS).is_none(),
@@ -1645,18 +1807,18 @@ fn the_relay_switch_needs_the_owner_check_and_off_needs_none() {
     for _ in 0..3 {
         feed = switch_in(&ctx, &mut app, SHOW_AGENTS);
     }
-    let (at, shown, _) = feed.expect("the feed switch shows while the questions are on");
+    let (at, shown, _) = feed.expect("the feed switch shows while the requests are on");
     assert!(shown, "on by default");
     assert!(!app.ui.feed_off);
     click(&ctx, &mut app, TALL, at);
     assert!(app.ui.feed_off, "the switch turns the feed off");
 
-    // Off needs no owner check and keeps relay sync.
+    // Off needs no owner check and keeps sync.
     let mut switch = None;
     for _ in 0..3 {
-        switch = switch_in(&ctx, &mut app, RELAY_QUESTIONS);
+        switch = switch_in(&ctx, &mut app, REQUESTS);
     }
-    let (at, on, _) = switch.expect("the relay switch");
+    let (at, on, _) = switch.expect("the requests switch");
     assert!(on);
     click(&ctx, &mut app, TALL, at);
     assert!(app.owner.check.is_none(), "off needs no owner check");
@@ -1671,32 +1833,31 @@ fn the_relay_switch_needs_the_owner_check_and_off_needs_none() {
             .expect("open vault")
             .relay_device()
             .unwrap()
-            .expect("relay sync stays")
+            .expect("sync stays")
             .team_id,
         "t_7k2m5q4x3c"
     );
 }
 
-/// The route switch and every revoke go through the owner check: the requests name
-/// exactly what changes, and a proof of another action changes nothing.
+/// The direct connection switch and every removal go through the owner check: the
+/// requests name exactly what changes, and a proof of another action changes nothing.
 #[test]
-fn the_route_switch_and_revoke_name_their_owner_check() {
+fn the_direct_connection_and_removal_name_their_owner_check() {
     let on = OwnerRequest::SetTailnetRoute { on: true };
     assert_eq!(on.action(), OwnerAction::SetTailnetRoute { on: true });
     assert!(
         on.describe().starts_with(concat!(
-            "Make this ",
+            "Turn on the direct connection (Tailscale) of this ",
             crate::computer!(),
-            " reachable on your tailnet."
+            "."
         )),
         "{}",
         on.describe()
     );
-    assert_eq!(
-        OwnerRequest::SetTailnetRoute { on: false }.action(),
-        OwnerAction::SetTailnetRoute { on: false }
-    );
-    let revoke = OwnerRequest::RevokeNodeDevice(devices::RevokeRequest {
+    let off = OwnerRequest::SetTailnetRoute { on: false };
+    assert_eq!(off.action(), OwnerAction::SetTailnetRoute { on: false });
+    assert!(!off.describe().contains("relay"), "{}", off.describe());
+    let remove = OwnerRequest::RevokeNodeDevice(devices::RevokeRequest {
         team_id: "t_node".to_owned(),
         devices: vec![(2, String::new()), (3, String::new())],
         device_name: "Rafal's iPhone".to_owned(),
@@ -1704,7 +1865,7 @@ fn the_route_switch_and_revoke_name_their_owner_check() {
         linux_vault: None,
     });
     assert_eq!(
-        revoke.action(),
+        remove.action(),
         OwnerAction::RevokeNodeDevice {
             team_id: "t_node".to_owned(),
             device_ids: vec![2, 3],
@@ -1712,9 +1873,9 @@ fn the_route_switch_and_revoke_name_their_owner_check() {
         }
     );
     assert!(
-        revoke.describe().starts_with("Revoke \"Rafal's iPhone\"."),
+        remove.describe().starts_with("Remove \"Rafal's iPhone\"."),
         "{}",
-        revoke.describe()
+        remove.describe()
     );
     assert_eq!(
         OwnerAction::SetTailnetRoute { on: true }.touch_id_title(),
@@ -1724,6 +1885,11 @@ fn the_route_switch_and_revoke_name_their_owner_check() {
         !OwnerAction::SetTailnetRoute { on: true }
             .reason()
             .is_empty()
+    );
+    assert!(
+        !OwnerAction::SetTailnetRoute { on: false }
+            .reason()
+            .contains("relay")
     );
 
     // The completion checks the proof: a proof of another action changes nothing.
@@ -1747,54 +1913,57 @@ fn the_route_switch_and_revoke_name_their_owner_check() {
         .session
         .with_vault(|vault| vault.cloud_node_setting().map(|s| s.tailnet_on).ok())
         .flatten();
-    assert_ne!(setting, Some(true), "the route stays off");
+    assert_ne!(setting, Some(true), "the direct connection stays off");
 }
 
-/// Devices of a vault without a team: only this Mac, the hint row, and the one add
-/// button. Without Tailscale the switch cannot move. A lock leaves Settings.
+/// A vault without a team: only this Mac and "Add a Device…"; no line about Tailscale or
+/// a route that the vault does not use. "How devices connect" offers the direct
+/// connection (its switch can move; no warning before the owner turns it on) and your
+/// own server. A lock leaves Settings.
 #[test]
 fn devices_of_a_vault_without_a_team_show_this_mac_and_the_add_button() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, _) = unlocked_app_with_item(&dir);
     super::super::open_settings(&mut app, SettingsSection::Devices);
     let (text, _) = frames(&mut app, TALL);
-    // The questions do not go through the relay: the switch says where they stay.
-    assert!(!text.contains(ROUTE_OFF), "{text}");
-    for expected in [
-        ROUTE_SWITCH,
-        devices::ROUTE_OFF_HERE,
-        "Tailscale is not installed.",
-        ONLY_THIS_MAC,
-        ADD_DEVICE,
-    ] {
+    for expected in [THIS_DEVICE, ADD_DEVICE, ADVANCED] {
         assert!(text.contains(expected), "shows {expected}: {text}");
+    }
+    for gone in [
+        "Tailscale",
+        "Approvals go through",
+        "Apassy relay",
+        devices::DIRECT,
+        REMOVE_DEVICE,
+    ] {
+        assert!(!text.contains(gone), "no {gone}: {text}");
     }
     assert_eq!(
         super::status_line(&app, SettingsSection::Devices),
         concat!("This ", crate::computer!(), " only")
     );
-    // The switch is disabled: no Tailscale, no route.
+    app.ui.devices.advanced = true;
+    let (text, _) = frames(&mut app, TALL);
+    for expected in [
+        devices::DIRECT,
+        devices::OWN_SERVER,
+        devices::USE_OWN_SERVER,
+    ] {
+        assert!(
+            text.contains(expected),
+            "How devices connect: {expected}: {text}"
+        );
+    }
+    assert!(!text.contains("Tailscale is not"), "{text}");
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let mut switch = None;
     for _ in 0..3 {
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, TALL)),
-            ..Default::default()
-        };
-        let output = ctx.run_ui(input, |ui| super::super::draw(&mut app, ui));
-        if let Some(update) = &output.platform_output.accesskit_update {
-            for (_, node) in &update.nodes {
-                if node.label() == Some(ROUTE_SWITCH) && node.toggled().is_some() {
-                    switch = Some((node.is_disabled(), node.toggled()));
-                }
-            }
-        }
-        output.drop_without_applying_deltas();
+        switch = switch_in(&ctx, &mut app, devices::DIRECT);
     }
-    let (disabled, toggled) = switch.expect("the route switch is in the AccessKit tree");
-    assert!(disabled, "no Tailscale: the switch does not move");
-    assert_eq!(toggled, Some(egui::accesskit::Toggled::False));
+    let (_, on, disabled) = switch.expect("the direct connection switch");
+    assert!(!on, "off");
+    assert!(!disabled, "the owner can turn it on");
 
     // A lock leaves Settings.
     app.owner_ui.session.lock().expect("lock");
@@ -1802,37 +1971,88 @@ fn devices_of_a_vault_without_a_team_show_this_mac_and_the_add_button() {
     assert!(app.place.is_credentials(), "a lock leaves Settings");
 }
 
-/// With relay sync, turning the approvals on is a new channel that can approve runs: it
-/// opens the owner check for exactly the sync team, and nothing changes before it passes.
-/// Then the devices of the vault show with their route, and Revoke… of an iPhone opens
-/// its sheet; Revoke there asks the owner check, and only the right proof removes the
-/// iPhone. Off needs no check and keeps relay sync.
+/// "Add a Device…" opens the guide at "What are you adding?". Without a team, Apassy
+/// Connect, or the direct connection, the one way left is "Set Up Apassy Connect…",
+/// which opens Settings › Connect. With the vault's team on the owner's server, the route
+/// is that team (its code sheet: `sync_tests`, through the same guide).
 #[test]
-fn devices_list_the_team_and_revoke_needs_the_owner_check() {
+fn the_add_button_opens_the_guide_and_picks_the_route() {
+    let dir = TempDir::new().expect("temp dir");
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    super::super::open_settings(&mut app, SettingsSection::Devices);
+    let ctx = egui::Context::default();
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        texts = frame(&ctx, &mut app, TALL, Vec::new());
+    }
+    let at = center_of(&texts, ADD_DEVICE, TALL.x).expect("Add a Device… is painted");
+    click(&ctx, &mut app, TALL, at);
+    assert!(
+        matches!(
+            app.ui.devices.sheet,
+            Some(DevicesSheet::Guide(GuideStep::Choose))
+        ),
+        "{:?}",
+        app.ui.devices.sheet
+    );
+    let mut texts = Vec::new();
+    for _ in 0..2 {
+        texts = frame(&ctx, &mut app, TALL, Vec::new());
+    }
+    assert!(joined(&texts).contains(devices::CHOOSE_LEAD));
+    let at = center_of(&texts, "iPhone", TALL.x).expect("the iPhone row");
+    click(&ctx, &mut app, TALL, at);
+    assert_eq!(app.ui.devices.adding, Some(AddKind::Iphone));
+    assert!(
+        matches!(
+            app.ui.devices.sheet,
+            Some(DevicesSheet::Guide(GuideStep::Setup))
+        ),
+        "no route: {:?}",
+        app.ui.devices.sheet
+    );
+    let mut texts = Vec::new();
+    for _ in 0..2 {
+        texts = frame(&ctx, &mut app, TALL, Vec::new());
+    }
+    let at = center_of(&texts, devices::SET_UP_CONNECT, TALL.x).expect("the one choice");
+    click(&ctx, &mut app, TALL, at);
+    assert!(app.ui.devices.sheet.is_none());
+    assert_eq!(app.ui.settings_section, SettingsSection::Connect);
+
+    // The vault's team on a server of the owner: its code, for the watch.
+    let relay = fake_relay::FakeRelay::start();
+    sync_team(&app, &relay);
+    app.questions_turn_on(None);
+    app.confirm_owner_now(OwnerCheck::passphrase(PASS))
+        .expect("owner check");
+    super::super::open_settings(&mut app, SettingsSection::Devices);
+    let facts = devices::route_facts(&app);
+    assert_eq!(
+        devices::add_route(AddKind::Watch, facts),
+        devices::AddRoute::Team,
+        "{facts:?}"
+    );
+    assert_eq!(
+        devices::add_route(AddKind::Mac, facts),
+        devices::AddRoute::Team,
+        "{facts:?}"
+    );
+}
+
+/// With a sync team, the devices of the vault show with how they connect, and "Remove
+/// Device…" of an iPhone opens its sheet; "Remove Device" there asks the owner check, and
+/// only the right proof removes the iPhone. Off needs no check and keeps sync.
+#[test]
+fn devices_list_the_team_and_removal_needs_the_owner_check() {
     use crate::relay::membership::{QuestionsAvailability, questions_availability};
     // The device list of Devices goes to this relay on 127.0.0.1, never to the network.
     let relay = fake_relay::FakeRelay::start();
     let dir = TempDir::new().expect("temp dir");
     let (mut app, _) = unlocked_app_with_item(&dir);
     super::super::open_settings(&mut app, SettingsSection::Devices);
+    sync_team(&app, &relay);
     let vault = app.owner_ui.session.shared_vault();
-    let key = crate::sync::DeviceKey::generate().expect("key");
-    vault
-        .lock()
-        .unwrap()
-        .as_mut()
-        .expect("open vault")
-        .set_relay_device(&crate::vault::RelayDevice {
-            relay_url: relay.url.clone(),
-            team_id: "t_7k2m5q4x3c".to_owned(),
-            device_id: 2,
-            public_key: key.public_key().to_vec(),
-            key_pkcs8: key.pkcs8().expect("pkcs8").clone(),
-            created_at: 0,
-            account_key: false,
-        })
-        .expect("relay row");
-
     let unchanged = |app: &DesktopApp| {
         let shared = app.owner_ui.session.shared_vault();
         let guard = shared.lock().unwrap();
@@ -1868,23 +2088,13 @@ fn devices_list_the_team_and_revoke_needs_the_owner_check() {
     app.questions_turn_on(None);
     app.confirm_owner_now(OwnerCheck::passphrase(PASS))
         .expect("owner check");
-    {
-        let guard = vault.lock().unwrap();
-        let open = guard.as_ref().expect("open vault");
-        assert_eq!(
-            questions_availability(open).unwrap(),
-            QuestionsAvailability::On {
-                team_id: "t_7k2m5q4x3c".to_owned()
-            }
-        );
-    }
     let (text, _) = frames(&mut app, TALL);
     assert!(
-        text.contains(concat!("This ", crate::computer!())) && text.contains(ADD_DEVICE),
+        text.contains(THIS_DEVICE) && text.contains(ADD_DEVICE),
         "{text}"
     );
 
-    // An iPhone linked through the relay: a row with its route and Revoke….
+    // An iPhone linked through the team: a row with its line and Remove Device….
     let sign = crate::sync::DeviceKey::generate().expect("key");
     let answer = crate::sync::DeviceKey::generate().expect("key");
     let uuid = "5d2c9e1a-7b3f-4c8d-9e0a-1b2c3d4e5f60";
@@ -1911,31 +2121,30 @@ fn devices_list_the_team_and_revoke_needs_the_owner_check() {
         texts = frame(&ctx, &mut app, TALL, Vec::new());
     }
     let text = joined(&texts);
-    // One device on one route: no chip (the chips show only where routes differ).
-    for expected in ["Synthetic iPhone", "Revoke…"] {
+    for expected in ["Synthetic iPhone", devices::OWN_SERVER, REMOVE_DEVICE] {
         assert!(text.contains(expected), "shows {expected}: {text}");
     }
-    let at = center_of(&texts, "Revoke…", TALL.x).expect("Revoke… is painted");
+    let at = center_of(&texts, REMOVE_DEVICE, TALL.x).expect("Remove Device… is painted");
     click(&ctx, &mut app, TALL, at);
     assert!(
-        matches!(&app.ui.devices.sheet, Some(DevicesSheet::Revoke { device, .. }) if device.name == "Synthetic iPhone"),
-        "Revoke… opens its sheet"
+        matches!(&app.ui.devices.sheet, Some(DevicesSheet::Remove { device, .. }) if device.name == "Synthetic iPhone"),
+        "Remove Device… opens its sheet"
     );
-    assert!(app.owner.check.is_none(), "no owner check before Revoke");
+    assert!(app.owner.check.is_none(), "no owner check before the sheet");
     let texts = frame(&ctx, &mut app, TALL, Vec::new());
     assert!(
         texts
             .iter()
-            .any(|(text, _)| text == "Revoke Synthetic iPhone?"),
+            .any(|(text, _)| text == "Remove Synthetic iPhone?"),
         "the sheet shows: {}",
         joined(&texts)
     );
-    let revoke = texts
+    let remove = texts
         .iter()
-        .find(|(text, _)| text == "Revoke")
+        .find(|(text, _)| text == "Remove Device")
         .map(|(_, rect)| rect.center())
-        .expect("the Revoke button is painted");
-    click(&ctx, &mut app, TALL, revoke);
+        .expect("the Remove Device button is painted");
+    click(&ctx, &mut app, TALL, remove);
     assert!(app.ui.devices.sheet.is_none(), "the sheet closes");
     let request = app
         .owner
@@ -1963,27 +2172,24 @@ fn devices_list_the_team_and_revoke_needs_the_owner_check() {
         app.confirm_owner_now(OwnerCheck::passphrase(WRONG)),
         Err(OwnerAuthError::WrongPassphrase)
     );
-    assert!(present(&app), "a wrong passphrase revokes nothing");
+    assert!(present(&app), "a wrong passphrase removes nothing");
     app.ask_owner(request.clone(), None);
     app.confirm_owner_now(OwnerCheck::passphrase(PASS))
         .expect("owner check");
-    assert!(!present(&app), "the right proof revokes the iPhone");
+    assert!(!present(&app), "the right proof removes the iPhone");
     assert!(
         app.status_text.contains("Synthetic iPhone revoked"),
         "{}",
         app.status_text
     );
 
-    // Off: stricter, no check; relay sync stays.
+    // Off: stricter, no check; sync stays.
     app.questions_turn_off();
     assert!(app.owner.check.is_none(), "off needs no owner check");
     let guard = vault.lock().unwrap();
     let open = guard.as_ref().expect("open vault");
     assert_eq!(
-        open.relay_device()
-            .unwrap()
-            .expect("relay sync stays")
-            .team_id,
+        open.relay_device().unwrap().expect("sync stays").team_id,
         "t_7k2m5q4x3c"
     );
 }
@@ -3007,145 +3213,14 @@ fn a_remote_brain_state_waits_for_the_owner_and_names_no_address() {
     assert_eq!(words, "Checking");
 }
 
-/// Plan s7 unit M5, mockup frames 9a to 9e (`docs/design/devices-settings-mockup.html`):
-/// the move to Apassy Connect beside the move to this Mac, the move that waits for its
-/// first approval through Connect with "Undo", the approvals that the hosted relay ended
-/// (`410`) with the two choices of the notice, and the route word of a device that
-/// reaches a node with only the Connect route.
-#[test]
-fn devices_connect_frames_draw_the_mockup() {
-    use super::super::devices::{
-        CONNECT_PENDING, CONNECT_PENDING_NOTE, CONNECT_UNDO, Ended, MOVE_APPROVALS,
-        MOVE_TO_CONNECT, RELAY_QUESTIONS_ENDED, ended_line,
-    };
-    // 9a: both moves, the move to this Mac is the blue button.
-    let both = DevicesView {
-        can_move: true,
-        can_move_connect: true,
-        ..frame_one()
-    };
-    let text = view_texts(&both);
-    for wanted in [
-        MOVE_APPROVALS,
-        MOVE_TO_CONNECT,
-        "Approvals go through Apassy relay",
-    ] {
-        assert!(text.contains(wanted), "9a has {wanted}: {text}");
-    }
-    // The two buttons sit on their own row below the title, the move to Connect on the
-    // right.
-    let rects = view_rects(&both);
-    let title = rect_of(&rects, "Approvals go through Apassy relay");
-    let to_mac = rect_of(&rects, MOVE_APPROVALS);
-    let to_connect = rect_of(&rects, MOVE_TO_CONNECT);
-    assert!(to_mac.top() > title.bottom(), "{to_mac:?} under {title:?}");
-    assert!((to_mac.center().y - to_connect.center().y).abs() < 2.0);
-    assert!(
-        to_connect.left() > to_mac.right(),
-        "{to_connect:?} {to_mac:?}"
-    );
-    // 9b: without Tailscale, the move to Connect alone.
-    let connect_only = DevicesView {
-        node: NodeState::Off,
-        can_move: false,
-        can_move_connect: true,
-        ..frame_one()
-    };
-    let text = view_texts(&connect_only);
-    assert!(text.contains(MOVE_TO_CONNECT), "{text}");
-    assert!(!text.contains(MOVE_APPROVALS), "{text}");
-    assert!(text.contains("Approvals go through Apassy relay"), "{text}");
-    // The move row says it; the switch above does not say it again.
-    assert!(!text.contains(ROUTE_OFF), "{text}");
-    // Neither: no move row.
-    let text = view_texts(&frame_one());
-    assert!(!text.contains(MOVE_TO_CONNECT), "{text}");
-    // 9c: the move waits for its first approval through Connect.
-    let text = view_texts(&DevicesView {
-        connect_pending: true,
-        ..frame_one()
-    });
-    for wanted in [CONNECT_PENDING, CONNECT_PENDING_NOTE, CONNECT_UNDO] {
-        assert!(text.contains(wanted), "9c has {wanted}: {text}");
-    }
-    // 9d: the hosted relay ended the approvals; the line replaces the notice and offers
-    // the moves this Mac can make; the switch says that questions wait here.
-    let ended = |can_move, can_move_connect| DevicesView {
-        relay: Some(RelayView {
-            questions: Questions::Ended,
-            feed_shown: true,
-            other_macs: None,
-            free_end: Some("0.5.20".to_owned()),
-            ended: Some((Ended::Free, "0.5.20".to_owned())),
-            can_move,
-            can_move_connect,
-        }),
-        ..frame_one()
-    };
-    let text = view_texts(&ended(true, true));
-    assert!(text.contains(&ended_line(Ended::Free, "0.5.20")), "{text}");
-    // The line spans the row, and the moves sit on a row below it, once: the This Mac
-    // group has no move row of its own while they are ended.
-    for ended_why in [Ended::Free, Ended::Retired] {
-        let mut view = DevicesView {
-            can_move: true,
-            can_move_connect: true,
-            ..ended(true, true)
-        };
-        if let Some(relay) = view.relay.as_mut() {
-            relay.ended = Some((ended_why, "0.5.20".to_owned()));
-        }
-        let rects = view_rects(&view);
-        let text = joined(&rects);
-        assert_eq!(text.matches(MOVE_APPROVALS).count(), 1, "{text}");
-        assert_eq!(text.matches(MOVE_TO_CONNECT).count(), 1, "{text}");
-        assert!(
-            !text.contains("Approvals go through Apassy relay"),
-            "{text}"
-        );
-        let line = rect_of(&rects, &ended_line(ended_why, "0.5.20"));
-        let to_mac = rect_of(&rects, MOVE_APPROVALS);
-        assert!(
-            line.width() > 250.0,
-            "9d: the line is not a column: {line:?}"
-        );
-        assert!(to_mac.top() > line.bottom(), "{to_mac:?} under {line:?}");
-    }
-    assert!(text.contains(RELAY_QUESTIONS_ENDED), "{text}");
-    assert!(text.contains(MOVE_TO_CONNECT), "{text}");
-    assert!(text.contains(MOVE_APPROVALS), "{text}");
-    assert!(
-        !text.contains(&devices::free_end_line("0.5.20")),
-        "one state, not the notice too: {text}"
-    );
-    assert!(
-        !text.contains(super::super::devices::SHOW_AGENTS),
-        "no feed switch while ended: {text}"
-    );
-    let text = view_texts(&ended(false, false));
-    assert!(
-        text.contains("Turn on “Reachable on Your Tailnet” above, or Apassy Connect"),
-        "{text}"
-    );
-    assert!(!text.contains(MOVE_TO_CONNECT), "{text}");
-    let retired = ended_line(Ended::Retired, "0.5.20");
-    assert!(retired.contains("no longer carries"), "{retired}");
-    // 9e: the route word of a device through Connect, with its last contact.
-    let mut view = frame_one();
-    view.devices[1].route = Some(Route::Connect);
-    let text = view_texts(&view);
-    assert!(text.contains("via Apassy Connect"), "{text}");
-    assert!(text.contains("10 s ago") || text.contains("Now"), "{text}");
-}
-
-/// The new texts of plan s7 unit M5 follow plans section 5: relay sync and shared vaults
-/// are never the paid feature, the paid part is Apassy Connect, the hosted relay is not
-/// for teams, and "free" without a limit is only what is free when self-hosted.
+/// The texts of the moves and of the old hosted team follow plans section 5: relay sync
+/// and shared vaults are never the paid feature, the paid part is Apassy Connect, the
+/// hosted server is not for teams, and "free" without a limit is only what is free when
+/// self-hosted.
 #[test]
 fn connect_move_texts_follow_the_rules_of_plans_section_5() {
     use super::super::devices::{
-        CONNECT_PENDING, CONNECT_PENDING_NOTE, Ended, MOVE_TO_CONNECT, RELAY_QUESTIONS_ENDED,
-        ended_line,
+        CONNECT_PENDING, CONNECT_PENDING_NOTE, Ended, MOVE_TO_CONNECT, REQUESTS_ENDED, legacy_line,
     };
     use super::super::sync::questions::CONNECT_MOVE_WAITS;
     use super::super::sync::relay::{
@@ -3159,7 +3234,7 @@ fn connect_move_texts_follow_the_rules_of_plans_section_5() {
         CONNECT_PENDING,
         CONNECT_PENDING_NOTE,
         MOVE_TO_CONNECT,
-        RELAY_QUESTIONS_ENDED,
+        REQUESTS_ENDED,
         CONNECT_MOVE_WAITS,
         CONNECT_OPEN_EMPTY,
         CONNECT_OPEN_LEAD,
@@ -3176,8 +3251,8 @@ fn connect_move_texts_follow_the_rules_of_plans_section_5() {
         texts.push(ended_text(why));
         texts.push(ended_copy_words(why));
     }
-    for ended in [Ended::Free, Ended::Retired] {
-        texts.push(ended_line(ended, "0.5.20"));
+    for ended in [None, Some(Ended::Free), Some(Ended::Retired)] {
+        texts.push(legacy_line(ended, "0.5.20"));
     }
     for text in &texts {
         let lower = text.to_lowercase();
@@ -3187,6 +3262,7 @@ fn connect_move_texts_follow_the_rules_of_plans_section_5() {
             "shared vaults (paid)",
             "for teams",
             "stays free",
+            "apassy-relay.wyderka.cc",
         ] {
             assert!(!lower.contains(banned), "{banned} in {text}");
         }
@@ -3212,22 +3288,23 @@ fn connect_move_texts_follow_the_rules_of_plans_section_5() {
     }
 }
 
-/// N8-7 (node-pairing-v1 section 4a): the help of Node Words calls them safety words to
-/// compare and says that the same words are not proof of this computer.
+/// N8-7 (node-pairing-v1 section 4a): the help of the safety words says that they are
+/// words to compare and that the same words are not proof of this computer.
 #[test]
-fn node_words_help_says_the_words_are_no_proof() {
-    let view = frame_one();
+fn safety_words_help_says_the_words_are_no_proof() {
+    let view = opened(frame_one());
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let mut nodes = Vec::new();
     for _ in 0..3 {
         nodes = devices_frame(&ctx, &view, Vec::new()).1;
     }
+    let name = format!("About {}", devices::SAFETY_WORDS);
     let at = nodes
         .iter()
-        .find(|(name, _)| name == "About Node Words")
+        .find(|(label, _)| *label == name)
         .map(|(_, rect)| rect.center())
-        .unwrap_or_else(|| panic!("no ⓘ of Node Words in {nodes:?}"));
+        .unwrap_or_else(|| panic!("no ⓘ of the safety words in {nodes:?}"));
     let button = |pressed| Event::PointerButton {
         pos: at,
         button: egui::PointerButton::Primary,
@@ -3241,22 +3318,16 @@ fn node_words_help_says_the_words_are_no_proof() {
     for _ in 0..2 {
         text = devices_frame(&ctx, &view, Vec::new()).0;
     }
-    for line in [
-        concat!(
-            "Safety words to compare: six words from this ",
-            crate::computer!(),
-            "'s certificate."
-        ),
-        "Your iPhone shows them in Settings → Devices.",
-        "Other words there: revoke that iPhone and pair again.",
-        concat!(
-            "The same words are not proof of this ",
-            crate::computer!(),
-            ". The iPhone checks the whole certificate."
-        ),
-    ] {
+    for line in devices::WORDS_HELP {
         assert!(text.contains(line), "the open ⓘ shows {line:?}: {text}");
     }
+    assert!(
+        devices::WORDS_HELP
+            .iter()
+            .any(|line| line.contains("not proof of this")),
+        "{:?}",
+        devices::WORDS_HELP
+    );
 }
 
 /// One frame of the Devices section for `view` with `events`: the painted text, and the
@@ -3334,14 +3405,19 @@ fn view_descriptions(view: &DevicesView) -> Vec<(String, String)> {
     found
 }
 
-/// The facts that moved from a second line to the hover text stay readable: each device
-/// row describes its kind and roles, and a Wi-Fi iPhone the day of its pairing.
+/// The facts behind a row stay readable: each device row describes its kind and roles
+/// (with the key of a device of Apassy Connect), and a Wi-Fi iPhone the day of its
+/// pairing; each "Remove Device…" names its device for VoiceOver.
 #[test]
 fn device_rows_describe_their_facts() {
-    let found = view_descriptions(&frame_one());
+    let found = view_descriptions(&opened(frame_one()));
     for (label, description) in [
         ("Rafal's iPhone", "iPhone · Approves runs"),
-        ("build-box", "Linux node · Syncs Acme team"),
+        ("build-box", "Linux server · Syncs Acme team"),
+        (
+            "MacBook Pro",
+            concat!(crate::computer_cap!(), " · Added 22 Sep 2026"),
+        ),
         ("Rafal's iPhone", "Paired 12 Sep"),
     ] {
         assert!(
@@ -3351,61 +3427,20 @@ fn device_rows_describe_their_facts() {
             "{label}: {description} in {found:?}"
         );
     }
-}
-
-/// A route chip only where the route differs from the common one: with every device on
-/// one route, no row draws a chip; a device on another route keeps its chip.
-#[test]
-fn route_chips_show_only_where_routes_differ() {
-    let mut view = frame_one();
-    for device in &mut view.devices {
-        if device.route.is_some() {
-            device.route = Some(Route::Relay);
-        }
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut nodes = Vec::new();
+    for _ in 0..3 {
+        nodes = devices_frame(&ctx, &frame_one(), Vec::new()).1;
     }
-    let text = view_texts(&view);
-    assert!(!text.contains("via Apassy relay"), "{text}");
-    view.devices[1].route = Some(Route::Connect);
-    let text = view_texts(&view);
-    assert!(text.contains("via Apassy Connect"), "{text}");
-    assert!(!text.contains("via Apassy relay"), "{text}");
-    // A node that runs only on Apassy Connect: every row goes through Connect, so no row
-    // has a chip, and the This Mac group names the route once, not the relay.
-    view.node = NodeState::Off;
-    for device in &mut view.devices {
-        if device.route.is_some() {
-            device.route = Some(Route::Connect);
-        }
+    for name in [
+        "Remove Rafal's iPhone",
+        "Remove MacBook Pro",
+        "Remove build-box",
+    ] {
+        assert!(
+            nodes.iter().any(|(label, _)| label == name),
+            "{name} in {nodes:?}"
+        );
     }
-    let text = view_texts(&view);
-    assert!(!text.contains("via Apassy Connect"), "{text}");
-    assert!(!text.contains("Apassy relay"), "{text}");
-    assert_eq!(
-        text.matches("Approvals go through Apassy Connect.").count(),
-        1,
-        "{text}"
-    );
-    // The switch is on and its front is not bound yet ("Starting…"), while the node runs
-    // on Connect: the line names Connect there too.
-    view.node = NodeState::On { address: None };
-    let text = view_texts(&view);
-    assert!(!text.contains("via Apassy Connect"), "{text}");
-    assert_eq!(
-        text.matches("Approvals go through Apassy Connect.").count(),
-        1,
-        "{text}"
-    );
-    // The move row says that the approvals go through Apassy relay (approvals pinned to
-    // another node, this node only on Connect): no Connect line beside it.
-    view.node = NodeState::Off;
-    view.can_move_connect = true;
-    let text = view_texts(&view);
-    assert!(
-        text.contains("Approvals go through Apassy relay"),
-        "the move row: {text}"
-    );
-    assert!(
-        !text.contains("Approvals go through Apassy Connect."),
-        "{text}"
-    );
 }

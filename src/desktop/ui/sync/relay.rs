@@ -75,7 +75,7 @@ pub(crate) const LABEL: &str = "Apassy relay";
 pub(crate) const CONNECT_LABEL: &str = "Apassy Connect";
 /// What a vault store of Apassy Connect offers instead of "Add a Device…" and
 /// "Devices…": a store has no device links; the devices of the account sync it.
-pub(crate) const CONNECT_DEVICES: &str = "Open Connect…";
+pub(crate) const CONNECT_DEVICES: &str = "Open Devices";
 /// Its hint.
 pub(crate) const CONNECT_DEVICES_NOTE: &str =
     "Every device of your Apassy Connect account syncs this vault.";
@@ -431,12 +431,14 @@ struct AddMac {
     /// The sealed keys for a confirmed iPhone or Apple Watch, the expiry of the code, the
     /// shown name of the device, and whether it is a watch.
     handoff: Option<(crate::questions::envelope::Sealed, u64, String, bool)>,
-    /// The link names this Mac's node (a pinned node team): "via your Mac", Copy, and
-    /// the Tailscale line of frame 2c.
+    /// The link names this Mac's node (a pinned node team): Copy for a Mac, and the
+    /// Tailscale line at the end of an iPhone without the Apassy Connect route.
     node: bool,
-    /// The iPhone or Apple Watch that this sheet added, and whether it is a watch: frame
-    /// 2c of the questions mode.
-    added_device: Option<(String, bool)>,
+    /// The link also carries the Apassy Connect route of the node.
+    via_connect: bool,
+    /// The device that this sheet added and its kind: the end of the guide of Settings ›
+    /// Devices in the questions mode.
+    added_device: Option<(String, TrustedDeviceKind)>,
 }
 
 impl AddMac {
@@ -454,6 +456,7 @@ impl AddMac {
             channel: None,
             handoff: None,
             node: false,
+            via_connect: false,
             added_device: None,
         }
     }
@@ -1241,7 +1244,7 @@ pub(crate) fn relay_sync_notice(relay_url: &str) -> Option<String> {
 
 /// Where relay sync lives since the free paths ended (plans sections 3 and 5).
 const HOSTED_STORE_WORDS: &str = concat!(
-    "On apassy-relay.wyderka.cc, relay sync is part of Apassy Connect. Your own ",
+    "On the old hosted server, relay sync is part of Apassy Connect. Your own ",
     crate::computer!(),
     " or Linux node can be the sync home (free)."
 );
@@ -2374,6 +2377,10 @@ impl DesktopApp {
             SyncSheet::QuestionsTeam { .. } => {
                 relay.questions.error = None;
                 self.relay_fill_fields();
+                // Your own server: the field never offers the old hosted server.
+                if self.sync.relay.url_input.trim() == DEFAULT_RELAY_URL {
+                    self.sync.relay.url_input.clear();
+                }
                 if let Some(Some(pending)) = self
                     .owner_ui
                     .session
@@ -2853,7 +2860,7 @@ impl DesktopApp {
                 };
                 self.relay_linked(id, relay, report.enable.link, &report.enable.outcome);
                 self.set_ok(format!(
-                    "“{name}” syncs through Apassy Connect now. The copy on apassy-relay.wyderka.cc is deleted.{}",
+                    "“{name}” syncs through Apassy Connect now. The old copy is deleted.{}",
                     registered_words(&report.registered)
                 ));
             }
@@ -3929,13 +3936,18 @@ impl DesktopApp {
                 self.questions_node_advertise(id),
             ),
         };
-        let advertise = advertise.map(|(url, name)| match self.questions_connect_route() {
+        let route = advertise
+            .as_ref()
+            .and_then(|_| self.questions_connect_route());
+        let via_connect = route.is_some();
+        let advertise = advertise.map(|(url, name)| match route {
             Some(route) => (url.clone().with_tunnel(Some(route)).unwrap_or(url), name),
             None => (url, name),
         });
         let via = client.as_ref().ok().cloned();
         let mut add = AddMac::new(id, client.err(), via.clone());
         add.node = advertise.is_some();
+        add.via_connect = via_connect;
         self.sync.relay.add = Some(add);
         if let Some(client) = via {
             self.relay_spawn(id, Job::NewLink, move || {
@@ -4170,7 +4182,12 @@ impl DesktopApp {
                         self.questions_device_joined(id, &team, &name);
                     }
                     if let Some(add) = self.sync.relay.add.as_mut().filter(|add| add.id == id) {
-                        add.added_device = Some((name.clone(), watch));
+                        let kind = if watch {
+                            TrustedDeviceKind::Watch
+                        } else {
+                            TrustedDeviceKind::Iphone
+                        };
+                        add.added_device = Some((name.clone(), kind));
                     }
                     let channel = self
                         .sync
@@ -4213,6 +4230,8 @@ impl DesktopApp {
                         }
                     }
                 }
+                // A Mac in the questions team: no keys of the link to keep here.
+                let mac_joined = questions && iphone.is_none();
                 let text = match iphone {
                     Some(Err(error)) => format!(
                         "Added {name} to the relay, but the vault did not keep its keys: {}",
@@ -4236,6 +4255,10 @@ impl DesktopApp {
                     add.added = Some(text.clone());
                     add.code = None;
                     add.qr = None;
+                    // A Mac in the questions team: the end of the guide.
+                    if mac_joined {
+                        add.added_device = Some((name.clone(), TrustedDeviceKind::Mac));
+                    }
                 }
                 self.set_ok(text);
             }
@@ -6303,13 +6326,13 @@ pub(super) fn add_mac_sheet(
     response.escape
 }
 
-/// The width of the QR code of the move sheet (frame 4b) in points, about.
+/// The width of the QR code of the move sheet in points, about.
 const MOVE_QR_POINTS: f32 = 140.0;
 
-/// The questions mode of "Add a Device…": the sheet of "Add an iPhone or a Mac…" and of
-/// "Move to This Mac…" in Settings > Devices, with the frames and the exact
-/// texts of `docs/design/devices-settings-mockup.html`: 2a the link, 2b the safety
-/// words, 2c done; 4b the move, 4c moved, 4d the old entry still on Apassy relay.
+/// The questions mode of "Add a Device…": the steps of the guide of Settings › Devices
+/// (the code, the six safety words, the end) for an iPhone, an Apple Watch, or a Mac on
+/// the vault's team; and the sheet of "Move to This Mac…" and "Move to Apassy Connect…"
+/// of "How devices connect" (the move, approvals moved, the old devices still listed).
 #[allow(clippy::too_many_arguments)]
 fn questions_add_sheet(
     app: &mut DesktopApp,
@@ -6321,23 +6344,28 @@ fn questions_add_sheet(
     error: Option<String>,
     older: Option<(crate::vault::TrustedDevice, String)>,
 ) -> bool {
-    use super::super::devices::{self, Kind, LinkStep, MovePhase, Route, StepChoice};
+    use super::super::devices::{self, AddKind, AddedFacts, CodeStep, Kind, MovePhase, StepChoice};
     let Some(add) = app.sync.relay.add.as_ref() else {
         return false;
     };
     let node = add.node;
+    let via_connect = add.via_connect;
     let added = add.added.clone();
     let added_device = add.added_device.clone();
     let seconds_left = add
         .code
         .as_ref()
         .map(|code| code.expires_at.saturating_sub(kit::now()));
-    let route = if node { Route::Mac } else { Route::Relay };
-    let step = LinkStep {
-        route,
+    // The kind that the guide adds; a move of "How devices connect" has none.
+    let guide = app.ui.devices.adding;
+    let kind = guide.unwrap_or(AddKind::Iphone);
+    let step = CodeStep {
+        kind,
+        account: false,
+        // A Mac pastes its link; an iPhone scans, so its step has no field.
         shown: link
             .as_ref()
-            .filter(|_| node)
+            .filter(|_| kind == AddKind::Mac)
             .map(|link| devices::shown_link(link)),
         seconds_left: seconds_left.filter(|_| link.is_some()),
     };
@@ -6348,7 +6376,7 @@ fn questions_add_sheet(
         .is_some_and(|(_, removing)| *removing || added_device.is_some());
     let deciding =
         app.relay_busy(&entry.id, Job::Confirm) || app.relay_busy(&entry.id, Job::Refuse);
-    // The first device that asks with the safety words: frame 2b.
+    // The first device that asks with the safety words: step 3.
     let asking = links
         .iter()
         .find(|pending| pending.safety.is_some())
@@ -6382,7 +6410,7 @@ fn questions_add_sheet(
                 ui.horizontal(|ui| {
                     *check = kit::small_button(ui, "Check Again", Style::Bordered).clicked();
                     if link.is_none() {
-                        *new_link = kit::small_button(ui, devices::NEW_LINK, Style::Link).clicked();
+                        *new_link = kit::small_button(ui, devices::NEW_CODE, Style::Link).clicked();
                     }
                 });
             }
@@ -6391,7 +6419,7 @@ fn questions_add_sheet(
                 kit::paragraph(
                     ui,
                     format!(
-                        "“{}” asks to join with an older link. Refuse it, and make a new link.",
+                        "“{}” asks to join with an older link. Refuse it, and make a new code.",
                         shown_link_name(&pending.device_name)
                     ),
                     Font::Callout,
@@ -6402,53 +6430,78 @@ fn questions_add_sheet(
                 }
             }
         };
+    // The question about an older device of the same kind, at the end.
+    let older_question = |ui: &mut egui::Ui, remove_older: &mut bool, keep_older: &mut bool| {
+        let Some((device, _)) = &older else {
+            return;
+        };
+        let kind = if device.kind == TrustedDeviceKind::Watch {
+            "Apple Watch"
+        } else {
+            "iPhone"
+        };
+        kit::paragraph(
+            ui,
+            format!("Also remove the older {kind} “{}”?", device.name),
+            Font::Callout,
+            kit::palette().label,
+        );
+        ui.horizontal(|ui| {
+            *remove_older = kit::button(ui, "Remove", Style::Bordered).clicked();
+            *keep_older = kit::button(ui, "Keep", Style::Bordered).clicked();
+        });
+        ui.add_space(8.0);
+    };
     let mut new_link = false;
     let response = kit::sheet(ctx, "sync-relay-add-mac", 440.0, |ui| {
         if let Some(moved) = &moved {
-            choice = if moved.failed {
-                devices::old_entry_step(ui, false)
-            } else {
-                devices::moved_step(ui, &moved.joined, moved.removed, &moved.watches)
+            choice = match (guide, moved.joined.first()) {
+                _ if moved.failed => devices::old_entry_step(ui, false),
+                // A move that the guide started ends as the guide does.
+                (Some(kind), Some(name)) => {
+                    let facts = AddedFacts {
+                        direct: !via_connect,
+                        offer_sync: false,
+                        watches: moved.watches.clone(),
+                    };
+                    devices::added_step(ui, name, kind.kind(), &facts, |_| {})
+                }
+                _ => devices::moved_step(ui, &moved.joined, moved.removed, &moved.watches),
             };
             return;
         }
         if let Some((iphone, _)) = moving.as_ref().filter(|_| removing) {
-            devices::move_step(
-                ui,
-                iphone,
-                MovePhase::Removing,
-                None,
-                |_| {},
-                |ui| {
+            if guide.is_some() {
+                devices::finishing_step(ui, |ui| {
                     extra(ui, &mut check, &mut new_link, &mut refuse_old);
-                },
-            );
+                });
+            } else {
+                devices::move_step(
+                    ui,
+                    iphone,
+                    MovePhase::Removing,
+                    None,
+                    |_| {},
+                    |ui| {
+                        extra(ui, &mut check, &mut new_link, &mut refuse_old);
+                    },
+                );
+            }
             return;
         }
-        if let Some((name, watch)) = &added_device {
-            choice = devices::added_step(ui, name, *watch, node, |ui| {
-                let Some((device, _)) = &older else {
-                    return;
-                };
-                let kind = if device.kind == TrustedDeviceKind::Watch {
-                    "Apple Watch"
-                } else {
-                    "iPhone"
-                };
-                kit::paragraph(
-                    ui,
-                    format!(
-                        "An older {kind} '{}' is still paired. Remove it?",
-                        device.name
-                    ),
-                    Font::Callout,
-                    kit::palette().label,
-                );
-                ui.horizontal(|ui| {
-                    remove_older = kit::button(ui, "Remove", Style::Bordered).clicked();
-                    keep_older = kit::button(ui, "Keep", Style::Bordered).clicked();
-                });
-                ui.add_space(8.0);
+        if let Some((name, device_kind)) = &added_device {
+            let shown_kind = match device_kind {
+                TrustedDeviceKind::Watch => Kind::Watch,
+                TrustedDeviceKind::Iphone => Kind::Iphone,
+                TrustedDeviceKind::Mac => Kind::Mac,
+            };
+            let facts = AddedFacts {
+                direct: node && !via_connect,
+                offer_sync: false,
+                watches: Vec::new(),
+            };
+            choice = devices::added_step(ui, name, shown_kind, &facts, |ui| {
+                older_question(ui, &mut remove_older, &mut keep_older);
             });
             return;
         }
@@ -6468,7 +6521,7 @@ fn questions_add_sheet(
         }
         if let Some(pending) = &asking {
             let (shown, found) = split_linked_device_name(&pending.device_name);
-            let kind = match found {
+            let device_kind = match found {
                 Some((LinkedDeviceKind::Iphone, _)) => Kind::Iphone,
                 Some((LinkedDeviceKind::Watch, _)) => Kind::Watch,
                 None => Kind::Mac,
@@ -6477,17 +6530,12 @@ fn questions_add_sheet(
                 .as_deref()
                 .or(pending.safety.as_deref())
                 .unwrap_or_default();
-            choice = devices::join_step(ui, &shown, kind, words, route, !deciding, |ui| {
-                if kind == Kind::Watch {
-                    // What a watch can do is visible before Touch ID (ADR 0039 §2).
-                    ui.add_space(6.0);
-                    kit::note(ui, WATCH_CONFIRM_LINE);
-                }
+            choice = devices::words_step(ui, &shown, device_kind, words, !deciding, |ui| {
                 extra(ui, &mut check, &mut new_link, &mut refuse_old);
             });
             return;
         }
-        if let Some((iphone, _)) = &moving {
+        if let Some((iphone, _)) = moving.as_ref().filter(|_| guide.is_none()) {
             choice = devices::move_step(
                 ui,
                 iphone,
@@ -6498,7 +6546,7 @@ fn questions_add_sheet(
             );
             return;
         }
-        choice = devices::link_step(
+        choice = devices::code_step(
             ui,
             &step,
             |ui| qr_view(ui, LINK_QR_POINTS),
@@ -6543,9 +6591,18 @@ fn questions_add_sheet(
         }
         Some(StepChoice::Later) => {
             app.questions_move_seen(true);
+            app.ui.devices.adding = None;
             super::cancel_sheet(app, ctx);
         }
-        Some(StepChoice::Cancel | StepChoice::Done | StepChoice::TryAgain) => {
+        Some(
+            StepChoice::Cancel
+            | StepChoice::Done
+            | StepChoice::TryAgain
+            | StepChoice::TurnOnSync
+            | StepChoice::SetUp
+            | StepChoice::Kind(_),
+        ) => {
+            app.ui.devices.adding = None;
             super::cancel_sheet(app, ctx);
         }
         None => {}
