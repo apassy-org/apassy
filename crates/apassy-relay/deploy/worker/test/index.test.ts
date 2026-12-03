@@ -1394,6 +1394,8 @@ describe("stripe webhook", () => {
 
   it("refuses a missing, malformed, or stale signature header before the relay", async () => {
     const { forwarded, relay } = recordingRelay();
+    // The Worker reads its own clock later than this test, so a second can pass between
+    // the two: each time is 10 s from the 300 s edge, not 1 s.
     const now = Math.floor(Date.now() / 1000);
     for (const signature of [
       undefined,
@@ -1402,8 +1404,8 @@ describe("stripe webhook", () => {
       `t=${now}`,
       `t=${now},t=${now},v1=00`,
       `t=abc,v1=00`,
-      `t=${now - 301},v1=00`,
-      `t=${now + 301},v1=00`,
+      `t=${now - 310},v1=00`,
+      `t=${now + 310},v1=00`,
       `t=${now},v1=${"0".repeat(4100)}`,
     ]) {
       const headers: Record<string, string> = { "content-length": "2" };
@@ -1416,7 +1418,7 @@ describe("stripe webhook", () => {
     // A `t` within 300 s and any `v1` go on to the relay, which checks the HMAC.
     const response = await call(
       PATH,
-      { method: "POST", body: "{}", headers: { "content-length": "2", "stripe-signature": `t=${now - 299},v0=1,v1=00` } },
+      { method: "POST", body: "{}", headers: { "content-length": "2", "stripe-signature": `t=${now - 290},v0=1,v1=00` } },
       { RELAY: relay },
     );
     assert.notEqual(response.status, 400);
