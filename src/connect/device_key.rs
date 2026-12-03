@@ -4,11 +4,11 @@
 //! One P-256 key for each physical device, made on the device and kept outside every
 //! vault: one key for all vaults of this Mac. On the Mac it is a Keychain generic
 //! password, account [`KEYCHAIN_ACCOUNT`], through the signed helper
-//! ([`NativeHelper::keychain_store`]: this device only, not synchronizable, behind Touch
-//! ID with the current fingerprints), the pattern of `src/node/master_key.rs`. The item
-//! holds the PKCS#8 document of `ring`; Apassy reads it once with Touch ID and keeps the
-//! [`AccountSigner`] in memory, erased on drop. It never goes into a vault, a file, a
-//! log, or a request: Connect sees only the public key.
+//! ([`NativeHelper::keychain_store`]). New keys stay on this device and allow Touch ID
+//! or the Mac login password. Older keys retain their original Touch ID protection.
+//! The item holds the PKCS#8 document of `ring`. Apassy reads it once per session
+//! and keeps the [`AccountSigner`] in memory, erased on drop. It never goes into a
+//! vault, a file, a log, or a request: Connect sees only the public key.
 //!
 //! The Keychain helper has no Secure Enclave key operation today (it stores and reads
 //! generic passwords only), so the key is not hardware-bound yet. When the helper gains a
@@ -28,8 +28,8 @@
 //!
 //! The vault unlock opens the one account session of the app (`super::session`): the
 //! Touch ID unlock reads this key together with the vault's unlock key, under one Touch
-//! ID ([`DeviceKeyStore::keychain_account`]); a passphrase unlock reads it with a Touch
-//! ID of its own.
+//! ID when the Keychain permits it ([`DeviceKeyStore::keychain_account`]). A passphrase
+//! unlock reads the account key with a separate macOS authentication prompt.
 
 use std::fmt;
 use std::sync::Mutex;
@@ -42,7 +42,7 @@ use crate::sync::{DeviceKey, HeadFields, SignedHead, encode_b64u, sha256_hex};
 
 /// The Keychain account of the account device key.
 pub const KEYCHAIN_ACCOUNT: &str = "connect-account-device-key";
-/// The text of the Touch ID prompt that reads the key.
+/// The reason macOS shows when reading the key.
 const READ_REASON: &str = "Apassy signs in to Apassy Connect with the key of this Mac.";
 
 /// `POST /v1/account`.
@@ -308,7 +308,9 @@ pub fn brain_sign_in_message(
 pub enum DeviceKeyError {
     /// The Keychain cannot be used by this build.
     Unavailable,
-    /// The owner cancelled Touch ID. Nothing changes.
+    /// macOS could not access the device key in the Keychain.
+    KeychainAccess,
+    /// The owner cancelled authentication.
     Cancelled,
     /// The item was there and cannot be read any more (the fingerprints changed). It is
     /// deleted: this Mac needs a new link or the recovery code.
@@ -321,6 +323,7 @@ impl From<DeviceKeyError> for ConnectError {
     fn from(error: DeviceKeyError) -> Self {
         match error {
             DeviceKeyError::Unavailable => Self::KeychainUnavailable,
+            DeviceKeyError::KeychainAccess => Self::KeychainAccess,
             DeviceKeyError::Cancelled => Self::Cancelled,
             DeviceKeyError::Lost => Self::KeyLost,
             DeviceKeyError::Failed(_) => Self::Local,
@@ -359,23 +362,14 @@ fn keychain_error(error: &NativeError) -> DeviceKeyError {
     match error.code() {
         Some(HelperErrorCode::KeychainUnavailable) => DeviceKeyError::Unavailable,
         Some(HelperErrorCode::Cancelled | HelperErrorCode::Fallback) => DeviceKeyError::Cancelled,
-        _ => DeviceKeyError::Failed(error.to_string()),
+        _ => DeviceKeyError::KeychainAccess,
     }
 }
 
 impl DeviceKeyStore for KeychainDeviceKeyStore {
     fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, DeviceKeyError> {
-        let state = self
-            .helper
-            .keychain_exists(KEYCHAIN_ACCOUNT)
-            .map_err(|error| keychain_error(&error))?;
-        if !state.exists {
-            return Ok(None);
-        }
-        if state.biometry_changed {
-            let _ = self.helper.keychain_delete(KEYCHAIN_ACCOUNT);
-            return Err(DeviceKeyError::Lost);
-        }
+        // The helper checks existence and any legacy fingerprint binding before
+        // reading. Only an absent item allows open_or_create to generate a key.
         match self.helper.keychain_read(KEYCHAIN_ACCOUNT, READ_REASON) {
             Ok(secret) => Ok(Some(Zeroizing::new(secret.expose().to_vec()))),
             Err(error) if error.code() == Some(HelperErrorCode::NotFound) => Ok(None),
@@ -427,7 +421,7 @@ impl MemoryKeyStore {
             .is_some()
     }
 
-    /// How many reads found a key (each is one Touch ID in the Keychain store).
+    /// How many reads found a key.
     pub fn reads(&self) -> usize {
         *self
             .reads
@@ -487,8 +481,8 @@ impl fmt::Debug for AccountSigner {
 }
 
 impl AccountSigner {
-    /// The key of this Mac, when the store has one (Touch ID in the Keychain store). A
-    /// stored document that is not a P-256 key of `ring` is [`ConnectError::KeyLost`].
+    /// The key of this Mac, when the store has one. A stored document that is not a
+    /// P-256 key of `ring` is [`ConnectError::KeyLost`].
     pub fn open(store: &dyn DeviceKeyStore) -> Result<Option<Self>, ConnectError> {
         match store.read()? {
             Some(document) => DeviceKey::from_pkcs8(document)
@@ -499,7 +493,7 @@ impl AccountSigner {
     }
 
     /// The key of this Mac, made once: the stored key, or a new key that is stored first.
-    /// A Touch ID that the owner cancels makes no key.
+    /// Cancelling authentication leaves the stored key alone.
     pub fn open_or_create(store: &dyn DeviceKeyStore) -> Result<Self, ConnectError> {
         if let Some(signer) = Self::open(store)? {
             return Ok(signer);

@@ -1,8 +1,9 @@
-// The Touch ID unlock key in the data protection keychain.
+// Device-only unlock keys in the data protection keychain.
 //
 // The item is a generic password with:
 // - kSecUseDataProtectionKeychain = true,
-// - SecAccessControl .biometryCurrentSet with
+// - SecAccessControl .biometryCurrentSet (vault/node) or .userPresence
+//   (new Connect keys) with
 //   kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
 // - the Apassy keychain access group from the helper entitlements.
 //
@@ -11,9 +12,10 @@
 // the helper has no access group, each keychain command returns
 // `keychain_unavailable`.
 //
-// kSecAttrGeneric holds the biometric state hash at store time. It is not a
-// secret. A different hash at read time means that the owner changed the
-// fingerprints, and the helper returns `biometry_changed` without a prompt.
+// Biometric-only items use kSecAttrGeneric for the biometric state hash at
+// store time. A different hash returns `biometry_changed` without a prompt.
+// New Connect keys have no hash: macOS may confirm user presence with Touch ID
+// or the Mac login password. Existing keys retain their original stored ACL.
 
 import Foundation
 import LocalAuthentication
@@ -21,6 +23,10 @@ import Security
 
 let keychainService = "com.wydrox.apassy.vault-unlock"
 let maxSecretBytes = 4096
+
+func isConnectDeviceKey(_ account: String) -> Bool {
+    account == "connect-account-device-key"
+}
 
 /// The first keychain access group in the signed entitlements of this
 /// process, or nil.
@@ -61,11 +67,11 @@ func keychainError(_ status: OSStatus, _ action: String) -> HelperError {
     case errSecItemNotFound:
         return HelperError(.notFound, "No Apassy unlock key is in the keychain.")
     case errSecUserCanceled:
-        return HelperError(.cancelled, "The owner or the system cancelled Touch ID.")
+        return HelperError(.cancelled, "The owner or the system cancelled keychain authentication.")
     case errSecAuthFailed:
-        return HelperError(.failed, "Touch ID did not confirm the owner.")
+        return HelperError(.failed, "Keychain authentication did not confirm the owner.")
     case errSecInteractionNotAllowed:
-        return HelperError(.failed, "The keychain cannot show the Touch ID prompt now (\(status)).")
+        return HelperError(.failed, "The keychain cannot show the authentication prompt now (\(status)).")
     case errSecNotAvailable:
         return HelperError(.keychainUnavailable, "The keychain is not available (\(status)).")
     default:
@@ -99,17 +105,20 @@ func findAttributes(group: String, account: String) throws -> Fields? {
 
 /// True when the stored biometric state differs from the current state.
 /// False when either state is unknown, for example when the Touch ID
-/// keyboard is not connected. A read then reports the Touch ID state.
+/// keyboard is not connected. The item's stored access control still applies
+/// to the data read, even when no state hash is available.
 func biometryChanged(attributes: Fields) -> Bool {
-    guard let current = currentBiometryStateHash(),
-          let stored = attributes[kSecAttrGeneric as String] as? Data, !stored.isEmpty
+    guard let stored = attributes[kSecAttrGeneric as String] as? Data, !stored.isEmpty,
+          let current = currentBiometryStateHash()
     else {
         return false
     }
     return stored != current
 }
 
-/// `keychain_store {account, secret_b64}`: replace the unlock key.
+/// `keychain_store {account, secret_b64}`: create a Connect key, or replace a
+/// biometric unlock key. Connect creation is insert-only, including for legacy
+/// items: a duplicate or failed operation must never replace their secret/ACL.
 func handleKeychainStore(_ request: Request) throws -> Fields {
     let account = try request.identifier("account")
     let encoded = try request.string("secret_b64")
@@ -118,15 +127,19 @@ func handleKeychainStore(_ request: Request) throws -> Fields {
     }
     defer { secret.resetBytes(in: 0..<secret.count) }
     let group = try requireAccessGroup()
-    // The item is only useful when Touch ID works now.
-    let context = try biometricContext()
-    let stateHash = context.domainState.biometry.stateHash ?? Data()
+    let connect = isConnectDeviceKey(account)
+    var stateHash: Data?
+    if !connect {
+        // Vault/node unlock remains tied to the enrolled fingerprint set.
+        let context = try biometricContext()
+        stateHash = context.domainState.biometry.stateHash ?? Data()
+    }
 
     var acError: Unmanaged<CFError>?
     guard let access = SecAccessControlCreateWithFlags(
         nil,
         kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
-        .biometryCurrentSet,
+        connect ? .userPresence : .biometryCurrentSet,
         &acError
     ) else {
         let detail = acError.map { String(describing: $0.takeRetainedValue()) } ?? "unknown"
@@ -134,16 +147,20 @@ func handleKeychainStore(_ request: Request) throws -> Fields {
     }
 
     let query = baseQuery(group: group, account: account)
-    let deleteStatus = SecItemDelete(query as CFDictionary)
-    if deleteStatus != errSecSuccess && deleteStatus != errSecItemNotFound {
-        throw keychainError(deleteStatus, "delete before store")
+    if !connect {
+        let deleteStatus = SecItemDelete(query as CFDictionary)
+        if deleteStatus != errSecSuccess && deleteStatus != errSecItemNotFound {
+            throw keychainError(deleteStatus, "delete before store")
+        }
     }
 
     var add = query
     add[kSecAttrAccessControl as String] = access
-    add[kSecAttrLabel as String] = "Apassy vault unlock key"
-    add[kSecAttrDescription as String] = "Apassy Touch ID unlock"
-    add[kSecAttrGeneric as String] = stateHash
+    add[kSecAttrLabel as String] = connect ? "Apassy Connect device key" : "Apassy vault unlock key"
+    add[kSecAttrDescription as String] = connect ? "Apassy Connect owner authentication" : "Apassy Touch ID unlock"
+    if let stateHash {
+        add[kSecAttrGeneric as String] = stateHash
+    }
     add[kSecValueData as String] = secret
     let status = SecItemAdd(add as CFDictionary, nil)
     guard status == errSecSuccess else {
@@ -152,11 +169,11 @@ func handleKeychainStore(_ request: Request) throws -> Fields {
     return ["ok": true, "access_group": group]
 }
 
-/// `keychain_read {account, reason, also_account?}`: show the Touch ID prompt and
+/// `keychain_read {account, reason, also_account?}`: authenticate the stored key and
 /// return the unlock key. With `also_account`, the helper then reads that item too with
-/// the same authenticated context and no second prompt (both items have the same
-/// access control): the Apassy Connect key that the vault unlock opens with it. The
-/// second read never fails the first: `also_status` says what it gave.
+/// the same authenticated context and no second prompt, when its stored access
+/// control accepts that context. The second read never fails the first:
+/// `also_status` says what it gave.
 func handleKeychainRead(_ request: Request) throws -> Fields {
     let account = try request.identifier("account")
     var also: String?
@@ -166,29 +183,34 @@ func handleKeychainRead(_ request: Request) throws -> Fields {
     let reason = try request.text("reason", min: 1, max: 200)
     let title = try request.authenticationTitle()
     let group = try requireAccessGroup()
+    let connect = isConnectDeviceKey(account)
     guard let attributes = try findAttributes(group: group, account: account) else {
         throw HelperError(.notFound, "No Apassy unlock key is in the keychain.")
     }
-    // Map an unusable Touch ID state before the keychain prompt.
-    _ = try biometricContext()
+    if !connect {
+        // Vault/node unlock continues to require Touch ID before its prompt.
+        _ = try biometricContext()
+    }
     if biometryChanged(attributes: attributes) {
         throw HelperError(.biometryChanged, "The Touch ID fingerprints changed after setup. Unlock with the passphrase and set up Touch ID again.")
     }
 
     let context = LAContext()
     context.localizedReason = reason
-    context.localizedFallbackTitle = ""
-    var acError: Unmanaged<CFError>?
-    guard let access = SecAccessControlCreateWithFlags(nil,
-        kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet, &acError) else {
-        throw HelperError(.internalError, "The helper could not create the unlock access control.")
-    }
     var embedded = false
-    if let outcome = evaluateInAuthPanel(context: context, title: title, reason: reason, evaluate: { reply in
-        context.evaluateAccessControl(access, operation: .useItem, localizedReason: reason, reply: reply)
-    }) {
-        try requireAuthPanelSuccess(outcome)
-        embedded = true
+    if !connect {
+        context.localizedFallbackTitle = ""
+        var acError: Unmanaged<CFError>?
+        guard let access = SecAccessControlCreateWithFlags(nil,
+            kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet, &acError) else {
+            throw HelperError(.internalError, "The helper could not create the unlock access control.")
+        }
+        if let outcome = evaluateInAuthPanel(context: context, title: title, reason: reason, evaluate: { reply in
+            context.evaluateAccessControl(access, operation: .useItem, localizedReason: reason, reply: reply)
+        }) {
+            try requireAuthPanelSuccess(outcome)
+            embedded = true
+        }
     }
     var query = baseQuery(group: group, account: account)
     query[kSecReturnData as String] = true
@@ -197,12 +219,15 @@ func handleKeychainRead(_ request: Request) throws -> Fields {
     if embedded {
         // Reuse the evaluated context without allowing another authentication UI.
         context.interactionNotAllowed = true
-    } else {
+    } else if !connect {
         context.invalidate()
         readContext = LAContext()
         readContext.localizedReason = reason
         readContext.localizedFallbackTitle = ""
     }
+    // Connect uses the standard secure system prompt and the item's real ACL.
+    // Do not synthesize/evaluate an ACL or hide the system password option. An
+    // old item with an empty/missing state hash still has its original ACL.
     query[kSecUseAuthenticationContext as String] = readContext
     var result: CFTypeRef?
     var status = SecItemCopyMatching(query as CFDictionary, &result)
@@ -218,6 +243,11 @@ func handleKeychainRead(_ request: Request) throws -> Fields {
         readContext = systemContext
         result = nil
         status = SecItemCopyMatching(query as CFDictionary, &result)
+    }
+    if status == errSecItemNotFound && connect {
+        // We already observed the item. A stale read is not permission to
+        // enroll a replacement key, even if a subsequent lookup cannot see it.
+        throw HelperError(.failed, "The existing Apassy Connect key could not be read. Its protection was not changed.")
     }
     if status == errSecItemNotFound, (try? findAttributes(group: group, account: account)) != nil {
         // The item is present but its access control no longer matches.
@@ -262,7 +292,10 @@ func readAlso(group: String, account: String, context: LAContext) -> Fields {
     guard status == errSecSuccess, var secret = result as? Data,
           (1...maxSecretBytes).contains(secret.count)
     else {
-        return ["also_status": status == errSecItemNotFound ? "not_found" : "not_read"]
+        // A disappearing Connect item must not be interpreted as permission to
+        // create a replacement. A standalone read can report the actual state.
+        let missing = status == errSecItemNotFound && !isConnectDeviceKey(account)
+        return ["also_status": missing ? "not_found" : "not_read"]
     }
     defer { secret.resetBytes(in: 0..<secret.count) }
     return ["also_status": "read", "also_secret_b64": secret.base64EncodedString()]
