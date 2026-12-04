@@ -1003,7 +1003,7 @@ mod tests {
             Failure::Other("apassy_agt_canary-secret".to_owned()),
             "config_write",
         );
-        assert_eq!(status_code(&Err(failure.into())), "config_write");
+        assert_eq!(status_code(&Err(failure)), "config_write");
         assert_eq!(
             status_code(&Err(Failure::App {
                 code: "apassy_agt_canary-secret".to_owned(),
