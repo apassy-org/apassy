@@ -3034,25 +3034,29 @@ fn read_body_max(request: &mut Request, method: &str, max: usize) -> RelayResult
     if method != "POST" && method != "PUT" {
         return Ok(Vec::new());
     }
-    let too_large = || {
-        RelayError::new(
-            codes::PAYLOAD_TOO_LARGE,
-            format!("The body is larger than {} KiB.", max / 1024),
-        )
-    };
     if request.body_length().is_some_and(|len| len > max) {
-        return Err(too_large());
+        return Err(body_too_large(max));
     }
+    read_limited_body(request.as_reader(), max)
+}
+
+fn read_limited_body(reader: &mut dyn Read, max: usize) -> RelayResult<Vec<u8>> {
     let mut body = Vec::new();
-    request
-        .as_reader()
+    reader
         .take(max as u64 + 1)
         .read_to_end(&mut body)
         .map_err(|_| RelayError::invalid("The body cannot be read."))?;
     if body.len() > max {
-        return Err(too_large());
+        return Err(body_too_large(max));
     }
     Ok(body)
+}
+
+fn body_too_large(max: usize) -> RelayError {
+    RelayError::new(
+        codes::PAYLOAD_TOO_LARGE,
+        format!("The body is larger than {} KiB.", max / 1024),
+    )
 }
 
 /// `PUT /v1/feed` declares its length (400 without `Content-Length` or with
@@ -3635,6 +3639,20 @@ fn to_value<T: serde::Serialize>(value: &T) -> RelayResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_webhook_body_stream_stops_one_byte_above_the_limit() {
+        let max = crate::server::stripe::MAX_WEBHOOK_BODY;
+        let mut reader = std::io::Cursor::new(vec![b' '; max + 32]);
+
+        let error = read_limited_body(&mut reader, max).unwrap_err();
+
+        assert_eq!(
+            (error.code, error.status()),
+            (codes::PAYLOAD_TOO_LARGE, 413)
+        );
+        assert_eq!(reader.position(), (max + 1) as u64);
+    }
 
     fn team_core() -> (tempfile::TempDir, Arc<Hub>, Arc<Core>) {
         let dir = tempfile::tempdir().unwrap();
