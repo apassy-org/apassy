@@ -773,6 +773,54 @@ mod tests {
     }
 
     #[test]
+    fn the_brain_rows_change_how_it_starts_and_refuse_other_times() {
+        use crate::broker::model_server::{BouncerSettings, Host, Layout, ModelServer};
+        let (mut app, dir) = unlocked_app();
+        let settings_path = dir.path().join("bouncer.json");
+        // No uv, no LaunchAgent, and no installed model.
+        app.model_server = Some(ModelServer::start_with_host(
+            Some(settings_path.clone()),
+            BouncerSettings::load(&settings_path),
+            Layout {
+                script: None,
+                laya_dir: dir.path().join("laya"),
+                checkpoints: Vec::new(),
+                log: dir.path().join("bouncer.log"),
+            },
+            Host::none(),
+        ));
+        let answer = call(&mut app, json!({"method": "bouncer"}));
+        let brain = &ok(&answer)["brain"];
+        assert_eq!(brain["start"]["value"], "when_needed", "{brain}");
+        assert_eq!(brain["start"]["options"].as_array().unwrap().len(), 4);
+        assert_eq!(brain["idle"]["options"], json!([10, 30, 60]));
+
+        let idle = call(&mut app, json!({"method": "bouncer_idle", "minutes": 10}));
+        assert_eq!(idle["ok"], true, "{idle}");
+        let odd = call(&mut app, json!({"method": "bouncer_idle", "minutes": 7}));
+        assert_eq!(odd["ok"], false, "{odd}");
+        let off = call(
+            &mut app,
+            json!({"method": "bouncer_start_mode", "mode": "off"}),
+        );
+        assert_eq!(off["ok"], true, "{off}");
+        let answer = call(&mut app, json!({"method": "bouncer"}));
+        let brain = &ok(&answer)["brain"];
+        assert_eq!(brain["state"], "Off", "{brain}");
+        assert!(brain["idle"].is_null(), "no idle stop while off");
+        let wrong = call(
+            &mut app,
+            json!({"method": "bouncer_start_mode", "mode": "always"}),
+        );
+        assert_eq!(wrong["ok"], false);
+        let action = call(
+            &mut app,
+            json!({"method": "bouncer_brain", "action": "nope"}),
+        );
+        assert_eq!(action["ok"], false);
+    }
+
+    #[test]
     fn every_call_is_refused_while_locked() {
         let (mut app, _dir) = unlocked_app();
         call(&mut app, json!({"method": "bouncer_hosting_open"}));
