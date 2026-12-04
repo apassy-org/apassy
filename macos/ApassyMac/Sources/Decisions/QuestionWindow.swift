@@ -97,7 +97,7 @@ private struct QuestionWindowContent: View {
                         HStack(spacing: 6) {
                             Text(item.name)
                             if item.production { ProductionLabel() }
-                            else if item.unconfirmed { DecisionTag(text: "Environment Unknown") }
+                            else if item.unconfirmed { TagLabel(text: "Environment Unknown") }
                         }
                     }
                     if let request = question.userRequest {

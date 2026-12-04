@@ -15,7 +15,7 @@ import AppKit
 ///   d=$(mktemp -d); mkdir -m 700 $d/home $d/data    # short: the owner socket's path
 ///   HOME=$d/home APASSY_DEBUG_DATA_DIR=$d/data "…/Apassy Preview" -ApassySelfTest report.json
 ///
-/// `-ApassySelfTestOpen <vault|decisions|agents>` with `-ApassySnapshot`: open the
+/// `-ApassySelfTestOpen <vault|decisions|history|agents|activity>` with `-ApassySnapshot`: open the
 /// self-test vault at that place for a snapshot of the real backend instead.
 ///
 /// Only with a dev backend (`APASSY_CORE_PROFILE=dev`, `APASSY_DEV_CORE`): a release one
@@ -396,6 +396,12 @@ final class SelfTest {
         await refreshItems()
         switch place {
         case "decisions": app.place = .decisions
+        case "history":
+            app.place = .decisions
+            app.decisions.mode = .history
+        case "activity":
+            app.place = .agents
+            app.agents.mode = .activity
         case "agents":
             app.place = .agents
             if let key = (try? await app.call("agents", as: AgentsListing.self))?.agents.first?.key {

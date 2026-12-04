@@ -18,7 +18,7 @@ struct QuestionDetail: View {
                 Section {
                     QuestionFacts(decision: decision, question: question)
                 } header: {
-                    DecisionHeader(title: question.headline) {
+                    PageHeader(title: question.headline) {
                         AgentMark(name: decision.agent, remote: decision.isRemoteAgent, size: 52)
                     } line: {
                         Text("\(question.project) · ")
@@ -63,7 +63,7 @@ struct QuestionDetail: View {
                     }
                 }
             }
-            .confirmationDialog("Disconnect \(decision.agent)?", isPresented: $disconnecting) {
+            .confirmationDialog("Disconnect “\(decision.agent)”?", isPresented: $disconnecting) {
                 Button("Disconnect", role: .destructive) { send("disconnect") }
             } message: {
                 Text("Apassy denies this question, and the token of the agent stops working at once. You can connect it again later in Agents.")
@@ -91,8 +91,8 @@ private struct QuestionFacts: View {
                 HStack(spacing: 6) {
                     Text(item.name).textSelection(.enabled)
                     if item.production { ProductionLabel() }
-                    else if item.unconfirmed { DecisionTag(text: "Environment Unknown") }
-                    if item.alwaysAsk { DecisionTag(text: "Always Ask") }
+                    else if item.unconfirmed { TagLabel(text: "Environment Unknown") }
+                    if item.alwaysAsk { TagLabel(text: "Always Ask") }
                 }
             }
         }
@@ -105,14 +105,14 @@ private struct QuestionFacts: View {
             LabeledContent("Agent") {
                 HStack(spacing: 6) {
                     Text(decision.agent)
-                    DecisionTag(text: "Remote")
+                    TagLabel(text: "Remote")
                 }
             }
         }
         LabeledContent("Action", value: question.action)
         LabeledContent("Project", value: question.project)
         if !question.sendsTo.isEmpty {
-            LabeledContent("Sends To") {
+            LabeledContent("Sends to") {
                 Text(question.sendsTo.joined(separator: ", ")).textSelection(.enabled)
             }
         }
@@ -130,7 +130,7 @@ private struct QuestionSections: View {
                     Text("“\(request)” (\(question.requestSource))").textSelection(.enabled)
                     if question.cloud {
                         Spacer()
-                        DecisionTag(text: "Not Verified")
+                        TagLabel(text: "Not Verified")
                     }
                 }
                 if let other = question.agentRequest {
@@ -164,32 +164,63 @@ struct QuestionAnswers: View {
     let window: Bool
 
     var body: some View {
-        let answers = question.answers
+        // A narrow window puts the main answer on a row of its own: its label (the scope
+        // it remembers) must never be cut.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                leading
+                Spacer(minLength: 8)
+                others
+                prominent
+            }
+            VStack(alignment: .trailing, spacing: 8) {
+                HStack(spacing: 8) {
+                    leading
+                    Spacer(minLength: 8)
+                    others
+                }
+                prominent
+            }
+        }
+    }
+
+    @ViewBuilder private var leading: some View {
         Button("Deny", role: .destructive) { send("deny") }
             .help(comment.isEmpty ? "Deny this run" : "Deny this run and send the comment")
-        if let classify = answers.classify, !window, let note = classify.note {
+        if let classify = question.answers.classify, !window, let note = classify.note {
             Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(2)
         }
-        Spacer(minLength: 8)
+    }
+
+    /// The answers beside the main one.
+    @ViewBuilder private var others: some View {
+        let answers = question.answers
         if let classify = answers.classify {
             if classify.others > 0 { Button("Allow Once") { send("once") } }
             Button("Allow as Prod") { send("mark_production") }
                 .help("Label \(classify.name) as production and allow this run")
+        } else if answers.program {
+            Button("Allow Once") { send("once") }
+        } else {
+            allowOnce
+        }
+    }
+
+    /// The main answer, prominent.
+    @ViewBuilder private var prominent: some View {
+        let answers = question.answers
+        if let classify = answers.classify {
             Button("Allow as Dev") { send("development") }
                 .buttonStyle(.borderedProminent)
                 .help("Label \(classify.name) as development and allow this run")
         } else if answers.program {
-            Button("Allow Once") { send("once") }
             Button("Allow This Program") { send("program") }
                 .buttonStyle(.borderedProminent)
-        } else {
-            allowOnce
-            if let primary = answers.primary {
-                Button(primary.label) { send(primary.answer) }
-                    .buttonStyle(.borderedProminent)
-                    .tint(primary.production ? .red : nil)
-                    .lineLimit(1)
-            }
+        } else if let primary = answers.primary {
+            Button(primary.label) { send(primary.answer) }
+                .buttonStyle(.borderedProminent)
+                .tint(primary.production ? .red : nil)
+                .lineLimit(1)
         }
     }
 
@@ -250,7 +281,7 @@ struct ConnectDetail: View {
                     }
                     DecisionNote(text: "Deny unless you just added Apassy to \(decision.agent).", tone: "warning")
                 } header: {
-                    DecisionHeader(title: decision.title) {
+                    PageHeader(title: decision.title) {
                         AgentMark(name: decision.agent, remote: true, size: 52)
                     } line: {
                         Text("\(connect.mac) · ")
@@ -287,7 +318,7 @@ struct AccessDetail: View {
                     ForEach(access.notes, id: \.self) { DecisionNote(text: $0, tone: "warning") }
                     Text(access.line).foregroundStyle(.secondary)
                 } header: {
-                    DecisionHeader(title: access.headline) {
+                    PageHeader(title: access.headline) {
                         AgentMark(name: decision.agent, remote: false, size: 52)
                     } line: {
                         if let deadline = model.deadline(of: decision) {
@@ -338,7 +369,7 @@ struct LegacyDetail: View {
                     Text(legacy.created).foregroundStyle(.secondary)
                     Text("This old note has no complete scope. It cannot allow access from an iPhone.")
                 } header: {
-                    DecisionHeader(title: legacy.headline) {
+                    PageHeader(title: legacy.headline) {
                         AgentMark(name: decision.agent, remote: false, size: 52)
                     } line: {
                         Text("Legacy access note")
@@ -382,7 +413,7 @@ struct RequestDetail: View {
                     LabeledContent("For") { Text(request.purpose).textSelection(.enabled) }
                     GetItAtRows(whereToGet: request.whereToGet, domains: request.domains)
                     if !request.remote {
-                        Picker("Saves To", selection: $folder) {
+                        Picker("Saves to", selection: $folder) {
                             Text("Top Level").tag(String?.none)
                             ForEach(folderChoices, id: \.id) { choice in
                                 Text(choice.path).tag(String?.some(choice.id))
@@ -390,7 +421,7 @@ struct RequestDetail: View {
                         }
                     }
                 } header: {
-                    DecisionHeader(title: request.headline) {
+                    PageHeader(title: request.headline) {
                         AgentMark(name: decision.agent, remote: false, size: 52)
                     } line: {
                         Text(request.asker.map { "\(request.project) · from \($0)" } ?? request.project)
@@ -526,7 +557,7 @@ private struct DetectedRow: View {
                     Text(detected.line ?? "").font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if detected.production == true { ProductionLabel() } else { DecisionTag(text: "Development") }
+                if detected.production == true { ProductionLabel() } else { TagLabel(text: "Development") }
             }
         default:
             DecisionNote(text: "The text has \(detected.count) credentials. Paste one for this request.", tone: "warning")
@@ -540,7 +571,7 @@ private struct GetItAtRows: View {
     let domains: [String]
 
     var body: some View {
-        LabeledContent("Get It At") {
+        LabeledContent("Get it at") {
             if domains.isEmpty {
                 Text(whereToGet.isEmpty ? "The agent did not say" : "No domain in the text").foregroundStyle(.secondary)
             } else {
@@ -570,7 +601,7 @@ struct SuggestionDetail: View {
                 Section {
                     DecisionFactRows(facts: suggestion.facts)
                 } header: {
-                    DecisionHeader(title: suggestion.headline) {
+                    PageHeader(title: suggestion.headline) {
                         ProviderTile(name: decision.title, service: "", kind: suggestion.itemKind, size: 52)
                     } line: {
                         Text("Apassy noticed this from how agents use it.")
@@ -629,7 +660,7 @@ struct MailTaskDetail: View {
                     Text("Review a task locally before the bouncer can decide its sends. A task never approves a send by itself.")
                         .foregroundStyle(.secondary)
                 } header: {
-                    DecisionHeader(title: decision.title) {
+                    PageHeader(title: decision.title) {
                         AgentMark(name: decision.agent, remote: false, size: 52)
                     } line: {
                         Text("\(decision.subtitle) · ")
@@ -687,7 +718,7 @@ struct PastDetail: View {
                     DecisionFactRows(facts: past.facts)
                 }
             } header: {
-                DecisionHeader(title: past.title) {
+                PageHeader(title: past.title) {
                     AgentMark(name: past.agent, remote: past.remoteAgent, size: 52)
                 } line: {
                     Text(past.line)

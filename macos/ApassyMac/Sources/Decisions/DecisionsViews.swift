@@ -95,7 +95,7 @@ private struct OpenSections: View {
             }
             section("Waiting", list.waiting)
             section("Access Requests", list.access)
-            section("Requests", list.requests)
+            section("Credential Requests", list.requests)
             section("Legacy Access Notes", list.legacy)
             section("Suggestions", list.suggestions)
         }
@@ -141,6 +141,7 @@ private struct DecisionRowView: View {
             }
         }
         .frame(minHeight: 40)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -191,6 +192,7 @@ private struct HistoryRowView: View {
             }
         }
         .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -334,7 +336,7 @@ struct DecisionDetailView: View {
                     ProgressView()
                 }
             } else if let list = model.list {
-                WeekView(list: list)
+                WeekView(list: list, waits: !model.openDecisions.isEmpty)
             } else {
                 ProgressView()
             }
@@ -346,15 +348,20 @@ struct DecisionDetailView: View {
 /// With nothing selected: "All Clear" and the week (frames 10a and 9c).
 private struct WeekView: View {
     let list: DecisionsList
+    /// Something waits in the list: "All Clear" would not be true.
+    let waits: Bool
 
     var body: some View {
         let week = list.week
         Form {
-            if list.receiveProblem == nil, !week.firstRun {
+            if list.receiveProblem == nil, !week.firstRun, !waits {
                 Section {
-                    Label("All Clear", systemImage: "checkmark.circle.fill")
-                        .font(.headline)
-                        .foregroundStyle(.green, .primary)
+                    Label {
+                        Text("All Clear")
+                    } icon: {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    }
+                    .font(.headline)
                 }
             }
             Section("This Week") {
@@ -424,37 +431,16 @@ private struct DecisionStatTile: View {
 
 // MARK: - Parts
 
-/// The round mark of an agent: its initials, with a cloud for a remote agent.
+/// The mark of an agent in Decisions: the same tile as in Agents. A decision names the
+/// agent, not its client: the client comes from the name ("Claude Code", "Codex").
 struct AgentMark: View {
     let name: String
     let remote: Bool
     let size: CGFloat
 
     var body: some View {
-        Circle()
-            .fill(.quaternary)
-            .overlay {
-                Text(initials)
-                    .font(.system(size: size * 0.4, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.secondary)
-            }
-            .frame(width: size, height: size)
-            .overlay(alignment: .bottomTrailing) {
-                if remote {
-                    Image(systemName: "cloud.fill")
-                        .font(.system(size: size * 0.32))
-                        .foregroundStyle(.blue)
-                        .background(Circle().fill(.background).padding(-1))
-                        .accessibilityLabel("Remote agent")
-                }
-            }
-            .accessibilityHidden(!remote)
-    }
-
-    private var initials: String {
-        let words = name.split { !$0.isLetter && !$0.isNumber }.prefix(2)
-        let letters = words.compactMap(\.first).map(String.init).joined()
-        return letters.isEmpty ? "?" : letters.uppercased()
+        let client = AgentClient.allCases.first { $0 != .other && name.localizedCaseInsensitiveContains($0.name) } ?? .other
+        AgentTile(name: name, client: client.rawValue, remote: remote, size: size)
     }
 }
 
@@ -477,68 +463,6 @@ struct DecisionCountdown: View {
     static func clock(_ left: TimeInterval) -> String {
         let seconds = Int(left.rounded(.up))
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
-    }
-}
-
-/// "Production" with its mark: red, and never by color only.
-struct ProductionLabel: View {
-    var compact = false
-
-    var body: some View {
-        Label("Production", systemImage: "exclamationmark.triangle.fill")
-            .labelStyle(ProductionStyle(compact: compact))
-            .font(compact ? .caption : .callout.weight(.medium))
-            .foregroundStyle(.red)
-            .help("Production credential")
-    }
-}
-
-/// A small label in a capsule: "Always ask", "Environment unknown".
-struct DecisionTag: View {
-    let text: String
-
-    var body: some View {
-        Text(text)
-            .font(.caption.weight(.medium))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(.quaternary, in: Capsule())
-    }
-}
-
-/// The icon only in a row of the list, the icon and the word in a detail.
-private struct ProductionStyle: LabelStyle {
-    let compact: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 3) {
-            configuration.icon
-            if !compact { configuration.title }
-        }
-    }
-}
-
-/// The header of a detail: the mark, the title, and the line under it.
-struct DecisionHeader<Mark: View, Line: View>: View {
-    let title: String
-    @ViewBuilder let mark: Mark
-    @ViewBuilder let line: Line
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 14) {
-            mark
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                HStack(spacing: 0) { line }
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .textCase(nil)
-        .padding(.bottom, 6)
     }
 }
 

@@ -84,7 +84,7 @@ struct ImportSheet: View {
         .fileImporter(isPresented: $choosing, allowedContentTypes: Self.types) { result in
             if case .success(let url) = result { read(url) }
         }
-        .sheet(isPresented: $showingDuplicates) { DuplicatesSheet() }
+        .sheet(isPresented: $showingDuplicates) { DuplicatesSheet().ownerCheckSheet(window: "sheet") }
     }
 
     // MARK: Step 1: the export file
@@ -213,7 +213,7 @@ struct ImportSheet: View {
                     } header: {
                         Text("Duplicates")
                     } footer: {
-                        Text("Merge keeps one item and archives the others.")
+                        Text("Merge keeps one credential and archives the others.")
                     }
                 }
                 if let file = report.file {
@@ -253,6 +253,8 @@ struct ImportSheet: View {
             }
             .padding(20)
         }
+        // Escape closes the report, as "Done" does.
+        .onExitCommand { dismiss() }
     }
 
     @ViewBuilder private var errorLine: some View {

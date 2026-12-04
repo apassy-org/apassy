@@ -2,9 +2,10 @@ import SwiftUI
 
 extension View {
     /// The owner check of every guarded action, as a sheet over ONE window: the window
-    /// that was in front when the check opened (`window` names it), else the main window.
-    /// A check of the floating question window shows there instead
-    /// (`OwnerCheckState.question`).
+    /// that was in front when the check opened, else the window or sheet that opened
+    /// last. Each sheet of the main window hosts it too (`window` names the place), so a
+    /// check shows over any sheet, never behind it. A check of the floating question
+    /// window shows there instead (`OwnerCheckState.question`).
     func ownerCheckSheet(window: String) -> some View {
         modifier(OwnerCheckPresenter(window: window))
     }
@@ -14,6 +15,8 @@ private struct OwnerCheckPresenter: ViewModifier {
     @Environment(AppModel.self) private var model
     @Environment(\.controlActiveState) private var activeState
     let window: String
+    /// This host among all: two sheets of the same kind can be open at once.
+    @State private var id = UUID().uuidString
 
     private var check: OwnerCheckState? {
         model.state?.ownerCheck.flatMap { $0.question ? nil : $0 }
@@ -21,30 +24,44 @@ private struct OwnerCheckPresenter: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .onAppear { model.ownerCheckHosts.append(id) }
+            .onDisappear {
+                model.ownerCheckHosts.removeAll { $0 == id }
+                // A sheet that closes hands an open check to the host below it.
+                if model.ownerCheckWindow == id { model.ownerCheckWindow = nil }
+            }
             .onChange(of: check != nil, initial: true) { _, open in
-                guard open else {
-                    model.ownerCheckWindow = nil
-                    return
-                }
-                if activeState == .key {
-                    model.ownerCheckWindow = window
-                } else if window == "main" {
-                    // No window of Apassy is in front (a check from the command line or
-                    // the browser): the main window shows it, unless another claims it.
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(150))
-                        if model.ownerCheckWindow == nil, check != nil { model.ownerCheckWindow = window }
-                    }
-                }
+                if open { claim() } else { model.ownerCheckWindow = nil }
+            }
+            .onChange(of: model.ownerCheckWindow) { _, owner in
+                if owner == nil, check != nil { claim() }
             }
             .sheet(isPresented: Binding(
-                get: { check != nil && model.ownerCheckWindow == window },
-                set: { shown in if !shown { Task { await model.runState("owner_check_cancel") } } }
+                get: { check != nil && model.ownerCheckWindow == id },
+                // Escape is the sheet's Cancel button. A sheet that closes with its host
+                // cancels nothing: the check moves to the next host (`onDisappear`).
+                set: { _ in }
             )) {
                 if let check {
                     OwnerCheckView(check: check)
                 }
             }
+    }
+
+    /// The key window shows the check at once. With none of Apassy in front (a check from
+    /// the command line or the browser) the host that opened last shows it: the topmost
+    /// sheet, else the window.
+    private func claim() {
+        if activeState == .key {
+            model.ownerCheckWindow = id
+            return
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(150))
+            if model.ownerCheckWindow == nil, check != nil, model.ownerCheckHosts.last == id {
+                model.ownerCheckWindow = id
+            }
+        }
     }
 }
 
@@ -61,15 +78,20 @@ struct OwnerCheckView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
-                Image(systemName: "lock.shield.fill")
+                // Touch ID first when the Mac has it: it starts at once (`onAppear`).
+                Image(systemName: check.touchId ? "touchid" : "lock.shield.fill")
                     .font(.system(size: 30))
                     .foregroundStyle(.tint)
                     .symbolRenderingMode(.hierarchical)
-                Text("Confirm That It’s You")
-                    .font(.title3.weight(.semibold))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Confirm That It’s You")
+                        .font(.title3.weight(.semibold))
+                    Text(check.action)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            Text(check.action)
-                .fixedSize(horizontal: false, vertical: true)
 
             if !check.variables.isEmpty {
                 Grid(alignment: .leading, verticalSpacing: 4) {
@@ -104,7 +126,8 @@ struct OwnerCheckView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                SecureField("Passphrase", text: $passphrase)
+                SecureField("Passphrase", text: $passphrase,
+                            prompt: Text(check.touchId ? "Or type your passphrase" : "Passphrase"))
                     .textFieldStyle(.roundedBorder)
                     .focused($focused)
                     .disabled(running || !check.ready)

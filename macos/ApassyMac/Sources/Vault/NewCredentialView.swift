@@ -385,12 +385,7 @@ private struct PastedRowView: View {
             }
             Spacer(minLength: 4)
             if let cap = row.cap {
-                Text(cap.label)
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .foregroundStyle(cap.production ? .red : .secondary)
-                    .background(cap.production ? Color.red.opacity(0.12) : Color.secondary.opacity(0.12), in: Capsule())
+                if cap.production { ProductionLabel() } else { TagLabel(text: cap.label) }
             }
         }
         .opacity(kept ? 1 : 0.5)

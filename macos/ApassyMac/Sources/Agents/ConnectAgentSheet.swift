@@ -17,16 +17,16 @@ private struct AgentsSheets: ViewModifier {
         @Bindable var model = model
         content
             .sheet(isPresented: $model.showingConnect, onDismiss: { Task { await model.runPending() } }) {
-                ConnectAgentSheet()
+                ConnectAgentSheet().ownerCheckSheet(window: "sheet")
             }
             .sheet(isPresented: $model.showingToken) {
-                AgentTokenSheet()
+                AgentTokenSheet().ownerCheckSheet(window: "sheet")
             }
             .sheet(item: $model.choosing, onDismiss: { Task { await model.runPending() } }) { target in
-                ChooseCredentialsSheet(target: target)
+                ChooseCredentialsSheet(target: target).ownerCheckSheet(window: "sheet")
             }
             .confirmationDialog(
-                "Disconnect \(model.disconnecting?.name ?? "the Agent")?",
+                "Disconnect “\(model.disconnecting?.name ?? "")”?",
                 isPresented: Binding(get: { model.disconnecting != nil }, set: { if !$0 { model.disconnecting = nil } }),
                 presenting: model.disconnecting
             ) { target in
@@ -38,7 +38,7 @@ private struct AgentsSheets: ViewModifier {
                      : "Its token stops working at once. You can connect the agent again later.")
             }
             .confirmationDialog(
-                "Rotate the Token of \(model.rotating?.name ?? "the Agent")?",
+                "Rotate the Token of “\(model.rotating?.name ?? "")”?",
                 isPresented: Binding(get: { model.rotating != nil }, set: { if !$0 { model.rotating = nil } }),
                 presenting: model.rotating
             ) { target in
@@ -71,7 +71,7 @@ private struct StepHeader: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Step \(step) of 3")
-            Text(title).font(.title2.weight(.semibold))
+            Text(title).font(.headline)
             Text(subtitle)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -373,7 +373,7 @@ private struct ChooseCredentialsSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Choose What \(target.name) Can See").font(.title2.weight(.semibold))
+            Text("Choose What \(target.name) Can See").font(.headline)
             Text("It sees the names, never the values. Every use still asks the bouncer.")
                 .foregroundStyle(.secondary)
             TextField("Search", text: $search, prompt: Text("Search"))
