@@ -47,7 +47,7 @@ struct QuestionWindow: View {
                     .id(decision.id)
             } else {
                 ContentUnavailableView("Nothing Waits", systemImage: "checkmark.shield")
-                    .frame(width: 440, height: 200)
+                    .frame(width: 480, height: 200)
             }
         }
         .background(AllSpaces())
@@ -118,7 +118,7 @@ private struct QuestionWindowContent: View {
                 .font(.callout)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxHeight: 130)
+            .frame(maxHeight: 160)
             Divider()
             if let check {
                 WindowCheck(decision: decision, check: check, action: checkAction ?? check.action, comment: $comment)
@@ -134,7 +134,7 @@ private struct QuestionWindowContent: View {
             }
         }
         .padding(16)
-        .frame(width: 440)
+        .frame(width: 480)
         .fixedSize(horizontal: false, vertical: true)
     }
 }

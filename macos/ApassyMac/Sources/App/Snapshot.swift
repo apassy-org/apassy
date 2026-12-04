@@ -21,6 +21,16 @@ enum Snapshot {
                 }
             }
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            // An accessory app without saved window state opens no window at launch: ask
+            // for the main one as a click on the Dock icon does (a reopen event to itself).
+            guard !NSApp.windows.contains(where: { $0.isVisible && $0.contentView != nil }) else { return }
+            let reopen = NSAppleEventDescriptor(
+                eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEReopenApplication),
+                targetDescriptor: NSAppleEventDescriptor(processIdentifier: getpid()),
+                returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+            _ = try? reopen.sendEvent(options: [.noReply], timeout: 1)
+        }
         if arguments.contains("-ApassyOpenSettings") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 // The app menu's "Settings…" item (⌘,), as the owner opens it.

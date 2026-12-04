@@ -18,6 +18,7 @@ struct ApassyMacApp: App {
                 .task { delegate.model.start() }
         }
         .defaultSize(width: 1180, height: 760)
+        .defaultLaunchBehavior(.presented)
         .commands {
             AppCommands(model: delegate.model)
             VaultCommands(model: delegate.model)

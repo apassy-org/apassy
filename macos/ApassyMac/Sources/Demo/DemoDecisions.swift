@@ -276,7 +276,7 @@ actor DemoDecisions: DemoArea {
         let credential = row.title.components(separatedBy: " · ").last ?? ""
         return PastDecision(
             id: row.id, agent: row.agent, remoteAgent: row.remoteAgent, title: row.title,
-            line: "\(row.outcome) · acme-billing · \(row.meta == "14:02" ? "12 minutes ago" : "earlier")",
+            line: "\(row.outcome) · acme-billing · \(row.meta.contains(":") ? "today at \(row.meta)" : row.meta)",
             denied: row.denied,
             facts: [.init(label: "Environment", value: row.envName), .init(label: "Agent", value: row.agent),
                     .init(label: "Credential", value: credential), .init(label: "Project", value: "acme-billing"),

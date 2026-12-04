@@ -26,9 +26,6 @@ struct DecisionsListView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                if model.mode == .history, let history = model.list?.history, !history.noneYet {
-                    HistoryFilterBar(history: history)
-                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -152,6 +149,11 @@ private struct HistorySections: View {
 
     var body: some View {
         if let history = model.list?.history {
+            if !history.noneYet {
+                HistoryFilterBar(history: history)
+                    .selectionDisabled()
+                    .listRowSeparator(.hidden)
+            }
             ForEach(history.groups, id: \.title) { group in
                 Section(group.title) {
                     ForEach(group.rows) { row in
@@ -577,7 +579,7 @@ struct DecisionsScenes: Scene {
     let model: AppModel
 
     var body: some Scene {
-        Window("Question", id: QuestionWindow.id) {
+        Window("Agent Question", id: QuestionWindow.id) {
             QuestionWindow()
                 .environment(model)
                 .environment(model.decisions)
@@ -587,6 +589,8 @@ struct DecisionsScenes: Scene {
         .windowStyle(.titleBar)
         .defaultPosition(.top)
         .restorationBehavior(.disabled)
-        //DLB
+        .defaultLaunchBehavior(.suppressed)
+        // Not in the Window menu: the window shows itself while a question waits.
+        .commandsRemoved()
     }
 }

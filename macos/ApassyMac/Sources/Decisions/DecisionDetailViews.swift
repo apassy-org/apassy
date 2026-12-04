@@ -412,8 +412,6 @@ struct RequestDetail: View {
                         SecureField("Key", text: $paste, prompt: Text("Paste the key"))
                             .font(.body.monospaced())
                         if let detected, !paste.isEmpty { DetectedRow(detected: detected, name: decision.title) }
-                    } header: {
-                        Text("Key")
                     }
                 }
                 Section {
@@ -506,7 +504,7 @@ private struct FieldInput: View {
     }
 
     @ViewBuilder private var label: some View {
-        Text(field.name)
+        Text(field.name).font(.body)
         if let env = field.envName { Text(env).font(.caption.monospaced()) }
     }
 }
