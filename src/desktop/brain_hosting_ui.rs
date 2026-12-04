@@ -291,7 +291,7 @@ pub(crate) enum RunsOnAction {
 }
 
 /// The stored hosting choice of the open vault. `None`: the vault is locked.
-fn stored_host(app: &DesktopApp) -> Option<Result<Option<BouncerHost>, String>> {
+pub(crate) fn stored_host(app: &DesktopApp) -> Option<Result<Option<BouncerHost>, String>> {
     let shared = app.owner_ui.session.shared_vault();
     let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
     let vault = guard.as_ref().filter(|vault| !vault.is_locked())?;

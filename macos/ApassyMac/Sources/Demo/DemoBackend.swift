@@ -50,6 +50,7 @@ actor DemoBackend: Backend {
         ("settings", DemoSettings()),
         ("devices", DemoDevices()),
         ("connect", DemoConnect.shared),
+        ("bouncer", DemoBouncer()),
     ]
 
     /// `-ApassyDemoUnlocked` starts on the list, for screenshots.

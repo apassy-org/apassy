@@ -582,7 +582,7 @@ fn shortcuts_section(ui: &mut egui::Ui) {
 
 /// The hover text and the description of the "Today" row of Settings › Bouncer: what
 /// "failed" counts.
-const TODAY_FAILED_HELP: &str = "Failed: bouncer brain or readiness errors, or questions left unanswered. These can also count as asked.";
+pub(crate) const TODAY_FAILED_HELP: &str = "Failed: bouncer brain or readiness errors, or questions left unanswered. These can also count as asked.";
 
 /// "Today" in Settings › Bouncer, label and value as the rows beside it: what the
 /// bouncer allowed, what asked you, and what failed today. What "failed" counts is the
@@ -646,7 +646,7 @@ fn reason_rows(
 
 /// UTC bounds of the owner's calendar day. Resolve both boundaries in the system
 /// timezone: subtracting today's offset or adding 24 hours fails on DST days.
-fn local_day_bounds(now: u64) -> Option<(u64, u64)> {
+pub(crate) fn local_day_bounds(now: u64) -> Option<(u64, u64)> {
     local_day_bounds_with(now, |at| time::UtcOffset::local_offset_at(at).ok())
 }
 
@@ -733,7 +733,24 @@ fn broker_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
         std::time::Duration::from_secs(5)
     });
     match action {
-        Some(ModelAction::Settings(settings)) => {
+        Some(ModelAction::Copy(text)) => {
+            ui.ctx().copy_text(text);
+            app.set_ok("The commands are copied. Paste them in Terminal.");
+        }
+        Some(action) => apply_model_action(app, &server, action),
+        None => {}
+    }
+}
+
+/// Run what the owner chose in the rows of the model server. `Copy` is the window's own:
+/// it puts the text on its pasteboard.
+pub(crate) fn apply_model_action(
+    app: &mut DesktopApp,
+    server: &std::sync::Arc<crate::broker::model_server::ModelServer>,
+    action: ModelAction,
+) {
+    match action {
+        ModelAction::Settings(settings) => {
             let off = settings.start == StartMode::Off;
             match server.set_settings(settings) {
                 Ok(()) if off => app.set_note("The bouncer brain is off. Every run waits for you."),
@@ -741,18 +758,18 @@ fn broker_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
                 Err(err) => app.set_err(format!("Apassy cannot save the bouncer setting: {err}")),
             }
         }
-        Some(ModelAction::Start) => server.start_now(),
-        Some(ModelAction::Stop) => server.stop(),
-        Some(ModelAction::Install) => {
+        ModelAction::Start => server.start_now(),
+        ModelAction::Stop => server.stop(),
+        ModelAction::Install => {
             if let Err(err) = server.install() {
                 app.set_err(err);
             }
         }
-        Some(ModelAction::CancelInstall) => {
+        ModelAction::CancelInstall => {
             server.cancel_install();
             app.set_note("The install stopped. \"Install…\" starts it again.");
         }
-        Some(ModelAction::OpenLog(log)) => {
+        ModelAction::OpenLog(log) => {
             if !log.is_file() {
                 app.set_note(
                     "There is no log yet. Apassy writes it when it starts the bouncer brain.",
@@ -761,32 +778,35 @@ fn broker_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
                 app.set_err(format!("Apassy cannot open {} ({err}).", log.display()));
             }
         }
-        Some(ModelAction::Copy(text)) => {
-            ui.ctx().copy_text(text);
-            app.set_ok("The commands are copied. Paste them in Terminal.");
-        }
-        None => {}
+        ModelAction::Copy(_) => {}
     }
 }
 
 /// The broker, only when something is wrong: it failed to start, or it has no address
 /// of the bouncer. A broker that accepts agent requests needs no row.
 fn broker_rows(app: &DesktopApp, g: &mut rows::Group<'_>) {
+    if let Some((text, tone)) = broker_warning(app) {
+        g.tone_row(text, tone.text());
+    }
+}
+
+/// The words of [`broker_rows`] and their tone. `None`: the broker takes agent requests.
+pub(crate) fn broker_warning(app: &DesktopApp) -> Option<(String, Tone)> {
     match &app.broker {
-        BrokerState::Running(handle) if handle.bouncer_url().is_none() => g.tone_row(
-            "Apassy has no address for the bouncer brain. Every run waits for you.",
-            Tone::Warning.text(),
-        ),
-        BrokerState::Failed(message) => g.tone_row(
+        BrokerState::Running(handle) if handle.bouncer_url().is_none() => Some((
+            "Apassy has no address for the bouncer brain. Every run waits for you.".to_owned(),
+            Tone::Warning,
+        )),
+        BrokerState::Failed(message) => Some((
             format!("The broker does not take agent requests. {message}"),
-            Tone::Critical.text(),
-        ),
-        BrokerState::Running(_) | BrokerState::NotStarted => {}
+            Tone::Critical,
+        )),
+        BrokerState::Running(_) | BrokerState::NotStarted => None,
     }
 }
 
 /// What the owner chose in the rows of the model server.
-enum ModelAction {
+pub(crate) enum ModelAction {
     Settings(BouncerSettings),
     Start,
     Stop,
@@ -797,7 +817,7 @@ enum ModelAction {
     Copy(String),
 }
 /// The state in words, its tone, and a note.
-fn model_server_words(status: &Status) -> (String, Tone, Option<String>) {
+pub(crate) fn model_server_words(status: &Status) -> (String, Tone, Option<String>) {
     let url = &status.url;
     let zero_shot = status.settings.start.managed()
         && status
@@ -1119,23 +1139,23 @@ fn model_server_rows(g: &mut rows::Group<'_>, status: &Status) -> Option<ModelAc
 
 /// What the "Bouncer brain" row offers for the install of the Laya environment.
 #[derive(Default)]
-struct InstallOffer {
+pub(crate) struct InstallOffer {
     /// The install runs: "Cancel install".
-    installing: bool,
+    pub(crate) installing: bool,
     /// "Install…" with its hover text.
-    button: Option<String>,
+    pub(crate) button: Option<String>,
     /// The short note of the row, in place of the note of the state.
-    note: Option<String>,
+    pub(crate) note: Option<String>,
     /// The Terminal commands in the menu of the row: its label and the commands.
-    commands: Option<(&'static str, String)>,
+    pub(crate) commands: Option<(&'static str, String)>,
     /// Rows in a status color: a failed install, or a missing `uv`.
-    warnings: Vec<(String, Tone)>,
+    pub(crate) warnings: Vec<(String, Tone)>,
 }
 
 /// The install of the Laya environment: its progress, its result, and, in a managed mode
 /// with a missing environment, "Install…" with a short note. The commands for Terminal
 /// are in the menu of the row.
-fn install_offer(status: &Status) -> InstallOffer {
+pub(crate) fn install_offer(status: &Status) -> InstallOffer {
     let mut offer = InstallOffer::default();
     match &status.install {
         InstallState::Installing {
@@ -1242,18 +1262,7 @@ fn launch_agent_rows(g: &mut rows::Group<'_>, status: &Status) -> Option<ModelAc
         let Some(conflict) = agent.conflict(status.settings.start) else {
             continue;
         };
-        let text = match conflict {
-            AgentConflict::MissingModel(model) => format!(
-                "The LaunchAgent {} starts the bouncer brain with APASSY_BASE_MODEL {}. That file does not exist, so the start fails.",
-                agent.label,
-                model.display()
-            ),
-            AgentConflict::Mode(mode) => format!(
-                "The LaunchAgent {} also starts the bouncer brain. With \"{}\", Apassy starts and stops the bouncer brain itself.",
-                agent.label,
-                mode.label()
-            ),
-        };
+        let text = launch_agent_text(&agent.label, &conflict);
         g.line_note(
             "LaunchAgent",
             None,
@@ -1269,6 +1278,20 @@ fn launch_agent_rows(g: &mut rows::Group<'_>, status: &Status) -> Option<ModelAc
         );
     }
     action
+}
+
+/// Why a LaunchAgent of the bouncer brain is in the way (`label` is its label).
+pub(crate) fn launch_agent_text(label: &str, conflict: &AgentConflict) -> String {
+    match conflict {
+        AgentConflict::MissingModel(model) => format!(
+            "The LaunchAgent {label} starts the bouncer brain with APASSY_BASE_MODEL {}. That file does not exist, so the start fails.",
+            model.display()
+        ),
+        AgentConflict::Mode(mode) => format!(
+            "The LaunchAgent {label} also starts the bouncer brain. With \"{}\", Apassy starts and stops the bouncer brain itself.",
+            mode.label()
+        ),
+    }
 }
 
 /// Settings > Tools > Command line (ADR 0017): the install, the open sessions with "End

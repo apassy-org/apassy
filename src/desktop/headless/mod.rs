@@ -30,6 +30,7 @@ use super::{DesktopApp, RunOptions, StatusKind};
 
 mod agents;
 mod connect;
+mod bouncer;
 mod decisions;
 mod devices;
 mod owner;
@@ -149,6 +150,7 @@ fn tick(app: &mut DesktopApp, ctx: &egui::Context) {
     settings::tick(app, ctx);
     devices::tick(app, ctx);
     connect::tick(app, ctx);
+    bouncer::tick(app, ctx);
 }
 
 fn answer(app: &mut DesktopApp, request: &str) -> String {
@@ -168,6 +170,7 @@ fn answer(app: &mut DesktopApp, request: &str) -> String {
             .or_else(|| settings::call(app, method, &request))
             .or_else(|| devices::call(app, method, &request))
             .or_else(|| connect::call(app, method, &request))
+            .or_else(|| bouncer::call(app, method, &request))
             .unwrap_or_else(|| Err(fail("invalid_input", "Apassy does not know this call.")))
     };
     match result {
@@ -261,6 +264,7 @@ pub(super) fn state(app: &DesktopApp) -> Value {
             "settings": settings::summary(app),
             "devices": devices::summary(app),
             "connect": connect::summary(app),
+            "bouncer": bouncer::summary(app),
         },
     })
 }
