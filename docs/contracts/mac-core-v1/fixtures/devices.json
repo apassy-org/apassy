@@ -1,0 +1,258 @@
+{
+  "devices": {
+    "request": {
+      "op": "devices"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "devices": [
+          {
+            "id": "this",
+            "name": "MacBook Pro",
+            "kind": "mac",
+            "answers": "Asks for approvals.",
+            "state": "this_mac",
+            "last_seen": null,
+            "removable": false,
+            "parent": null
+          },
+          {
+            "id": "q:t_7k2m5q4x3c:7",
+            "name": "iPhone 17 Pro",
+            "kind": "iphone",
+            "answers": "Every answer, production and new credentials too.",
+            "state": "ready",
+            "last_seen": 1764875000,
+            "removable": true,
+            "parent": null
+          },
+          {
+            "id": "q:t_7k2m5q4x3c:9",
+            "name": "Apple Watch",
+            "kind": "watch",
+            "answers": "Access requests: Allow Once and Deny.",
+            "state": "offline",
+            "last_seen": null,
+            "removable": true,
+            "parent": "q:t_7k2m5q4x3c:7"
+          }
+        ],
+        "can_add": true,
+        "add_note": null
+      }
+    }
+  },
+  "device_remove": {
+    "request": {
+      "op": "device_remove",
+      "id": "q:t_7k2m5q4x3c:7",
+      "watches": [
+        "q:t_7k2m5q4x3c:9"
+      ]
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "pair_start": {
+    "request": {
+      "op": "pair_start",
+      "kind": "iphone"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "pairing": "p-1",
+        "step": "code",
+        "expires_at": 1764875600
+      }
+    }
+  },
+  "pair_code": {
+    "request": {
+      "op": "pair_code",
+      "pairing": "p-1"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "link": "<secret>"
+      }
+    }
+  },
+  "pair_words": {
+    "request": {
+      "op": "pair_status",
+      "pairing": "p-1"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "step": "words",
+        "words": [
+          "harbor",
+          "violet",
+          "tundra",
+          "copper",
+          "meadow",
+          "signal"
+        ],
+        "device": {
+          "name": "iPhone 17 Pro",
+          "kind": "iphone"
+        },
+        "expires_at": 1764875600,
+        "error": null
+      }
+    }
+  },
+  "pair_done": {
+    "request": {
+      "op": "pair_status",
+      "pairing": "p-1"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "step": "done",
+        "words": [],
+        "device": {
+          "name": "iPhone 17 Pro",
+          "kind": "iphone"
+        },
+        "expires_at": 1764875600,
+        "error": null
+      }
+    }
+  },
+  "pair_confirm": {
+    "request": {
+      "op": "pair_confirm",
+      "pairing": "p-1"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "pair_refuse": {
+    "request": {
+      "op": "pair_refuse",
+      "pairing": "p-1"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "pair_cancel": {
+    "request": {
+      "op": "pair_cancel",
+      "pairing": "p-1"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "pair_new_code": {
+    "request": {
+      "op": "pair_new_code",
+      "pairing": "p-1"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "pairing": "p-2",
+        "step": "code",
+        "expires_at": 1764875700
+      }
+    }
+  },
+  "expired_code": {
+    "request": {
+      "op": "pair_code",
+      "pairing": "p-1"
+    },
+    "response": {
+      "ok": false,
+      "error": {
+        "code": "expired",
+        "message": "The pairing code expired. Make a new code."
+      }
+    }
+  },
+  "sync": {
+    "request": {
+      "op": "sync"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "vaults": [
+          {
+            "id": "vault-a",
+            "name": "Personal",
+            "kind": "folder",
+            "place": "iCloud Drive",
+            "status": "up_to_date",
+            "tag": "Saved to sync folder",
+            "text": "This Mac matches the local file in the sync folder.",
+            "at": 1764875000,
+            "can_sync_now": true
+          },
+          {
+            "id": "vault-b",
+            "name": "Work",
+            "kind": "off",
+            "place": null,
+            "status": "off",
+            "tag": "Off",
+            "text": "Sync is off.",
+            "at": null,
+            "can_sync_now": false
+          }
+        ]
+      }
+    }
+  },
+  "sync_now": {
+    "request": {
+      "op": "sync_now",
+      "vault": "vault-a"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "sync_passphrase": {
+    "request": {
+      "op": "sync_passphrase",
+      "vault": "vault-a",
+      "passphrase": "<secret>"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "owner_check": {
+    "callback": {
+      "type": "check",
+      "check_id": "synthetic-check",
+      "attempt": 2,
+      "subject": "devices",
+      "question": null,
+      "item": null,
+      "method": "passphrase",
+      "title": "Confirm this device",
+      "reason": "Check the six words.",
+      "fresh": false,
+      "allow_passphrase": true,
+      "error": null
+    }
+  }
+}

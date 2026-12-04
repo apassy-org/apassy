@@ -56,6 +56,9 @@ use crate::desktop::owner_check::{OwnerRequest, Task, TaskPoll};
 use crate::desktop::owner_store::Ephemeral;
 use crate::desktop::sync_worker::ConnectState;
 use crate::desktop::{DesktopApp, Place};
+#[cfg(test)]
+use crate::host::devices::sync_words::connect_words;
+use crate::host::devices::sync_words::{self, problem, sentence};
 use crate::questions::device_link::{LinkedDeviceKind, shown_link_name, split_linked_device_name};
 use crate::questions::{QuestionsClient, TeamDevice};
 use crate::sync::{
@@ -132,13 +135,8 @@ pub(crate) const WITHOUT_HISTORY: &str = "Take This Copy Without Its Earlier His
 /// through Apassy Connect turns on again with a new store ([`DesktopApp::relay_enable_connect`]).
 pub(crate) const SYNC_AGAIN: &str = "Sync Again…";
 /// The line of a vault store that refuses this device: it does not claim why.
-pub(crate) const STORE_REFUSED_WORDS: &str = concat!(
-    "Apassy Connect no longer lets this ",
-    crate::computer!(),
-    " into this vault's copy. The vault stays on this ",
-    crate::computer!(),
-    ". Check Settings › Connect."
-);
+#[cfg(test)]
+pub(crate) use sync_words::STORE_REFUSED_WORDS;
 /// A vault store that checks the device list this long says that Connect cannot be reached
 /// to check it, with "Try Again" (connect-account-v1 section 7.5).
 pub(crate) const CHECK_LIST_LONG: Duration = Duration::from_secs(10 * 60);
@@ -972,19 +970,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// An error text of the engine as a sentence: a capital first letter and a full stop.
-fn sentence(text: &str) -> String {
-    let mut chars = text.chars();
-    let mut line: String = match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    };
-    if !line.ends_with('.') {
-        line.push('.');
-    }
-    line
-}
-
 /// Whether this Mac refuses the relay copy of a vault with `status`: an older copy, or
 /// a history without its last change. "Use the relay copy…" goes on from there.
 pub(crate) fn refused_copy(status: &UiStatus) -> bool {
@@ -993,25 +978,6 @@ pub(crate) fn refused_copy(status: &UiStatus) -> bool {
         problem(text),
         Some(SyncError::StaleCopy | SyncError::ForkedCopy | SyncError::UnknownSigner)
     ))
-}
-
-/// The relay problem of a status text ([`UiStatus::from_error`] keeps the text only).
-fn problem(text: &str) -> Option<SyncError> {
-    [
-        SyncError::RelayUnreachable,
-        SyncError::RelayBusy,
-        SyncError::RemovedFromRelay,
-        SyncError::StaleCopy,
-        SyncError::ForkedCopy,
-        SyncError::WaitsForAccountDevice,
-        SyncError::ChecksDeviceList,
-        SyncError::UnknownSigner,
-        SyncError::Relay(RelayRefusal::RateLimited),
-        SyncError::Relay(RelayRefusal::Busy),
-        SyncError::Relay(RelayRefusal::TeamLimit),
-    ]
-    .into_iter()
-    .find(|error| error.to_string() == text)
 }
 
 /// Whether `status` is a refusal of a head whose signer the policy does not hold: the
@@ -1026,183 +992,26 @@ pub(crate) fn is_unlisted_signer(status: &UiStatus) -> bool {
         ))
 }
 
-/// The short tag of the status of a vault on the relay, and its tone.
+#[cfg(test)]
+fn connect_tag(state: ConnectState) -> (&'static str, Tone) {
+    let (tag, tone) = sync_words::connect_tag(state);
+    (tag, tone.into())
+}
+
 pub(crate) fn tag(status: &UiStatus) -> (&'static str, Tone) {
-    match status {
-        UiStatus::UpToDate(_) => ("Saved to the relay", Tone::Good),
-        UiStatus::Syncing => ("Sync pending", Tone::Accent),
-        // Either the passphrase of another Mac, or the one of an older copy.
-        UiStatus::NeedsPassphrase => ("Needs a passphrase", Tone::Warning),
-        UiStatus::Damaged => ("Damaged copy", Tone::Warning),
-        UiStatus::Problem(text) => match problem(text) {
-            // The worker tries again on its own after a wait.
-            Some(
-                SyncError::RelayBusy
-                | SyncError::Relay(RelayRefusal::RateLimited | RelayRefusal::Busy),
-            ) => ("Sync pending", Tone::Accent),
-            Some(SyncError::Relay(RelayRefusal::TeamLimit)) => ("Sync paused", Tone::Warning),
-            Some(SyncError::RemovedFromRelay) => ("Removed from the relay", Tone::Warning),
-            Some(SyncError::StaleCopy | SyncError::ForkedCopy | SyncError::UnknownSigner) => {
-                ("Relay copy refused", Tone::Warning)
-            }
-            Some(SyncError::WaitsForAccountDevice) => ("Waiting for another device", Tone::Accent),
-            Some(SyncError::ChecksDeviceList) => ("Checking the device list", Tone::Accent),
-            Some(_) => ("Relay not reachable", Tone::Warning),
-            None => ("Problem", Tone::Warning),
-        },
-        // Folder statuses; the relay has no file to wait for.
-        UiStatus::Waiting | UiStatus::FolderUnavailable => ("Relay not reachable", Tone::Warning),
-        UiStatus::Connect(state) => connect_tag(*state),
-    }
+    tag_of(status, false)
 }
 
-/// The tag of a vault on the relay, or of a vault store of Apassy Connect (`connect`):
-/// the same states, named after the place of the copy.
 pub(crate) fn tag_of(status: &UiStatus, connect: bool) -> (&'static str, Tone) {
-    let (tag, tone) = tag(status);
-    if !connect {
-        return (tag, tone);
-    }
-    let tag = match tag {
-        "Saved to the relay" => "Saved to Apassy Connect",
-        "Relay not reachable" => "Connect not reachable",
-        "Removed from the relay" => "Removed from the store",
-        "Relay copy refused" => "Copy at Connect refused",
-        other => other,
-    };
-    (tag, tone)
+    let (tag, tone) = sync_words::tag_of(status, connect);
+    (tag, tone.into())
 }
 
-/// The short tag of a vault store of Apassy Connect in a plan state (plan s7 unit M3).
-pub(crate) fn connect_tag(state: ConnectState) -> (&'static str, Tone) {
-    match state {
-        ConnectState::PastDue { .. } => ("Connect: past due", Tone::Warning),
-        ConnectState::ReadOnly { .. } => ("Connect: read-only", Tone::Warning),
-        ConnectState::Suspended { .. } => ("Connect: suspended", Tone::Warning),
-        ConnectState::SignedOut => ("Connect: signed out", Tone::Warning),
-        ConnectState::HostedEnded(_) => ("Relay copy ended", Tone::Warning),
-        ConnectState::StoreDeleted(_) => ("Copy at Connect deleted", Tone::Warning),
-    }
-}
-
-/// The plan state of a vault store in a sentence: what works and what to do. No price
-/// and no purchase words (plans section 5).
-pub(crate) fn connect_words(state: ConnectState) -> String {
-    use crate::desktop::ui::connect::day;
-    match state {
-        ConnectState::PastDue { grace_until, .. } => match grace_until {
-            Some(until) => format!(
-                "Connect: past due. Sync works until {}. Update the payment in Settings › Connect.",
-                day(until)
-            ),
-            None => {
-                "Connect: past due. Sync still works. Update the payment in Settings › Connect."
-                    .to_owned()
-            }
-        },
-        ConnectState::ReadOnly { until } => format!(
-            "{}. Changes made here upload when the plan is active again.",
-            match until {
-                Some(until) => format!("Connect: read-only until {}", day(until)),
-                None => "Connect: read-only".to_owned(),
-            }
-        ),
-        ConnectState::Suspended { delete_at } => match delete_at {
-            Some(at) => format!(
-                concat!(
-                    "Connect: suspended. The copy at Connect is kept until {}. The vault stays on this ",
-                    crate::computer!(),
-                    "."
-                ),
-                day(at)
-            ),
-            None => concat!(
-                "Connect: suspended. The vault stays on this ",
-                crate::computer!(),
-                ". See Settings › Connect."
-            )
-            .to_owned(),
-        },
-        ConnectState::SignedOut => {
-            "Connect: signed out. Choose Sign In… in Settings › Connect.".to_owned()
-        }
-        ConnectState::HostedEnded(why) => crate::desktop::sync_worker::ended_copy_words(why),
-        ConnectState::StoreDeleted(why) => {
-            crate::desktop::sync_worker::deleted_copy_words(why).to_owned()
-        }
-    }
-}
-
-/// The status of a vault on the relay in a sentence (ADR 0022 section 5). `received` is
-/// the newest receipt of the current version by another Mac.
 pub(crate) fn words(status: &UiStatus, received: Option<&Receipt>) -> String {
     words_of(status, received, false)
 }
 
-/// [`words`] for a vault on the relay, or for a vault store of Apassy Connect
-/// (`connect`), whose copy is at Apassy Connect.
-pub(crate) fn words_of(status: &UiStatus, received: Option<&Receipt>, connect: bool) -> String {
-    match status {
-        UiStatus::UpToDate(at) => {
-            let mut line = if connect {
-                "Saved to Apassy Connect.".to_owned()
-            } else {
-                "Saved to the relay.".to_owned()
-            };
-            match (received, at) {
-                (Some(receipt), _) => line.push_str(&format!(
-                    " Received by {} {}.",
-                    match receipt.device_name.trim() {
-                        "" => concat!("another ", crate::computer!()),
-                        name => name,
-                    },
-                    ago(receipt.at)
-                )),
-                (None, Some(at)) => line.push_str(&format!(" Last sync {}.", ago(*at))),
-                (None, None) => {}
-            }
-            line
-        }
-        UiStatus::Syncing if connect => concat!("Saved on this ", crate::computer!(), ". A change waits for Apassy Connect.").to_owned(),
-        UiStatus::Syncing => concat!("Saved on this ", crate::computer!(), ". A change waits for the relay.").to_owned(),
-        UiStatus::NeedsPassphrase => {
-            concat!("The passphrase changed on another ", crate::computer!(), ". Type the new passphrase.").to_owned()
-        }
-        UiStatus::Damaged if connect => {
-            "The copy at Apassy Connect fails a check. Apassy did not use it, and does not download it again until it changes.".to_owned()
-        }
-        UiStatus::Damaged => {
-            "The copy on the relay fails a check. Apassy did not use it, and does not download it again until it changes.".to_owned()
-        }
-        UiStatus::Problem(text)
-            if connect && problem(text) == Some(SyncError::RelayUnreachable) =>
-        {
-            CONNECT_UNREACHABLE.to_owned()
-        }
-        // A vault store has no device link: never "join again with a link".
-        UiStatus::Problem(text)
-            if connect && problem(text) == Some(SyncError::RemovedFromRelay) =>
-        {
-            STORE_REFUSED_WORDS.to_owned()
-        }
-        UiStatus::Problem(text) => match problem(text) {
-            Some(SyncError::Relay(RelayRefusal::RateLimited)) => {
-                "The relay asks Apassy to wait a minute. Apassy syncs after that.".to_owned()
-            }
-            Some(SyncError::Relay(RelayRefusal::TeamLimit)) => {
-                concat!("The relay limits the pushes of this vault for this hour. The changes stay on this ", crate::computer!(), " and sync later.").to_owned()
-            }
-            _ => sentence(text),
-        },
-        UiStatus::Waiting | UiStatus::FolderUnavailable if connect => {
-            CONNECT_UNREACHABLE.to_owned()
-        }
-        UiStatus::Waiting | UiStatus::FolderUnavailable => {
-            sentence(&SyncError::RelayUnreachable.to_string())
-        }
-        UiStatus::Connect(state) => connect_words(*state),
-    }
-}
+pub(crate) use sync_words::words_of;
 
 /// The row of a vault whose vault store Apassy Connect deleted at a recovery: its line, and
 /// [`SYNC_AGAIN`] when the vault is open and unlocked (`offer`). The line wraps, and the
@@ -1222,9 +1031,8 @@ pub(crate) fn deleted_store_row(ui: &mut egui::Ui, why: StoreDeleted, offer: boo
 }
 
 /// The line of a vault store of Apassy Connect that cannot reach it.
-pub(crate) const CONNECT_UNREACHABLE: &str =
-    "Apassy Connect cannot be reached. Apassy syncs when it is back.";
-
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use sync_words::CONNECT_UNREACHABLE;
 /// The status of a vault whose relay copy needs its own passphrase, when this Mac has no
 /// anchor ([`RelaySync::keeps_passphrase`]): the copy can be from before a passphrase
 /// change.
@@ -1348,20 +1156,7 @@ fn registered_words(names: &[String]) -> String {
     }
 }
 
-/// The text of a failed relay call of an owner action.
-pub(super) fn call_error(error: SyncError) -> String {
-    match error {
-        SyncError::RelayUnreachable => {
-            "Relay not reachable. Check the relay address and the network, then try again."
-                .to_owned()
-        }
-        SyncError::Relay(RelayRefusal::RateLimited) => {
-            "The relay asks Apassy to wait a minute. Try again then.".to_owned()
-        }
-        SyncError::Vault(VaultErrorKind::Locked) => "Unlock the vault first.".to_owned(),
-        other => sentence(&other.to_string()),
-    }
-}
+pub(super) use sync_words::relay_error as call_error;
 
 /// The text of a failed join (contract section 7.2).
 fn join_error(error: SyncError) -> String {
@@ -1812,9 +1607,10 @@ impl DesktopApp {
                 if let Some(add) = self.sync.relay.add.as_mut().filter(|add| add.id == id) {
                     match result {
                         Ok(code) => {
-                            add.channel = add.via.as_ref().and_then(|_| {
-                                crate::relay::pairing::PairingChannel::generate(&code.link)
-                            });
+                            add.channel = add
+                                .via
+                                .as_ref()
+                                .and_then(|_| crate::host::pairing::code_channel(&code));
                             if add.via.is_some() && add.channel.is_none() {
                                 add.error = Some(
                                     "Could not make a secure pairing code. Try again.".to_owned(),
@@ -1887,12 +1683,7 @@ impl DesktopApp {
                         Ok(mut links) => {
                             if let (Some(channel), Some(client)) = (&add.channel, &add.via) {
                                 links.retain(|link| {
-                                    channel
-                                        .mac_safety(
-                                            client.team_id(),
-                                            &link.public_key,
-                                            &link.device_name,
-                                        )
+                                    crate::host::pairing::handoff_words(channel, client, link)
                                         .is_some()
                                 });
                             }
@@ -4207,10 +3998,9 @@ impl DesktopApp {
                             .and_then(|add| add.via.as_ref())
                             .map(|client| client.team_id().to_owned());
                         if let Some(team) = team {
-                            let sealed = self
-                                .host
-                                .session
-                                .with_vault(|vault| channel.seal(vault, &team, &link.public_key));
+                            let sealed = self.host.session.with_vault(|vault| {
+                                crate::host::pairing::seal_handoff(vault, &channel, &team, link)
+                            });
                             match sealed {
                                 Some(Ok(sealed)) => {
                                     forget_link(self);

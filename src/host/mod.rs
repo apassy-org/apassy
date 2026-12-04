@@ -32,6 +32,8 @@ pub(crate) mod browser;
 #[cfg(feature = "vault")]
 pub(crate) mod companion;
 #[cfg(feature = "vault")]
+pub mod devices;
+#[cfg(feature = "vault")]
 mod engine;
 #[cfg(all(test, feature = "vault"))]
 use crate::sync as relay_api;
@@ -54,6 +56,8 @@ pub mod notify;
 pub(crate) mod owner_cli;
 #[cfg(feature = "vault")]
 pub mod owner_prompt;
+#[cfg(feature = "vault")]
+pub mod pairing;
 #[cfg(feature = "vault")]
 pub(crate) mod passkey_socket;
 #[cfg(feature = "vault")]
