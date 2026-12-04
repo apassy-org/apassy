@@ -36,6 +36,8 @@ esac
 dir=$([ "$profile" = dev ] && echo debug || echo "$profile")
 target=aarch64-apple-darwin
 export MACOSX_DEPLOYMENT_TARGET=15.0
+# Only for the --target crates and the build scripts, not the host proc-macros: see the wrapper.
+export RUSTC_WRAPPER="$root/scripts/rustc-target-deployment.sh"
 app="$root/macos/ApassyMac"
 out="$app/build"
 mkdir -p "$out"
