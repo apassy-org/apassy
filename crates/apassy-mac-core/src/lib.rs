@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use apassy::host::owner_prompt::{OwnerPrompt, OwnerPromptEvent, PromptAuthenticator};
+use apassy::host::questions::QuestionDesk;
 use apassy::host::{Host, HostOptions, Topic};
 use serde::Deserialize;
 
@@ -53,6 +55,8 @@ impl Config {
 
 struct MacCore {
     host: Arc<Mutex<Host>>,
+    desk: QuestionDesk,
+    owner_prompt: Arc<OwnerPrompt>,
     messages: mpsc::Sender<Msg>,
     poller: Option<JoinHandle<()>>,
 }
@@ -63,8 +67,19 @@ enum Msg {
 }
 
 impl MacCore {
-    fn new(config: &str, emit: impl FnMut(&[&str]) + Send + 'static) -> Option<Self> {
-        let options = serde_json::from_str::<Config>(config).ok()?.options()?;
+    fn new(
+        config: &str,
+        emit: impl FnMut(&[&str]) + Send + 'static,
+        owner_check: Option<impl Fn(OwnerPromptEvent<'_>) + Send + Sync + 'static>,
+    ) -> Option<Self> {
+        let mut options = serde_json::from_str::<Config>(config).ok()?.options()?;
+        let has_owner_callback = owner_check.is_some();
+        let owner_prompt = Arc::new(OwnerPrompt::new(owner_check));
+        if has_owner_callback {
+            options.authenticator = Some(Arc::new(PromptAuthenticator::new(Arc::clone(
+                &owner_prompt,
+            ))));
+        }
         let (messages, receiver) = mpsc::channel();
         let wake = messages.clone();
         let host = Host::start(
@@ -74,6 +89,7 @@ impl MacCore {
             options,
         )
         .ok()?;
+        let desk = QuestionDesk::new(&host, Arc::clone(&owner_prompt));
         let host = Arc::new(Mutex::new(host));
         let poll_host = Arc::clone(&host);
         let poller = thread::Builder::new()
@@ -82,6 +98,8 @@ impl MacCore {
             .ok()?;
         Some(Self {
             host,
+            desk,
+            owner_prompt,
             messages,
             poller: Some(poller),
         })
@@ -94,6 +112,7 @@ impl MacCore {
 
 impl Drop for MacCore {
     fn drop(&mut self) {
+        self.desk.shutdown();
         let _ = self.messages.send(Msg::Stop);
         if let Some(poller) = self.poller.take() {
             let _ = poller.join();

@@ -4,6 +4,8 @@ mod session;
 use std::path::Path;
 
 use apassy::contracts::CredentialKind;
+use apassy::host::owner_prompt::PromptOutcome;
+use apassy::host::questions::{AnswerRequest, QuestionAnswer, QuestionError};
 use apassy::owner::model::ModelError;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -61,6 +63,12 @@ impl From<ModelError> for Error {
     }
 }
 
+impl From<QuestionError> for Error {
+    fn from(error: QuestionError) -> Self {
+        Self::new(error.code(), error.message())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Operation {
@@ -75,6 +83,10 @@ enum Operation {
     Activity,
     Items,
     Item,
+    Questions,
+    QuestionAnswer,
+    QuestionLater,
+    OwnerCheckFinish,
     #[cfg(test)]
     Panic,
 }
@@ -90,6 +102,25 @@ struct Request {
     query: Option<String>,
     kind: Option<CredentialKind>,
     id: Option<u64>,
+    view: Option<String>,
+    answer: Option<QuestionAnswer>,
+    scope: Option<String>,
+    auto: Option<bool>,
+    check_id: Option<String>,
+    outcome: Option<CheckOutcome>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CheckOutcome {
+    Passed,
+    Cancelled,
+    Failed,
+    UsePassphrase,
+    Unavailable,
+    NotEnrolled,
+    LockedOut,
+    Passphrase,
 }
 
 struct Passphrase(Zeroizing<String>);
@@ -106,6 +137,57 @@ fn required<T>(value: Option<T>) -> Result<T> {
 
 pub(super) fn call(core: &MacCore, input: &str) -> Result<Value> {
     let request: Request = serde_json::from_str(input).map_err(|_| Error::invalid_input())?;
+    match request.op {
+        Operation::OwnerCheckFinish => {
+            let check_id = required(request.check_id)?;
+            let outcome = match required(request.outcome)? {
+                CheckOutcome::Passed => PromptOutcome::Passed,
+                CheckOutcome::Cancelled => PromptOutcome::Cancelled,
+                CheckOutcome::Failed => PromptOutcome::Failed,
+                CheckOutcome::UsePassphrase => PromptOutcome::UsePassphrase,
+                CheckOutcome::Unavailable => PromptOutcome::Unavailable,
+                CheckOutcome::NotEnrolled => PromptOutcome::NotEnrolled,
+                CheckOutcome::LockedOut => PromptOutcome::LockedOut,
+                CheckOutcome::Passphrase => {
+                    PromptOutcome::Passphrase(required(request.passphrase)?.0)
+                }
+            };
+            return if core.owner_prompt.finish(&check_id, outcome) {
+                Ok(json!({}))
+            } else {
+                Err(Error::new(
+                    "not_found",
+                    "The owner check no longer waits for a reply.",
+                ))
+            };
+        }
+        Operation::QuestionLater => {
+            core.desk.later();
+            return Ok(json!({}));
+        }
+        Operation::Questions | Operation::QuestionAnswer => {
+            let (locked, gate) = {
+                let host = lock_host(&core.host)?;
+                (host.session().is_locked(), host.owner_gate())
+            };
+            return if matches!(request.op, Operation::Questions) {
+                Ok(core.desk.questions(locked, &gate))
+            } else {
+                Ok(core.desk.answer(
+                    gate,
+                    locked,
+                    AnswerRequest {
+                        id: required(request.id)?,
+                        view: &required(request.view)?,
+                        answer: required(request.answer)?,
+                        scope: request.scope.as_deref(),
+                        automatic: request.auto.unwrap_or(false),
+                    },
+                )?)
+            };
+        }
+        _ => {}
+    }
     let mut host = lock_host(&core.host)?;
     Ok(match request.op {
         Operation::Info => json!({
@@ -165,6 +247,10 @@ pub(super) fn call(core: &MacCore, input: &str) -> Result<Value> {
         }
         Operation::Items => items::list(host.session(), &required(request.query)?, request.kind)?,
         Operation::Item => items::detail(host.session(), required(request.id)?)?,
+        Operation::Questions
+        | Operation::QuestionAnswer
+        | Operation::QuestionLater
+        | Operation::OwnerCheckFinish => unreachable!("operations above run without the host lock"),
         #[cfg(test)]
         Operation::Panic => panic!("test panic while the host is locked"),
     })

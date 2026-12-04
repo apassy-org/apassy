@@ -59,8 +59,8 @@ pub use owner_window::OwnerFrequency;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::action_kind::ActionKind;
 use super::project::Project;
@@ -70,7 +70,7 @@ use crate::vault::{
     Declaration, SuggestedDeclaration, Vault, VaultError, VaultErrorKind, VaultResult,
 };
 
-#[cfg(any(feature = "desktop", all(test, feature = "host")))]
+#[cfg(feature = "host")]
 pub(crate) use owner_auth::LocalWindowSource;
 #[cfg(feature = "host")]
 pub(crate) use owner_auth::OwnerDeliveryFence;
@@ -477,6 +477,19 @@ pub struct RunEnd {
     pub method: Option<CheckMethod>,
 }
 
+/// An end visible to independent readers of the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndNote {
+    pub id: u64,
+    pub agent: String,
+    pub outcome: ApprovalOutcome,
+    pub method: Option<CheckMethod>,
+    pub answered_on: Option<String>,
+    pub at: SystemTime,
+    /// The vault session ended, as opposed to a caller withdrawing a run.
+    pub vault_locked: bool,
+}
+
 /// The most ends that wait for [`ApprovalQueue::take_ended`]. Older ones go.
 const MAX_ENDED: usize = 256;
 
@@ -702,6 +715,8 @@ struct QueueState {
     deadlines: BTreeMap<u64, Instant>,
     /// How the latest runs ended, oldest first ([`ApprovalQueue::take_ended`]).
     ended: std::collections::VecDeque<RunEnd>,
+    end_notes: std::collections::VecDeque<EndNote>,
+    end_seq: u64,
     /// The device of an answer through the relay that the questions worker hands to the
     /// queue now ([`ApprovalQueue::note_answer_device`]).
     answer_devices: BTreeMap<u64, String>,
@@ -713,7 +728,7 @@ struct QueueState {
     locked_requests: u64,
 }
 
-type Notifier = Box<dyn Fn() + Send + Sync>;
+type Notifier = Arc<dyn Fn() + Send + Sync>;
 
 pub struct ApprovalQueue {
     state: Mutex<QueueState>,
@@ -721,6 +736,7 @@ pub struct ApprovalQueue {
     mail_tasks: super::mail_tasks::MailTaskRegistry,
     /// Called when a run starts to wait. The desktop app uses it to repaint at once.
     notifier: Mutex<Option<Notifier>>,
+    watchers: Mutex<Vec<Notifier>>,
 }
 
 impl std::fmt::Debug for ApprovalQueue {
@@ -753,6 +769,7 @@ impl ApprovalQueue {
             changed: Condvar::new(),
             mail_tasks: super::mail_tasks::MailTaskRegistry::new(),
             notifier: Mutex::new(None),
+            watchers: Mutex::new(Vec::new()),
         }
     }
 
@@ -766,17 +783,36 @@ impl ApprovalQueue {
 
     /// Set the function that runs when a new run waits.
     pub fn set_notifier(&self, notifier: impl Fn() + Send + Sync + 'static) {
-        *self.notifier.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(notifier));
+        *self.notifier.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(notifier));
+    }
+
+    /// Register a queue observer. Observers run after the queue releases its lock.
+    pub fn watch(&self, observer: impl Fn() + Send + Sync + 'static) {
+        self.watchers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::new(observer));
+    }
+
+    fn notify_watchers(&self) {
+        let watchers = self
+            .watchers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for observer in watchers {
+            observer();
+        }
     }
 
     /// Ask the desktop app to repaint: a run waits, or an agent asked for access.
     pub(crate) fn notify_owner(&self) {
-        if let Some(notifier) = self
+        let notifier = self
             .notifier
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-        {
+            .clone();
+        if let Some(notifier) = notifier {
             notifier();
         }
     }
@@ -892,6 +928,12 @@ impl ApprovalQueue {
             .collect()
     }
 
+    #[cfg(feature = "host")]
+    pub(crate) fn is_waiting(&self, run: &PendingRun) -> bool {
+        let state = self.state();
+        !Self::past_deadline(&state, run.id) && state.pending.contains(run)
+    }
+
     /// Approve a waiting run (goal item A4). `proof` must come from
     /// [`OwnerGate::authorize`] for [`OwnerAction::ApproveRun`] or
     /// [`OwnerAction::ApproveAndRemember`], with the run exactly as it waits now. A
@@ -1001,6 +1043,8 @@ impl ApprovalQueue {
                     evaluation,
                 );
                 self.changed.notify_all();
+                drop(state);
+                self.notify_watchers();
                 Ok(())
             }
         }
@@ -1150,7 +1194,29 @@ impl ApprovalQueue {
         }
         Self::settle(&mut state, id, Answer::Deny, None, None, None, None);
         self.changed.notify_all();
+        drop(state);
+        self.notify_watchers();
         true
+    }
+
+    /// Deny the exact run shown by the native request panel.
+    #[cfg(feature = "host")]
+    pub(crate) fn deny_shown(&self, run: &PendingRun) -> Result<(), ApprovalRefusal> {
+        let mut state = self.state();
+        if Self::past_deadline(&state, run.id) {
+            return Err(ApprovalRefusal::NotWaiting);
+        }
+        let current = state.pending.iter().find(|current| current.id == run.id);
+        match current {
+            None => return Err(ApprovalRefusal::NotWaiting),
+            Some(current) if current != run => return Err(ApprovalRefusal::Changed),
+            Some(_) => {}
+        }
+        Self::settle(&mut state, run.id, Answer::Deny, None, None, None, None);
+        self.changed.notify_all();
+        drop(state);
+        self.notify_watchers();
+        Ok(())
     }
 
     /// Refusal text is data returned only on the denied path, never an approval.
@@ -1162,6 +1228,8 @@ impl ApprovalQueue {
         Self::settle(&mut state, id, Answer::Deny, None, None, None, None);
         state.decisions.get_mut(&id).unwrap().refusal_comment = Some(refusal_comment(comment));
         self.changed.notify_all();
+        drop(state);
+        self.notify_watchers();
         true
     }
 
@@ -1215,6 +1283,8 @@ impl ApprovalQueue {
         );
         state.decisions.get_mut(&run.id).unwrap().classification = Some((environment, item_id));
         self.changed.notify_all();
+        drop(state);
+        self.notify_watchers();
         true
     }
 
@@ -1255,6 +1325,8 @@ impl ApprovalQueue {
         };
         Self::settle(&mut state, id, Answer::Deny, None, None, None, None);
         self.changed.notify_all();
+        drop(state);
+        self.notify_watchers();
         changed.map(|()| true)
     }
 
@@ -1296,20 +1368,46 @@ impl ApprovalQueue {
         self.state().ended.drain(..).collect()
     }
 
+    /// Read ends after `seq`, oldest first, and return the new cursor. A zero cursor
+    /// reads all retained ends. At most the last 256 are kept independently of `take_ended`.
+    pub fn ends_since(&self, seq: u64) -> (Vec<EndNote>, u64) {
+        let state = self.state();
+        let count = state.end_seq.saturating_sub(seq).min(MAX_ENDED as u64) as usize;
+        let skip = state.end_notes.len().saturating_sub(count);
+        (
+            state.end_notes.iter().skip(skip).cloned().collect(),
+            state.end_seq,
+        )
+    }
+
     /// Note how the waiting run `id` ends, when it waits.
     fn note_end(
         state: &mut QueueState,
         id: u64,
         outcome: ApprovalOutcome,
         method: Option<CheckMethod>,
+        vault_locked: bool,
     ) {
-        if state.pending.iter().any(|run| run.id == id) {
+        if let Some(run) = state.pending.iter().find(|run| run.id == id) {
             if outcome == ApprovalOutcome::TimedOut {
                 state.timed_out = state.timed_out.saturating_add(1);
             }
             if state.ended.len() >= MAX_ENDED {
                 state.ended.pop_front();
             }
+            if state.end_notes.len() >= MAX_ENDED {
+                state.end_notes.pop_front();
+            }
+            state.end_seq += 1;
+            state.end_notes.push_back(EndNote {
+                id,
+                agent: run.agent.clone(),
+                outcome,
+                method,
+                answered_on: state.answer_devices.get(&id).cloned(),
+                at: SystemTime::now(),
+                vault_locked,
+            });
             state.ended.push_back(RunEnd {
                 id,
                 outcome,
@@ -1327,7 +1425,7 @@ impl ApprovalQueue {
         remember: Option<AnswerChoice>,
         evaluation: Option<EvaluationChoice>,
     ) {
-        Self::note_end(state, id, Self::outcome_of(answer), method);
+        Self::note_end(state, id, Self::outcome_of(answer), method, false);
         let answered_on = state.answer_devices.remove(&id);
         state.pending.retain(|run| run.id != id);
         state.waiting_since.remove(&id);
@@ -1364,8 +1462,8 @@ impl ApprovalQueue {
     }
 
     /// Remove a run that ended without a decision: a timeout, or an invalid session.
-    fn forget(state: &mut QueueState, id: u64, outcome: ApprovalOutcome) {
-        Self::note_end(state, id, outcome, None);
+    fn forget(state: &mut QueueState, id: u64, outcome: ApprovalOutcome, vault_locked: bool) {
+        Self::note_end(state, id, outcome, None, vault_locked);
         state.answer_devices.remove(&id);
         state.pending.retain(|pending| pending.id != id);
         state.waiting_since.remove(&id);
@@ -1379,12 +1477,22 @@ impl ApprovalQueue {
     /// desktop app calls this when the owner locks the vault. The broker calls it
     /// when it stops.
     pub fn invalidate_all(&self) {
+        self.invalidate(true);
+    }
+
+    fn invalidate(&self, vault_locked: bool) {
         let _ = self.mail_tasks.invalidate_all();
         let mut state = self.state();
         state.generation = state.generation.wrapping_add(1);
         let ids: Vec<u64> = state.pending.iter().map(|run| run.id).collect();
         for id in ids {
-            Self::note_end(&mut state, id, ApprovalOutcome::Invalidated, None);
+            Self::note_end(
+                &mut state,
+                id,
+                ApprovalOutcome::Invalidated,
+                None,
+                vault_locked,
+            );
         }
         state.pending.clear();
         state.waiting_since.clear();
@@ -1395,12 +1503,14 @@ impl ApprovalQueue {
         state.decisions.clear();
         state.answer_devices.clear();
         self.changed.notify_all();
+        drop(state);
+        self.notify_watchers();
     }
 
     /// End every waiting run and refuse new waits. The broker calls this when it stops.
     pub fn close(&self) {
         self.state().closed = true;
-        self.invalidate_all();
+        self.invalidate(false);
     }
 
     /// Put a run in the queue and wait for the owner or the timeout.
@@ -1561,7 +1671,7 @@ impl ApprovalQueue {
         if let Some(old) = replaced {
             // A credential or evaluation offer changed after the old question showed.
             // Ask again so the owner authorizes only the current credential and scope.
-            Self::forget(&mut state, old, ApprovalOutcome::Invalidated);
+            Self::forget(&mut state, old, ApprovalOutcome::Invalidated, false);
             state.replaced.insert(old);
         }
         let attached = joined.is_some();
@@ -1601,6 +1711,7 @@ impl ApprovalQueue {
         self.changed.notify_all();
         drop(state);
         if !attached {
+            self.notify_watchers();
             self.notify_owner();
         }
         // The newest call that joined the question takes the answer.
@@ -1617,8 +1728,10 @@ impl ApprovalQueue {
                 return Err(QuestionRefusal::Superseded);
             }
             if state.generation != generation || super::operations::cancelled() {
-                Self::forget(&mut state, id, ApprovalOutcome::Invalidated);
+                Self::forget(&mut state, id, ApprovalOutcome::Invalidated, false);
                 state.decisions.remove(&id);
+                drop(state);
+                self.notify_watchers();
                 return Ok(Settled::ended(ApprovalOutcome::Invalidated));
             }
             if superseded(&state) {
@@ -1648,7 +1761,9 @@ impl ApprovalQueue {
             }
             let now = Instant::now();
             if now >= deadline {
-                Self::forget(&mut state, id, ApprovalOutcome::TimedOut);
+                Self::forget(&mut state, id, ApprovalOutcome::TimedOut, false);
+                drop(state);
+                self.notify_watchers();
                 return Ok(Settled {
                     attached,
                     ..Settled::ended(ApprovalOutcome::TimedOut)
@@ -1668,8 +1783,10 @@ impl ApprovalQueue {
                 if state.replaced.remove(&id) || superseded(&state) {
                     return Err(QuestionRefusal::Superseded);
                 }
-                Self::forget(&mut state, id, ApprovalOutcome::Invalidated);
+                Self::forget(&mut state, id, ApprovalOutcome::Invalidated, true);
                 state.decisions.remove(&id);
+                drop(state);
+                self.notify_watchers();
                 return Ok(Settled::ended(ApprovalOutcome::Invalidated));
             }
         }
@@ -2584,6 +2701,41 @@ mod tests {
             waiter.join().expect("join"),
             ApprovalOutcome::ApprovedAndRemembered
         );
+    }
+
+    #[test]
+    fn watchers_see_settlement_outside_the_lock_and_ends_are_independent() {
+        let queue = Arc::new(ApprovalQueue::new());
+        let (send, receive) = std::sync::mpsc::channel();
+        for observer in 0..2 {
+            let weak = Arc::downgrade(&queue);
+            let send = send.clone();
+            queue.watch(move || {
+                let queue = weak.upgrade().unwrap();
+                send.send((observer, queue.pending().len(), queue.ends_since(0).0.len()))
+                    .unwrap();
+            });
+        }
+        let waiter = {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || queue.wait_for(run(), Duration::from_secs(5), || true))
+        };
+        let observed = || receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(observed(), (0, 1, 0));
+        assert_eq!(observed(), (1, 1, 0));
+        let id = queue.pending()[0].id;
+        assert!(queue.deny(id));
+        assert_eq!(observed(), (0, 0, 1));
+        assert_eq!(observed(), (1, 0, 1));
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Denied);
+        let (ends, next) = queue.ends_since(0);
+        assert_eq!(ends[0].id, id);
+        assert_eq!(ends[0].agent, "Agent");
+        assert_eq!(ends[0].outcome, ApprovalOutcome::Denied);
+        assert_eq!(queue.take_ended()[0].id, id);
+        assert!(queue.take_ended().is_empty());
+        assert_eq!(queue.ends_since(0), (ends, next));
+        assert_eq!(queue.ends_since(next), (vec![], next));
     }
 
     #[test]

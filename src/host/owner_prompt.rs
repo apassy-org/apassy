@@ -1,0 +1,390 @@
+//! Bridge between the Rust owner gate and the native owner prompt.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::Duration;
+
+use serde::Serialize;
+use zeroize::Zeroizing;
+
+use crate::broker::approvals::{LocalAuthenticator, owner_window::sleep_inclusive_now};
+use crate::companion::crypto::{constant_time_eq, hex};
+use crate::native::{AuthCancel, HelperErrorCode, NativeError};
+
+const CHECK_LIMIT: Duration = Duration::from_secs(180);
+const CANCEL_TICK: Duration = Duration::from_millis(100);
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OwnerPromptEvent<'a> {
+    Check {
+        check_id: &'a str,
+        attempt: u64,
+        question: Option<u64>,
+        method: &'static str,
+        title: &'a str,
+        reason: &'a str,
+        fresh: bool,
+        allow_passphrase: bool,
+        error: Option<&'static str>,
+    },
+    Cancel {
+        check_id: &'a str,
+    },
+}
+
+pub enum PromptOutcome {
+    Passed,
+    Cancelled,
+    Failed,
+    UsePassphrase,
+    Unavailable,
+    NotEnrolled,
+    LockedOut,
+    Passphrase(Zeroizing<String>),
+}
+
+type Emit = Arc<dyn Fn(OwnerPromptEvent<'_>) + Send + Sync>;
+
+struct Pending {
+    id: String,
+    passphrase: bool,
+    reply: Option<mpsc::Sender<PromptOutcome>>,
+}
+
+struct State {
+    emit: Option<Emit>,
+    pending: Option<Pending>,
+}
+
+pub struct OwnerPrompt {
+    state: Mutex<State>,
+    now: Box<dyn Fn() -> Duration + Send + Sync>,
+}
+
+impl OwnerPrompt {
+    pub fn new(emit: Option<impl Fn(OwnerPromptEvent<'_>) + Send + Sync + 'static>) -> Self {
+        Self {
+            state: Mutex::new(State {
+                emit: emit.map(|emit| Arc::new(emit) as Emit),
+                pending: None,
+            }),
+            now: Box::new(|| sleep_inclusive_now().expect("nonnegative monotonic boot clock")),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.state().pending.is_some()
+    }
+
+    /// Take the reply channel once. A reply for another check or method cannot use it.
+    pub fn finish(&self, id: &str, outcome: PromptOutcome) -> bool {
+        let reply = {
+            let mut state = self.state();
+            state.pending.as_mut().and_then(|pending| {
+                let matches_id = constant_time_eq(id.as_bytes(), pending.id.as_bytes());
+                let matches_method = match outcome {
+                    PromptOutcome::Cancelled => true,
+                    PromptOutcome::Passphrase(_) => pending.passphrase,
+                    _ => !pending.passphrase,
+                };
+                if matches_id && matches_method {
+                    pending.reply.take()
+                } else {
+                    None
+                }
+            })
+        };
+        reply.is_some_and(|reply| reply.send(outcome).is_ok())
+    }
+
+    /// Refuse new checks and wake any thread that still waits for a reply.
+    pub fn shutdown(&self) {
+        let (emit, pending) = {
+            let mut state = self.state();
+            (state.emit.take(), state.pending.take())
+        };
+        drop(emit);
+        drop(pending);
+    }
+
+    pub(crate) fn deadline(&self) -> Duration {
+        (self.now)() + CHECK_LIMIT
+    }
+
+    fn request(
+        &self,
+        context: &PromptContext,
+        presentation: Presentation<'_>,
+        cancel: &AuthCancel,
+    ) -> Result<PromptOutcome, NativeError> {
+        let cancelled = || cancel.is_cancelled() || !(context.still_shown)();
+        if cancelled() {
+            return Err(NativeError::Cancelled);
+        }
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| NativeError::Io("Could not make an owner check ID.".into()))?;
+        let id = hex(&bytes);
+        let (reply, responses) = mpsc::channel();
+        let emit = {
+            let mut state = self.state();
+            let emit = state
+                .emit
+                .clone()
+                .ok_or_else(|| helper_error(HelperErrorCode::NotAvailable))?;
+            if state.pending.is_some() {
+                return Err(NativeError::Protocol("An owner check is active.".into()));
+            }
+            state.pending = Some(Pending {
+                id: id.clone(),
+                passphrase: presentation.passphrase,
+                reply: Some(reply),
+            });
+            emit
+        };
+        let mut guard = PendingGuard {
+            prompt: self,
+            id: &id,
+            cancel_event: false,
+        };
+        if cancelled() {
+            return Err(NativeError::Cancelled);
+        }
+        if (self.now)() >= context.deadline {
+            return Err(NativeError::Timeout(CHECK_LIMIT));
+        }
+        guard.cancel_event = true;
+        emit(OwnerPromptEvent::Check {
+            check_id: &id,
+            attempt: context.attempt,
+            question: context.question,
+            method: if presentation.passphrase {
+                "passphrase"
+            } else {
+                "touch_id"
+            },
+            title: presentation.title,
+            reason: presentation.reason,
+            fresh: true,
+            allow_passphrase: context.question.is_some(),
+            error: presentation.error,
+        });
+
+        let mut response = None;
+        loop {
+            if cancelled() {
+                return Err(NativeError::Cancelled);
+            }
+            let left = context.deadline.saturating_sub((self.now)());
+            if left.is_zero() {
+                return Err(NativeError::Timeout(CHECK_LIMIT));
+            }
+            if let Some(response) = response {
+                guard.cancel_event = false;
+                return Ok(response);
+            }
+            match responses.recv_timeout(left.min(CANCEL_TICK)) {
+                Ok(outcome) => response = Some(outcome),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(NativeError::Cancelled),
+            }
+        }
+    }
+
+    pub(crate) fn passphrase(
+        &self,
+        context: &PromptContext,
+        title: &str,
+        reason: &str,
+        error: Option<&'static str>,
+        cancel: &AuthCancel,
+    ) -> Result<Zeroizing<String>, NativeError> {
+        match self.request(
+            context,
+            Presentation {
+                title,
+                reason,
+                error,
+                passphrase: true,
+            },
+            cancel,
+        )? {
+            PromptOutcome::Passphrase(passphrase) => Ok(passphrase),
+            _ => Err(NativeError::Cancelled),
+        }
+    }
+}
+
+struct PendingGuard<'a> {
+    prompt: &'a OwnerPrompt,
+    id: &'a str,
+    cancel_event: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        let emit = {
+            let mut state = self.prompt.state();
+            if state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.id == self.id)
+            {
+                state.pending = None;
+            }
+            if self.cancel_event {
+                state.emit.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(emit) = emit {
+            emit(OwnerPromptEvent::Cancel { check_id: self.id });
+        }
+    }
+}
+
+struct Presentation<'a> {
+    title: &'a str,
+    reason: &'a str,
+    error: Option<&'static str>,
+    passphrase: bool,
+}
+
+pub(crate) struct PromptContext {
+    pub attempt: u64,
+    pub question: Option<u64>,
+    pub deadline: Duration,
+    pub still_shown: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+pub struct PromptAuthenticator {
+    prompt: Arc<OwnerPrompt>,
+    context: Option<Arc<PromptContext>>,
+    error: Option<&'static str>,
+}
+
+impl PromptAuthenticator {
+    pub fn new(prompt: Arc<OwnerPrompt>) -> Self {
+        Self {
+            prompt,
+            context: None,
+            error: None,
+        }
+    }
+
+    pub(crate) fn for_attempt(
+        prompt: Arc<OwnerPrompt>,
+        context: Arc<PromptContext>,
+        error: Option<&'static str>,
+    ) -> Self {
+        Self {
+            prompt,
+            context: Some(context),
+            error,
+        }
+    }
+}
+
+impl LocalAuthenticator for PromptAuthenticator {
+    fn authenticate(
+        &self,
+        reason: &str,
+        title: &str,
+        cancel: &AuthCancel,
+    ) -> Result<(), NativeError> {
+        let default;
+        let context = match &self.context {
+            Some(context) => context,
+            None => {
+                default = PromptContext {
+                    attempt: 0,
+                    question: None,
+                    deadline: self.prompt.deadline(),
+                    still_shown: Box::new(|| true),
+                };
+                &default
+            }
+        };
+        let result = self.prompt.request(
+            context,
+            Presentation {
+                title,
+                reason,
+                error: self.error,
+                passphrase: false,
+            },
+            cancel,
+        )?;
+        let code = match result {
+            PromptOutcome::Passed => return Ok(()),
+            PromptOutcome::Cancelled => HelperErrorCode::Cancelled,
+            PromptOutcome::Failed => HelperErrorCode::Failed,
+            PromptOutcome::UsePassphrase => HelperErrorCode::Fallback,
+            PromptOutcome::Unavailable => HelperErrorCode::NotAvailable,
+            PromptOutcome::NotEnrolled => HelperErrorCode::NotEnrolled,
+            PromptOutcome::LockedOut => HelperErrorCode::LockedOut,
+            PromptOutcome::Passphrase(_) => unreachable!("the reply must match the method"),
+        };
+        Err(helper_error(code))
+    }
+}
+
+fn helper_error(code: HelperErrorCode) -> NativeError {
+    NativeError::Helper {
+        code,
+        message: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+
+    #[test]
+    fn timeout_and_cancel_clear_pending_and_reject_late_replies() {
+        let clock = Arc::new(AtomicU64::new(0));
+        let (send, events) = mpsc::channel();
+        let mut prompt = OwnerPrompt::new(Some(move |event: OwnerPromptEvent<'_>| {
+            send.send(serde_json::to_value(event).unwrap()).unwrap();
+        }));
+        let tick = Arc::clone(&clock);
+        prompt.now = Box::new(move || Duration::from_secs(tick.load(Ordering::SeqCst)));
+        let prompt = Arc::new(prompt);
+
+        for (elapsed, expected) in [
+            (180, NativeError::Timeout(CHECK_LIMIT)),
+            (0, NativeError::Cancelled),
+        ] {
+            let authenticator = PromptAuthenticator::new(Arc::clone(&prompt));
+            let cancel = AuthCancel::new();
+            let worker_cancel = cancel.clone();
+            let worker = thread::spawn(move || {
+                authenticator.authenticate("Test reason", "Test title", &worker_cancel)
+            });
+            let check = events.recv_timeout(Duration::from_secs(2)).unwrap();
+            let id = check["check_id"].as_str().unwrap();
+            assert_eq!(id.len(), 32);
+            assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert!(!prompt.finish("0123456789abcdef0123456789abcdef", PromptOutcome::Passed));
+            if elapsed == 0 {
+                cancel.cancel();
+            } else {
+                clock.fetch_add(elapsed, Ordering::SeqCst);
+            }
+            assert_eq!(worker.join().unwrap(), Err(expected));
+            assert_eq!(
+                events.recv_timeout(Duration::from_secs(2)).unwrap(),
+                serde_json::json!({"type": "cancel", "check_id": id}),
+            );
+            assert!(!prompt.busy());
+            assert!(!prompt.finish(id, PromptOutcome::Passed));
+        }
+    }
+}

@@ -10,7 +10,8 @@ typedef struct ApassyMac ApassyMac;
 /* Copy event_json before the callback returns. Callbacks run on a Rust thread.
  * Return promptly and schedule any calls to this library on another thread. */
 typedef void (*ApassyMacEvent)(void *ctx, const char *event_json);
-/* Reserved for S2. S1 does not call it. */
+/* Copy check_json before the callback returns. The callback runs on a Rust owner
+ * check thread. Return promptly. Send owner_check_finish on a separate queue. */
 typedef void (*ApassyMacOwnerCheck)(void *ctx, const char *check_json);
 
 /* Returns NULL on bad config. Keep ctx alive until apassy_mac_free returns. */

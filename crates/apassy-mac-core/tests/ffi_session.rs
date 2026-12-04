@@ -17,6 +17,9 @@ use apassy_mac_core::{
 };
 use serde_json::{Value, json};
 
+mod common;
+use common::assert_shape;
+
 const PASSPHRASE: &str = "synthetic vault passphrase";
 const SECRET: &str = "synthetic-token-s1a-1920";
 const HIDDEN_DETAIL: &str = "synthetic-recovery-s1a-4612";
@@ -279,33 +282,6 @@ fn shared_contract_fixtures_match_real_responses() {
         check(&client, name, unchanged);
     }
     check(&client, "item", &|request| request["id"] = json!(id));
-}
-
-fn assert_shape(actual: &Value, expected: &Value, key: &str) {
-    match (actual, expected) {
-        (Value::Object(actual), Value::Object(expected)) => {
-            assert_eq!(actual.len(), expected.len(), "{key}: {actual:?}");
-            for (field, shape) in expected {
-                let key = format!("{key}.{field}");
-                assert_shape(
-                    actual.get(field).unwrap_or_else(|| panic!("Missing {key}")),
-                    shape,
-                    &key,
-                );
-            }
-        }
-        (Value::Array(actual), Value::Array(expected)) => {
-            assert_eq!(actual.len(), expected.len(), "{key}: {actual:?}");
-            for (index, (value, shape)) in actual.iter().zip(expected).enumerate() {
-                assert_shape(value, shape, &format!("{key}[{index}]"));
-            }
-        }
-        (Value::String(_), Value::String(_))
-        | (Value::Number(_), Value::Number(_))
-        | (Value::Bool(_), Value::Bool(_))
-        | (Value::Null, Value::Null) => {}
-        _ => panic!("{key}: expected the shape of {expected}, got {actual}"),
-    }
 }
 
 fn seed_item(path: &Path) -> (u64, u64) {
