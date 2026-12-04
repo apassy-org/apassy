@@ -20,7 +20,6 @@ public final class QuestionsModel {
     @ObservationIgnored private var autoStarted = false
     @ObservationIgnored private var automaticSend: Task<Void, Never>?
     @ObservationIgnored private var projectMenuOpen = false
-    @ObservationIgnored private var onlyAlways = false
     @ObservationIgnored private var earlyCheck: OwnerCheck?
     @ObservationIgnored private var startingAnswer = false
     @ObservationIgnored private var touchLease: TouchCheckLease?
@@ -39,7 +38,7 @@ public final class QuestionsModel {
 
     public var scopes: [AnswerScope] {
         let offered = question?.answers.inProject?.scopes ?? []
-        return onlyAlways ? offered.filter { $0 == .always } : offered
+        return AnswerScope.allCases.filter { offered.contains($0) }
     }
 
     public func deadline(for id: UInt64) -> Date? { deadlines[id] }
@@ -182,7 +181,7 @@ public final class QuestionsModel {
             }
             if tray.handle(event) {
                 if check.method == .unknown {
-                    Task { await finish(check.checkID, outcome: .unavailable) }
+                    Task { @MainActor in await finish(check.checkID, outcome: .cancelled) }
                 }
             } else if tray.check?.checkID != check.checkID {
                 queueCancellation(check)
@@ -300,10 +299,7 @@ public final class QuestionsModel {
             earlyCheck = nil
             if current(question), tray.answer == answer {
                 tray.reset()
-                if error as? CoreError == .notOffered, answer == .inProject, scope != .always {
-                    onlyAlways = true
-                    message = "Only Always is available."
-                } else if !automatic {
+                if !automatic {
                     switch error as? CoreError {
                     case .notWaiting, .changed, .locked: break
                     case .busy: message = "An owner check is still active. Try again."
