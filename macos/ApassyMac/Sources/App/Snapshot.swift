@@ -6,18 +6,27 @@ import AppKit
 /// without screen recording rights. shortcut: `cacheDisplay` does not draw vibrancy, so the
 /// sidebar comes out blank; check the sidebar on screen. `-ApassyOpenSettings` draws the
 /// Settings window; `-ApassyDemoPlace decisions|agents` opens the main window there.
+/// `-ApassyAppearance light|dark` forces the appearance; `-ApassySnapshotSize 900x560`
+/// sets the size of the main window's content.
 enum Snapshot {
     @MainActor
     static func scheduleIfAsked() {
         let arguments = CommandLine.arguments
         guard let index = arguments.firstIndex(of: "-ApassySnapshot"), index + 1 < arguments.count else { return }
         let path = arguments[index + 1]
+        if let name = value(after: "-ApassyAppearance") {
+            NSApp.appearance = NSAppearance(named: name == "dark" ? .darkAqua : .aqua)
+        }
+        let size = value(after: "-ApassySnapshotSize")?.split(separator: "x").compactMap { Double($0) }
         // Off screen and without a Dock icon: a snapshot run never takes the owner's focus.
         NSApp.setActivationPolicy(.accessory)
         Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
             MainActor.assumeIsolated {
                 for window in NSApp.windows where window.frame.origin.x > -10000 {
                     window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+                    if let size, size.count == 2, window.identifier?.rawValue.hasPrefix("main") == true {
+                        window.setContentSize(NSSize(width: size[0], height: size[1]))
+                    }
                 }
             }
         }
@@ -40,14 +49,14 @@ enum Snapshot {
                 }
             }
         }
-        let delay = arguments.firstIndex(of: "-ApassySnapshotDelay").flatMap { Double(arguments[$0 + 1]) } ?? 3
+        let delay = value(after: "-ApassySnapshotDelay").flatMap(Double.init) ?? 3
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             let visible = NSApp.windows.filter { $0.isVisible && $0.contentView != nil }
             let settings = arguments.contains("-ApassyOpenSettings")
                 ? visible.first { $0.identifier?.rawValue.localizedCaseInsensitiveContains("settings") == true }
                 : nil
-            // A sheet is a window of its own: prefer it over its parent.
-            let sheet = visible.first { $0.isSheet }
+            // A sheet is a window of its own: prefer it over its parent, the topmost one.
+            let sheet = visible.first { $0.isSheet && $0.attachedSheet == nil }
             let question = arguments.contains("-ApassyDemoQuestion")
                 ? visible.first { $0.identifier?.rawValue.localizedCaseInsensitiveContains("question") == true }
                 : nil
@@ -66,6 +75,11 @@ enum Snapshot {
                 exit(1)
             }
         }
+    }
+
+    private static func value(after flag: String) -> String? {
+        let arguments = CommandLine.arguments
+        return arguments.firstIndex(of: flag).flatMap { $0 + 1 < arguments.count ? arguments[$0 + 1] : nil }
     }
 }
 #endif
