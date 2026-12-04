@@ -368,8 +368,7 @@ impl OwnerWindow {
 /// the check took effect ([`super::OwnerGate::authorize_deferred`]; ADR 0030, amendment
 /// 2026-12-02). Dropped, it seeds nothing. Only the desktop applies one.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "host"), allow(dead_code))]
-// moves into Host in S1
+// Used only by the desktop until S1 moves its handlers into Host (`desktop` implies `host`).
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct WindowSeed {
     window: OwnerWindow,
