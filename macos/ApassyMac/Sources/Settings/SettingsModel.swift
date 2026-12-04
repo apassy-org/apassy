@@ -277,7 +277,7 @@ struct SettingsData: Codable, Equatable, Sendable {
 
         var supported: Bool
         var version: String
-        var footer: String?
+        var footer: String
         var running: Bool?
         var busy: Bool?
         var line: String?

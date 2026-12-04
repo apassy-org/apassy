@@ -127,8 +127,10 @@ actor DemoBackend: Backend {
                 check = (action, true, then)
                 return .ok(await state())
             }
-            if case .ok = reply { changes += 1 }
-            return reply
+            guard case .ok(let result) = reply else { return reply }
+            changes += 1
+            // An area answers null for an action whose backend call answers `state`.
+            return result == .null ? .ok(await state()) : reply
         }
         return .fail("invalid_input", "Apassy does not know this call.")
     }

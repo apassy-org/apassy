@@ -22,7 +22,7 @@ struct UpdatesSettingsView: View {
                     status
                 }
             } footer: {
-                if let footer = updates.footer { Text(footer) }
+                Text(updates.footer)
             }
             if updates.supported {
                 Section {

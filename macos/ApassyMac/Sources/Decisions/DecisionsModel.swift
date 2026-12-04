@@ -219,13 +219,7 @@ final class DecisionsModel {
 
     /// An answer: the backend answers the new `state` (an owner check may open).
     private func runAndReload(_ method: String, _ fields: [String: JSONValue]) async {
-        guard let answer: JSONValue = await app.run(method, fields) else { return }
-        if let state = answer.decoded(as: BackendState.self) {
-            app.apply(state)
-        } else {
-            await app.refreshState()
-        }
-        await reload()
+        if await app.runState(method, fields) { await reload() }
     }
 }
 

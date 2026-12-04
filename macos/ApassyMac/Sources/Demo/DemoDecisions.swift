@@ -33,7 +33,7 @@ actor DemoDecisions: DemoArea {
             let guarded = ["once", "in_project", "production", "program", "development", "mark_production"]
             guard guarded.contains(answer) else {
                 remove(id)
-                return .ok([:])
+                return .ok(.null)
             }
             let action = answer == "once"
                 ? "Allow once: \(decision.agent) runs \(decision.question?.command ?? "")"
@@ -49,10 +49,10 @@ actor DemoDecisions: DemoArea {
                 return .ownerCheck(action: "Connect ChatGPT to this Mac (code 4F7-KQ2)") { await self.remove(id) }
             }
             remove(id)
-            return .ok([:])
+            return .ok(.null)
         case "decision_request":
             remove(id)
-            return .ok([:])
+            return .ok(.null)
         case "decision_request_detect":
             let paste = request["paste"].string ?? ""
             if paste.trimmingCharacters(in: .whitespaces).count < 8 {
@@ -65,10 +65,14 @@ actor DemoDecisions: DemoArea {
                 return .ownerCheck(action: "Mark OpenAI API as a development key") { await self.remove(id) }
             }
             remove(id)
-            return .ok([:])
-        case "decision_access", "decision_mail_task", "decision_legacy":
+            return .ok(.null)
+        case "decision_access", "decision_mail_task":
             remove(id)
-            return .ok([:])
+            return .ok(.null)
+        case "decision_legacy":
+            // The backend answers the new access request it made, if any.
+            remove(id)
+            return .ok(["id": nil])
         case "decision_past":
             guard let row = groups.flatMap(\.rows).first(where: { $0.id == id }) else {
                 return .fail("not_found", "History no longer has this decision.")
