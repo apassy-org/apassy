@@ -26,6 +26,7 @@ final class OwnerCheckUITests: UITestCase {
         app.typeText("demo-passphrase\r")
         XCTAssertTrue(field.waitForNonExistence(timeout: 3))
         XCTAssertTrue(mainWindow.buttons["Hide Values"].firstMatch.waitForExistence(timeout: 3), "the values show")
+        noteShowsOnce("hide after 30 seconds")
         shot("owner check: revealed")
     }
 

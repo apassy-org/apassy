@@ -81,6 +81,7 @@ final class RealBackendUITests: UITestCase {
         app.typeText(passphrase + "\r")
         XCTAssertTrue(check.waitForNonExistence(timeout: 15))
         XCTAssertTrue(text(in: mainWindow, "not-a-real-password-1").waitForExistence(timeout: 5), "the revealed value shows")
+        noteShowsOnce("visible in this window for 30 seconds")
         shot("real backend: revealed")
 
         app.typeKey("l", modifierFlags: [.command, .control])

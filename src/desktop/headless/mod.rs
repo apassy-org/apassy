@@ -304,7 +304,8 @@ pub(super) fn state(app: &DesktopApp) -> Value {
         "changes": CHANGES.load(Ordering::Relaxed),
         "status": {
             "seq": app.status_seq,
-            "text": app.status_text,
+            // The detail's note says these already: the toast would repeat it.
+            "text": if vault::note_shows(&app.status_text) { "" } else { &app.status_text },
             "kind": match app.status_kind {
                 StatusKind::Neutral => "neutral",
                 StatusKind::Ok => "ok",

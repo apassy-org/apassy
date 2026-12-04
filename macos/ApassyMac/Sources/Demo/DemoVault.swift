@@ -165,7 +165,7 @@ actor DemoVault: DemoArea {
             return update(request)
         case "reveal":
             guard let id, find(id) != nil else { return gone }
-            return .ownerCheck(action: "Show the secret values of this item for 30 seconds.") { await self.set(id) { $0.revealed = true } }
+            return .ownerCheck(action: "Show the secret values of this item for 30 seconds.", status: "") { await self.set(id) { $0.revealed = true } }
         case "hide":
             guard let id else { return gone }
             return mutate(id) { $0.revealed = false; $0.codeShown = false }
@@ -174,7 +174,7 @@ actor DemoVault: DemoArea {
             return .ownerCheck(action: "Copy the \(item.secretField.label.lowercased()) of “\(item.name)”. Apassy clears the clipboard soon after.") {}
         case "show_code":
             guard let item = find(id) else { return gone }
-            return .ownerCheck(action: "Show the one-time password of “\(item.name)” for 30 seconds.") { await self.set(item.id) { $0.codeShown = true } }
+            return .ownerCheck(action: "Show the one-time password of “\(item.name)” for 30 seconds.", status: "") { await self.set(item.id) { $0.codeShown = true } }
         case "copy_code":
             guard let item = find(id) else { return gone }
             return .ownerCheck(action: "Copy the one-time password of “\(item.name)”. Apassy clears the clipboard soon after.") {}

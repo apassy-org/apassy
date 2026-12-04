@@ -90,6 +90,10 @@ impl<T: Send + 'static> Task<T> {
 
 /// The note of every owner check on Linux, one line: the passphrase confirms, and the
 /// system authentication needs the polkit policy of the package.
+/// The result of showing a one-time password.
+pub(crate) const CODE_SHOWN: &str =
+    "The code is visible for 30 seconds, or until you hide it or lock the vault.";
+
 pub(crate) const LINUX_PASSPHRASE_NOTE: &str =
     "Type your vault passphrase. System authentication needs a polkit policy.";
 
@@ -3400,9 +3404,7 @@ impl DesktopApp {
             OwnerRequest::CliCode { item_id, field, copy } => self.complete_cli_code(item_id, &field, copy, proof),
             OwnerRequest::ShowCode { item_id, field } => {
                 match session.reveal_one_code_seed(item_id, &field, proof) {
-                    Ok(()) => self.set_ok(
-                        "The code is visible for 30 seconds, or until you hide it or lock the vault.",
-                    ),
+                    Ok(()) => self.set_ok(CODE_SHOWN),
                     Err(err) => self.set_err(err.message),
                 }
             }

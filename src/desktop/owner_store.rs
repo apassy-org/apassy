@@ -135,7 +135,7 @@ pub fn field_label(name: &str) -> String {
 pub const REVEAL_TIME: Duration = Duration::from_secs(30);
 
 const AGENT_USE_LABEL: &str = "Stored in the vault. Agent use is not connected.";
-const REVEAL_WARNING: &str =
+pub(crate) const REVEAL_WARNING: &str =
     "The value is visible in this window for 30 seconds, or until you hide it or lock the vault.";
 
 /// Activity text when the owner locks the vault while runs wait (goal item N3).

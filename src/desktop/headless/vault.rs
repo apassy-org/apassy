@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 use super::{Answer, Request, fail, model_error, state};
 use crate::broker::approvals::action_words;
 use crate::contracts::CredentialKind;
-use crate::desktop::owner_check::{OwnerRequest, page_text};
+use crate::desktop::owner_check::{CODE_SHOWN, OwnerRequest, page_text};
 use crate::desktop::owner_store::{
-    DETAIL_PREFIX, MAX_DETAILS, OwnerDetails, OwnerSummary, SecretForm, field_label,
+    DETAIL_PREFIX, MAX_DETAILS, OwnerDetails, OwnerSummary, REVEAL_WARNING, SecretForm, field_label,
 };
 use crate::desktop::ui::folders::{self, FolderTree};
 use crate::desktop::ui::items::{self, AccessFacts, EnvState, Looks, Rule};
@@ -96,6 +96,12 @@ pub(super) fn summary(app: &DesktopApp) -> Value {
         "revealed": session.next_reveal_expiry().is_some(),
         "undo": !app.ui.move_undo.is_empty(),
     })
+}
+
+/// A result line that the detail already shows as its note (`item`): the reveal warning
+/// and the shown code. `state` sends it empty, so the window does not say it twice.
+pub(super) fn note_shows(status: &str) -> bool {
+    status == REVEAL_WARNING || status == CODE_SHOWN
 }
 
 /// The polls that the egui views of this area ran while they drew. The expiry of the
@@ -359,10 +365,7 @@ fn item(app: &DesktopApp, id: u64, history: bool) -> Answer {
             otp::clipboard_note()
         )),
         (true, false) => Some(details.reveal_warning().to_owned()),
-        (false, true) => Some(format!(
-            "The code is visible for 30 seconds, or until you hide it or lock the vault. {}",
-            otp::clipboard_note()
-        )),
+        (false, true) => Some(format!("{CODE_SHOWN} {}", otp::clipboard_note())),
         (false, false) => None,
     };
     let tree = FolderTree::load(app);
@@ -1125,6 +1128,14 @@ mod tests {
         app.confirm_owner_now(OwnerCheck::passphrase(PASS))
             .expect("check");
         let shown = call(&mut app, json!({"method": "item", "id": id}));
+        // The note of the detail says it; the result line does not repeat it.
+        assert!(
+            ok(&shown)["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("30 seconds"))
+        );
+        let state = call(&mut app, json!({"method": "state"}));
+        assert_eq!(ok(&state)["status"]["text"], "", "{state}");
         // The value the owner revealed, and only the password and the hidden detail.
         assert_eq!(ok(&shown)["secrets"][0]["value"], PASSWORD);
         assert_eq!(ok(&shown)["details"][0]["revealed"], RECOVERY);
@@ -1149,6 +1160,10 @@ mod tests {
             Some(7)
         );
         assert_no_secret(&code);
+        assert_eq!(
+            ok(&call(&mut app, json!({"method": "state"})))["status"]["text"],
+            ""
+        );
 
         let copy = call(
             &mut app,

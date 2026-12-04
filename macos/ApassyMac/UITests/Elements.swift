@@ -40,6 +40,20 @@ extension UITestCase {
         return true
     }
 
+    /// The detail's note (`words` of it) shows, and the toast does not repeat it.
+    func noteShowsOnce(_ words: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(text(in: mainWindow, "CONTAINS", words).waitForExistence(timeout: 5), "the detail's note shows",
+                      file: file, line: line)
+        XCTAssertFalse(toastShows(in: mainWindow, timeout: 2), "no toast repeats the note", file: file, line: line)
+        let shown = mainWindow.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", words, words))
+        XCTAssertEqual(shown.count, 1, "the note shows once", file: file, line: line)
+    }
+
+    /// A segment of a segmented picker in `host`.
+    func segment(_ title: String, in host: XCUIElement) -> XCUIElement {
+        host.radioButtons.matching(NSPredicate(format: "label == %@ OR title == %@", title, title)).firstMatch
+    }
+
     /// An item of the context menu open in `host` (the menu bar has items of the same
     /// names, so `app.menuItems` matches twice).
     func contextItem(_ title: String, in host: XCUIElement? = nil) -> XCUIElement {

@@ -5,8 +5,9 @@ enum DemoReply: Sendable {
     case ok(JSONValue)
     case fail(String, String)
     /// A guarded action: the demo shows the owner check, and runs `then` after the demo
-    /// passphrase (or Touch ID) confirms it. The call answers the new `state`.
-    case ownerCheck(action: String, then: @Sendable () async -> Void)
+    /// passphrase (or Touch ID) confirms it. The call answers the new `state`, with `status`
+    /// as its result line ("" when the detail's note says it, as the backend's `state`).
+    case ownerCheck(action: String, status: String = "Done.", then: @Sendable () async -> Void)
     /// The same, shown by the floating question window (`owner_check.question`).
     case questionCheck(action: String, then: @Sendable () async -> Void)
 
@@ -39,7 +40,7 @@ actor DemoBackend: Backend {
     private var seq: UInt64 = 0
     private var changes: UInt64 = 0
     private var statusText = ""
-    private var check: (action: String, question: Bool, then: @Sendable () async -> Void)?
+    private var check: (action: String, question: Bool, status: String, then: @Sendable () async -> Void)?
     private var checkMessage: String?
     private let start: DemoStart
     private let connect: DemoConnect
@@ -99,7 +100,7 @@ actor DemoBackend: Backend {
             checkMessage = nil
             await pending.then()
             changes += 1
-            done()
+            done(pending.status)
             return .ok(await state())
         case "owner_check_cancel":
             check = nil
@@ -121,19 +122,19 @@ actor DemoBackend: Backend {
         if method.hasPrefix("connect"), let reply = await connect.handle(method, request) {
             switch reply {
             case .ok(.null): changes += 1
-            case .ownerCheck(let action, let then): check = (action, false, then)
+            case .ownerCheck(let action, let status, let then): check = (action, false, status, then)
             default: return reply
             }
             return .ok(await state())
         }
         for (_, area) in areas {
             guard let reply = await area.handle(method, request) else { continue }
-            if case .ownerCheck(let action, let then) = reply {
-                check = (action, false, then)
+            if case .ownerCheck(let action, let status, let then) = reply {
+                check = (action, false, status, then)
                 return .ok(await state())
             }
             if case .questionCheck(let action, let then) = reply {
-                check = (action, true, then)
+                check = (action, true, "Done.", then)
                 return .ok(await state())
             }
             guard case .ok(let result) = reply else { return reply }
@@ -147,9 +148,9 @@ actor DemoBackend: Backend {
     }
 
     /// The result line of an action, as the backend's (`state.status`): the window's toast.
-    private func done() {
+    private func done(_ text: String = "Done.") {
         seq += 1
-        statusText = "Done."
+        statusText = text
     }
 
     private func state() async -> JSONValue {
@@ -168,7 +169,7 @@ actor DemoBackend: Backend {
         return [
             "has_vault": .bool(await start.hasVault), "locked": .bool(locked), "vault_name": JSONValue(await start.vaultName),
             "changes": .number(Double(changes)),
-            "status": ["seq": .number(Double(seq)), "text": .string(statusText), "kind": "neutral"],
+            "status": ["seq": .number(Double(seq)), "text": .string(statusText), "kind": "ok"],
             "owner_check": ownerCheck,
             "areas": .object(summaries),
         ]
