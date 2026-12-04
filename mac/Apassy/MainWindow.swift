@@ -20,6 +20,7 @@ struct MainWindow: View {
     private struct SearchFilter: Hashable {
         let query: String
         let kind: CredentialKind?
+        let folder: FolderFilter?
     }
 
     var body: some View {
@@ -30,7 +31,7 @@ struct MainWindow: View {
             text: $model.query, placement: .toolbar,
             prompt: "Search \(model.session?.vault?.name ?? "Personal")"
         )
-        .task(id: SearchFilter(query: model.query, kind: model.kind)) {
+        .task(id: SearchFilter(query: model.query, kind: model.kind, folder: model.folder)) {
             await model.search()
         }
         .onChange(of: model.session?.state, initial: true) { _, state in
@@ -64,6 +65,7 @@ struct MainWindow: View {
             CreateVaultSheet(model: model)
                 .interactiveDismissDisabled()
         }
+        .modifier(SharingSheets(session: model))
         .alert("Apassy", isPresented: showError) {
             Button("Dismiss", role: .cancel) { model.clearError() }
         } message: {
@@ -78,7 +80,7 @@ struct MainWindow: View {
                 sidebar
             } content: {
                 credentials
-                    .navigationTitle(Sidebar.categoryTitle(model.kind))
+                    .navigationTitle(model.folder?.name ?? Sidebar.categoryTitle(model.kind))
                     #if DEBUG
                     .navigationSubtitle(usesTemporaryData ? "Temporary data" : "")
                     #endif
@@ -114,7 +116,7 @@ struct MainWindow: View {
     }
 
     private var hideToolbarBackground: Bool {
-        model.session?.state != .unlocked || (model.items.isEmpty && model.query.isEmpty && model.kind == nil)
+        model.session?.state != .unlocked || (model.items.isEmpty && model.query.isEmpty && model.kind == nil && model.folder == nil)
     }
 
     private var showError: Binding<Bool> {
@@ -135,14 +137,14 @@ struct MainWindow: View {
             if model.items.isEmpty && model.isLoadingItems {
                 ProgressView()
             } else if model.items.isEmpty {
-                EmptyVaultView(filtered: !model.query.isEmpty || model.kind != nil)
+                EmptyVaultView(filtered: !model.query.isEmpty || model.kind != nil || model.folder != nil)
                     .modifier(NewCredentialControl(session: model))
             } else {
                 CredentialList(model: model)
                     .modifier(NewCredentialControl(session: model))
                     .focused($credentialListFocused)
                     .onAppear {
-                        guard !didFocusCredentialList, model.query.isEmpty, model.kind == nil else { return }
+                        guard !didFocusCredentialList, model.query.isEmpty, model.kind == nil, model.folder == nil else { return }
                         credentialListFocused = true
                         didFocusCredentialList = true
                     }

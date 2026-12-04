@@ -7,7 +7,13 @@ struct CredentialList: View {
     var body: some View {
         List(selection: selection) {
             ForEach(model.items) { item in
-                CredRow(item: item).tag(item.id)
+                CredRow(item: item)
+                    .tag(item.id)
+                    .draggable("apassy-item:\(item.id)")
+                    .contextMenu {
+                        ItemFolderMenu(id: item.id, folder: model.folder)
+                        ShareButton(item: item)
+                    }
             }
         }
     }

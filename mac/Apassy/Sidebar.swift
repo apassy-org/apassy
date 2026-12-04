@@ -4,6 +4,7 @@ import SwiftUI
 struct Sidebar: View {
     let model: SessionModel
     @Binding var route: SidebarRoute
+    @Environment(SharingModel.self) private var sharing: SharingModel?
     @Environment(QuestionsModel.self) private var questions: QuestionsModel?
     @State private var showVaults = false
     @State private var showNewVault = false
@@ -23,11 +24,21 @@ struct Sidebar: View {
 
     private var selection: Binding<String?> {
         Binding {
-            route == .credentials ? model.kind?.rawValue ?? route.rawValue : route.rawValue
+            guard route == .credentials else { return route.rawValue }
+            if let folder = model.folder { return "folder:\(folder.uuid)" }
+            return model.kind?.rawValue ?? route.rawValue
         } set: { value in
             guard model.session?.state == .unlocked else { return }
+            if let value, value.hasPrefix("folder:"),
+               let folder = sharing?.tree?.folders.first(where: { $0.uuid == value.dropFirst("folder:".count) }) {
+                model.kind = nil
+                model.folder = folder.filter
+                route = .credentials
+                return
+            }
             let nextRoute = value.flatMap(SidebarRoute.init(rawValue:)) ?? .credentials
             if nextRoute == .credentials {
+                model.folder = nil
                 model.kind = value.flatMap(CredentialKind.init(rawValue:))
             }
             route = nextRoute
@@ -78,6 +89,8 @@ struct Sidebar: View {
                 }
             }
             .disabled(model.session?.state != .unlocked || model.isWorking)
+            FolderSidebarSection(model: model)
+                .disabled(model.session?.state != .unlocked || model.isWorking)
         }
         .listStyle(.sidebar)
         .sheet(isPresented: $showNewVault) {
