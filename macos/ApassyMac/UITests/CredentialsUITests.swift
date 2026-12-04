@@ -88,11 +88,13 @@ final class CredentialsUITests: UITestCase {
         shot("credentials: edit sheet, end")
         sheet.scrollViews.firstMatch.scroll(byDeltaX: 0, deltaY: 2000)
 
-        // Tab moves to the next field.
+        // Tab moves to the next field. The focus settles after the scroll and after each key
+        // asynchronously, so wait for it instead of reading it once (a single read flaked).
+        until("the first field keeps the focus after the scroll") { hasFocus(name) }
         app.typeKey(.tab, modifierFlags: [])
-        XCTAssertFalse(hasFocus(name), "Tab moves on")
+        until("Tab moves on") { !hasFocus(name) }
         app.typeKey(.tab, modifierFlags: .shift)
-        XCTAssertTrue(hasFocus(name), "⇧Tab comes back")
+        until("⇧Tab comes back") { hasFocus(name) }
 
         // Escape without changes closes it.
         app.typeKey(.escape, modifierFlags: [])
