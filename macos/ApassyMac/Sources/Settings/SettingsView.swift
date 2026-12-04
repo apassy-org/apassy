@@ -53,6 +53,7 @@ struct SettingsView: View {
             case .tools: ToolsSettingsView(tools: data.tools)
             case .updates: UpdatesSettingsView(updates: data.updates)
             case .devices: DevicesSettingsView()
+            case .connect: ConnectSettingsView()
             case .bouncer: BouncerSettingsView()
             }
         } else {

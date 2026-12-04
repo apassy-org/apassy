@@ -42,11 +42,13 @@ actor DemoBackend: Backend {
     private var check: (action: String, question: Bool, then: @Sendable () async -> Void)?
     private var checkMessage: String?
     private let start = DemoStart.shared
+    private let connect = DemoConnect.shared
     private let areas: [(name: String, area: any DemoArea)] = [
         ("vault", DemoVault()),
         ("decisions", DemoDecisions()),
         ("agents", DemoAgents()),
         ("settings", DemoSettings()),
+        ("connect", DemoConnect.shared),
     ]
 
     /// `-ApassyDemoUnlocked` starts on the list, for screenshots.
@@ -102,7 +104,17 @@ actor DemoBackend: Backend {
             changes += 1
             return .ok(await state())
         }
-        guard !locked else { return .fail("locked", "The vault is locked.") }
+        let connectWhileLocked = await connect.handlesLocked(method)
+        guard !locked || connectWhileLocked else { return .fail("locked", "The vault is locked.") }
+        // Connect answers `state` with `.ok(.null)`, as its backend calls do.
+        if method.hasPrefix("connect"), let reply = await connect.handle(method, request) {
+            switch reply {
+            case .ok(.null): changes += 1
+            case .ownerCheck(let action, let then): check = (action, false, then)
+            default: return reply
+            }
+            return .ok(await state())
+        }
         for (_, area) in areas {
             guard let reply = await area.handle(method, request) else { continue }
             if case .ownerCheck(let action, let then) = reply {
