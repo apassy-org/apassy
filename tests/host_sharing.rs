@@ -263,8 +263,7 @@ fn checks_cached_limit_mail_and_route_support_before_the_owner_check() {
         "mail_unavailable"
     );
     f.fake.set_links_marker(false);
-    f.fake
-        .answer_route_error("/v1/account/links", 404, "not_found");
+    f.fake.answer_route_error(LIST, 404, "not_found");
     f.desk.refresh(&f.host).unwrap();
     f.wait(|| (f.links()["connect"]["no_links"] == true).then_some(()));
     assert_eq!(create(LinkOptions::default()), "no_links");
@@ -281,7 +280,7 @@ fn revokes_a_link_if_the_vault_locks_during_send() {
     let attempt = f.create();
     f.pass(attempt);
     let deadline = Instant::now() + WAIT;
-    while f.fake.link_bodies().is_empty() {
+    while f.fake.count(POST) == 0 {
         assert!(
             Instant::now() < deadline,
             "Expected a POST to the fake relay."
