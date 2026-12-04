@@ -154,6 +154,13 @@ jobs:
           cargo +1.97.0 clippy --offline --locked -p apassy-spawn --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
           cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-spawn --test-threads 1
 
+      # Select only the Watch core so another package's default features cannot
+      # silently switch SQLCipher from CommonCrypto to OpenSSL.
+      - name: Test the Watch core with CommonCrypto
+        env:
+          APASSY_TEST_WATCH_CIPHER_PROVIDER: commoncrypto
+        run: cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-core --no-default-features --test watch_flow
+
   portable:
     needs: reuse-pr
     if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'

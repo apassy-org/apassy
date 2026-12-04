@@ -332,6 +332,14 @@ fn mac() -> Mac {
     {
         let conn = rusqlite::Connection::open(&file).unwrap();
         conn.pragma_update(None, "key", PASS).unwrap();
+        // Other workspace members can enable OpenSSL. The dedicated Watch job
+        // names the provider it needs to exercise on this connection.
+        if let Ok(expected) = std::env::var("APASSY_TEST_WATCH_CIPHER_PROVIDER") {
+            let provider: String = conn
+                .pragma_query_value(None, "cipher_provider", |row| row.get(0))
+                .unwrap();
+            assert_eq!(provider.to_ascii_lowercase(), expected);
+        }
         conn.execute(
             "INSERT INTO vault_secret (name, value, updated_at, updated_by) VALUES ('question-key-v1', ?1, 1, 'mac')",
             [QUESTION_KEY.as_slice()],

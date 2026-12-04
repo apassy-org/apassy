@@ -4,6 +4,10 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Added
+
+- Macs without Touch ID can join Apassy Connect. When macOS asks to unlock a new Connect device key, use your Mac login password or Touch ID. Existing Touch ID-only keys keep their original protection.
+
 ## [0.5.23] - 2026-12-03
 
 ### Added

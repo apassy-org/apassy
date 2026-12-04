@@ -3,7 +3,7 @@
 //!
 //! - [`device_key`]: the account device key. One non-exportable-by-Apassy P-256 key for
 //!   each device, kept in the Keychain outside every vault through the signed helper
-//!   (this device only, not synchronizable, behind Touch ID). It signs only the twelve
+//!   (device-only, protected by local authentication). It signs only the twelve
 //!   messages of sections 5 and 16 ([`SIGNING_TAGS`]) and refuses any other.
 //! - [`words`]: the ids, the link code with its key fingerprint and its hash, the six
 //!   safety words, and the recovery code with its Ed25519 key.
@@ -178,7 +178,9 @@ pub enum ConnectError {
     KeyLost,
     /// The Keychain is not available to this build (no signed helper).
     KeychainUnavailable,
-    /// Touch ID was cancelled. Nothing changed.
+    /// The macOS helper could not access the Connect device key.
+    KeychainAccess,
+    /// Device key authentication was cancelled.
     Cancelled,
     /// The owner check does not cover this step.
     OwnerCheck(ProofRefusal),
@@ -296,6 +298,9 @@ impl fmt::Display for ConnectError {
             }
             Self::KeychainUnavailable => {
                 crate::connect_key_unavailable!()
+            }
+            Self::KeychainAccess => {
+                "macOS could not access the Apassy Connect key in Keychain. Try again with your Mac unlocked. Older Touch ID-only keys still need Touch ID."
             }
             Self::Cancelled => crate::connect_key_cancelled!(),
             Self::OwnerCheck(refusal) => refusal.message(),

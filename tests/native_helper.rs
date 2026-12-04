@@ -116,6 +116,29 @@ fn helper_error(code: HelperErrorCode) -> String {
     )
 }
 
+#[cfg(feature = "vault")]
+#[test]
+fn connect_enrollment_preserves_the_device_key_after_authentication_fails() {
+    use apassy::connect::{AccountSigner, ConnectError, KeychainDeviceKeyStore};
+
+    let fake = Fake::new("connect-key-authentication");
+    let store = KeychainDeviceKeyStore::new(fake.client());
+    for (code, expected) in [
+        (HelperErrorCode::Cancelled, ConnectError::Cancelled),
+        (HelperErrorCode::Failed, ConnectError::KeychainAccess),
+    ] {
+        fake.respond(&helper_error(code));
+        assert_eq!(AccountSigner::open_or_create(&store).unwrap_err(), expected);
+    }
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request["cmd"] == "keychain_read")
+    );
+}
+
 /// `ubiquity_status` sends the path and the download flag, and reads each iCloud
 /// status. A file outside iCloud Drive has no other field.
 #[test]
@@ -656,7 +679,13 @@ fn swift_sources(dir: &str) -> Vec<PathBuf> {
 #[cfg(target_os = "macos")]
 /// Build the real helper without a signature. `dev` adds `-D APASSY_HELPER_DEV`.
 fn build_helper(name: &str, dev: bool) -> PathBuf {
-    build_swift(name, "apassy-helper", dev, &swift_sources("ApassyHelper"))
+    let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    build_swift(
+        &out_dir,
+        "apassy-helper",
+        dev,
+        &swift_sources("ApassyHelper"),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -667,14 +696,14 @@ fn build_notifier(name: &str, dev: bool) -> PathBuf {
     let mut sources = swift_sources("ApassyNotify");
     sources.push(helper_dir.join("Protocol.swift"));
     sources.push(helper_dir.join("Caller.swift"));
-    build_swift(name, "ApassyNotify", dev, &sources)
+    let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    build_swift(&out_dir, "ApassyNotify", dev, &sources)
 }
 
 #[cfg(target_os = "macos")]
-/// Compile `sources` into `<tmp>/<name>/<program>` without a signature.
-fn build_swift(name: &str, program: &str, dev: bool, sources: &[PathBuf]) -> PathBuf {
-    let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    fs::create_dir_all(&out_dir).expect("create out dir");
+/// Compile `sources` into `out_dir` without a signature.
+fn build_swift(out_dir: &Path, program: &str, dev: bool, sources: &[PathBuf]) -> PathBuf {
+    fs::create_dir_all(out_dir).expect("create out dir");
     let out = out_dir.join(program);
     let arch = if cfg!(target_arch = "aarch64") {
         "arm64"
@@ -697,6 +726,22 @@ fn build_swift(name: &str, program: &str, dev: bool, sources: &[PathBuf]) -> Pat
         .expect("run xcrun: this test needs Xcode and the Swift compiler");
     assert!(status.success(), "swiftc failed to build {program}");
     out
+}
+
+/// Run the production handlers against synthetic Keychain responses and authentication outcomes.
+#[cfg(all(target_os = "macos", feature = "vault"))]
+#[test]
+fn connect_and_biometric_keychain_policies() {
+    let scratch = tempfile::tempdir().expect("Keychain test directory");
+    let native = Path::new(env!("CARGO_MANIFEST_DIR")).join("native");
+    let sources = [
+        native.join("ApassyHelper/Protocol.swift"),
+        native.join("ApassyHelper/Keychain.swift"),
+        native.join("ApassyHelperTests/main.swift"),
+    ];
+    let binary = build_swift(scratch.path(), "keychain-tests", false, &sources);
+    let status = Command::new(binary).status().expect("run Keychain tests");
+    assert!(status.success(), "Keychain tests failed: {status}");
 }
 
 #[cfg(target_os = "macos")]
