@@ -230,6 +230,25 @@ pub struct CenterView {
     pub deliveries: BTreeMap<EventKey, Delivery>,
 }
 
+impl CenterView {
+    fn queue_delivery(&mut self, key: EventKey, event: NotificationEvent) {
+        // A reminder may wait or be held while the original banner is still shown.
+        if matches!(key, EventKey::Run(_))
+            && event == NotificationEvent::ApprovalReminder
+            && self.deliveries.get(&key) == Some(&Delivery::Delivered)
+        {
+            return;
+        }
+        self.deliveries.insert(key, Delivery::Sending);
+    }
+
+    fn hold_delivery(&mut self, key: EventKey) {
+        if self.deliveries.get(&key) == Some(&Delivery::Sending) {
+            self.deliveries.remove(&key);
+        }
+    }
+}
+
 /// A click is a navigation hint, never an owner decision. Exact events have been
 /// checked against the current unlocked vault and the current waiting items.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1257,9 +1276,7 @@ fn queue_notification(
     event: NotificationEvent,
     path: Option<&PathBuf>,
 ) {
-    shared.update(|view| {
-        view.deliveries.insert(key, Delivery::Sending);
-    });
+    shared.update(|view| view.queue_delivery(key, event));
     let route = {
         let vault = shared.vault.lock().unwrap_or_else(PoisonError::into_inner);
         vault
@@ -1339,9 +1356,7 @@ fn send_loop(shared: &Shared, helper: &NativeHelper, jobs: &Receiver<Job>) {
                         event == NotificationEvent::ApprovalReminder,
                     )
                 {
-                    shared.update(|view| {
-                        view.deliveries.remove(&key);
-                    });
+                    shared.update(|view| view.hold_delivery(key));
                     continue;
                 }
                 // A delayed send can race settlement after a previous reconciliation.
@@ -1572,6 +1587,25 @@ fn failure_text(err: &NativeError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_local_reminder_keeps_the_delivered_banner() {
+        let key = EventKey::Run(1);
+        let unsent = EventKey::Run(2);
+        let mut view = CenterView {
+            channel: ChannelState::Unknown,
+            deliveries: BTreeMap::from([(key, Delivery::Delivered)]),
+        };
+        view.queue_delivery(key, NotificationEvent::ApprovalReminder);
+        assert_eq!(view.deliveries.get(&key), Some(&Delivery::Delivered));
+        view.hold_delivery(key);
+        assert_eq!(view.deliveries.get(&key), Some(&Delivery::Delivered));
+
+        view.queue_delivery(unsent, NotificationEvent::ApprovalWaiting);
+        assert_eq!(view.deliveries.get(&unsent), Some(&Delivery::Sending));
+        view.hold_delivery(unsent);
+        assert_eq!(view.deliveries.get(&unsent), None);
+    }
 
     #[test]
     fn waiting_identity_separates_vaults_and_process_local_run_ids() {

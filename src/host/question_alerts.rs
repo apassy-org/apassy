@@ -141,7 +141,7 @@ impl Presence {
         match self {
             Self::Unknown => true,
             Self::Shown => false,
-            Self::Hidden { since } => waiting && now.saturating_sub(since) >= PANEL_HIDDEN_BANNER,
+            Self::Hidden { since } => waiting && now.saturating_sub(since) > PANEL_HIDDEN_BANNER,
             Self::ScreenLocked => waiting,
         }
     }
@@ -174,9 +174,10 @@ impl QuestionAlerts {
         match event {
             PanelPresence::Shown => self.panel = Presence::Shown,
             PanelPresence::Hidden => {
-                // Later precedes the close event. Keep its original time.
-                if !matches!(self.panel, Presence::Hidden { .. }) {
-                    self.panel = Presence::Shown;
+                // Start the fallback timer at launch. A later close keeps the
+                // timer from Later, if the owner used it.
+                if matches!(self.panel, Presence::Unknown) {
+                    self.panel = Presence::Hidden { since: now };
                 }
             }
             PanelPresence::Later => self.panel = Presence::Hidden { since: now },
@@ -535,6 +536,17 @@ mod tests {
     }
 
     #[test]
+    fn a_panel_hidden_at_start_allows_a_banner_after_the_delay() {
+        let mut alerts = QuestionAlerts::default();
+        let run = [local(7, 1300)];
+        alerts.set_panel_presence(1000, PanelPresence::Hidden);
+        assert!(alerts.local(1000, &run).is_empty());
+        assert!(alerts.local(1120, &run).is_empty());
+        assert_eq!(waiting(&alerts.local(1121, &run)), [run[0].key]);
+        assert!(alerts.local(1122, &run).is_empty());
+    }
+
+    #[test]
     fn later_waits_two_minutes_and_keeps_the_normal_reminder() {
         let mut alerts = QuestionAlerts::default();
         let run = [local(7, 1300)];
@@ -543,8 +555,9 @@ mod tests {
         alerts.set_panel_presence(1001, PanelPresence::Later);
         alerts.set_panel_presence(1002, PanelPresence::Hidden);
         assert!(alerts.local(1120, &run).is_empty());
-        assert_eq!(waiting(&alerts.local(1121, &run)), [run[0].key]);
-        assert!(alerts.local(1122, &run).is_empty());
+        assert!(alerts.local(1121, &run).is_empty());
+        assert_eq!(waiting(&alerts.local(1122, &run)), [run[0].key]);
+        assert!(alerts.local(1123, &run).is_empty());
         assert!(alerts.local(1239, &run).is_empty());
         assert_eq!(reminders(&alerts.local(1240, &run)), [run[0].key]);
         assert!(alerts.local(1241, &run).is_empty());
@@ -566,7 +579,8 @@ mod tests {
         let key = b.key;
         let both = [a, b];
         assert!(alerts.local(1119, &both).is_empty());
-        assert_eq!(waiting(&alerts.local(1120, &both)), [key]);
+        assert!(alerts.local(1120, &both).is_empty());
+        assert_eq!(waiting(&alerts.local(1121, &both)), [key]);
     }
 
     #[test]
@@ -579,7 +593,8 @@ mod tests {
         assert!(alerts.local(1122, &run).is_empty());
         alerts.set_panel_presence(1123, PanelPresence::Later);
         assert!(alerts.local(1242, &run).is_empty());
-        assert_eq!(waiting(&alerts.local(1243, &run)), [run[0].key]);
+        assert!(alerts.local(1243, &run).is_empty());
+        assert_eq!(waiting(&alerts.local(1244, &run)), [run[0].key]);
         alerts.set_panel_presence(1300, PanelPresence::Shown);
         assert!(alerts.local(1440, &run).is_empty());
     }
@@ -587,11 +602,11 @@ mod tests {
     #[test]
     fn a_question_that_expires_during_the_delay_does_not_announce() {
         let mut alerts = QuestionAlerts::default();
-        let run = [local(7, 1120)];
+        let run = [local(7, 1121)];
         alerts.set_panel_presence(1000, PanelPresence::Later);
-        assert!(alerts.local(1120, &run).is_empty());
-        alerts.set_panel_presence(1121, PanelPresence::ScreenLocked);
         assert!(alerts.local(1121, &run).is_empty());
+        alerts.set_panel_presence(1122, PanelPresence::ScreenLocked);
+        assert!(alerts.local(1122, &run).is_empty());
     }
 
     #[test]
@@ -600,12 +615,12 @@ mod tests {
         let run = [local(7, 1500)];
         let key = run[0].key;
         alerts.set_panel_presence(1000, PanelPresence::Later);
-        assert_eq!(waiting(&alerts.local(1120, &run)), [key]);
-        alerts.set_panel_presence(1121, PanelPresence::Shown);
-        assert!(alerts.hold_local_delivery(1121, key, false));
-        alerts.set_panel_presence(1122, PanelPresence::Later);
-        assert_eq!(waiting(&alerts.local(1242, &run)), [key]);
-        assert!(!alerts.hold_local_delivery(1242, key, false));
+        assert_eq!(waiting(&alerts.local(1121, &run)), [key]);
+        alerts.set_panel_presence(1122, PanelPresence::Shown);
+        assert!(alerts.hold_local_delivery(1122, key, false));
+        alerts.set_panel_presence(1123, PanelPresence::Later);
+        assert_eq!(waiting(&alerts.local(1244, &run)), [key]);
+        assert!(!alerts.hold_local_delivery(1244, key, false));
     }
 
     /// Item 2: one reminder about a minute before the end, never two, and none for a
