@@ -331,8 +331,8 @@ fn a_notification_of_an_activity_line_opens_logs() {
     app.ui.activity_scope.project = Some("shop".to_owned());
     let destination = NotificationDestination::Event {
         key: EventKey::Activity(7),
-        vault_path: app.owner_ui.session.vault_path().unwrap(),
-        session_epoch: app.owner_ui.session.epoch().unwrap(),
+        vault_path: app.host.session.vault_path().unwrap(),
+        session_epoch: app.host.session.epoch().unwrap(),
     };
     super::decisions::route_notification(&mut app, destination);
     assert_eq!(app.place, Place::Logs);

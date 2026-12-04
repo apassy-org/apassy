@@ -72,7 +72,7 @@ fn change_stamp(app: &DesktopApp, pending: &[PendingRun]) -> u64 {
         .collect();
     let connects: Vec<String> = pending_connects(app).into_iter().map(|c| c.id).collect();
     bouncer::stamp((
-        app.owner_ui.session.epoch(),
+        app.host.session.epoch(),
         runs,
         app.status_seq,
         connects,
@@ -91,11 +91,11 @@ pub(super) fn load(
     let since = now.saturating_sub(WEEK);
     let mut data = BouncerData::default();
     let local = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| LocalRead::read(vault, since, now, project, pages))
         .unwrap_or_default();
-    let agents = app.owner_ui.session.agents().unwrap_or_default();
+    let agents = app.host.session.agents().unwrap_or_default();
     data.has_agents = !agents.is_empty();
     data.environments = remote_feeds::environments(
         &local.this_name,
@@ -177,7 +177,7 @@ pub(super) fn load(
     }
     // A click on Deny for an access card changes access_request itself. It has never
     // required an activity/decision row, so project its existing durable state by ID.
-    let _ = app.owner_ui.session.with_vault(|vault| {
+    let _ = app.host.session.with_vault(|vault| {
         let mut before = None;
         let mut more_requests = false;
         for _ in 0..pages {
@@ -259,7 +259,7 @@ pub(super) fn load(
     }
     let selected_activity = app.ui.logs.activity_id();
     for row in app
-        .owner_ui
+        .host
         .session
         .activity(crate::vault::MAX_ACTIVITY_ROWS)
         .unwrap_or_default()

@@ -58,13 +58,13 @@ fn idle_app(dir: &TempDir) -> DesktopApp {
     let (mut app, _) = unlocked_app_with_item(dir);
     app.start_broker(&socket_dir(dir));
     let approvals = app.approvals().expect("the broker runs");
-    app.owner.notifications = Some(NotificationCenter::start(
+    app.host.notifications = Some(NotificationCenter::start(
         approvals,
-        app.owner_ui.session.shared_vault(),
+        app.host.session.shared_vault(),
         not_available_helper(dir.path()),
         || {},
     ));
-    app.node = NodeFlows::with_node(Arc::new(Node::new(NodeOptions {
+    app.host.node = NodeFlows::with_node(Arc::new(Node::new(NodeOptions {
         backend: Arc::new(FakeBackend::default()),
         keys: Arc::new(FakeKeys::empty()),
         cli: Arc::new(FakeCli::connected(serve_443_only())),

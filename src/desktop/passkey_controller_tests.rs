@@ -44,7 +44,7 @@ const OTP: &str = "One-time password";
 
 fn unlocked_app(dir: &TempDir) -> DesktopApp {
     let mut app = DesktopApp::new();
-    let session = &mut app.owner_ui.session;
+    let session = &mut app.host.session;
     session
         .create_file(&dir.path().join("passkeys.db"), PASS)
         .expect("create");
@@ -98,7 +98,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 /// A passkey made by the vault itself, in a new login.
 fn add_passkey(app: &DesktopApp, user_name: &str, title: &str) -> PasskeyCreated {
     let handle = format!("handle-{user_name}");
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             vault.create_passkey(PasskeyCreate {
@@ -164,7 +164,7 @@ fn dialog_action(app: &DesktopApp) -> OwnerAction {
 
 /// A fresh proof of this session for `action`, without the cost of a passphrase check.
 fn fresh_proof(app: &DesktopApp, action: OwnerAction) -> OwnerProof {
-    let epoch = app.owner_ui.session.epoch().expect("unlocked");
+    let epoch = app.host.session.epoch().expect("unlocked");
     OwnerProof::issue_for_test(action, epoch, Instant::now())
 }
 
@@ -225,7 +225,7 @@ fn add_code_login(app: &mut DesktopApp, website: &str, otp_label: Option<&str>, 
         secrets.details[2] = seed.to_owned();
         details.push(hidden(label));
     }
-    app.owner_ui
+    app.host
         .session
         .add(
             &ItemDraft {
@@ -372,7 +372,7 @@ fn bad_client_data_and_locked_vaults_answer_before_any_dialog() {
     other_rp.rp_id = "example.org".to_owned();
     assert!(!now(&ask(&mut app, &ctx, Command::PasskeyGet(other_rp))).ok);
     assert!(app.owner.check.is_none());
-    app.owner_ui.session.lock().expect("lock");
+    app.host.session.lock().expect("lock");
     assert_eq!(
         now(&ask(&mut app, &ctx, Command::PasskeyGet(get_request(&[])))).code,
         "vault_locked"
@@ -491,27 +491,23 @@ fn proofs_for_another_request_never_sign() {
     for (what, action) in wrong {
         let proof = fresh_proof(&app, action);
         let err = app
-            .owner_ui
+            .host
             .session
             .sign_passkey(&exact, proof)
             .expect_err(what);
         assert_eq!(err.code, "owner_check_required", "{what}");
     }
     // A stale proof.
-    let epoch = app.owner_ui.session.epoch().unwrap();
+    let epoch = app.host.session.epoch().unwrap();
     let stale = OwnerProof::issue_for_test(
         exact.clone(),
         epoch,
         Instant::now() - crate::broker::approvals::PROOF_LIFETIME - Duration::from_secs(1),
     );
-    assert!(app.owner_ui.session.sign_passkey(&exact, stale).is_err());
+    assert!(app.host.session.sign_passkey(&exact, stale).is_err());
     // The exact proof signs.
     let proof = fresh_proof(&app, exact.clone());
-    let signed = app
-        .owner_ui
-        .session
-        .sign_passkey(&exact, proof)
-        .expect("sign");
+    let signed = app.host.session.sign_passkey(&exact, proof).expect("sign");
     assert_eq!(signed.credential_id, created.credential_id);
     // The values that sign come from the proof: an action with a credential of another
     // item cannot sign, even with a proof for exactly that action.
@@ -522,7 +518,7 @@ fn proofs_for_another_request_never_sign() {
     });
     let proof = fresh_proof(&app, mixed.clone());
     assert_eq!(
-        app.owner_ui
+        app.host
             .session
             .sign_passkey(&mixed, proof)
             .expect_err("mixed")
@@ -567,8 +563,8 @@ fn a_deadline_or_a_lock_and_unlock_signs_nothing() {
     let answer = ask(&mut app, &ctx, Command::PasskeyGet(get_request(&[])));
     let action = dialog_action(&app);
     let old = fresh_proof(&app, action);
-    app.owner_ui.session.lock().expect("lock");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.lock().expect("lock");
+    app.host.session.unlock(PASS).expect("unlock");
     app.finish_owner_check_with(old);
     let response = now(&answer);
     assert!(!response.ok);
@@ -868,7 +864,7 @@ fn a_browser_registration_makes_a_passkey_that_signs() {
     assert_eq!(data["rid"], RID);
     assert_eq!(data["algorithm"], -7);
     let item = data["item"].as_u64().unwrap();
-    let infos = app.owner_ui.session.passkeys_for(RP, &[]).unwrap();
+    let infos = app.host.session.passkeys_for(RP, &[]).unwrap();
     assert_eq!(infos.len(), 1);
     assert_eq!(infos[0].item_id, item);
     assert_eq!(data["credential_id"], encode_bytes(&infos[0].credential_id));
@@ -909,7 +905,7 @@ fn excluded_answers_only_after_the_check_and_unsupported_before_it() {
     assert!(app.owner.check.is_some());
     confirm(&mut app);
     assert_eq!(now(&answer).code, "excluded");
-    assert_eq!(app.owner_ui.session.passkeys_for(RP, &[]).unwrap().len(), 1);
+    assert_eq!(app.host.session.passkeys_for(RP, &[]).unwrap().len(), 1);
 
     let response = now(&ask(
         &mut app,
@@ -935,15 +931,9 @@ fn a_cancelled_registration_saves_nothing() {
     let proof = fresh_proof(&app, action);
     app.finish_owner_check_with(proof);
     assert_eq!(now(&answer).code, "cancelled");
+    assert!(app.host.session.passkeys_for(RP, &[]).unwrap().is_empty());
     assert!(
-        app.owner_ui
-            .session
-            .passkeys_for(RP, &[])
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        app.owner_ui.session.search("").unwrap().is_empty(),
+        app.host.session.search("").unwrap().is_empty(),
         "no login was made"
     );
 }
@@ -985,15 +975,15 @@ fn a_passkey_only_login_is_not_in_the_password_list_and_cannot_be_filled() {
         .unwrap();
     // The passkey login gets the website of the page, so only the missing password
     // keeps it out of the list.
-    let details = app.owner_ui.session.details(item).expect("details");
+    let details = app.host.session.details(item).expect("details");
     let mut draft = details.to_draft();
     draft.website = ORIGIN.to_owned();
-    app.owner_ui
+    app.host
         .session
         .update(item, details.revision, &draft, &SecretForm::default())
         .expect("a passkey login needs no password");
     let page = Page::parse(ORIGIN).unwrap();
-    assert!(app.owner_ui.session.page_login(item, &page).is_err());
+    assert!(app.host.session.page_login(item, &page).is_err());
     let logins = now(&ask(
         &mut app,
         &ctx,
@@ -1115,7 +1105,7 @@ fn a_code_fill_checks_the_site_and_returns_only_the_code() {
     assert!(!json.contains(SEED) && !json.contains(PASSWORD));
     assert!(!format!("{response:?}").contains(code.expose()));
     // A code is not a reveal of the item.
-    assert!(!app.owner_ui.session.details(item).unwrap().any_revealed());
+    assert!(!app.host.session.details(item).unwrap().any_revealed());
 }
 
 #[test]
@@ -1165,7 +1155,7 @@ fn a_code_proof_names_the_item_the_field_and_the_site() {
     for action in wrong {
         let proof = fresh_proof(&app, action.clone());
         let err = app
-            .owner_ui
+            .host
             .session
             .fill_code_at(item, &field, &page, proof, 59)
             .expect_err("wrong proof");
@@ -1174,7 +1164,7 @@ fn a_code_proof_names_the_item_the_field_and_the_site() {
     // RFC 6238 appendix B: SHA-1, T = 59, six digits.
     let proof = fresh_proof(&app, exact);
     let code = app
-        .owner_ui
+        .host
         .session
         .fill_code_at(item, &field, &page, proof, 59)
         .expect("code");
@@ -1191,7 +1181,7 @@ fn a_code_proof_names_the_item_the_field_and_the_site() {
         },
     );
     assert_eq!(
-        app.owner_ui
+        app.host
             .session
             .fill_code_at(item, &field, &other_page, proof, 59)
             .expect_err("other site")
@@ -1214,7 +1204,7 @@ fn an_explicit_totp_link_under_another_label_is_a_code() {
     );
     let page = Page::parse("https://example.com/").unwrap();
     let code = app
-        .owner_ui
+        .host
         .session
         .page_code(item, &page, None)
         .expect("a code field");
@@ -1405,7 +1395,7 @@ fn add_prf_passkey(app: &DesktopApp, credential_id: &[u8]) -> u64 {
         &ring::rand::SystemRandom::new(),
     )
     .unwrap();
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             vault.import_passkey(crate::vault::PasskeyImport {
@@ -1667,7 +1657,7 @@ fn the_sheet_cancel_closes_the_dialog_and_other_operations_are_refused() {
     assert_eq!(line(&lines)["result"]["error"]["code"], "bad_request");
     assert!(app.owner.check.is_none());
 
-    app.owner_ui.session.lock().expect("lock");
+    app.host.session.lock().expect("lock");
     let (lines, _) = platform(&mut app, &ctx, 10, "passkey_list", json!({ "rp_id": RP }));
     assert_eq!(line(&lines)["result"]["error"]["code"], "locked");
 }
@@ -1701,7 +1691,7 @@ fn the_sheet_registers_a_passkey_after_the_check() {
     confirm(&mut app);
     let answer = line(&lines);
     let result = &answer["result"]["result"];
-    let infos = app.owner_ui.session.passkeys_for(RP, &[]).unwrap();
+    let infos = app.host.session.passkeys_for(RP, &[]).unwrap();
     assert_eq!(infos.len(), 1);
     assert_eq!(result["id"], infos[0].item_id);
     assert_eq!(
@@ -1735,15 +1725,9 @@ fn an_ended_sheet_registration_closes_without_the_owner_and_saves_nothing() {
         "title": "Example",
     });
     let saved_nothing = |app: &DesktopApp| {
+        assert!(app.host.session.passkeys_for(RP, &[]).unwrap().is_empty());
         assert!(
-            app.owner_ui
-                .session
-                .passkeys_for(RP, &[])
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            app.owner_ui.session.search("").unwrap().is_empty(),
+            app.host.session.search("").unwrap().is_empty(),
             "no login was made"
         );
     };
@@ -2093,7 +2077,7 @@ fn add_legacy_login(app: &DesktopApp) -> u64 {
         secret,
     };
     let link = format!("otpauth://totp/Example?secret={SEED}");
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             vault.add(VaultDraft {
@@ -2120,7 +2104,7 @@ fn setup_keys_are_classified_masked_and_never_in_a_generic_reveal() {
     let dir = TempDir::new().unwrap();
     let mut app = unlocked_app(&dir);
     let item = add_legacy_login(&app);
-    let details = app.owner_ui.session.details(item).unwrap();
+    let details = app.host.session.details(item).unwrap();
     let line = |label: &str| {
         details
             .details
@@ -2139,8 +2123,8 @@ fn setup_keys_are_classified_masked_and_never_in_a_generic_reveal() {
 
     // A generic reveal opens the password, never a setup key.
     let proof = fresh_proof(&app, OwnerAction::Reveal { item_id: item });
-    app.owner_ui.session.reveal(item, proof).expect("reveal");
-    let session = &app.owner_ui.session;
+    app.host.session.reveal(item, proof).expect("reveal");
+    let session = &app.host.session;
     assert_eq!(session.revealed_value(item, "password"), Some(PASSWORD));
     for label in ["Authenticator", "Backup"] {
         assert_eq!(
@@ -2159,11 +2143,11 @@ fn setup_keys_are_classified_masked_and_never_in_a_generic_reveal() {
                 field: field.clone(),
             },
         );
-        app.owner_ui
+        app.host
             .session
             .reveal_one_code_seed(item, &field, proof)
             .expect("show code");
-        assert!(app.owner_ui.session.code_seed(item, &field).is_some());
+        assert!(app.host.session.code_seed(item, &field).is_some());
     }
     // An ordinary detail is not a code.
     let region_field = detail_field_name("Region");
@@ -2175,7 +2159,7 @@ fn setup_keys_are_classified_masked_and_never_in_a_generic_reveal() {
         },
     );
     assert_eq!(
-        app.owner_ui
+        app.host
             .session
             .reveal_one_code_seed(item, &region_field, proof)
             .expect_err("not a code")
@@ -2184,8 +2168,8 @@ fn setup_keys_are_classified_masked_and_never_in_a_generic_reveal() {
     );
 
     // An edit stores the old visible setup key as a hidden detail, with its value.
-    let details = app.owner_ui.session.details(item).unwrap();
-    app.owner_ui
+    let details = app.host.session.details(item).unwrap();
+    app.host
         .session
         .update(
             item,
@@ -2195,7 +2179,7 @@ fn setup_keys_are_classified_masked_and_never_in_a_generic_reveal() {
         )
         .expect("update");
     let stored = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.details(item))
         .unwrap()
@@ -2217,7 +2201,7 @@ fn a_new_setup_key_is_saved_hidden_even_from_a_visible_row() {
     secrets.password = PASSWORD.to_owned();
     let link = format!("otpauth://totp/Example?secret={SEED}");
     let item = app
-        .owner_ui
+        .host
         .session
         .add(
             &ItemDraft {
@@ -2232,7 +2216,7 @@ fn a_new_setup_key_is_saved_hidden_even_from_a_visible_row() {
         .expect("add")
         .id;
     let stored = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.details(item))
         .unwrap()
@@ -2252,7 +2236,7 @@ fn a_new_setup_key_is_saved_hidden_even_from_a_visible_row() {
 // ---- Removing a passkey. ----
 
 fn remove_request(app: &DesktopApp, item: u64, delete_login: bool) -> OwnerRequest {
-    let details = app.owner_ui.session.details(item).unwrap();
+    let details = app.host.session.details(item).unwrap();
     OwnerRequest::RemovePasskey {
         item_id: item,
         revision: details.revision,
@@ -2268,7 +2252,7 @@ fn removing_the_passkey_of_a_login_without_a_password_deletes_it() {
     let created = add_passkey(&app, "ada@example.com", "Example");
     let item = created.item_id;
     let found = app
-        .owner_ui
+        .host
         .session
         .passkey_item(item)
         .unwrap()
@@ -2278,7 +2262,7 @@ fn removing_the_passkey_of_a_login_without_a_password_deletes_it() {
     assert!(!format!("{found:?}").contains("pkcs8"));
 
     // A proof for another revision removes nothing.
-    let revision = app.owner_ui.session.details(item).unwrap().revision;
+    let revision = app.host.session.details(item).unwrap().revision;
     let proof = fresh_proof(
         &app,
         OwnerAction::RemovePasskey {
@@ -2287,14 +2271,14 @@ fn removing_the_passkey_of_a_login_without_a_password_deletes_it() {
         },
     );
     assert_eq!(
-        app.owner_ui
+        app.host
             .session
             .remove_passkey(item, revision, proof)
             .expect_err("wrong revision")
             .code,
         "owner_check_required"
     );
-    assert!(app.owner_ui.session.passkey_item(item).unwrap().is_some());
+    assert!(app.host.session.passkey_item(item).unwrap().is_some());
 
     app.select_item(item.to_string());
     let request = remove_request(&app, item, true);
@@ -2306,7 +2290,7 @@ fn removing_the_passkey_of_a_login_without_a_password_deletes_it() {
     app.ask_owner(request, None);
     confirm(&mut app);
     assert_eq!(
-        app.owner_ui.session.details(item).unwrap_err().code,
+        app.host.session.details(item).unwrap_err().code,
         "not_found"
     );
     assert_eq!(app.selected_item_id, None);
@@ -2319,8 +2303,8 @@ fn removing_the_passkey_of_a_login_with_a_password_keeps_the_login() {
     let dir = TempDir::new().unwrap();
     let mut app = unlocked_app(&dir);
     let item = add_code_login(&mut app, "https://example.com", Some(OTP), SEED);
-    let revision = app.owner_ui.session.details(item).unwrap().revision;
-    app.owner_ui
+    let revision = app.host.session.details(item).unwrap().revision;
+    app.host
         .session
         .with_vault(|vault| {
             vault.create_passkey(PasskeyCreate {
@@ -2340,7 +2324,7 @@ fn removing_the_passkey_of_a_login_with_a_password_keeps_the_login() {
         .unwrap()
         .expect("attach");
     assert!(
-        app.owner_ui
+        app.host
             .session
             .passkey_item(item)
             .unwrap()
@@ -2351,22 +2335,22 @@ fn removing_the_passkey_of_a_login_with_a_password_keeps_the_login() {
     // A dialog that said "delete the login" removes nothing for a login with a password.
     app.ask_owner(remove_request(&app, item, true), None);
     confirm(&mut app);
-    assert!(app.owner_ui.session.passkey_item(item).unwrap().is_some());
+    assert!(app.host.session.passkey_item(item).unwrap().is_some());
 
     app.select_item(item.to_string());
     let request = remove_request(&app, item, false);
     assert!(request.describe().starts_with("Remove the passkey"));
     app.ask_owner(request, None);
     confirm(&mut app);
-    assert_eq!(app.owner_ui.session.passkey_item(item).unwrap(), None);
-    let details = app.owner_ui.session.details(item).expect("the login stays");
+    assert_eq!(app.host.session.passkey_item(item).unwrap(), None);
+    let details = app.host.session.details(item).expect("the login stays");
     assert_eq!(
         app.owner_ui.edit_revision, details.revision,
         "the form is current"
     );
     assert_eq!(app.selected_item_id, Some(item.to_string()));
     let page = Page::parse("https://example.com/").unwrap();
-    assert!(app.owner_ui.session.page_login(item, &page).is_ok());
+    assert!(app.host.session.page_login(item, &page).is_ok());
 }
 
 // ---- Passwords and codes for macOS AutoFill. ----
@@ -2386,7 +2370,7 @@ fn autofill_vault(dir: &TempDir) -> AutofillVault {
     let coded = add_code_login(&mut app, "https://example.com/login", Some(OTP), SEED);
     let plain = add_code_login(&mut app, "https://example.org", None, SEED);
     let archived = add_code_login(&mut app, "https://example.com", None, SEED);
-    app.owner_ui.session.archive(archived).expect("archive");
+    app.host.session.archive(archived).expect("archive");
     let passkey_only = add_passkey(&app, "ada@example.com", "Passkey only").item_id;
     AutofillVault {
         app,
@@ -2486,7 +2470,7 @@ fn the_autofill_list_and_identities_have_metadata_only() {
         json!({ "domains": many }),
     );
     assert_eq!(line(&lines)["result"]["error"]["code"], "bad_request");
-    app.owner_ui.session.lock().expect("lock");
+    app.host.session.lock().expect("lock");
     let (lines, _) = platform(&mut app, &ctx, 5, "autofill_list", json!({ "domains": [] }));
     assert_eq!(line(&lines)["result"]["error"]["code"], "locked");
 }
@@ -2555,7 +2539,7 @@ fn a_password_for_autofill_needs_its_own_check_for_this_request() {
     for action in wrong {
         let proof = fresh_proof(&app, action.clone());
         let err = app
-            .owner_ui
+            .host
             .session
             .system_fill(&rid(2), coded, "Example login", proof)
             .expect_err("wrong proof");
@@ -2589,11 +2573,11 @@ fn a_password_for_autofill_needs_its_own_check_for_this_request() {
         json!({ "ok": true, "result": { "username": "ada@example.com", "password": PASSWORD } })
     );
     // The history has the fill, without a value.
-    let events = app.owner_ui.session.item_events(coded, 10).unwrap();
+    let events = app.host.session.item_events(coded, 10).unwrap();
     let text = format!("{events:?}");
     assert!(text.contains("macOS AutoFill"), "{text}");
     assert!(!text.contains(PASSWORD));
-    assert!(app.platform.filled.is_none());
+    assert!(app.host.platform.filled.is_none());
 
     // A cancel before the proof fills nothing.
     let (lines, cancel) = platform(
@@ -2608,7 +2592,7 @@ fn a_password_for_autofill_needs_its_own_check_for_this_request() {
     let cancelled = line(&lines);
     assert_eq!(cancelled["result"]["error"]["code"], "cancelled");
     assert_no_secret(&cancelled);
-    assert!(app.platform.filled.is_none());
+    assert!(app.host.platform.filled.is_none());
 
     // A lock and an unlock during the dialog: the proof of the old session fills nothing.
     let (lines, _) = platform(
@@ -2619,8 +2603,8 @@ fn a_password_for_autofill_needs_its_own_check_for_this_request() {
         json!({ "id": coded }),
     );
     let old = fresh_proof(&app, dialog_action(&app));
-    app.owner_ui.session.lock().expect("lock");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.lock().expect("lock");
+    app.host.session.unlock(PASS).expect("unlock");
     app.finish_owner_check_with(old);
     let refused = line(&lines);
     assert_eq!(refused["result"]["error"]["code"], "refused");
@@ -2670,7 +2654,7 @@ fn a_code_for_autofill_needs_its_own_check_and_never_sends_the_seed() {
     ] {
         let proof = fresh_proof(&app, action.clone());
         assert_eq!(
-            app.owner_ui
+            app.host
                 .session
                 .system_code(&rid(2), coded, &field, proof)
                 .expect_err("wrong proof")
@@ -2698,7 +2682,7 @@ fn a_code_for_autofill_needs_its_own_check_and_never_sends_the_seed() {
         },
     );
     assert_eq!(
-        app.owner_ui
+        app.host
             .session
             .system_code(&rid(3), coded, &recovery, proof)
             .expect_err("not a code")
@@ -2710,12 +2694,12 @@ fn a_code_for_autofill_needs_its_own_check_and_never_sends_the_seed() {
 // ADR 0030: exercise the real controller, vault operations and proof consumption.
 fn seed_owner_window(app: &mut DesktopApp) {
     use crate::broker::approvals::OwnerFrequency;
-    let window = app.owner_ui.session.owner_window.clone();
+    let window = app.host.session.owner_window.clone();
     window.configure(OwnerFrequency::FiveMinutes);
     window.observe(true);
     // Unlock is itself fresh, and seeds the configured window.
-    app.owner_ui.session.lock().unwrap();
-    app.owner_ui.session.unlock(PASS).unwrap();
+    app.host.session.lock().unwrap();
+    app.host.session.unlock(PASS).unwrap();
     window.observe(true);
 }
 fn ask_gesture(app: &mut DesktopApp, ctx: &egui::Context, command: Command) -> Receiver<Response> {
@@ -2752,7 +2736,7 @@ fn owner_window_browser_fill_skips_prompt_inside_and_prompts_outside() {
         "active window must not show an Apassy sheet"
     );
     assert!(now(&answer).ok);
-    app.owner_ui.session.owner_window.invalidate();
+    app.host.session.owner_window.invalidate();
     let answer = ask_gesture(
         &mut app,
         &ctx,
@@ -2828,7 +2812,7 @@ fn owner_window_browser_fill_skips_prompt_inside_and_prompts_outside() {
             .owner_gate()
             .reuse_local(action.clone(), LocalWindowSource::BrowserGesture)
             .unwrap();
-        let epoch = app.owner_ui.session.epoch().unwrap();
+        let epoch = app.host.session.epoch().unwrap();
         assert!(proof.check(&action, &epoch).is_ok(), "exact window proof");
         for changed in [
             OwnerAction::FillLogin {
@@ -2859,7 +2843,7 @@ fn owner_window_browser_fill_skips_prompt_inside_and_prompts_outside() {
             proof.check(&action, &[0; 32]).is_err(),
             "window proof of another vault"
         );
-        app.owner_ui.session.owner_window.invalidate();
+        app.host.session.owner_window.invalidate();
         assert!(
             proof.check(&action, &epoch).is_err(),
             "window proof after invalidate"
@@ -2889,7 +2873,7 @@ fn owner_window_browser_fill_skips_prompt_inside_and_prompts_outside() {
         0x05,
         "recent owner verification sets UP and UV"
     );
-    app.owner_ui.session.owner_window.invalidate();
+    app.host.session.owner_window.invalidate();
     let answer = ask_gesture(&mut app, &ctx, Command::PasskeyGet(request));
     assert!(
         app.owner.check.is_some(),
@@ -2906,7 +2890,7 @@ fn owner_window_browser_fill_skips_prompt_inside_and_prompts_outside() {
     let ctx = egui::Context::default();
     let item = add_code_login(&mut app, ORIGIN, Some(OTP), SEED);
     let username = app
-        .owner_ui
+        .host
         .session
         .page_login(item, &Page::parse(ORIGIN).unwrap())
         .unwrap()
@@ -2938,7 +2922,7 @@ fn owner_window_browser_fill_skips_prompt_inside_and_prompts_outside() {
             field: None,
         },
     ] {
-        app.owner_ui.session.owner_window.observe(true);
+        app.host.session.owner_window.observe(true);
         let answer = ask_gesture(&mut app, &ctx, command);
         assert!(
             app.owner.check.is_none(),
@@ -3018,7 +3002,7 @@ fn owner_window_touch_id_setup_seeds_only_after_fresh_passphrase() {
     // gives a ticket. (First: before the window below is observed.)
     {
         let item = add_code_login(&mut app, ORIGIN, None, SEED);
-        let window = app.owner_ui.session.owner_window.clone();
+        let window = app.host.session.owner_window.clone();
         window.configure(crate::broker::approvals::OwnerFrequency::UntilLock);
         window.observe(false);
         let action = OwnerAction::Reveal { item_id: item };
@@ -3028,7 +3012,7 @@ fn owner_window_touch_id_setup_seeds_only_after_fresh_passphrase() {
             .unwrap();
         window.observe(false);
         window.observe(false);
-        let epoch = app.owner_ui.session.epoch().unwrap();
+        let epoch = app.host.session.epoch().unwrap();
         assert!(
             proof.check(&action, &epoch).is_ok(),
             "unavailable observation must not cancel every fresh check"
@@ -3044,8 +3028,8 @@ fn owner_window_touch_id_setup_seeds_only_after_fresh_passphrase() {
     let helper = dir.path().join("synthetic-setup-helper");
     std::fs::write(&helper,"#!/usr/bin/python3\nimport sys,json,time,pathlib\nr=json.loads(sys.stdin.readline())\nassert r['cmd'] in ('keychain_store','keychain_exists')\nif r['cmd']=='keychain_store':\n pathlib.Path(__file__).with_suffix('.waiting').touch()\n while not pathlib.Path(__file__).with_suffix('.release').exists(): time.sleep(0.005)\nprint(json.dumps({'ok':True,'exists':True,'biometry_changed':False}))\n").unwrap();
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-    app.owner.helper = Some(crate::native::NativeHelper::with_paths(&helper, &helper));
-    let window = app.owner_ui.session.owner_window.clone();
+    app.host.helper = Some(crate::native::NativeHelper::with_paths(&helper, &helper));
+    let window = app.host.session.owner_window.clone();
     window.configure(crate::broker::approvals::OwnerFrequency::OneMinute);
     window.observe(true);
     // The 2026-11-02 global-window decision still requires the actual passphrase
@@ -3060,7 +3044,7 @@ fn owner_window_touch_id_setup_seeds_only_after_fresh_passphrase() {
         window.invalidate();
         if warm {
             window.seed(
-                app.owner_ui.session.epoch().unwrap(),
+                app.host.session.epoch().unwrap(),
                 crate::broker::approvals::CheckMethod::Passphrase,
                 window.generation(),
             );
@@ -3081,9 +3065,7 @@ fn owner_window_touch_id_setup_seeds_only_after_fresh_passphrase() {
                 "mock store did not start"
             );
             assert!(
-                window
-                    .ticket(app.owner_ui.session.epoch().unwrap())
-                    .is_some(),
+                window.ticket(app.host.session.epoch().unwrap()).is_some(),
                 "verification must seed before delayed storage and UI polling"
             );
             std::fs::write(helper.with_extension("release"), b"continue").unwrap();
@@ -3099,9 +3081,7 @@ fn owner_window_touch_id_setup_seeds_only_after_fresh_passphrase() {
             "setup worker timed out"
         );
         assert_eq!(
-            window
-                .ticket(app.owner_ui.session.epoch().unwrap())
-                .is_some(),
+            window.ticket(app.host.session.epoch().unwrap()).is_some(),
             verified || warm,
             "only a freshly verified passphrase can seed"
         );
@@ -3123,12 +3103,12 @@ fn owner_window_touch_id_setup_seeds_only_after_fresh_passphrase() {
     // is refused and leaves the session locked. (Last: it locks the session.)
     window.configure(crate::broker::approvals::OwnerFrequency::UntilLock);
     window.observe(true);
-    app.owner_ui.session.lock().unwrap();
+    app.host.session.lock().unwrap();
     let generation = window.generation();
     window.observe(false);
     window.observe(true);
     assert!(
-        app.owner_ui
+        app.host
             .session
             .unlock_checked(
                 PASS,
@@ -3138,5 +3118,5 @@ fn owner_window_touch_id_setup_seeds_only_after_fresh_passphrase() {
             .is_err(),
         "late native unlock after a lifecycle revocation"
     );
-    assert!(app.owner_ui.session.is_locked());
+    assert!(app.host.session.is_locked());
 }

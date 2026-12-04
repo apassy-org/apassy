@@ -49,7 +49,7 @@ pub mod linux;
 /// Session lock, sleep and inactivity events and the lock rule, without a UI.
 pub mod session_lock;
 
-#[cfg(all(feature = "vault", feature = "desktop"))]
+#[cfg(all(feature = "vault", feature = "host"))]
 pub(crate) mod owner_lifecycle;
 
 use std::fmt;
@@ -808,6 +808,18 @@ enum Trust {
     Anchored(Anchor),
 }
 
+#[cfg(feature = "vault")]
+impl crate::broker::approvals::LocalAuthenticator for NativeHelper {
+    fn authenticate(
+        &self,
+        reason: &str,
+        title: &str,
+        cancel: &AuthCancel,
+    ) -> Result<(), NativeError> {
+        self.authenticate_with(reason, Some(title), Some(cancel))
+    }
+}
+
 impl NativeHelper {
     /// Use explicit helper paths. The notifier is `helper` too;
     /// [`NativeHelper::with_notifier`] changes it.
@@ -924,7 +936,7 @@ impl NativeHelper {
     /// Start the main helper for a long exchange (the owner lifecycle) after the
     /// identity check of [`child_trust`]: the helper started suspended, passed the
     /// check, and runs now. Write no byte to it before this returns.
-    #[cfg(any(test, all(feature = "vault", feature = "desktop")))]
+    #[cfg(any(test, all(feature = "vault", feature = "host")))]
     pub(crate) fn start_checked_helper(&self) -> Result<HelperChild, NativeError> {
         let mut child = launch(Target {
             program: self.program(Role::Helper),
@@ -1366,7 +1378,7 @@ impl NativeHelper {
         )?)
     }
 
-    #[cfg(all(feature = "vault", feature = "desktop"))]
+    #[cfg(all(feature = "vault", feature = "host"))]
     pub(crate) fn browser_trust_read(
         &self,
     ) -> Result<Vec<crate::browser::trust::InstanceIdentity>, NativeError> {
@@ -1383,7 +1395,7 @@ impl NativeHelper {
         }
         Ok(profiles)
     }
-    #[cfg(all(feature = "vault", feature = "desktop"))]
+    #[cfg(all(feature = "vault", feature = "host"))]
     pub(crate) fn browser_trust_write(
         &self,
         profiles: &[crate::browser::trust::InstanceIdentity],
@@ -1403,7 +1415,7 @@ impl NativeHelper {
         }
         Ok(())
     }
-    #[cfg(all(feature = "vault", feature = "desktop"))]
+    #[cfg(all(feature = "vault", feature = "host"))]
     pub(crate) fn owner_policy_read(
         &self,
     ) -> Result<crate::broker::approvals::OwnerFrequency, NativeError> {
@@ -1416,7 +1428,9 @@ impl NativeHelper {
             .ok_or_else(|| NativeError::Protocol("unknown owner-check policy".into()))
     }
     // The macOS helper only: Linux keeps it in native::device_policy.
-    #[cfg(all(feature = "vault", feature = "desktop", any(target_os = "macos", test)))]
+    #[cfg(all(feature = "vault", feature = "host", any(target_os = "macos", test)))]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn owner_policy_write(
         &self,
         policy: crate::broker::approvals::OwnerFrequency,
@@ -1429,23 +1443,23 @@ impl NativeHelper {
         }
         Ok(())
     }
-    #[cfg(all(feature = "vault", feature = "desktop"))]
-    pub(crate) fn auto_lock_read(
-        &self,
-    ) -> Result<crate::desktop::auto_lock::LockPolicy, NativeError> {
+    #[cfg(all(feature = "vault", feature = "host"))]
+    pub(crate) fn auto_lock_read(&self) -> Result<crate::host::auto_lock::LockPolicy, NativeError> {
         let fields = self.call(
             Role::Keychain,
             request("auto_lock_read"),
             self.timeouts.quick,
         )?;
-        crate::desktop::auto_lock::LockPolicy::parse(str_field(&fields, "policy")?)
+        crate::host::auto_lock::LockPolicy::parse(str_field(&fields, "policy")?)
             .ok_or_else(|| NativeError::Protocol("unknown owner-check policy".into()))
     }
     // The macOS helper only: Linux keeps it in native::device_policy.
-    #[cfg(all(feature = "vault", feature = "desktop", any(target_os = "macos", test)))]
+    #[cfg(all(feature = "vault", feature = "host", any(target_os = "macos", test)))]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn auto_lock_write(
         &self,
-        policy: crate::desktop::auto_lock::LockPolicy,
+        policy: crate::host::auto_lock::LockPolicy,
     ) -> Result<(), NativeError> {
         let mut req = request("auto_lock_write");
         req.insert("policy".into(), Value::String(policy.code().into()));
@@ -1779,7 +1793,7 @@ impl HelperChild {
         }
     }
 
-    #[cfg(all(feature = "vault", feature = "desktop"))]
+    #[cfg(all(feature = "vault", feature = "host"))]
     pub(crate) fn kill(&mut self) -> std::io::Result<()> {
         match self {
             #[cfg(target_os = "macos")]
@@ -1831,7 +1845,7 @@ impl HelperChild {
         }
     }
 
-    #[cfg(all(feature = "vault", feature = "desktop"))]
+    #[cfg(all(feature = "vault", feature = "host"))]
     pub(crate) fn stdin_mut(&mut self) -> Option<&mut ChildStdin> {
         match self {
             #[cfg(target_os = "macos")]
@@ -2593,7 +2607,7 @@ mod child_trust_tests {
     }
 }
 
-#[cfg(all(test, feature = "vault", feature = "desktop", unix))]
+#[cfg(all(test, feature = "vault", feature = "host", unix))]
 mod owner_policy_tests {
     use super::*;
     #[test]
@@ -2673,7 +2687,7 @@ mod owner_policy_tests {
     }
 }
 
-#[cfg(all(test, feature = "vault", feature = "desktop", unix))]
+#[cfg(all(test, feature = "vault", feature = "host", unix))]
 mod auto_lock_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -2696,7 +2710,7 @@ mod auto_lock_tests {
             assert!(helper.auto_lock_read().is_err());
             assert!(
                 helper
-                    .auto_lock_write(crate::desktop::auto_lock::LockPolicy::OneHour)
+                    .auto_lock_write(crate::host::auto_lock::LockPolicy::OneHour)
                     .is_err()
             );
         }
@@ -2710,10 +2724,10 @@ mod auto_lock_tests {
         let helper = NativeHelper::with_paths(&file, &file);
         assert_eq!(
             helper.auto_lock_read().unwrap(),
-            crate::desktop::auto_lock::LockPolicy::FifteenMinutes
+            crate::host::auto_lock::LockPolicy::FifteenMinutes
         );
         helper
-            .auto_lock_write(crate::desktop::auto_lock::LockPolicy::OneHour)
+            .auto_lock_write(crate::host::auto_lock::LockPolicy::OneHour)
             .unwrap();
     }
 }

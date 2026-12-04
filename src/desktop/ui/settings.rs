@@ -98,7 +98,7 @@ pub(super) fn status_line(app: &DesktopApp, section: SettingsSection) -> String 
         }
         SettingsSection::Devices => super::devices::status_line(app),
         SettingsSection::Connect => super::connect::status_line(app),
-        SettingsSection::Bouncer => app.model_server.as_ref().map_or_else(
+        SettingsSection::Bouncer => app.host.model_server.as_ref().map_or_else(
             || "Every run waits for you".to_owned(),
             |server| {
                 let status = server.status();
@@ -118,7 +118,7 @@ pub(super) fn status_line(app: &DesktopApp, section: SettingsSection) -> String 
             }
         }
         SettingsSection::Keyboard => format!("{} shortcuts", SHORTCUTS.len()),
-        SettingsSection::Updates => format!("Version {}", app.updates.build().label()),
+        SettingsSection::Updates => format!("Version {}", app.host.updates.build().label()),
     }
 }
 
@@ -164,7 +164,7 @@ fn devices_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
 /// while they do not work (goal items N1 to N4).
 pub(super) fn notification_rows(app: &DesktopApp, g: &mut rows::Group<'_>) -> Option<NotifyAction> {
     let mut notify_action = None;
-    let Some(view) = app.owner.notifications.as_ref().map(|center| center.view()) else {
+    let Some(view) = app.host.notifications.as_ref().map(|center| center.view()) else {
         // Linux has no notifier yet (the macOS one is a signed helper app).
         let (value, note) = if cfg!(target_os = "linux") {
             (
@@ -258,7 +258,7 @@ pub(super) fn notification_rows(app: &DesktopApp, g: &mut rows::Group<'_>) -> Op
 
 /// Do what the owner chose in the notification rows.
 pub(super) fn notify(app: &DesktopApp, action: NotifyAction) {
-    let Some(center) = &app.owner.notifications else {
+    let Some(center) = &app.host.notifications else {
         return;
     };
     match action {
@@ -297,7 +297,7 @@ fn security_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
                 .clicked();
         });
     });
-    let policy = app.owner_ui.session.owner_window.policy();
+    let policy = app.host.session.owner_window.policy();
     let mut selected = policy;
     rows::group(ui, Some("Owner checks"), |g| {
         g.field(
@@ -312,10 +312,10 @@ fn security_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
                     .map(|value| (value, value.label().to_owned()))
                     .collect();
                 ui.add_enabled_ui(
-                    (app.owner.helper.is_some()
+                    (app.host.helper.is_some()
                         || (cfg!(target_os = "linux")
-                            && app.owner.session.observation().lock_observed()))
-                        && app.owner.frequency_read.is_none()
+                            && app.host.session_watch.observation().lock_observed()))
+                        && app.host.frequency_read.is_none()
                         && app.owner.frequency_write.is_none(),
                     |ui| {
                         kit::picker(
@@ -332,7 +332,7 @@ fn security_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
             },
         );
         g.note_row(if cfg!(target_os = "linux") {
-            crate::desktop::session_watch::owner_note(&app.owner.session.observation())
+            crate::desktop::session_watch::owner_note(&app.host.session_watch.observation())
         } else {
             concat!("After you confirm with Touch ID or your passphrase, Apassy doesn't ask again for anything until this time is up. The window ends when your ", crate::computer!(), " locks or sleeps.").to_owned()
         });
@@ -340,7 +340,7 @@ fn security_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
     if let Some(note) = &app.owner.frequency_note {
         rows::footnote(ui, note);
     }
-    let lock_policy = app.auto_lock.policy;
+    let lock_policy = app.host.auto_lock.policy;
     let mut lock_selected = lock_policy;
     rows::group(ui, Some("Vault locking"), |g| {
         g.field("Lock after inactivity", |ui| {
@@ -348,25 +348,28 @@ fn security_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
                 .into_iter()
                 .map(|value| (value, value.label().to_owned()))
                 .collect();
-            ui.add_enabled_ui(app.auto_lock_storable() && !app.auto_lock.busy(), |ui| {
-                kit::picker(
-                    ui,
-                    "auto-lock",
-                    &mut lock_selected,
-                    &options,
-                    lock_policy.label(),
-                    260.0,
-                )
-            })
+            ui.add_enabled_ui(
+                app.auto_lock_storable() && !app.host.auto_lock.busy(),
+                |ui| {
+                    kit::picker(
+                        ui,
+                        "auto-lock",
+                        &mut lock_selected,
+                        &options,
+                        lock_policy.label(),
+                        260.0,
+                    )
+                },
+            )
             .inner
         });
         g.note_row(if cfg!(target_os = "linux") {
-            crate::desktop::session_watch::lock_note(&app.owner.session.observation())
+            crate::desktop::session_watch::lock_note(&app.host.session_watch.observation())
         } else {
             "Agents can't use your credentials while the vault is locked.".to_owned()
         });
     });
-    if let Some(note) = &app.auto_lock.note {
+    if let Some(note) = &app.host.auto_lock.note {
         rows::footnote(ui, note);
     }
     if lock_selected != lock_policy {
@@ -421,7 +424,7 @@ fn touch_id_rows(
     let shown = touch_id || *setup;
     let mut on = shown;
     // Owner checks use Touch ID apart from the unlock setting.
-    let checks_note = app.owner.touch_id_note();
+    let checks_note = app.touch_id_note();
     let checks = if checks_note.is_none() {
         "Owner checks use Touch ID."
     } else {
@@ -679,7 +682,7 @@ fn local_day_bounds_with(
 /// action, how it starts, a broker that does not take agent requests, and calibration
 /// and learning.
 fn broker_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
-    let server = app.model_server.clone();
+    let server = app.host.model_server.clone();
     let status = server.as_ref().map(|server| server.status());
     let mut action = None;
     let mut runs_on = None;
@@ -704,7 +707,7 @@ fn broker_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
             );
         }
         reason_rows(g, &routes, reasons_more);
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let guard = shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -772,7 +775,7 @@ fn broker_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
 /// The broker, only when something is wrong: it failed to start, or it has no address
 /// of the bouncer. A broker that accepts agent requests needs no row.
 fn broker_rows(app: &DesktopApp, g: &mut rows::Group<'_>) {
-    match &app.broker {
+    match &app.host.broker {
         BrokerState::Running(handle) if handle.bouncer_url().is_none() => g.tone_row(
             "Apassy has no address for the bouncer brain. Every run waits for you.",
             Tone::Warning.text(),
@@ -1300,8 +1303,8 @@ fn command_line_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
                     .clicked();
             });
         }
-        if app.cli.socket_path().is_none()
-            && let Some(problem) = app.cli.problem.as_deref()
+        if app.host.cli.socket_path().is_none()
+            && let Some(problem) = app.host.cli.problem.as_deref()
         {
             g.tone_row(problem, Tone::Critical.text());
         }
@@ -1456,7 +1459,7 @@ fn change_passphrase(app: &mut DesktopApp, ctx: &egui::Context) {
         forget_secret_field(ctx, field);
     }
     let result =
-        app.owner_ui
+        app.host
             .session
             .change_passphrase(current.expose(), new.expose(), repeat.expose());
     drop((current, new, repeat));

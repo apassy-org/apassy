@@ -903,7 +903,7 @@ pub(super) struct Shared {
     /// Ends the long poll of the reader: a new question, a question that ended, a lock.
     poll: Mutex<Option<Arc<Cancel>>>,
     pub(super) view: Mutex<QuestionsView>,
-    on_change: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The questions of the other devices.
     remote: Mutex<Remote>,
     /// The feed of the agents of this Mac and its actions (relay-feed-v1).
@@ -1046,7 +1046,7 @@ impl QuestionsWorker {
 
     /// Run `on_change` when the view changes, so the window can repaint.
     pub fn set_on_change(&self, on_change: impl Fn() + Send + Sync + 'static) {
-        *lock(&self.shared.on_change) = Some(Box::new(on_change));
+        *lock(&self.shared.on_change) = Some(Arc::new(on_change));
     }
 
     /// A copy of what the window shows.
@@ -1223,7 +1223,8 @@ impl Shared {
     }
 
     pub(super) fn changed(&self) {
-        if let Some(on_change) = lock(&self.on_change).as_ref() {
+        let on_change = lock(&self.on_change).clone();
+        if let Some(on_change) = on_change {
             on_change();
         }
     }

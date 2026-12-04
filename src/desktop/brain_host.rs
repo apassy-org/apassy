@@ -14,7 +14,7 @@
 //! The choice never comes from `bouncer.json`: that file keeps the start mode, the idle
 //! time and a loopback address.
 
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::DesktopApp;
@@ -22,21 +22,6 @@ use crate::broker::approvals::OwnerProof;
 use crate::broker::brain_host;
 use crate::broker::http::TlsClient;
 use crate::vault::{BouncerHostChange, BouncerHostKind, BouncerHostRole};
-
-/// What the window applied to the model server.
-#[derive(Debug, Default)]
-pub(crate) struct BouncerHostFlows {
-    /// The vault session whose hosting row the model server has. `None`: locked.
-    session: Option<[u8; 32]>,
-    /// The next call reads the row again, also in the same session (after a change).
-    dirty: bool,
-    /// Why the chosen host is not in use, for Settings. The bouncer brain then runs on
-    /// this Mac.
-    pub(crate) problem: Option<String>,
-    /// The "Use My Server" sheet as the owner fills it, with its token (unit J1). It
-    /// ends with the sheet and with the vault session.
-    pub(crate) draft: Option<super::brain_hosting_ui::HostingDraft>,
-}
 
 fn now() -> u64 {
     SystemTime::now()
@@ -86,55 +71,9 @@ fn changed_text(role: BouncerHostRole, change: &BouncerHostChange) -> String {
 }
 
 impl DesktopApp {
-    /// Give the model server the hosting row of the open vault when the vault session
-    /// changed or a change was made. Cheap when nothing changed: one look at the epoch.
     pub(crate) fn sync_bouncer_host(&mut self) {
-        // A closed sheet or another vault session erases the draft and its token.
         super::brain_hosting_ui::forget_closed_draft(self);
-        let Some(server) = self.model_server.clone() else {
-            return;
-        };
-        let shared = self.owner_ui.session.shared_vault();
-        let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let open = guard.as_ref().filter(|vault| !vault.is_locked());
-        let session = open.map(crate::vault::Vault::epoch);
-        if session == self.bouncer_host.session && !self.bouncer_host.dirty {
-            return;
-        }
-        let result = match open {
-            None => Ok(None),
-            Some(vault) => TlsClient::platform()
-                .map_err(|error| {
-                    format!(
-                        concat!(
-                            "The TLS settings of this ",
-                            crate::computer!(),
-                            " did not load ({error})."
-                        ),
-                        error = error
-                    )
-                })
-                .and_then(|tls| brain_host::hosting_client(vault, &Arc::new(tls))),
-        };
-        drop(guard);
-        self.bouncer_host.session = session;
-        self.bouncer_host.dirty = false;
-        match result {
-            Ok(client) => {
-                self.bouncer_host.problem = None;
-                server.set_remote(client);
-            }
-            Err(message) => {
-                // Never a silent remote fallback: the brain runs on this Mac, and
-                // Settings says why the chosen host is not in use.
-                tracing::info!(
-                    problem = "bouncer_host",
-                    "the chosen bouncer brain host is not in use"
-                );
-                server.set_remote(None);
-                self.bouncer_host.problem = Some(message);
-            }
-        }
+        self.host.sync_bouncer_host();
     }
 
     /// Complete a change of the host or the trainer with the proof of the fresh owner
@@ -147,7 +86,7 @@ impl DesktopApp {
     ) {
         // The head sets go to a new server before the choice is stored
         // (`brain_host::switch`, plan 0035 unit G).
-        let shared = self.owner_ui.session.shared_vault();
+        let shared = self.host.session.shared_vault();
         let result = TlsClient::platform()
             .map_err(|error| {
                 format!(
@@ -166,11 +105,11 @@ impl DesktopApp {
             Ok(()) => {
                 if role == BouncerHostRole::Hosting {
                     // The token is in the vault now; the sheet closes after the check.
-                    self.bouncer_host.draft = None;
-                    self.bouncer_host.dirty = true;
+                    self.hosting_draft = None;
+                    self.host.bouncer_host.dirty = true;
                     self.sync_bouncer_host();
                 }
-                match self.bouncer_host.problem.clone() {
+                match self.host.bouncer_host.problem.clone() {
                     Some(problem) if role == BouncerHostRole::Hosting => self.set_err(format!(
                         concat!(
                             "The choice is saved, but the bouncer brain runs on this ",

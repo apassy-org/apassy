@@ -257,11 +257,13 @@ impl BuildIdentity {
     }
 
     /// The first 7 hex digits of the commit, as in `latest.json`.
+    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn short_commit(&self) -> Option<&str> {
         self.build.as_ref().map(|(commit, _)| &commit[..7])
     }
 
     /// "0.3.0 (build abc1234, 2026-09-28)", or "0.3.0 (development build)".
+    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn label(&self) -> String {
         match (&self.build, self.short_commit()) {
             (Some((_, date)), Some(short)) => {

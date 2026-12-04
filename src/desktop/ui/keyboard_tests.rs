@@ -290,7 +290,7 @@ fn add_long_credential(app: &mut DesktopApp, name: &str) -> u64 {
         .collect();
     let mut secrets = crate::desktop::owner_store::SecretForm::default();
     secrets.token = "synthetic-header-test-token".to_owned();
-    app.owner_ui
+    app.host
         .session
         .add(
             &crate::desktop::ItemDraft {
@@ -428,10 +428,7 @@ fn return_in_the_locked_passphrase_field_unlocks() {
         vec![Event::Text(super::owner_tests::PASS.to_owned())],
     );
     window.press(&mut app, Key::Enter, Modifiers::NONE);
-    assert!(
-        !app.owner_ui.session.is_locked(),
-        "Return unlocks the vault"
-    );
+    assert!(!app.host.session.is_locked(), "Return unlocks the vault");
     assert!(
         app.owner_ui.passphrase.is_empty(),
         "unlock clears the typed passphrase"
@@ -443,7 +440,8 @@ fn a_missing_new_vault_name_takes_the_focus_without_losing_passphrases() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, _) = unlocked_app_with_item(&dir);
     // Add an entry to disable the first-vault fallback name.
-    app.vault_list
+    app.host
+        .vault_list
         .registry
         .add("Test", &dir.path().join("named.db"), 0)
         .expect("registry entry");
@@ -461,7 +459,7 @@ fn a_missing_new_vault_name_takes_the_focus_without_losing_passphrases() {
         "the missing Name field has the focus"
     );
     window.frame(&mut app, vec![Event::Text("Keyboard vault".to_owned())]);
-    assert_eq!(app.vault_list.name_input, "Keyboard vault");
+    assert_eq!(app.vault_name_input, "Keyboard vault");
     assert_eq!(app.owner_ui.passphrase, super::owner_tests::PASS);
     assert_eq!(app.owner_ui.passphrase_confirm, super::owner_tests::PASS);
 }
@@ -470,12 +468,7 @@ fn a_missing_new_vault_name_takes_the_focus_without_losing_passphrases() {
 fn a_dirty_edit_requires_confirmation_and_restores_focus() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, id) = open_item(&dir);
-    let saved = app
-        .owner_ui
-        .session
-        .details(id)
-        .expect("details")
-        .to_draft();
+    let saved = app.host.session.details(id).expect("details").to_draft();
     let mut window = Window::new();
     window.idle(&mut app);
     window.tab_to(&mut app, "Edit", 40);
@@ -507,7 +500,7 @@ fn a_dirty_edit_requires_confirmation_and_restores_focus() {
         "Save does not bypass the alert"
     );
     assert_eq!(
-        app.owner_ui
+        app.host
             .session
             .details(id)
             .expect("stored details")
@@ -533,7 +526,7 @@ fn a_dirty_edit_requires_confirmation_and_restores_focus() {
     assert!(!app.ui.discard_item_changes);
     assert!(app.owner_ui.edit_secrets.is_blank());
     assert_eq!(
-        app.owner_ui
+        app.host
             .session
             .details(id)
             .expect("stored details")
@@ -570,7 +563,7 @@ fn a_dirty_edit_requires_confirmation_and_restores_focus() {
     window.press(&mut app, Key::Enter, Modifiers::NONE);
     assert_eq!(app.ui.sheet, None, "Return saved");
     assert!(
-        app.owner_ui
+        app.host
             .session
             .search("")
             .unwrap()
@@ -718,7 +711,7 @@ fn return_in_a_field_does_the_default_action() {
     window.press(&mut app, Key::A, Modifiers::COMMAND);
     window.frame(&mut app, vec![Event::Text("Keyboard agent".to_owned())]);
     window.press(&mut app, Key::Enter, Modifiers::NONE);
-    let agents = app.owner_ui.session.agents().expect("agents");
+    let agents = app.host.session.agents().expect("agents");
     assert_eq!(agents.len(), 1, "Return connects the agent");
     assert_eq!(agents[0].name, "Keyboard agent");
     // Connecting needs one owner check; the token comes after it.
@@ -746,10 +739,10 @@ fn delete_for_good_needs_the_owner_check() {
     window.click(&mut app, "Delete");
     assert!(!app.pending_delete);
     assert!(app.owner.check.is_some(), "the owner check is open");
-    assert!(app.owner_ui.session.details(id).is_ok_and(|d| !d.hidden));
+    assert!(app.host.session.details(id).is_ok_and(|d| !d.hidden));
     app.confirm_owner_now(OwnerCheck::passphrase(super::owner_tests::PASS))
         .expect("owner check");
-    assert!(!app.owner_ui.session.details(id).is_ok_and(|d| !d.hidden));
+    assert!(!app.host.session.details(id).is_ok_and(|d| !d.hidden));
     assert_eq!(app.selected_item_id, None);
 }
 
@@ -777,7 +770,7 @@ fn a_delete_alert_starts_on_cancel() {
         window.press(&mut app, key, Modifiers::NONE);
         assert!(!app.pending_delete, "{key:?} pressed Cancel");
         assert!(
-            app.owner_ui.session.details(id).is_ok_and(|d| !d.hidden),
+            app.host.session.details(id).is_ok_and(|d| !d.hidden),
             "{key:?} kept the credential"
         );
     }
@@ -797,7 +790,7 @@ fn a_delete_alert_starts_on_cancel() {
     assert_eq!(window.focused_name().as_deref(), Some("Cancel"));
     window.press(&mut app, Key::Enter, Modifiers::NONE);
     assert!(!app.pending_delete, "Return pressed Cancel");
-    assert!(app.owner_ui.session.details(id).is_ok_and(|d| !d.hidden));
+    assert!(app.host.session.details(id).is_ok_and(|d| !d.hidden));
     assert_eq!(
         window.focused_name().as_deref(),
         Some("More actions for this credential"),
@@ -949,7 +942,7 @@ fn shortcuts_switch_places_open_settings_go_back_and_lock() {
     assert_eq!(app.place, Place::Settings);
     window.press(&mut app, Key::L, Modifiers::COMMAND);
     assert!(
-        app.owner_ui.session.is_locked(),
+        app.host.session.is_locked(),
         concat!(crate::shortcut!("L"), " locks")
     );
 }
@@ -1034,7 +1027,7 @@ fn escape_closes_an_error_message() {
 fn a_menu_choice_with_the_keyboard_closes_the_menu() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, _) = unlocked_app_with_item(&dir);
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| vault.create_folder(None, "Menu folder"))
         .expect("unlocked")
@@ -1154,7 +1147,7 @@ fn return_moves_through_the_new_vault_fields_and_creates_the_vault() {
     );
     window.press(&mut app, Key::Enter, Modifiers::NONE);
     assert!(
-        !app.owner_ui.session.is_locked(),
+        !app.host.session.is_locked(),
         "Return in Repeat creates and opens the vault: {}",
         app.status_text
     );
@@ -1339,7 +1332,7 @@ fn a_click_on_create_my_first_vault_gives_the_focus_to_the_name() {
     );
     window.frame(&mut app, vec![Event::Text("Work".to_owned())]);
     window.idle(&mut app);
-    assert_eq!(app.vault_list.name_input, "Work");
+    assert_eq!(app.vault_name_input, "Work");
 }
 
 #[test]
@@ -1388,10 +1381,10 @@ fn welcome_choices_and_second_mac_passphrase_work_with_the_keyboard() {
         "the failed open returns the focus to the passphrase field"
     );
     assert_eq!(app.sync.open_pick, Some(file));
-    assert_eq!(app.vault_list.name_input, "Team");
+    assert_eq!(app.vault_name_input, "Team");
     window.tab_to(&mut app, "Retry", 20);
     window.press(&mut app, Key::Enter, Modifiers::NONE);
-    assert_eq!(app.vault_list.name_input, "Team");
+    assert_eq!(app.vault_name_input, "Team");
     window.tab_to(&mut app, "Back", 20);
     window.press(&mut app, Key::Enter, Modifiers::NONE);
     assert_eq!(app.ui.start, super::start::Step::Home);
@@ -1423,7 +1416,7 @@ fn wrong_synced_passphrase_shows_clear_error_and_allows_keyboard_retry() {
     app.sync.offered = true;
     super::sync::begin_open(&mut app);
     app.sync_select_open_file(file.clone(), false, None);
-    app.vault_list.name_input = concat!("Team on this ", crate::computer!()).to_owned();
+    app.vault_name_input = concat!("Team on this ", crate::computer!()).to_owned();
     let mut window = Window::new();
     window.idle(&mut app);
     window.press(&mut app, Key::Tab, Modifiers::NONE);
@@ -1458,16 +1451,16 @@ fn wrong_synced_passphrase_shows_clear_error_and_allows_keyboard_retry() {
     assert!(app.owner_ui.passphrase.is_empty());
     assert_eq!(app.sync.open_pick, Some(file));
     assert_eq!(
-        app.vault_list.name_input,
+        app.vault_name_input,
         concat!("Team on this ", crate::computer!())
     );
-    assert!(app.vault_list.registry.is_empty());
+    assert!(app.host.vault_list.registry.is_empty());
     window.frame(
         &mut app,
         vec![Event::Text(super::owner_tests::PASS.to_owned())],
     );
     window.press(&mut app, Key::Enter, Modifiers::NONE);
-    assert!(!app.owner_ui.session.is_locked(), "{}", app.status_text);
+    assert!(!app.host.session.is_locked(), "{}", app.status_text);
     assert_eq!(
         app.current_vault_name().as_deref(),
         Some(concat!("Team on this ", crate::computer!()))
@@ -1484,7 +1477,7 @@ fn command_a_in_editor_name_and_password_selects_text_without_selecting_library_
     let mut secrets = SecretForm::default();
     secrets.password = "EXAMPLE-original-password".to_owned();
     let login = app
-        .owner_ui
+        .host
         .session
         .add(
             &ItemDraft {
@@ -1534,7 +1527,7 @@ fn saved_rows_scroll_into_view_once_from_a_previous_large_library_offset_without
     let mut secrets = SecretForm::default();
     secrets.token = "EXAMPLE-library-token".to_owned();
     for index in 0..60 {
-        app.owner_ui
+        app.host
             .session
             .add(
                 &ItemDraft {
@@ -1579,7 +1572,7 @@ fn saved_rows_scroll_into_view_once_from_a_previous_large_library_offset_without
             "The list starts from an existing nonzero offset"
         );
         let item = app
-            .owner_ui
+            .host
             .session
             .add(
                 &ItemDraft {
@@ -1726,13 +1719,13 @@ fn a_short_create_passphrase_shows_in_the_form_and_focuses_passphrase() {
     app.owner_ui.passphrase = "short".to_owned();
     app.owner_ui.passphrase_confirm = "short".to_owned();
     window.click(&mut app, "Create vault");
-    assert!(!app.owner_ui.session.has_file());
+    assert!(!app.host.session.has_file());
     let message = "The passphrase must have a minimum of 12 characters.";
     assert_eq!(painted(&window, message), 1, "{}", window.text);
     assert_eq!(app.ui.toast_closed, app.status_seq, "no toast");
     assert!(app.owner_ui.passphrase.is_empty());
     assert!(app.owner_ui.passphrase_confirm.is_empty());
-    assert_eq!(app.vault_list.name_input, "Short", "the name stays");
+    assert_eq!(app.vault_name_input, "Short", "the name stays");
     assert_eq!(
         window.focused(),
         Some(super::secret_field_id(super::VAULT_PASSPHRASE_FIELD))
@@ -1756,7 +1749,7 @@ fn different_create_passphrases_keep_the_first_and_focus_the_repeat() {
     window.idle(&mut app);
     window.frame(&mut app, vec![Event::Text("ui-owner-pass-typo".to_owned())]);
     window.press(&mut app, Key::Enter, Modifiers::NONE);
-    assert!(!app.owner_ui.session.has_file());
+    assert!(!app.host.session.has_file());
     let message = "The two passphrases are different.";
     assert_eq!(painted(&window, message), 1, "{}", window.text);
     assert_eq!(app.owner_ui.passphrase, super::owner_tests::PASS);
@@ -1793,7 +1786,7 @@ fn a_wrong_unlock_passphrase_shows_in_the_form() {
         vec![Event::Text(super::owner_tests::WRONG.to_owned())],
     );
     window.press(&mut app, Key::Enter, Modifiers::NONE);
-    assert!(app.owner_ui.session.is_locked());
+    assert!(app.host.session.is_locked());
     let message = crate::desktop::owner_store::WRONG_PASSPHRASE;
     assert_eq!(message, "The passphrase is incorrect.");
     assert_eq!(painted(&window, message), 1, "{}", window.text);
@@ -1814,7 +1807,7 @@ fn a_damaged_vault_file_says_so_at_the_unlock() {
     let mut app = super::owner_tests::locked_app(&dir, "damaged.db");
     std::fs::write(dir.path().join("damaged.db"), vec![7u8; 5000]).expect("damage");
     let error = app
-        .owner_ui
+        .host
         .session
         .unlock(super::owner_tests::PASS)
         .expect_err("a damaged file does not open");
@@ -1841,7 +1834,7 @@ fn a_page_from_the_vault_menu_focuses_its_first_field() {
     );
     assert!(window.ctx.text_edit_focused(), "Name has the cursor");
     window.frame(&mut app, vec![Event::Text("Menu vault".to_owned())]);
-    assert_eq!(app.vault_list.name_input, "Menu vault");
+    assert_eq!(app.vault_name_input, "Menu vault");
 }
 
 /// FLOW-22: the password of a new login has "Show" and "Generate".

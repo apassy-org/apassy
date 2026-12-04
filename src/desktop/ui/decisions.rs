@@ -739,7 +739,7 @@ pub(super) fn suggestion_needs_check(
     answer: SuggestionAnswer,
 ) -> bool {
     let (settle, chosen, _) = suggestion_outcome(correction, answer);
-    app.owner_ui
+    app.host
         .session
         .answer_needs_check(correction.id, settle, chosen)
 }
@@ -832,7 +832,7 @@ fn fact_value(key: &str, value: &Value) -> String {
 // ---- The queue. ----
 
 fn queue(app: &DesktopApp) -> Option<(Arc<ApprovalQueue>, Duration)> {
-    match &app.broker {
+    match &app.host.broker {
         BrokerState::Running(handle) => {
             Some((Arc::clone(handle.approvals()), handle.approval_timeout()))
         }
@@ -866,7 +866,7 @@ pub(super) fn waiting(app: &DesktopApp, pending: &[PendingRun]) -> Vec<Waiting> 
 
 /// The open credential requests of agents (ADR 0025 §6).
 fn open_requests(app: &DesktopApp) -> usize {
-    app.owner_ui
+    app.host
         .session
         .open_credential_requests()
         .map_or(0, |requests| requests.len())
@@ -885,7 +885,7 @@ fn remote_by_key(app: &DesktopApp, key: u64) -> Option<u64> {
 
 /// The questions of other Macs of the vault that still wait, the soonest end first.
 pub(super) fn remote_waiting(app: &DesktopApp) -> Vec<RemoteWaiting> {
-    let Some(questions) = &app.owner.questions else {
+    let Some(questions) = &app.host.questions else {
         return Vec::new();
     };
     let now = unix_now();
@@ -906,7 +906,7 @@ pub(super) fn remote_waiting(app: &DesktopApp) -> Vec<RemoteWaiting> {
 /// do not count.
 pub(super) fn badge_count(app: &DesktopApp, pending: &[PendingRun]) -> usize {
     let access = app
-        .owner_ui
+        .host
         .session
         .with_vault(|v| {
             v.scoped_access_requests()
@@ -927,7 +927,7 @@ pub(super) fn badge_count(app: &DesktopApp, pending: &[PendingRun]) -> usize {
 
 /// Everything that waits for the owner, in the order of the list.
 pub(super) fn open(app: &DesktopApp, pending: &[PendingRun]) -> Open {
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     Open {
         connects: super::bouncer_load::pending_connects(app),
         legacy_access: session
@@ -1364,7 +1364,7 @@ pub(super) fn list_column(app: &mut DesktopApp, ui: &mut egui::Ui, pending: &[Pe
     // ALERT-01: the owner looks at Decisions, so the questions that expired are seen:
     // the count in the sidebar and a shown "N questions expired" go.
     if ctx.input(|i| i.viewport().focused) == Some(true)
-        && let Some(center) = &app.owner.notifications
+        && let Some(center) = &app.host.notifications
     {
         center.decisions_seen();
     }
@@ -1372,7 +1372,7 @@ pub(super) fn list_column(app: &mut DesktopApp, ui: &mut egui::Ui, pending: &[Pe
     super::bouncer_load::refresh(app, &ctx, pending);
     let open = open(app, pending);
     let receive_problem = app
-        .owner
+        .host
         .questions
         .as_ref()
         .and_then(|questions| questions.view().receive_problem);
@@ -1565,7 +1565,7 @@ pub(super) fn detail_column(app: &mut DesktopApp, ui: &mut egui::Ui, pending: &[
                     ui.label("This old note has no complete scope. It cannot allow access from an iPhone.");
                     if ui.button("Send a new Deny-only card to iPhone").clicked() {
                         let response = app
-                            .owner_ui
+                            .host
                             .session
                             .with_vault(|v| crate::broker::access_once::dispatch_legacy(v, id));
                         match response {
@@ -1704,7 +1704,7 @@ pub(super) fn detail_column(app: &mut DesktopApp, ui: &mut egui::Ui, pending: &[
     columns::detail_body(ui, ("decision", None::<u64>), |ui| {
         super::shell::banners(app, ui, pending);
         let answered = app
-            .owner
+            .host
             .questions
             .as_ref()
             .map(|questions| answered_lines(&questions.view(), unix_now()))
@@ -1714,7 +1714,7 @@ pub(super) fn detail_column(app: &mut DesktopApp, ui: &mut egui::Ui, pending: &[
         }
         // The list carries the receiving error; do not claim that all requests are clear.
         let clear = !app
-            .owner
+            .host
             .questions
             .as_ref()
             .is_some_and(|questions| questions.view().receive_problem.is_some());
@@ -1766,7 +1766,7 @@ pub(super) fn answered_lines(view: &crate::questions::QuestionsView, now: u64) -
 /// The questions that ended with no answer since the owner last looked at Decisions
 /// (ALERT-01): the sidebar shows the count while nothing waits.
 pub(super) fn missed_count(app: &DesktopApp) -> usize {
-    app.owner
+    app.host
         .notifications
         .as_ref()
         .map_or(0, |center| center.missed() as usize)
@@ -1774,7 +1774,7 @@ pub(super) fn missed_count(app: &DesktopApp) -> usize {
 
 /// The team of the relay when the waiting question `run_id` of this Mac went to the relay.
 fn posted_team(app: &DesktopApp, run_id: u64) -> Option<String> {
-    let view = app.owner.questions.as_ref()?.view();
+    let view = app.host.questions.as_ref()?.view();
     view.posted
         .contains_key(&run_id)
         .then_some(view.team_id)
@@ -1792,7 +1792,7 @@ fn also_on(app: &mut DesktopApp, key: Key, team_id: &str, asker: Option<&str>) -
         return line.clone();
     }
     let names: Vec<String> = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             let Some(membership) = vault
@@ -1869,7 +1869,7 @@ pub(super) fn also_on_line(names: &[String]) -> Option<String> {
 
 /// Why a waiting question stays on this Mac, when it does.
 fn local_only_note(app: &DesktopApp, run_id: u64) -> Option<String> {
-    app.owner
+    app.host
         .questions
         .as_ref()
         .and_then(|questions| questions.view().local_only.get(&run_id).cloned())
@@ -2030,7 +2030,7 @@ const FOOTER: f32 = 36.0;
 
 /// Why macOS cannot show a notification, or `None` when it can (or no notifier runs).
 fn notifications_off(app: &DesktopApp) -> Option<String> {
-    let view = app.owner.notifications.as_ref()?.view();
+    let view = app.host.notifications.as_ref()?.view();
     (!view.channel.can_deliver()).then(|| view.channel.summary())
 }
 
@@ -2299,7 +2299,7 @@ fn more_menu(ui: &mut egui::Ui, run: &PendingRun, answer: &mut Option<Answer>) {
 fn prepare_evaluation(app: &mut DesktopApp, run_id: u64) {
     // ADR 0031: keep compatibility code and stored scopes, hide obsolete setup.
     const EVALUATION_SETUP_VISIBLE: bool = false;
-    let offer = (EVALUATION_SETUP_VISIBLE && !app.owner_ui.session.is_locked())
+    let offer = (EVALUATION_SETUP_VISIBLE && !app.host.session.is_locked())
         .then(|| queue(app).and_then(|(queue, _)| queue.evaluation_offer(run_id)))
         .flatten();
     let Some(offer) = offer else {
@@ -2449,7 +2449,7 @@ fn credential_row(app: &DesktopApp, section: &mut kit::Section<'_>, item: &Quest
 
 /// The provider tile of a credential, or the tile of its kind.
 fn item_tile(app: &DesktopApp, item_id: u64, name: &str) -> kit::Tile {
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     let provider = session
         .with_vault(|vault| vault.declaration_provider(item_id))
         .and_then(Result::ok)
@@ -2916,7 +2916,7 @@ impl DesktopApp {
         choice: Choice,
         proof: Option<crate::broker::approvals::OwnerProof>,
     ) {
-        let Some(questions) = &self.owner.questions else {
+        let Some(questions) = &self.host.questions else {
             self.set_err("Questions through the relay are not running. Nothing was sent.");
             return;
         };
@@ -3005,7 +3005,7 @@ fn stricter_answer(
     stricter: StricterAnswer,
     message: &str,
 ) {
-    match app.owner_ui.session.deny_stricter(queue, run_id, stricter) {
+    match app.host.session.deny_stricter(queue, run_id, stricter) {
         Ok(true) => app.set_ok(message),
         Ok(false) => app.set_err("The question no longer waits. Nothing changed."),
         Err(err) => app.set_err(err.message),
@@ -3092,7 +3092,7 @@ fn request_detail(
     // ADR 0049: the fields that the agent named. Without them (an open request after a
     // restart, before the agent asks again), one paste field as before.
     let fields = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.request_fields(request.id))
         .flatten();
@@ -3394,7 +3394,7 @@ pub(super) fn apply_request(
     match answer {
         RequestAnswer::NotNow => {
             erase_paste(app, ctx);
-            let result = app.owner_ui.session.dismiss_credential_request(request.id);
+            let result = app.host.session.dismiss_credential_request(request.id);
             let _ = app.apply(
                 result,
                 &format!("Not now. {} gets no {}.", request.agent_name, request.name),
@@ -3420,7 +3420,7 @@ pub(super) fn apply_request(
                 .and_then(|(_, folder)| folder.clone())
                 .filter(|uuid| tree.get(uuid).is_some());
             let result =
-                app.owner_ui
+                app.host
                     .session
                     .save_credential_request(request.id, &found, folder.as_deref());
             drop(found);
@@ -3586,13 +3586,10 @@ pub(super) fn apply_suggestion(
         );
         return;
     }
-    let outcome = app.owner_ui.session.answer_correction(
-        correction.id,
-        correction.item_id,
-        settle,
-        chosen,
-        None,
-    );
+    let outcome =
+        app.host
+            .session
+            .answer_correction(correction.id, correction.item_id, settle, chosen, None);
     match outcome {
         Ok(Some(environment)) => app.set_ok(format!("{name} is {}.", environment.as_str())),
         Ok(None) if settle == CorrectionAnswer::Accepted => app.set_ok(format!(
@@ -3616,7 +3613,7 @@ fn access_detail(
     });
     columns::detail_body(ui, ("access-request", r.id), |ui| {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
-        let export_note = app.owner.questions.as_ref().and_then(|q| {
+        let export_note = app.host.questions.as_ref().and_then(|q| {
             let view = q.view();
             view.access_local_only
                 .get(&r.id)
@@ -3742,7 +3739,7 @@ fn access_detail(
             ui.label(format!("Review access on {}: {}", c.asker.name, reason));
         }
         let status = app
-            .owner_ui
+            .host
             .session
             .with_vault(|v| v.access_status(c.agent.id.parse().unwrap_or(0), r.id).ok())
             .flatten();
@@ -3776,7 +3773,7 @@ fn access_detail(
         }
         ui.add_space(12.0);
         if ui.add_enabled(live, egui::Button::new("Deny")).clicked() {
-            match app.owner_ui.session.deny_access_request(r.id) {
+            match app.host.session.deny_access_request(r.id) {
                 Ok(()) => app.set_ok("Denied."),
                 Err(e) => app.set_err(e.message),
             }
@@ -4120,7 +4117,7 @@ fn window_check(app: &DesktopApp, prompt: &Prompt) -> Option<Checking> {
     }
     let action = pending_answer(&dialog.request, &question.run);
     let running = dialog.running.as_ref().map(|(method, _, _)| *method);
-    let touch_id = app.owner.helper.is_some();
+    let touch_id = app.host.helper.is_some();
     Some(match running {
         Some(CheckMethod::Passphrase) => Checking::Passphrase {
             action,
@@ -4521,7 +4518,7 @@ fn prompt_body(
                 let environment = if item.unconfirmed {
                     "Unknown".to_owned()
                 } else {
-                    app.owner_ui
+                    app.host
                         .session
                         .declaration(item.item_id)
                         .ok()

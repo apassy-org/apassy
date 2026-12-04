@@ -70,14 +70,18 @@ use crate::vault::{
     Declaration, SuggestedDeclaration, Vault, VaultError, VaultErrorKind, VaultResult,
 };
 
-pub use owner_auth::{
-    CheckMethod, ConnectGroupChange, OwnerAction, OwnerAuthError, OwnerCheck, OwnerGate,
-    OwnerProof, PROOF_LIFETIME, ProofRefusal, ShareEntry, action_words, grant_declarations,
-    grant_has_production, link_lasts, remote_key, touch_id_detail, verify_remote_action,
-    verify_remote_answer,
-};
+#[cfg(any(feature = "desktop", all(test, feature = "host")))]
+pub(crate) use owner_auth::LocalWindowSource;
+#[cfg(feature = "host")]
+pub(crate) use owner_auth::OwnerDeliveryFence;
 #[cfg(feature = "desktop")]
-pub(crate) use owner_auth::{LocalWindowSource, OwnerDeliveryFence, PasskeyExtras};
+pub(crate) use owner_auth::PasskeyExtras;
+pub use owner_auth::{
+    CheckMethod, ConnectGroupChange, LocalAuthenticator, OwnerAction, OwnerAuthError, OwnerCheck,
+    OwnerGate, OwnerProof, PROOF_LIFETIME, ProofRefusal, ShareEntry, action_words,
+    grant_declarations, grant_has_production, link_lasts, remote_key, touch_id_detail,
+    verify_remote_action, verify_remote_answer,
+};
 
 /// How often a waiting run checks that its vault session is still valid.
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);

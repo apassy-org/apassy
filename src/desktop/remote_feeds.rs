@@ -131,8 +131,8 @@ impl DesktopApp {
         if self.remote_macs_pinned {
             return;
         }
-        let epoch = self.owner_ui.session.epoch();
-        let changed = match &self.owner.questions {
+        let epoch = self.host.session.epoch();
+        let changed = match &self.host.questions {
             Some(questions) => questions.with_other_macs(|read_by, macs| {
                 // Only what the open, unlocked vault session read.
                 let macs: &[OtherMac] = if epoch.is_some() && read_by == epoch {

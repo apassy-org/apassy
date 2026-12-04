@@ -141,6 +141,15 @@ jobs:
           APASSY_CI_RECEIPT: ${{ runner.temp }}/macos-quality.json
         run: bash scripts/ci-macos-quality.sh
 
+      - name: Check Host without desktop dependencies
+        run: |
+          cargo +1.97.0 clippy --locked -p apassy --no-default-features --features openssl,vault,host --lib -- -D warnings
+          tree=$(cargo +1.97.0 tree --locked -p apassy --no-default-features --features openssl,vault,host -e normal --prefix none)
+          if grep -E '^(eframe|egui|winit) ' <<< "$tree"; then
+            echo "Host must build without desktop dependencies."
+            exit 1
+          fi
+
       # The quality checks lint the default member (the root package) and the test
       # matrix runs it only, so the suspended start of the native helpers
       # (crates/apassy-spawn, the crate with the `unsafe` system calls) gets its own lint
@@ -241,6 +250,15 @@ jobs:
 
       - name: Run Clippy
         run: cargo clippy --offline --locked --all-features --all-targets -- -D warnings
+
+      - name: Check Host without desktop dependencies
+        run: |
+          cargo clippy --locked -p apassy --no-default-features --features openssl,vault,host --lib -- -D warnings
+          tree=$(cargo tree --locked -p apassy --no-default-features --features openssl,vault,host -e normal --prefix none)
+          if grep -E '^(eframe|egui|winit) ' <<< "$tree"; then
+            echo "Host must build without desktop dependencies."
+            exit 1
+          fi
 
       # The relay (ADR 0037) and the vault core of the iPhone app (ADR 0023) are
       # workspace members outside the default members above. Both use the apassy

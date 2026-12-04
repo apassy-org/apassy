@@ -32,12 +32,7 @@ pub(crate) type CacheKey = (u64, u64, Option<[u8; 32]>, u64);
 
 /// The cache key of the detail of `event_key` now.
 pub(crate) fn cache_key(app: &DesktopApp, event_key: u64, now: u64) -> CacheKey {
-    (
-        event_key,
-        app.status_seq,
-        app.owner_ui.session.epoch(),
-        now / 2,
-    )
+    (event_key, app.status_seq, app.host.session.epoch(), now / 2)
 }
 
 /// What a button of "Next time" does.
@@ -144,7 +139,7 @@ pub(crate) struct Past {
 /// Read the detail of decision `decision_id` from the vault. `None` when the vault is
 /// locked or the decision is gone.
 pub(crate) fn read(app: &DesktopApp, decision_id: u64) -> Option<Past> {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| read_in(vault, decision_id))
         .flatten()
@@ -661,11 +656,7 @@ pub(crate) fn act(app: &mut DesktopApp, ctx: &egui::Context, act: Act) {
         Act::Ask(request) => app.ask_owner(*request, Some(ctx)),
         Act::RemoveAnswer { id, title } => {
             // Stricter: the bouncer asks again. No owner check (ADR 0025 §3b).
-            match app
-                .owner_ui
-                .session
-                .with_vault(|vault| vault.remove_answer(id))
-            {
+            match app.host.session.with_vault(|vault| vault.remove_answer(id)) {
                 Some(Ok(_)) => app.set_ok(format!(
                     "\u{201c}{title}\u{201d} is removed. The bouncer asks again."
                 )),
@@ -677,7 +668,7 @@ pub(crate) fn act(app: &mut DesktopApp, ctx: &egui::Context, act: Act) {
             // The patterns are read again at the click: one blocked since the detail was
             // drawn stays as it is.
             let active: Vec<u64> = app
-                .owner_ui
+                .host
                 .session
                 .patterns()
                 .unwrap_or_default()
@@ -688,7 +679,7 @@ pub(crate) fn act(app: &mut DesktopApp, ctx: &egui::Context, act: Act) {
             let removed = !active.is_empty()
                 && active
                     .into_iter()
-                    .all(|id| app.owner_ui.session.remove_pattern(id).is_ok());
+                    .all(|id| app.host.session.remove_pattern(id).is_ok());
             if removed {
                 app.set_ok("Forgotten. Matching runs ask you again.");
             } else {
@@ -703,7 +694,7 @@ pub(crate) fn act(app: &mut DesktopApp, ctx: &egui::Context, act: Act) {
             kind,
         } => {
             match app
-                .owner_ui
+                .host
                 .session
                 .with_vault(|vault| vault.add_agent_exception(agent_id, item_id, kind))
             {

@@ -439,7 +439,6 @@ pub struct FreshToken {
 /// Text fields that bind the vault file controls.
 #[derive(Default)]
 pub struct OwnerUiState {
-    pub session: OwnerSession,
     pub create_path: String,
     pub open_path: String,
     pub passphrase: String,

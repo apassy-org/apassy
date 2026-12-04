@@ -4,10 +4,7 @@
 //! channel, or verified isolation boundary.
 
 #[cfg(all(test, feature = "vault"))]
-use crate::sync as relay_api;
-#[cfg(all(test, feature = "vault"))]
-#[path = "../../tests/common/fake_relay.rs"]
-pub(crate) mod fake_relay;
+pub(crate) use crate::host::fake_relay;
 
 #[cfg(feature = "vault")]
 pub(crate) mod auto_lock;
@@ -26,7 +23,7 @@ pub(crate) mod clipboard;
 #[cfg(feature = "vault")]
 mod companion;
 #[cfg(feature = "vault")]
-pub mod inbox;
+pub use crate::host::inbox;
 #[cfg(feature = "vault")]
 mod learning_ui;
 /// Shared with the headless owner service: [`crate::owner::model`].
@@ -37,7 +34,7 @@ mod native_menu;
 #[cfg(feature = "vault")]
 pub(crate) mod node;
 #[cfg(feature = "vault")]
-pub mod notify;
+pub use crate::host::notify;
 /// Tests of the guarded show and copy of one-time codes.
 #[cfg(all(test, feature = "vault"))]
 mod otp_guard_tests;
@@ -49,7 +46,7 @@ pub(crate) mod owner_cli;
 mod owner_frequency;
 /// When a question notifies, reminds, and counts as missed (ALERT-01).
 #[cfg(feature = "vault")]
-pub mod question_alerts;
+pub use crate::host::question_alerts;
 /// The question windows above every app, on every Space (owner 2026-12-02).
 #[cfg(all(feature = "vault", target_os = "macos", not(test)))]
 pub(crate) mod question_window;
@@ -70,24 +67,27 @@ pub(crate) mod passkey_socket;
 pub(crate) mod remote_feeds;
 /// Linux screen lock, sleep and inactivity in the owner window and auto-lock.
 #[cfg(feature = "vault")]
-pub(crate) mod session_watch;
-/// The sync log and the notice of a vault that does not sync.
-#[cfg(feature = "vault")]
-pub(crate) mod sync_health;
+pub(crate) use crate::host::session_watch;
 /// Folder sync in the background (ADR 0014).
 #[cfg(feature = "vault")]
-pub(crate) mod sync_worker;
+pub(crate) use crate::host::sync_worker;
 mod ui;
 /// The view settings that survive a restart: `ui.json`.
 #[cfg(feature = "vault")]
 pub(crate) mod ui_prefs;
 #[cfg(feature = "vault")]
-pub mod unlock;
+pub use crate::host::unlock;
 /// Automatic updates of the macOS app (ADR 0015).
 #[cfg(feature = "vault")]
 pub(crate) mod update;
 
 use eframe::egui;
+
+#[cfg(feature = "vault")]
+fn repaint_waker(ctx: &egui::Context) -> crate::host::Waker {
+    let ctx = ctx.clone();
+    std::sync::Arc::new(move |_| ctx.request_repaint())
+}
 
 pub use model::{
     ActiveRule, ActivityEvent, AgentRecord, Clause, CopyDemo, DEMO_BANNER, DemoAlert, DemoRequest,
@@ -193,57 +193,35 @@ pub struct DesktopApp {
     pub(crate) scenario: DemoScenario,
     #[cfg(feature = "vault")]
     pub(crate) owner_ui: owner_store::OwnerUiState,
-    /// The local agent broker. It runs only with a native window.
+    /// The name field of Create, Open, Restore, and Rename.
     #[cfg(feature = "vault")]
-    pub(crate) broker: BrokerState,
+    pub(crate) vault_name_input: String,
     /// Owner checks, Touch ID unlock, notifications, and the inbox (goal items A2 to
     /// A4, N1 to N4).
     #[cfg(feature = "vault")]
     pub(crate) owner: owner_check::OwnerFlows,
-    #[cfg(feature = "vault")]
-    pub(crate) auto_lock: auto_lock::AutoLock,
     /// Learning view state (goal item B10).
     #[cfg(feature = "vault")]
     pub(crate) learning: learning_ui::LearningUiState,
-    /// The list of vaults (ADR 0013).
-    #[cfg(feature = "vault")]
-    pub(crate) vault_list: ui::vaults::VaultListState,
     /// Import from 1Password. It holds the parsed export until the import, a cancel, or
     /// a lock.
     #[cfg(feature = "vault")]
     pub(crate) import: ui::import::ImportState,
     #[cfg(feature = "vault")]
     pub(crate) files: ui::files::FilePickerState,
-    /// Update checks, downloads, and the installer (ADR 0015). Idle until the window
-    /// starts it.
-    #[cfg(feature = "vault")]
-    pub(crate) updates: update::Updater,
     /// Sync of the vaults through a folder (ADR 0014).
     #[cfg(feature = "vault")]
     pub(crate) sync: ui::sync::SyncUiState,
-    /// The owner socket and the command-line sessions (ADR 0017).
-    #[cfg(feature = "vault")]
-    pub(crate) cli: owner_cli::CliHost,
-    /// The browser socket and the fill on its way to the extension (ADR 0021).
-    #[cfg(feature = "vault")]
-    pub(crate) browser: browser::BrowserHost,
-    /// The credential bridge of the macOS passkey sheet. Idle until the window finds it.
-    #[cfg(feature = "vault")]
-    pub(crate) platform: passkey_socket::PlatformHost,
     /// The iPhone listener and the pairing state of Settings > iPhone companion (ADR 0020).
     #[cfg(feature = "vault")]
     pub(crate) companion: companion::CompanionFlows,
-    /// The bouncer model server of Settings > Agents. Only the window starts it, so
-    /// tests start nothing.
-    #[cfg(feature = "vault")]
-    pub(crate) model_server: Option<std::sync::Arc<crate::broker::model_server::ModelServer>>,
     /// The host of the bouncer brain that the model server has (ADR 0035).
     #[cfg(feature = "vault")]
-    pub(crate) bouncer_host: brain_host::BouncerHostFlows,
-    /// The Mac's own node for cloud agents (ADR 0037). Only the window gets a backend,
-    /// from the app binary, so tests start nothing.
+    pub(crate) hosting_draft: Option<brain_hosting_ui::HostingDraft>,
     #[cfg(feature = "vault")]
-    pub(crate) node: node::NodeFlows,
+    pub(crate) host: Host,
+    #[cfg(feature = "vault")]
+    input_time: Option<u64>,
     styled: bool,
     #[cfg(all(feature = "vault", target_os = "macos"))]
     native_menu: Option<native_menu::NativeMenu>,
@@ -278,16 +256,8 @@ pub(crate) fn quit_requested(ctx: &eframe::egui::Context) -> bool {
     }
 }
 
-/// Broker state for the Agents view.
 #[cfg(feature = "vault")]
-#[derive(Debug, Default)]
-pub(crate) enum BrokerState {
-    /// Tests and the smoke test do not start the broker.
-    #[default]
-    NotStarted,
-    Running(crate::broker::BrokerHandle),
-    Failed(String),
-}
+use crate::host::{BrokerState, Host};
 
 impl Default for DesktopApp {
     fn default() -> Self {
@@ -298,6 +268,14 @@ impl Default for DesktopApp {
 impl DesktopApp {
     /// Create the demo app in memory. This does not open a window.
     pub fn new() -> Self {
+        #[cfg(feature = "vault")]
+        let host = Host::idle();
+        #[cfg(feature = "vault")]
+        let ui = {
+            let mut ui = ui::UiState::default();
+            ui.connect.live.bind_session(host.connect_session());
+            ui
+        };
         Self {
             model: DesktopModel::new(),
             #[cfg(feature = "vault")]
@@ -312,6 +290,9 @@ impl DesktopApp {
             status_text: String::new(),
             status_kind: StatusKind::Neutral,
             status_seq: 0,
+            #[cfg(feature = "vault")]
+            ui,
+            #[cfg(not(feature = "vault"))]
             ui: ui::UiState::default(),
             add_form: ItemDraft::default(),
             edit_form: ItemDraft::default(),
@@ -323,37 +304,25 @@ impl DesktopApp {
             #[cfg(feature = "vault")]
             owner_ui: owner_store::OwnerUiState::default(),
             #[cfg(feature = "vault")]
-            broker: BrokerState::NotStarted,
+            vault_name_input: String::new(),
             #[cfg(feature = "vault")]
             owner: owner_check::OwnerFlows::default(),
             #[cfg(feature = "vault")]
-            auto_lock: auto_lock::AutoLock::default(),
-            #[cfg(feature = "vault")]
             learning: learning_ui::LearningUiState::default(),
-            #[cfg(feature = "vault")]
-            vault_list: ui::vaults::VaultListState::default(),
             #[cfg(feature = "vault")]
             import: ui::import::ImportState::default(),
             #[cfg(feature = "vault")]
             files: Default::default(),
             #[cfg(feature = "vault")]
-            updates: update::Updater::idle(),
-            #[cfg(feature = "vault")]
             sync: ui::sync::SyncUiState::default(),
-            #[cfg(feature = "vault")]
-            cli: owner_cli::CliHost::default(),
-            #[cfg(feature = "vault")]
-            browser: browser::BrowserHost::default(),
-            #[cfg(feature = "vault")]
-            platform: passkey_socket::PlatformHost::default(),
             #[cfg(feature = "vault")]
             companion: companion::CompanionFlows::default(),
             #[cfg(feature = "vault")]
-            model_server: None,
+            hosting_draft: None,
             #[cfg(feature = "vault")]
-            bouncer_host: brain_host::BouncerHostFlows::default(),
+            host,
             #[cfg(feature = "vault")]
-            node: node::NodeFlows::default(),
+            input_time: None,
             styled: false,
         }
     }
@@ -375,53 +344,36 @@ impl DesktopApp {
         let _ = options;
         #[cfg(feature = "vault")]
         {
-            // The one Apassy Connect account session: it opens with each unlock (plan s7
-            // unit M5b); Settings › Connect, the sync, and the node's tunnel share it.
-            app.connect_use_platform(&crate::paths::data_dir());
-            // The node starts later, for an unlocked vault with cloud agents.
-            app.node = node::NodeFlows::platform(options.node, app.connect_session());
-            // `bouncer.json`: the broker uses its address, and in "With Apassy" the
-            // model server starts now.
-            app.model_server = Some(crate::broker::model_server::ModelServer::start_default());
-            app.start_broker(&crate::agent::client::default_socket_path());
-            // The notification center sets the notifier of the approval queue. It
-            // wakes its watcher and repaints the window when a run starts to wait.
-            app.start_native(&cc.egui_ctx);
-            // The last used vault opens locked, so the window starts on the unlock
-            // screen (ADR 0013).
-            app.load_vault_list(crate::paths::data_dir(), true);
-            app.ui.load_prefs(crate::paths::data_dir());
-            // "Show agents on the iPhone" as `ui.json` keeps it (on by default).
-            if let Some(questions) = &app.owner.questions {
-                questions.set_feed(!app.ui.feed_off);
+            let options = crate::host::HostOptions {
+                node: options.node,
+                ..Default::default()
+            };
+            app.host.begin(&options, repaint_waker(&cc.egui_ctx));
+            if let Some(note) = app.host.load_vault_list(options.data_dir.clone(), true) {
+                app.set_note(note);
             }
+            if !cfg!(test) {
+                app.sync_detect_folders();
+            }
+            app.ui.load_prefs(options.data_dir.clone());
+            app.host.set_question_feed(!app.ui.feed_off);
             app.open_last_vault(Some(&cc.egui_ctx));
-            // Folder sync runs on its own thread, also while the window is hidden.
-            app.start_sync_worker(&cc.egui_ctx);
-            app.start_updates(&cc.egui_ctx);
-            app.start_cli(&crate::owner::client::default_socket_path(), &cc.egui_ctx);
-            app.start_browser(&crate::browser::wire::default_socket_path(), &cc.egui_ctx);
-            // The bridge starts with each unlocked vault session.
-            app.find_credential_bridge();
+            if app.sync.offered {
+                app.host.start_sync_worker();
+            }
+            match app.host.start_updates(&options.data_dir) {
+                Some(Ok(message)) => app.set_ok(message),
+                Some(Err(message)) => app.set_err(message),
+                None => {}
+            }
+            app.host.start_sockets(&options);
         }
         app
     }
 
-    /// Start the agent broker on `socket`. It shares the owner vault slot.
     #[cfg(feature = "vault")]
     pub fn start_broker(&mut self, socket: &std::path::Path) {
-        let vault = self.owner_ui.session.shared_vault();
-        let started = match &self.model_server {
-            Some(server) => crate::broker::start_with_model_server(vault, socket, server),
-            None => crate::broker::start(vault, socket),
-        };
-        self.broker = match started {
-            Ok(handle) => BrokerState::Running(handle),
-            Err(err) => BrokerState::Failed(format!(
-                "The agent broker did not start at {}: {err}",
-                socket.display()
-            )),
-        };
+        self.host.start_broker(socket);
     }
 
     /// End every agent run that waits for the owner (goal item V3), and stop the iPhone
@@ -431,9 +383,7 @@ impl DesktopApp {
     /// the next frame, when the setting is on and the vault is unlocked.
     #[cfg(feature = "vault")]
     pub(crate) fn end_waiting_runs(&mut self) {
-        if let BrokerState::Running(handle) = &self.broker {
-            handle.approvals().invalidate_all();
-        }
+        self.host.end_waiting_runs();
         self.stop_companion();
     }
 
@@ -509,7 +459,7 @@ impl DesktopApp {
             && let Ok(parsed) = id.parse::<u64>()
         {
             let inside = self
-                .owner_ui
+                .host
                 .session
                 .with_vault(|vault| vault.items_in_folder(Some(folder), true))
                 .and_then(Result::ok)
@@ -520,12 +470,12 @@ impl DesktopApp {
         }
         self.owner_ui.edit_secrets.clear();
         if let Ok(parsed) = id.parse::<u64>()
-            && let Ok(details) = self.owner_ui.session.details(parsed)
+            && let Ok(details) = self.host.session.details(parsed)
             && !details.hidden
         {
             self.edit_form = details.to_draft();
             self.owner_ui.edit_revision = details.revision;
-            let binding = self.owner_ui.session.env_binding(parsed).ok().flatten();
+            let binding = self.host.session.env_binding(parsed).ok().flatten();
             self.owner_ui.env_name_input = binding
                 .as_ref()
                 .map(|binding| binding.env_name.clone())
@@ -539,12 +489,12 @@ impl DesktopApp {
                 binding.map(|binding| binding.field).unwrap_or_default();
             // The stored declaration, or the suggestion from the item (goal item B4).
             self.owner_ui.declaration_form = self
-                .owner_ui
+                .host
                 .session
                 .declaration_form(parsed)
                 .unwrap_or_default();
             self.owner_ui.connector_url = self
-                .owner_ui
+                .host
                 .session
                 .connector(parsed)
                 .ok()
@@ -598,11 +548,7 @@ impl eframe::App for DesktopApp {
             // No background sync after this: the lock in `shut_down` syncs last.
             self.stop_sync_worker();
             self.shut_down();
-            // A model server that Apassy started stops with the app.
-            if let Some(server) = &self.model_server {
-                server.shutdown();
-            }
-            self.finish_updates();
+            self.host.finish_shutdown();
         }
     }
 

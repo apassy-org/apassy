@@ -26,7 +26,7 @@ pub(super) fn draw(app: &mut DesktopApp, ui: &mut egui::Ui) {
     let pending = ();
     #[cfg(feature = "vault")]
     if let Some(destination) = app.ui.notification_destination.take() {
-        let destination = app.owner.notifications.as_ref().map_or(
+        let destination = app.host.notifications.as_ref().map_or(
             crate::desktop::notify::NotificationDestination::Requests,
             |center| center.revalidate_destination(&destination),
         );
@@ -336,11 +336,11 @@ pub(super) fn window_keys(ctx: &egui::Context) {
 /// nothing wakes it, so it looks each second.
 #[cfg(feature = "vault")]
 fn watch_approvals(app: &mut DesktopApp, ctx: &egui::Context) -> Pending {
-    let crate::desktop::BrokerState::Running(handle) = &app.broker else {
+    let crate::desktop::BrokerState::Running(handle) = &app.host.broker else {
         return Vec::new();
     };
     let pending = handle.approvals().pending();
-    if !pending.is_empty() || app.owner.notifications.is_none() {
+    if !pending.is_empty() || app.host.notifications.is_none() {
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
     if pending
@@ -395,7 +395,7 @@ pub(super) fn token_banner_words(names: &[&str]) -> Option<(String, &'static str
 /// detail. The page of that agent shows its own notice instead.
 #[cfg(feature = "vault")]
 fn token_banner(app: &mut DesktopApp, ui: &mut egui::Ui) {
-    let agents = app.owner_ui.session.agents().unwrap_or_default();
+    let agents = app.host.session.agents().unwrap_or_default();
     let open = match (&app.place, &app.ui.agent_page.open) {
         (Place::Agents, Some(super::bouncer::AgentRef::Local(id))) => Some(*id),
         _ => None,

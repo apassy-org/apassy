@@ -259,7 +259,7 @@ pub(super) fn list_column(app: &mut DesktopApp, ui: &mut egui::Ui) {
     }
     let place = app.place.clone();
     let tree = FolderTree::load(app);
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     let all = session.search("").unwrap_or_default();
     let archived = session.archived().unwrap_or_default();
     let conflicts = session.conflict_copies().unwrap_or_default();
@@ -405,7 +405,7 @@ pub(super) fn list_column(app: &mut DesktopApp, ui: &mut egui::Ui) {
         }
     });
 
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     let query = app.search.trim().to_owned();
     let filter = app.ui.credential_filter;
     let archived_count = in_place
@@ -875,7 +875,7 @@ fn credential_row(ui: &mut egui::Ui, item: &ListedItem, selected: bool) -> egui:
 /// A plain (not secret) field of a credential, such as its username. Empty when the
 /// credential has none.
 fn plain_field(app: &DesktopApp, item_id: u64, name: &str) -> String {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             vault
@@ -903,7 +903,7 @@ pub(super) enum EnvState {
 
 impl EnvState {
     pub(super) fn of(app: &DesktopApp, item_id: u64) -> Self {
-        let session = &app.owner_ui.session;
+        let session = &app.host.session;
         let Some(declaration) = session.declaration(item_id).ok().flatten() else {
             return Self::None;
         };
@@ -957,7 +957,7 @@ struct Looks {
 
 impl Looks {
     fn of(app: &DesktopApp, item_id: u64, kind: CredentialKind, service: &str, name: &str) -> Self {
-        let session = &app.owner_ui.session;
+        let session = &app.host.session;
         let declared = session
             .with_vault(|vault| vault.declaration_provider(item_id))
             .and_then(Result::ok)
@@ -1038,11 +1038,7 @@ pub(super) fn reveal_saved(app: &mut DesktopApp, id: u64, folder: Option<String>
 
 /// Items from a restored backup that wait for the owner review (goal item V4).
 fn review_notice(app: &mut DesktopApp, ui: &mut egui::Ui) {
-    let items = app
-        .owner_ui
-        .session
-        .items_needing_review()
-        .unwrap_or_default();
+    let items = app.host.session.items_needing_review().unwrap_or_default();
     if items.is_empty() {
         return;
     }
@@ -1091,12 +1087,12 @@ fn conflict_notice(app: &mut DesktopApp, ui: &mut egui::Ui, count: usize) {
 
 /// Show the relationship without a secret value or a change to either version.
 fn conflict_detail(app: &mut DesktopApp, ui: &mut egui::Ui, id: u64, archived: bool) {
-    let conflicts = app.owner_ui.session.conflict_copies().unwrap_or_default();
+    let conflicts = app.host.session.conflict_copies().unwrap_or_default();
     if conflicts.is_empty() {
         return;
     }
-    let items = app.owner_ui.session.search("").unwrap_or_default();
-    let archives = app.owner_ui.session.archived().unwrap_or_default();
+    let items = app.host.session.search("").unwrap_or_default();
+    let archives = app.host.session.archived().unwrap_or_default();
     let mut open = None;
     if let Some(original) = conflicts.get(&id) {
         let current = original.and_then(|original| items.iter().find(|item| item.id == original));
@@ -1179,7 +1175,7 @@ pub(super) fn detail_column(
         overview(app, ui, pending);
         return;
     };
-    let details = match app.owner_ui.session.details(id) {
+    let details = match app.host.session.details(id) {
         Ok(details) => details,
         Err(err) if err.code == "not_found" => {
             // The credential is gone, for example after "Delete login" for a passkey
@@ -1339,7 +1335,7 @@ fn overview(app: &mut DesktopApp, ui: &mut egui::Ui, pending: &super::shell::Pen
         if app.ui.setup_vault.is_some() && super::agents::next_steps_panel(app, ui) {
             app.ui.setup_vault = None;
         }
-        let session = &app.owner_ui.session;
+        let session = &app.host.session;
         let all = session.search("").unwrap_or_default();
         let archived = session.archived().unwrap_or_default();
         let conflicts = session.conflict_copies().unwrap_or_default();
@@ -1383,7 +1379,7 @@ pub(super) fn draw_detail_header(app: &mut DesktopApp, ui: &mut egui::Ui) {
     let Some(id) = selected_id(app) else {
         return;
     };
-    let Ok(details) = app.owner_ui.session.details(id) else {
+    let Ok(details) = app.host.session.details(id) else {
         return;
     };
     if details.hidden {
@@ -1466,7 +1462,7 @@ pub(super) fn draw_detail_body(app: &mut DesktopApp, ui: &mut egui::Ui) {
     let Some(id) = selected_id(app) else {
         return;
     };
-    let details = match app.owner_ui.session.details(id) {
+    let details = match app.host.session.details(id) {
         Ok(details) if !details.hidden => details,
         _ => return,
     };
@@ -1504,7 +1500,7 @@ pub(super) fn draw_detail_body(app: &mut DesktopApp, ui: &mut egui::Ui) {
     }
     place_group(app, ui, &details);
     let agents_use_it = !app
-        .owner_ui
+        .host
         .session
         .secret_fields(id)
         .unwrap_or_default()
@@ -1548,7 +1544,7 @@ pub(super) fn draw_detail_body(app: &mut DesktopApp, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 6.0;
         timeline::change_timeline(app, ui, id);
         let requests = app
-            .owner_ui
+            .host
             .session
             .item_activity(id, crate::vault::MAX_ACTIVITY_ROWS)
             .unwrap_or_default();
@@ -1599,7 +1595,7 @@ fn toggle_with(app: &mut DesktopApp, ctx: &egui::Context, with_codes: bool) {
     let Some(id) = selected_id(app) else {
         return;
     };
-    let Ok(details) = app.owner_ui.session.details(id) else {
+    let Ok(details) = app.host.session.details(id) else {
         return;
     };
     if details.hidden || details.secret_lines.is_empty() {
@@ -1607,10 +1603,10 @@ fn toggle_with(app: &mut DesktopApp, ctx: &egui::Context, with_codes: bool) {
     }
     let code_shown = with_codes
         && details.details.iter().any(|detail| {
-            otp::is_otp_detail(detail) && app.owner_ui.session.code_seed(id, &detail.name).is_some()
+            otp::is_otp_detail(detail) && app.host.session.code_seed(id, &detail.name).is_some()
         });
     if details.any_revealed() || code_shown {
-        let result = app.owner_ui.session.hide(id);
+        let result = app.host.session.hide(id);
         let _ = app.apply(result, "The values are hidden.");
     } else {
         app.ask_owner(OwnerRequest::Reveal { item_id: id }, Some(ctx));
@@ -1620,7 +1616,7 @@ fn toggle_with(app: &mut DesktopApp, ctx: &egui::Context, with_codes: bool) {
 /// The masked value, or the revealed value that the view borrows from the session.
 /// egui still copies it for the layout (key-memory review F10, §5).
 fn secret_value(ui: &mut egui::Ui, app: &DesktopApp, id: u64, name: &str) {
-    if let Some(value) = app.owner_ui.session.revealed_value(id, name) {
+    if let Some(value) = app.host.session.revealed_value(id, name) {
         // A key, recovery list, or imported source record must not stretch the
         // complete page when revealed. Its own value area remains scrollable.
         egui::ScrollArea::vertical()
@@ -1680,7 +1676,7 @@ fn secret_row(
     copy: &mut Option<String>,
 ) -> bool {
     let id = details.id;
-    let shown = app.owner_ui.session.revealed_value(id, name).is_some();
+    let shown = app.host.session.revealed_value(id, name).is_some();
     group.row(|ui| {
         let width = ui.available_width();
         let toggle = ui
@@ -1693,10 +1689,7 @@ fn secret_row(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         let toggle = mask_button(ui, revealed);
-                        if app
-                            .owner_ui
-                            .session
-                            .can_copy_field(id, name, details.revision)
+                        if app.host.session.can_copy_field(id, name, details.revision)
                             && secret_copy_button(ui, label)
                         {
                             *copy = Some(name.to_owned());
@@ -1738,7 +1731,7 @@ fn fields_group(app: &mut DesktopApp, ui: &mut egui::Ui, details: &OwnerDetails,
         .filter(|line| !line.name.starts_with(DETAIL_PREFIX))
         .collect();
     let variable = app
-        .owner_ui
+        .host
         .session
         .env_binding(id)
         .ok()
@@ -2163,7 +2156,7 @@ fn agent_use_group(app: &mut DesktopApp, ui: &mut egui::Ui, id: u64) {
     let key = format!("credential-uses-{id}");
     let all = app.ui.is_expanded(&key);
     let uses = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.item_uses(id, if all { ALL_USES } else { RECENT_USES + 1 }))
         .and_then(Result::ok)
@@ -2238,11 +2231,11 @@ fn agent_use_group(app: &mut DesktopApp, ui: &mut egui::Ui, id: u64) {
 
 /// Legacy scope records remain inspectable, without implying routing authority.
 fn evaluation_scopes_group(app: &mut DesktopApp, ui: &mut egui::Ui, item_id: u64) {
-    let scopes = match app.owner_ui.session.evaluation_scopes(item_id) {
+    let scopes = match app.host.session.evaluation_scopes(item_id) {
         Ok(scopes) if !scopes.is_empty() => scopes,
         _ => return,
     };
-    let agents = app.owner_ui.session.agents().unwrap_or_default();
+    let agents = app.host.session.agents().unwrap_or_default();
     let mut remove = None;
     rows::group_label(ui, "Stored bouncer scopes", None);
     rows::group(ui, |s| {
@@ -2284,7 +2277,7 @@ fn evaluation_scopes_group(app: &mut DesktopApp, ui: &mut egui::Ui, item_id: u64
     });
     ui.add_space(rows::GROUP_GAP);
     if let Some(id) = remove {
-        let result = app.owner_ui.session.remove_evaluation_scope(id);
+        let result = app.host.session.remove_evaluation_scope(id);
         match result {
             Ok(true) => {
                 app.set_ok("Stored bouncer scope removed. The bouncer still evaluates each use.")
@@ -2324,7 +2317,7 @@ impl Rule {
 /// The remembered answers of the owner for the credential and the exceptions of
 /// agents. "Only these credentials" belongs to the agent page, not to one credential.
 fn rules_of(app: &DesktopApp, id: u64) -> Vec<Rule> {
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     let agents = session.agents().unwrap_or_default();
     let agent_name = |agent_id: u64| {
         agents
@@ -2443,7 +2436,7 @@ fn rules_group(app: &mut DesktopApp, ui: &mut egui::Ui, details: &OwnerDetails) 
             // Stricter: the bouncer asks again. No owner check (ADR 0025 §3b).
             let title = Rule::Answer(answer.clone()).title();
             let result = app
-                .owner_ui
+                .host
                 .session
                 .with_vault(|vault| vault.remove_answer(answer.id));
             match result {
@@ -2476,7 +2469,7 @@ fn rules_group(app: &mut DesktopApp, ui: &mut egui::Ui, details: &OwnerDetails) 
 fn agent_settings_group(app: &mut DesktopApp, ui: &mut egui::Ui, details: &OwnerDetails) {
     let id = details.id;
     let always_ask = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.always_ask(id))
         .and_then(Result::ok)
@@ -2508,7 +2501,7 @@ fn agent_settings_group(app: &mut DesktopApp, ui: &mut egui::Ui, details: &Owner
     .collect();
     // Each value set or confirmed by the owner, or found by Apassy.
     let by_owner = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.declaration_sources(id))
         .and_then(Result::ok)
@@ -2641,7 +2634,7 @@ struct AccessFacts {
 impl AccessFacts {
     fn of(app: &DesktopApp, details: &OwnerDetails) -> Self {
         let id = details.id;
-        let session = &app.owner_ui.session;
+        let session = &app.host.session;
         let declaration = session.declaration(id).ok().flatten();
         let rules = rules_of(app, id);
         Self {
@@ -2651,7 +2644,7 @@ impl AccessFacts {
                 .with_vault(|vault| vault.always_ask(id))
                 .and_then(Result::ok)
                 .unwrap_or(false),
-            brain_off: app.model_server.as_ref().is_some_and(|server| {
+            brain_off: app.host.model_server.as_ref().is_some_and(|server| {
                 server.settings().start == crate::broker::model_server::StartMode::Off
             }),
             declared: declaration.is_some(),
@@ -2809,7 +2802,7 @@ mod agent_access_tests;
 /// website of a login is not one of them.
 fn bouncer_hosts(app: &DesktopApp, id: u64) -> Vec<String> {
     use crate::vault::answers::normal_host;
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     let mut hosts: Vec<String> = session
         .with_vault(|vault| vault.declaration_provider(id))
         .and_then(Result::ok)
@@ -2859,7 +2852,7 @@ pub(super) fn set_always_ask(
     if on {
         // Stricter: each use waits for the owner. No check.
         match app
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| vault.set_always_ask(id, true))
         {
@@ -2912,7 +2905,7 @@ pub(super) fn set_environment(
         return;
     }
     let result = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.set_declaration_environment(id, environment));
     match result {
@@ -2949,7 +2942,7 @@ fn environment_question(app: &mut DesktopApp, ui: &mut egui::Ui, details: &Owner
         return;
     }
     let hosts = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.declaration_provider(details.id))
         .and_then(Result::ok)
@@ -3018,7 +3011,7 @@ const IMPORT_DETAILS: &str = "Import details…";
 fn footer(app: &mut DesktopApp, ui: &mut egui::Ui, details: &OwnerDetails) {
     let id = details.id;
     let times = app
-        .owner_ui
+        .host
         .session
         .item_times()
         .ok()
@@ -3204,7 +3197,7 @@ fn custom_value_row(
                 |ui| {
                     toggle = mask_button(ui, revealed);
                     if app
-                        .owner_ui
+                        .host
                         .session
                         .can_copy_field(id, &detail.name, details.revision)
                         && secret_copy_button(ui, &detail.label)
@@ -3240,7 +3233,7 @@ fn secret_copy_button(ui: &mut egui::Ui, label: &str) -> bool {
 mod detail_page_tests;
 
 fn access_section(app: &mut DesktopApp, ui: &mut egui::Ui, id: u64, kind: CredentialKind) {
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     let declaration = session.declaration(id).ok().flatten();
     let provider = session
         .declaration_form(id)
@@ -3358,24 +3351,25 @@ fn access_section(app: &mut DesktopApp, ui: &mut egui::Ui, id: u64, kind: Creden
 /// Fill the form of a sheet from the vault, so an old cancelled edit does not stay.
 pub(super) fn prepare_sheet(app: &mut DesktopApp, id: u64, sheet: &Sheet) {
     let state = &mut app.owner_ui;
+    let session = &app.host.session;
     match sheet {
         Sheet::Declaration => {
-            state.declaration_form = state.session.declaration_form(id).unwrap_or_default();
+            state.declaration_form = session.declaration_form(id).unwrap_or_default();
         }
         Sheet::Variable => {
-            let binding = state.session.env_binding(id).ok().flatten();
+            let binding = session.env_binding(id).ok().flatten();
             state.env_name_input = binding
                 .as_ref()
                 .map(|binding| binding.env_name.clone())
                 .filter(|name| name != &format!("APASSY_ITEM_{id}"))
                 .unwrap_or_default();
-            let suggested = state.session.suggested_placeholder_hosts(id);
+            let suggested = session.suggested_placeholder_hosts(id);
             // The sheet starts with what a run delivers now (`process_binding`): a stored
             // binding, or the automatic one, which delivers the real value. Only an item
             // that has neither starts in placeholder mode when the provider hosts are known.
             let effective = binding
                 .clone()
-                .or_else(|| state.session.process_binding(id).ok().flatten());
+                .or_else(|| session.process_binding(id).ok().flatten());
             (state.env_placeholder_input, state.env_hosts_input) =
                 match effective.as_ref().map(|binding| &binding.delivery) {
                     Some(EnvDelivery::Placeholder(hosts)) => (true, hosts.join(", ")),
@@ -3385,8 +3379,7 @@ pub(super) fn prepare_sheet(app: &mut DesktopApp, id: u64, sheet: &Sheet) {
             state.env_field_input = effective.map(|binding| binding.field).unwrap_or_default();
         }
         Sheet::Connector => {
-            state.connector_url = state
-                .session
+            state.connector_url = session
                 .connector(id)
                 .ok()
                 .flatten()
@@ -3399,7 +3392,7 @@ pub(super) fn prepare_sheet(app: &mut DesktopApp, id: u64, sheet: &Sheet) {
 
 /// Review and confirm the agent settings of one restored item (goal item V4).
 fn review_card(app: &mut DesktopApp, ui: &mut egui::Ui, item_id: u64) {
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     if !session.needs_review(item_id).unwrap_or(false) {
         return;
     }
@@ -3472,7 +3465,7 @@ pub(super) fn draw_delete_alert(app: &mut DesktopApp, ctx: &egui::Context) {
         return;
     };
     let name = app
-        .owner_ui
+        .host
         .session
         .details(id)
         .map(|details| details.name)
@@ -3522,7 +3515,7 @@ pub(super) fn archive_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
         return false;
     };
     let name = app
-        .owner_ui
+        .host
         .session
         .details(id)
         .map(|details| details.name)
@@ -3550,7 +3543,7 @@ pub(super) fn archive_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
     });
     archive |= super::save_pressed(app, ctx);
     if archive {
-        let result = app.owner_ui.session.archive(id);
+        let result = app.host.session.archive(id);
         if app
             .apply(
                 result,
@@ -3597,7 +3590,7 @@ fn change_kind(app: &mut DesktopApp, ctx: &egui::Context) {
 pub(super) fn request_close_form(app: &mut DesktopApp, ctx: &egui::Context) {
     let dirty = match app.ui.sheet {
         Some(Sheet::EditItem) => selected_id(app).is_some_and(|id| {
-            !app.owner_ui
+            !app.host
                 .session
                 .is_unchanged(id, &app.edit_form, &app.owner_ui.edit_secrets)
                 .unwrap_or(false)
@@ -3780,7 +3773,7 @@ pub(super) fn add_sheet(app: &mut DesktopApp, ctx: &egui::Context, kind_chosen: 
             }
             // Borrow the form. A clone would be one more copy of each secret (F3).
             let folder = app.ui.create_folder.clone();
-            match app.owner_ui.session.add_in_folder(
+            match app.host.session.add_in_folder(
                 &draft,
                 &app.owner_ui.add_secrets,
                 folder.as_deref(),
@@ -3869,7 +3862,7 @@ pub(super) fn edit_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
     // A login that signs in with a passkey and has no password needs no password.
     let passkey_only = kind == CredentialKind::Login
         && app
-            .owner_ui
+            .host
             .session
             .passkey_item(id)
             .ok()
@@ -3926,7 +3919,7 @@ fn save_edit(app: &mut DesktopApp, ctx: &egui::Context, id: u64) {
     }
     let revision = app.owner_ui.edit_revision;
     let unchanged = app
-        .owner_ui
+        .host
         .session
         .is_unchanged(id, &draft, &app.owner_ui.edit_secrets)
         .unwrap_or(false);
@@ -3936,7 +3929,7 @@ fn save_edit(app: &mut DesktopApp, ctx: &egui::Context, id: u64) {
         return;
     }
     match app
-        .owner_ui
+        .host
         .session
         .update(id, revision, &draft, &app.owner_ui.edit_secrets)
     {
@@ -3946,11 +3939,8 @@ fn save_edit(app: &mut DesktopApp, ctx: &egui::Context, id: u64) {
             app.owner_ui.edit_revision = summary.revision;
             app.pending_delete = false;
             // The item changed, so the suggestion can change (goal item B4).
-            app.owner_ui.declaration_form = app
-                .owner_ui
-                .session
-                .declaration_form(id)
-                .unwrap_or_default();
+            app.owner_ui.declaration_form =
+                app.host.session.declaration_form(id).unwrap_or_default();
             app.ui.sheet = None;
             app.set_ok("The credential is updated.");
         }
@@ -4398,7 +4388,7 @@ fn passkey_of(app: &DesktopApp, details: &OwnerDetails) -> Option<PasskeyItem> {
     if details.kind != CredentialKind::Login {
         return None;
     }
-    app.owner_ui.session.passkey_item(details.id).ok().flatten()
+    app.host.session.passkey_item(details.id).ok().flatten()
 }
 
 /// The credential ID for the screen: the first characters of its base64url text.
@@ -4604,7 +4594,7 @@ pub(super) fn declaration_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bo
         app.ui.sheet = None;
         return false;
     };
-    let stats = app.owner_ui.session.suggestion_stats().ok();
+    let stats = app.host.session.suggestion_stats().ok();
     let mut save = false;
     let mut cancel = false;
     let response = kit::sheet(ctx, "declaration", 560.0, |ui| {
@@ -4916,7 +4906,7 @@ pub(super) fn variable_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool 
         app.ui.sheet = None;
         return false;
     };
-    let fields = app.owner_ui.session.secret_fields(id).unwrap_or_default();
+    let fields = app.host.session.secret_fields(id).unwrap_or_default();
     if fields.is_empty() {
         app.ui.sheet = None;
         return false;
@@ -4924,7 +4914,7 @@ pub(super) fn variable_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool 
     if !fields.contains(&app.owner_ui.env_field_input) {
         app.owner_ui.env_field_input = fields[0].clone();
     }
-    let current = app.owner_ui.session.env_binding(id).ok().flatten();
+    let current = app.host.session.env_binding(id).ok().flatten();
     let mut save = false;
     let mut cancel = false;
     let mut remove = false;
@@ -5053,7 +5043,7 @@ pub(super) fn variable_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool 
         }
     }
     if remove {
-        let result = app.owner_ui.session.clear_env_binding(id);
+        let result = app.host.session.clear_env_binding(id);
         if app
             .apply(result, "The variable and its process grants are removed.")
             .is_some()
@@ -5085,7 +5075,7 @@ pub(super) fn connector_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool
         app.ui.sheet = None;
         return false;
     };
-    let current = app.owner_ui.session.connector(id).ok().flatten();
+    let current = app.host.session.connector(id).ok().flatten();
     let mut save = false;
     let mut cancel = false;
     let mut remove = false;
@@ -5150,7 +5140,7 @@ pub(super) fn connector_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool
         }
     }
     if remove {
-        let result = app.owner_ui.session.clear_connector(id);
+        let result = app.host.session.clear_connector(id);
         if app
             .apply(result, "The connector and its grants are removed.")
             .is_some()
@@ -5209,7 +5199,7 @@ mod conflict_tests {
     fn add(app: &mut DesktopApp, name: &str) -> u64 {
         let mut secrets = SecretForm::default();
         secrets.token = CANARY.to_owned();
-        app.owner_ui
+        app.host
             .session
             .add(
                 &ItemDraft {
@@ -5271,13 +5261,10 @@ mod conflict_tests {
         let remote_path = dir.path().join("remote.db");
         let incoming = dir.path().join("incoming.apassy");
         let mut app = DesktopApp::new();
-        app.owner_ui
-            .session
-            .create_file(&path, PASS)
-            .expect("create");
-        app.owner_ui.session.unlock(PASS).expect("unlock");
+        app.host.session.create_file(&path, PASS).expect("create");
+        app.host.session.unlock(PASS).expect("unlock");
         let original = add(&mut app, "Current credential");
-        app.owner_ui
+        app.host
             .session
             .with_vault(|vault| {
                 vault
@@ -5287,10 +5274,10 @@ mod conflict_tests {
             .expect("open vault");
         let (mut remote, _) = Vault::adopt_sync_copy(&baseline, &remote_path, PASS).expect("adopt");
         remote.unlock(PASS).expect("unlock remote");
-        let details = app.owner_ui.session.details(original).expect("details");
+        let details = app.host.session.details(original).expect("details");
         let mut draft = details.to_draft();
         draft.notes = "First Mac edit".to_owned();
-        app.owner_ui
+        app.host
             .session
             .update(original, details.revision, &draft, &SecretForm::default())
             .expect("local edit");
@@ -5315,7 +5302,7 @@ mod conflict_tests {
         remote
             .write_sync_copy(&incoming, "Second Mac")
             .expect("remote copy");
-        app.owner_ui
+        app.host
             .session
             .with_vault(|vault| {
                 let report = vault
@@ -5324,25 +5311,22 @@ mod conflict_tests {
                 assert_eq!(report.conflicts.len(), 1);
             })
             .expect("open vault");
-        let copies = app.owner_ui.session.conflict_copies().expect("metadata");
+        let copies = app.host.session.conflict_copies().expect("metadata");
         assert_eq!(copies.len(), 1);
         let copy = *copies.keys().next().expect("copy ID");
         assert_eq!(copies[&copy], Some(original));
         let ordinary = add(&mut app, "Ordinary archive");
         let title_only = add(&mut app, "User name (conflict copy, Mac)");
-        app.owner_ui.session.archive(ordinary).expect("archive");
-        app.owner_ui
+        app.host.session.archive(ordinary).expect("archive");
+        app.host
             .session
             .archive(title_only)
             .expect("archive user title");
         // No latest sync report is required. The notice uses retained vault metadata.
         drop(app);
         let mut app = DesktopApp::new();
-        app.owner_ui.session.open_file(&path).expect("reopen");
-        app.owner_ui
-            .session
-            .unlock(PASS)
-            .expect("unlock after reopen");
+        app.host.session.open_file(&path).expect("reopen");
+        app.host.session.unlock(PASS).expect("unlock after reopen");
         let list = text(&mut app, false);
         assert!(list.contains("Review conflicting changes (1)"), "{list}");
         assert!(
@@ -5380,12 +5364,7 @@ mod conflict_tests {
             detail.contains("Open current version") && detail.contains("Restore from archive"),
             "{detail}"
         );
-        assert!(
-            app.owner_ui
-                .session
-                .is_archived(copy)
-                .expect("still archived")
-        );
+        assert!(app.host.session.is_archived(copy).expect("still archived"));
         app.select_item(original.to_string());
         let detail = text(&mut app, true);
         assert!(
@@ -5393,7 +5372,7 @@ mod conflict_tests {
                 && detail.contains("Current credential (conflict copy"),
             "{detail}"
         );
-        app.owner_ui
+        app.host
             .session
             .archive(original)
             .expect("archive current version");
@@ -5404,12 +5383,12 @@ mod conflict_tests {
             "{detail}"
         );
         let revision = app
-            .owner_ui
+            .host
             .session
             .details(original)
             .expect("original details")
             .revision;
-        app.owner_ui
+        app.host
             .session
             .delete(original, revision)
             .expect("delete original");
@@ -5419,12 +5398,7 @@ mod conflict_tests {
             "{detail}"
         );
         assert!(!detail.contains("Open current version"), "{detail}");
-        let name = app
-            .owner_ui
-            .session
-            .details(copy)
-            .expect("copy details")
-            .name;
+        let name = app.host.session.details(copy).expect("copy details").name;
         app.ask_owner(
             OwnerRequest::Unarchive {
                 item_id: copy,
@@ -5437,7 +5411,7 @@ mod conflict_tests {
                 .is_err()
         );
         assert!(
-            app.owner_ui
+            app.host
                 .session
                 .is_archived(copy)
                 .expect("wrong passphrase preserves archive")
@@ -5451,9 +5425,9 @@ mod conflict_tests {
         );
         app.confirm_owner_now(OwnerCheck::passphrase(PASS))
             .expect("restore needs the passphrase");
-        assert!(!app.owner_ui.session.is_archived(copy).expect("restored"));
+        assert!(!app.host.session.is_archived(copy).expect("restored"));
         assert!(
-            app.owner_ui
+            app.host
                 .session
                 .declaration(copy)
                 .expect("agent settings")

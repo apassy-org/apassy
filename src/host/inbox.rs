@@ -7,7 +7,7 @@
 //!   result there. A waiting run gets its entry when the wait ends: approved, denied,
 //!   timed out, or invalidated. When the owner locks the vault or quits while runs
 //!   wait, the app stores an entry for each run first
-//!   ([`super::owner_store::OwnerSession::lock_ending_runs`]).
+//!   ([`crate::owner::owner_store::OwnerSession::lock_ending_runs`]).
 //!
 //! So each event stays in the inbox after a restart, when the owner unlocks the vault.
 //! A crash or `kill -9` while a run waits leaves the wait record of the broker in the
@@ -21,8 +21,8 @@
 //! event that a macOS notification can name (ADR 0025 §3e).
 
 use crate::broker::approvals::PendingRun;
-use crate::desktop::model::ModelResult;
-use crate::desktop::owner_store::{
+use crate::owner::model::ModelResult;
+use crate::owner::owner_store::{
     AgentActivityRow, ENDED_BY_LOCK, ENDED_BY_QUIT, ENDED_BY_SWITCH, OwnerSession,
 };
 use crate::vault::{ActivityDecision, ENDED_BY_RESTART};
@@ -58,7 +58,7 @@ pub enum EventKey {
     /// An entry of the activity log.
     Activity(u64),
     /// A question of another computer of the account, by the key of its `qid`
-    /// (`crate::desktop::question_alerts::remote_key`).
+    /// (`crate::host::question_alerts::remote_key`).
     Remote(u64),
 }
 

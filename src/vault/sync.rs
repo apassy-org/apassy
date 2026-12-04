@@ -541,7 +541,7 @@ impl Vault {
                 access_once: Default::default(),
                 request_memory: Default::default(),
                 session_cleanup: Vec::new(),
-                #[cfg(feature = "desktop")]
+                #[cfg(feature = "host")]
                 access_expiry: None,
             },
             AdoptedCopy {

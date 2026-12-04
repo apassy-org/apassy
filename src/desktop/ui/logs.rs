@@ -177,7 +177,7 @@ pub(super) fn reconnects<'a>(event: &LogEvent, expired: &'a Expired) -> Option<&
 
 #[cfg(feature = "vault")]
 fn expired_agents(app: &DesktopApp, now: u64) -> Expired {
-    let agents = app.owner_ui.session.agents().unwrap_or_default();
+    let agents = app.host.session.agents().unwrap_or_default();
     super::shell::expired_agents(&agents, now)
         .map(|agent| (bouncer::clip(&agent.name), agent.name.clone()))
         .collect()

@@ -18,8 +18,11 @@
 #[cfg(any(target_os = "linux", test))]
 use crate::broker::approvals::owner_window::OwnerWindow;
 #[cfg(any(target_os = "linux", test))]
-use crate::desktop::auto_lock::IdleSource;
-use crate::native::session_lock::{Coverage, Observation};
+use crate::host::auto_lock::IdleSource;
+#[cfg(any(feature = "desktop", test))]
+use crate::native::session_lock::Coverage;
+#[cfg(any(feature = "desktop", target_os = "linux", test))]
+use crate::native::session_lock::Observation;
 #[cfg(any(target_os = "linux", test))]
 use crate::native::session_lock::{SessionEvent, SessionIdle};
 #[cfg(any(target_os = "linux", test))]
@@ -121,6 +124,7 @@ pub(crate) struct SessionWatch {
 
 impl SessionWatch {
     /// What is observed now. Without a started observer (tests, macOS): nothing.
+    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn observation(&self) -> Observation {
         #[cfg(test)]
         if let Some(fixed) = self.fixed {
@@ -146,7 +150,7 @@ impl SessionWatch {
     pub(crate) fn start(
         window: OwnerWindow,
         source: IdleSource,
-        ctx: eframe::egui::Context,
+        waker: crate::host::Waker,
     ) -> Self {
         use crate::broker::approvals::owner_window::LifecycleProbe;
         use crate::native::linux::session_bus::SessionObserver;
@@ -155,7 +159,7 @@ impl SessionWatch {
         let applier = Arc::new(Applier::new(window.clone(), source, observer.observation()));
         observer.start(Arc::new(move |event| {
             if applier.apply(event) {
-                ctx.request_repaint();
+                waker(crate::host::Topic::Session);
             }
         }));
         let observer = Arc::new(observer);
@@ -172,6 +176,7 @@ impl SessionWatch {
 }
 
 /// The note under "How often to ask" on Linux.
+#[cfg(any(feature = "desktop", test))]
 pub(crate) fn owner_note(obs: &Observation) -> String {
     match obs.coverage() {
         Coverage::None => format!(
@@ -187,6 +192,7 @@ pub(crate) fn owner_note(obs: &Observation) -> String {
 }
 
 /// The note under "Lock after inactivity" on Linux.
+#[cfg(any(feature = "desktop", test))]
 pub(crate) fn lock_note(obs: &Observation) -> String {
     let agents = "Agents cannot use credentials while the vault is locked.";
     match obs.coverage() {
@@ -211,7 +217,7 @@ pub(crate) fn lock_note(obs: &Observation) -> String {
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod store {
     use crate::broker::approvals::OwnerFrequency;
-    use crate::desktop::auto_lock::LockPolicy;
+    use crate::host::auto_lock::LockPolicy;
     use crate::native::device_policy;
     use std::path::Path;
 
@@ -219,6 +225,8 @@ pub(crate) mod store {
         let p = device_policy::read(path)?;
         OwnerFrequency::parse(&p.owner_frequency).ok_or_else(|| "unknown owner-check policy".into())
     }
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn write_owner_frequency_at(
         path: &Path,
         f: OwnerFrequency,
@@ -231,6 +239,8 @@ pub(crate) mod store {
         let p = device_policy::read(path)?;
         LockPolicy::parse(&p.auto_lock).ok_or_else(|| "unknown auto-lock policy".into())
     }
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn write_auto_lock_at(path: &Path, l: LockPolicy) -> Result<LockPolicy, String> {
         let p = device_policy::update(path, |p| p.auto_lock = l.code().into())?;
         LockPolicy::parse(&p.auto_lock).ok_or_else(|| "auto-lock readback failed".into())
@@ -240,6 +250,8 @@ pub(crate) mod store {
         read_owner_frequency_at(&device_policy::default_path())
     }
     #[cfg(target_os = "linux")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn write_owner_frequency(f: OwnerFrequency) -> Result<OwnerFrequency, String> {
         write_owner_frequency_at(&device_policy::default_path(), f)
     }
@@ -248,6 +260,8 @@ pub(crate) mod store {
         read_auto_lock_at(&device_policy::default_path())
     }
     #[cfg(target_os = "linux")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn write_auto_lock(l: LockPolicy) -> Result<LockPolicy, String> {
         write_auto_lock_at(&device_policy::default_path(), l)
     }
@@ -257,7 +271,7 @@ pub(crate) mod store {
 mod tests {
     use super::*;
     use crate::broker::approvals::{CheckMethod, OwnerFrequency};
-    use crate::desktop::auto_lock::LockPolicy;
+    use crate::host::auto_lock::LockPolicy;
 
     pub(crate) const FULL: Observation = Observation {
         session_bus: true,

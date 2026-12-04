@@ -26,7 +26,7 @@ fn fixture() -> Fixture {
     let dir = TempDir::new().expect("temp dir");
     let (app, item) = unlocked_app_with_item(&dir);
     let agent = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault
@@ -124,7 +124,7 @@ fn record_with_use(
 ) -> u64 {
     let agent = fx.agent;
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             let entry = DecisionEntry {
@@ -294,7 +294,7 @@ fn a_timed_out_question_offers_allow_and_saves_after_the_owner_check() {
     );
     let stored = |fx: &Fixture| {
         fx.app
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| {
                 vault.answer_for(fx.item, KEY, ActionKind::Change, AnswerScope::Project)
@@ -366,7 +366,7 @@ fn always_ask_and_never_act_at_once_and_remove_asks_for_the_check() {
     fx.app.close_owner_check(None);
     let still = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.agent_view(fx.agent))
         .expect("open")
@@ -418,7 +418,7 @@ fn a_refused_or_denied_decision_has_no_button_that_loosens() {
     let mut fx = fixture();
     let (agent, item) = (fx.agent, fx.item);
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.add_agent_exception(agent, item, ExceptionKind::Never))
         .expect("open")
@@ -464,7 +464,7 @@ fn a_remembered_answer_is_removed_from_its_decision() {
     let mut fx = fixture();
     let item = fx.item;
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault.remember_answer(
@@ -507,7 +507,7 @@ fn a_remembered_answer_is_removed_from_its_decision() {
     );
     let answers = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.answers_for_item(item))
         .expect("open")
@@ -521,7 +521,7 @@ fn a_decision_with_two_credentials_has_no_action() {
     let item = fx.item;
     let second = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault
@@ -646,7 +646,7 @@ fn forget_removes_the_pattern_of_this_command_only() {
     let now = crate::broker::learning::now();
     let ids = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             let other_agent = vault.register_agent("Codex").expect("agent").0.id;
@@ -693,7 +693,7 @@ fn forget_removes_the_pattern_of_this_command_only() {
     );
     let left: Vec<u64> = fx
         .app
-        .owner_ui
+        .host
         .session
         .patterns()
         .expect("patterns")
@@ -708,7 +708,7 @@ fn forget_removes_the_pattern_of_this_command_only() {
     let key = pattern_key(agent, KEY, item, "this");
     let again = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             for at in 0..3 {
@@ -722,7 +722,7 @@ fn forget_removes_the_pattern_of_this_command_only() {
     let detail = past(&fx, id);
     let forget = row(&detail, "Remembered command").buttons[0].act.clone();
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.block_pattern(&key, display, now + 20))
         .expect("open")
@@ -730,7 +730,7 @@ fn forget_removes_the_pattern_of_this_command_only() {
     press(&mut fx, &forget);
     let blocked = fx
         .app
-        .owner_ui
+        .host
         .session
         .patterns()
         .expect("patterns")
@@ -766,7 +766,7 @@ fn a_flagged_or_refused_decision_shows_no_button_that_loosens_but_an_unanswered_
         detail.next
     );
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.add_agent_exception(agent, item, ExceptionKind::AlwaysAsk))
         .expect("open")
@@ -814,7 +814,7 @@ fn always_ask_me_turns_off_only_from_a_decision_that_was_not_denied() {
     let mut fx = fixture();
     let item = fx.item;
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.set_always_ask(item, true))
         .expect("open")
@@ -930,7 +930,7 @@ fn codes_old_rows_and_why_nothing_is_remembered_read_in_plain_words() {
     // production credential says that it asks every time.
     let unset = record(&mut fx, nothing("production"));
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault.save_declaration(
@@ -962,7 +962,7 @@ fn codes_old_rows_and_why_nothing_is_remembered_read_in_plain_words() {
         Act::OpenCredential(item)
     );
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault.set_declaration_sources(
@@ -997,7 +997,7 @@ fn a_change_between_the_row_and_the_check_saves_nothing() {
     );
     assert!(fx.app.owner.check.is_some());
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.set_always_ask(item, true))
         .expect("open")
@@ -1011,7 +1011,7 @@ fn a_change_between_the_row_and_the_check_saves_nothing() {
     );
     let answers = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.answers_for_item(item))
         .expect("open")
@@ -1026,16 +1026,16 @@ fn allow_opens_the_owner_check_while_the_owner_window_is_open() {
     use crate::broker::approvals::OwnerFrequency;
     let mut fx = fixture();
     let item = fx.item;
-    let window = fx.app.owner_ui.session.owner_window.clone();
+    let window = fx.app.host.session.owner_window.clone();
     window.configure(OwnerFrequency::OneMinute);
     window.observe(true);
-    fx.app.owner_ui.session.lock().expect("lock");
-    fx.app.owner_ui.session.unlock(PASS).expect("unlock");
+    fx.app.host.session.lock().expect("lock");
+    fx.app.host.session.unlock(PASS).expect("unlock");
     window.observe(true);
     let ctx = egui::Context::default();
     // The window covers an ordinary rule change of the credential: no dialog.
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.set_always_ask(item, true))
         .expect("open")
@@ -1050,7 +1050,7 @@ fn allow_opens_the_owner_check_while_the_owner_window_is_open() {
     assert!(fx.app.owner.check.is_none(), "the window covers it");
     let always_ask = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.always_ask(item))
         .expect("open")
@@ -1117,7 +1117,7 @@ fn logs_and_history_keep_rejections_distinct_from_unanswered_questions() {
     );
     ids.push((final_refusal, "Refused by policy"));
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             use crate::decision_log::DecisionOutcome;
@@ -1220,7 +1220,7 @@ fn logs_and_history_show_activity_only_refusals_without_duplicate_run_rows() {
     decision.decided_by = DecidedBy::Owner;
     decision.why.code = "approval_denied".to_owned();
     record(&mut fx, decision);
-    fx.app.owner_ui.session.with_vault(|vault| {
+    fx.app.host.session.with_vault(|vault| {
         for (operation, reason) in [
             ("run sentry-cli releases", "The owner denied this run."),
             ("run sentry-cli releases", "The token is not valid or the agent is revoked."),
@@ -1289,7 +1289,7 @@ fn logs_and_history_show_activity_only_refusals_without_duplicate_run_rows() {
     // turn that row into a policy decision or a second entry in History.
     let activity = fx
         .app
-        .owner_ui
+        .host
         .session
         .activity(10)
         .expect("activity")
@@ -1319,7 +1319,7 @@ fn an_expired_agent_token_reads_token_expired_not_refused_by_policy() {
     use crate::vault::{ActivityDecision, NewActivity};
 
     let fx = fixture();
-    fx.app.owner_ui.session.with_vault(|vault| {
+    fx.app.host.session.with_vault(|vault| {
         for (operation, reason) in [
             ("user request from a host hook", "The agent token expired on 2026-11-12 08:00:00 UTC. Rotate the token in Agents."),
             ("run deploy", "The token of the remote agent expired. Connect the agent again: give it the MCP address of Bouncer > Agents."),
@@ -1381,7 +1381,7 @@ fn stored_legacy_access_denial_appears_once_without_activity_or_decision_rows() 
     let mut fx = fixture();
     let id = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault
@@ -1399,13 +1399,13 @@ fn stored_legacy_access_denial_appears_once_without_activity_or_decision_rows() 
         })
         .unwrap();
     fx.app
-        .owner_ui
+        .host
         .session
         .deny_access_request(id)
         .expect("real legacy Deny entry point");
     let at = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             assert!(vault.bouncer_log(None, 200, None).unwrap().is_empty());
@@ -1413,8 +1413,8 @@ fn stored_legacy_access_denial_appears_once_without_activity_or_decision_rows() 
             vault.denied_access_requests(None, 200).unwrap()[0].at
         })
         .unwrap();
-    fx.app.owner_ui.session.lock().unwrap();
-    fx.app.owner_ui.session.unlock(PASS).unwrap();
+    fx.app.host.session.lock().unwrap();
+    fx.app.host.session.unlock(PASS).unwrap();
     let data = bouncer_load::load(&fx.app, &[], None, 1);
     let scope = ActivityScope::default();
     let events = history_events(
@@ -1480,7 +1480,7 @@ fn scoped_local_and_signed_iphone_access_denials_load_once_with_their_receipt_ac
         let iphone = crate::relay::membership::new_device_uuid().unwrap();
         let id = fx
             .app
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| {
                 vault
@@ -1534,7 +1534,7 @@ fn scoped_local_and_signed_iphone_access_denials_load_once_with_their_receipt_ac
             .unwrap();
         let project = fx
             .app
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| {
                 vault
@@ -1549,7 +1549,7 @@ fn scoped_local_and_signed_iphone_access_denials_load_once_with_their_receipt_ac
             .unwrap();
         if remote {
             fx.app
-                .owner_ui
+                .host
                 .session
                 .with_vault(|vault| {
                     let card = vault.scoped_access_request(id).unwrap().card;
@@ -1570,13 +1570,13 @@ fn scoped_local_and_signed_iphone_access_denials_load_once_with_their_receipt_ac
                 .unwrap();
         } else {
             fx.app
-                .owner_ui
+                .host
                 .session
                 .deny_access_request(id)
                 .expect("real local scoped Deny entry point");
         }
-        fx.app.owner_ui.session.lock().unwrap();
-        fx.app.owner_ui.session.unlock(PASS).unwrap();
+        fx.app.host.session.lock().unwrap();
+        fx.app.host.session.unlock(PASS).unwrap();
         let data = bouncer_load::load(&fx.app, &[], None, 1);
         let scope = ActivityScope::default();
         let denied = history_events(

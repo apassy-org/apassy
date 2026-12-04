@@ -290,7 +290,7 @@ pub(super) fn gather(
 
 /// The activity of the vault as this Mac sees it now.
 pub(super) fn load(app: &DesktopApp) -> VaultActivity {
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     let week = session.week_counts().ok();
     let agents = session.agents_activity(RECENT).unwrap_or_default();
     gather(week, &agents, &app.remote_macs)

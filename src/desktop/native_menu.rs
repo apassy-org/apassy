@@ -298,18 +298,15 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, DesktopApp, u64, String) {
         let dir = tempfile::tempdir().unwrap();
         let mut app = DesktopApp::new();
-        app.owner_ui
+        app.host
             .session
             .create_file(&dir.path().join("menu.db"), "native-menu-test-pass")
             .unwrap();
-        app.owner_ui
-            .session
-            .unlock("native-menu-test-pass")
-            .unwrap();
+        app.host.session.unlock("native-menu-test-pass").unwrap();
         let mut secrets = SecretForm::default();
         secrets.token = "synthetic-menu-token".into();
         let item = app
-            .owner_ui
+            .host
             .session
             .add(
                 &ItemDraft {
@@ -320,7 +317,7 @@ mod tests {
             )
             .unwrap();
         let folder = app
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| vault.create_folder(None, "Destination"))
             .unwrap()
@@ -387,7 +384,7 @@ mod tests {
             app.ui.sheet = None;
         }
         assert!(
-            app.owner_ui
+            app.host
                 .session
                 .with_vault(|v| v.folders())
                 .unwrap()
@@ -395,7 +392,7 @@ mod tests {
                 .iter()
                 .any(|f| f.uuid == folder)
         );
-        assert!(app.owner_ui.session.details(id).is_ok());
+        assert!(app.host.session.details(id).is_ok());
 
         // Copy without text focus never requests a secret reveal.
         reset(&mut app, id);
@@ -433,11 +430,8 @@ mod tests {
         reset(&mut app, id);
         let ctx = egui::Context::default();
         let queued = request(&app, &ctx, Command::NewCredential);
-        app.owner_ui.session.lock().unwrap();
-        app.owner_ui
-            .session
-            .unlock("native-menu-test-pass")
-            .unwrap();
+        app.host.session.lock().unwrap();
+        app.host.session.unlock("native-menu-test-pass").unwrap();
         dispatch(&mut app, &ctx, queued);
         assert!(
             app.ui.sheet.is_none(),
@@ -463,7 +457,7 @@ mod tests {
         app.ui.sheet = None;
         app.place = Place::Folder(Some(folder.clone()));
         let queued = request(&app, &ctx, Command::RenameFolder);
-        app.owner_ui
+        app.host
             .session
             .with_vault(|v| v.delete_folder(&folder))
             .unwrap()
@@ -614,7 +608,7 @@ mod tests {
 
         // An ordinary text field gets every edit command and keeps its undo and redo.
         app.ui.move_undo = app
-            .owner_ui
+            .host
             .session
             .move_items_to_folder(&[id], Some(&folder))
             .unwrap();
@@ -680,7 +674,7 @@ mod tests {
             "unfocused undo undoes the move"
         );
         assert!(
-            !app.owner_ui
+            !app.host
                 .session
                 .with_vault(|v| v.items_in_folder(Some(&folder), false))
                 .unwrap()

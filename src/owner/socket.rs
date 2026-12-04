@@ -28,7 +28,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::broker::server::{prepare_directory, remove_stale_socket};
 pub(crate) use crate::browser::caller::PeerSeen;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
 use crate::owner::wire::MAX_REQUEST_BYTES;
 use crate::owner::wire::{Request, Response};
 
@@ -95,10 +95,10 @@ impl PeerGone {
 const WATCH_POLL: Duration = Duration::from_millis(100);
 
 /// The owner wire (ADR 0017): `owner.sock`, hosted by the window only.
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
 pub(crate) struct OwnerWire;
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
 impl LineWire for OwnerWire {
     type Request = Request;
     type Response = Response;
@@ -130,7 +130,9 @@ pub(crate) type WireEnvelope<W> = Envelope<<W as LineWire>::Request, <W as LineW
 /// The running owner socket. Drop stops the accept loop and removes the socket file.
 pub(crate) struct OwnerSocket {
     /// Open connections, for the window's busy state.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     active: Arc<AtomicUsize>,
     socket: PathBuf,
     stop: Arc<AtomicBool>,
@@ -146,7 +148,9 @@ impl std::fmt::Debug for OwnerSocket {
 }
 
 impl OwnerSocket {
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn update_busy(&self) -> bool {
         self.active.load(Ordering::SeqCst) != 0
     }
@@ -174,7 +178,7 @@ impl Drop for OwnerSocket {
 
 /// Start the owner socket. Requests go to the returned receiver. `wake` tells the UI
 /// thread that a request waits, also when the window is hidden.
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
 pub(crate) fn start(
     socket: &Path,
     wake: impl Fn() + Send + Sync + 'static,
@@ -203,7 +207,7 @@ pub(crate) fn start_line<W: LineWire>(
         .spawn(move || accept_loop::<W>(&listener, &sender, &wake, &thread_stop, &thread_active))?;
     Ok((
         OwnerSocket {
-            #[cfg(feature = "desktop")]
+            #[cfg(feature = "host")]
             active,
             socket: socket.to_path_buf(),
             stop,

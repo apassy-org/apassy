@@ -22,11 +22,8 @@ fn fake(prefix: &str, len: usize) -> String {
 fn unlocked(dir: &TempDir) -> DesktopApp {
     let mut app = DesktopApp::new();
     let path = dir.path().join("paste.db");
-    app.owner_ui
-        .session
-        .create_file(&path, PASS)
-        .expect("create");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.create_file(&path, PASS).expect("create");
+    app.host.session.unlock(PASS).expect("unlock");
     app
 }
 
@@ -180,7 +177,7 @@ fn a_pasted_key_goes_to_the_selected_folder_with_its_variable_and_declaration() 
         .and_then(|id| id.parse().ok())
         .expect("the new credential is selected");
     assert_eq!(app.place, Place::Folder(Some(work.uuid.clone())));
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     let folder = session
         .with_vault(|vault| vault.item_folder(id))
         .expect("open")
@@ -240,7 +237,7 @@ fn a_dotenv_paste_adds_only_the_checked_lines() {
     assert_eq!(app.ui.sheet, None, "{}", app.status_text);
     // The top level is the default place: the status names no folder.
     assert_eq!(app.status_text, "Added 2 credentials.");
-    let items = app.owner_ui.session.search("").expect("list");
+    let items = app.host.session.search("").expect("list");
     let mut names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
     names.sort_unstable();
     assert_eq!(names, ["GitHub token", "Mail key"], "{names:?}");
@@ -252,7 +249,7 @@ fn a_dotenv_paste_adds_only_the_checked_lines() {
     assert_eq!(selected, mail.id.to_string(), "the first added is selected");
     for item in &items {
         let folder = app
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| vault.item_folder(item.id))
             .expect("open")
@@ -279,7 +276,7 @@ fn the_folder_menu_cancel_and_fill_in_by_hand() {
     open_with(&mut app, &mut window, "   ");
     window.command_s(&mut app);
     assert_eq!(app.ui.sheet, Some(Sheet::NewCredential), "nothing to add");
-    assert!(app.owner_ui.session.search("").expect("list").is_empty());
+    assert!(app.host.session.search("").expect("list").is_empty());
 
     open_with(&mut app, &mut window, &fake("ghp_", 36));
     Choices::set_folder(&window.ctx, Some(home.uuid.clone()));
@@ -294,7 +291,7 @@ fn the_folder_menu_cancel_and_fill_in_by_hand() {
         .and_then(|id| id.parse().ok())
         .expect("selected");
     let folder_of = |app: &DesktopApp, id: u64| {
-        app.owner_ui
+        app.host
             .session
             .with_vault(|vault| vault.item_folder(id))
             .expect("open")
@@ -323,7 +320,7 @@ fn the_folder_menu_cancel_and_fill_in_by_hand() {
     window.command_s(&mut app);
     assert_eq!(app.ui.sheet, None, "{}", app.status_text);
     let router = app
-        .owner_ui
+        .host
         .session
         .search("Router")
         .expect("search")
@@ -394,11 +391,11 @@ fn paste_destination_survives_manual_login_and_reveals_the_actual_result() {
     app.ui.credential_filter = crate::desktop::ui::items::Filter::Archived;
     window.command_s(&mut app);
     assert_eq!(app.ui.sheet, None, "{}", app.status_text);
-    let items = app.owner_ui.session.search("").expect("items");
+    let items = app.host.session.search("").expect("items");
     assert_eq!(items.len(), 1);
     let id = items[0].id;
     assert_eq!(
-        app.owner_ui
+        app.host
             .session
             .with_vault(|v| v.item_folder(id))
             .unwrap()
@@ -427,7 +424,7 @@ fn deleted_create_destination_retains_manual_draft_and_does_not_redirect() {
     Choices::set_folder(&window.ctx, Some(b.uuid.clone()));
     window.click(&mut app, "Add Login…");
     assert_eq!(app.ui.create_folder.as_deref(), Some(b.uuid.as_str()));
-    app.owner_ui
+    app.host
         .session
         .with_vault(|v| v.delete_folder(&b.uuid))
         .unwrap()
@@ -439,7 +436,7 @@ fn deleted_create_destination_retains_manual_draft_and_does_not_redirect() {
     assert!(app.ui.sheet.is_some());
     assert_eq!(app.add_form.name, "Retained draft");
     assert_eq!(app.owner_ui.add_secrets.password, "EXAMPLE-password");
-    assert!(app.owner_ui.session.search("").unwrap().is_empty());
+    assert!(app.host.session.search("").unwrap().is_empty());
     assert_eq!(app.ui.create_folder, Some(b.uuid));
 }
 
@@ -464,7 +461,7 @@ fn twenty_known_ids_move_once_and_undo_without_leaving_source() {
             other.uuid.clone()
         };
         let item = app
-            .owner_ui
+            .host
             .session
             .add_in_folder(
                 &ItemDraft {
@@ -517,7 +514,7 @@ fn twenty_known_ids_move_once_and_undo_without_leaving_source() {
     assert_eq!(app.ui.move_undo.len(), 20);
     for id in &ids {
         assert_eq!(
-            app.owner_ui
+            app.host
                 .session
                 .with_vault(|v| v.item_folder(*id))
                 .unwrap()
@@ -529,7 +526,7 @@ fn twenty_known_ids_move_once_and_undo_without_leaving_source() {
     assert!(app.ui.move_undo.is_empty());
     for (id, original) in originals {
         assert_eq!(
-            app.owner_ui
+            app.host
                 .session
                 .with_vault(|v| v.item_folder(id))
                 .unwrap()
@@ -551,7 +548,7 @@ fn field_copy_starts_a_fresh_owner_check_without_revealing_or_using_clipboard() 
     let mut secrets = SecretForm::default();
     secrets.password = "EXAMPLE-password".to_owned();
     let item = app
-        .owner_ui
+        .host
         .session
         .add(
             &ItemDraft {
@@ -563,14 +560,14 @@ fn field_copy_starts_a_fresh_owner_check_without_revealing_or_using_clipboard() 
             &secrets,
         )
         .expect("login");
-    let revision = app.owner_ui.session.details(item.id).unwrap().revision;
+    let revision = app.host.session.details(item.id).unwrap().revision;
     app.select_item(item.id.to_string());
     let mut window = Window::new();
     window.idle(&mut app);
     assert!(window.text.contains("Show"));
     assert!(window.text.contains("Copy"));
     assert!(
-        app.owner_ui
+        app.host
             .session
             .revealed_value(item.id, "password")
             .is_none()
@@ -582,7 +579,7 @@ fn field_copy_starts_a_fresh_owner_check_without_revealing_or_using_clipboard() 
         if *item_id == item.id && field == "password" && *submitted == revision)
     );
     assert!(
-        app.owner_ui
+        app.host
             .session
             .revealed_value(item.id, "password")
             .is_none()
