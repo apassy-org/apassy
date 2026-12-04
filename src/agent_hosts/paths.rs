@@ -17,7 +17,8 @@ impl SetupPaths {
         let home = home()?;
         let mut paths = Self::in_home(home, program_dir().unwrap_or_default());
         paths.claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|dir| !dir.is_empty()).map(PathBuf::from);
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
         if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|dir| !dir.is_empty()) {
             paths.codex_home = dir.into();
         }
@@ -39,18 +40,26 @@ impl SetupPaths {
         match host {
             SetupHost::Claude => match &self.claude_dir {
                 Some(dir) => (dir.join(".claude.json"), dir.join("settings.json")),
-                None => (self.home.join(".claude.json"), self.home.join(".claude/settings.json")),
+                None => (
+                    self.home.join(".claude.json"),
+                    self.home.join(".claude/settings.json"),
+                ),
             },
-            SetupHost::Codex => (self.codex_home.join("config.toml"), self.codex_home.join("hooks.json")),
+            SetupHost::Codex => (
+                self.codex_home.join("config.toml"),
+                self.codex_home.join("hooks.json"),
+            ),
         }
     }
 
     pub fn wrapper(&self, host: SetupHost, tool: &str) -> PathBuf {
-        self.wrapper_dir.join(format!("apassy-{tool}-{}.sh", host.id()))
+        self.wrapper_dir
+            .join(format!("apassy-{tool}-{}.sh", host.id()))
     }
 
     pub fn connection(&self, host: SetupHost) -> PathBuf {
-        self.wrapper_dir.join(format!("connection-{}.json", host.id()))
+        self.wrapper_dir
+            .join(format!("connection-{}.json", host.id()))
     }
 
     pub fn hook_receipt(&self, host: SetupHost) -> PathBuf {
@@ -84,4 +93,3 @@ pub fn sibling(name: &str) -> Option<PathBuf> {
         .map(|dir| dir.join(name))
         .filter(|path| path.is_file())
 }
-

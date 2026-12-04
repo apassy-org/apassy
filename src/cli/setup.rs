@@ -17,7 +17,7 @@ use super::args::{Args, usage};
 use super::terminal;
 use super::{Cli, Failure, Outcome};
 use crate::agent_hosts::{SetupError, SetupHost as Host, SetupPaths};
-pub use crate::agent_hosts::{program_dir, sibling};
+pub use crate::agent_hosts::sibling;
 use crate::agent_hosts::write::{
     claude_server_present, claude_timeout, codex_section, codex_section_present, hook_entry,
     managed_token, merge_hook, merge_hook_checked, migrate_codex_timeout, quote, read_optional_config,

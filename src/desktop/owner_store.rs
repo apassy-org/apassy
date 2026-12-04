@@ -1331,7 +1331,11 @@ impl OwnerSession {
         show_all: bool,
         proof: OwnerProof,
     ) -> ModelResult<(AgentSummary, AgentToken)> {
-        Self::register_setup_agent_in(&mut self.unlocked()?, name, show_all, proof)
+        if !show_all {
+            return self.register_agent_checked(name, proof);
+        }
+        let mut vault = self.unlocked()?;
+        Self::register_setup_agent_in(&mut vault, name, true, proof)
     }
 
     /// The native setup worker holds the same vault slot without the host mutex.

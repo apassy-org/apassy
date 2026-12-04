@@ -20,8 +20,7 @@ impl SetupHost {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentHost {
     #[default]
@@ -81,4 +80,3 @@ impl AgentHost {
         }
     }
 }
-

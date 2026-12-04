@@ -26,14 +26,30 @@ pub fn quote(text: &str) -> String {
 
 /// Write a wrapper with mode 0700. The directory gets mode 0700 too.
 #[cfg(feature = "vault")]
-fn write_wrapper(path: &Path, program: &Path, token: &SecretText) -> Result<(), SetupError> {
+fn write_wrapper(
+    path: &Path,
+    program: &Path,
+    token: &SecretText,
+    socket: Option<&Path>,
+    hook_home: Option<&Path>,
+) -> Result<(), SetupError> {
     let dir = path
         .parent()
         .ok_or_else(|| SetupError::new("The wrapper has no directory.".to_owned()))?;
     fs::create_dir_all(dir)?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    let mut environment = String::new();
+    if let Some(socket) = socket {
+        environment.push_str(&format!(
+            "APASSY_BROKER_SOCKET={} ",
+            quote(&socket.display().to_string())
+        ));
+    }
+    if let Some(home) = hook_home {
+        environment.push_str(&format!("HOME={} ", quote(&home.display().to_string())));
+    }
     let body = zeroize::Zeroizing::new(format!(
-        "#!/bin/sh\n# Written by apassy setup. It holds an agent token: keep mode 0700, never commit it.\nAPASSY_AGENT_TOKEN={} exec {} \"$@\"\n",
+        "#!/bin/sh\n# Written by apassy setup. It holds an agent token: keep mode 0700, never commit it.\n{environment}APASSY_AGENT_TOKEN={} exec {} \"$@\"\n",
         quote(token.expose()),
         quote(&program.display().to_string())
     ));
@@ -48,7 +64,6 @@ fn write_wrapper(path: &Path, program: &Path, token: &SecretText) -> Result<(), 
     fs::rename(&temp, path)?;
     Ok(())
 }
-
 
 pub fn writable_destination(path: &Path) -> Outcome {
     let mut current = path;
@@ -79,11 +94,8 @@ pub fn managed_token(path: &Path, program: &Path) -> Result<Option<SecretText>, 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let conflict = || {
-        SetupError::new(
-            "An existing wrapper is not managed by setup. No command was replaced.",
-        )
-    };
+    let conflict =
+        || SetupError::new("An existing wrapper is not managed by setup. No command was replaced.");
     if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o700 {
         return Err(conflict());
     }
@@ -150,7 +162,11 @@ pub fn merge_hook(file: &Path, hook_wrapper: &Path) -> Result<bool, SetupError> 
     merge_hook_checked(file, hook_wrapper, true)
 }
 
-pub fn merge_hook_checked(file: &Path, hook_wrapper: &Path, write: bool) -> Result<bool, SetupError> {
+pub fn merge_hook_checked(
+    file: &Path,
+    hook_wrapper: &Path,
+    write: bool,
+) -> Result<bool, SetupError> {
     let mut root: serde_json::Value = match fs::read_to_string(file) {
         Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text).map_err(|err| {
             at_stage(
@@ -263,7 +279,6 @@ pub fn merge_hook_checked(file: &Path, hook_wrapper: &Path, write: bool) -> Resu
     Ok(true)
 }
 
-
 /// Only reuse the user-scoped server created by `claude mcp add`. A custom
 /// command, argument, or environment needs manual setup before token replacement.
 pub fn claude_server_present(config: &Path, mcp_wrapper: &Path) -> Result<bool, SetupError> {
@@ -314,7 +329,6 @@ pub fn claude_server_present(config: &Path, mcp_wrapper: &Path) -> Result<bool, 
     Ok(true)
 }
 
-
 pub fn codex_section(mcp_wrapper: &Path) -> String {
     format!(
         "[mcp_servers.apassy]\ncommand = \"{}\"\ntool_timeout_sec = 660\n",
@@ -333,7 +347,6 @@ pub fn read_optional_config(config: &Path) -> Result<String, SetupError> {
         Err(error) => Err(at_stage(error.into(), "config_read")),
     }
 }
-
 
 /// Called only after the exact managed block has passed validation.
 pub fn migrate_codex_timeout(current: &str) -> String {
@@ -457,17 +470,20 @@ pub fn codex_append_is_valid(current: &str, expected: &str) -> Result<bool, Setu
     Ok(false)
 }
 
-
 /// Every replacement is prepared on the destination filesystem before commit.
 /// On an apply error, restore original bytes and modes in reverse order.
 #[cfg(feature = "vault")]
-fn apply_files(files: &[(PathBuf, Vec<u8>, u32)]) -> Outcome {
-    apply_files_checked(files, |_| Ok(()))
+fn apply_files(files: &[(PathBuf, zeroize::Zeroizing<Vec<u8>>, u32)]) -> Outcome {
+    let borrowed: Vec<_> = files
+        .iter()
+        .map(|(path, bytes, mode)| (path.clone(), bytes.as_slice(), *mode))
+        .collect();
+    apply_files_checked(&borrowed, |_| Ok(()))
 }
 
 #[cfg(feature = "vault")]
 pub(crate) fn apply_files_checked(
-    files: &[(PathBuf, Vec<u8>, u32)],
+    files: &[(PathBuf, impl AsRef<[u8]>, u32)],
     before_apply: impl Fn(usize) -> std::io::Result<()>,
 ) -> Outcome {
     let mut prepared = Vec::new();
@@ -489,7 +505,7 @@ pub(crate) fn apply_files_checked(
         let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
         temp.as_file()
             .set_permissions(fs::Permissions::from_mode(*mode))?;
-        temp.write_all(bytes)?;
+        temp.write_all(bytes.as_ref())?;
         temp.as_file().sync_all()?;
         prepared.push(temp);
         originals.push(old);
@@ -533,6 +549,68 @@ pub fn stage_connection(
     token: &SecretText,
     identity: Option<&str>,
 ) -> Outcome {
+    stage(paths, host, mcp, hook, token, identity, None, None)
+}
+
+/// Use the native broker and keep the prompt hook receipt inside the selected home.
+#[cfg(feature = "vault")]
+pub(crate) fn stage_native(
+    paths: &SetupPaths,
+    host: Host,
+    socket: Option<&Path>,
+    token: &SecretText,
+    identity: &str,
+) -> Outcome {
+    let (config, hooks) = paths.config_files(host);
+    for file in [
+        config,
+        hooks,
+        paths.wrapper(host, "mcp"),
+        paths.wrapper(host, "hook"),
+        paths.connection(host),
+        paths.hook_receipt(host),
+    ] {
+        let relative = file
+            .strip_prefix(&paths.home)
+            .map_err(|_| SetupError::new("The host folder changed.").at_stage("config_write"))?;
+        let mut current = paths.home.clone();
+        for part in relative.components() {
+            current.push(part);
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(SetupError::new("A host setup path is a symbolic link.")
+                        .at_stage("config_write"));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(SetupError::from(error).at_stage("config_read")),
+            }
+        }
+    }
+    stage(
+        paths,
+        host,
+        &paths.program_dir.join("apassy-mcp"),
+        &paths.program_dir.join("apassy-hook"),
+        token,
+        Some(identity),
+        socket,
+        Some(&paths.home),
+    )
+}
+
+#[cfg(feature = "vault")]
+#[allow(clippy::too_many_arguments)]
+fn stage(
+    paths: &SetupPaths,
+    host: Host,
+    mcp: &Path,
+    hook: &Path,
+    token: &SecretText,
+    identity: Option<&str>,
+    socket: Option<&Path>,
+    hook_home: Option<&Path>,
+) -> Outcome {
     let mcp_wrapper = paths.wrapper(host, "mcp");
     let hook_wrapper = paths.wrapper(host, "hook");
     let (config, hooks) = paths.config_files(host);
@@ -541,13 +619,14 @@ pub fn stage_connection(
     if host == Host::Claude {
         claude_server_present(&config, &mcp_wrapper)?;
     }
+    writable_destination(wrapper_dir)?;
     fs::create_dir_all(wrapper_dir)?;
     fs::set_permissions(wrapper_dir, fs::Permissions::from_mode(0o700))?;
     let scratch = tempfile::tempdir()?;
     let staged_mcp = scratch.path().join("mcp.sh");
     let staged_hook = scratch.path().join("hook.sh");
-    write_wrapper(&staged_mcp, mcp, token)?;
-    write_wrapper(&staged_hook, hook, token)?;
+    write_wrapper(&staged_mcp, mcp, token, socket, None)?;
+    write_wrapper(&staged_hook, hook, token, socket, hook_home)?;
     let staged_hooks = scratch.path().join("hooks.json");
     fs::write(&staged_hooks, read_optional_config(&hooks)?)?;
     merge_hook(&staged_hooks, &hook_wrapper)?;
@@ -559,8 +638,7 @@ pub fn stage_connection(
         let mut root: serde_json::Value = if current.trim().is_empty() {
             serde_json::json!({})
         } else {
-            serde_json::from_str(&current)
-                .map_err(|_| SetupError::new("Invalid Claude config."))?
+            serde_json::from_str(&current).map_err(|_| SetupError::new("Invalid Claude config."))?
         };
         if root.get("mcpServers").is_none() {
             root["mcpServers"] = serde_json::json!({});
@@ -576,23 +654,23 @@ pub fn stage_connection(
             format!("{current}\n{section}").into_bytes()
         }
     };
-    let mut files = vec![
-        (mcp_wrapper.to_owned(), fs::read(staged_mcp)?, 0o700),
-        (hook_wrapper.to_owned(), fs::read(staged_hook)?, 0o700),
-        (config.to_owned(), config_bytes, 0o600),
-        (hooks.to_owned(), fs::read(staged_hooks)?, 0o600),
+    use zeroize::Zeroizing;
+    let identity = serde_json::json!({"agent_id": identity, "host": host.id(), "version": env!("CARGO_PKG_VERSION")});
+    let files = [
+        (mcp_wrapper, Zeroizing::new(fs::read(staged_mcp)?), 0o700),
+        (hook_wrapper, Zeroizing::new(fs::read(staged_hook)?), 0o700),
+        (config, Zeroizing::new(config_bytes), 0o600),
+        (hooks, Zeroizing::new(fs::read(staged_hooks)?), 0o600),
+        (
+            identity_path,
+            Zeroizing::new(identity.to_string().into_bytes()),
+            0o600,
+        ),
+        (
+            paths.hook_receipt(host),
+            Zeroizing::new(b"{}".to_vec()),
+            0o600,
+        ),
     ];
-    files.push((identity_path.to_owned(), serde_json::to_vec(&serde_json::json!({"agent_id":identity, "host":host.id(), "version":env!("CARGO_PKG_VERSION")})).unwrap(), 0o600));
-    files.push((
-        paths.hook_receipt(host),
-        b"{}".to_vec(),
-        0o600,
-    ));
-    let result = apply_files(&files);
-    use zeroize::Zeroize;
-    for (_, bytes, _) in &mut files {
-        bytes.zeroize();
-    }
-    result
+    apply_files(&files)
 }
-

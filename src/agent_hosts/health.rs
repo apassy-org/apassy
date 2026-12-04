@@ -100,27 +100,28 @@ pub fn host_health(dirs: &HostDirs, host: Host) -> HostHealth {
     let hook_config = std::fs::read(&hooks)
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
-    let hooks_disabled = hook_config.as_ref().is_some_and(|v| v["disableAllHooks"] == true);
+    let hooks_disabled = hook_config
+        .as_ref()
+        .is_some_and(|v| v["disableAllHooks"] == true);
     let hook = hook_config.is_some_and(|v| {
-            !hooks_disabled
-                && v.pointer("/hooks/UserPromptSubmit")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|a| {
-                        a.iter().any(|entry| {
-                            entry["hooks"].as_array().is_some_and(|hooks| {
-                                hooks.iter().any(|h| {
-                                    h["command"].as_str().is_some_and(|s| {
-                                        s == format!(
-                                            "'{}'",
-                                            dir.join(format!("apassy-hook-{}.sh", host.id()))
-                                                .display()
-                                        )
-                                    })
+        !hooks_disabled
+            && v.pointer("/hooks/UserPromptSubmit")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| {
+                    a.iter().any(|entry| {
+                        entry["hooks"].as_array().is_some_and(|hooks| {
+                            hooks.iter().any(|h| {
+                                h["command"].as_str().is_some_and(|s| {
+                                    s == format!(
+                                        "'{}'",
+                                        dir.join(format!("apassy-hook-{}.sh", host.id())).display()
+                                    )
                                 })
                             })
                         })
                     })
-        });
+                })
+    });
     let version = std::fs::read(dir.join(format!("connection-{}.json", host.id())))
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())

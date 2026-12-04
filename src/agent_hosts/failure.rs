@@ -6,7 +6,10 @@ pub struct SetupError {
 
 impl SetupError {
     pub(crate) fn new(message: impl Into<String>) -> Self {
-        Self { code: None, message: message.into() }
+        Self {
+            code: None,
+            message: message.into(),
+        }
     }
 
     pub(crate) fn at_stage(mut self, code: &'static str) -> Self {
@@ -83,4 +86,3 @@ pub fn failure_message(code: &[u8]) -> &'static str {
         }
     }
 }
-
