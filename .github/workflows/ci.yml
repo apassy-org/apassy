@@ -154,6 +154,59 @@ jobs:
           cargo +1.97.0 clippy --offline --locked -p apassy-spawn --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
           cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-spawn --test-threads 1
 
+  # The native Mac window (ADR 0050): the Rust desktop backend as a static library, linked
+  # into the SwiftUI app. It also runs for a draft: no other job builds this app. The app
+  # is signed ad hoc and uploaded for a local look; it is not a release artifact.
+  mac-native:
+    needs: reuse-pr
+    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
+    runs-on: macos-15
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.97.0
+        run: rustup toolchain install 1.97.0 --profile minimal --component clippy --target aarch64-apple-darwin
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: mac-native
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: Lint the C interface of the desktop backend
+        run: cargo +1.97.0 clippy --locked -p apassy-desktop-core --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
+
+      - name: Build the backend and the app
+        env:
+          APASSY_CORE_PROFILE: dev
+        run: |
+          xcodebuild -version
+          bash scripts/build-mac-native.sh
+
+      - name: Start the backend once without a window
+        run: |
+          data=$(mktemp -d)
+          chmod 700 "$data"
+          APASSY_DEBUG_DATA_DIR="$data" HOME="$data" "macos/ApassyMac/build/Apassy Preview.app/Contents/MacOS/Apassy Preview" &
+          pid=$!
+          sleep 10
+          kill -0 "$pid"
+          kill "$pid"
+
+      - name: Package the app
+        run: ditto -c -k --keepParent "macos/ApassyMac/build/Apassy Preview.app" "$RUNNER_TEMP/apassy-preview.zip"
+
+      - name: Upload the app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apassy-native-preview
+          path: ${{ runner.temp }}/apassy-preview.zip
+          retention-days: 14
+
   portable:
     needs: reuse-pr
     if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'

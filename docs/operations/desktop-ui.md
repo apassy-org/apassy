@@ -5,7 +5,7 @@ Scope: the layout and the design system of the desktop app (`src/desktop/ui.rs`,
 
 ## 1. Design
 
-The app follows SwiftUI on macOS, drawn with eframe/egui 0.36.2 (ADR 0001). It is not a SwiftUI app.
+The app follows SwiftUI on macOS, drawn with eframe/egui 0.36.2 (ADR 0001). It is not a SwiftUI app. [ADR 0050](../adr/0050-native-mac-window.md) moves the Mac window to SwiftUI over the same backend, in stages; until stage 5 this egui window ships.
 
 - The window has a transparent title bar and three columns, as Mail and 1Password ([ADR 0026](../adr/0026-simple-app.md), the approved [mockup](../design/app-v2-mockup.html)): the sidebar, the list, and the detail. The toolbars of the list and the detail (52 points) hold the title bar. A drag on them moves the window. A double click zooms it.
 - Text is 13 pt, controls are 28 points high. The list is white, the detail light gray (`#f6f6f7`) behind white groups, the sidebar `#ececef`. The selected row of a list has the accent fill. A credential shows the tile of its provider (Stripe, GitHub, Postgres…) or of its kind. The one red mark is Production.

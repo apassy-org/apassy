@@ -118,6 +118,7 @@ def check(root):
         "macOS app package": package_version(root / APP / "Cargo.toml"),
         "macOS app Cargo.lock": locked_version(root / "Cargo.lock", "apassy-app"),
         "iOS core package": package_version(root / "ios/ApassyCore/Cargo.toml"),
+        "macOS native core package": package_version(root / "crates/apassy-desktop-core/Cargo.toml"),
         "iOS core Cargo.lock": locked_version(root / "Cargo.lock", "apassy-core"),
         "browser extension": json.loads((root / "extension/manifest.json").read_text())["version"],
         # The relay, the Linux node, and the Linux CLI are one crate of this workspace

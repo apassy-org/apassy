@@ -241,6 +241,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "apassy-desktop-core"
+version = "0.5.23"
+dependencies = [
+ "apassy",
+ "apassy-relay",
+ "zeroize",
+]
+
+[[package]]
 name = "apassy-relay"
 version = "0.5.23"
 dependencies = [

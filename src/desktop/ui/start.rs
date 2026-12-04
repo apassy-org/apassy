@@ -432,7 +432,7 @@ fn erase_passphrases(app: &mut DesktopApp, ctx: &egui::Context) {
 
 /// Create a missing parent folder with mode 0700. The broker does not start in a data
 /// folder with a wider mode.
-pub(super) fn ensure_private_folder(path: &Path) -> Result<(), String> {
+pub(crate) fn ensure_private_folder(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
 
     let Some(parent) = path

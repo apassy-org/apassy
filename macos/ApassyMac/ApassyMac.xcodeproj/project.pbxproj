@@ -1,0 +1,344 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		309D5B2B305F1B7F247A3266 /* NewCredentialView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE72AEFA0134916C9C4D525B /* NewCredentialView.swift */; };
+		36FEDC217A4416005FDFC828 /* ProviderTile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C053F9694BC24B45AA5E0AE /* ProviderTile.swift */; };
+		4A4F54DF96A8B9966030EF53 /* StartView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A693189F82E88A9A5BA35F4E /* StartView.swift */; };
+		528258E57166686BC67B765A /* MainView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16B178B6F137ADD1C92E9EE4 /* MainView.swift */; };
+		7B3DBBA544CA7999478AA0D4 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 106072E0D7F07FD83541C00E /* AppModel.swift */; };
+		BE124B8E3EB71B97A3566854 /* ApassyMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 413A4BDDC7E8421EABB0B9D3 /* ApassyMacApp.swift */; };
+		D8329860DBE0F10522B52911 /* DemoBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FC3F864F8508126156E4E1C /* DemoBackend.swift */; };
+		E0BF63C2DF3A548FAEE7D2D0 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CF456B6ED009D0ED4477EB2 /* Models.swift */; };
+		FC4C5F35C2FACF040E756D80 /* Backend.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08EFE09BE5F8031F05D0E5AF /* Backend.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		08EFE09BE5F8031F05D0E5AF /* Backend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Backend.swift; sourceTree = "<group>"; };
+		106072E0D7F07FD83541C00E /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		16B178B6F137ADD1C92E9EE4 /* MainView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainView.swift; sourceTree = "<group>"; };
+		2FC3F864F8508126156E4E1C /* DemoBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DemoBackend.swift; sourceTree = "<group>"; };
+		413A4BDDC7E8421EABB0B9D3 /* ApassyMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApassyMacApp.swift; sourceTree = "<group>"; };
+		4CF456B6ED009D0ED4477EB2 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		8C053F9694BC24B45AA5E0AE /* ProviderTile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderTile.swift; sourceTree = "<group>"; };
+		A693189F82E88A9A5BA35F4E /* StartView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StartView.swift; sourceTree = "<group>"; };
+		BA9D7819D36B5ED80932559E /* ApassyMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ApassyMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BE72AEFA0134916C9C4D525B /* NewCredentialView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewCredentialView.swift; sourceTree = "<group>"; };
+		"TEMP_ECB3FF7A-534C-4DFE-A85C-969A8F5C0C5B" /* Native.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Native.xcconfig; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		AB682EB725F1D9A8158E0B75 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				413A4BDDC7E8421EABB0B9D3 /* ApassyMacApp.swift */,
+				106072E0D7F07FD83541C00E /* AppModel.swift */,
+				08EFE09BE5F8031F05D0E5AF /* Backend.swift */,
+				2FC3F864F8508126156E4E1C /* DemoBackend.swift */,
+				16B178B6F137ADD1C92E9EE4 /* MainView.swift */,
+				4CF456B6ED009D0ED4477EB2 /* Models.swift */,
+				BE72AEFA0134916C9C4D525B /* NewCredentialView.swift */,
+				8C053F9694BC24B45AA5E0AE /* ProviderTile.swift */,
+				A693189F82E88A9A5BA35F4E /* StartView.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		AF49E3BA579424644128C0F5 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				BA9D7819D36B5ED80932559E /* ApassyMac.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		D77F205E7C8447F08AC998F7 = {
+			isa = PBXGroup;
+			children = (
+				AB682EB725F1D9A8158E0B75 /* Sources */,
+				AF49E3BA579424644128C0F5 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		"TEMP_34F63167-4EDF-45A6-8EF0-635E48A34EC8" /* ApassyMac */ = {
+			isa = PBXGroup;
+			children = (
+				"TEMP_ECB3FF7A-534C-4DFE-A85C-969A8F5C0C5B" /* Native.xcconfig */,
+			);
+			path = ApassyMac;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		5FEABF18A2421CD00BAB314B /* ApassyMac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 14ECAFF469DEBAAC6D5835F7 /* Build configuration list for PBXNativeTarget "ApassyMac" */;
+			buildPhases = (
+				20920C67386192B486835D20 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ApassyMac;
+			packageProductDependencies = (
+			);
+			productName = ApassyMac;
+			productReference = BA9D7819D36B5ED80932559E /* ApassyMac.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		9336F3C75304056A5FD453EF /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					5FEABF18A2421CD00BAB314B = {
+						ProvisioningStyle = Manual;
+					};
+				};
+			};
+			buildConfigurationList = 9F2318CEDA8344424B04F81C /* Build configuration list for PBXProject "ApassyMac" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = D77F205E7C8447F08AC998F7;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = AF49E3BA579424644128C0F5 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				5FEABF18A2421CD00BAB314B /* ApassyMac */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		20920C67386192B486835D20 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BE124B8E3EB71B97A3566854 /* ApassyMacApp.swift in Sources */,
+				7B3DBBA544CA7999478AA0D4 /* AppModel.swift in Sources */,
+				FC4C5F35C2FACF040E756D80 /* Backend.swift in Sources */,
+				D8329860DBE0F10522B52911 /* DemoBackend.swift in Sources */,
+				528258E57166686BC67B765A /* MainView.swift in Sources */,
+				E0BF63C2DF3A548FAEE7D2D0 /* Models.swift in Sources */,
+				309D5B2B305F1B7F247A3266 /* NewCredentialView.swift in Sources */,
+				36FEDC217A4416005FDFC828 /* ProviderTile.swift in Sources */,
+				4A4F54DF96A8B9966030EF53 /* StartView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		12BABAAF65C9B30CA6CF4A14 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = "TEMP_ECB3FF7A-534C-4DFE-A85C-969A8F5C0C5B" /* Native.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LM_SKIP_METADATA_EXTRACTION = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 0.5.23;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_TREAT_WARNINGS_AS_ERRORS = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		2DD90EF216E0CD347D958DB6 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = "TEMP_ECB3FF7A-534C-4DFE-A85C-969A8F5C0C5B" /* Native.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LM_SKIP_METADATA_EXTRACTION = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 0.5.23;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_TREAT_WARNINGS_AS_ERRORS = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		343E1F33B1FF946CADD6FA09 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "com.wydrox.apassy.native-preview";
+				PRODUCT_NAME = "Apassy Preview";
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		959C968361213BA1D26610C0 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "com.wydrox.apassy.native-preview";
+				PRODUCT_NAME = "Apassy Preview";
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		14ECAFF469DEBAAC6D5835F7 /* Build configuration list for PBXNativeTarget "ApassyMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				343E1F33B1FF946CADD6FA09 /* Debug */,
+				959C968361213BA1D26610C0 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		9F2318CEDA8344424B04F81C /* Build configuration list for PBXProject "ApassyMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				12BABAAF65C9B30CA6CF4A14 /* Debug */,
+				2DD90EF216E0CD347D958DB6 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 9336F3C75304056A5FD453EF /* Project object */;
+}

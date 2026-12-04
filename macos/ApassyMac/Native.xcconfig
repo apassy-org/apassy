@@ -1,0 +1,3 @@
+// scripts/build-mac-native.sh writes build/Native.generated.xcconfig: the static Rust
+// backend, its system libraries, and APASSY_FFI. Without it the app has the demo only.
+#include? "build/Native.generated.xcconfig"

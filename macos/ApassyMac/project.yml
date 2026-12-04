@@ -1,0 +1,45 @@
+# XcodeGen spec of the native Mac window (ADR 0050): SwiftUI over the Rust desktop backend.
+#
+#   scripts/build-mac-native.sh          # the Rust backend, then the app (macos/ApassyMac/build)
+#   cd macos/ApassyMac && xcodegen generate --spec project.yml
+#
+# Without the backend (build/Native.generated.xcconfig is missing) the app builds with the
+# synthetic demo only. The project is committed, as ios/ApassyCompanion's is.
+name: ApassyMac
+options:
+  bundleIdPrefix: com.wydrox.apassy
+  deploymentTarget:
+    macOS: "15.0"
+  createIntermediateGroups: true
+configFiles:
+  Debug: Native.xcconfig
+  Release: Native.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    MARKETING_VERSION: 0.5.23
+    CURRENT_PROJECT_VERSION: 1
+    ARCHS: arm64
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    ENABLE_HARDENED_RUNTIME: YES
+    # The app has no App Intents. This stops the note "Metadata extraction skipped".
+    LM_SKIP_METADATA_EXTRACTION: YES
+targets:
+  ApassyMac:
+    type: application
+    platform: macOS
+    sources: [Sources]
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Apassy Preview
+        LSApplicationCategoryType: public.app-category.developer-tools
+        NSHumanReadableCopyright: Apache-2.0
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wydrox.apassy.native-preview
+        PRODUCT_NAME: Apassy Preview

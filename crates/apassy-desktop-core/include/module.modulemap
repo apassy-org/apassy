@@ -1,0 +1,4 @@
+module ApassyDesktopFFI {
+    header "apassy_desktop.h"
+    export *
+}

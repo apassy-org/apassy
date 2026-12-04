@@ -1,0 +1,28 @@
+[package]
+name = "apassy-desktop-core"
+version = "0.5.23"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/apassy-org/apassy"
+description = "The Apassy desktop backend as a C library for the native Mac window (ADR 0050)"
+
+# The native Mac window (macos/ApassyMac) links the static library into its own process:
+# the owner channel stays in one process (ADR 0050). scripts/build-mac-native.sh builds it.
+[lib]
+name = "apassy_desktop"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# The desktop backend, and the Mac's own node (the embedded relay), as crates/apassy-app
+# passes it to the egui window (ADR 0037, cloud slice, decision 1).
+apassy = { path = "../..", features = ["vault", "desktop"] }
+apassy-relay = { path = "../apassy-relay" }
+zeroize = "=1.9.0"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = "warn"

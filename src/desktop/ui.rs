@@ -128,7 +128,7 @@ mod shell;
 /// The sidebar: full, as a rail of icons, or floating over the list.
 mod sidebar;
 #[cfg(feature = "vault")]
-mod start;
+pub(crate) mod start;
 /// Sync of the vaults through a folder (ADR 0014).
 #[cfg(feature = "vault")]
 pub(crate) mod sync;

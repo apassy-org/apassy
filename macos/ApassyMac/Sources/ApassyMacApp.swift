@@ -1,0 +1,91 @@
+import AppKit
+import SwiftUI
+
+/// The native Mac window (ADR 0050): SwiftUI over the Rust desktop backend in this process.
+@main
+struct ApassyMacApp: App {
+    @NSApplicationDelegateAdaptor private var delegate: AppDelegate
+
+    var body: some Scene {
+        Window("Apassy", id: "main") {
+            ContentView()
+                .environment(delegate.model)
+                .task { delegate.model.start() }
+        }
+        .defaultSize(width: 1180, height: 760)
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("New Credential…") { delegate.model.showingNew = true }
+                    .keyboardShortcut("n")
+                    .disabled(delegate.model.state?.locked != false)
+            }
+            CommandMenu("Vault") {
+                Button("Lock") { Task { await delegate.model.lock() } }
+                    .keyboardShortcut("l", modifiers: [.command, .control])
+                    .disabled(delegate.model.state?.locked != false)
+            }
+        }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let model = AppModel(demo: CommandLine.arguments.contains { $0.hasPrefix("-ApassyDemo") })
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    /// The vault locks and the backend stops as when the egui window closes.
+    func applicationWillTerminate(_ notification: Notification) {
+        model.stop()
+    }
+}
+
+struct ContentView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        Group {
+            if model.otherAppRunning {
+                OtherAppView()
+            } else if model.startFailed {
+                ContentUnavailableView("Apassy Did Not Start", systemImage: "exclamationmark.triangle",
+                                       description: Text("The vault backend could not start. Quit and open Apassy again."))
+            } else if let state = model.state {
+                if !state.hasVault {
+                    StartView(creating: true)
+                } else if state.locked {
+                    StartView(creating: false)
+                } else {
+                    MainView()
+                }
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(minWidth: 900, minHeight: 560)
+        .alert(isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } }), error: model.error) {
+            Button("OK") { model.error = nil }
+        }
+    }
+}
+
+extension BackendError: LocalizedError {
+    var errorDescription: String? { message }
+}
+
+private struct OtherAppView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("Apassy Is Open", systemImage: "macwindow.on.rectangle")
+        } description: {
+            Text("The native window uses the same vault and agent broker. Quit the Apassy app to open it here.")
+        } actions: {
+            Button("Quit Apassy and Continue") { model.quitOtherApp() }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+        }
+    }
+}

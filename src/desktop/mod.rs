@@ -77,6 +77,9 @@ pub(crate) mod sync_health;
 /// Folder sync in the background (ADR 0014).
 #[cfg(feature = "vault")]
 pub(crate) mod sync_worker;
+/// The backend for the native Mac window (ADR 0050).
+#[cfg(feature = "vault")]
+pub mod headless;
 mod ui;
 /// The view settings that survive a restart: `ui.json`.
 #[cfg(feature = "vault")]
@@ -369,8 +372,15 @@ impl DesktopApp {
         options: RunOptions,
     ) -> Self {
         ui::apply_style(&cc.egui_ctx);
-        let mut app = Self::new();
+        let mut app = Self::with_context(&cc.egui_ctx, options);
         app.styled = true;
+        app
+    }
+
+    /// Start the backend on `ctx`: the egui window's context, or the headless context of
+    /// the native window (ADR 0050, [`headless`]).
+    pub(crate) fn with_context(ctx: &egui::Context, options: RunOptions) -> Self {
+        let mut app = Self::new();
         #[cfg(not(feature = "vault"))]
         let _ = options;
         #[cfg(feature = "vault")]
@@ -386,7 +396,7 @@ impl DesktopApp {
             app.start_broker(&crate::agent::client::default_socket_path());
             // The notification center sets the notifier of the approval queue. It
             // wakes its watcher and repaints the window when a run starts to wait.
-            app.start_native(&cc.egui_ctx);
+            app.start_native(ctx);
             // The last used vault opens locked, so the window starts on the unlock
             // screen (ADR 0013).
             app.load_vault_list(crate::paths::data_dir(), true);
@@ -395,12 +405,12 @@ impl DesktopApp {
             if let Some(questions) = &app.owner.questions {
                 questions.set_feed(!app.ui.feed_off);
             }
-            app.open_last_vault(Some(&cc.egui_ctx));
+            app.open_last_vault(Some(ctx));
             // Folder sync runs on its own thread, also while the window is hidden.
-            app.start_sync_worker(&cc.egui_ctx);
-            app.start_updates(&cc.egui_ctx);
-            app.start_cli(&crate::owner::client::default_socket_path(), &cc.egui_ctx);
-            app.start_browser(&crate::browser::wire::default_socket_path(), &cc.egui_ctx);
+            app.start_sync_worker(ctx);
+            app.start_updates(ctx);
+            app.start_cli(&crate::owner::client::default_socket_path(), ctx);
+            app.start_browser(&crate::browser::wire::default_socket_path(), ctx);
             // The bridge starts with each unlocked vault session.
             app.find_credential_bridge();
         }
@@ -587,6 +597,27 @@ impl eframe::App for DesktopApp {
     /// erased (goal items V3, N3; key-memory review F3). Then a ready update installs
     /// when automatic install is on (ADR 0015).
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shut_down_window();
+    }
+
+    /// eframe calls this each frame, and also while the window is hidden or minimized.
+    /// So the command line gets its answer without a visible window.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        ui::window_color().to_normalized_gamma_f32()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw_frame(ui);
+    }
+}
+
+impl DesktopApp {
+    /// The close of the window, egui or native (ADR 0050).
+    pub(crate) fn shut_down_window(&mut self) {
         #[cfg(feature = "vault")]
         {
             // A Mac that joins through the relay cancels its link or its device.
@@ -606,9 +637,9 @@ impl eframe::App for DesktopApp {
         }
     }
 
-    /// eframe calls this each frame, and also while the window is hidden or minimized.
-    /// So the command line gets its answer without a visible window.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// The backend step of each frame, also while the window is hidden; the native
+    /// window calls it from its own loop (ADR 0050).
+    pub(crate) fn tick(&mut self, ctx: &egui::Context) {
         #[cfg(feature = "vault")]
         {
             self.poll_auto_lock(ctx);
@@ -632,11 +663,7 @@ impl eframe::App for DesktopApp {
         let _ = ctx;
     }
 
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        ui::window_color().to_normalized_gamma_f32()
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn draw_frame(&mut self, ui: &mut egui::Ui) {
         #[cfg(all(feature = "vault", target_os = "macos"))]
         if self.native_menu.is_none() {
             self.native_menu = Some(native_menu::NativeMenu::install(ui.ctx()));
