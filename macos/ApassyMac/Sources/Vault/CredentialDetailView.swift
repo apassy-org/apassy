@@ -107,7 +107,10 @@ private struct CredentialDetailForm: View {
             Section {
                 LabeledContent(detail.folders.count > 1 ? "Folders" : "Folder") {
                     HStack {
+                        // Wraps in a narrow window instead of cutting the path short.
                         Text(detail.folderLabel)
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
                         Button("Move…") { model.folderAction = .init(mode: .move, ids: [detail.id]) }
                             .controlSize(.small)
                     }
