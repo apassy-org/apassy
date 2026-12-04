@@ -79,6 +79,7 @@
 		93DACF9AA173714ABF9EEDF1 /* FirstStepsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA01187C8A5BF3071CEB3D09 /* FirstStepsView.swift */; };
 		95A5E6BA27A9B04639544E38 /* MenuCommands.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4AD74A95D0BC1A7775EF7209 /* MenuCommands.swift */; };
 		964956C55E388BA3BCB71B72 /* AgentsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F521C5BFA327F5EE54FEE6D5 /* AgentsModel.swift */; };
+		965C030F19E6DD28793C6912 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = BC0A14D075C0CCEFA74C28F4 /* AppIcon.icns */; };
 		99012A4282790AFA95FABDE2 /* HostsAndRiskViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB4B73943710A2E584C9F979 /* HostsAndRiskViews.swift */; };
 		9907364B94D496B0E613660A /* VaultSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A48E0258E49B7F7822AA6214 /* VaultSettingsView.swift */; };
 		9A10C21592E4F6A1EBF2C91A /* DevicesSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04ED3DB2C8AE1FE0C032FE3C /* DevicesSettingsView.swift */; };
@@ -212,7 +213,7 @@
 		FA7EBD3D655E183772D4309F /* DecisionDetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DecisionDetailViews.swift; sourceTree = "<group>"; };
 		FAC7CFD07328E9681E80C66E /* SelfTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SelfTest.swift; sourceTree = "<group>"; };
 		FD4F77C6CC73CF48B556AA7A /* AgentsModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentsModels.swift; sourceTree = "<group>"; };
-		"TEMP_3C782B0A-B968-4B9A-9507-13C618AAB9BC" /* Native.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Native.xcconfig; sourceTree = "<group>"; };
+		"TEMP_509E782F-7F47-4FBF-9699-CA0A356DF973" /* Native.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Native.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -372,10 +373,10 @@
 			path = Agents;
 			sourceTree = "<group>";
 		};
-		"TEMP_3E16C57F-85DE-41AD-A5F9-22C39294BAFB" /* ApassyMac */ = {
+		"TEMP_E40E77C2-F844-47E0-B047-6C9BA43A666F" /* ApassyMac */ = {
 			isa = PBXGroup;
 			children = (
-				"TEMP_3C782B0A-B968-4B9A-9507-13C618AAB9BC" /* Native.xcconfig */,
+				"TEMP_509E782F-7F47-4FBF-9699-CA0A356DF973" /* Native.xcconfig */,
 			);
 			path = ApassyMac;
 			sourceTree = "<group>";
@@ -388,6 +389,7 @@
 			buildConfigurationList = 14ECAFF469DEBAAC6D5835F7 /* Build configuration list for PBXNativeTarget "ApassyMac" */;
 			buildPhases = (
 				20920C67386192B486835D20 /* Sources */,
+				FAF6986BD29B30D50615AD14 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -461,6 +463,14 @@
 			buildActionMask = 2147483647;
 			files = (
 				9A61E088ABF781AA69E2AF1A /* AppIcon.icns in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FAF6986BD29B30D50615AD14 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				965C030F19E6DD28793C6912 /* AppIcon.icns in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -635,7 +645,7 @@
 		};
 		12BABAAF65C9B30CA6CF4A14 /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_3C782B0A-B968-4B9A-9507-13C618AAB9BC" /* Native.xcconfig */;
+			baseConfigurationReference = "TEMP_509E782F-7F47-4FBF-9699-CA0A356DF973" /* Native.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ARCHS = arm64;
@@ -708,7 +718,7 @@
 		};
 		2DD90EF216E0CD347D958DB6 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_3C782B0A-B968-4B9A-9507-13C618AAB9BC" /* Native.xcconfig */;
+			baseConfigurationReference = "TEMP_509E782F-7F47-4FBF-9699-CA0A356DF973" /* Native.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ARCHS = arm64;

@@ -130,7 +130,7 @@ private struct StartNotices: View {
 /// The mark of the start screens: the app icon.
 private struct AppMark: View {
     var body: some View {
-        Image(nsImage: NSApp.applicationIconImage)
+        Image(nsImage: NSImage(named: "AppIcon") ?? NSApp.applicationIconImage)
             .resizable()
             .frame(width: 72, height: 72)
             .accessibilityHidden(true)
