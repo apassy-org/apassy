@@ -78,7 +78,7 @@ private struct ItemEditEnvironment: ViewModifier {
 }
 
 extension EnvironmentValues {
-    @Entry var newCredential: (@MainActor @Sendable () -> Void)? = nil
+    @Entry var newCredential: Binding<Bool>? = nil
 }
 
 struct NewCredentialControl: ViewModifier {
@@ -93,7 +93,7 @@ struct NewCredentialControl: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .environment(\.newCredential, canCreate ? { showsSheet = true } : nil)
+            .environment(\.newCredential, canCreate ? $showsSheet : nil)
             .toolbar {
                 if model != nil {
                     ToolbarItem {

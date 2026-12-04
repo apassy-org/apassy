@@ -18,7 +18,7 @@ struct EmptyVaultView: View {
             }
         } actions: {
             if !filtered {
-                Button("New Credential") { newCredential?() }
+                Button("New Credential") { newCredential?.wrappedValue = true }
                     .disabled(newCredential == nil)
             }
         }
