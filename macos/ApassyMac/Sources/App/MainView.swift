@@ -5,6 +5,7 @@ import SwiftUI
 struct MainView: View {
     @Environment(AppModel.self) private var model
     @Environment(VaultModel.self) private var vault
+    @Environment(\.undoManager) private var undoManager
 
     var body: some View {
         @Bindable var vault = vault
@@ -33,13 +34,14 @@ struct MainView: View {
         .agentsSheets()
         .organizeSheets()
         .focusedSceneValue(\.apassyWindow, model)
+        // Folder changes undo here, also when a sheet or a menu command starts them.
+        .onChange(of: undoManager, initial: true) { self.vault.undoManager = undoManager }
     }
 }
 
 private struct SidebarView: View {
     @Environment(AppModel.self) private var model
     @Environment(VaultModel.self) private var vault
-    @Environment(\.undoManager) private var undoManager
     @Environment(DecisionsModel.self) private var decisions
     @Environment(AgentsModel.self) private var agents
 
@@ -57,7 +59,7 @@ private struct SidebarView: View {
                         .tag(AppModel.Place.folder(node.id))
                         .contextMenu { FolderMenuItems(uuid: node.id) }
                         .dropDestination(for: String.self) { ids, _ in
-                            Task { await vault.drop(ids, on: node.id, undoManager: undoManager) }
+                            Task { await vault.drop(ids, on: node.id) }
                             return true
                         }
                 }

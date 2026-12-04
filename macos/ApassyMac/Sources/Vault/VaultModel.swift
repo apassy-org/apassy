@@ -63,6 +63,9 @@ final class VaultModel {
     var sharing: ShareTarget?
     /// Find (⌘F): the search field of the list takes the focus.
     var searchFocused = false
+    /// The main window's undo manager (`MainView`). Each folder change registers its Undo
+    /// there, whatever started it: a sheet's own manager goes away with the sheet.
+    @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private var summary: JSONValue?
     @ObservationIgnored private var demoStarted = false
 
@@ -248,24 +251,24 @@ final class VaultModel {
         return .null
     }
 
-    func changeFolders(_ action: FolderAction, to folder: String?, undoManager: UndoManager?) async {
+    func changeFolders(_ action: FolderAction, to folder: String?) async {
         let method = action.mode == .move ? "move_items" : "add_to_folder"
-        await changeFolders(method, ids: action.ids, folder: folder, undoManager: undoManager)
+        await changeFolders(method, ids: action.ids, folder: folder)
     }
 
-    func removeFromThisFolder(_ ids: [UInt64], undoManager: UndoManager?) async {
+    func removeFromThisFolder(_ ids: [UInt64]) async {
         guard case .folder(let uuid) = app.place else { return }
-        await changeFolders("remove_from_folder", ids: ids, folder: uuid, undoManager: undoManager)
+        await changeFolders("remove_from_folder", ids: ids, folder: uuid)
     }
 
     /// Drop of credentials on a folder of the sidebar: a move, as "Move to Folder…" does.
-    func drop(_ payload: [String], on folder: String, undoManager: UndoManager?) async {
+    func drop(_ payload: [String], on folder: String) async {
         let ids = payload.flatMap { $0.split(separator: ",") }.compactMap { UInt64($0) }
         guard !ids.isEmpty else { return }
-        await changeFolders("move_items", ids: ids, folder: folder, undoManager: undoManager)
+        await changeFolders("move_items", ids: ids, folder: folder)
     }
 
-    private func changeFolders(_ method: String, ids: [UInt64], folder: String?, undoManager: UndoManager?) async {
+    private func changeFolders(_ method: String, ids: [UInt64], folder: String?) async {
         let fields: [String: JSONValue] = [
             "ids": .array(ids.map { JSONValue($0) }), "folder": JSONValue(folder), "place": placeFolder,
         ]

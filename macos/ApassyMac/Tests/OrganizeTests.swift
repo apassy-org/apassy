@@ -22,7 +22,8 @@ final class OrganizeTests: ModelTestCase {
         let action = try XCTUnwrap(vault.folderAction)
         vault.folderAction = nil
         let undo = UndoManager()
-        await vault.changeFolders(action, to: "infra", undoManager: undo)
+        vault.undoManager = undo
+        await vault.changeFolders(action, to: "infra")
 
         let moved = await lastCall("move_items")
         XCTAssertEqual(moved?["ids"], [2, 3, 10])
@@ -44,7 +45,7 @@ final class OrganizeTests: ModelTestCase {
         app.place = .folder("work")
         vault.selection = [1]
         try await until("the detail") { self.vault.detail?.id == 1 }
-        await vault.changeFolders(.init(mode: .move, ids: [1]), to: "side", undoManager: nil)
+        await vault.changeFolders(.init(mode: .move, ids: [1]), to: "side")
         let moved = await lastCall("move_items")
         XCTAssertEqual(moved?["place"], "work")
         XCTAssertEqual(vault.row(1)?.folders, ["side"])
@@ -59,10 +60,47 @@ final class OrganizeTests: ModelTestCase {
         app.place = .folder("acme")
         XCTAssertTrue(ItemMenuSelection(app).canRemoveFromThisFolder)
         let undo = UndoManager()
-        await vault.removeFromThisFolder([2], undoManager: undo)
+        vault.undoManager = undo
+        await vault.removeFromThisFolder([2])
         XCTAssertEqual(vault.row(2)?.folders, [])
         try await until("the undo registers") { undo.canUndo }
         XCTAssertEqual(undo.undoActionName, "Remove")
+    }
+
+    /// Undo of a folder change goes to the main window's manager from every entry point:
+    /// the picker sheet (whose own manager goes away when it closes), the menu command and
+    /// context menu, and a drop on a folder of the sidebar.
+    func testFolderChangesUndoInTheMainWindowFromEveryEntryPoint() async throws {
+        let main = UndoManager()
+        vault.undoManager = main
+        // The picker sheet's Move: the sheet closes first, then the change runs.
+        vault.folderAction = .init(mode: .move, ids: [2])
+        let action = try XCTUnwrap(vault.folderAction)
+        vault.folderAction = nil
+        await vault.changeFolders(action, to: "infra")
+        XCTAssertEqual(vault.row(2)?.folders, ["infra"])
+        try await until("the sheet's move undoes in the main window") { main.canUndo }
+        XCTAssertEqual(main.undoActionName, "Move")
+        main.undo()
+        try await until("the sheet's move is undone") { self.vault.row(2)?.folders == ["acme"] }
+
+        // Item › Remove from This Folder, and the row's context menu.
+        app.place = .folder("acme")
+        await vault.removeFromThisFolder([2])
+        XCTAssertEqual(vault.row(2)?.folders, [])
+        try await until("the removal undoes in the main window") { main.canUndo }
+        XCTAssertEqual(main.undoActionName, "Remove")
+        main.undo()
+        try await until("the removal is undone") { self.vault.row(2)?.folders == ["acme"] }
+
+        // A drag of two rows onto a folder of the sidebar.
+        app.place = .allCredentials
+        await vault.drop(["2,3"], on: "infra")
+        let dropped = await lastCall("move_items")
+        XCTAssertEqual(dropped?["ids"], [2, 3])
+        try await until("the drop undoes in the main window") { main.canUndo }
+        main.undo()
+        try await until("the drop is undone") { self.vault.row(3)?.folders == ["acme"] }
     }
 
     func testNewCredentialFromAPasteSelectsTheSavedRow() async throws {

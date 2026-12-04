@@ -169,8 +169,7 @@ private struct ItemCommands: Commands {
             Button("Add to Folder…") { vault?.folderAction = .init(mode: .add, ids: ids.sorted()) }
                 .disabled(!menu.canAddToFolder)
             Button("Remove from This Folder") {
-                // The key window's undo manager is the one of its views: Undo takes the change back.
-                Task { await vault?.removeFromThisFolder(ids.sorted(), undoManager: NSApp.keyWindow?.undoManager) }
+                Task { await vault?.removeFromThisFolder(ids.sorted()) }
             }
             .disabled(!menu.canRemoveFromThisFolder)
             Button("Share…") { if let detail { vault?.sharing = .item(detail.id) } }

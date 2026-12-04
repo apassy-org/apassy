@@ -4,7 +4,6 @@ import SwiftUI
 /// with none the notices of the vault.
 struct ItemDetailView: View {
     @Environment(VaultModel.self) private var model
-    @Environment(\.undoManager) private var undoManager
 
     var body: some View {
         @Bindable var model = model
@@ -13,7 +12,7 @@ struct ItemDetailView: View {
                 ManySelectedView(ids: model.selection)
             } else if let detail = model.detail, model.selection == [detail.id] {
                 CredentialDetailForm(detail: detail)
-                    .toolbar { DetailToolbar(model: model, undoManager: undoManager, detail: detail) }
+                    .toolbar { DetailToolbar(model: model, detail: detail) }
             } else if model.selection.isEmpty {
                 OverviewView()
             } else {
@@ -44,7 +43,6 @@ struct ItemDetailView: View {
 /// Edit (⌘E) and the ⋯ menu of a credential.
 private struct DetailToolbar: ToolbarContent {
     let model: VaultModel
-    let undoManager: UndoManager?
     let detail: ItemDetail
 
     var body: some ToolbarContent {
@@ -56,7 +54,7 @@ private struct DetailToolbar: ToolbarContent {
                 }
                 if model.canRemoveFromThisFolder([detail.id]) {
                     Button("Remove from This Folder") {
-                        Task { await model.removeFromThisFolder([detail.id], undoManager: undoManager) }
+                        Task { await model.removeFromThisFolder([detail.id]) }
                     }
                 }
                 if detail.canAddDetail {
@@ -565,7 +563,6 @@ private struct UseRow: View {
 /// Several selected credentials: what they can do together.
 private struct ManySelectedView: View {
     @Environment(VaultModel.self) private var model
-    @Environment(\.undoManager) private var undoManager
     let ids: Set<UInt64>
 
     var body: some View {
@@ -580,7 +577,7 @@ private struct ManySelectedView: View {
             }
             if model.canRemoveFromThisFolder(ids) {
                 Button("Remove from This Folder") {
-                    Task { await model.removeFromThisFolder(ids.sorted(), undoManager: undoManager) }
+                    Task { await model.removeFromThisFolder(ids.sorted()) }
                 }
             }
         }

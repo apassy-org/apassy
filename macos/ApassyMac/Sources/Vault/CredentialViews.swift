@@ -5,7 +5,6 @@ import SwiftUI
 struct ItemListView: View {
     @Environment(AppModel.self) private var app
     @Environment(VaultModel.self) private var model
-    @Environment(\.undoManager) private var undoManager
 
     var body: some View {
         @Bindable var model = model
@@ -193,7 +192,6 @@ struct ItemListView: View {
 /// The context menu of one row, or of the selected rows.
 private struct ItemContextMenu: View {
     @Environment(VaultModel.self) private var model
-    @Environment(\.undoManager) private var undoManager
     let ids: Set<UInt64>
 
     var body: some View {
@@ -213,7 +211,7 @@ private struct ItemContextMenu: View {
             }
             if model.canRemoveFromThisFolder(ids) {
                 Button("Remove from This Folder") {
-                    Task { await model.removeFromThisFolder(rows.map(\.id), undoManager: undoManager) }
+                    Task { await model.removeFromThisFolder(rows.map(\.id)) }
                 }
             }
         }
@@ -269,7 +267,6 @@ private struct ItemRowView: View {
 private struct FolderPickerSheet: View {
     @Environment(VaultModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.undoManager) private var undoManager
     let action: VaultModel.FolderAction
 
     /// The chosen folder; "" is the top level.
@@ -301,7 +298,7 @@ private struct FolderPickerSheet: View {
                 Button(action.mode == .move ? "Move" : "Add") {
                     let folder = chosen.flatMap { $0.isEmpty ? nil : $0 }
                     dismiss()
-                    Task { await model.changeFolders(action, to: folder, undoManager: undoManager) }
+                    Task { await model.changeFolders(action, to: folder) }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(chosen == nil)

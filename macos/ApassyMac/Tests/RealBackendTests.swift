@@ -115,7 +115,8 @@ final class RealBackendTests: XCTestCase {
         guard case .folder(let folder)? = app.place else { return XCTFail("the new folder shows") }
         app.place = .allCredentials
         let undo = UndoManager()
-        await vault.changeFolders(.init(mode: .move, ids: [id]), to: folder, undoManager: undo)
+        vault.undoManager = undo
+        await vault.changeFolders(.init(mode: .move, ids: [id]), to: folder)
         XCTAssertEqual(vault.row(id)?.folders, [folder])
         try await until("the undo") { undo.canUndo }
 
