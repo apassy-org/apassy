@@ -2,6 +2,9 @@ import Carbon
 
 private let hotKeyID = EventHotKeyID(signature: 0x41505359, id: 1) // APSY
 
+// Main-actor isolation makes the box Sendable, so the Carbon handler can pass
+// it into `MainActor.assumeIsolated` without sending the raw pointer.
+@MainActor
 private final class HotKeyCallback {
     let action: @MainActor () -> Void
 
@@ -18,13 +21,12 @@ private func hotKeyHandler(
         nil, MemoryLayout<EventHotKeyID>.size, nil, &identity
     )
     guard status == noErr else { return status }
-    return MainActor.assumeIsolated {
-        guard identity.signature == hotKeyID.signature, identity.id == hotKeyID.id else {
-            return OSStatus(eventNotHandledErr)
-        }
-        Unmanaged<HotKeyCallback>.fromOpaque(userData).takeUnretainedValue().action()
-        return noErr
+    guard identity.signature == hotKeyID.signature, identity.id == hotKeyID.id else {
+        return OSStatus(eventNotHandledErr)
     }
+    let callback = Unmanaged<HotKeyCallback>.fromOpaque(userData).takeUnretainedValue()
+    MainActor.assumeIsolated { callback.action() }
+    return noErr
 }
 
 @MainActor
