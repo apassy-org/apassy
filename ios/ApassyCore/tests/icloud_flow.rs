@@ -916,6 +916,7 @@ fn set_schema(path: &Path, version: i64) {
     if version < 37 {
         conn.execute_batch(
             "DELETE FROM owner_answer WHERE expires_at IS NOT NULL OR unlock_id IS NOT NULL;
+             DROP TABLE answer_clock;
              ALTER TABLE owner_answer DROP COLUMN unlock_id;
              ALTER TABLE owner_answer DROP COLUMN expires_at;",
         )

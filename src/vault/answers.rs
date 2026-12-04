@@ -21,7 +21,7 @@
 //! replaces destination history; a password-only answer clears code authority.
 
 use ring::digest;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use super::agents::{from_sql_time, now_unix, require_item, to_sql_time};
 use super::types::{VaultErrorKind, VaultResult, err};
@@ -89,6 +89,7 @@ pub enum AnswerExpiry {
 }
 
 pub(super) const DAY_SECONDS: u64 = 24 * 60 * 60;
+const ANSWER_CLOCK_WRITE_INTERVAL_SECS: i64 = 60;
 
 /// One remembered answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,15 +159,34 @@ pub(super) fn forget_all(tx: &rusqlite::Transaction<'_>) -> VaultResult<()> {
     Ok(())
 }
 
-// Delete timed answers as soon as the vault observes them outside their
-// lifetime, so a later clock change cannot make them active again.
-fn delete_inactive_timed_answers(conn: &Connection, now: u64) -> VaultResult<()> {
-    conn.execute(
+// Commit the deletions and the new clock mark together. On rollback, only
+// wall-clock answers lose authority. Until-lock answers use the vault epoch.
+fn delete_inactive_timed_answers(tx: &Transaction<'_>, now: u64) -> VaultResult<()> {
+    let now = to_sql_time(now)?;
+    let high_water: i64 = tx
+        .query_row(
+            "SELECT high_water FROM answer_clock WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| err(VaultErrorKind::Storage))?
+        .unwrap_or(0);
+    let clock_moved_back = now < high_water;
+    tx.execute(
         "DELETE FROM owner_answer
-         WHERE expires_at IS NOT NULL AND (expires_at <= ?1 OR created_at > ?1)",
-        [i64::try_from(now).unwrap_or(i64::MAX)],
+         WHERE expires_at IS NOT NULL AND (?2 OR expires_at <= ?1 OR created_at > ?1)",
+        (now, clock_moved_back),
     )
     .map_err(|_| err(VaultErrorKind::Storage))?;
+    if clock_moved_back || now - high_water > ANSWER_CLOCK_WRITE_INTERVAL_SECS {
+        tx.execute(
+            "INSERT INTO answer_clock (id, high_water) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET high_water = excluded.high_water",
+            [now],
+        )
+        .map_err(|_| err(VaultErrorKind::Storage))?;
+    }
     Ok(())
 }
 
@@ -383,10 +403,7 @@ impl Vault {
         now: u64,
     ) -> VaultResult<Option<OwnerAnswer>> {
         let item = to_sql_id(item_id)?;
-        // The unlocked connection is writable. Commit the cleanup before reading
-        // the answer so a later lookup cannot see an inactive row again.
-        let conn = self.conn_ref()?;
-        delete_inactive_timed_answers(conn, now)?;
+        let conn = self.answer_conn(now)?;
         let row = conn
             .query_row(
                 &format!(
@@ -407,9 +424,8 @@ impl Vault {
     /// Every active answer for one item, newest first. The item screen lists them.
     pub fn answers_for_item(&self, item_id: u64) -> VaultResult<Vec<OwnerAnswer>> {
         let item = to_sql_id(item_id)?;
-        let conn = self.conn_ref()?;
         let now = now_unix();
-        delete_inactive_timed_answers(conn, now)?;
+        let conn = self.answer_conn(now)?;
         let mut stmt = conn
             .prepare(&format!(
                 "{ANSWER_SELECT} WHERE item_id = ?1 ORDER BY id DESC"
@@ -430,6 +446,16 @@ impl Vault {
             }
         }
         Ok(answers)
+    }
+
+    /// Commit cleanup before a lookup. The unlocked connection is writable.
+    fn answer_conn(&self, now: u64) -> VaultResult<&Connection> {
+        let conn = self.conn_ref()?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+            .map_err(|_| err(VaultErrorKind::Storage))?;
+        delete_inactive_timed_answers(&tx, now)?;
+        tx.commit().map_err(|_| err(VaultErrorKind::Storage))?;
+        Ok(conn)
     }
 
     /// Fingerprint the random vault epoch for an until-lock answer.
@@ -807,6 +833,103 @@ mod tests {
     }
 
     #[test]
+    fn clock_rollback_removes_active_24_hour_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vault, item, project) = seeded(&dir.path().join("answers.db"));
+        let created_at = 3600;
+        let scope = AnswerScope::Project;
+        for (action, duration) in [
+            (ActionKind::Read, AnswerDuration::For24Hours),
+            (ActionKind::Change, AnswerDuration::UntilLock),
+            (ActionKind::Deploy, AnswerDuration::Always),
+        ] {
+            vault
+                .store_answer_at(
+                    item,
+                    &project,
+                    action,
+                    scope,
+                    "test",
+                    &[],
+                    false,
+                    true,
+                    duration,
+                    created_at,
+                )
+                .unwrap();
+        }
+        let find = |action, now| vault.answer_for_at(item, &project.key, action, scope, now);
+        let timed = find(ActionKind::Read, created_at + 23 * 3600)
+            .unwrap()
+            .unwrap();
+        let rollback = created_at + 3600;
+        assert!(find(ActionKind::Read, rollback).unwrap().is_none());
+        assert!(find(ActionKind::Change, rollback).unwrap().is_some());
+        assert!(find(ActionKind::Deploy, rollback).unwrap().is_some());
+        assert!(!vault.remove_answer(timed.id).unwrap());
+    }
+
+    #[test]
+    fn save_after_rollback_replaces_future_clock_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vault, item, project) = seeded(&dir.path().join("answers.db"));
+        let corrected = 3600;
+        let future = corrected + 365 * DAY_SECONDS;
+        let action = ActionKind::Read;
+        let scope = AnswerScope::Project;
+        let save = |vault: &mut Vault, now| {
+            vault
+                .store_answer_at(
+                    item,
+                    &project,
+                    action,
+                    scope,
+                    "test",
+                    &[],
+                    false,
+                    true,
+                    AnswerDuration::For24Hours,
+                    now,
+                )
+                .unwrap()
+        };
+        save(&mut vault, future);
+        let id = save(&mut vault, corrected);
+        let answer = vault
+            .answer_for_at(item, &project.key, action, scope, corrected + 3600)
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.id, id);
+        assert_eq!(answer.expiry, AnswerExpiry::At(corrected + DAY_SECONDS));
+    }
+
+    #[test]
+    fn answer_reads_update_clock_mark_only_after_one_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, item, project) = seeded(&dir.path().join("answers.db"));
+        let now = now_unix() + 120;
+        let conn = vault.conn_ref().unwrap();
+        let find = |at| {
+            vault
+                .answer_for_at(
+                    item,
+                    &project.key,
+                    ActionKind::Read,
+                    AnswerScope::Project,
+                    at,
+                )
+                .unwrap()
+        };
+        assert!(find(now).is_none());
+        let changes = conn.total_changes();
+        assert!(find(now + 1).is_none());
+        assert!(find(now + 60).is_none());
+        assert_eq!(conn.total_changes(), changes);
+        assert!(find(now + 61).is_none());
+        assert_eq!(conn.total_changes(), changes + 1);
+    }
+
+    #[test]
     fn unlock_removes_timed_answers_outside_their_lifetime() {
         let dir = tempfile::tempdir().unwrap();
         let (mut vault, item, project) = seeded(&dir.path().join("answers.db"));
@@ -904,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_omits_answers_and_merge_keeps_local_expiry() {
+    fn sync_omits_answers_and_clock_mark_and_merge_keeps_both_local() {
         use crate::vault::merge::SyncScope;
 
         let dir = tempfile::tempdir().unwrap();
@@ -928,8 +1051,26 @@ mod tests {
                 .unwrap();
         }
         let before = local.answers_for_item(item).unwrap();
+        let clock_mark = |vault: &Vault| {
+            vault
+                .conn_ref()
+                .unwrap()
+                .query_row("SELECT high_water FROM answer_clock", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        let before_mark = clock_mark(&local);
         let snapshot = dir.path().join("outgoing.db");
         local.write_sync_copy(&snapshot, "Local").unwrap();
+
+        let exported = Connection::open_with_flags(&snapshot, super::super::OPEN_READONLY).unwrap();
+        super::super::apply_key(&exported, PASS).unwrap();
+        let exported_marks: i64 = exported
+            .query_row("SELECT COUNT(*) FROM answer_clock", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(exported_marks, 0);
+        drop(exported);
 
         let (mut remote, _) =
             Vault::adopt_sync_copy(&snapshot, &dir.path().join("remote.db"), PASS).unwrap();
@@ -944,6 +1085,7 @@ mod tests {
         let incoming = dir.path().join("incoming.db");
         remote.write_sync_copy(&incoming, "Remote").unwrap();
         local.merge_from(&incoming, &SyncScope::vault()).unwrap();
+        assert_eq!(clock_mark(&local), before_mark);
         assert_eq!(local.answers_for_item(item).unwrap(), before);
     }
 

@@ -2984,8 +2984,9 @@ fn schema_32_adds_short_lived_and_member_key() {
 }
 
 /// The changes after schema 35 (`src/vault/schema36.rs` and `src/vault/schema37.rs`):
-/// the programs that the owner allowed for captures.
+/// allowed programs, answer durations, and the local answer clock.
 const AFTER_SCHEMA35: &str = "
+DROP TABLE answer_clock;
 DELETE FROM owner_answer WHERE expires_at IS NOT NULL OR unlock_id IS NOT NULL;
 ALTER TABLE owner_answer DROP COLUMN unlock_id;
 ALTER TABLE owner_answer DROP COLUMN expires_at;

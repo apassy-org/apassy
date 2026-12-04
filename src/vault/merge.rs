@@ -93,7 +93,7 @@ pub(super) const CHILD_TABLES: [&str; 11] = [
 
 /// Tables that stay on each Mac. A pushed copy keeps only the default companion setting, and a merge never
 /// reads them from another copy.
-pub const LOCAL_TABLES: [&str; 40] = [
+pub const LOCAL_TABLES: [&str; 41] = [
     "agent",
     "grant_rule",
     "activity",
@@ -122,6 +122,7 @@ pub const LOCAL_TABLES: [&str; 40] = [
     "access_request_clock",
     "agent_exception",
     "owner_answer",
+    "answer_clock",
     "bouncer_scope",
     "item_use",
     "item_origin",

@@ -200,6 +200,10 @@ The native Mac request panel offers **Until Apassy Locks**, **For 24 Hours**, an
 
 The broker and the lists of current answers ignore inactive answers. History keeps the reason for each past decision. Sync keeps each device's answers and expiry on that device. A new duration replaces the previous answer for the same credential, project, action, and production scope. It cannot extend authority for destinations from an answer with a different expiry.
 
+On unlock, answer lookup, or answer save, Apassy compares the system time with a clock mark stored in the local vault. If the time is more than 60 seconds ahead of the mark, Apassy saves the new time. If the time is below the mark, Apassy deletes all 24-hour answers and sets the mark to the new time. The vault epoch still controls Until Apassy Locks answers. The mark stays on the device.
+
+Apassy cannot detect a rollback to or above the saved mark. The clock can move back before an unlock, lookup, or save records a later time, or within the 60-second interval between mark updates. In these cases, an answer can remain active for more than 24 hours of elapsed time. Changing the system clock on macOS requires administrator rights.
+
 ## Implementation order
 
 Each stage is useful alone and has its own PR. There is no release until the owner asks.
