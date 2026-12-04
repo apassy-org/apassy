@@ -23,7 +23,7 @@ public final class SessionModel {
     @ObservationIgnored private var itemsRead = 0
     @ObservationIgnored private var detailRead = 0
     @ObservationIgnored private var pendingSessionEvent = false
-    @ObservationIgnored private var hasEventReader = false
+    @ObservationIgnored private var eventReader: Task<Void, Never>?
     @ObservationIgnored private var lastActivity: TimeInterval?
 
     public init(core: MacCore) {
@@ -114,15 +114,17 @@ public final class SessionModel {
     }
 
     /// Start one reader for the lifetime of the app. It releases the model between events.
-    public func startEventReader() {
-        guard !hasEventReader else { return }
-        hasEventReader = true
-        Task { [weak self, events = core.events] in
+    @discardableResult
+    public func startEventReader() -> Task<Void, Never> {
+        if let eventReader { return eventReader }
+        let reader = Task { [weak self, events = core.events] in
             for await event in events {
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 await receiveEvent(event)
             }
         }
+        eventReader = reader
+        return reader
     }
 
     public func receiveEvent(_ json: String) async {

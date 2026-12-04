@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MainWindow: View {
     @Bindable var model: SessionModel
+    var usesTemporaryData = false
     @State private var showCreateVault = false
     @FocusState private var credentialListFocused: Bool
     @State private var didFocusCredentialList = false
@@ -19,8 +20,11 @@ struct MainWindow: View {
         } content: {
             credentials
                 .navigationTitle(Sidebar.categoryTitle(model.kind))
+                #if DEBUG
+                .navigationSubtitle(usesTemporaryData ? "Temporary data" : "")
+                #endif
                 .navigationSplitViewColumnWidth(DS.list)
-                .toolbarBackgroundVisibility(model.items.isEmpty ? .hidden : .automatic, for: .windowToolbar)
+                .toolbarBackgroundVisibility(hideToolbarBackground ? .hidden : .automatic, for: .windowToolbar)
         } detail: {
             if let item = model.selectedItem {
                 DetailView(item: item)
@@ -49,6 +53,10 @@ struct MainWindow: View {
         } message: {
             Text(model.error?.userMessage ?? "")
         }
+    }
+
+    private var hideToolbarBackground: Bool {
+        model.session?.state != .unlocked || (model.items.isEmpty && model.query.isEmpty && model.kind == nil)
     }
 
     private var showError: Binding<Bool> {

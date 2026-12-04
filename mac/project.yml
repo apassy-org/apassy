@@ -11,9 +11,11 @@ settingGroups:
     ARCHS: arm64
     SWIFT_INCLUDE_PATHS: "$(SRCROOT)/../crates/apassy-mac-core/include"
     APASSY_MAC_CORE_BUILD_DIR: "$(SRCROOT)/../crates/apassy-mac-core/build/$(CONFIGURATION)"
+    LIBRARY_SEARCH_PATHS:
+      - "$(inherited)"
+      - "$(APASSY_MAC_CORE_BUILD_DIR)"
     OTHER_LDFLAGS:
       - "$(inherited)"
-      - "$(APASSY_MAC_CORE_BUILD_DIR)/libapassy_mac_core.a"
       - "-Wl,@$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     SWIFT_VERSION: "6.0"
@@ -26,6 +28,8 @@ targets:
     sources: [Apassy]
     dependencies:
       - package: ApassyMacKit
+      - sdk: ./libapassy_mac_core.a
+        root: APASSY_MAC_CORE_BUILD_DIR
     preBuildScripts:
       - name: Build Apassy Mac core
         script: |
@@ -34,6 +38,9 @@ targets:
           profile=release
           if [ "$CONFIGURATION" = Debug ]; then profile=debug; fi
           "$SRCROOT/../scripts/build-mac-core.sh" "$profile"
+        outputFiles:
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/libapassy_mac_core.a"
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt"
         basedOnDependencyAnalysis: false
     settings:
       groups: [MacCoreLink]
@@ -51,6 +58,8 @@ targets:
     sources: [ApassyCoreSmoke, Apassy/FFITransport.swift]
     dependencies:
       - package: ApassyMacKit
+      - sdk: ./libapassy_mac_core.a
+        root: APASSY_MAC_CORE_BUILD_DIR
       - target: Apassy
         link: false
     settings:

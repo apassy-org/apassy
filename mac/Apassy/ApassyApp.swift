@@ -10,7 +10,7 @@ struct ApassyApp: App {
 
     var body: some Scene {
         Window("Apassy", id: "main") {
-            MainWindow(model: model)
+            MainWindow(model: model, usesTemporaryData: delegate.usesTemporaryData)
         }
         .defaultSize(width: 840, height: 560)
         .commands {
@@ -27,8 +27,16 @@ struct ApassyApp: App {
 
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
-    let model = SessionModel(core: MacCore(transport: makeTransport()))
+    let model: SessionModel
+    let usesTemporaryData: Bool
     private var monitor: Any?
+
+    override init() {
+        let (transport, temporary) = Self.makeTransport()
+        model = SessionModel(core: MacCore(transport: transport))
+        usesTemporaryData = temporary
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.startEventReader()
@@ -46,17 +54,25 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor = nil
     }
 
-    private static func makeTransport() -> any CoreTransport {
+    private static func makeTransport() -> (any CoreTransport, Bool) {
+        let process = ProcessInfo.processInfo
         #if DEBUG
-        let arguments = ProcessInfo.processInfo.arguments
+        let arguments = process.arguments
         if let flag = arguments.firstIndex(of: "-ApassyFakeCore"),
            arguments.dropFirst(flag + 1).first == "YES" {
-            let fixture = ProcessInfo.processInfo.environment["APASSY_FAKE_STATE"]
-            return FakeTransport(state: fixture.flatMap(Session.State.init(rawValue:)) ?? .noVault)
+            let fixture = process.environment["APASSY_FAKE_STATE"]
+            return (FakeTransport(state: fixture.flatMap(Session.State.init(rawValue:)) ?? .noVault), false)
         }
+        let debug = true
+        #else
+        let debug = false
         #endif
-        if let transport = try? FFITransport() { return transport }
-        return UnavailableTransport()
+        do {
+            let configuration = try CoreConfiguration.forApp(debug: debug, environment: process.environment)
+            return (try FFITransport(configuration: configuration), configuration.usesTemporaryData)
+        } catch {
+            return (UnavailableTransport(), false)
+        }
     }
 }
 
