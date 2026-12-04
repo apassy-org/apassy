@@ -132,7 +132,7 @@ public final class ItemEditModel: OwnerCheckHandling {
         if selectedID != nil { selectedVaultPath = path }
         // The session reply has no epoch. Rust only returns attempts for the
         // current epoch, including when a vault is reopened at the same path.
-        if revealed != nil, pending == nil, let attempt = latestAttempt {
+        if pending == nil, let attempt = latestAttempt {
             do {
                 _ = try await core.itemAttempt(attempt)
             } catch let error as ItemEditFailure where error.code == "not_found" || error.code == "locked" {

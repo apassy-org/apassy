@@ -81,7 +81,8 @@ import Testing
 
 @MainActor
 @Test func productionAsksForAnOwnerCheckOnlyWhenTurnedOff() async throws {
-    let core = MacCore(transport: FakeTransport(state: .unlocked))
+    let fake = FakeTransport(state: .unlocked)
+    let core = MacCore(transport: fake)
     let model = ItemEditModel(core: core)
     model.start()
     defer { model.stop() }
@@ -97,6 +98,12 @@ import Testing
     let check = try await waitForCheck(model)
     await model.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: check.checkID)
     #expect(try await !core.itemActions(id: 12).production)
+
+    await fake.register(op: "item_attempt") { fake, _ in
+        try fake.failure("not_found", "The credential action ended.")
+    }
+    await model.receive(CoreEvent(topics: ["session"]))
+    #expect(model.status == .idle)
 }
 
 @MainActor
