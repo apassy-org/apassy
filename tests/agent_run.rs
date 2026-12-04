@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -198,13 +199,17 @@ fn with_vault<T>(fx: &Fixture, f: impl FnOnce(&mut Vault) -> T) -> T {
 }
 
 fn start_tracked_run(fx: &Fixture, id: &str) -> UnixStream {
+    start_tracked_run_for(fx, id, &fx.token)
+}
+
+fn start_tracked_run_for(fx: &Fixture, id: &str, token: &str) -> UnixStream {
     let mut stream = UnixStream::connect(&fx.socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(8)))
         .unwrap();
     let request = WireRequest {
         v: 0,
-        token: fx.token.clone(),
+        token: token.to_owned(),
         host_session: None,
         action: Action::Tracked {
             operation_id: id.into(),
@@ -243,9 +248,13 @@ fn tracked_status(fx: &Fixture, id: &str, token: &str) -> WireResponse {
 }
 
 fn wait_for_locked_status(fx: &Fixture, id: &str) -> Value {
+    wait_for_locked_status_for(fx, id, &fx.token)
+}
+
+fn wait_for_locked_status_for(fx: &Fixture, id: &str, token: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(result) = tracked_status(fx, id, &fx.token).result {
+        if let Some(result) = tracked_status(fx, id, token).result {
             return result;
         }
         assert!(Instant::now() < deadline, "the run did not wait for unlock");
@@ -302,16 +311,169 @@ fn locked_run_routes_to_the_bouncer_after_unlock() {
 
 #[test]
 fn locked_run_expires_with_the_normal_question_timeout() {
-    let fx = fixture(ExecMode::Ask, Duration::from_millis(400));
+    let fx = fixture(ExecMode::Ask, Duration::from_secs(2));
     with_vault(&fx, |v| v.lock().unwrap());
     let id = "a".repeat(32);
     let reply = tracked_reply(start_tracked_run(&fx, &id));
     assert_eq!(code(&reply), "approval_timeout");
     assert_eq!(
         reply.error.unwrap().message,
-        "The owner did not decide in 0.4 seconds."
+        "The owner did not unlock Apassy in 2 seconds."
+    );
+    let (closed, _) = fx.broker.approvals().ends_since(0);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].agent, "Unverified agent");
+    assert_eq!(
+        closed[0].outcome,
+        apassy::broker::approvals::ApprovalOutcome::TimedOut
     );
     assert_eq!(code(&tracked_status(&fx, &id, &fx.token)), "vault_locked");
+}
+
+#[test]
+fn locked_run_keeps_its_deadline_when_it_becomes_a_question() {
+    let timeout = Duration::from_secs(8);
+    let fx = fixture(ExecMode::Ask, timeout);
+    with_vault(&fx, |v| v.lock().unwrap());
+    let id = "a".repeat(32);
+    let stream = start_tracked_run(&fx, &id);
+    wait_for_locked_status(&fx, &id);
+    let spent = Duration::from_secs(1);
+    std::thread::sleep(spent);
+    with_vault(&fx, |v| v.unlock(PASS).unwrap());
+
+    let approvals = fx.broker.approvals();
+    let question = first_pending(approvals);
+    let (_, left) = approvals.pending_with_left().pop().unwrap();
+    assert!(
+        left <= timeout - spent,
+        "question got a new deadline: {left:?}"
+    );
+    assert!(approvals.deny(question.id));
+    assert_eq!(code(&tracked_reply(stream)), "approval_denied");
+}
+
+#[test]
+fn locked_run_authenticates_the_token_after_unlock() {
+    let fx = fixture(ExecMode::Ask, Duration::from_secs(8));
+    with_vault(&fx, |v| {
+        v.revoke_agent(fx.agent_id).unwrap();
+        v.lock().unwrap();
+    });
+    let id = "a".repeat(32);
+    let stream = start_tracked_run(&fx, &id);
+    wait_for_locked_status(&fx, &id);
+    with_vault(&fx, |v| v.unlock(PASS).unwrap());
+    assert_eq!(code(&tracked_reply(stream)), "unauthenticated");
+    assert!(fx.broker.approvals().pending().is_empty());
+}
+
+#[test]
+fn locked_run_cancels_with_the_matching_operation_and_token() {
+    let fx = fixture(ExecMode::Ask, Duration::from_secs(8));
+    with_vault(&fx, |v| v.lock().unwrap());
+    let id = "a".repeat(32);
+    let stream = start_tracked_run(&fx, &id);
+    wait_for_locked_status(&fx, &id);
+    let cancel = |token| {
+        client::send(
+            &fx.socket,
+            token,
+            Action::CancelOperation {
+                operation_id: id.clone(),
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(code(&cancel("other-token")), "vault_locked");
+    assert!(tracked_status(&fx, &id, &fx.token).ok);
+    let receipt = cancel(&fx.token).result.unwrap();
+    assert_eq!(receipt["state"], "completed");
+    assert_eq!(receipt["cancellation_requested"], true);
+    assert_eq!(receipt["may_have_run"], false);
+    assert_eq!(receipt["outcome"]["code"], "cancelled");
+    assert_eq!(code(&tracked_reply(stream)), "cancelled");
+    assert_eq!(code(&tracked_status(&fx, &id, &fx.token)), "vault_locked");
+}
+
+#[derive(Debug)]
+struct PausedBouncer {
+    arrived: std::sync::mpsc::Sender<()>,
+    release: AtomicBool,
+}
+
+impl ModelGate for PausedBouncer {
+    fn before_model(&self) -> Result<(), String> {
+        self.arrived.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !self.release.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "the test did not release the bouncer"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn locked_runs_share_the_per_agent_limit_after_unlock() {
+    let bouncer = common::fake_bouncer(&[]);
+    let (arrived, calls) = std::sync::mpsc::channel();
+    let gate = Arc::new(PausedBouncer {
+        arrived,
+        release: AtomicBool::new(false),
+    });
+    let fx = fixture_with(
+        ExecMode::Bouncer,
+        Duration::from_secs(12),
+        Some(&bouncer.url),
+        Some(gate.clone()),
+    );
+    with_vault(&fx, |v| {
+        v.set_declaration(
+            fx.item_id,
+            &Declaration {
+                project: "project".into(),
+                environment: Environment::Development,
+                risk: RiskLevel::Low,
+                scope: Scope::ReadOnly,
+                reversibility: Reversibility::Reversible,
+            },
+        )
+        .unwrap();
+        v.lock().unwrap();
+    });
+    let streams: Vec<_> = (0..3)
+        .map(|i| {
+            let id = format!("{i:032x}");
+            let stream = start_tracked_run(&fx, &id);
+            wait_for_locked_status(&fx, &id);
+            stream
+        })
+        .collect();
+    let fourth = format!("{:032x}", 3);
+    let reply = tracked_reply(start_tracked_run(&fx, &fourth));
+    assert_eq!(code(&reply), "busy");
+    assert!(
+        reply
+            .error
+            .unwrap()
+            .message
+            .contains("3 runs per agent token")
+    );
+    with_vault(&fx, |v| v.unlock(PASS).unwrap());
+    for _ in 0..3 {
+        calls.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let reply = tracked_reply(start_tracked_run(&fx, &fourth));
+    gate.release.store(true, Ordering::Release);
+    assert_eq!(code(&reply), "busy");
+    for stream in streams {
+        let reply = tracked_reply(stream);
+        assert!(reply.ok, "{reply:?}");
+    }
 }
 
 #[test]
@@ -345,14 +507,15 @@ fn locked_runs_are_capped_and_disconnect_releases_a_slot() {
     let mut streams = Vec::new();
     for i in 0..8 {
         let id = format!("{i:032x}");
-        streams.push(start_tracked_run(&fx, &id));
-        wait_for_locked_status(&fx, &id);
+        let token = format!("test-token-{}", i / 3);
+        streams.push(start_tracked_run_for(&fx, &id, &token));
+        wait_for_locked_status_for(&fx, &id, &token);
     }
     let ninth = format!("{:032x}", 8);
     assert_eq!(code(&tracked_reply(start_tracked_run(&fx, &ninth))), "busy");
     drop(streams.pop());
     let deadline = Instant::now() + Duration::from_secs(3);
-    while tracked_status(&fx, &format!("{:032x}", 7), &fx.token).ok {
+    while tracked_status(&fx, &format!("{:032x}", 7), "test-token-2").ok {
         assert!(
             Instant::now() < deadline,
             "the disconnect did not release a slot"

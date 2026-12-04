@@ -56,14 +56,16 @@ The thin path contains these parts:
 ## Amendment 2026-12-04 — Runs that arrive while the vault is locked (R7)
 
 A local socket run that arrives while the selected vault is locked waits for
-unlock. The queue holds at most eight such runs. A full queue returns `busy`.
+unlock. The queue holds at most eight such runs, with at most three per presented
+token. A full queue returns `busy`.
 The normal question deadline applies from the start of the unlock wait.
-An expired wait returns `approval_timeout`.
+An expired wait returns `approval_timeout`. The panel shows that the wait expired.
 
 The broker uses no vault data for admission and reads no item data while locked.
 The panel shows a generic run request and offers vault unlock. An operation status
 lookup with the same operation ID and token reports “Waiting for the owner to unlock
-Apassy.” The waiting run's socket still returns one final reply.
+Apassy.” A cancellation with the same ID and token removes the wait and prevents
+the run. The waiting run's socket still returns one final reply.
 
 After unlock, the broker authenticates the agent and applies the normal run rules.
 The bouncer or a remembered answer can allow the run. A run that needs an answer

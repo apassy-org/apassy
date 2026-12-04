@@ -19,7 +19,7 @@ use crate::vault::Vault;
 const RETENTION: Duration = Duration::from_secs(15 * 60);
 const MAX_RECORDS: usize = 256;
 pub(super) const MAX_ACTIVE: usize = 8;
-const MAX_AGENT_ACTIVE: usize = 3;
+pub(super) const MAX_AGENT_ACTIVE: usize = 3;
 const MAX_AGENT_RECORDS: usize = 64;
 
 type Scope = ([u8; 32], u64);
@@ -217,20 +217,35 @@ impl Operations {
         mac.sign().as_ref().try_into().expect("SHA-256")
     }
 
+    fn unlock_token_key(&self, token: &str) -> [u8; 32] {
+        let mut mac = hmac::Context::with_key(&self.digest_key);
+        mac.update(b"unlock token\0");
+        mac.update(token.as_bytes());
+        mac.sign().as_ref().try_into().expect("SHA-256")
+    }
+
     fn wait_for_unlock<'a>(
         ctx: &'a BrokerContext,
         mut guard: VaultGuard<'a>,
         instance: Arc<()>,
         status_key: [u8; 32],
+        token_key: [u8; 32],
         disconnected: &impl Fn() -> bool,
     ) -> Result<(VaultGuard<'a>, UnlockWait<'a>), WireResponse> {
-        let wait = match ctx.approvals.admit_unlock_wait(
+        let mut wait = match ctx.approvals.admit_unlock_wait(
             ctx.approval_timeout,
             status_key,
+            token_key,
             Arc::clone(&instance),
         ) {
             Ok(wait) => wait,
             Err(UnlockRefusal::Closed) => return Err(unlock_invalidated()),
+            Err(UnlockRefusal::TokenLimit) => {
+                return Err(WireResponse::failure(
+                    "busy",
+                    format!("At most {MAX_AGENT_ACTIVE} runs per agent token can wait for unlock."),
+                ));
+            }
             Err(UnlockRefusal::Full) => {
                 return Err(WireResponse::failure(
                     "busy",
@@ -242,7 +257,7 @@ impl Operations {
         ctx.approvals.announce_unlock_wait();
         loop {
             guard = decide::lock(&ctx.vault);
-            let result = if disconnected() {
+            let result = if wait.cancelled() || disconnected() {
                 Some(cancelled_response())
             } else if !wait.pending()
                 || guard
@@ -251,11 +266,17 @@ impl Operations {
             {
                 Some(unlock_invalidated())
             } else if Instant::now() >= wait.deadline {
+                wait.finish(true);
+                let timeout = ctx
+                    .approval_timeout
+                    .as_secs()
+                    .saturating_add(u64::from(ctx.approval_timeout.subsec_nanos() != 0));
                 Some(WireResponse::failure(
                     "approval_timeout",
-                    super::run::owner_timeout(ctx.approval_timeout),
+                    format!("The owner did not unlock Apassy in {timeout} seconds."),
                 ))
             } else if guard.as_ref().is_some_and(|v| !v.is_locked()) {
+                wait.finish(false);
                 return Ok((guard, wait));
             } else {
                 None
@@ -339,11 +360,19 @@ impl Operations {
         }
         let mut guard = decide::lock(&ctx.vault);
         let mut unlock_wait = None;
-        if let Some(vault) = guard.as_ref().filter(|v| v.is_locked()) {
+        if let Some(vault) = guard.as_ref() {
             let status_key = self.unlock_status_key(id, &request.token);
-            if matches!(action, Some(Action::Run { .. })) {
+            if vault.is_locked() && matches!(action, Some(Action::Run { .. })) {
                 let instance = Arc::clone(vault.instance());
-                match Self::wait_for_unlock(ctx, guard, instance, status_key, disconnected) {
+                let token_key = self.unlock_token_key(&request.token);
+                match Self::wait_for_unlock(
+                    ctx,
+                    guard,
+                    instance,
+                    status_key,
+                    token_key,
+                    disconnected,
+                ) {
                     Ok((unlocked, wait)) => {
                         guard = unlocked;
                         unlock_wait = Some(wait);
@@ -356,18 +385,30 @@ impl Operations {
             } else if matches!(request.action, Action::OperationStatus { .. })
                 && ctx.approvals.has_unlock_wait(status_key, vault.instance())
             {
-                let mut reply = receipt(
+                return unlock_receipt(
                     id,
                     &State {
                         waiting: true,
                         ..State::default()
                     },
+                    Some(super::reasons::WAITING_FOR_UNLOCK),
                 );
-                if let Some(result) = &mut reply.result {
-                    result["message"] = json!(super::reasons::WAITING_FOR_UNLOCK);
-                    result["retention_seconds"] = json!(0);
-                }
-                return reply;
+            } else if matches!(request.action, Action::CancelOperation { .. })
+                && ctx
+                    .approvals
+                    .cancel_unlock_wait(status_key, vault.instance())
+            {
+                drop(guard);
+                ctx.approvals.notify_watchers();
+                return unlock_receipt(
+                    id,
+                    &State {
+                        cancelled: true,
+                        outcome: Some(summary(&cancelled_response())),
+                        ..State::default()
+                    },
+                    None,
+                );
             }
         }
         // Keep the vault selected at unlock through authentication. Release it before
@@ -722,6 +763,17 @@ fn receipt(id: &str, state: &State) -> WireResponse {
     }));
     response.operation_id = Some(id.to_owned());
     response
+}
+
+fn unlock_receipt(id: &str, state: &State, message: Option<&str>) -> WireResponse {
+    let mut reply = receipt(id, state);
+    if let Some(result) = &mut reply.result {
+        result["retention_seconds"] = json!(0);
+        if let Some(message) = message {
+            result["message"] = json!(message);
+        }
+    }
+    reply
 }
 
 /// Deliberately omit stdout, stderr, names, paths, network data, parameters, and

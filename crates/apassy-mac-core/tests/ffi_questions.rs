@@ -317,6 +317,7 @@ fn locked_run_waits_then_uses_the_normal_question() {
     assert_eq!(waiting["credentials"], json!([]));
     assert_eq!(waiting["agent"], "Unverified agent");
     assert_eq!(waiting["command"], "");
+    assert_eq!(waiting["action"], "");
     assert_eq!(waiting["answers"]["once"], false);
     assert!(!run.is_finished());
     assert_eq!(
@@ -600,6 +601,25 @@ fn closed_history_ends_at_lock_and_vault_switch() {
     assert_eq!(client.questions()["closed"], json!([]));
     client.ok(json!({"op":"unlock","passphrase":PASS}));
     assert_eq!(client.questions()["closed"], json!([]));
+}
+
+#[test]
+fn switch_from_a_locked_vault_ends_the_unlock_wait() {
+    let fixture = Fixture::new();
+    let client = &fixture.client;
+    let other = fixture.dir.path().join("locked-switch.apassy");
+    drop(Vault::create(&other, PASS).unwrap());
+    client.ok(json!({"op":"lock"}));
+    let run = fixture.run();
+    assert_eq!(client.question()["waiting_for_unlock"], true);
+    client.ok(json!({"op":"vault_open","path":other}));
+    assert_eq!(client.questions()["questions"], json!([]));
+    assert_eq!(
+        run.join().unwrap().unwrap().error.unwrap().code,
+        "approval_invalidated"
+    );
+    client.ok(json!({"op":"unlock","passphrase":PASS}));
+    assert_eq!(client.questions()["questions"], json!([]));
 }
 
 // The model is ready but cannot decide the run. The broker asks the owner and

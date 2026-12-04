@@ -150,7 +150,7 @@ const MAX_LABEL_BYTES: usize = 64;
 const OWNER_APPROVED_ON_IPHONE: &str = "Owner approved on the iPhone";
 const INVALIDATED: &str = "The vault was locked, or Apassy stopped, before the run started. The approval is not valid. Send the request again after the owner unlocks the vault.";
 
-pub(super) fn owner_timeout(timeout: std::time::Duration) -> String {
+fn owner_timeout(timeout: std::time::Duration) -> String {
     format!(
         "The owner did not decide in {:.1} seconds.",
         timeout.as_secs_f32()

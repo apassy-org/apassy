@@ -14,7 +14,7 @@ use crate::broker::action_kind::ActionKind;
 use crate::broker::approvals::{
     AnswerKind, ApprovalOutcome, ApprovalQueue, ApprovalRefusal, CheckMethod, EndNote,
     LocalWindowSource, OwnerAction, OwnerAuthError, OwnerCheck, OwnerGate, OwnerProof, PendingRun,
-    QuestionInfo, shell_words,
+    QuestionInfo, UNVERIFIED_AGENT, shell_words,
 };
 use crate::broker::route_diagnostics::ReasonKind;
 use crate::native::AuthCancel;
@@ -171,14 +171,17 @@ impl QuestionDesk {
             || (Vec::new(), Vec::new()),
             |queue| {
                 if locked {
-                    let waiting = queue.unlock_waits();
+                    let crate::broker::approvals::LockedQuestions {
+                        waiting,
+                        closed: ends,
+                    } = queue.locked_questions();
                     let count = waiting.len();
                     let questions = waiting
                         .into_iter()
                         .enumerate()
                         .map(|(index, (id, left))| unlock_entry(id, index + 1, count, left))
                         .collect();
-                    return (questions, Vec::new());
+                    return (questions, ends.into_iter().map(closed).collect());
                 }
                 let pending = state.ordered(queue);
                 let count = pending.len();
@@ -622,12 +625,12 @@ fn entry(run: &PendingRun) -> Value {
 fn unlock_entry(id: u64, position: usize, count: usize, left: Duration) -> Value {
     let mut entry = json!({
         "id": id,
-        "agent": "Unverified agent",
+        "agent": UNVERIFIED_AGENT,
         "credentials": [],
         "title": "Unlock Apassy to continue.",
         "project": null,
         "project_text": "",
-        "action": "change",
+        "action": "",
         "hosts": [],
         "reason": ReasonKind::Other,
         "why": "",

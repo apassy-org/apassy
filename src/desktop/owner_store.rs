@@ -701,6 +701,8 @@ impl OwnerSession {
         let vault = slot
             .as_mut()
             .ok_or_else(|| fail("vault_locked", "No vault file is open."))?;
+        // The passphrase and Touch ID paths both keep the selected vault. Its
+        // broker waits continue after unlock and go through the normal checks.
         vault
             .unlock(passphrase)
             .map_err(|error| unlock_err(error, vault.path()))?;
