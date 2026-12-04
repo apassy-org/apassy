@@ -162,7 +162,7 @@ private struct RequestCard: View {
         case .passphrase(let check):
             passphrase(
                 action: model.tray.answer == .inProject ? "Allow in Project" : "Allow Once",
-                error: check.error?.message,
+                error: check.error == .touchIDFailed ? "Touch ID failed. Enter the passphrase." : check.error?.message,
                 checkID: check.checkID
             )
             .id(check.checkID)
@@ -221,15 +221,18 @@ private struct RequestCard: View {
                 .fixedSize()
                 .help("Deny (⌘⌫)")
                 .disabled(model.isSending)
-            PullDown(
-                project: question.project?.label ?? "Project",
-                scopes: model.isSending ? [] : model.scopes,
-                production: question.answers.inProject?.production == true,
-                open: { model.projectMenuDidOpen(for: question) },
-                dismiss: { Task { await model.projectMenuDidClose(for: question) } },
-                select: { scope in Task { await model.answer(.inProject, scope: scope, for: question) } }
-            )
-            .fixedSize()
+            if !model.scopes.isEmpty {
+                PullDown(
+                    project: question.project?.label ?? "Project",
+                    scopes: model.scopes,
+                    production: question.answers.inProject?.production == true,
+                    isEnabled: !model.isSending,
+                    open: { model.projectMenuDidOpen(for: question) },
+                    dismiss: { Task { await model.projectMenuDidClose(for: question) } },
+                    select: { scope in Task { await model.answer(.inProject, scope: scope, for: question) } }
+                )
+                .fixedSize()
+            }
             Button("Allow Once") { submitAnswer(.once) }
                 .buttonStyle(.borderedProminent)
                 .fixedSize()
