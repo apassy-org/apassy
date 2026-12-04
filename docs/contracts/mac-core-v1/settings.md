@@ -1,3 +1,52 @@
 # Settings operations
 
-Ops come with slice S7.
+The Settings domain reports device policy, automatic approvals, notifications, and
+backup availability. See [settings.json](fixtures/settings.json) for examples.
+
+## Read the settings
+
+- `settings` returns `security`, `approvals`, `vault`, and `notifications`.
+  - `security` is available while the vault is locked. Rust supplies policy
+    codes and labels. `storable` says whether the native helper can save a policy.
+  - Approval totals cover the local calendar day. They count model decisions,
+    requests that asked the owner, and readiness errors or unanswered requests.
+    The reasons cover this process's lifetime. Learning counts cover active
+    patterns and patterns that need more answers.
+  - When the vault is locked, `vault`, `approvals.today`, `approvals.reasons`, and
+    `approvals.learning` are null.
+- `settings_visibility` takes `visible: bool`. While visible, the host checks the
+  model server state every two seconds and emits the Settings topic after a change.
+
+## Change the settings
+
+| Operation | Request fields | Result |
+| --- | --- | --- |
+| `set_lock_after` | `value` | `{}` |
+| `set_ask_touch_id` | `old`, `value` | `{ "value": "…" }` |
+| `touch_id_unlock_on` | `passphrase` | `{}` |
+| `touch_id_unlock_off` | | `{}` |
+| `change_passphrase` | `current`, `new`, `repeat` | `{}` |
+| `bouncer_start`, `bouncer_stop` | | `{}` |
+| `settings_notify` | `action` of `allow`, `open`, or `refresh` | `{}` |
+| `backup` | Absolute destination `path` | `{ "locked": true }` |
+| `restore` | Absolute `backup` path, new vault `name`, and backup `passphrase` | `{ "vault": { "id": "…", "name": "…" }, "state": "locked" }` |
+
+A policy value must match a code in the snapshot. Auto-lock needs no owner check.
+Changing the Touch ID interval and making a backup use the local owner window.
+When the window gives no proof, the host emits a check with subject `settings`.
+The shell must finish the check on its owner-check queue. The original command
+waits for the check. A stale vault or old policy returns `changed`.
+
+A backup needs an unlocked vault. Backup locks it and ends waiting requests and CLI
+sessions. The backup uses the vault's passphrase at the time of the backup.
+Restore uses that passphrase as proof. It can start with any vault state and
+registers a new locked vault. It revokes backed up agent authority. Changing a
+passphrase ends waiting requests and removes the old Touch ID unlock key.
+
+Passphrases are accepted only in the listed requests. Rust uses typed, zeroizing
+fields. Replies and events contain no passphrases. The `settings` topic tells
+the app to read the snapshot again. A vault change also emits `session`.
+
+Error codes include `invalid_input`, `no_vault`, `locked`, `unavailable`,
+`changed`, `cancelled`, `owner_check_failed`, `busy`, `wrong_passphrase`,
+`not_a_backup`, `exists`, `io`, and `internal`.

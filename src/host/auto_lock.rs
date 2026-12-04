@@ -28,7 +28,7 @@ impl LockPolicy {
         Self::FourHours,
         Self::Session,
     ];
-    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "desktop", target_os = "macos"))]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Never => "Never",

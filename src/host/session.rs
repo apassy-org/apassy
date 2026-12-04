@@ -195,6 +195,16 @@ impl Host {
         }
     }
 
+    /// Record a successful explicit keychain write, superseding an older read.
+    pub(super) fn note_touch_id_setting(&mut self, enabled: bool) {
+        self.touch_id.setting = self.session.vault_path().map(|path| CachedSetting {
+            path,
+            enabled,
+            refresh: None,
+        });
+        (self.waker)(Topic::Session);
+    }
+
     pub(super) fn refresh_touch_id_setting(&mut self) {
         let Some((helper, path)) = self.helper.clone().zip(self.session.vault_path()) else {
             self.touch_id.setting = None;

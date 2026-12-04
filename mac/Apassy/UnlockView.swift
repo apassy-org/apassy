@@ -5,6 +5,8 @@ struct UnlockView: View {
     let model: SessionModel
     @State private var passphrase = ""
     @State private var showPassphrase = false
+    @State private var offersRecovery = false
+    @State private var showForgot = false
     @FocusState private var passphraseFocused: Bool
 
     private var offersTouchID: Bool {
@@ -38,6 +40,11 @@ struct UnlockView: View {
                 .buttonStyle(.link)
                 .disabled(model.isWorking)
             }
+            if offersRecovery, showsField {
+                Button("Forgot Passphrase?") { showForgot = true }
+                    .buttonStyle(.link)
+                    .disabled(model.isWorking)
+            }
             if let error = model.error {
                 Text(model.touchIDUnlockUnavailable ? "Touch ID is not available. Enter your passphrase." : error.userMessage)
                     .font(.callout)
@@ -46,7 +53,8 @@ struct UnlockView: View {
             }
         }
         .onChange(of: showsField, initial: true) { passphraseFocused = showsField }
-        .onChange(of: model.error) {
+        .onChange(of: model.error, initial: true) {
+            if model.error == .wrongPassphrase { offersRecovery = true }
             if model.touchIDUnlockUnavailable || model.error == .needsPassphrase {
                 showPassphrase = true
             }
@@ -54,6 +62,10 @@ struct UnlockView: View {
         .onChange(of: model.session?.vault?.path) {
             passphrase = ""
             showPassphrase = false
+            offersRecovery = false
+        }
+        .sheet(isPresented: $showForgot, onDismiss: { passphraseFocused = showsField }) {
+            ForgotPassphraseSheet(vault: model.session?.vault?.name ?? "the vault", session: model)
         }
     }
 

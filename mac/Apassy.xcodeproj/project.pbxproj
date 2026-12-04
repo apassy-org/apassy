@@ -16,13 +16,17 @@
 		1C58527060F6D007238684CA /* HistoryRoot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FF3BC77B2E90DF22D8CBD07 /* HistoryRoot.swift */; };
 		1C73461A091A8F01B5EFD25D /* SharingRoot.swift in Sources */ = {isa = PBXBuildFile; fileRef = E323C86F8602AAD2BBD511FA /* SharingRoot.swift */; };
 		1CF35548E61B5050B321557F /* MainWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95E65CF43A8648C2FF3AFD78 /* MainWindow.swift */; };
+		285C5FFD963E3B0908BD5AB0 /* DevicesPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = 461F9D66ED0A98481C2886A7 /* DevicesPane.swift */; };
 		2AFA3E7E8B89BD4284D261D3 /* FFITransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B99DC8B085A86547EC03ED0 /* FFITransport.swift */; };
 		2B1A7C564308941B5BF7CDEA /* AgentsRoot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81D2C9F0B6258E3D839A9C62 /* AgentsRoot.swift */; };
 		2C1E2A9A87D6969A04C61E62 /* libapassy_mac_core.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 3938163BBBEF73C453C0D3D5 /* libapassy_mac_core.a */; };
 		3545A49FD1E7CE5CCB6714B8 /* ItemEditSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F451F383D11DE546CD4CFD85 /* ItemEditSheet.swift */; };
 		36C6DA49DABF3F5F91F24A95 /* NewCredentialSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A27992F3DCE66F102371EF3C /* NewCredentialSheet.swift */; };
 		52B459739F748E7ED73ABF8C /* ApassyMacKit in Frameworks */ = {isa = PBXBuildFile; productRef = 71CB1861BEBD1E8F252179CD /* ApassyMacKit */; };
+		5628BF6E9B08133E474857C7 /* SettingsSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CEF5CD4879E7F7015AC3D6B /* SettingsSheets.swift */; };
 		56A1888EBF8FAD6B887E17D8 /* RequestPanelPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E4059B6F93CD58D396E2645 /* RequestPanelPreviews.swift */; };
+		5EF6E5EA4AFEC9D4C5EA35B6 /* ForgotPassphraseSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7DBC18B58351AD3D0BECC5A /* ForgotPassphraseSheet.swift */; };
+		6093F6C2017FA216F16E6224 /* SettingsPanes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74D58C635B87A02DE7BB2B17 /* SettingsPanes.swift */; };
 		6C16EDFDA91DFDA1860F22D4 /* libapassy_mac_core.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 3938163BBBEF73C453C0D3D5 /* libapassy_mac_core.a */; };
 		73B4D6603B17B79F763F2CE6 /* AgentTokenView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 378E3FC3072B7AE37F0F664F /* AgentTokenView.swift */; };
 		74872DA9ED35100EE3EEB8F4 /* SettingsRoot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27E2DB1C7BEF0C93C3EE289A /* SettingsRoot.swift */; };
@@ -37,6 +41,7 @@
 		9C63133E2FF7EE557D491A2D /* RequestPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 502F955B4FF284CBEA0D4903 /* RequestPanelView.swift */; };
 		9FEA67F6F1FAD366BC32C984 /* RequestPanelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC1A2742C35A0FEF0659CD85 /* RequestPanelController.swift */; };
 		A1DBCF22B80C93F78D7FBD81 /* DetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8EB8BA66747689E3D4D9329 /* DetailView.swift */; };
+		A8A2FCD062F59AADA00415D2 /* SyncSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = D40B46723D857FCCA790FB89 /* SyncSection.swift */; };
 		A8FF75E8D84B5360DDD30590 /* AddAgentSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF8627B8422421899D8AB566 /* AddAgentSheet.swift */; };
 		AEBCEE400B2B552332EF62C3 /* ApassyMacKit in Frameworks */ = {isa = PBXBuildFile; productRef = DFECDE15CB9B01C14AC782CC /* ApassyMacKit */; };
 		AFD390E7431BF6A305FB0D3C /* ApassyApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47E0968C8596503570B75317 /* ApassyApp.swift */; };
@@ -79,6 +84,7 @@
 		3938163BBBEF73C453C0D3D5 /* libapassy_mac_core.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; name = libapassy_mac_core.a; path = ./libapassy_mac_core.a; sourceTree = APASSY_MAC_CORE_BUILD_DIR; };
 		3D11C81C668BCAAA6D2CEB65 /* HistoryDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryDetailView.swift; sourceTree = "<group>"; };
 		3FFBD405346B907D73C87A5B /* AgentsList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentsList.swift; sourceTree = "<group>"; };
+		461F9D66ED0A98481C2886A7 /* DevicesPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesPane.swift; sourceTree = "<group>"; };
 		47E0968C8596503570B75317 /* ApassyApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApassyApp.swift; sourceTree = "<group>"; };
 		47E5394A3C7644DDF4338746 /* ItemActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ItemActions.swift; sourceTree = "<group>"; };
 		48A77997B55202F27DE28171 /* UnlockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnlockView.swift; sourceTree = "<group>"; };
@@ -89,7 +95,9 @@
 		6C9263FA7D7B68AF4F49872F /* AgentDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentDetailView.swift; sourceTree = "<group>"; };
 		6E4059B6F93CD58D396E2645 /* RequestPanelPreviews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RequestPanelPreviews.swift; sourceTree = "<group>"; };
 		74730D549F666DCB5E9C44AA /* RemoveAgentSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoveAgentSheet.swift; sourceTree = "<group>"; };
+		74D58C635B87A02DE7BB2B17 /* SettingsPanes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsPanes.swift; sourceTree = "<group>"; };
 		7CC7CC444304009D08E7F062 /* ItemConfirmSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ItemConfirmSheet.swift; sourceTree = "<group>"; };
+		7CEF5CD4879E7F7015AC3D6B /* SettingsSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsSheets.swift; sourceTree = "<group>"; };
 		81D2C9F0B6258E3D839A9C62 /* AgentsRoot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentsRoot.swift; sourceTree = "<group>"; };
 		84BB02FDD8F5F98A83AB77F9 /* PullDown.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PullDown.swift; sourceTree = "<group>"; };
 		898B0F9B6C57D77B811AB4EE /* DomainEnvironment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DomainEnvironment.swift; sourceTree = "<group>"; };
@@ -107,6 +115,8 @@
 		CBD9B3A4F219C092F39508F6 /* GlobalHotKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalHotKey.swift; sourceTree = "<group>"; };
 		CF9FA517E7054FF501D18AA9 /* ScreenLockObserver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenLockObserver.swift; sourceTree = "<group>"; };
 		D04A0199C3965BC9AB73E0EF /* Apassy Next.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Apassy Next.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		D40B46723D857FCCA790FB89 /* SyncSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncSection.swift; sourceTree = "<group>"; };
+		D7DBC18B58351AD3D0BECC5A /* ForgotPassphraseSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForgotPassphraseSheet.swift; sourceTree = "<group>"; };
 		E323C86F8602AAD2BBD511FA /* SharingRoot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharingRoot.swift; sourceTree = "<group>"; };
 		E769EF6598DD9EEE25E3F44E /* FixturePreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FixturePreview.swift; sourceTree = "<group>"; };
 		F451F383D11DE546CD4CFD85 /* ItemEditSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ItemEditSheet.swift; sourceTree = "<group>"; };
@@ -137,6 +147,15 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		11E35FAACD864210DCFF5A37 /* Devices */ = {
+			isa = PBXGroup;
+			children = (
+				461F9D66ED0A98481C2886A7 /* DevicesPane.swift */,
+				D40B46723D857FCCA790FB89 /* SyncSection.swift */,
+			);
+			path = Devices;
+			sourceTree = "<group>";
+		};
 		16E6B02B7CE9E51478EF3B35 = {
 			isa = PBXGroup;
 			children = (
@@ -186,7 +205,10 @@
 		4DDDEAD411D87F2DF4689B35 /* Settings */ = {
 			isa = PBXGroup;
 			children = (
+				D7DBC18B58351AD3D0BECC5A /* ForgotPassphraseSheet.swift */,
+				74D58C635B87A02DE7BB2B17 /* SettingsPanes.swift */,
 				27E2DB1C7BEF0C93C3EE289A /* SettingsRoot.swift */,
+				7CEF5CD4879E7F7015AC3D6B /* SettingsSheets.swift */,
 			);
 			path = Settings;
 			sourceTree = "<group>";
@@ -258,6 +280,7 @@
 				B8C028F2768A4E96B0FBB439 /* Sidebar.swift */,
 				48A77997B55202F27DE28171 /* UnlockView.swift */,
 				5A9788CB391ECE37F97A763A /* Agents */,
+				11E35FAACD864210DCFF5A37 /* Devices */,
 				354B749D51E3EF6DEB520AE4 /* History */,
 				564C50B0CDF37728D7E92EDB /* Items */,
 				500328F55FF5256EBE01A7F0 /* MenuBar */,
@@ -438,10 +461,12 @@
 				091814F08892FB46166166C1 /* CreateVaultSheet.swift in Sources */,
 				F9317D04CD00CB7B17C46F10 /* CredentialList.swift in Sources */,
 				A1DBCF22B80C93F78D7FBD81 /* DetailView.swift in Sources */,
+				285C5FFD963E3B0908BD5AB0 /* DevicesPane.swift in Sources */,
 				755A793539CFF19133A2D933 /* DomainEnvironment.swift in Sources */,
 				E9C15668C7E39E440AEEEF07 /* EmptyVaultView.swift in Sources */,
 				2AFA3E7E8B89BD4284D261D3 /* FFITransport.swift in Sources */,
 				F1EBD038C5BA2BC8A0052E96 /* FixturePreview.swift in Sources */,
+				5EF6E5EA4AFEC9D4C5EA35B6 /* ForgotPassphraseSheet.swift in Sources */,
 				B5CE5E60B1A5CE499A44057E /* GlobalHotKey.swift in Sources */,
 				DF7971D671FFE4B0F0B6C67D /* HistoryDetailView.swift in Sources */,
 				FF93A46DA94570CFD0FCD915 /* HistoryListView.swift in Sources */,
@@ -464,9 +489,12 @@
 				56A1888EBF8FAD6B887E17D8 /* RequestPanelPreviews.swift in Sources */,
 				9C63133E2FF7EE557D491A2D /* RequestPanelView.swift in Sources */,
 				7B60100511F5CFEA872D5956 /* ScreenLockObserver.swift in Sources */,
+				6093F6C2017FA216F16E6224 /* SettingsPanes.swift in Sources */,
 				74872DA9ED35100EE3EEB8F4 /* SettingsRoot.swift in Sources */,
+				5628BF6E9B08133E474857C7 /* SettingsSheets.swift in Sources */,
 				1C73461A091A8F01B5EFD25D /* SharingRoot.swift in Sources */,
 				0402573F2325B7D2A898EC6C /* Sidebar.swift in Sources */,
+				A8A2FCD062F59AADA00415D2 /* SyncSection.swift in Sources */,
 				984733879C1662E96109F41C /* UnlockView.swift in Sources */,
 				D0A23D6C12D6FD61F63433C0 /* VaultSwitcher.swift in Sources */,
 			);

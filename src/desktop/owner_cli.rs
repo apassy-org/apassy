@@ -2022,11 +2022,10 @@ fn apply_input(
 
 impl DesktopApp {
     pub(crate) fn complete_fresh_backup(&mut self, path: &std::path::Path, proof: OwnerProof) {
-        let result = self.host.session.backup_checked(path, proof);
-        self.end_waiting_runs();
+        let result = self.host.complete_checked_backup(path, proof);
+        self.stop_companion();
         self.erase_typed_secrets(None);
         self.pending_delete = false;
-        self.host.cli.sessions.clear();
         let _ = self.apply(
             result,
             "The backup is written. The vault is locked, and the command-line session ended.",

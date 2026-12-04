@@ -4311,14 +4311,13 @@ impl DesktopApp {
         };
         self.owner.unlock.fresh_setup = None;
         self.owner.unlock.changing = Some(Task::spawn(ctx.cloned(), move || {
-            unlock::turn_off(&helper, &path)
-                .map(|_| note.to_owned())
-                .map_err(|err| format!("Apassy could not remove the Touch ID unlock key: {err}"))
+            crate::host::settings::remove_touch_id_key(&helper, &path).map(|()| note.to_owned())
         }));
     }
 
     /// After a passphrase change, the stored key is old. Remove it (goal item A3).
     pub(crate) fn after_passphrase_change(&mut self, ctx: &egui::Context) {
+        self.host.finish_passphrase_change();
         let touch_id_on = self
             .owner
             .unlock

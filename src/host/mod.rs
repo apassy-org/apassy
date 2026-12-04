@@ -64,6 +64,8 @@ pub mod questions;
 mod session;
 #[cfg(feature = "vault")]
 pub(crate) mod session_watch;
+#[cfg(all(feature = "vault", any(feature = "desktop", target_os = "macos")))]
+pub mod settings;
 #[cfg(feature = "vault")]
 mod sync;
 #[cfg(feature = "vault")]

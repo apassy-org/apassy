@@ -1248,8 +1248,8 @@ impl OwnerSession {
         self.backup_inner(destination, None)
     }
 
-    // The window and its owner command line only (`owner.sock`).
-    #[cfg(feature = "desktop")]
+    // The owner shells and their owner command line only (`owner.sock`).
+    #[cfg(feature = "host")]
     pub(crate) fn backup_checked(
         &mut self,
         destination: &Path,
@@ -1293,6 +1293,16 @@ impl OwnerSession {
         destination: &Path,
         passphrase: &str,
     ) -> ModelResult<()> {
+        self.restore_registering(backup, destination, passphrase, || Ok(()))
+    }
+
+    pub(crate) fn restore_registering(
+        &mut self,
+        backup: &Path,
+        destination: &Path,
+        passphrase: &str,
+        register: impl FnOnce() -> ModelResult<()>,
+    ) -> ModelResult<()> {
         self.owner_window.invalidate();
         require_path(backup)?;
         require_path(destination)?;
@@ -1300,6 +1310,13 @@ impl OwnerSession {
         let previous = self.detach();
         match Vault::restore(backup, destination, passphrase) {
             Ok(vault) => {
+                if let Err(error) = register() {
+                    // This call created the destination and still holds its file lock.
+                    let _ = std::fs::remove_file(vault.path());
+                    drop(vault);
+                    self.attach(previous);
+                    return Err(error);
+                }
                 self.install(vault, destination.to_path_buf());
                 previous.retire(&mut self.before_lock);
                 Ok(())

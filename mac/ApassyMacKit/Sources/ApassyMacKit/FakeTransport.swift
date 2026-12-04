@@ -6,6 +6,8 @@ public actor FakeTransport: CoreTransport {
     public static let fixturePassphrase = "correct horse battery"
 
     public typealias Handler = @Sendable (isolated FakeTransport, Data) throws -> String
+    /// An optional gate for an ordinary registered call. A reply stops the handler.
+    public typealias CallGate = @Sendable (isolated FakeTransport, Data) async throws -> String?
     public typealias SecretHandler = @Sendable (isolated FakeTransport, Data) throws -> SecretReply
 
     private struct OperationName: Decodable {
@@ -14,7 +16,7 @@ public actor FakeTransport: CoreTransport {
 
     private var handlers: [String: Handler] = [
         FakeTransport.historyHandlers, FakeTransport.agentsHandlers, FakeTransport.itemsHandlers,
-        FakeTransport.settingsHandlers, FakeTransport.devicesHandlers,
+        FakeTransport.devicesHandlers,
         FakeTransport.menuBarHandlers, FakeTransport.sharingHandlers,
     ].reduce(into: [:]) { handlers, domain in
         for (op, handler) in domain {
@@ -22,6 +24,7 @@ public actor FakeTransport: CoreTransport {
             handlers[op] = handler
         }
     }
+    private var callGates: [String: CallGate]
     private var secretHandlers: [String: SecretHandler] = [:]
 
     public enum TouchIDOutcome: Sendable {
@@ -55,19 +58,35 @@ public actor FakeTransport: CoreTransport {
 
     private struct Vault {
         let ref: Session.Vault
-        let passphraseHash: SHA256.Digest
-        let touchID: Bool
+        var passphraseHash: SHA256.Digest
+        var touchID: Bool
         var items: [ItemDetails]
+    }
+
+    struct SyntheticVaultBackup: Sendable {
+        let passphraseHash: SHA256.Digest
+        let items: [ItemDetails]
+
+        func matches(_ passphrase: String) -> Bool {
+            FakeTransport.hash(passphrase) == passphraseHash
+        }
     }
 
     private var vaults: [Vault]
     private var active: Vault?
     private var state: Session.State
+    private(set) var syntheticSessionRevision: UInt64 = 0
 
     public init(
         state: Session.State = .noVault, touchIDOutcome: TouchIDOutcome = .success,
         questions: QuestionScript? = nil, answerScopes: [AnswerScope] = AnswerScope.allCases
     ) {
+        let settings = Self.settingsDomain()
+        callGates = settings.gates
+        for (op, handler) in settings.handlers {
+            let existing = handlers.updateValue(handler, forKey: op)
+            precondition(existing == nil, "Duplicate fake operation: \(op)")
+        }
         let state: Session.State = questions?.startsLocked == true ? .locked : (questions == nil ? state : .unlocked)
         questionScript = questions
         self.answerScopes = answerScopes
@@ -104,6 +123,11 @@ public actor FakeTransport: CoreTransport {
 
     public func register(op: String, handler: @escaping Handler) {
         handlers[op] = handler
+        callGates[op] = nil
+    }
+
+    public func registerCallGate(op: String, gate: CallGate?) {
+        callGates[op] = gate
     }
 
     /// Only secret calls use this handler.
@@ -121,9 +145,26 @@ public actor FakeTransport: CoreTransport {
         }
     }
 
+    private enum Invocation: Sendable {
+        case reply(String)
+        case gated(CallGate, Data)
+    }
+
     public func call(_ bytes: CoreRequestBytes) async throws -> String {
-        try bytes.consume { buffer in
-            try respond(to: Data(buffer.dropLast()))
+        let invocation: Invocation = try bytes.consume { buffer in
+            let data = Data(buffer.dropLast())
+            if let name = try? JSONDecoder().decode(OperationName.self, from: data),
+               handlers[name.op] != nil, let gate = callGates[name.op] {
+                return .gated(gate, data)
+            }
+            return .reply(try respond(to: data))
+        }
+        switch invocation {
+        case .reply(let reply):
+            return reply
+        case .gated(let gate, let data):
+            if let reply = try await gate(self, data) { return reply }
+            return try respond(to: data)
         }
     }
 
@@ -270,7 +311,48 @@ public actor FakeTransport: CoreTransport {
         }
     }
 
+    func syntheticVaultMatches(_ passphrase: String) -> Bool {
+        active?.passphraseHash == Self.hash(passphrase)
+    }
+
+    func syntheticBackup() -> SyntheticVaultBackup? {
+        guard state == .unlocked, let active else { return nil }
+        return SyntheticVaultBackup(passphraseHash: active.passphraseHash, items: active.items)
+    }
+
+    func restoreSyntheticVault(_ backup: SyntheticVaultBackup, name: String) -> Session.Vault? {
+        let ref = Session.Vault(name: name, path: "/fake/\(name).apassy")
+        guard !vaults.contains(where: { $0.ref.path == ref.path }) else { return nil }
+        let vault = Vault(ref: ref, passphraseHash: backup.passphraseHash, touchID: false, items: backup.items)
+        vaults.append(vault)
+        active = vault
+        setState(.locked)
+        return ref
+    }
+
+    func changeSyntheticPassphrase(to passphrase: String) {
+        updateSyntheticVault {
+            $0.passphraseHash = Self.hash(passphrase)
+            $0.touchID = false
+        }
+        syntheticSessionRevision += 1
+        emit(topics: ["session"])
+    }
+
+    func setSyntheticTouchID(_ on: Bool) {
+        updateSyntheticVault { $0.touchID = on }
+        emit(topics: ["session"])
+    }
+
+    private func updateSyntheticVault(_ update: (inout Vault) -> Void) {
+        guard let path = active?.ref.path,
+              let index = vaults.firstIndex(where: { $0.ref.path == path }) else { return }
+        update(&vaults[index])
+        active = vaults[index]
+    }
+
     private func setState(_ state: Session.State) {
+        syntheticSessionRevision += 1
         if state == .locked, self.state == .unlocked {
             for question in waiting { end(question, kind: .vaultLocked) }
             closed.removeAll()
