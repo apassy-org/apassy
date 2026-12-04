@@ -155,8 +155,9 @@ jobs:
           cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-spawn --test-threads 1
 
   # The native Mac window (ADR 0050): the Rust desktop backend as a static library, linked
-  # into the SwiftUI app. It also runs for a draft: no other job builds this app. The app
-  # is signed ad hoc and uploaded for a local look; it is not a release artifact.
+  # into the SwiftUI app. It also runs for a draft. This job builds the preview target
+  # ("Apassy Preview"), signed ad hoc and uploaded for a local look; it is not a release
+  # artifact. The shipped target (Apassy) is built by release-binaries and build-app.sh.
   mac-native:
     needs: reuse-pr
     if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
@@ -186,6 +187,15 @@ jobs:
         run: |
           xcodebuild -version
           bash scripts/build-mac-native.sh
+
+      # The app's executable is also the `apassy` command line (Main.swift).
+      - name: Run the command line of the app
+        run: |
+          data=$(mktemp -d)
+          chmod 700 "$data"
+          exe="macos/ApassyMac/build/Apassy Preview.app/Contents/MacOS/Apassy Preview"
+          APASSY_DEBUG_DATA_DIR="$data" HOME="$data" "$exe" --version
+          APASSY_DEBUG_DATA_DIR="$data" HOME="$data" "$exe" --smoke-test
 
       - name: Start the backend once without a window
         run: |
@@ -823,7 +833,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal
+        run: rustup toolchain install 1.97.0 --profile minimal --target aarch64-apple-darwin
       - name: Cache release dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -834,8 +844,19 @@ jobs:
         run: |
           echo "APASSY_BUILD_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
           echo "APASSY_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+      # The tools. apassy-app stays selected for the same dependency features as
+      # scripts/build-app.sh; its egui binary is no longer shipped on macOS.
       - name: Build the release binaries
-        run: cargo build --release --locked -p apassy -p apassy-app --features apassy/desktop,apassy/vault --bin apassy-app --bin apassy-mcp --bin apassy-hook --bin apassy-sandbox --bin apassy-browser-host
+        run: cargo build --release --locked -p apassy -p apassy-app --features apassy/desktop,apassy/vault --bin apassy-mcp --bin apassy-hook --bin apassy-sandbox --bin apassy-browser-host
+      # The main executable `apassy`: the SwiftUI app with the Rust backend linked in
+      # (ADR 0050 stage 5). scripts/ci-release-artifact.py takes it from Apassy.app.
+      - name: Build the main executable (SwiftUI app)
+        env:
+          APASSY_MAC_SCHEME: Apassy
+          APASSY_CORE_PROFILE: release
+        run: |
+          xcodebuild -version
+          bash scripts/build-mac-native.sh
       - name: Install Python 3.12
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:

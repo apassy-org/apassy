@@ -677,8 +677,9 @@ jobs:
       - name: Test the signed credential provider
         run: scripts/build-credential-provider.sh --test --require-provider --with-passwords-and-codes
 
-      # build-app.sh builds the Rust binaries itself (no CI artifact) and stops
-      # when the provider is not in the app (APASSY_REQUIRE_PROVIDER=1).
+      # build-app.sh builds the Rust tools and the SwiftUI app (the main executable,
+      # with Xcode 26 here) itself (no CI artifact) and stops when the provider is not
+      # in the app (APASSY_REQUIRE_PROVIDER=1).
       # No base model: this test build does not read the download bucket.
       - name: Build and sign Apassy.app
         run: scripts/build-app.sh
