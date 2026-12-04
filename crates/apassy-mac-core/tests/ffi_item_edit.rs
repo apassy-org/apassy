@@ -1,0 +1,372 @@
+#![cfg(target_os = "macos")]
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::path::Path;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use apassy::owner::owner_store::detail_field_name;
+use apassy_mac_core::{
+    ApassyMac, apassy_mac_call, apassy_mac_free, apassy_mac_free_string, apassy_mac_new,
+};
+use serde_json::{Value, json};
+
+mod common;
+use common::assert_shape;
+
+const PASS: &str = "synthetic S6 passphrase";
+const OTP: &str = "JBSWY3DPEHPK3PXP";
+const WAIT: Duration = Duration::from_secs(8);
+
+fn hex(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        write!(encoded, "{byte:02x}").unwrap();
+    }
+    encoded
+}
+
+struct Callback {
+    canaries: Vec<String>,
+    leaked: AtomicBool,
+    send: Sender<Value>,
+}
+
+impl Callback {
+    fn has_secret(&self, bytes: &[u8]) -> bool {
+        self.canaries.iter().any(|needle| {
+            bytes
+                .windows(needle.len())
+                .any(|part| part == needle.as_bytes())
+        })
+    }
+}
+
+unsafe extern "C" fn on_event(context: *mut c_void, event: *const c_char) {
+    // SAFETY: Client owns the context until apassy_mac_free returns.
+    let callback = unsafe { &*context.cast::<Callback>() };
+    // SAFETY: The core supplies a NUL-terminated string for this callback.
+    let bytes = unsafe { CStr::from_ptr(event) }.to_bytes();
+    if callback.has_secret(bytes) {
+        callback.leaked.store(true, Ordering::Relaxed);
+    } else if let Ok(value) = serde_json::from_slice(bytes) {
+        let _ = callback.send.send(value);
+    }
+}
+
+struct Client {
+    core: *mut ApassyMac,
+    callback: Box<Callback>,
+    events: Receiver<Value>,
+}
+
+impl Client {
+    fn new(dir: &Path, secret: &str, hidden: &str) -> Self {
+        let config =
+            CString::new(json!({"data_dir":dir,"start_broker":false}).to_string()).unwrap();
+        let (send, events) = mpsc::channel();
+        let mut callback = Box::new(Callback {
+            canaries: [secret, hidden, OTP, PASS]
+                .into_iter()
+                .flat_map(|value| {
+                    let escaped = serde_json::to_string(value).unwrap();
+                    [
+                        value.to_owned(),
+                        hex(value),
+                        escaped[1..escaped.len() - 1].to_owned(),
+                    ]
+                })
+                .collect(),
+            leaked: AtomicBool::new(false),
+            send,
+        });
+        // SAFETY: The config lives through new. Client owns the context through free.
+        let core = unsafe {
+            apassy_mac_new(
+                config.as_ptr(),
+                Some(on_event),
+                Some(on_event),
+                ptr::from_mut(&mut *callback).cast(),
+            )
+        };
+        assert!(!core.is_null());
+        Self {
+            core,
+            callback,
+            events,
+        }
+    }
+
+    fn call_raw(&self, input: &str, reveal: bool) -> Value {
+        let request = CString::new(input).unwrap();
+        // SAFETY: Client owns the live handle and request through the call.
+        let result = unsafe { apassy_mac_call(self.core, request.as_ptr()) };
+        assert!(!result.is_null());
+        // SAFETY: The returned string is owned by Client and valid through free.
+        let bytes = unsafe { CStr::from_ptr(result) }.to_bytes();
+        let leaked = !reveal && self.callback.has_secret(bytes);
+        let parsed = serde_json::from_slice(bytes).unwrap();
+        // SAFETY: Client has finished reading this result and frees it once.
+        unsafe { apassy_mac_free_string(result) };
+        assert!(!leaked, "A non-reveal response contains a secret.");
+        assert!(
+            !self.callback.leaked.load(Ordering::Relaxed),
+            "An event contains a secret."
+        );
+        parsed
+    }
+
+    fn call(&self, request: Value) -> Value {
+        self.call_raw(&request.to_string(), false)
+    }
+
+    fn ok(&self, request: Value) -> Value {
+        let reply = self.call(request);
+        assert!(
+            reply["ok"] == true,
+            "Operation failed: {}",
+            reply["error"]["code"]
+        );
+        reply["result"].clone()
+    }
+
+    fn check(&self, started: &Value, id: u64) -> Value {
+        assert_eq!(started["state"], "checking");
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let event = self
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("expected owner-check event");
+            if event["type"] == "check" {
+                assert_eq!(event["subject"], "item");
+                assert_eq!(event["item"], id);
+                assert_eq!(event["question"], Value::Null);
+                assert_eq!(event["attempt"], started["attempt"]);
+                return event;
+            }
+        }
+    }
+
+    fn finish(&self, check: &Value, outcome: &str, passphrase: Option<&str>) {
+        self.ok(json!({
+            "op":"owner_check_finish","check_id":check["check_id"],
+            "outcome":outcome,"passphrase":passphrase,
+        }));
+    }
+
+    fn attempt(&self, started: &Value, state: &str) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let view = self.ok(json!({"op":"item_attempt","attempt":started["attempt"]}));
+            if view["state"] == state {
+                return view;
+            }
+            assert_eq!(view["state"], "checking");
+            let event = self
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("expected items event");
+            assert!(event["type"] != "check");
+        }
+    }
+
+    fn approve(&self, request: Value, id: u64) -> Value {
+        let started = self.ok(request);
+        let check = self.check(&started, id);
+        self.finish(&check, "passed", None);
+        self.attempt(&started, "done")
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // SAFETY: Client owns the handle and keeps its callback alive through free.
+        unsafe { apassy_mac_free(self.core) };
+        assert!(
+            !self.callback.leaked.load(Ordering::Relaxed),
+            "A callback contains a secret."
+        );
+    }
+}
+
+#[test]
+fn edits_and_discloses_only_through_the_correct_channel() {
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let token = format!("synthetic-s6-{nonce:x}\"\\\né");
+    let hidden = format!("synthetic-s6-hidden-{nonce:x}");
+    let client = Client::new(dir.path(), &token, &hidden);
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../docs/contracts/mac-core-v1/fixtures/item_edit.json"
+    ))
+    .unwrap();
+    let shape = |value: &Value, case: &str| {
+        assert_shape(value, &fixtures[case]["response"]["result"], case)
+    };
+    let otp = detail_field_name("OTP");
+    let secret_detail = detail_field_name("Private detail");
+    let mut draft = json!({
+        "kind":"api_key","name":"S6 credential","service":"example.test","project":"Example",
+        "details":[{"label":"OTP","hidden":true},{"label":"Private detail","hidden":true}],
+    });
+
+    assert_eq!(
+        client.call(json!({"op":"item_form","id":12}))["error"]["code"],
+        "no_vault"
+    );
+    client.ok(json!({"op":"vault_create","name":"S6","passphrase":PASS,"touch_id":false}));
+    let created = client.ok(json!({
+        "op":"item_create","draft":draft,"secrets":{"token":hex(&token)},
+        "detail_secrets":[hex(OTP),hex(&hidden)],
+    }));
+    shape(&created, "create");
+    let id = created["id"].as_u64().unwrap();
+    let revision = created["revision"].as_u64().unwrap();
+
+    let form = client.ok(json!({"op":"item_form","id":id}));
+    let mut expected = fixtures["form"]["response"]["result"].clone();
+    expected["details"]
+        .as_array_mut()
+        .unwrap()
+        .push(expected_detail());
+    assert_shape(&form, &expected, "form");
+    assert_eq!(form["secrets"]["token"], true);
+    assert_eq!(form["details"][1]["value"], "");
+    draft["details"][0]["stored"] = json!(otp);
+    draft["details"][1]["stored"] = json!(secret_detail);
+    draft["notes"] = json!("An edited credential");
+
+    let stale = client.call(json!({"op":"item_update","id":id,"revision":0,"draft":draft}));
+    assert_eq!(stale["error"]["code"], "conflict");
+    let saved = client.ok(json!({
+        "op":"item_update","id":id,"revision":revision,"draft":draft,"secrets":{"token":""},
+    }));
+    shape(&saved, "update");
+    let revision = saved["revision"].as_u64().unwrap();
+
+    let actions = client.ok(json!({"op":"item_actions","id":id}));
+    assert_eq!(actions["production"], false);
+    assert!(
+        actions["copyable"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("token"))
+    );
+    assert!(
+        !actions["copyable"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(otp))
+    );
+    assert_eq!(actions["codes"][0]["field"], otp);
+    assert_eq!(actions["clipboard"], true);
+
+    let started = client.ok(json!({"op":"item_reveal","id":id,"revision":revision}));
+    shape(&started, "reveal");
+    let check = client.check(&started, id);
+    client.finish(&check, "unavailable", None);
+    let check = client.check(&started, id);
+    assert_eq!(check["method"], "passphrase");
+    client.finish(&check, "passphrase", Some(PASS));
+    let attempt = client.attempt(&started, "done");
+    shape(&attempt, "attempt");
+    assert_eq!(attempt["outcome"], "revealed");
+    let take = json!({"op":"item_revealed","attempt":started["attempt"]});
+    let revealed = client.call_raw(&take.to_string(), true);
+    assert!(revealed["ok"] == true);
+    assert!((1..=30).contains(&revealed["result"]["seconds"].as_u64().unwrap()));
+    let fields = revealed["result"]["values"].as_array().unwrap();
+    assert_eq!(fields.len(), 2);
+    for (field, value) in [
+        ("token", token.as_str()),
+        (secret_detail.as_str(), hidden.as_str()),
+    ] {
+        assert!(
+            fields
+                .iter()
+                .any(|entry| entry["field"] == field && entry["hex"] == hex(value))
+        );
+    }
+    assert_eq!(client.call(take)["error"]["code"], "not_found");
+
+    let stale_delete = client.ok(json!({"op":"item_delete","id":id,"revision":revision}));
+    let check = client.check(&stale_delete, id);
+    draft["notes"] = json!("A newer revision");
+    let saved = client.ok(json!({"op":"item_update","id":id,"revision":revision,"draft":draft}));
+    let revision = saved["revision"].as_u64().unwrap();
+    client.finish(&check, "passed", None);
+    assert_eq!(
+        client.attempt(&stale_delete, "failed")["message"],
+        "The credential changed. Open it again."
+    );
+    assert_eq!(
+        client.ok(json!({"op":"item_form","id":id}))["revision"],
+        revision
+    );
+
+    let copied = client.approve(
+        json!({"op":"item_copy","id":id,"revision":revision,"field":"token"}),
+        id,
+    );
+    assert_eq!(copied["clear_in"], 30);
+    let code = client.approve(json!({"op":"item_code_copy","id":id,"field":otp}), id);
+    assert!((10..=30).contains(&code["clear_in"].as_u64().unwrap()));
+    assert_eq!(
+        client.call(json!({"op":"item_copy","id":id,"revision":revision,"field":otp}))["error"]["code"],
+        "not_offered"
+    );
+    let saved = client.approve(
+        json!({"op":"item_environment","id":id,"revision":revision,"environment":"production"}),
+        id,
+    );
+    assert_eq!(saved["outcome"], "saved");
+    assert_eq!(
+        client.ok(json!({"op":"item_actions","id":id}))["production"],
+        true
+    );
+
+    shape(
+        &client.ok(json!({"op":"item_archive","id":id,"revision":revision})),
+        "archive",
+    );
+    assert_eq!(
+        client.call(json!({"op":"item_copy","id":id,"revision":revision,"field":"token"}))["error"]
+            ["code"],
+        "not_offered"
+    );
+    let restored = client.approve(json!({"op":"item_unarchive","id":id}), id);
+    assert_eq!(restored["outcome"], "restored");
+    let delete = json!({"op":"item_delete","id":id,"revision":revision});
+    let started = client.ok(delete.clone());
+    let check = client.check(&started, id);
+    client.finish(&check, "cancelled", None);
+    client.attempt(&started, "failed");
+    assert_eq!(client.ok(json!({"op":"item_form","id":id}))["id"], id);
+    let deleted = client.approve(delete, id);
+    assert_eq!(deleted["outcome"], "deleted");
+    assert_eq!(
+        client.call(json!({"op":"item_form","id":id}))["error"]["code"],
+        "not_found"
+    );
+
+    client.ok(json!({"op":"lock"}));
+    assert_eq!(
+        client.call(json!({"op":"item_form","id":id}))["error"]["code"],
+        "locked"
+    );
+    assert_eq!(
+        client.call_raw(r#"{"op":"item_update","id":"#, false)["error"]["code"],
+        "invalid_input"
+    );
+}
+
+fn expected_detail() -> Value {
+    json!({"label":"Private detail","value":"","hidden":true,"stored":"field"})
+}
