@@ -1,0 +1,225 @@
+import Foundation
+import Observation
+
+@MainActor @Observable
+public final class SessionModel {
+    public private(set) var session: Session?
+    public private(set) var vaults: [VaultRef] = []
+    public private(set) var touchIDAvailable = false
+    public private(set) var items: [ItemSummary] = []
+    public private(set) var selection: Int64?
+    public private(set) var selectedItem: ItemDetails?
+    public private(set) var error: CoreError?
+    public private(set) var isWorking = false
+    public private(set) var isLoadingItems = false
+    public var query = ""
+    public var kind: CredentialKind?
+
+    @ObservationIgnored private let core: MacCore
+    // Each counter invalidates older replies from the same type of read.
+    @ObservationIgnored private var sessionRead = 0
+    @ObservationIgnored private var itemsRead = 0
+    @ObservationIgnored private var detailRead = 0
+    @ObservationIgnored private var pendingSessionEvent = false
+    @ObservationIgnored private var lastActivity: TimeInterval?
+
+    public init(core: MacCore) {
+        self.core = core
+    }
+
+    public func load() async {
+        guard !isWorking else { return }
+        sessionRead += 1
+        let read = sessionRead
+        do {
+            let session = try await core.session()
+            guard read == sessionRead, !Task.isCancelled else { return }
+            apply(session)
+            await loadVaults(read: read)
+            if read == sessionRead, !Task.isCancelled { await search() }
+        } catch {
+            if read == sessionRead, !Task.isCancelled { record(error) }
+        }
+    }
+
+    public func open(path: String) async {
+        await changeSession { try await core.vaultOpen(path: path) }
+    }
+
+    public func create(name: String, passphrase: String, touchID: Bool) async {
+        await changeSession { try await core.vaultCreate(name: name, passphrase: passphrase, touchID: touchID) }
+    }
+
+    public func unlock(passphrase: String) async {
+        await changeSession { try await core.unlock(passphrase: passphrase) }
+    }
+
+    public func unlockTouchID() async {
+        await changeSession { try await core.unlockTouchID() }
+    }
+
+    public func lock() async {
+        await changeSession { try await core.lock() }
+    }
+
+    public func noteActivity() async {
+        guard session?.state == .unlocked, !isWorking else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let lastActivity, now - lastActivity < 30 { return }
+        lastActivity = now
+        try? await core.activity()
+    }
+
+    public func search() async {
+        guard session?.state == .unlocked, !isWorking else { return }
+        itemsRead += 1
+        let read = itemsRead
+        let query = query
+        let kind = kind
+        isLoadingItems = true
+        defer {
+            if read == itemsRead { isLoadingItems = false }
+        }
+        do {
+            let results = try await core.items(query: query, kind: kind)
+            guard read == itemsRead, self.query == query, self.kind == kind, !Task.isCancelled else { return }
+            items = results
+            let current = results.first { $0.id == selection }
+            await select(current?.id ?? results.first?.id)
+        } catch {
+            guard read == itemsRead, self.query == query, self.kind == kind, !Task.isCancelled else { return }
+            await handleReadError(error)
+        }
+    }
+
+    public func select(_ id: Int64?) async {
+        guard session?.state == .unlocked, !isWorking else { return }
+        detailRead += 1
+        let read = detailRead
+        if selection != id { selectedItem = nil }
+        selection = id
+        guard let id else { return }
+        do {
+            let details = try await core.item(id: id)
+            guard read == detailRead, !Task.isCancelled else { return }
+            selectedItem = details
+        } catch {
+            guard read == detailRead, !Task.isCancelled else { return }
+            selectedItem = nil
+            await handleReadError(error)
+        }
+    }
+
+    public func observeEvents() async {
+        for await event in core.events {
+            guard !Task.isCancelled else { return }
+            await receiveEvent(event)
+        }
+    }
+
+    public func receiveEvent(_ json: String) async {
+        struct Event: Decodable { let topics: [String] }
+        guard let event = try? JSONDecoder().decode(Event.self, from: Data(json.utf8)) else { return }
+        if event.topics.contains("session") {
+            if isWorking {
+                pendingSessionEvent = true
+            } else {
+                await load()
+            }
+        } else if event.topics.contains("items") {
+            await search()
+        }
+    }
+
+    public func clearError() {
+        error = nil
+    }
+
+    private func changeSession(_ operation: () async throws -> Session) async {
+        guard !isWorking else { return }
+        isWorking = true
+        error = nil
+        sessionRead += 1
+        let read = sessionRead
+        invalidateCredentialReads()
+        do {
+            apply(try await operation())
+        } catch {
+            record(error)
+        }
+        isWorking = false
+
+        if pendingSessionEvent {
+            pendingSessionEvent = false
+            await load()
+        } else {
+            await loadVaults(read: read)
+            if read == sessionRead, !Task.isCancelled { await search() }
+        }
+    }
+
+    private func loadVaults(read: Int) async {
+        do {
+            let list = try await core.vaults()
+            guard read == sessionRead, !Task.isCancelled else { return }
+            vaults = list.vaults
+            touchIDAvailable = list.touchID
+        } catch {
+            if read == sessionRead, !Task.isCancelled, self.error == nil { record(error) }
+        }
+    }
+
+    private func apply(_ value: Session) {
+        if value.state == .unknown {
+            // Keep the last metadata visible. Discard replies that are still in flight.
+            invalidateCredentialReads()
+            session = Session(state: .unknown, vault: session?.vault, touchIDUnlock: false)
+            return
+        }
+        if value.vault != session?.vault {
+            query = ""
+            kind = nil
+        }
+        if value.state != .unlocked || value.vault != session?.vault {
+            resetCredentials()
+        }
+        session = value
+    }
+
+    private func resetCredentials() {
+        invalidateCredentialReads()
+        items = []
+        selection = nil
+        selectedItem = nil
+    }
+
+    private func invalidateCredentialReads() {
+        itemsRead += 1
+        detailRead += 1
+        isLoadingItems = false
+    }
+
+    private func handleReadError(_ error: any Error) async {
+        switch error as? CoreError {
+        case .locked, .noVault:
+            resetCredentials()
+            // A read can see an auto-lock before the session event arrives.
+            // Read only the session here so the error cannot cause a retry loop.
+            sessionRead += 1
+            let read = sessionRead
+            do {
+                let session = try await core.session()
+                if read == sessionRead, !Task.isCancelled { apply(session) }
+            } catch {
+                if read == sessionRead, !Task.isCancelled { record(error) }
+            }
+        default:
+            record(error)
+        }
+    }
+
+    private func record(_ error: any Error) {
+        let coreError = error as? CoreError ?? .internal("The core operation failed.")
+        if coreError != .cancelled { self.error = coreError }
+    }
+}

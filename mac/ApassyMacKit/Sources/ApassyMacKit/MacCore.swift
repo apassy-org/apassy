@@ -1,0 +1,159 @@
+import Foundation
+
+public protocol CoreTransport: Sendable {
+    /// One consumer reads this stream. The C callback must copy the string,
+    /// yield the copy to the continuation, and return immediately.
+    /// The callback must never call `apassy_mac_call`.
+    var events: AsyncStream<String> { get }
+
+    func call(_ json: String) async throws -> String
+}
+
+public enum CoreError: Error, Equatable, Sendable {
+    case invalidInput, noVault, locked, wrongPassphrase, notFound, exists
+    case cancelled, unavailable, needsPassphrase, transportFailed(String), `internal`(String)
+}
+
+struct CoreRequest: Codable {
+    let op: String
+    var path: String? = nil
+    var name: String? = nil
+    var passphrase: String? = nil
+    var touchID: Bool? = nil
+    var query: String? = nil
+    var kind: CredentialKind? = nil
+    var id: Int64? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case op, path, name, passphrase, query, kind, id
+        case touchID = "touch_id"
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(op, forKey: .op)
+        try fields.encodeIfPresent(path, forKey: .path)
+        try fields.encodeIfPresent(name, forKey: .name)
+        try fields.encodeIfPresent(passphrase, forKey: .passphrase)
+        try fields.encodeIfPresent(touchID, forKey: .touchID)
+        try fields.encodeIfPresent(query, forKey: .query)
+        if op == "items" { try fields.encode(kind, forKey: .kind) }
+        try fields.encodeIfPresent(id, forKey: .id)
+    }
+}
+
+struct CoreFailure: Codable {
+    let code: String
+    let message: String
+
+    var error: CoreError {
+        switch code {
+        case "invalid_input": .invalidInput
+        case "no_vault": .noVault
+        case "locked": .locked
+        case "wrong_passphrase": .wrongPassphrase
+        case "not_found": .notFound
+        case "exists": .exists
+        case "cancelled": .cancelled
+        case "unavailable": .unavailable
+        case "needs_passphrase": .needsPassphrase
+        default: .internal(message)
+        }
+    }
+}
+
+struct CoreEnvelope<Result: Codable>: Codable {
+    let ok: Bool
+    let result: Result?
+    let error: CoreFailure?
+}
+
+struct EmptyResult: Codable {}
+struct ItemList: Codable {
+    let items: [ItemSummary]
+}
+
+public actor MacCore {
+    private let transport: any CoreTransport
+
+    public nonisolated var events: AsyncStream<String> { transport.events }
+
+    public init(transport: any CoreTransport) {
+        self.transport = transport
+    }
+
+    public func info() async throws -> CoreInfo {
+        try await call(CoreRequest(op: "info"))
+    }
+
+    public func vaults() async throws -> VaultList {
+        try await call(CoreRequest(op: "vaults"))
+    }
+
+    public func session() async throws -> Session {
+        try await call(CoreRequest(op: "session"))
+    }
+
+    public func vaultOpen(path: String) async throws -> Session {
+        try await call(CoreRequest(op: "vault_open", path: path))
+    }
+
+    public func vaultCreate(name: String, passphrase: String, touchID: Bool) async throws -> Session {
+        try await call(CoreRequest(op: "vault_create", name: name, passphrase: passphrase, touchID: touchID))
+    }
+
+    public func unlock(passphrase: String) async throws -> Session {
+        try await call(CoreRequest(op: "unlock", passphrase: passphrase))
+    }
+
+    public func unlockTouchID() async throws -> Session {
+        try await call(CoreRequest(op: "unlock_touch_id"))
+    }
+
+    public func lock() async throws -> Session {
+        try await call(CoreRequest(op: "lock"))
+    }
+
+    public func activity() async throws {
+        let _: EmptyResult = try await call(CoreRequest(op: "activity"))
+    }
+
+    public func items(query: String = "", kind: CredentialKind? = nil) async throws -> [ItemSummary] {
+        let result: ItemList = try await call(CoreRequest(op: "items", query: query, kind: kind))
+        return result.items
+    }
+
+    public func item(id: Int64) async throws -> ItemDetails {
+        try await call(CoreRequest(op: "item", id: id))
+    }
+
+    private func call<Result: Codable>(_ request: CoreRequest) async throws -> Result {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let data = try encoder.encode(request)
+        let reply: String
+        do {
+            try Task.checkCancellation()
+            reply = try await transport.call(String(decoding: data, as: UTF8.self))
+            try Task.checkCancellation()
+        } catch is CancellationError {
+            throw CoreError.cancelled
+        } catch CoreError.cancelled {
+            throw CoreError.cancelled
+        } catch CoreError.transportFailed(let message) {
+            throw CoreError.transportFailed(message)
+        } catch {
+            throw CoreError.transportFailed(error.localizedDescription)
+        }
+
+        let envelope: CoreEnvelope<Result>
+        do {
+            envelope = try JSONDecoder().decode(CoreEnvelope<Result>.self, from: Data(reply.utf8))
+        } catch {
+            throw CoreError.internal("Invalid core response.")
+        }
+        if envelope.ok, let result = envelope.result { return result }
+        if !envelope.ok, let error = envelope.error { throw error.error }
+        throw CoreError.internal("Incomplete core response.")
+    }
+}

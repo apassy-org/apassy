@@ -1,0 +1,107 @@
+import ApassyMacKit
+import SwiftUI
+
+struct MainWindow: View {
+    @Bindable var model: SessionModel
+    @State private var showCreateVault = false
+
+    private struct SearchFilter: Hashable {
+        let query: String
+        let kind: CredentialKind?
+    }
+
+    var body: some View {
+        NavigationSplitView {
+            Sidebar(model: model)
+                .navigationSplitViewColumnWidth(min: DS.sidebar, ideal: DS.sidebar)
+        } content: {
+            credentials
+                .navigationTitle(Sidebar.categoryTitle(model.kind))
+                .navigationSplitViewColumnWidth(DS.list)
+        } detail: {
+            if let item = model.selectedItem {
+                DetailView(item: item)
+            } else {
+                Color.clear
+            }
+        }
+        .frame(minWidth: 700, minHeight: 450)
+        .searchable(
+            text: $model.query, placement: .toolbar,
+            prompt: "Search \(model.session?.vault?.name ?? "Personal")"
+        )
+        .task(id: SearchFilter(query: model.query, kind: model.kind)) {
+            await model.search()
+        }
+        .onChange(of: model.session?.state, initial: true) { _, state in
+            showCreateVault = state == .noVault
+        }
+        .sheet(isPresented: $showCreateVault) {
+            CreateVaultSheet(model: model)
+                .interactiveDismissDisabled()
+        }
+        .alert("Apassy", isPresented: showError) {
+            Button("Dismiss", role: .cancel) { model.clearError() }
+        } message: {
+            Text(model.error?.userMessage ?? "")
+        }
+    }
+
+    private var showError: Binding<Bool> {
+        Binding {
+            model.error != nil && model.session?.state == .unlocked
+        } set: { showing in
+            if !showing { model.clearError() }
+        }
+    }
+
+    @ViewBuilder private var credentials: some View {
+        switch model.session?.state {
+        case .locked:
+            LockedView(model: model)
+        case .noVault:
+            Color.clear
+        case .unlocked:
+            if model.items.isEmpty && model.isLoadingItems {
+                ProgressView()
+            } else if model.items.isEmpty {
+                EmptyVaultView(filtered: !model.query.isEmpty || model.kind != nil)
+            } else {
+                CredentialList(model: model)
+            }
+        case .unknown:
+            VStack(spacing: DS.s2) {
+                Label("Apassy could not read the vault status.", systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .padding(DS.s3)
+                if !model.items.isEmpty {
+                    CredentialList(model: model)
+                }
+            }
+        case nil:
+            if let error = model.error {
+                ContentUnavailableView {
+                    Label { Text("Vault unavailable") } icon: { Icon(name: "circle-alert", size: 28) }
+                } description: {
+                    Text(error.userMessage)
+                }
+            } else {
+                ProgressView()
+            }
+        }
+    }
+}
+
+#if DEBUG
+#Preview("Main window · Light") {
+    FixturePreview { MainWindow(model: $0) }
+        .frame(width: 840, height: 560)
+        .preferredColorScheme(.light)
+}
+
+#Preview("Main window · Dark") {
+    FixturePreview { MainWindow(model: $0) }
+        .frame(width: 840, height: 560)
+        .preferredColorScheme(.dark)
+}
+#endif

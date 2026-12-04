@@ -1,0 +1,27 @@
+# Generate with: cd mac && xcodegen generate --spec project.yml
+name: Apassy
+options:
+  deploymentTarget:
+    macOS: "26.0"
+packages:
+  ApassyMacKit:
+    path: ApassyMacKit
+targets:
+  Apassy:
+    productName: Apassy Next
+    type: application
+    platform: macOS
+    sources: [Apassy]
+    dependencies:
+      - package: ApassyMacKit
+    settings:
+      base:
+        PRODUCT_NAME: Apassy Next
+        PRODUCT_BUNDLE_IDENTIFIER: com.wydrox.apassy
+        EXECUTABLE_NAME: apassy
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Apassy Next
+        LM_SKIP_METADATA_EXTRACTION: YES
+    scheme: {}
