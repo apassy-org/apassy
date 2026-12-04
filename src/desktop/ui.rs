@@ -23,7 +23,7 @@ mod autofill_provider;
 pub(crate) mod bouncer;
 /// The vault build fills the Bouncer data from the vault and the feeds.
 #[cfg(feature = "vault")]
-mod bouncer_load;
+pub(crate) mod bouncer_load;
 #[cfg(all(test, feature = "vault"))]
 mod bouncer_page_tests;
 #[cfg(feature = "vault")]
@@ -49,19 +49,19 @@ mod connect_start_tests;
 mod connect_tests;
 /// Decisions: the questions that wait for the owner (ADR 0026 §2).
 #[cfg(feature = "vault")]
-mod decisions;
+pub(crate) mod decisions;
 #[cfg(feature = "vault")]
-mod decisions_activity;
+pub(crate) mod decisions_activity;
 #[cfg(all(test, feature = "vault"))]
 mod decisions_activity_tests;
 /// History, the connect card, and the cloud run card of Decisions (both builds).
-mod decisions_bouncer;
+pub(crate) mod decisions_bouncer;
 /// The forms of credential requests with fields, of this Mac and of another Mac (ADR 0049).
 #[cfg(feature = "vault")]
-mod decisions_credential;
+pub(crate) mod decisions_credential;
 /// The detail of a past decision of this computer: "Why", "Next time", "Details".
 #[cfg(feature = "vault")]
-mod decisions_past;
+pub(crate) mod decisions_past;
 #[cfg(all(test, feature = "vault"))]
 mod decisions_tests;
 #[cfg(not(feature = "vault"))]

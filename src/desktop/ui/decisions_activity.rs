@@ -22,11 +22,11 @@ use crate::desktop::remote_feeds::{DeviceScope, FeedProblem, RemoteFeedState, Re
 use crate::questions::feed::Feed;
 
 /// The newest uses of each agent of this Mac that the counts read.
-pub(super) const RECENT: usize = 20;
+pub(crate) const RECENT: usize = 20;
 /// The agents of "Most active".
 const TOP_AGENTS: usize = 5;
 /// The name of this Mac in the scope and in the rows.
-pub(super) const THIS_MAC: &str = concat!("This ", crate::computer!());
+pub(crate) const THIS_MAC: &str = concat!("This ", crate::computer!());
 /// The longest name of a Mac, an agent, or a credential in a row.
 const SHOWN_NAME: usize = 40;
 /// The longest task of "Why".
@@ -34,7 +34,7 @@ const SHOWN_TASK: usize = 400;
 
 /// Where a decision or a count comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Source {
+pub(crate) enum Source {
     ThisMac,
     /// Another Mac of the vault, by its `trusted_device` id, with its name.
     Other {
@@ -44,14 +44,14 @@ pub(super) enum Source {
 }
 
 impl Source {
-    pub(super) fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         match self {
             Self::ThisMac => THIS_MAC,
             Self::Other { name, .. } => name,
         }
     }
 
-    pub(super) fn in_scope(&self, scope: &DeviceScope) -> bool {
+    pub(crate) fn in_scope(&self, scope: &DeviceScope) -> bool {
         match (scope, self) {
             (DeviceScope::All, _) | (DeviceScope::ThisMac, Self::ThisMac) => true,
             (DeviceScope::Other(wanted), Self::Other { device, .. }) => wanted == device,
@@ -63,20 +63,20 @@ impl Source {
 /// Why a past decision of this Mac went as it did: its decision log entry, which the
 /// question showed you as the reason.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct PastWhy {
+pub(crate) struct PastWhy {
     /// The run waited for you.
-    pub(super) asked: bool,
+    pub(crate) asked: bool,
     /// The reason of the question, or the note of the bouncer.
-    pub(super) note: String,
+    pub(crate) note: String,
     /// The task that the bouncer compared the command with, and where it came from.
-    pub(super) task: String,
-    pub(super) flags: Vec<String>,
+    pub(crate) task: String,
+    pub(crate) flags: Vec<String>,
     /// The answers of the bouncer brain, from 0 to 1.
-    pub(super) brain: Vec<(String, f64)>,
+    pub(crate) brain: Vec<(String, f64)>,
 }
 
 impl PastWhy {
-    pub(super) fn of(entry: &crate::vault::DecisionEntry) -> Self {
+    pub(crate) fn of(entry: &crate::vault::DecisionEntry) -> Self {
         use crate::vault::RequestSource;
         let request = entry.user_request.trim();
         let task = match entry.user_request_source {
@@ -100,7 +100,7 @@ impl PastWhy {
     }
 
     /// "fits the task 69% · changes state 6%". Empty: the brain did not answer.
-    pub(super) fn brain_line(&self) -> String {
+    pub(crate) fn brain_line(&self) -> String {
         self.brain
             .iter()
             .map(|(name, p)| {
@@ -122,44 +122,44 @@ impl PastWhy {
 
 /// The counts of the week of one device.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DeviceWeek {
-    pub(super) source: Source,
+pub(crate) struct DeviceWeek {
+    pub(crate) source: Source,
     /// `None`: this Mac could not read them.
-    pub(super) counts: Option<WeekCounts>,
+    pub(crate) counts: Option<WeekCounts>,
 }
 
 /// The uses of the week of one agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct AgentWeek {
-    pub(super) source: Source,
-    pub(super) name: String,
-    pub(super) uses: u64,
+pub(crate) struct AgentWeek {
+    pub(crate) source: Source,
+    pub(crate) name: String,
+    pub(crate) uses: u64,
 }
 
 /// Another Mac whose feed this Mac cannot show, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Unavailable {
-    pub(super) name: String,
-    pub(super) note: String,
+pub(crate) struct Unavailable {
+    pub(crate) name: String,
+    pub(crate) note: String,
 }
 
 /// The activity of the vault: this Mac and the other Macs with a feed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct VaultActivity {
-    pub(super) weeks: Vec<DeviceWeek>,
-    pub(super) agents: Vec<AgentWeek>,
+pub(crate) struct VaultActivity {
+    pub(crate) weeks: Vec<DeviceWeek>,
+    pub(crate) agents: Vec<AgentWeek>,
     /// The other Macs whose feed left out older uses.
-    pub(super) truncated: Vec<Source>,
+    pub(crate) truncated: Vec<Source>,
     /// The other Macs whose newest feed this Mac cannot show: the activity is that of
     /// their last good feed (relay-feed-v1 section 7.4).
-    pub(super) stale: Vec<(Source, FeedProblem)>,
-    pub(super) unavailable: Vec<Unavailable>,
+    pub(crate) stale: Vec<(Source, FeedProblem)>,
+    pub(crate) unavailable: Vec<Unavailable>,
 }
 
 impl VaultActivity {
     /// The counts of the week of the devices in `scope`, added. `None` when no device in
     /// the scope has counts.
-    pub(super) fn week(&self, scope: &DeviceScope) -> Option<WeekCounts> {
+    pub(crate) fn week(&self, scope: &DeviceScope) -> Option<WeekCounts> {
         self.weeks
             .iter()
             .filter(|week| week.source.in_scope(scope))
@@ -171,7 +171,7 @@ impl VaultActivity {
     }
 
     /// The agents with a use this week in the device scope, the most uses first.
-    pub(super) fn top_agents(&self, scope: &DeviceScope) -> Vec<&AgentWeek> {
+    pub(crate) fn top_agents(&self, scope: &DeviceScope) -> Vec<&AgentWeek> {
         let mut agents: Vec<&AgentWeek> = self
             .agents
             .iter()
@@ -186,7 +186,7 @@ impl VaultActivity {
     /// MAC." (or "Update Apassy …") for each Mac whose newest feed this Mac cannot show,
     /// then "Some older uses are on MAC only." for each Mac whose feed left out older
     /// uses.
-    pub(super) fn feed_notes(&self, scope: &DeviceScope) -> Vec<String> {
+    pub(crate) fn feed_notes(&self, scope: &DeviceScope) -> Vec<String> {
         let stale = self
             .stale
             .iter()
@@ -220,7 +220,7 @@ fn mac_name(remote: &RemoteMac, feed: Option<&Feed>) -> String {
 
 /// The activity of the vault from the week and the agents of this Mac and the other
 /// Macs. `local_week` is `None` when this Mac could not read its counts.
-pub(super) fn gather(
+pub(crate) fn gather(
     local_week: Option<WeekCounts>,
     local: &[AgentActivity],
     remote_macs: &[RemoteMac],
@@ -289,7 +289,7 @@ pub(super) fn gather(
 }
 
 /// The activity of the vault as this Mac sees it now.
-pub(super) fn load(app: &DesktopApp) -> VaultActivity {
+pub(crate) fn load(app: &DesktopApp) -> VaultActivity {
     let session = &app.owner_ui.session;
     let week = session.week_counts().ok();
     let agents = session.agents_activity(RECENT).unwrap_or_default();
@@ -302,7 +302,7 @@ pub(super) fn load(app: &DesktopApp) -> VaultActivity {
 /// week of the environments in the scope: the totals, one row per environment, and the
 /// most active agents (frame 10a). `first_run`: no agent anywhere yet, so the totals only
 /// (frame 9c).
-pub(super) fn week_summary(
+pub(crate) fn week_summary(
     ui: &mut egui::Ui,
     activity: &VaultActivity,
     scope: &DeviceScope,

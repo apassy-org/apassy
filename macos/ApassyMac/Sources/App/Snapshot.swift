@@ -21,6 +21,16 @@ enum Snapshot {
                 }
             }
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            // An accessory app without saved window state opens no window at launch: ask
+            // for the main one as a click on the Dock icon does (a reopen event to itself).
+            guard !NSApp.windows.contains(where: { $0.isVisible && $0.contentView != nil }) else { return }
+            let reopen = NSAppleEventDescriptor(
+                eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEReopenApplication),
+                targetDescriptor: NSAppleEventDescriptor(processIdentifier: getpid()),
+                returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+            _ = try? reopen.sendEvent(options: [.noReply], timeout: 1)
+        }
         if arguments.contains("-ApassyOpenSettings") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 // The app menu's "Settings…" item (⌘,), as the owner opens it.
@@ -38,7 +48,10 @@ enum Snapshot {
                 : nil
             // A sheet is a window of its own: prefer it over its parent.
             let sheet = visible.first { $0.isSheet }
-            guard let window = sheet ?? settings ?? visible.last,
+            let question = arguments.contains("-ApassyDemoQuestion")
+                ? visible.first { $0.identifier?.rawValue.localizedCaseInsensitiveContains("question") == true }
+                : nil
+            guard let window = question ?? sheet ?? settings ?? visible.last,
                   let frameView = window.contentView?.superview,
                   let bitmap = frameView.bitmapImageRepForCachingDisplay(in: frameView.bounds) else {
                 FileHandle.standardError.write(Data("snapshot: no window\n".utf8))

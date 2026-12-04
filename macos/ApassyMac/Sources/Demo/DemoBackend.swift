@@ -7,6 +7,8 @@ enum DemoReply: Sendable {
     /// A guarded action: the demo shows the owner check, and runs `then` after the demo
     /// passphrase (or Touch ID) confirms it. The call answers the new `state`.
     case ownerCheck(action: String, then: @Sendable () async -> Void)
+    /// The same, shown by the floating question window (`owner_check.question`).
+    case questionCheck(action: String, then: @Sendable () async -> Void)
 
     /// Any Encodable value, with snake_case keys as the backend writes them.
     static func encode(_ value: some Encodable) -> DemoReply {
@@ -37,7 +39,7 @@ actor DemoBackend: Backend {
     private var seq: UInt64 = 0
     private var changes: UInt64 = 0
     private var statusText = ""
-    private var check: (action: String, then: @Sendable () async -> Void)?
+    private var check: (action: String, question: Bool, then: @Sendable () async -> Void)?
     private var checkMessage: String?
     private let start = DemoStart()
     private let areas: [(name: String, area: any DemoArea)] = [
@@ -98,7 +100,11 @@ actor DemoBackend: Backend {
         for (_, area) in areas {
             guard let reply = await area.handle(method, request) else { continue }
             if case .ownerCheck(let action, let then) = reply {
-                check = (action, then)
+                check = (action, false, then)
+                return .ok(await state())
+            }
+            if case .questionCheck(let action, let then) = reply {
+                check = (action, true, then)
                 return .ok(await state())
             }
             if case .ok = reply { changes += 1 }
@@ -116,7 +122,7 @@ actor DemoBackend: Backend {
                 "accounts": nil, "ready": true, "running": nil, "message": JSONValue(checkMessage),
                 "touch_id": false,
                 "touch_id_note": .string("Demo: Touch ID is not available. The passphrase is “\(Self.passphrase)”."),
-                "question": false,
+                "question": .bool(pending.question),
             ]
         } ?? .null
         return [
@@ -132,7 +138,7 @@ actor DemoBackend: Backend {
         let envelope: JSONValue = switch reply {
         case .ok(let result): ["ok": true, "result": result]
         case .fail(let code, let message): ["ok": false, "error": ["code": .string(code), "message": .string(message)]]
-        case .ownerCheck: ["ok": false, "error": ["code": "internal", "message": "The demo did not open the check."]]
+        case .ownerCheck, .questionCheck: ["ok": false, "error": ["code": "internal", "message": "The demo did not open the check."]]
         }
         return (try? JSONEncoder().encode(envelope)) ?? Data()
     }

@@ -108,7 +108,7 @@ const NOTHING_FOUND: &str = "Apassy found no credential in the text. Paste the s
 
 /// One decision of the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Key {
+pub(crate) enum Key {
     LegacyAccess(u64),
     Access(u64),
     /// A waiting question, by run ID.
@@ -195,7 +195,7 @@ pub(crate) struct State {
     /// The paste of the selected request.
     paste: Paste,
     /// The values of the fields of the selected request (ADR 0049).
-    pub(super) fields: super::decisions_credential::Form,
+    pub(crate) fields: super::decisions_credential::Form,
     /// The answers to questions of other Macs that go to the relay now.
     sending: Sending,
     /// An immutable offer snapshot with only the owner's classification edits.
@@ -303,18 +303,18 @@ impl EvaluationDraft {
 }
 
 /// What waits for the owner, in the order of the list.
-pub(super) struct Open {
+pub(crate) struct Open {
     /// The connect requests of remote agents, first.
-    pub(super) connects: Vec<ConnectLine>,
-    legacy_access: Vec<crate::vault::AccessRequest>,
-    pub(super) access: Vec<crate::vault::access_once::AccessRecord>,
-    pub(super) waiting: Vec<Waiting>,
+    pub(crate) connects: Vec<ConnectLine>,
+    pub(crate) legacy_access: Vec<crate::vault::AccessRequest>,
+    pub(crate) access: Vec<crate::vault::access_once::AccessRecord>,
+    pub(crate) waiting: Vec<Waiting>,
     /// The questions of other Macs, after the questions of this Mac.
-    pub(super) remote: Vec<RemoteWaiting>,
-    pub(super) requests: Vec<CredentialRequest>,
+    pub(crate) remote: Vec<RemoteWaiting>,
+    pub(crate) requests: Vec<CredentialRequest>,
     /// The credential requests of other Macs, after the requests of this Mac (ADR 0049).
-    pub(super) remote_credentials: Vec<crate::questions::RemoteCredential>,
-    pub(super) suggestions: Vec<(Correction, OwnerSummary)>,
+    pub(crate) remote_credentials: Vec<crate::questions::RemoteCredential>,
+    pub(crate) suggestions: Vec<(Correction, OwnerSummary)>,
 }
 
 impl Open {
@@ -347,7 +347,7 @@ impl Open {
 
 /// An answer to a credential request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RequestAnswer {
+pub(crate) enum RequestAnswer {
     /// Save the paste for the request.
     Save,
     /// Dismiss the request.
@@ -356,7 +356,7 @@ pub(super) enum RequestAnswer {
 
 /// An answer to a suggestion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SuggestionAnswer {
+pub(crate) enum SuggestionAnswer {
     Ignore,
     /// Accept the proposal (a project).
     Accept,
@@ -366,16 +366,16 @@ pub(super) enum SuggestionAnswer {
 
 /// One question that waits, with the time left of its wait.
 #[derive(Debug, Clone)]
-pub(super) struct Waiting {
-    pub(super) run: PendingRun,
-    pub(super) left: Duration,
+pub(crate) struct Waiting {
+    pub(crate) run: PendingRun,
+    pub(crate) left: Duration,
 }
 
 /// One question of another Mac, with the time left until it ends on the relay.
 #[derive(Debug, Clone)]
-pub(super) struct RemoteWaiting {
-    pub(super) question: RemoteQuestion,
-    pub(super) left: Duration,
+pub(crate) struct RemoteWaiting {
+    pub(crate) question: RemoteQuestion,
+    pub(crate) left: Duration,
 }
 
 impl RemoteWaiting {
@@ -386,7 +386,7 @@ impl RemoteWaiting {
 
 /// The remembered answer that the bottom bar offers as its main button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Primary {
+pub(crate) enum Primary {
     /// "Allow ACTION in PROJECT".
     InProject(ActionKind),
     /// "Allow production: ACTION in PROJECT".
@@ -397,7 +397,7 @@ pub(super) enum Primary {
 }
 
 /// The answer of Dismiss: with the comment of the field when it holds one.
-pub(super) fn dismiss_answer(comment: &str) -> Answer {
+pub(crate) fn dismiss_answer(comment: &str) -> Answer {
     if comment.trim().is_empty() {
         Answer::Deny
     } else {
@@ -407,7 +407,7 @@ pub(super) fn dismiss_answer(comment: &str) -> Answer {
 
 /// An answer of the owner on the card.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Answer {
+pub(crate) enum Answer {
     Deny,
     DenyWithComment(String),
     Once,
@@ -440,7 +440,7 @@ pub(super) enum Answer {
 // ---- Pure parts, for the tests. ----
 
 /// The question offers "Allow This Program" next to "Allow Once".
-pub(super) fn offers_program(question: &QuestionInfo) -> bool {
+pub(crate) fn offers_program(question: &QuestionInfo) -> bool {
     question.valid_answers.contains(&AnswerKind::AllowProgram)
 }
 
@@ -457,7 +457,7 @@ pub(super) fn clock(left: Duration) -> String {
 }
 
 /// The kind of action in a button: "Read", "Change", "Deploy", "Delete".
-pub(super) fn action_label(action: ActionKind) -> &'static str {
+pub(crate) fn action_label(action: ActionKind) -> &'static str {
     match action {
         ActionKind::Read => "Read",
         ActionKind::Change => "Change",
@@ -468,7 +468,7 @@ pub(super) fn action_label(action: ActionKind) -> &'static str {
 
 /// The main answer of a question from the answers that can take effect: production
 /// first, then the project answer, then the correction of a default production value.
-pub(super) fn primary(question: &QuestionInfo) -> Option<Primary> {
+pub(crate) fn primary(question: &QuestionInfo) -> Option<Primary> {
     let offered =
         |wanted: fn(&AnswerKind) -> Option<Primary>| question.valid_answers.iter().find_map(wanted);
     let in_project = question.project.is_some();
@@ -505,7 +505,7 @@ fn short(text: &str) -> String {
 
 /// The label of the main button, or `None` when the question offers no remembered
 /// answer.
-pub(super) fn primary_label(question: &QuestionInfo) -> Option<String> {
+pub(crate) fn primary_label(question: &QuestionInfo) -> Option<String> {
     let project = question
         .project
         .as_ref()
@@ -536,10 +536,10 @@ pub(super) fn next_selection<T: Copy + PartialEq>(
 }
 
 // A command as a shell would read it, as the Touch ID text of Allow once shows it too.
-pub(super) use crate::broker::approvals::shell_words;
+pub(crate) use crate::broker::approvals::shell_words;
 
 /// The hosts that the command names, as the broker compares them.
-fn command_hosts(command: &[String]) -> Vec<String> {
+pub(crate) fn command_hosts(command: &[String]) -> Vec<String> {
     let mut hosts: Vec<String> = crate::broker::shell_risk::command_hosts(command)
         .iter()
         .filter_map(|host| crate::vault::answers::normal_host(host))
@@ -550,7 +550,7 @@ fn command_hosts(command: &[String]) -> Vec<String> {
 }
 
 /// The credentials of a question: "Stripe live", "A and B", or "A and 2 more".
-fn item_names(run: &PendingRun) -> String {
+pub(crate) fn item_names(run: &PendingRun) -> String {
     let names: Vec<&str> = if run.question.items.is_empty() {
         run.env_names.iter().map(String::as_str).collect()
     } else {
@@ -569,7 +569,7 @@ fn item_names(run: &PendingRun) -> String {
 }
 
 /// The project of a question for the facts and the list.
-fn project_text(run: &PendingRun) -> String {
+pub(crate) fn project_text(run: &PendingRun) -> String {
     match (&run.question.project, run.cwd.is_empty()) {
         (Some(project), _) => project.label.clone(),
         (None, true) => "No project".to_owned(),
@@ -577,17 +577,17 @@ fn project_text(run: &PendingRun) -> String {
     }
 }
 
-fn production(run: &PendingRun) -> bool {
+pub(crate) fn production(run: &PendingRun) -> bool {
     run.question.production || run.question.items.iter().any(|item| item.production)
 }
 
 /// "Codex asks for a Stripe test key".
-pub(super) fn request_title(request: &CredentialRequest) -> String {
+pub(crate) fn request_title(request: &CredentialRequest) -> String {
     format!("{} asks for a {}", request.agent_name, request.name)
 }
 
 /// The project of a request, or "No project".
-fn request_project(request: &CredentialRequest) -> String {
+pub(crate) fn request_project(request: &CredentialRequest) -> String {
     if request.project_label.is_empty() {
         "No project".to_owned()
     } else {
@@ -600,7 +600,7 @@ fn request_project(request: &CredentialRequest) -> String {
 /// as `dashboard.stripe.com/apikeys`. A host that is not plain ASCII is left out, so a
 /// look-alike name never shows as a domain. Apassy shows them as text and opens no link
 /// (ADR 0025 §6: an agent wrote the text).
-pub(super) fn where_domains(text: &str) -> Vec<String> {
+pub(crate) fn where_domains(text: &str) -> Vec<String> {
     use crate::vault::providers::url_hosts;
     let mut hosts = url_hosts(text);
     if hosts.is_empty() {
@@ -650,7 +650,7 @@ fn raised_from(correction: &Correction) -> Option<Environment> {
 
 /// The question of a suggestion: "Is OpenAI API a development key?" (a key, as in the
 /// mockup; another kind is a credential) or "Limit Stripe key to acme-billing?".
-pub(super) fn suggestion_question(
+pub(crate) fn suggestion_question(
     correction: &Correction,
     name: &str,
     kind: CredentialKind,
@@ -669,7 +669,7 @@ pub(super) fn suggestion_question(
 }
 
 /// The line under a suggestion in the list.
-fn suggestion_subtitle(correction: &Correction) -> String {
+pub(crate) fn suggestion_subtitle(correction: &Correction) -> String {
     match correction.kind {
         CorrectionKind::Environment => "Development or production?".to_owned(),
         CorrectionKind::Project => format!("Only in {}?", correction.proposed),
@@ -679,7 +679,7 @@ fn suggestion_subtitle(correction: &Correction) -> String {
 /// The choices of a suggestion besides Ignore, the proposal first: the proposed
 /// environment and the other one (production, or the environment before a raise), or
 /// the project.
-pub(super) fn suggestion_choices(correction: &Correction) -> Vec<(String, SuggestionAnswer)> {
+pub(crate) fn suggestion_choices(correction: &Correction) -> Vec<(String, SuggestionAnswer)> {
     match correction.kind {
         CorrectionKind::Project => vec![(
             format!("Only in {}", short(&correction.proposed)),
@@ -733,7 +733,7 @@ pub(super) fn suggestion_outcome(
 
 /// True when the answer passes the owner check first: the bouncer is then less careful.
 /// The vault decides (`Vault::needs_owner_check_for_correction`).
-pub(super) fn suggestion_needs_check(
+pub(crate) fn suggestion_needs_check(
     app: &DesktopApp,
     correction: &Correction,
     answer: SuggestionAnswer,
@@ -749,7 +749,7 @@ pub(super) fn suggestion_needs_check(
 /// a provider shows its name, and a folder its short path. The bookkeeping of the
 /// correction (whether it applied, the environment before) shows no row: "Before"
 /// names the environment that Ignore gives back.
-pub(super) fn fact_rows(facts: &Value) -> Vec<(String, String)> {
+pub(crate) fn fact_rows(facts: &Value) -> Vec<(String, String)> {
     use crate::broker::corrections::{APPLIED_FACT, PREVIOUS_ENVIRONMENT_FACT};
     const ORDER: [&str; 8] = [
         "uses",
@@ -843,7 +843,7 @@ fn queue(app: &DesktopApp) -> Option<(Arc<ApprovalQueue>, Duration)> {
 /// The questions that wait, the least time left first. The time left is each run's own
 /// deadline in the queue, which can be shorter than the broker's wait (a mail send ends
 /// with its task); a run that no longer waits there has none left.
-pub(super) fn waiting(app: &DesktopApp, pending: &[PendingRun]) -> Vec<Waiting> {
+pub(crate) fn waiting(app: &DesktopApp, pending: &[PendingRun]) -> Vec<Waiting> {
     let left: BTreeMap<u64, Duration> = queue(app)
         .map(|(queue, _)| {
             queue
@@ -874,7 +874,7 @@ fn open_requests(app: &DesktopApp) -> usize {
 
 /// The number in the window of the question of another computer whose `qid` has the
 /// notification key `key` ([`crate::desktop::question_alerts::remote_key`]).
-fn remote_by_key(app: &DesktopApp, key: u64) -> Option<u64> {
+pub(crate) fn remote_by_key(app: &DesktopApp, key: u64) -> Option<u64> {
     remote_waiting(app)
         .into_iter()
         .find(|remote| {
@@ -884,7 +884,7 @@ fn remote_by_key(app: &DesktopApp, key: u64) -> Option<u64> {
 }
 
 /// The questions of other Macs of the vault that still wait, the soonest end first.
-pub(super) fn remote_waiting(app: &DesktopApp) -> Vec<RemoteWaiting> {
+pub(crate) fn remote_waiting(app: &DesktopApp) -> Vec<RemoteWaiting> {
     let Some(questions) = &app.owner.questions else {
         return Vec::new();
     };
@@ -904,7 +904,7 @@ pub(super) fn remote_waiting(app: &DesktopApp) -> Vec<RemoteWaiting> {
 /// The red count of Decisions in the sidebar: what blocks an agent, the waiting
 /// questions (also those of other Macs) and the open credential requests. Suggestions
 /// do not count.
-pub(super) fn badge_count(app: &DesktopApp, pending: &[PendingRun]) -> usize {
+pub(crate) fn badge_count(app: &DesktopApp, pending: &[PendingRun]) -> usize {
     let access = app
         .owner_ui
         .session
@@ -926,7 +926,7 @@ pub(super) fn badge_count(app: &DesktopApp, pending: &[PendingRun]) -> usize {
 }
 
 /// Everything that waits for the owner, in the order of the list.
-pub(super) fn open(app: &DesktopApp, pending: &[PendingRun]) -> Open {
+pub(crate) fn open(app: &DesktopApp, pending: &[PendingRun]) -> Open {
     let session = &app.owner_ui.session;
     Open {
         connects: super::bouncer_load::pending_connects(app),
@@ -1008,7 +1008,7 @@ pub(super) fn set_paste(app: &mut DesktopApp, text: &str) {
 
 /// The paste of the selected request is empty.
 #[cfg(test)]
-pub(super) fn paste_is_empty(app: &DesktopApp) -> bool {
+pub(crate) fn paste_is_empty(app: &DesktopApp) -> bool {
     app.ui.decisions.paste.0.is_empty()
 }
 
@@ -1221,7 +1221,7 @@ struct ListRow {
 }
 
 /// A run of a remote agent (an MCP client on the internet): its own card.
-pub(super) fn is_cloud(run: &PendingRun) -> bool {
+pub(crate) fn is_cloud(run: &PendingRun) -> bool {
     run.question.reason == crate::broker::route_diagnostics::ReasonKind::CloudAgent
 }
 
@@ -1750,7 +1750,7 @@ fn unix_now() -> u64 {
 
 /// The questions that another device answered through the relay in the last minutes,
 /// newest first: "AGENT: Answered on DEVICE".
-pub(super) fn answered_lines(view: &crate::questions::QuestionsView, now: u64) -> Vec<String> {
+pub(crate) fn answered_lines(view: &crate::questions::QuestionsView, now: u64) -> Vec<String> {
     view.answered
         .iter()
         .rev()
@@ -1765,7 +1765,7 @@ pub(super) fn answered_lines(view: &crate::questions::QuestionsView, now: u64) -
 
 /// The questions that ended with no answer since the owner last looked at Decisions
 /// (ALERT-01): the sidebar shows the count while nothing waits.
-pub(super) fn missed_count(app: &DesktopApp) -> usize {
+pub(crate) fn missed_count(app: &DesktopApp) -> usize {
     app.owner
         .notifications
         .as_ref()
@@ -1773,7 +1773,7 @@ pub(super) fn missed_count(app: &DesktopApp) -> usize {
 }
 
 /// The team of the relay when the waiting question `run_id` of this Mac went to the relay.
-fn posted_team(app: &DesktopApp, run_id: u64) -> Option<String> {
+pub(crate) fn posted_team(app: &DesktopApp, run_id: u64) -> Option<String> {
     let view = app.owner.questions.as_ref()?.view();
     view.posted
         .contains_key(&run_id)
@@ -1785,7 +1785,12 @@ fn posted_team(app: &DesktopApp, run_id: u64) -> Option<String> {
 /// by name. A question of this Mac reaches the trusted devices of the vault but this
 /// Mac; a question of another Mac reaches them but this Mac and the asker (`asker`, its
 /// device UUID). Read from the vault once per question.
-fn also_on(app: &mut DesktopApp, key: Key, team_id: &str, asker: Option<&str>) -> Option<String> {
+pub(crate) fn also_on(
+    app: &mut DesktopApp,
+    key: Key,
+    team_id: &str,
+    asker: Option<&str>,
+) -> Option<String> {
     if let Some((cached, line)) = &app.ui.decisions.also_on
         && *cached == key
     {
@@ -1868,7 +1873,7 @@ pub(super) fn also_on_line(names: &[String]) -> Option<String> {
 }
 
 /// Why a waiting question stays on this Mac, when it does.
-fn local_only_note(app: &DesktopApp, run_id: u64) -> Option<String> {
+pub(crate) fn local_only_note(app: &DesktopApp, run_id: u64) -> Option<String> {
     app.owner
         .questions
         .as_ref()
@@ -1986,7 +1991,7 @@ fn cloud_detail(app: &mut DesktopApp, ui: &mut egui::Ui, pending: &[PendingRun],
 }
 
 /// "AGENT · PROJECT · from MAC": the subtitle of a question of another Mac.
-pub(super) fn remote_subtitle(question: &RemoteQuestion) -> String {
+pub(crate) fn remote_subtitle(question: &RemoteQuestion) -> String {
     let run = &question.question.run;
     format!(
         "{} · {} · from {}",
@@ -2314,7 +2319,7 @@ fn prepare_evaluation(app: &mut DesktopApp, run_id: u64) {
 
 /// Which credential "Allow as dev" and "Allow as prod" label when a run has several
 /// without a label. The same text as `AnswerBar.make` of the iPhone app.
-fn classification_note(name: &str, others: usize) -> String {
+pub(crate) fn classification_note(name: &str, others: usize) -> String {
     let rest = if others == 1 {
         "The other credential asks"
     } else {
@@ -2466,7 +2471,7 @@ fn item_tile(app: &DesktopApp, item_id: u64, name: &str) -> kit::Tile {
 
 /// Broker-owned enum takes precedence over credential classification and agent prose:
 /// the one sentence of the reason, and of the first rule flag of a flagged run (ADR 0046).
-pub(super) fn question_headline(question: &QuestionInfo) -> &str {
+pub(crate) fn question_headline(question: &QuestionInfo) -> &str {
     if question.reason == crate::broker::route_diagnostics::ReasonKind::Other
         && !question.why.is_empty()
     {
@@ -2480,7 +2485,7 @@ pub(super) fn question_headline(question: &QuestionInfo) -> &str {
 /// Only the owner's window says it: it is not part of the why text. A production
 /// credential, a folder outside a project, and a run without a task already say it in
 /// their why text, so the question does not repeat it (History does).
-pub(super) fn asks_every_time(question: &QuestionInfo) -> Option<&'static str> {
+pub(crate) fn asks_every_time(question: &QuestionInfo) -> Option<&'static str> {
     use crate::broker::route_diagnostics::ReasonKind;
     if question.flags.is_empty()
         && matches!(
@@ -2496,7 +2501,7 @@ pub(super) fn asks_every_time(question: &QuestionInfo) -> Option<&'static str> {
 /// The why text of a question without what the title says: the card's why, else the
 /// risk note, without the title sentence at its start (the first flag of a flagged run).
 /// `None` when nothing is left.
-pub(super) fn why_beyond_title(run: &PendingRun) -> Option<&str> {
+pub(crate) fn why_beyond_title(run: &PendingRun) -> Option<&str> {
     let why = if run.question.why.is_empty() {
         run.risk.as_str()
     } else {
@@ -2688,7 +2693,7 @@ fn draw_question(
 
 /// Do the answer of the owner. An answer that gives authority opens the owner check;
 /// the run stays in the queue until it passes. A stricter answer acts at once.
-pub(super) fn apply(app: &mut DesktopApp, ctx: &egui::Context, run: &PendingRun, answer: Answer) {
+pub(crate) fn apply(app: &mut DesktopApp, ctx: &egui::Context, run: &PendingRun, answer: Answer) {
     let Some((queue, _)) = queue(app) else {
         app.set_err("The broker is not running. Nothing changed.");
         return;
@@ -2865,7 +2870,7 @@ pub(super) fn remote_choice(run: &PendingRun, answer: &Answer) -> Option<Choice>
 /// Do the answer of the owner to a question of another Mac. An answer that gives
 /// authority opens the owner check for `OwnerAction::AnswerRemoteQuestion`; a stricter
 /// one goes at once. "Disconnect" asks once, as on this Mac.
-pub(super) fn apply_remote(
+pub(crate) fn apply_remote(
     app: &mut DesktopApp,
     ctx: &egui::Context,
     remote: &RemoteQuestion,
@@ -3042,26 +3047,32 @@ fn disconnect_sheet(app: &mut DesktopApp, ctx: &egui::Context) {
     }
     if confirm {
         app.ui.decisions.disconnect = None;
-        let run_id = match key {
-            Key::Run(run_id) => run_id,
-            Key::Remote(remote_id) => {
-                app.answer_remote_question(remote_id, Choice::Disconnect, None);
-                return;
-            }
-            _ => return,
-        };
-        let Some((queue, _)) = queue(app) else {
-            app.set_err("The broker is not running. Nothing changed.");
-            return;
-        };
-        stricter_answer(
-            app,
-            &queue,
-            run_id,
-            StricterAnswer::Disconnect,
-            &format!("{agent} is disconnected. Its token does not work."),
-        );
+        confirm_disconnect(app, key, &agent);
     }
+}
+
+/// The confirmed "Disconnect AGENT…" of the question `key` (also of the native window,
+/// ADR 0050): it denies the question and revokes the agent.
+pub(crate) fn confirm_disconnect(app: &mut DesktopApp, key: Key, agent: &str) {
+    let run_id = match key {
+        Key::Run(run_id) => run_id,
+        Key::Remote(remote_id) => {
+            app.answer_remote_question(remote_id, Choice::Disconnect, None);
+            return;
+        }
+        _ => return,
+    };
+    let Some((queue, _)) = queue(app) else {
+        app.set_err("The broker is not running. Nothing changed.");
+        return;
+    };
+    stricter_answer(
+        app,
+        &queue,
+        run_id,
+        StricterAnswer::Disconnect,
+        &format!("{agent} is disconnected. Its token does not work."),
+    );
 }
 
 // ---- Requests (ADR 0025 §6). ----
@@ -3385,7 +3396,7 @@ pub(super) fn request_bar(ui: &mut egui::Ui, ready: bool, answer: &mut Option<Re
 /// Answer a credential request. Save adds the pasted credential with the origin of the
 /// request and settles the request with it; Not Now dismisses it. Neither needs the
 /// owner check: no authority moves. The paste is erased after either.
-pub(super) fn apply_request(
+pub(crate) fn apply_request(
     app: &mut DesktopApp,
     ctx: &egui::Context,
     request: &CredentialRequest,
@@ -3498,7 +3509,7 @@ fn suggestion_detail(
 }
 
 /// The note under the facts: what holds until the owner answers.
-fn suggestion_note(correction: &Correction) -> String {
+pub(crate) fn suggestion_note(correction: &Correction) -> String {
     match (correction.kind, correction.proposed.as_str()) {
         (CorrectionKind::Project, project) => {
             format!("With the project {project}, a use in another project asks you.")
@@ -3562,7 +3573,7 @@ fn suggestion_bar(
 
 /// Answer a suggestion. An answer that leaves the credential at an environment other
 /// the vault finds too loose opens the owner check; the others act at once.
-pub(super) fn apply_suggestion(
+pub(crate) fn apply_suggestion(
     app: &mut DesktopApp,
     ctx: &egui::Context,
     correction: &Correction,
@@ -4428,6 +4439,95 @@ pub(super) fn floating_prompt(app: &mut DesktopApp, ctx: &egui::Context, pending
     } else if native {
         start_window_check(app, ctx, &prompt);
     }
+}
+
+// ---- The native window (ADR 0050): the parts of the floating window that do not draw. ----
+
+/// The questions that wait and the one the floating window shows first, with how many
+/// wait.
+fn window_queue(app: &DesktopApp) -> (Vec<Waiting>, Vec<RemoteWaiting>) {
+    let pending = queue(app)
+        .map(|(queue, _)| queue.pending())
+        .unwrap_or_default();
+    (waiting(app, &pending), remote_waiting(app))
+}
+
+/// The question that the floating window shows now: its decision, how many wait, and
+/// the answer of the owner check that runs for it ([`pending_answer`]).
+pub(crate) fn window_head(app: &DesktopApp) -> Option<(Key, usize, Option<String>)> {
+    let (waiting, remote) = window_queue(app);
+    let (prompt, count) = prompt_queue(&waiting, &remote, &app.ui.decisions.arrivals)?;
+    let check = window_check(app, &prompt).map(|checking| match checking {
+        Checking::Waiting { action } | Checking::Passphrase { action, .. } => action,
+    });
+    Some((prompt.key(), count, check))
+}
+
+/// What [`floating_prompt`] does around its drawing, for a window of the native app that
+/// shows the question: the order of arrival, the end of a check whose question went, and
+/// the owner check of Allow once that starts by itself once per question.
+pub(crate) fn window_tick(app: &mut DesktopApp, ctx: &egui::Context) {
+    let (waiting, remote) = window_queue(app);
+    app.ui.decisions.arrivals.note(&waiting, &remote);
+    let head = prompt_queue(&waiting, &remote, &app.ui.decisions.arrivals);
+    let shown = head.as_ref().map(|(prompt, _)| prompt);
+    follow_window_check(app, ctx, &waiting, &remote, shown);
+    if let Some((prompt, _)) = head {
+        start_window_check(app, ctx, &prompt);
+    }
+}
+
+/// An answer in the floating window to the question `key`, as [`floating_prompt`] takes
+/// it: the check that runs for it ends, and an owner check that the answer opens shows in
+/// the window. False when the window no longer shows `key`.
+pub(crate) fn answer_in_window(
+    app: &mut DesktopApp,
+    ctx: &egui::Context,
+    key: Key,
+    answer: Answer,
+) -> bool {
+    let (waiting, remote) = window_queue(app);
+    let Some((prompt, _)) = prompt_queue(&waiting, &remote, &app.ui.decisions.arrivals) else {
+        return false;
+    };
+    if prompt.key() != key {
+        return false;
+    }
+    if window_check(app, &prompt).is_some() {
+        app.close_owner_check(Some(ctx));
+    }
+    app.ui.decisions.started.insert(prompt.attempt());
+    let before = app.owner.check.as_ref().map(|dialog| dialog.identity);
+    match &prompt {
+        Prompt::Local(waiting) => apply(app, ctx, &waiting.run, answer),
+        Prompt::Remote(remote) => apply_remote(app, ctx, &remote.question, answer),
+    }
+    if let Some(dialog) = app.owner.check.as_mut()
+        && Some(dialog.identity) != before
+        && request_target(&dialog.request) == Some(prompt.target())
+    {
+        dialog.question = Some(WindowQuestion {
+            target: prompt.target(),
+            run: prompt.run().clone(),
+            automatic: false,
+        });
+    }
+    true
+}
+
+/// The paste of the request `id` and its folder, as the owner typed them in the native
+/// window, before [`apply_request`]. [`erase_typed`] erases them after.
+pub(crate) fn fill_request(app: &mut DesktopApp, id: u64, folder: Option<String>, paste: &str) {
+    let state = &mut app.ui.decisions;
+    state.paste.erase();
+    state.paste.0.push_str(paste);
+    state.form = Some((id, folder));
+}
+
+/// Erase what the owner typed for a request: the paste and the values of its fields.
+pub(crate) fn erase_typed(app: &mut DesktopApp) {
+    app.ui.decisions.paste.erase();
+    app.ui.decisions.fields.erase();
 }
 
 /// The size of the floating question windows. They do not resize.
