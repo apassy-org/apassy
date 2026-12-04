@@ -7,7 +7,7 @@ import Testing
         url.deletingLastPathComponent()
     }.appending(path: "docs/contracts/mac-core-v1/fixtures/item_edit.json")
     let cases = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: [String: Any]])
-    #expect(cases.count == 14)
+    #expect(cases.count == 15)
 
     for (name, fixture) in cases {
         let response = try #require(fixture["response"])
@@ -31,6 +31,17 @@ import Testing
         case "environment", "reveal", "copy", "code_copy", "unarchive", "delete":
             let reply = try JSONDecoder().decode(CoreEnvelope<ItemStarted>.self, from: data)
             #expect(reply.result?.state == (name == "environment" ? .done : .checking))
+        case "copy_changed_session":
+            let reply = try JSONDecoder().decode(CoreEnvelope<ItemStarted>.self, from: data)
+            #expect(reply.error?.code == "conflict")
+            let request = try #require(fixture["request"])
+            let bytes = try ItemRequest(
+                op: "item_copy", id: 12, revision: 3, field: "token", session: "synthetic-expired-session"
+            ).bytes()
+            let encoded = try bytes.consume { Data($0.dropLast()) }
+            let expected = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+            let actual = try JSONSerialization.data(withJSONObject: JSONSerialization.jsonObject(with: encoded), options: [.sortedKeys])
+            #expect(actual == expected)
         case "attempt":
             let reply = try JSONDecoder().decode(CoreEnvelope<ItemAttempt>.self, from: data)
             #expect(reply.result?.outcome == .revealed)

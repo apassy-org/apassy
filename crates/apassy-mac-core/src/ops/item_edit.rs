@@ -63,6 +63,7 @@ struct Request {
     draft: Option<Draft>,
     environment: Option<String>,
     field: Option<String>,
+    session: Option<String>,
     attempt: Option<u64>,
     #[serde(default)]
     secrets: Secrets,
@@ -222,7 +223,10 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
                 .map_err(|_| Error::invalid_input())?,
         )),
         "item_reveal" => Some(ItemAction::Reveal),
-        "item_copy" => Some(ItemAction::Copy(required(request.field)?)),
+        "item_copy" => Some(ItemAction::Copy {
+            field: required(request.field)?,
+            session: request.session,
+        }),
         "item_code_copy" => Some(ItemAction::CodeCopy(required(request.field)?)),
         "item_unarchive" => Some(ItemAction::Unarchive),
         "item_delete" => Some(ItemAction::Delete),
