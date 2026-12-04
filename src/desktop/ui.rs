@@ -118,7 +118,7 @@ pub(crate) mod palette;
 mod repaint_tests;
 mod scope_bar;
 #[cfg(feature = "vault")]
-mod settings;
+pub(crate) mod settings;
 /// Settings as a view of the window (ADR 0026 §3).
 mod settings_view;
 /// The Share sheet of a secret or a folder: its public links (ADR 0047).

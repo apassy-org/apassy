@@ -289,35 +289,40 @@ mod vault_view {
                 run.stop.store(true, Ordering::SeqCst);
             }
         }
+
+        /// How long the running training has run. `None`: no training runs.
+        pub(crate) fn training_elapsed(&self) -> Option<Duration> {
+            self.training.as_ref().map(|run| run.started.elapsed())
+        }
     }
 
-    struct Loaded {
-        days: Vec<DayRate>,
+    pub(crate) struct Loaded {
+        pub(crate) days: Vec<DayRate>,
         automatic: Vec<DecisionRecord>,
         inspected: Option<DecisionRecord>,
-        patterns: Vec<PatternRecord>,
-        calibration: Option<CalibrationRecord>,
-        agents: BTreeMap<u64, String>,
+        pub(crate) patterns: Vec<PatternRecord>,
+        pub(crate) calibration: Option<CalibrationRecord>,
+        pub(crate) agents: BTreeMap<u64, String>,
         /// Credential names by item id, for the pattern and decision details.
-        item_names: BTreeMap<u64, String>,
+        pub(crate) item_names: BTreeMap<u64, String>,
         /// The candidate in shadow mode and its numbers (goal item B9).
-        candidate: Option<CandidateView>,
+        pub(crate) candidate: Option<CandidateView>,
         /// The newest promotion or rollback.
-        active: Option<ModelActivation>,
+        pub(crate) active: Option<ModelActivation>,
         /// Owner decisions and owner denials, for the training gate.
-        owner_counts: (u32, u32),
+        pub(crate) owner_counts: (u32, u32),
         /// The host key of the bouncer brain (`shadow::hosting_key`).
-        host: String,
+        pub(crate) host: String,
         /// The active head set or the shadow candidate is not on that host yet.
-        unplaced: bool,
+        pub(crate) unplaced: bool,
         /// The head set of the promoted model is not on that host: every run at the
         /// model step asks the owner until it is.
-        active_unplaced: bool,
+        pub(crate) active_unplaced: bool,
     }
 
     impl Loaded {
         /// No decision, pattern, calibration, or model yet: nothing to show.
-        fn is_empty(&self) -> bool {
+        pub(crate) fn is_empty(&self) -> bool {
             self.owner_counts == (0, 0)
                 && self.days.iter().all(|day| day.decisions == 0)
                 && self.automatic.is_empty()
@@ -331,7 +336,7 @@ mod vault_view {
     /// Read the learning data. Without `lists`, the automatic decisions, the inspected
     /// decision, and the names of the agents and the credentials stay empty: the panel
     /// of Settings does not show them.
-    fn load(app: &DesktopApp, now: u64, lists: bool) -> Option<Result<Loaded, String>> {
+    pub(crate) fn load(app: &DesktopApp, now: u64, lists: bool) -> Option<Result<Loaded, String>> {
         let shared = app.owner_ui.session.shared_vault();
         let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
         let vault = guard.as_ref().filter(|vault| !vault.is_locked())?;
@@ -393,8 +398,7 @@ mod vault_view {
 
     pub(super) fn draw(app: &mut DesktopApp, ui: &mut egui::Ui) {
         let now = learning::now();
-        poll_training(app);
-        poll_placing(app);
+        poll(app);
         let loaded = match load(app, now, true) {
             None => {
                 kit::note(ui, "Unlock the vault to see learning.");
@@ -452,8 +456,7 @@ mod vault_view {
     /// you.
     pub(crate) fn settings_panel(app: &mut DesktopApp, ui: &mut egui::Ui) {
         let now = learning::now();
-        poll_training(app);
-        poll_placing(app);
+        poll(app);
         let loaded = match load(app, now, false) {
             None => return,
             Some(Err(message)) => {
@@ -515,7 +518,7 @@ mod vault_view {
     }
 
     /// The active patterns and the patterns that still learn.
-    fn pattern_counts(patterns: &[PatternRecord], now: u64) -> (usize, usize) {
+    pub(crate) fn pattern_counts(patterns: &[PatternRecord], now: u64) -> (usize, usize) {
         patterns.iter().fold((0, 0), |(active, learning), pattern| {
             match pattern.state(now) {
                 PatternState::Active => (active + 1, learning),
@@ -526,7 +529,7 @@ mod vault_view {
     }
 
     /// The power source, read again at most every 30 seconds.
-    fn power(app: &mut DesktopApp) -> Power {
+    pub(crate) fn power(app: &mut DesktopApp) -> Power {
         match app.learning.power {
             Some((power, at)) if at.elapsed() < POWER_REFRESH => power,
             _ => {
@@ -546,11 +549,7 @@ mod vault_view {
             owner_denials: denials as usize,
             power: power(app),
         };
-        let running = app
-            .learning
-            .training
-            .as_ref()
-            .map(|run| run.started.elapsed());
+        let running = app.learning.training_elapsed();
         let mut train = false;
         let mut stop = false;
         let mut promote = None;
@@ -664,33 +663,52 @@ mod vault_view {
             start_placing(app, &ctx);
         }
         if let Some((candidate_id, version)) = promote {
-            // Goal item B9: a promotion changes the active policy. It needs the owner
-            // check. The request completes in `promote_model`.
-            app.ask_owner(
-                OwnerRequest::PromoteModel {
-                    candidate_id,
-                    version,
-                },
-                Some(&ctx),
-            );
+            ask_promote(app, candidate_id, version, Some(&ctx));
         }
         if let Some(active) = rollback {
-            app.ask_owner(
-                OwnerRequest::RollbackModel {
-                    activation_id: active.id,
-                    from: model_label(&active.version),
-                    to: model_label(&active.previous_version),
-                },
-                Some(&ctx),
-            );
+            ask_roll_back(app, &active, Some(&ctx));
         }
+    }
+
+    /// "Promote": goal item B9, a promotion changes the active policy. It needs the owner
+    /// check. The request completes in [`promote_model`].
+    pub(crate) fn ask_promote(
+        app: &mut DesktopApp,
+        candidate_id: u64,
+        version: String,
+        ctx: Option<&egui::Context>,
+    ) {
+        app.ask_owner(
+            OwnerRequest::PromoteModel {
+                candidate_id,
+                version,
+            },
+            ctx,
+        );
+    }
+
+    /// "Roll back to …" of the newest promotion: the owner check first, then
+    /// [`roll_back_model`].
+    pub(crate) fn ask_roll_back(
+        app: &mut DesktopApp,
+        active: &ModelActivation,
+        ctx: Option<&egui::Context>,
+    ) {
+        app.ask_owner(
+            OwnerRequest::RollbackModel {
+                activation_id: active.id,
+                from: model_label(&active.version),
+                to: model_label(&active.previous_version),
+            },
+            ctx,
+        );
     }
 
     /// Why a bouncer brain on this Mac takes no head set from Apassy: it runs outside
     /// Apassy ("External") and `APASSY_BOUNCER_KEY` is not set, so Apassy has no key that
     /// the server knows (plan 0035 unit G). `None` for a remote host and for a server
     /// that Apassy starts with the key of this start.
-    fn no_upload_key(server: &ModelServer) -> Option<&'static str> {
+    pub(crate) fn no_upload_key(server: &ModelServer) -> Option<&'static str> {
         let key = std::env::var("APASSY_BOUNCER_KEY").unwrap_or_default();
         (!server.is_remote() && server.settings().start == StartMode::External && key.is_empty())
             .then_some(heads_place::NO_KEY_THIS_MAC)
@@ -717,7 +735,7 @@ mod vault_view {
     /// Start a training on a worker thread. The broker checks the gate again first.
     /// After it, the same thread uploads the head set to the bouncer brain, so the
     /// candidate answers in shadow mode there.
-    fn start_training(app: &mut DesktopApp, ctx: &egui::Context) {
+    pub(crate) fn start_training(app: &mut DesktopApp, ctx: &egui::Context) {
         if app.learning.training.is_some() {
             return;
         }
@@ -760,6 +778,13 @@ mod vault_view {
         app.set_ok("The training started. It stops after one hour at the latest.");
     }
 
+    /// Take the results of a finished training and of a finished upload: the views poll
+    /// while they draw, the native window in its backend step.
+    pub(crate) fn poll(app: &mut DesktopApp) {
+        poll_training(app);
+        poll_placing(app);
+    }
+
     /// Take the result of a finished training and of its upload.
     fn poll_training(app: &mut DesktopApp) {
         let Some(run) = &app.learning.training else {
@@ -797,7 +822,7 @@ mod vault_view {
 
     /// Upload the active and the shadow head sets to the bouncer brain now, on a worker
     /// thread (plan 0035 unit G).
-    fn start_placing(app: &mut DesktopApp, ctx: &egui::Context) {
+    pub(crate) fn start_placing(app: &mut DesktopApp, ctx: &egui::Context) {
         if app.learning.placing.is_some() {
             return;
         }
@@ -875,7 +900,7 @@ mod vault_view {
     }
 
     /// The daily counters combined for the last 7 UTC days.
-    fn week(days: &[DayRate], now: u64) -> DayRate {
+    pub(crate) fn week(days: &[DayRate], now: u64) -> DayRate {
         let since = (now / DAY).saturating_sub(6) * DAY;
         days.iter().filter(|day| day.day >= since).fold(
             DayRate {
@@ -1253,7 +1278,7 @@ mod vault_view {
 
     /// The meta line of a pattern: "Claude Code · /work/app · Staging database · 1 run".
     /// A `cwd_rel` of "." or "" is the project root.
-    pub(super) fn pattern_meta(
+    pub(crate) fn pattern_meta(
         agent: &str,
         project_dir: &str,
         cwd_rel: &str,
@@ -1375,7 +1400,7 @@ mod vault_view {
         }
     }
 
-    fn state_text(pattern: &PatternRecord, now: u64) -> (String, Tone) {
+    pub(crate) fn state_text(pattern: &PatternRecord, now: u64) -> (String, Tone) {
         match pattern.state(now) {
             PatternState::Active => ("Runs without a prompt".to_owned(), Tone::Good),
             PatternState::Learning { approvals } => (
@@ -1450,17 +1475,23 @@ mod vault_view {
             },
         );
         if let Some(id) = remove {
-            let result = app.owner_ui.session.shared_vault();
-            let mut guard = result.lock().unwrap_or_else(PoisonError::into_inner);
-            let removed = guard
-                .as_mut()
-                .filter(|vault| !vault.is_locked())
-                .map(|vault| vault.remove_pattern(id));
-            drop(guard);
-            match removed {
-                Some(Ok(())) => app.set_ok("The pattern is removed. Matching runs ask you again."),
-                _ => app.set_err("The pattern was not removed."),
-            }
+            remove_pattern(app, id);
+        }
+    }
+
+    /// "Remove" of a remembered pattern: matching runs ask the owner again, so it needs
+    /// no owner check.
+    pub(crate) fn remove_pattern(app: &mut DesktopApp, id: u64) {
+        let result = app.owner_ui.session.shared_vault();
+        let mut guard = result.lock().unwrap_or_else(PoisonError::into_inner);
+        let removed = guard
+            .as_mut()
+            .filter(|vault| !vault.is_locked())
+            .map(|vault| vault.remove_pattern(id));
+        drop(guard);
+        match removed {
+            Some(Ok(())) => app.set_ok("The pattern is removed. Matching runs ask you again."),
+            _ => app.set_err("The pattern was not removed."),
         }
     }
 
@@ -1541,16 +1572,48 @@ mod vault_view {
             },
         );
         if let Some(task_match) = apply {
-            // Goal item A4: a lower level is a rule change. It needs the owner check. The
-            // request completes in `apply_calibration`.
-            let level = (task_match * 100.0).round() as u32;
             let ctx = ui.ctx().clone();
-            app.ask_owner(OwnerRequest::ApplyCalibration { level }, Some(&ctx));
-            return;
+            ask_apply_calibration(app, task_match, Some(&ctx));
+        } else if compute {
+            compute_proposal(app, level);
+        } else if reset {
+            reset_calibration(app, now);
         }
-        if !(compute || reset) {
+    }
+
+    /// "Apply …": goal item A4, a lower level is a rule change. It needs the owner check.
+    /// The request completes in [`apply_calibration`].
+    pub(crate) fn ask_apply_calibration(
+        app: &mut DesktopApp,
+        task_match: f64,
+        ctx: Option<&egui::Context>,
+    ) {
+        let level = (task_match * 100.0).round() as u32;
+        app.ask_owner(OwnerRequest::ApplyCalibration { level }, ctx);
+    }
+
+    /// "Compute a proposal" from the active `level`: a replay of the decision log into
+    /// [`LearningUiState::proposal`]. It changes nothing.
+    pub(crate) fn compute_proposal(app: &mut DesktopApp, level: f64) {
+        let shared = app.owner_ui.session.shared_vault();
+        let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(vault) = guard.as_ref().filter(|vault| !vault.is_locked()) else {
+            drop(guard);
+            app.set_err("The vault is locked.");
             return;
+        };
+        let proposal = vault
+            .decision_log()
+            .map(|records| calibration::propose(&records, Thresholds { task_match: level }));
+        drop(guard);
+        match proposal {
+            Ok(proposal) => app.learning.proposal = Some(proposal),
+            Err(_) => app.set_err("The vault did not return the decision log."),
         }
+    }
+
+    /// "Back to the default (75%)": lowering nothing, so no owner check.
+    pub(crate) fn reset_calibration(app: &mut DesktopApp, now: u64) {
         let shared = app.owner_ui.session.shared_vault();
         let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(vault) = guard.as_mut().filter(|vault| !vault.is_locked()) else {
@@ -1558,23 +1621,12 @@ mod vault_view {
             app.set_err("The vault is locked.");
             return;
         };
-        if compute {
-            let proposal = vault
-                .decision_log()
-                .map(|records| calibration::propose(&records, Thresholds { task_match: level }));
-            drop(guard);
-            match proposal {
-                Ok(proposal) => app.learning.proposal = Some(proposal),
-                Err(_) => app.set_err("The vault did not return the decision log."),
-            }
-        } else {
-            let result = calibration::reset(vault, now);
-            drop(guard);
-            app.learning.proposal = None;
-            match result {
-                Ok(()) => app.set_ok("The task_match level is the default (75%) again."),
-                Err(message) => app.set_err(message),
-            }
+        let result = calibration::reset(vault, now);
+        drop(guard);
+        app.learning.proposal = None;
+        match result {
+            Ok(()) => app.set_ok("The task_match level is the default (75%) again."),
+            Err(message) => app.set_err(message),
         }
     }
 
@@ -1606,7 +1658,10 @@ mod vault_view {
 }
 
 pub(crate) use vault_view::{
-    LearningUiState, apply_calibration, promote_model, roll_back_model, settings_panel,
+    LearningUiState, Loaded, apply_calibration, ask_apply_calibration, ask_promote, ask_roll_back,
+    compute_proposal, load, no_upload_key, pattern_counts, pattern_meta, poll, power,
+    promote_model, remove_pattern, reset_calibration, roll_back_model, settings_panel,
+    start_placing, start_training, state_text, week,
 };
 
 #[cfg(test)]
