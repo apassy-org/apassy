@@ -3,6 +3,7 @@ import SwiftUI
 
 struct EmptyVaultView: View {
     let filtered: Bool
+    @Environment(\.newCredential) private var newCredential
 
     var body: some View {
         ContentUnavailableView {
@@ -15,8 +16,12 @@ struct EmptyVaultView: View {
             if !filtered {
                 Text("Agents ask for what they need, or add one yourself.")
             }
+        } actions: {
+            if !filtered {
+                Button("New Credential") { newCredential?() }
+                    .disabled(newCredential == nil)
+            }
         }
-        // TODO(S6): Add the New Credential button.
     }
 }
 

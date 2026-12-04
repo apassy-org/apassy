@@ -11,38 +11,41 @@ struct ItemConfirmSheet: View {
     @State private var isWorking = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.s4) {
+        VStack(alignment: .leading, spacing: DS.s3) {
+            Tile(icon: kind == .delete ? "trash-2" : "archive", size: DS.lead)
             Text("\(kind == .delete ? "Delete" : "Archive") “\(item.name)”?")
-                .font(.headline)
+                .font(.system(size: 13, weight: .semibold))
             Text(kind == .delete
                 ? "Apassy removes the credential and its agent settings from the vault file. You cannot undo this."
-                : "Agents cannot use an archived credential. It stays in the vault with its history, and a search or the \"Archived\" filter finds it. Restoring it asks for your passphrase."
+                : "Agents cannot use an archived credential. It stays in the vault with its history, and a search or the \"Archived\" filter finds it. You can restore it from Archived."
             )
-            .foregroundStyle(.secondary)
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
             if let error {
                 Text(error).font(.callout).foregroundStyle(Color.warningText)
             }
             HStack(spacing: DS.s2) {
-                Spacer()
                 Button("Cancel") { dismiss() }
+                    .frame(maxWidth: .infinity)
                     .keyboardShortcut(.cancelAction)
                     .disabled(isWorking)
-                if kind.allowsDefaultAction {
+                if kind == .archive {
                     Button("Archive", action: archive)
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
+                        .frame(maxWidth: .infinity)
                         .disabled(isWorking)
                 } else {
                     Button("Delete", role: .destructive) {
                         dismiss()
                         Task { await model.delete(id: item.id, revision: item.revision) }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .frame(maxWidth: .infinity)
                 }
             }
+            .controlSize(.large)
         }
         .padding(DS.s5)
-        .frame(width: 380)
+        .frame(width: 280)
+        .onKeyPress(.return) { kind.allowsDefaultAction ? .ignored : .handled }
         .interactiveDismissDisabled(isWorking)
     }
 

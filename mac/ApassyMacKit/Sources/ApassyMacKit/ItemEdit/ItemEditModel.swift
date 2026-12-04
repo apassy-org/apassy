@@ -24,6 +24,9 @@ public final class ItemEditModel: OwnerCheckHandling {
     @ObservationIgnored private var earlyCheck: OwnerCheck?
     @ObservationIgnored private var selectedID: Int64?
     @ObservationIgnored private var selectedRevision: UInt64?
+    @ObservationIgnored private var selectedVaultPath: String?
+    @ObservationIgnored private var latestAttempt: UInt64?
+    @ObservationIgnored private var sessionRead = 0
     @ObservationIgnored private var actionsRead = 0
 
     private struct Pending {
@@ -73,6 +76,13 @@ public final class ItemEditModel: OwnerCheckHandling {
             hide()
         }
         selectedRevision = revision
+        if selectedVaultPath == nil {
+            let read = sessionRead
+            let session = try? await core.session()
+            guard read == sessionRead, selectedID == id, selectedRevision == revision else { return }
+            guard session?.state == .unlocked else { return }
+            selectedVaultPath = session?.vault?.path
+        }
         await refreshActions()
     }
 
@@ -81,6 +91,9 @@ public final class ItemEditModel: OwnerCheckHandling {
         hide()
         selectedID = nil
         selectedRevision = nil
+        selectedVaultPath = nil
+        latestAttempt = nil
+        sessionRead += 1
         actionsRead += 1
         actions = nil
         // A Delete result can remove the view before the items event reaches
@@ -100,19 +113,47 @@ public final class ItemEditModel: OwnerCheckHandling {
     }
 
     public func receive(_ event: CoreEvent) async {
-        if event.topics.contains("session") {
-            hide()
-            let attempt = reset()
-            actionsRead += 1
-            actions = nil
-            if let attempt { try? await core.itemCancel(attempt) }
+        let sessionChanged = event.topics.contains("session")
+        guard sessionChanged || event.topics.contains("items") else { return }
+        if sessionChanged, !(await refreshSession()) { return }
+        await refreshAttempt()
+        await refreshActions()
+    }
+
+    private func refreshSession() async -> Bool {
+        sessionRead += 1
+        let read = sessionRead
+        guard let session = try? await core.session(), read == sessionRead else { return false }
+        let path = session.vault?.path
+        if session.state != .unlocked || (selectedVaultPath != nil && selectedVaultPath != path) {
+            await clearSessionActions()
+            return false
         }
-        if event.topics.contains("items") {
-            await refreshAttempt()
+        if selectedID != nil { selectedVaultPath = path }
+        // The session reply has no epoch. Rust only returns attempts for the
+        // current epoch, including when a vault is reopened at the same path.
+        if revealed != nil, pending == nil, let attempt = latestAttempt {
+            do {
+                _ = try await core.itemAttempt(attempt)
+            } catch let error as ItemEditFailure where error.code == "not_found" || error.code == "locked" {
+                guard read == sessionRead, latestAttempt == attempt, pending == nil else { return false }
+                await clearSessionActions()
+                return false
+            } catch {
+                // A failed read does not identify a session change.
+            }
         }
-        if event.topics.contains("session") || event.topics.contains("items") {
-            await refreshActions()
-        }
+        return read == sessionRead
+    }
+
+    private func clearSessionActions() async {
+        hide()
+        let attempt = reset()
+        latestAttempt = nil
+        selectedVaultPath = nil
+        actionsRead += 1
+        actions = nil
+        if let attempt { try? await core.itemCancel(attempt) }
     }
 
     public func form(id: Int64) async throws -> ItemForm {
@@ -245,6 +286,7 @@ public final class ItemEditModel: OwnerCheckHandling {
                 return
             }
             pending?.attempt = started.attempt
+            latestAttempt = started.attempt
             status = .checking(started.attempt)
             if let earlyCheck, earlyCheck.attempt == started.attempt {
                 setCheck(earlyCheck)
@@ -284,6 +326,9 @@ public final class ItemEditModel: OwnerCheckHandling {
             }
             status = .done(result)
             onOutcome?(result)
+        } catch let error as ItemEditFailure where pending?.token == operation.token
+            && (error.code == "not_found" || error.code == "locked") {
+            await clearSessionActions()
         } catch {
             if pending?.token == operation.token || status == .checking(number) {
                 fail(Self.displayMessage(error))

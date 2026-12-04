@@ -51,6 +51,9 @@ import Testing
     #expect(check.subject == "item")
     #expect(check.item == 12)
     #expect(model.status == .checking(check.attempt))
+    await model.receive(CoreEvent(topics: ["session"]))
+    #expect(model.ownerCheck == check)
+    #expect(model.status == .checking(check.attempt))
     let passphrase = VaultPassphrase(FakeTransport.fixturePassphrase)
     await model.submitOwnerCheck(passphrase: passphrase, checkID: check.checkID)
     #expect(throws: CoreError.self) {
@@ -58,6 +61,8 @@ import Testing
     }
     let first = try #require(model.revealed)
     #expect(first.hasValue("secret"))
+    await model.receive(CoreEvent(topics: ["session"]))
+    #expect(model.revealed === first)
     #expect(first.withValue("secret") { $0.elementsEqual("synthetic-only".utf8) } == true)
     #expect(await clock.advance() == .seconds(30))
     try await waitUntil { model.revealed == nil }

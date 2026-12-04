@@ -77,20 +77,31 @@ private struct ItemEditEnvironment: ViewModifier {
     func body(content: Content) -> some View { content.environment(model) }
 }
 
+extension EnvironmentValues {
+    @Entry var newCredential: (@MainActor @Sendable () -> Void)? = nil
+}
+
 struct NewCredentialControl: ViewModifier {
     let session: SessionModel
 
     @Environment(ItemEditModel.self) private var model: ItemEditModel?
     @State private var showsSheet = false
 
+    private var canCreate: Bool {
+        model != nil && session.session?.state == .unlocked && !session.isWorking
+    }
+
     func body(content: Content) -> some View {
         content
+            .environment(\.newCredential, canCreate ? { showsSheet = true } : nil)
             .toolbar {
                 if model != nil {
                     ToolbarItem {
-                        Button("New Credential") { showsSheet = true }
+                        Button { showsSheet = true } label: { Icon(name: "plus") }
+                            .accessibilityLabel("New Credential")
+                            .help("New Credential")
                             .keyboardShortcut("n")
-                            .disabled(session.session?.state != .unlocked || session.isWorking)
+                            .disabled(!canCreate)
                     }
                 }
             }
@@ -127,12 +138,18 @@ struct ItemHeaderActions: View {
                 model.dismissStatus()
                 presentation.sheet = .edit
             }
-            Menu("Actions") {
+            .disabled(model.isWorking)
+            Menu {
                 if !item.archived {
-                    Button("Archive") { presentation.sheet = .archive }
+                    Button("Archive…") { presentation.sheet = .archive }
                 }
-                Button("Delete", role: .destructive) { presentation.sheet = .delete }
+                Button("Delete…", role: .destructive) { presentation.sheet = .delete }
+            } label: {
+                Icon(name: "ellipsis")
             }
+            .menuIndicator(.hidden)
+            .help("More")
+            .accessibilityLabel("More actions")
             .fixedSize()
             .disabled(model.isWorking)
         }
@@ -166,7 +183,7 @@ struct ItemSecretRow: View {
         let reveal = model?.revealed.flatMap { $0.id == item.id ? $0 : nil }
         HStack {
             VStack(alignment: .leading, spacing: DS.s0_5) {
-                Text(label).font(.callout).foregroundStyle(.secondary)
+                Text(label).font(.callout).foregroundStyle(.secondary).accessibilityHidden(true)
                 // Create text only for this displayed row. The model stores
                 // the value in erasable UTF-8 bytes.
                 if let value = reveal?.withValue(field, { String(decoding: $0, as: UTF8.self) }) {
@@ -193,7 +210,7 @@ struct ItemSecretRow: View {
                         if shown { model.hide() }
                         else { Task { await model.reveal(id: item.id, revision: item.revision) } }
                     }
-                    .accessibilityValue(shown ? "Shown for 30 seconds" : "Hidden")
+                    .accessibilityValue(reveal.flatMap { shown ? "Shown for \($0.seconds) seconds" : nil } ?? "Hidden")
                     .disabled(model.isWorking)
                     if actions.copyable.contains(field) {
                         IconButton(icon: "copy", label: "Copy Secret") {
