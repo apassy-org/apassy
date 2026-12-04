@@ -1,9 +1,11 @@
 # ADR 0050 — A native Mac window: SwiftUI over the Rust desktop backend
 
 Date: 2026-12-04.
-Status: PROPOSED. The owner chose this option on 2026-12-04 ("do it"). Stage 1 is built as a
-preview app. The packaging of stage 5 (the SwiftUI app as the shipped bundle) is built, not
-released. No release or publication is authorized by this ADR.
+Status: PROPOSED. The owner chose this option on 2026-12-04 ("do it"), then asked for the whole
+interface in SwiftUI, "not 1:1, but SwiftUI, good standards and good UX" (2026-12-04). Stages 1
+to 5 are built on the branch `feat/native-mac-window`: every place of the egui window has a
+SwiftUI view over `src/desktop/headless/`. Nothing is released or published; no release is
+authorized by this ADR.
 
 ## Context
 
@@ -56,10 +58,10 @@ from ten pieces": it must look professional and native.
 
 | Stage | What moves to SwiftUI | State |
 | --- | --- | --- |
-| 1 | Unlock, first vault, sidebar with folders, list with search, credential detail (values hidden), New Credential (login, API key) | built: "Apassy Preview" |
-| 2 | Owner checks (Touch ID helper in the signed bundle), Reveal and Copy, editing, folder actions, archive, Undo | |
-| 3 | Decisions and Agents, notifications, the question window; a push from the backend replaces the 1-second state read | |
-| 4 | Settings: vault, sync, devices, bouncer, tools, updates; import and backup | |
+| 1 | Unlock, first vault, sidebar with folders, list with search, credential detail, New Credential | built |
+| 2 | Owner checks (one shared sheet, `headless/owner.rs`), Reveal and Copy, one-time codes, editing, folders, archive, duplicates, import, Hosts and Risk, sharing links, Undo | built |
+| 3 | Decisions (with credential requests and the floating question window) and Agents (connect, tokens, activity, remote access); the backend wakes the window (`state.changes`) | built |
+| 4 | Settings scene (⌘,): Vault (vaults, folder sync, backup), Security, Devices (iPhone, Watch, Macs, relay), Apassy Connect, Bouncer, Tools, Updates; the start screens | built |
 | 5 | The Swift app becomes `Apassy.app/Contents/MacOS/apassy` (scripts/build-app.sh); egui leaves the macOS bundle | built: see "Stage 5" |
 
 Before stage 5 the egui window was the shipped Mac window. The preview is not a release
@@ -125,5 +127,9 @@ egui UI ships only on Linux.
 ## Relation to other records
 
 - ADR 0001: egui stays for Linux; the Mac window moves to SwiftUI.
-- ADR 0026: the layout (sidebar, list, detail) stays; SwiftUI draws it.
+- ADR 0026: the layout (sidebar, list, detail) stays; SwiftUI draws it. One deliberate change
+  for the owner to confirm or undo: §3 (2026-10-13) made Settings a view of the main window; the
+  SwiftUI app uses the standard macOS `Settings` scene (⌘,, a window with a sidebar of
+  sections, as System Settings), because that is what SwiftUI and the HIG expect. Moving it back
+  into the main window is a small change of `App/MainView.swift` and `Settings/SettingsView.swift`.
 - ADR 0041: one process for the owner channel stays. "One UI for macOS and Linux" ends at stage 5.
