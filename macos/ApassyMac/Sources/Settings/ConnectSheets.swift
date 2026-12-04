@@ -83,10 +83,10 @@ private struct ConnectSheets: ViewModifier {
 
     private var dialogButton: String {
         switch sheet?.kind {
-        case "remove_member": sheet?.leave == true ? "Leave…" : "Remove…"
-        case "delete": "Delete…"
+        case "remove_member": sheet?.leave == true ? "Leave" : "Remove"
+        case "delete": "Delete"
         case "forget_removed": "Remove"
-        default: "Remove…"
+        default: "Remove"
         }
     }
 
@@ -283,20 +283,20 @@ struct ExpiryRow: View {
     }
 }
 
-/// The six safety words, large, in two rows of three.
+/// The six safety words, large, in two rows of three, in one box: text to compare, not
+/// six tiles that look like buttons.
 struct SafetyWords: View {
     let words: String
 
     var body: some View {
         let list = words.split(separator: " ").map(String.init)
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 8) {
-            ForEach(Array(list.enumerated()), id: \.offset) { _, word in
-                Text(word)
-                    .font(.title3.monospaced().weight(.medium))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(.quaternary))
+        GroupBox {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 10) {
+                ForEach(Array(list.enumerated()), id: \.offset) { _, word in
+                    Text(word).font(.title3.monospaced().weight(.medium))
+                }
             }
+            .padding(.vertical, 6)
         }
         .accessibilityElement(children: .combine)
     }
@@ -310,7 +310,7 @@ private struct ResultView: View {
     var body: some View {
         VStack(spacing: 10) {
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 40))
+                .font(.largeTitle).imageScale(.large)
                 .foregroundStyle(.green)
                 .accessibilityHidden(true)
             Text(title).font(.title3.weight(.semibold))
@@ -384,25 +384,26 @@ private struct RecoveryCodeView: View {
         LabeledContent("Account ID") {
             Text(sheet.accountId ?? "").font(.body.monospaced()).textSelection(.enabled)
         }
-        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-            ForEach(0..<4, id: \.self) { row in
-                GridRow {
-                    ForEach(0..<4, id: \.self) { column in
-                        let index = row * 4 + column
-                        if index < words.count {
-                            HStack(spacing: 6) {
-                                Text("\(index + 1)").foregroundStyle(.tertiary).frame(width: 18, alignment: .trailing)
-                                Text(words[index])
+        GroupBox {
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                ForEach(0..<4, id: \.self) { row in
+                    GridRow {
+                        ForEach(0..<4, id: \.self) { column in
+                            let index = row * 4 + column
+                            if index < words.count {
+                                HStack(spacing: 6) {
+                                    Text("\(index + 1)").foregroundStyle(.tertiary).frame(width: 18, alignment: .trailing)
+                                    Text(words[index])
+                                }
+                                .font(.body.monospaced())
                             }
-                            .font(.body.monospaced())
                         }
                     }
                 }
             }
+            .padding(6)
+            .frame(maxWidth: .infinity)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity)
-        .background(RoundedRectangle(cornerRadius: 8).fill(.background.secondary))
         .accessibilityElement(children: .combine)
         HStack {
             Button("Copy") { Task { await connect.copy("recovery") } }
@@ -454,7 +455,7 @@ private struct RecoverForm: View {
             }
         }
         .sheetForm()
-        SheetButtons(label: "Recover…", enabled: !code.trimmed.isEmpty && !device.trimmed.isEmpty, busy: busy, go: {
+        SheetButtons(label: "Recover", enabled: !code.trimmed.isEmpty && !device.trimmed.isEmpty, busy: busy, go: {
             go(["account_id": .string(accountID), "code": .string(code), "device_name": .string(device)])
         }, cancel: {
             code = ""
@@ -491,6 +492,8 @@ private struct PlanPicker: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
+        .fixedSize()
+        .frame(maxWidth: .infinity)
         if let plans {
             Form {
                 Section {
@@ -517,8 +520,12 @@ private struct PlanPicker: View {
                 }
                 Section {
                     if let offer, offer.counted {
-                        Stepper(value: $count, in: 1...offer.max) {
-                            LabeledContent(offer.unitLabel, value: "\(count)")
+                        // The value and its stepper on the trailing side, as in System Settings.
+                        LabeledContent(offer.unitLabel) {
+                            HStack {
+                                Text("\(count)").monospacedDigit()
+                                Stepper(offer.unitLabel, value: $count, in: 1...offer.max).labelsHidden()
+                            }
                         }
                     }
                     LabeledContent {
@@ -644,15 +651,18 @@ private struct AddDeviceView: View {
                 if !code.isEmpty, !expired {
                     QRCodeView(text: code, side: 150).frame(maxWidth: .infinity)
                 }
-                LabeledContent("Code") {
-                    HStack {
-                        Text(sheet.shown ?? "").font(.body.monospaced()).lineLimit(1)
-                        Button("Copy") { Task { await connect.copy("code") } }
-                            .disabled(expired)
-                            .help("Copy the code. The clipboard clears in 2 minutes.")
+                Form {
+                    LabeledContent("Code") {
+                        HStack {
+                            Text(sheet.shown ?? "").font(.body.monospaced()).lineLimit(1)
+                            Button("Copy") { Task { await connect.copy("code") } }
+                                .disabled(expired)
+                                .help("Copy the code. The clipboard clears in 2 minutes.")
+                        }
                     }
+                    ExpiryRow(expires: expires)
                 }
-                ExpiryRow(expires: expires)
+                .sheetForm()
                 HStack(spacing: 8) {
                     if expired {
                         Button("New Code") { choose("try_again") }
@@ -683,12 +693,13 @@ private struct WordsView: View {
         SheetHead(title: "Add “\(name)”?",
                   lead: "The \(kindName(sheet.platform)) “\(name)” asks to join your Apassy Connect account. Confirm only if it shows these six words.")
         SafetyWords(words: sheet.words ?? "")
+        // The refusal on the leading side, apart from Confirm, as in Settings › Devices.
         HStack {
-            if busy { ProgressView().controlSize(.small) }
-            Spacer()
             Button("Refuse", role: .destructive) { choose("refuse") }
                 .disabled(busy)
-            Button("Confirm…") { choose("go") }
+            Spacer()
+            if busy { ProgressView().controlSize(.small) }
+            Button("Confirm") { choose("go") }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
                 .disabled(busy)
@@ -702,7 +713,7 @@ private struct DeviceAddedView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            Image(systemName: "checkmark.circle.fill").font(.system(size: 40)).foregroundStyle(.green)
+            Image(systemName: "checkmark.circle.fill").font(.largeTitle).imageScale(.large).foregroundStyle(.green)
                 .accessibilityHidden(true)
             Text("“\(sheet.name ?? "")” Is Added").font(.title3.weight(.semibold))
             Text("The \(kindName(sheet.platform)) is a device of your Apassy Connect account.")
@@ -850,15 +861,18 @@ private struct SeatsForm: View {
         SheetHead(title: team ? "Seats in Your Team" : "People in Your Family", lead: sheet.lead)
         Form {
             Section {
-                Stepper(value: $quantity, in: 1...(sheet.max ?? 1000)) {
-                    LabeledContent(team ? "Seats" : "People", value: "\(quantity)")
+                LabeledContent(team ? "Seats" : "People") {
+                    HStack {
+                        Text("\(quantity)").monospacedDigit()
+                        Stepper(team ? "Seats" : "People", value: $quantity, in: 1...(sheet.max ?? 1000)).labelsHidden()
+                    }
                 }
             } footer: {
                 Text("Stripe charges or credits the difference for the rest of the period.")
             }
         }
         .sheetForm()
-        SheetButtons(label: "Change…", busy: busy, go: {
+        SheetButtons(label: "Change", busy: busy, go: {
             go(["quantity": .number(Double(quantity)), "group": .string(sheet.group ?? "")])
         }, cancel: cancel)
         .onAppear { quantity = sheet.quantity ?? 1 }
@@ -921,7 +935,7 @@ private struct ShareSheets: ViewModifier {
                 }
             }
             .confirmationDialog(endTitle, isPresented: Binding(get: { sheet?.kind == "end" }, set: { _ in }), titleVisibility: .visible) {
-                Button(sheet?.leave == true ? "Leave…" : "Stop Sharing…", role: .destructive) { choose("go") }
+                Button(sheet?.leave == true ? "Leave" : "Stop Sharing", role: .destructive) { choose("go") }
                 Button("Cancel", role: .cancel) { choose("cancel") }
             } message: {
                 Text(sheet?.leave == true
@@ -1014,17 +1028,20 @@ private struct ShareSheetView: View {
                     if !shown.isEmpty, !expired {
                         QRCodeView(text: shown, side: 150).frame(maxWidth: .infinity)
                     }
-                    LabeledContent("Code") {
-                        HStack {
-                            Text(shown.isEmpty ? "" : String(shown.prefix(26)) + "…").font(.body.monospaced()).lineLimit(1)
-                            Button("Copy") { Task { await connect.copy("share_code") } }
-                                .disabled(expired)
-                                .help("Copy the code. The clipboard clears in 2 minutes.")
+                    Form {
+                        LabeledContent("Code") {
+                            HStack {
+                                Text(shown.isEmpty ? "" : String(shown.prefix(26)) + "…").font(.body.monospaced()).lineLimit(1)
+                                Button("Copy") { Task { await connect.copy("share_code") } }
+                                    .disabled(expired)
+                                    .help("Copy the code. The clipboard clears in 2 minutes.")
+                            }
+                        }
+                        if sheet.expiresAt != nil {
+                            ExpiryRow(expires: expires)
                         }
                     }
-                    if sheet.expiresAt != nil {
-                        ExpiryRow(expires: expires)
-                    }
+                    .sheetForm()
                     HStack(spacing: 8) {
                         if !expired {
                             ProgressView().controlSize(.small)
@@ -1043,10 +1060,10 @@ private struct ShareSheetView: View {
             SheetHead(title: "Compare the Words", lead: sheet.lead)
             SafetyWords(words: sheet.words ?? "")
             HStack {
-                if busy { ProgressView().controlSize(.small) }
-                Spacer()
                 Button(sheet.kind == "confirm" ? "Refuse" : "The Words Differ", role: .destructive) { choose("differ") }
-                Button(sheet.kind == "confirm" ? "Confirm…" : "The Words Match…") { choose("go") }
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+                Button(sheet.kind == "confirm" ? "Confirm" : "The Words Match") { choose("go") }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
                     .disabled(busy)
