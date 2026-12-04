@@ -11,6 +11,7 @@ struct MainWindow: View {
     var usesTemporaryData = false
     @Environment(AppRouter.self) private var router: AppRouter?
     @State private var historyFilter: String?
+    @State private var historyRouteSequence: UInt64 = 0
     @State private var showCreateVault = false
     @State private var route: SidebarRoute = .credentials
     @FocusState private var credentialListFocused: Bool
@@ -52,6 +53,7 @@ struct MainWindow: View {
                     return
                 }
                 historyFilter = filter
+                historyRouteSequence &+= 1
                 route = .history
             case .settings:
                 return
@@ -90,7 +92,7 @@ struct MainWindow: View {
                 }
             }
         case .history:
-            domainColumns(HistoryRoot(session: model, filter: historyFilter))
+            domainColumns(HistoryRoot(session: model, filter: historyFilter, routeSequence: historyRouteSequence))
         case .agents:
             domainColumns(AgentsRoot(session: model))
         case .sharing:
