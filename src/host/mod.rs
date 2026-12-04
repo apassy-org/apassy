@@ -45,8 +45,6 @@ pub mod inbox;
 #[cfg(feature = "vault")]
 pub mod item_edit;
 #[cfg(feature = "vault")]
-pub mod sharing;
-#[cfg(feature = "vault")]
 pub mod menu;
 #[cfg(feature = "vault")]
 pub(crate) mod node;
@@ -66,6 +64,8 @@ pub mod questions;
 mod session;
 #[cfg(feature = "vault")]
 pub(crate) mod session_watch;
+#[cfg(feature = "vault")]
+pub mod sharing;
 #[cfg(feature = "vault")]
 mod sync;
 #[cfg(feature = "vault")]
