@@ -94,3 +94,18 @@ struct ToolbarPlaceholder: ToolbarContent {
         }
     }
 }
+
+extension View {
+    /// Escape runs `close`, for a sheet whose only way out is Done or Close: an invisible
+    /// button with the cancel shortcut, as the Cancel of other sheets. Only for a `close`
+    /// that changes nothing; a sheet with Cancel has its own.
+    func closesOnEscape(_ close: @escaping () -> Void) -> some View {
+        background {
+            Button("Close", action: close)
+                .keyboardShortcut(.cancelAction)
+                .opacity(0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}

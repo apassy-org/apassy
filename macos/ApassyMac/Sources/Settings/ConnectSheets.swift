@@ -323,6 +323,7 @@ private struct ResultView: View {
             }
         }
         .frame(maxWidth: .infinity)
+        .closesOnEscape(done)
     }
 }
 
@@ -603,6 +604,7 @@ private struct WaitingView: View {
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
         }
+        .closesOnEscape { choose("cancel") }
     }
 }
 
@@ -721,6 +723,8 @@ private struct DeviceAddedView: View {
             }
         }
         .frame(maxWidth: .infinity)
+        // Escape is Done, never Turn On Sync.
+        .closesOnEscape { choose("done") }
     }
 }
 
@@ -812,6 +816,7 @@ private struct InviteView: View {
                 Spacer()
                 Button("Done") { choose("done", [:]) }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
             }
+            .closesOnEscape { choose("done", [:]) }
         } else {
             if sheet.chooseRole == true {
                 Picker("Role", selection: $role) {
@@ -1064,7 +1069,7 @@ private struct ShareSheetView: View {
         case "done":
             ResultView(title: sheet.title ?? "", lines: [sheet.line ?? ""]) { choose("done") }
         default:
-            HStack { Spacer(); Button("Close") { choose("cancel") } }
+            HStack { Spacer(); Button("Close") { choose("cancel") }.keyboardShortcut(.cancelAction) }
         }
     }
 }

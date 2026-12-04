@@ -369,6 +369,7 @@ private struct AddDeviceSheet: View {
                 Button("Done") { Task { await model.closeSheet() } }
                     .keyboardShortcut(.defaultAction)
             }
+            .closesOnEscape { Task { await model.closeSheet() } }
         }
     }
 
@@ -419,6 +420,7 @@ private struct AddDeviceSheet: View {
                 Spacer()
                 Button("Done") { Task { await model.closeSheet() } }.keyboardShortcut(.defaultAction)
             }
+            .closesOnEscape { Task { await model.closeSheet() } }
         }
     }
 
@@ -773,6 +775,7 @@ private struct RelayDevicesSheet: View {
             }
         }
         .padding(20)
+        .closesOnEscape { Task { await model.closeSheet() } }
         .confirmationDialog("Remove “\(removing?.name ?? "")” from the Relay?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } }
         ), presenting: removing) { device in

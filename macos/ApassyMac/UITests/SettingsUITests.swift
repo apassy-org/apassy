@@ -91,4 +91,26 @@ final class SettingsUITests: UITestCase {
         XCTAssertTrue(sheet.waitForNonExistence(timeout: 3), "Escape closes the sheet")
         XCTAssertEqual(removes.count, devices, "every device stays")
     }
+
+    /// A sheet whose only way out is Done (or Close) closes with Escape too, and Escape
+    /// never takes a step of it: Macs That Sync, a device added, a Connect plan active.
+    func testDoneOnlySheetsCloseWithEscape() {
+        let cases: [(arguments: [String], section: String, title: String)] = [
+            (["-ApassyDemoDevices", "relay-devices"], "Devices", "Macs That Sync “Personal (demo)”"),
+            (["-ApassyDemoDevices", "added"], "Devices", "Demo iPhone 2 Is Added"),
+            (["-ApassyDemoConnectSheet", "active"], "Connect", "Connect Family Is Active"),
+        ]
+        for (arguments, title, heading) in cases {
+            launch(arguments)
+            openSettings()
+            section(title)
+            let sheet = settingsWindow.sheets.firstMatch
+            XCTAssertTrue(text(in: sheet, heading).waitForExistence(timeout: 5), "\(heading) shows")
+            XCTAssertTrue(sheet.buttons["Done"].exists)
+            shot("settings: \(heading)")
+            app.typeKey(.escape, modifierFlags: [])
+            XCTAssertTrue(sheet.waitForNonExistence(timeout: 3), "Escape closes \(heading)")
+            app.terminate()
+        }
+    }
 }
