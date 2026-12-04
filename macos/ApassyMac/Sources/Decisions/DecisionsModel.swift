@@ -210,7 +210,7 @@ final class DecisionsModel {
         ]) else { return }
         if let item = acted.openCredential {
             app.place = .allCredentials
-            app.vault.selection = item
+            app.vault.selection = [item]
         } else if acted.openSettings == true {
             openSettings()
         }

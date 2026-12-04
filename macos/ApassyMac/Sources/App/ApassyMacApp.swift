@@ -91,7 +91,7 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 900, minHeight: 560)
-        .ownerCheckSheet()
+        .ownerCheckSheet(window: "main")
         .statusToast()
         .alert(isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } }), error: model.error) {
             Button("OK") { model.error = nil }

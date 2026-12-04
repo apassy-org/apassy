@@ -130,7 +130,6 @@ pub(super) fn tick(app: &mut DesktopApp, ctx: &egui::Context) {
     if start && live::start_account(app) == StartAccount::Open {
         let _ = app.relay_connect_stores(ctx);
     }
-    flush(app, ctx);
 }
 
 fn unlocked(app: &DesktopApp) -> bool {
@@ -164,8 +163,9 @@ thread_local! {
 
 /// The commands that the egui steps gave the context since the last look: a page for
 /// the default browser (`ctx.open_url`), a copy (`ctx.copy_text`). The egui window's
-/// frame applies them; here the backend does.
-fn flush(app: &mut DesktopApp, ctx: &egui::Context) {
+/// frame applies them; here the backend does, for every area, after their ticks
+/// (`headless::tick`), before the empty pass of `settle` would drop them.
+pub(super) fn flush(app: &mut DesktopApp, ctx: &egui::Context) {
     let commands = ctx.output_mut(|output| std::mem::take(&mut output.commands));
     for command in commands {
         match command {

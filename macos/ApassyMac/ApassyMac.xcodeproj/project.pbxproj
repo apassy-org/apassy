@@ -179,7 +179,7 @@
 		FA1B87F4F870FE63484AD8BC /* DevicesModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesModels.swift; sourceTree = "<group>"; };
 		FA7EBD3D655E183772D4309F /* DecisionDetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DecisionDetailViews.swift; sourceTree = "<group>"; };
 		FD4F77C6CC73CF48B556AA7A /* AgentsModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentsModels.swift; sourceTree = "<group>"; };
-		"TEMP_EC7A0C4D-C45D-4A7F-8277-2ABC559E6AFB" /* Native.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Native.xcconfig; sourceTree = "<group>"; };
+		"TEMP_6BEDB8ED-A45F-42D1-9970-6745B477B0CA" /* Native.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Native.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -328,10 +328,10 @@
 			path = Agents;
 			sourceTree = "<group>";
 		};
-		"TEMP_EFC9A24E-3F1F-4ED2-9955-551D2E48F923" /* ApassyMac */ = {
+		"TEMP_C83D18D3-F0D8-4429-A353-DF05647D195A" /* ApassyMac */ = {
 			isa = PBXGroup;
 			children = (
-				"TEMP_EC7A0C4D-C45D-4A7F-8277-2ABC559E6AFB" /* Native.xcconfig */,
+				"TEMP_6BEDB8ED-A45F-42D1-9970-6745B477B0CA" /* Native.xcconfig */,
 			);
 			path = ApassyMac;
 			sourceTree = "<group>";
@@ -569,7 +569,7 @@
 		};
 		12BABAAF65C9B30CA6CF4A14 /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_EC7A0C4D-C45D-4A7F-8277-2ABC559E6AFB" /* Native.xcconfig */;
+			baseConfigurationReference = "TEMP_6BEDB8ED-A45F-42D1-9970-6745B477B0CA" /* Native.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ARCHS = arm64;
@@ -642,7 +642,7 @@
 		};
 		2DD90EF216E0CD347D958DB6 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_EC7A0C4D-C45D-4A7F-8277-2ABC559E6AFB" /* Native.xcconfig */;
+			baseConfigurationReference = "TEMP_6BEDB8ED-A45F-42D1-9970-6745B477B0CA" /* Native.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ARCHS = arm64;

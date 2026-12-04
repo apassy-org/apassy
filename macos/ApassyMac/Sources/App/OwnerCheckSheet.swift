@@ -1,25 +1,50 @@
 import SwiftUI
 
 extension View {
-    /// The owner check of every guarded action, over the main window. A check of the
-    /// floating question window shows there instead (`OwnerCheckState.question`).
-    func ownerCheckSheet() -> some View {
-        modifier(OwnerCheckPresenter())
+    /// The owner check of every guarded action, as a sheet over ONE window: the window
+    /// that was in front when the check opened (`window` names it), else the main window.
+    /// A check of the floating question window shows there instead
+    /// (`OwnerCheckState.question`).
+    func ownerCheckSheet(window: String) -> some View {
+        modifier(OwnerCheckPresenter(window: window))
     }
 }
 
 private struct OwnerCheckPresenter: ViewModifier {
     @Environment(AppModel.self) private var model
+    @Environment(\.controlActiveState) private var activeState
+    let window: String
+
+    private var check: OwnerCheckState? {
+        model.state?.ownerCheck.flatMap { $0.question ? nil : $0 }
+    }
 
     func body(content: Content) -> some View {
-        content.sheet(isPresented: Binding(
-            get: { model.state?.ownerCheck.map { !$0.question } ?? false },
-            set: { shown in if !shown { Task { await model.runState("owner_check_cancel") } } }
-        )) {
-            if let check = model.state?.ownerCheck {
-                OwnerCheckView(check: check)
+        content
+            .onChange(of: check != nil, initial: true) { _, open in
+                guard open else {
+                    model.ownerCheckWindow = nil
+                    return
+                }
+                if activeState == .key {
+                    model.ownerCheckWindow = window
+                } else if window == "main" {
+                    // No window of Apassy is in front (a check from the command line or
+                    // the browser): the main window shows it, unless another claims it.
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(150))
+                        if model.ownerCheckWindow == nil, check != nil { model.ownerCheckWindow = window }
+                    }
+                }
             }
-        }
+            .sheet(isPresented: Binding(
+                get: { check != nil && model.ownerCheckWindow == window },
+                set: { shown in if !shown { Task { await model.runState("owner_check_cancel") } } }
+            )) {
+                if let check {
+                    OwnerCheckView(check: check)
+                }
+            }
     }
 }
 

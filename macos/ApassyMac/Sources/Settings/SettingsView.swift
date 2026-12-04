@@ -33,7 +33,7 @@ struct SettingsView: View {
             if open { Task { await settings.reload() } }
         }
         // Guarded actions of Settings (backup, how often to confirm) ask here.
-        .ownerCheckSheet()
+        .ownerCheckSheet(window: "settings")
         .statusToast()
         .alert(isPresented: Binding(get: { settings.error != nil }, set: { if !$0 { settings.error = nil } }),
                error: settings.error) {

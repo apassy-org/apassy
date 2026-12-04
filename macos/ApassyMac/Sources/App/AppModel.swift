@@ -23,6 +23,8 @@ final class AppModel {
     private(set) var otherAppRunning = false
     private(set) var startFailed = false
     var place: Place? = .allCredentials
+    /// The window that shows the open owner check (`ownerCheckSheet(window:)`).
+    var ownerCheckWindow: String?
     /// A call that failed, for the alert of the main window.
     var error: BackendError?
 

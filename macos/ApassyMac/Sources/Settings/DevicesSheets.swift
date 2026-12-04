@@ -34,7 +34,7 @@ struct DevicesSheetView: View {
 // MARK: Shared parts
 
 /// The title and the lead of a sheet.
-private struct SheetHead: View {
+private struct DeviceSheetHead: View {
     let title: String
     var text: String?
 
@@ -68,7 +68,7 @@ private struct SheetStatus: View {
 }
 
 /// The safety words, large: both devices show them.
-private struct SafetyWords: View {
+private struct DeviceSafetyWords: View {
     let words: String
 
     var body: some View {
@@ -129,7 +129,7 @@ private struct ChooseStep: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            SheetHead(title: sheet.title ?? "Add a Device", text: sheet.text)
+            DeviceSheetHead(title: sheet.title ?? "Add a Device", text: sheet.text)
             VStack(spacing: 0) {
                 ForEach(sheet.kinds ?? [], id: \.self) { kind in
                     Button {
@@ -175,11 +175,11 @@ private struct GuideNote: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if sheet.kind == "setup" {
-                SheetHead(title: sheet.title ?? "", text: sheet.text)
+                DeviceSheetHead(title: sheet.title ?? "", text: sheet.text)
                 Text("Set up Apassy Connect in Settings › Connect, or use a server that you run.")
                     .foregroundStyle(.secondary)
             } else {
-                SheetHead(title: sheet.title ?? "Add a Device")
+                DeviceSheetHead(title: sheet.title ?? "Add a Device")
                 if sheet.failed == true {
                     Label(sheet.text ?? "", systemImage: "exclamationmark.octagon.fill").foregroundStyle(.red)
                 } else {
@@ -217,7 +217,7 @@ private struct RemoveSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            SheetHead(title: sheet.title ?? "Remove Device?", text: sheet.text)
+            DeviceSheetHead(title: sheet.title ?? "Remove Device?", text: sheet.text)
             if !watches.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach($watches, id: \.name) { $watch in
@@ -277,7 +277,7 @@ private struct AddDeviceSheet: View {
             case "moved": moved
             case "old_entry": oldEntry
             case "finishing":
-                SheetHead(title: sheet.title ?? "Add a Device")
+                DeviceSheetHead(title: sheet.title ?? "Add a Device")
                 Label { Text(sheet.text ?? "Finishing…") } icon: { ProgressView().controlSize(.small) }
                 SheetStatus(progress: sheet.progress ?? [], error: sheet.error)
             default: making
@@ -288,7 +288,7 @@ private struct AddDeviceSheet: View {
 
     private var making: some View {
         Group {
-            SheetHead(title: sheet.title ?? "Add a Device", text: sheet.text)
+            DeviceSheetHead(title: sheet.title ?? "Add a Device", text: sheet.text)
             if sheet.making ?? true, sheet.error == nil {
                 Label { Text("Making the code…") } icon: { ProgressView().controlSize(.small) }
             }
@@ -301,7 +301,7 @@ private struct AddDeviceSheet: View {
         Countdown(expiresAt: sheet.expiresAt) { left in
             let expired = left == 0
             VStack(alignment: .leading, spacing: 16) {
-                SheetHead(title: sheet.title ?? "", text: expired ? sheet.expiredText : sheet.text)
+                DeviceSheetHead(title: sheet.title ?? "", text: expired ? sheet.expiredText : sheet.text)
                 if !expired {
                     if let qr = sheet.qr {
                         QRCodeView(text: qr).frame(maxWidth: .infinity)
@@ -345,8 +345,8 @@ private struct AddDeviceSheet: View {
 
     private var words: some View {
         Group {
-            SheetHead(title: sheet.title ?? "", text: sheet.text)
-            if let words = sheet.asking?.words { SafetyWords(words: words) }
+            DeviceSheetHead(title: sheet.title ?? "", text: sheet.text)
+            if let words = sheet.asking?.words { DeviceSafetyWords(words: words) }
             if let line = sheet.asking?.watchLine {
                 Label(line, systemImage: "applewatch").foregroundStyle(.secondary)
             }
@@ -401,7 +401,7 @@ private struct AddDeviceSheet: View {
         Countdown(expiresAt: sheet.expiresAt) { left in
             let expired = left == 0
             VStack(alignment: .leading, spacing: 16) {
-                SheetHead(title: sheet.title ?? "", text: sheet.text)
+                DeviceSheetHead(title: sheet.title ?? "", text: sheet.text)
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(Array((sheet.steps ?? []).enumerated()), id: \.offset) { number, step in
                         HStack(alignment: .top, spacing: 10) {
@@ -522,7 +522,7 @@ private struct TeamSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SheetHead(title: sheet.title ?? "", text: sheet.text)
+            DeviceSheetHead(title: sheet.title ?? "", text: sheet.text)
             Form {
                 if joining {
                     if sheet.joining != true {
@@ -541,7 +541,7 @@ private struct TeamSheet: View {
             if let notice = sheet.notice { Text(notice).font(.callout).foregroundStyle(.secondary) }
             if let words = sheet.words {
                 Text(sheet.wordsLead ?? "")
-                SafetyWords(words: words)
+                DeviceSafetyWords(words: words)
                 Text(sheet.wordsAfter ?? "").font(.callout).foregroundStyle(.secondary)
             } else if busy {
                 Label { Text(joining ? "Apassy sends the link to the relay…" : "Connecting…") } icon: { ProgressView().controlSize(.small) }
@@ -611,7 +611,7 @@ private struct RelaySetupSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SheetHead(
+            DeviceSheetHead(
                 title: "Sync “\(sheet.vault ?? "")” Through \(mode == .connect && sheet.join == nil ? "Apassy Connect" : "the Apassy Relay")",
                 text: sheet.texts?.lead
             )
@@ -700,7 +700,7 @@ private struct RelaySetupSheet: View {
         switch join.step {
         case "waiting":
             Text(join.text)
-            if let words = join.words { SafetyWords(words: words) }
+            if let words = join.words { DeviceSafetyWords(words: words) }
             if let after = join.after { Text(after).font(.callout).foregroundStyle(.secondary) }
         case "passphrase":
             Label(join.text, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
@@ -765,7 +765,7 @@ private struct RelayDevicesSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SheetHead(title: sheet.title ?? "", text: sheet.text)
+            DeviceSheetHead(title: sheet.title ?? "", text: sheet.text)
             if sheet.loading == true {
                 Label { Text("Apassy asks the relay for the Macs…") } icon: { ProgressView().controlSize(.small) }
             }
@@ -826,7 +826,7 @@ private struct RelayTurnOffSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SheetHead(title: sheet.title ?? "", text: sheet.text)
+            DeviceSheetHead(title: sheet.title ?? "", text: sheet.text)
             if sheet.last == true {
                 Toggle(isOn: $delete) {
                     Text("Delete the Copy on the Relay")

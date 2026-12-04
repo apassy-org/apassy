@@ -29,8 +29,8 @@ use zeroize::Zeroizing;
 use super::{DesktopApp, RunOptions, StatusKind};
 
 mod agents;
-mod connect;
 mod bouncer;
+mod connect;
 mod decisions;
 mod devices;
 mod owner;
@@ -151,6 +151,7 @@ fn tick(app: &mut DesktopApp, ctx: &egui::Context) {
     devices::tick(app, ctx);
     connect::tick(app, ctx);
     bouncer::tick(app, ctx);
+    connect::flush(app, ctx);
 }
 
 fn answer(app: &mut DesktopApp, request: &str) -> String {
