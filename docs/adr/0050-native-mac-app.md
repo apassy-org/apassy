@@ -5,13 +5,15 @@ Status: accepted by the owner (2026-12-04: "Tak", and the answers to the three q
 Implementation in slices S0–S11; S0 is #207. No release, deployment or account change is
 authorized by this ADR.
 
-Design: the Apassy design system (claude.ai Design System "Apassy"), with its reference SwiftUI
-views in `native/ApassyMock.swift` and its journeys J1–J10. UX evidence: the owner's live test of
-0.5.23 on 2026-12-03 (root causes R1–R8).
+Design: the Apassy design system (a claude.ai Design System named "Apassy", revision of
+2026-12-04), with its reference SwiftUI views (`native/ApassyMock.swift` in that design system,
+not in this repository) and its journeys J1–J10. Slice S1 copies the views it ports into
+`mac/`. UX evidence: the owner's live test of 0.5.23 on 2026-12-03 (root causes R1–R8; the test
+record is the owner's, not in this repository).
 
 Amends [ADR 0026](0026-simple-app.md) (the window), [ADR 0038](0038-touch-id-panel.md) (Touch ID
-panel), [ADR 0041](0041-linux-window.md) and [ADR 0045](0045-linux-vault-passkeys.md)
-(the Linux window).
+panel), and, at slice S11, [ADR 0037](0037-own-relay-open-source.md) stage 8,
+[ADR 0041](0041-linux-window.md) and [ADR 0045](0045-linux-vault-passkeys.md) (the Linux window).
 
 ## Context
 
@@ -43,9 +45,15 @@ process (`ios/ApassyCore`, [ios-core-v1](../contracts/ios-core-v1.md)).
 4. **Rust alone issues owner proofs.** The owner gate takes a `LocalAuthenticator`. On the Mac,
    Rust asks Swift for a check; Swift shows the check in the tray of the request panel with
    `LAAuthenticationView` on the same `LAContext` and evaluates the policy; Rust receives the
-   outcome (or the passphrase) and issues the proof. The policy (owner windows, fresh checks for
-   production, deleting, reveal and settings, ADR 0030 and 0048) does not move to Swift. This
-   replaces the separate panel of ADR 0038 for the Mac app; the keychain ACLs of ADR 0038 stay.
+   outcome (or the passphrase) and issues the proof.
+   - Rust trusts only the authenticator that the Mac app registers at start, in the same signed
+     process; it verifies a passphrase itself. Proofs stay bound to the exact action and the vault
+     epoch (ADR 0030).
+   - On a cancel or a timeout, Swift invalidates the `LAContext`, and Rust discards a late result.
+   - Rust applies the global owner window of ADR 0030 and its fresh-check exceptions; ADR 0048
+     governs how production runs are routed. None of this policy moves to Swift.
+   - This replaces the separate panel of ADR 0038 for the Mac app. The keychain ACLs of ADR 0038
+     stay, and keychain access and the lifecycle probes stay in their signed helpers.
 5. **One request panel.** Every question (run, credential request, access request, browser card)
    shows in one `NSPanel` (non-activating, status-bar level, all Spaces) that does not depend on
    the main window. The owner check, the passphrase and the end states (answered elsewhere,
@@ -58,8 +66,9 @@ process (`ios/ApassyCore`, [ios-core-v1](../contracts/ios-core-v1.md)).
    bundle that is not released; the egui app stays the released app and gets bug fixes only.
    The release that switches ships all six components at one version (AGENTS.md).
 9. **No window on Linux.** When egui is removed (slice S11), Linux keeps `apassy owner serve`,
-   the node and the command line, without a window (owner, 2026-12-04). ADR 0041 and 0045 get an
-   amendment in that slice.
+   the node and the command line, without a window (owner, 2026-12-04). That slice amends ADR 0037
+   (stage 8), 0041 and 0045, defines the transition of the `apassy-vault` package, and decides
+   what happens to Connect sync on Linux, which `owner serve` does not run today.
 
 ## Slices
 
