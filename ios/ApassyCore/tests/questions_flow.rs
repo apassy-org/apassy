@@ -80,9 +80,13 @@ fn an_iphone_attaches_reads_a_card_and_answers_with_face_id_and_without() {
             "apassy-question-answer-v1\n{uuid}\n{TEAM}\n{QID}\nallow_production:deploy:/tmp/synthetic-shop/.git\n{DIGEST}\n{time}"
         )
     );
-    let answer_key =
-        DeviceKey::from_raw(&unhex(ANSWER_PRIVATE), &decode_b64u(ANSWER_PUBLIC).unwrap()).unwrap();
-    let signature = encode_b64u(&answer_key.sign(text.as_bytes()).unwrap());
+    let signature = approval_signature(
+        &setup.approval_key,
+        &prepared,
+        apassy::questions::owner_approval_v2::Purpose::Question,
+        text.as_bytes(),
+        time + 61,
+    );
     // Without Face ID, or by another key, nothing is sent.
     assert_eq!(
         fails(
@@ -156,11 +160,22 @@ fn an_iphone_attaches_reads_a_card_and_answers_with_face_id_and_without() {
         answer["time"]
     );
     let signature = decode_b64u(answer["signature"].as_str().unwrap()).unwrap();
-    assert!(verify_signature(
-        &decode_b64u(ANSWER_PUBLIC).unwrap(),
-        rebuilt.as_bytes(),
-        &signature
-    ));
+    assert_eq!(&signature[..4], b"APQ2");
+    let verified = as_the_mac(&setup, |vault| {
+        let enrollment = vault.owner_approval_enrollment(&uuid).unwrap().unwrap();
+        let device = vault.trusted_device(&uuid).unwrap().unwrap();
+        apassy::questions::owner_approval_v2::verify_authority(
+            &enrollment,
+            &device,
+            apassy::questions::owner_approval_v2::Purpose::Question,
+            TEAM,
+            rebuilt.as_bytes(),
+            time + 61,
+            &signature,
+            now(),
+        )
+    });
+    assert!(verified.is_ok());
 
     // "Deny" takes authority away: the core signs with the relay key, no Face ID.
     let sent = call(
@@ -446,7 +461,15 @@ fn a_removed_iphone_cannot_answer_until_it_is_connected_again() {
     assert!(setup.relay.answers().is_empty());
     // The Mac cannot write the old keys again.
     let again = as_the_mac(&setup, |vault| {
-        apassy::relay::membership::register_linked_device(vault, TEAM, 9, &old_name, &old_key)
+        let (name, answer) = apassy::questions::device_link::split_link_device_name(&old_name);
+        vault
+            .register_trusted_device(
+                &apassy::relay::membership::new_device_uuid().unwrap(),
+                &name,
+                TrustedDeviceKind::Iphone,
+                &old_key,
+                answer.as_deref(),
+            )
             .unwrap_err()
             .kind()
     });
@@ -465,7 +488,15 @@ fn a_removed_iphone_cannot_answer_until_it_is_connected_again() {
     let (device_id, name, key) = setup.relay.confirmed().pop().unwrap();
     assert_eq!(device_id, 3);
     let refused = as_the_mac(&setup, |vault| {
-        apassy::relay::membership::register_linked_device(vault, TEAM, device_id, &name, &key)
+        let (name, answer) = apassy::questions::device_link::split_link_device_name(&name);
+        vault
+            .register_trusted_device(
+                &apassy::relay::membership::new_device_uuid().unwrap(),
+                &name,
+                TrustedDeviceKind::Iphone,
+                &key,
+                answer.as_deref(),
+            )
             .unwrap_err()
             .kind()
     });
@@ -479,7 +510,7 @@ fn a_removed_iphone_cannot_answer_until_it_is_connected_again() {
 /// After the removal, a new answer key and a new relay key make the iPhone a device again.
 #[test]
 fn a_removed_iphone_joins_again_with_new_keys() {
-    let setup = setup();
+    let mut setup = setup();
     let uuid = attach(&setup);
     as_the_mac(&setup, |vault| {
         vault.remove_trusted_device_and_rotate(&uuid).unwrap();
@@ -499,6 +530,7 @@ fn a_removed_iphone_joins_again_with_new_keys() {
     }
     call(&setup.core, json!({"op": "unlock", "passphrase": PASS}));
     let new_answer = DeviceKey::generate().unwrap();
+    setup.approval_key = approval_fixture::ApprovalKey::new();
     let new_uuid = attach_with(&setup, &encode_b64u(new_answer.public_key()), 3);
     assert_ne!(new_uuid, uuid);
     post(&setup.relay, &QUESTION_KEY, QID, CARD, now() + 300);
@@ -872,7 +904,7 @@ fn full_pending_history_refuses_post_without_evicting_an_authority_guard() {
 
 #[test]
 fn connect_handoff_registers_the_confirmed_phone_without_waiting_for_icloud() {
-    use apassy::relay::{membership::register_linked_device, pairing::PairingChannel};
+    use apassy::relay::pairing::PairingChannel;
     use apassy::vault::Vault;
     let setup = setup();
     let macdir = tempfile::tempdir().unwrap();
@@ -895,8 +927,9 @@ fn connect_handoff_registers_the_confirmed_phone_without_waiting_for_icloud() {
     let (raw, _) = setup.relay.link();
     let channel = PairingChannel::generate(&raw).unwrap();
     let link = channel.link(&raw);
-    let waiting = call(
+    let waiting = approval_start(
         &setup.core,
+        &setup.approval_key,
         json!({"op":"join_attach", "link":link.as_str(), "answer_key":ANSWER_PUBLIC}),
     );
     assert_eq!(waiting["state"], "waiting");
@@ -908,7 +941,10 @@ fn connect_handoff_registers_the_confirmed_phone_without_waiting_for_icloud() {
     let ids = setup.relay.confirm_links();
     let (device_id, name, public) = setup.relay.confirmed().pop().unwrap();
     assert_eq!(ids, vec![device_id]);
-    let expected_words = channel.mac_safety(TEAM, &public, &name).unwrap();
+    let pending = setup.relay.confirmed_link(device_id, &channel);
+    let expected_words = channel
+        .mac_safety_with_enrollment(TEAM, &public, &name, pending.approval_enrollment.as_ref())
+        .unwrap();
     assert_eq!(
         waiting["words"]
             .as_array()
@@ -924,10 +960,10 @@ fn connect_handoff_registers_the_confirmed_phone_without_waiting_for_icloud() {
         call(&setup.core, json!({"op":"join_attach_poll"}))["state"],
         "waiting"
     );
-    let row = register_linked_device(&mut mac, TEAM, device_id, &name, &public)
-        .unwrap()
+    let row = approval_fixture::register(&mut mac, PASS, &channel, &pending, device_id);
+    let sealed = channel
+        .seal_with_enrollment(&mac, TEAM, &public, pending.approval_enrollment.as_ref())
         .unwrap();
-    let sealed = channel.seal(&mac, TEAM, &public).unwrap();
     setup.relay.post_question(
         channel.qid(),
         &sealed.key_id,

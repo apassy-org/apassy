@@ -350,6 +350,11 @@ fn revoke_member(core: &Core, by: &MemberAuth, id: MemberId, now: u64) -> RelayR
         if !owner_can_sign_in_after(tx, now, Some(id), None)? {
             return Err(no_owner_left());
         }
+        if core.kind != crate::api::TeamKind::Account {
+            let mut query = tx.prepare("SELECT id FROM device WHERE member_id=?1 AND revoked_at IS NULL").map_err(db)?;
+            let devices = query.query_map([to_i(id.0)], |r| Ok(DeviceId(to_u(r.get(0)?)))).map_err(db)?.collect::<Result<Vec<_>,_>>().map_err(db)?;
+            super::standalone_authority::require_writer_revoked_on(tx, &devices)?;
+        }
         let changed = tx
             .execute(
                 "UPDATE member SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",

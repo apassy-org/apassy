@@ -7,7 +7,7 @@
 //! that only implements `Deserialize`, and a borrowed `...Ref<'a>` that only
 //! implements `Serialize`. The server reads the first; the CLI sends the second.
 //! An item value is no such body any more: the CLI seals it, and the relay never
-//! gets it. Binary fields (`sealed`, `host_key`, `nonce`, `sealed_keys`, `run_key`)
+//! gets it. Binary fields (`sealed`, `encapped_key`, `sealed_keys`, `run_key`)
 //! are base64url without padding.
 
 use std::collections::BTreeMap;
@@ -240,6 +240,10 @@ pub struct IssuedRef<'a> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TeamCreate {
+    #[serde(default)]
+    pub standalone_sync: bool,
+    #[serde(default)]
+    pub standalone_root: Option<StandaloneRoot>,
     pub code: SecretString,
     /// The team name. 1 to 64 bytes, no control character.
     pub team: String,
@@ -253,9 +257,22 @@ pub struct TeamCreate {
     pub public_key: Option<String>,
 }
 
+/// Owner-selected root, committed by the one-use fresh team creation boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandaloneRoot {
+    pub origin: String,
+    pub epoch: u64,
+    pub root_sha256: String,
+    pub root_public_key: String,
+}
+
 /// Write side of `TeamCreate`.
 #[derive(Debug, Serialize)]
 pub struct TeamCreateRef<'a> {
+    pub standalone_sync: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub standalone_root: Option<&'a StandaloneRoot>,
     pub code: &'a str,
     pub team: &'a str,
     pub owner: &'a str,
@@ -301,6 +318,12 @@ pub struct TeamCreatedRef<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectCreate {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standalone_sync: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_root: Option<StandaloneRoot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_signature: Option<String>,
     /// `1`.
     pub v: u32,
     /// The team name. 1 to 64 bytes, no control character.
@@ -361,6 +384,8 @@ pub struct JoinRequestRef<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChallengeRequest {
+    #[serde(default)]
+    pub standalone_sync: bool,
     pub team_id: TeamId,
     /// base64url, 65 bytes.
     pub public_key: String,
@@ -369,6 +394,12 @@ pub struct ChallengeRequest {
 /// A one-time nonce to sign, valid for 60 seconds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Challenge {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<DeviceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_authority: Option<serde_json::Value>,
     /// base64url, 32 bytes.
     pub nonce: String,
     pub expires_at: u64,
@@ -381,6 +412,12 @@ pub struct Challenge {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TokenRequest {
+    #[serde(default)]
+    pub standalone_sync: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_authority_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_signature: Option<String>,
     pub team_id: TeamId,
     pub public_key: String,
     pub nonce: String,
@@ -470,6 +507,10 @@ pub struct LinkRequest {
     pub code: SecretString,
     pub device_name: String,
     pub public_key: String,
+    #[serde(default)]
+    pub approval_enrollment: Option<apassy::questions::device_link::ApprovalLinkEnrollment>,
+    #[serde(default)]
+    pub standalone_enrollment: Option<apassy::sync::StandalonePairEnrollment>,
 }
 
 /// Write side of `LinkRequest`.
@@ -538,6 +579,10 @@ pub struct LinkView {
     /// safety words itself.
     #[serde(default)]
     pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_enrollment: Option<apassy::questions::device_link::ApprovalLinkEnrollment>,
+    #[serde(default)]
+    pub standalone_enrollment: Option<apassy::sync::StandalonePairEnrollment>,
 }
 
 /// `POST /v1/joins/{id}/confirm` and `POST /v1/devices/links/{id}/confirm`: the two
@@ -547,6 +592,8 @@ pub struct LinkView {
 #[serde(deny_unknown_fields)]
 pub struct ConfirmRequest {
     pub safety: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_enrollment_digest: Option<String>,
 }
 
 /// `PUT /v1/members/{id}/role` (owner).
@@ -908,6 +955,11 @@ pub struct HostItem {
 /// `GET /v1/host/requests` (owner token): a pending run that waits for the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostRequestView {
+    /// No default: legacy offers must fail parsing before local keys are opened.
+    pub release_version: u16,
+    pub release_suite: String,
+    pub release_origin: String,
+    pub release_team_id: String,
     pub run_id: RunId,
     pub agent: String,
     pub member: String,
@@ -921,21 +973,43 @@ pub struct HostRequestView {
     pub suggestion: Suggestion,
     /// The note of the relay's own verdict.
     pub note: String,
-    /// The one-time X25519 public key of this run, base64url. The host seals the
+    /// The one-time X-Wing public key (1216 bytes), base64url. The host seals the
     /// keys of the items of this run to it.
     pub run_key: String,
     pub expires_at: u64,
 }
 
-/// `POST /v1/host/requests/{run_id}/release`.
+impl HostRequestView {
+    /// Validate the cutover profile before looking up or opening any local key.
+    pub fn release_context(
+        &self,
+    ) -> Result<crate::hostkeys::ReleaseContext, crate::hostkeys::CryptoError> {
+        if self.release_version != crate::hostkeys::RELEASE_VERSION
+            || self.release_suite != crate::hostkeys::RELEASE_SUITE
+        {
+            return Err(crate::hostkeys::CryptoError);
+        }
+        Ok(crate::hostkeys::ReleaseContext {
+            origin: self.release_origin.clone(),
+            team_id: self.release_team_id.clone(),
+            run_id: self.run_id.0,
+            expires_at: self.expires_at,
+            item_uids: self.items.iter().map(|item| item.uid.clone()).collect(),
+        })
+    }
+}
+
+/// `POST /v1/host/requests/{run_id}/release`. Only the v2 profile is accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseRequest {
-    /// The one-time X25519 public key of the host, 32 bytes.
-    pub host_key: String,
-    /// 12 bytes.
-    pub nonce: String,
-    /// AES-256-GCM of `{"run_id":N,"keys":[{"uid","key"}]}`.
+    /// Independent enrolled ML-DSA-65 host proof; never inferred from the bearer token.
+    pub host_proof: String,
+    pub version: u16,
+    pub suite: String,
+    /// X-Wing encapsulated key, 1120 bytes, base64url without padding.
+    pub encapped_key: String,
+    /// HPKE ciphertext and 16-byte tag; sequence zero, no caller-supplied nonce.
     pub sealed_keys: String,
     /// At most 500 bytes. Shown to the agent in `RunView.note`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1026,6 +1100,9 @@ pub struct SyncReceipt {
 /// verified, never from the unsigned fields next to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncHeadView {
+    /// Ciphertext was deliberately removed; signed metadata remains the replay floor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot_deleted: bool,
     pub version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
@@ -1320,6 +1397,11 @@ pub struct AccountCreate {
     /// The root entry of the device list (version 1), signed by the new device key over
     /// `device::account_list_message` with `device_name` (DER, b64u).
     pub statement: String,
+    /// Required for fresh creation; absent only in an exact historical v1 retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_pq_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_pq_signature: Option<String>,
 }
 
 /// `POST /v1/account` answer.
@@ -1346,6 +1428,19 @@ pub struct AccountTokenRequest {
     pub public_key: String,
     pub nonce: String,
     pub signature: String,
+    /// ML-DSA-65 co-proof, required once the existing device enables PQ login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<String>,
+}
+
+/// Owner-checked opt-in for one existing device; no account/list root changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountLoginPq {
+    pub nonce: String,
+    pub public_key: String,
+    pub signature: String,
+    pub pq_signature: String,
 }
 
 /// `POST /v1/account/token` answer: the account token, 15 minutes, in memory only.
@@ -1785,6 +1880,10 @@ pub struct AccountPendingJoin {
     pub signature: String,
     pub created_at: u64,
     pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_pq_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_pq_signature: Option<String>,
 }
 
 /// `POST /v1/account/devices/pending/{join_id}/confirm`.
@@ -1822,6 +1921,10 @@ pub struct AccountJoin {
     pub platform: Platform,
     pub public_key: String,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_pq_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_pq_signature: Option<String>,
 }
 
 /// The device that confirms a join.
@@ -1939,6 +2042,10 @@ pub struct AccountRecover {
     /// The root entry of the new device list (version 1), signed by the new device key
     /// over `device::account_list_message` with `device_name` (DER, b64u).
     pub statement: String,
+    /// Both replacement device keys and the exact recovery root; omitted only by
+    /// historical bodies whose successful result is being retried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<apassy::connect::words::RecoveryAuthority>,
 }
 
 /// `POST /v1/account/recover` answer.
@@ -2054,6 +2161,7 @@ mod tests {
     #[test]
     fn sync_head_view_of_an_empty_team_has_three_fields() {
         let empty = SyncHeadView {
+            snapshot_deleted: false,
             version: 0,
             head: None,
             signature: None,

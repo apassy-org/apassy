@@ -42,6 +42,9 @@ pub mod device_link;
 pub mod envelope;
 pub mod feed;
 pub mod feed_reader;
+pub mod mac_credential_proof;
+pub mod mac_run_proof;
+pub mod owner_approval_v2;
 pub mod worker;
 
 pub use answer::{

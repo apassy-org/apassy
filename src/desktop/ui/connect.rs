@@ -179,7 +179,7 @@ pub(crate) const RECOVER_LEAD: &str =
 pub(crate) const RECOVER_WHAT: &str =
     "The vault copies at Connect are deleted; the vaults on your devices stay.";
 pub(crate) const RECOVER_CODE: &str = "Recovery Code";
-pub(crate) const RECOVER_CODE_HINT: &str = "The 16 words";
+pub(crate) const RECOVER_CODE_HINT: &str = "The 32 words (16 for an older code)";
 pub(crate) const RECOVER_ID_WRONG: &str = "An account ID is acc_ and 10 letters and digits.";
 pub(crate) const RECOVER_GO: &str = "Recover…";
 /// Connect's one refusal of a recovery: a wrong code, an unknown account id, and an
@@ -198,9 +198,9 @@ pub(crate) fn recover_word_wrong(position: usize, word: &str) -> String {
     format!("Word {position}, \u{201c}{word}\u{201d}, is not a word of a recovery code.")
 }
 
-/// A typed recovery code of `count` words of the list, not 16.
+/// A typed recovery code of `count` words of the list, neither 32 nor 16.
 pub(crate) fn recover_count_wrong(count: usize) -> String {
-    format!("A recovery code has 16 words. This one has {count}.")
+    format!("A recovery code has 32 words, or 16 for an older code. This one has {count}.")
 }
 
 /// Too many tries of a recovery (`429`): when to try again.
@@ -669,9 +669,22 @@ impl Group {
     }
 }
 
+/// The next explicit owner step, derived from local pins and verified account state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccountProtection {
+    Login,
+    Recovery,
+    SaveRecovery,
+    Checkpoint,
+    Pending,
+    Ready,
+    OtherDevices,
+}
+
 /// The account at Connect, as `GET /v1/account` and `GET /v1/account/group` showed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Account {
+    pub(crate) protection: AccountProtection,
     pub(crate) account_id: String,
     pub(crate) name: String,
     pub(crate) email: Option<String>,
@@ -952,6 +965,8 @@ pub(crate) enum Action {
     JoinGroup,
     /// "New Recovery Code…" (section 9.1).
     NewRecoveryCode,
+    EnablePqLogin,
+    EnablePqAuthority,
     /// "OK" of the line of a new recovery code that another device made.
     RecoveryChangeSeen,
     /// "Copy" of the account id.
@@ -1145,6 +1160,52 @@ fn account_section(
                 *action = Some(Action::NewRecoveryCode);
             }
         });
+        let (status, button) = match account.protection {
+            AccountProtection::Login => (
+                "Update sign-in first",
+                Some(("Strengthen sign-in…", Action::EnablePqLogin)),
+            ),
+            AccountProtection::Recovery => (
+                "Save an updated recovery code next",
+                Some((NEW_CODE, Action::NewRecoveryCode)),
+            ),
+            AccountProtection::SaveRecovery => (
+                "Save your recovery code before continuing",
+                Some((NEW_CODE, Action::NewRecoveryCode)),
+            ),
+            AccountProtection::Checkpoint => (
+                "Ready for your confirmation",
+                Some(("Confirm authority…", Action::EnablePqAuthority)),
+            ),
+            AccountProtection::Pending => (
+                "Waiting for verified readback",
+                Some((ASK_AGAIN, Action::SignIn)),
+            ),
+            AccountProtection::Ready => ("Post-quantum authority verified", None),
+            AccountProtection::OtherDevices => (
+                "Other devices or shared accounts need a verified upgrade",
+                None,
+            ),
+        };
+        g.line(
+            "Account protection",
+            Some(rows::value(status.to_owned())),
+            |ui| {
+                if let Some((label, chosen)) = button
+                    && ui
+                        .add_enabled_ui(
+                            !view.locked
+                                && (account.list_verified
+                                    || account.protection == AccountProtection::Pending),
+                            |ui| named_button(ui, label, label, Style::Bordered),
+                        )
+                        .inner
+                        .clicked()
+                {
+                    *action = Some(chosen);
+                }
+            },
+        );
         let (value, tone) = view.plan_value(plan);
         let color = match tone {
             Tone::Neutral => kit::palette().secondary,
@@ -1474,7 +1535,7 @@ fn group_section(
 pub(crate) enum Sheet {
     /// Frame 2a.
     Create { name: String, device_name: String },
-    /// Frame 2b: the 16 words, once, under the account id. They are erased with the
+    /// Frame 2b: the 32 words, once, under the account id. They are erased with the
     /// sheet. `unrecorded`: Connect took a new code, and the account file of this device
     /// could not record it.
     Recovery {
@@ -1938,7 +1999,7 @@ pub(crate) enum Typed {
     Ready,
     /// The word at this place (from 1) is not a word of the list.
     Unknown(usize, String),
-    /// Every word is of the list, and there are this many, not 16.
+    /// Every word is of the list, and there are this many, neither 32 nor 16.
     Count(usize),
 }
 

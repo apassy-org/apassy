@@ -6,9 +6,11 @@ import Synchronization
 /// `WatchService` over the Rust core with the role `watch` (ADR 0039, contract ios-core-v1
 /// section 5.13). Every call name and parameter of the watch is in this file.
 ///
-/// On watchOS the relay HTTP of the core goes through URLSession (`URLSessionCoreTransport`),
-/// installed before the core starts. The access-request calls take the same parameters as on the
-/// iPhone (`CoreVaultService+Questions.swift`).
+/// On watchOS the external HTTP transport is installed before the core starts.
+/// A trusted bundled carrier configuration installs ordinary HTTPS ciphertext pipes
+/// under Rust's strict TLS. Without it, pinned requests remain unavailable; ordinary
+/// Watch apps cannot substitute a raw TCP socket or URLSession certificate pin alone.
+/// The access-request calls retain the same parameters as on the iPhone.
 public final class WatchCoreService: WatchService, @unchecked Sendable {
     private enum Op {
         static let status = "watch_status"
@@ -42,17 +44,26 @@ public final class WatchCoreService: WatchService, @unchecked Sendable {
     /// - Parameters:
     ///   - dataDirectory: the data folder of the watch app (its replica vault and state).
     ///   - deviceName: the name of the watch, when a link names none.
-    public init(dataDirectory: URL, deviceName: String) throws {
+    public init(dataDirectory: URL, deviceName: String, carrierConfiguration: WatchCarrierConfiguration? = nil) throws {
+        let carrier = try carrierConfiguration ?? WatchCarrierConfiguration.bundled()
+        if let carrier { try carrier.validate() }
         #if os(watchOS)
             URLSessionCoreTransport.install()
+            if let carrier { try WatchCiphertextTransport.install(carrier) }
         #endif
-        let config: [String: Any] = [
+        var config: [String: Any] = [
             "data_dir": dataDirectory.path(percentEncoded: false),
             "role": "watch",
             // The access guards live in the data folder, which the app excludes from backups.
             "request_guard_storage_ready": true,
             "device_name": deviceName,
         ]
+        if let carrier {
+            // Both the service identity and carrier destination come from the trusted
+            // installer. Neither is derived from the connection link or outer HTTPS.
+            config["connect_url"] = carrier.targetOrigin
+            config["connect_service_identity"] = ["origin": carrier.targetOrigin, "leaf_sha256": carrier.targetLeafSHA256]
+        }
         let text = String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)
         guard let core = text.withCString({ apassy_core_new($0) }) else {
             throw VaultError(.internal, "The vault core did not start.")
@@ -85,11 +96,27 @@ public final class WatchCoreService: WatchService, @unchecked Sendable {
     {
         let mark = URLSessionCoreTransport.shared.sendCount()
         do {
-            return try await call(
-                Op.connectStart,
-                ["link": link, "name": name, "answer_key": Base64URL.encode(answerKey), "passphrase": passphrase])
+            guard #available(macOS 26.0, iOS 26.0, watchOS 26.0, *) else {
+                throw VaultError(.notAllowed, "Update this watch to connect hardware approval keys.")
+            }
+            let enrollment = try await NativeOwnerApprovalEnrollment.create()
+            let prepared: PreparedOwnerApprovalEnrollment
+            let proof: Data
+            do {
+                try Task.checkCancellation()
+                prepared = try await call("approval_link_prepare", ["link": link, "device_name": name,
+                    "answer_key": Base64URL.encode(answerKey), "key_id": enrollment.id.uuidString.lowercased(),
+                    "public_key": Base64URL.encode(enrollment.key.publicKey)])
+                proof = try await enrollment.sign(prepared)
+                try Task.checkCancellation()
+            } catch { enrollment.discardUnsubmitted(); throw error }
+            return try await call(Op.connectStart, ["link": link, "name": name,
+                "answer_key": Base64URL.encode(answerKey), "passphrase": passphrase,
+                "approval_prepared": prepared.prepared, "approval_proof": Base64URL.encode(proof)])
         } catch let error as VaultError where [.relayUnreachable, .rateLimited, .busy].contains(error.code) {
-            let line = URLSessionCoreTransport.shared.problem(since: mark)
+            let line = WatchCiphertextTransport.isInstalled
+                ? "Watch ciphertext carrier"
+                : URLSessionCoreTransport.shared.problem(since: mark)
             lastProblem.withLock { $0 = [error.code.rawValue, line].compactMap(\.self).joined(separator: ": ") }
             throw error
         }

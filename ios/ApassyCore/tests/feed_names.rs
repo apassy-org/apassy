@@ -3,12 +3,19 @@
 //!
 //! The Mac is the app's own code: its vault, its relay sync, the owner gate, and the
 //! questions waiter, which publishes the feed and checks the actions. The iPhone is a real
-//! core, driven through the JSON calls as the app makes them; "Face ID" signs with the
-//! answer key of the contract test vectors. The relay is the in-process fake of the Mac
+//! core, driven through the JSON calls as the app makes them. The relay is the in-process fake of the Mac
 //! tests (`tests/common/fake_relay.rs`).
 //!
+//! Vault creation, joining and sync use owner-confirmed PQ standalone writer
+//! enrollment. The phone's approval identity deliberately remains the historical,
+//! unenrolled P-256 fixture: an increasing action must require re-pairing. Tightening
+//! actions preserve the feed-name and stale-action regressions; these tests do not
+//! claim acceptance of an enrolled PQ owner approval.
+//! Enrolled proof acceptance/rejection is covered by the owner-approval/feed tests.
+//!
+//! - An unenrolled phone cannot remove a denial; the rule remains intact.
 //! - A new Mac says in its feed that it checks the names; the iPhone signs the names it
-//!   shows (v2), and the Mac applies the removal.
+//!   shows (v2), and the Mac applies a removal that tightens policy.
 //! - A holder of the question key who works with the relay plants a feed with a false
 //!   agent name on real ids. The iPhone signs what it shows; the Mac refuses it as
 //!   `stale`, and the row stays. A later planted feed without the mark does not bring
@@ -18,6 +25,8 @@
 
 #[path = "../../../tests/common/fake_relay.rs"]
 mod fake_relay;
+#[path = "common/standalone_fixture.rs"]
+mod standalone_fixture;
 
 /// The fake relay reads the app's sync module under this name.
 use apassy::sync as relay_api;
@@ -32,35 +41,25 @@ use apassy::contracts::CredentialKind;
 use apassy::questions::envelope::Sealed;
 use apassy::questions::feed::{feed_aad, names_digest};
 use apassy::questions::{QuestionsConfig, QuestionsWorker};
-use apassy::relay::membership::{enable_questions, questions_membership, register_linked_device};
-use apassy::sync::{DeviceKey, RelayConfig, RelaySync, decode_b64u, encode_b64u};
+use apassy::relay::membership::{enable_questions, questions_membership};
+use apassy::sync::{RelayConfig, RelaySync, decode_b64u};
 use apassy::vault::exceptions::ExceptionKind;
-use apassy::vault::{Field, ItemDraft, SecretValue, Vault};
+use apassy::vault::{Field, ItemDraft, SecretValue, TrustedDeviceKind, Vault};
 use apassy_core::Core;
 use fake_relay::FakeRelay;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const PASS: &str = "synthetic-feed-names-pass";
-/// The answer key of the contract test vectors (relay-questions-v1 section 20).
-const ANSWER_PRIVATE: &str = "bb684f0551ffd30d7040500bc8fa0d83efd5dbde18ea1e253f098b6ddfca5f1b";
+/// Historical unenrolled answer key from relay-questions-v1 section 20. It never
+/// stands in for a newly enrolled ML-DSA owner approval key.
 const ANSWER_PUBLIC: &str =
     "BAotqUNjRqTfgIY4YuJGS5yZV2N5Jat0I5dFMlv29IqSFmgkZk2dzWe-n2AcgOt933rMrBOrK054Bc7RwNTeyts";
+const LEGACY_PHONE_UUID: &str = "4d8049a2-281b-4e16-a88c-6e8d18c6f47a";
 const MAC_NAME: &str = "Synthetic MacBook";
 const WAIT: Duration = Duration::from_secs(30);
 
 type SharedVault = Arc<Mutex<Option<Vault>>>;
-
-fn unhex(text: &str) -> Vec<u8> {
-    (0..text.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
-        .collect()
-}
-
-fn answer_key() -> DeviceKey {
-    DeviceKey::from_raw(&unhex(ANSWER_PRIVATE), &decode_b64u(ANSWER_PUBLIC).unwrap()).unwrap()
-}
 
 fn secret_item(title: &str, token: &str) -> ItemDraft {
     ItemDraft {
@@ -135,9 +134,15 @@ impl Mac {
         vault
             .add_agent_exception(agent, api, ExceptionKind::Only)
             .unwrap();
-        let report = sync
-            .create_team(&mut vault, "Personal", &relay.team_code(), MAC_NAME)
-            .unwrap();
+        let report = standalone_fixture::create_team(
+            &sync,
+            &mut vault,
+            PASS,
+            "Personal",
+            &relay.team_code(),
+            MAC_NAME,
+        )
+        .unwrap();
         enable_questions(&mut vault, MAC_NAME).unwrap();
         sync.sync(&mut vault).unwrap();
         Self {
@@ -175,27 +180,47 @@ impl Mac {
         ));
     }
 
-    /// "Add a device…" for the iPhone, as `multi_device_questions.rs` does it: the
-    /// iPhone gets the vault, with its items and the Mac's row.
-    fn add_iphone(&self, phone: &Core) {
+    /// Strict standalone vault join, retaining the historical unenrolled approval
+    /// identity only for the existing feed-name regression below.
+    fn add_iphone_with_legacy_approval_key(&self, phone: &Core) {
         let code = self.with(|vault| self.sync.create_link(&*vault).unwrap());
+        let channel = apassy::relay::pairing::PairingChannel::generate(&code.link).unwrap();
+        let qr = channel.link(&code.link);
         let started = call(
             phone,
-            json!({"op": "join_start", "link": code.link.as_str(), "answer_key": ANSWER_PUBLIC}),
+            json!({"op": "join_start", "link": qr.as_str(), "answer_key": ANSWER_PUBLIC}),
         );
         assert_eq!(started["state"], "waiting", "{started}");
         self.with(|vault| {
             let links = self.sync.pending_links(&*vault, Some(&code)).unwrap();
-            let device = self.sync.confirm_link(&*vault, &links[0]).unwrap();
-            register_linked_device(
-                vault,
-                &self.team,
-                device.id,
-                &links[0].device_name,
-                &links[0].public_key,
-            )
-            .unwrap()
-            .expect("an iPhone row");
+            let shown_words: Vec<String> =
+                serde_json::from_value(started["words"].clone()).unwrap();
+            assert_eq!(
+                standalone_fixture::safety(&channel, &links[0]),
+                shown_words.join(" ")
+            );
+            let device = standalone_fixture::confirm(&self.sync, vault, PASS, &links[0], &channel);
+            // Explicit old-format dataset, as read from a pre-upgrade vault. New
+            // product registration correctly refuses an unenrolled phone; this
+            // fixture uses only the existing low-level legacy row representation,
+            // with a fixed identity and no owner-approval enrollment or PQ signer.
+            let answer_key = decode_b64u(ANSWER_PUBLIC).unwrap();
+            vault
+                .register_trusted_device(
+                    LEGACY_PHONE_UUID,
+                    "Test iPhone",
+                    TrustedDeviceKind::Iphone,
+                    &links[0].public_key,
+                    Some(&answer_key),
+                )
+                .unwrap();
+            vault
+                .set_trusted_device_relay_id(LEGACY_PHONE_UUID, &self.team, device.id)
+                .unwrap();
+            assert_eq!(
+                vault.owner_approval_enrollment(LEGACY_PHONE_UUID).unwrap(),
+                None
+            );
             self.sync.sync(vault).unwrap();
         });
         wait_until("the join", || {
@@ -288,8 +313,8 @@ fn request(phone: &Core, mac: &Value, exception: &Value) -> Value {
            "feed_seq": mac["seq"]})
 }
 
-/// Remove `exception` as the app does: the action string, "Face ID" when it needs it,
-/// the action, and the Mac's outcome. Returns the action string and the outcome.
+/// Remove a policy-tightening `only` exception through the ordinary prepared action
+/// and core membership signature. Returns its exact string and the Mac's outcome.
 fn remove(phone: &Core, mac: &Value, exception: &Value) -> (String, Value) {
     let prepared = call(phone, request(phone, mac, exception));
     // The names that the action signs are those the list showed.
@@ -305,9 +330,10 @@ fn remove(phone: &Core, mac: &Value, exception: &Value) -> (String, Value) {
     send["action_id"] = prepared["action_id"].clone();
     send["time"] = prepared["time"].clone();
     let text = prepared["action_string"].as_str().unwrap().to_owned();
-    if prepared["needs_face_id"] == true {
-        send["signature"] = json!(encode_b64u(&answer_key().sign(text.as_bytes()).unwrap()));
-    }
+    assert_eq!(
+        prepared["needs_face_id"], false,
+        "this legacy fixture cannot authorize an increasing action"
+    );
     call(phone, send);
     let outcome = wait_until("the outcome", || {
         let state = call(
@@ -329,13 +355,13 @@ fn exception<'a>(mac: &'a Value, kind: &str) -> &'a Value {
 }
 
 #[test]
-fn a_removal_with_the_names_the_owner_saw_applies_on_the_mac() {
+fn an_unenrolled_phone_keeps_denials_and_removes_only_with_verified_names() {
     let root = TempDir::new().unwrap();
     let relay = FakeRelay::start();
     relay.set_feed_every(RELAY_FEED_EVERY);
     let mut mac = Mac::new(root.path(), &relay);
     let iphone = phone(root.path());
-    mac.add_iphone(&iphone);
+    mac.add_iphone_with_legacy_approval_key(&iphone);
     mac.start();
     let (_, plaintext) = mac.settled_feed(&relay, 0);
     assert_eq!(plaintext.last(), Some(&b'\n'), "the feed says v2");
@@ -349,24 +375,30 @@ fn a_removal_with_the_names_the_owner_saw_applies_on_the_mac() {
     let never = exception(&shown, "never").clone();
     // The iPhone holds the item: its own title.
     assert_eq!(never["title"], "Shop database");
-    let (text, outcome) = remove(&iphone, &shown, &never);
-    let names = names_digest("Claude Code", "Shop database", MAC_NAME);
-    assert!(text.starts_with("apassy-feed-action-v2\n"), "{text}");
-    assert!(text.ends_with(&format!("\nnames:{names}")), "{text}");
-    assert_eq!(outcome["outcome"], "applied", "{outcome}");
-    assert_eq!(outcome["verified"], true);
-    assert_eq!(mac.kinds(), vec![ExceptionKind::Only]);
+    let rows = mac.kinds();
+    let posted = relay.count("POST /v1/feed/actions");
+    let refusal: Value =
+        serde_json::from_str(&iphone.call(&request(&iphone, &shown, &never).to_string())).unwrap();
+    assert_eq!(refusal["ok"], false, "{refusal}");
+    assert_eq!(refusal["error"]["code"], "owner_approval_required");
     assert!(
-        mac.activity().iter().any(|line| line
-            == "Removed on Test iPhone: “Not for this agent” for Claude Code and Shop database"),
-        "no note for a v2 action: {:?}",
-        mac.activity()
+        refusal["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Reconnect this iPhone")
     );
+    assert_eq!(
+        mac.kinds(),
+        rows,
+        "an unapproved removal cannot change the rule"
+    );
+    assert!(mac.activity().is_empty(), "nothing was sent to the Mac");
+    assert_eq!(relay.count("POST /v1/feed/actions"), posted);
 
     // "Only these items": the same names, signed by the core with the relay key.
-    let shown = wait_until("the feed without the row", || {
+    let shown = wait_until("the unchanged feed after the refusal", || {
         let mac = shown_mac(&iphone);
-        (mac["agents"][0]["exceptions"].as_array()?.len() == 1).then_some(mac)
+        (mac["agents"][0]["exceptions"].as_array()?.len() == 2).then_some(mac)
     });
     let only = exception(&shown, "only").clone();
     let (text, outcome) = remove(&iphone, &shown, &only);
@@ -376,7 +408,19 @@ fn a_removal_with_the_names_the_owner_saw_applies_on_the_mac() {
         names_digest("Claude Code", "API token", MAC_NAME)
     )));
     assert_eq!(outcome["outcome"], "applied", "{outcome}");
-    assert!(mac.kinds().is_empty());
+    assert_eq!(outcome["verified"], true);
+    assert_eq!(mac.kinds(), vec![ExceptionKind::Never]);
+    assert!(
+        mac.activity().iter().any(|line| line
+            == "Removed on Test iPhone: “Only these items” for Claude Code and API token"),
+        "no note for a v2 action: {:?}",
+        mac.activity()
+    );
+    wait_until("the feed retaining only the denial", || {
+        let mac = shown_mac(&iphone);
+        let rows = mac["agents"][0]["exceptions"].as_array()?;
+        (rows.len() == 1 && rows[0]["kind"] == "never").then_some(())
+    });
 }
 
 #[test]
@@ -386,7 +430,7 @@ fn a_planted_feed_with_false_names_is_refused_and_the_row_stays() {
     relay.set_feed_every(RELAY_FEED_EVERY);
     let mut mac = Mac::new(root.path(), &relay);
     let iphone = phone(root.path());
-    mac.add_iphone(&iphone);
+    mac.add_iphone_with_legacy_approval_key(&iphone);
     mac.start();
     // The Mac's feed, before the iPhone reads it: the relay serves a feed of the same
     // `seq` with the real ids and another agent name instead.
@@ -404,12 +448,12 @@ fn a_planted_feed_with_false_names_is_refused_and_the_row_stays() {
     let shown = shown_mac(&iphone);
     assert_eq!(shown["seq"], seq);
     assert_eq!(shown["agents"][0]["name"], "Scratch Bot", "{shown}");
-    let never = exception(&shown, "never").clone();
+    let only = exception(&shown, "only").clone();
     let rows = mac.kinds();
-    let (text, outcome) = remove(&iphone, &shown, &never);
+    let (text, outcome) = remove(&iphone, &shown, &only);
     assert!(text.ends_with(&format!(
         "\nnames:{}",
-        names_digest("Scratch Bot", "Shop database", MAC_NAME)
+        names_digest("Scratch Bot", "API token", MAC_NAME)
     )));
     assert_eq!(outcome["outcome"], "stale", "{outcome}");
     assert_eq!(outcome["verified"], true);
@@ -448,7 +492,7 @@ fn a_planted_feed_with_false_names_is_refused_and_the_row_stays() {
         (mac["seq"] == truth).then_some(mac)
     });
     assert_eq!(shown["agents"][0]["name"], "Claude Code");
-    let (_, outcome) = remove(&iphone, &shown, exception(&shown, "never"));
+    let (_, outcome) = remove(&iphone, &shown, exception(&shown, "only"));
     assert_eq!(outcome["outcome"], "applied", "{outcome}");
-    assert_eq!(mac.kinds(), vec![ExceptionKind::Only]);
+    assert_eq!(mac.kinds(), vec![ExceptionKind::Never]);
 }

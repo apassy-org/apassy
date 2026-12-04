@@ -2,16 +2,17 @@
 //! connect-account-v1, plan s7 unit M1), in the style of `fake_relay.rs`.
 //!
 //! It speaks plain HTTP/1.1 on 127.0.0.1, one thread per connection, keeps everything in
-//! memory, and checks what Connect checks with `ring` directly, not with the app's code:
+//! memory, and checks the strict HTTP bodies and classical signatures with `ring`.
+//! PQ checkpoints and chained mutation proofs use the public protocol verifier:
 //! the strict request bodies, the signatures of section 5 over its own origin, the
 //! one-use nonces (a challenge never ends another challenge), `403 device_removed` only
 //! after a valid sign-in signature of a key that was a device of the account, the links
 //! and joins of section 7 with the signed cancel, the signed device list (each `add` and
 //! `remove` signed by a device of the list over the hash of the entry before, a stale
 //! version `409`), the vault store devices with the key the caller verified, the
-//! recovery key and the Ed25519 recovery signature of section 9 (a repeat of the same
+//! versioned recovery key and replacement-root proofs of section 9 (a repeat of the same
 //! body answers the same result), and the entitlement token of section 10 (signed with
-//! the Ed25519 seed of the test vectors, kid `ek_test_1`). It is not the relay crate
+//! the ML-DSA-65 synthetic seed, kid `ek_test_1`). It is not the relay crate
 //! (C1), which replaces it once C1 merges.
 //!
 //! Hooks act as a broken or hostile Connect: report another origin in the challenge,
@@ -50,13 +51,12 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::connect_api::{device_key, entitlement, list_authority as pq, trust, words};
 use super::relay_api::{decode_b64u, encode_b64u, sha256_hex};
-use ring::signature::{
-    ECDSA_P256_SHA256_ASN1, ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey,
-};
+use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use serde_json::{Value, json};
 
-/// The Ed25519 seed of the test vectors: bytes 32 to 63.
+/// The ML-DSA-65 synthetic seed: bytes 32 to 63.
 pub fn entitlement_seed() -> [u8; 32] {
     let mut seed = [0u8; 32];
     for (index, byte) in seed.iter_mut().enumerate() {
@@ -71,6 +71,9 @@ pub const KID: &str = "ek_test_1";
 /// The check of a device link of a store: the store, the key of the device, and the
 /// device id that the relay would give it. True adds it.
 pub type StoreGuard = Arc<dyn Fn(&str, &[u8], u64) -> bool + Send + Sync>;
+/// Account-store head verification against committed Connect authority, never a
+/// key named by the incoming upload. Team, store device, original identity, text, proof.
+pub type StoreSyncVerifier = Arc<dyn Fn(&str, u64, &[u8], &str, &[u8]) -> bool + Send + Sync>;
 
 /// The relay that keeps the vault stores of [`FakeConnect::with_relay`].
 pub trait StoreRelay: Send + Sync {
@@ -94,6 +97,8 @@ pub trait StoreRelay: Send + Sync {
     fn set_team_sync_bytes(&self, team_id: &str, bytes: u64);
     /// The check of a device link of a store.
     fn set_store_guard(&self, guard: StoreGuard);
+    /// A strict account store accepts only a currently mapped, authenticated co-key.
+    fn set_store_sync_verifier(&self, verifier: StoreSyncVerifier);
 }
 
 /// The size limit of a store of an account that pushes: 64 MiB.
@@ -109,6 +114,7 @@ enum JoinState {
 
 #[derive(Clone)]
 struct Device {
+    login_pq: Option<Vec<u8>>,
     id: String,
     account: String,
     name: String,
@@ -122,6 +128,10 @@ struct Device {
 
 #[derive(Clone)]
 struct Account {
+    authority: Option<pq::Authority>,
+    before_reset_authority: Option<pq::Authority>,
+    staged: BTreeMap<u64, pq::Stage>,
+    receipts: BTreeMap<u64, (String, String, Value, Value)>,
     name: String,
     created_at: u64,
     /// The Ed25519 public key of the recovery code (32 bytes).
@@ -306,6 +316,7 @@ struct Link {
 }
 
 struct Join {
+    login_pq: Vec<u8>,
     id: u64,
     link_id: u64,
     account: String,
@@ -376,6 +387,7 @@ struct State {
     invites: Vec<Invite>,
     /// The relay of the vault stores ([`FakeConnect::with_relay`]).
     relay: Option<Arc<dyn StoreRelay>>,
+    sync_snapshot: Option<Arc<Mutex<StoreSyncMap>>>,
     /// The recovery-key rotations: the account and the device of each.
     rotations: Vec<(String, String)>,
     /// The last rotation of each account: its time and its device (section 9.1).
@@ -403,8 +415,55 @@ pub struct FakeConnect {
     shared: Arc<Mutex<State>>,
 }
 
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
+type StoreSyncMap = BTreeMap<(String, u64), (Vec<u8>, Vec<u8>)>;
+struct StateGuard<'a> {
+    held: MutexGuard<'a, State>,
+    dirty: bool,
+}
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.held
+    }
+}
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.dirty = true;
+        &mut self.held
+    }
+}
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let Some(snapshot) = &self.held.sync_snapshot else {
+            return;
+        };
+        let mut current = StoreSyncMap::new();
+        for store in &self.held.stores {
+            for (number, id) in &store.devices {
+                let Some(device) = self.held.devices.iter().find(|device| device.id == *id) else {
+                    continue;
+                };
+                if let Some(key) =
+                    store_sync_key(&self.held, &store.team_id, *number, &device.public_key)
+                {
+                    current.insert(
+                        (store.team_id.clone(), *number),
+                        (device.public_key.clone(), key),
+                    );
+                }
+            }
+        }
+        *snapshot.lock().unwrap_or_else(PoisonError::into_inner) = current;
+    }
+}
+fn lock(state: &Mutex<State>) -> StateGuard<'_> {
+    StateGuard {
+        held: state.lock().unwrap_or_else(PoisonError::into_inner),
+        dirty: false,
+    }
 }
 
 fn now() -> u64 {
@@ -415,12 +474,6 @@ fn now() -> u64 {
 
 fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public_key)
-        .verify(message, signature)
-        .is_ok()
-}
-
-fn verify_ed25519(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-    UnparsedPublicKey::new(&ED25519, public_key)
         .verify(message, signature)
         .is_ok()
 }
@@ -511,6 +564,127 @@ impl FakeConnect {
         Self { url, shared }
     }
 
+    /// Restore a synthetic persisted root from before login/list PQ authority existed.
+    /// This does not enable a legacy creation path on the HTTP fake.
+    pub fn seed_historical_root(
+        &self,
+        account: &str,
+        public: &[u8],
+        recovery: &[u8],
+        name: &str,
+        statement: &[u8],
+    ) -> String {
+        let mut state = lock(&self.shared);
+        assert!(account_id_form(account));
+        assert!(words::valid_recovery_public_key(recovery));
+        assert!(root_statement_verifies(
+            &state.origin,
+            account,
+            public,
+            name,
+            statement
+        ));
+        assert!(!state.accounts.contains_key(account));
+        let mut entry = Account {
+            authority: None,
+            before_reset_authority: None,
+            staged: BTreeMap::new(),
+            receipts: BTreeMap::new(),
+            name: "Historical owner".to_owned(),
+            created_at: 1000,
+            recovery_key: recovery.to_vec(),
+            recovered: None,
+            entitled: false,
+            plan: None,
+            customer: false,
+            list: Vec::new(),
+            hashes: Vec::new(),
+            before_reset: Vec::new(),
+        };
+        entry.start_list(&state.origin, account, public, name, statement);
+        state.accounts.insert(account.to_owned(), entry);
+        state.used_ids.insert(account.to_owned());
+        new_device(&mut state, account, name, "mac", public.to_vec(), None).id
+    }
+
+    /// Restore a successful historical v1 recovery, validating its original proofs.
+    /// The modern endpoint still refuses every fresh request without PQ authority.
+    pub fn seed_historical_accepted_recovery(&self, body: &Value) -> String {
+        assert!(strict(
+            body,
+            &[
+                "account_id",
+                "device_name",
+                "platform",
+                "public_key",
+                "recovery_key",
+                "signature",
+                "recovery_signature",
+                "statement"
+            ]
+        ));
+        let mut state = lock(&self.shared);
+        let account = text(body, "account_id");
+        let public = point(text(body, "public_key")).unwrap();
+        let recovery = decode_b64u(text(body, "recovery_key")).unwrap();
+        let message = joined(&[
+            "apassy-connect recover v1",
+            &state.origin,
+            account,
+            text(body, "public_key"),
+            text(body, "recovery_key"),
+        ]);
+        assert!(verify(
+            &public,
+            &message,
+            &decode_b64u(text(body, "signature")).unwrap()
+        ));
+        let statement = decode_b64u(text(body, "statement")).unwrap();
+        assert!(root_statement_verifies(
+            &state.origin,
+            account,
+            &public,
+            text(body, "device_name"),
+            &statement
+        ));
+        let entry = state.accounts.get(account).unwrap();
+        assert!(entry.authority.is_none());
+        assert!(
+            !state
+                .devices
+                .iter()
+                .any(|held| held.account == account && held.live)
+        );
+        assert!(words::verify_recovery(
+            &entry.recovery_key,
+            &message,
+            &decode_b64u(text(body, "recovery_signature")).unwrap()
+        ));
+        let origin = state.origin.clone();
+        let entry = state.accounts.get_mut(account).unwrap();
+        entry.before_reset = std::mem::take(&mut entry.list);
+        entry.start_list(
+            &origin,
+            account,
+            &public,
+            text(body, "device_name"),
+            &statement,
+        );
+        entry.recovery_key = recovery;
+        let device = new_device(
+            &mut state,
+            account,
+            text(body, "device_name"),
+            "mac",
+            public,
+            None,
+        );
+        let answer = json!({"account_id":account,"device_id":device.id,"deleted_stores":0});
+        state.accounts.get_mut(account).unwrap().recovered =
+            Some((body.clone(), answer, 1000, device.id.clone()));
+        device.id
+    }
+
     /// A fake Connect whose vault stores are teams of `relay`: see the module
     /// documentation. The relay then reports and checks the origin of this Connect.
     pub fn with_relay(relay: Arc<dyn StoreRelay>) -> Self {
@@ -520,6 +694,22 @@ impl FakeConnect {
         relay.set_store_guard(Arc::new(move |team, key, number| {
             weak.upgrade()
                 .is_some_and(|shared| store_link_allowed(&mut lock(&shared), team, key, number))
+        }));
+        let snapshot = Arc::new(Mutex::new(StoreSyncMap::new()));
+        lock(&connect.shared).sync_snapshot = Some(snapshot.clone());
+        relay.set_store_sync_verifier(Arc::new(move |team, number, identity, text, signature| {
+            let Some(fields) = apassy::sync::HeadFields::parse_v2(text) else {
+                return false;
+            };
+            if fields.team_id != team || fields.device_id != number {
+                return false;
+            }
+            let held = snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+            held.get(&(team.to_owned(), number))
+                .is_some_and(|(original, key)| {
+                    original == identity
+                        && device_key::verify_login_pq(key, text.as_bytes(), signature)
+                })
         }));
         lock(&connect.shared).relay = Some(relay);
         connect
@@ -1061,8 +1251,12 @@ impl FakeConnect {
 
     /// The public key of the entitlement key, b64u.
     pub fn entitlement_public_key() -> String {
-        let pair = Ed25519KeyPair::from_seed_unchecked(&entitlement_seed()).expect("seed");
-        encode_b64u(pair.public_key().as_ref())
+        let pair = aws_lc_rs::signature::PqdsaKeyPair::from_seed(
+            &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+            &entitlement_seed(),
+        )
+        .expect("seed");
+        encode_b64u(aws_lc_rs::signature::KeyPair::public_key(&pair).as_ref())
     }
 }
 
@@ -1137,6 +1331,8 @@ fn read_request(stream: &TcpStream) -> Option<Incoming> {
     // A snapshot for the relay of the stores comes whole.
     let cap = if relay_route(&path) {
         128 * 1024 * 1024
+    } else if path == "/v1/account/list-authority" {
+        256 * 1024
     } else {
         64 * 1024
     };
@@ -1454,6 +1650,7 @@ fn new_device(
 ) -> Device {
     state.next += 1;
     let device = Device {
+        login_pq: None,
         id: id("dev_", state.next),
         account: account.to_owned(),
         name: name.to_owned(),
@@ -1465,6 +1662,357 @@ fn new_device(
     };
     state.devices.push(device.clone());
     device
+}
+
+/// Verify only current store membership and the co-key authenticated by the
+/// independently signed account checkpoint and mutation chain.
+fn store_sync_key(state: &State, team: &str, number: u64, identity: &[u8]) -> Option<Vec<u8>> {
+    let store = state.stores.iter().find(|store| store.team_id == team)?;
+    let (_, device_id) = store.devices.iter().find(|(device, _)| *device == number)?;
+    let device = state
+        .devices
+        .iter()
+        .find(|held| held.id == *device_id && held.live && held.public_key == identity)?;
+    let account = state.accounts.get(&device.account)?;
+    let verified = authority_verified(account, &state.origin, &device.account)?;
+    if device.account != store.account {
+        if !same_group(state, &store.account, &device.account) {
+            return None;
+        }
+        let owner = state
+            .accounts
+            .get(&store.account)
+            .and_then(|owner| authority_verified(owner, &state.origin, &store.account))?;
+        let share = owner.list.shares.share_hash(team, &device.account)?;
+        if verified.list.shares.join_share(team, &store.account) != Some(share) {
+            return None;
+        }
+    }
+    let binding = verified
+        .live
+        .iter()
+        .find(|binding| binding.identity == encode_b64u(identity))?;
+    let key = decode_b64u(&binding.public_key)?;
+    (device.login_pq.as_ref() == Some(&key)).then_some(key)
+}
+
+/// Match the real relay's immutable checkpoint and exact staged-operation contract.
+/// The application verifier checks the complete legacy/PQ chains in this synthetic fake.
+fn authority_verified(entry: &Account, origin: &str, account: &str) -> Option<pq::Verified> {
+    let authority = entry.authority.as_ref()?;
+    let list: Vec<trust::ListEntry> = serde_json::from_value(json!(entry.list)).ok()?;
+    let root = list.first()?.key.as_deref().and_then(trust::point)?;
+    let prefix = list.get(..usize::try_from(authority.checkpoint.version).ok()?)?;
+    let local = trust::verify_list(origin, account, &root, prefix)?;
+    let checkpoint = &authority.checkpoint;
+    let public = &checkpoint
+        .devices
+        .iter()
+        .find(|binding| binding.identity == checkpoint.by)?
+        .public_key;
+    let pin = pq::pin_checkpoint(origin, account, &local, checkpoint, &checkpoint.by, public)?;
+    pq::verify(origin, account, &root, &list, authority, &pin)
+}
+
+fn authority_page(entry: &Account, after: u64) -> Outgoing {
+    let Some(authority) = &entry.authority else {
+        return fail(404, "not_found");
+    };
+    let first = authority.checkpoint.version;
+    let cursor = if after == 0 { first } else { after };
+    if cursor < first || cursor > first + authority.entries.len() as u64 {
+        return fail(409, "conflict");
+    }
+    let start = (cursor - first) as usize;
+    let end = (start + 128).min(authority.entries.len());
+    let next = (end < authority.entries.len()).then_some(first + end as u64);
+    ok(
+        json!({"checkpoint":authority.checkpoint,"entries":authority.entries[start..end],"next_version":next}),
+    )
+}
+
+fn stage_authority(
+    state: &mut State,
+    origin: &str,
+    account: &str,
+    device: &str,
+    body: &Value,
+) -> Outgoing {
+    let Ok(stage) = serde_json::from_value::<pq::Stage>(body.clone()) else {
+        return fail(400, "invalid_request");
+    };
+    let Some(caller) = state
+        .devices
+        .iter()
+        .find(|held| held.id == device && held.live)
+    else {
+        return fail(401, "unauthenticated");
+    };
+    if stage.entry.by != encode_b64u(&caller.public_key) {
+        return fail(409, "conflict");
+    }
+    let Some(entry) = state.accounts.get(account) else {
+        return fail(401, "unauthenticated");
+    };
+    let Some(verified) = authority_verified(entry, origin, account) else {
+        return fail(409, "conflict");
+    };
+    if !verified.live.iter().any(|binding| {
+        binding.identity == stage.entry.by
+            && decode_b64u(&binding.public_key).as_ref() == caller.login_pq.as_ref()
+    }) {
+        return fail(409, "conflict");
+    }
+    if stage.entry.version <= verified.list.version {
+        let index = stage.entry.version.checked_sub(1).map(|v| v as usize);
+        let proof_index = stage
+            .entry
+            .version
+            .checked_sub(entry.authority.as_ref().unwrap().checkpoint.version + 1)
+            .map(|v| v as usize);
+        return if index
+            .and_then(|v| entry.list.get(v))
+            .and_then(|v| serde_json::from_value::<trust::ListEntry>(v.clone()).ok())
+            .as_ref()
+            == Some(&stage.entry)
+            && proof_index.and_then(|v| entry.authority.as_ref().unwrap().entries.get(v))
+                == Some(&stage.proof)
+        {
+            ok(json!({"version":stage.entry.version}))
+        } else {
+            fail(409, "conflict")
+        };
+    }
+    let mut list: Vec<trust::ListEntry> = serde_json::from_value(json!(entry.list)).unwrap();
+    list.push(stage.entry.clone());
+    let mut authority = entry.authority.clone().unwrap();
+    authority.entries.push(stage.proof.clone());
+    let root = list[0].key.as_deref().and_then(trust::point).unwrap();
+    if pq::verify(origin, account, &root, &list, &authority, &verified.pin).is_none() {
+        return fail(409, "conflict");
+    }
+    let version = stage.entry.version;
+    state
+        .accounts
+        .get_mut(account)
+        .unwrap()
+        .staged
+        .insert(version, stage);
+    ok(json!({"version":version}))
+}
+
+fn install_authority(
+    state: &mut State,
+    origin: &str,
+    account: &str,
+    device: &str,
+    body: &Value,
+) -> Outgoing {
+    let Ok(checkpoint) = serde_json::from_value::<pq::Checkpoint>(body.clone()) else {
+        return fail(400, "invalid_request");
+    };
+    let Some(caller) = state
+        .devices
+        .iter()
+        .find(|held| held.id == device && held.live)
+    else {
+        return fail(401, "unauthenticated");
+    };
+    let Some(entry) = state.accounts.get(account) else {
+        return fail(401, "unauthenticated");
+    };
+    if !words::is_pq_recovery_public_key(&entry.recovery_key) || caller.login_pq.is_none() {
+        return fail(409, "conflict");
+    }
+    if let Some(authority) = &entry.authority {
+        return if authority.checkpoint == checkpoint {
+            authority_page(entry, 0)
+        } else {
+            fail(409, "conflict")
+        };
+    }
+    let list: Vec<trust::ListEntry> = serde_json::from_value(json!(entry.list)).unwrap();
+    let Some(root) = list
+        .first()
+        .and_then(|e| e.key.as_deref())
+        .and_then(trust::point)
+    else {
+        return fail(409, "conflict");
+    };
+    let Some(local) = trust::verify_list(origin, account, &root, &list) else {
+        return fail(409, "conflict");
+    };
+    let public = encode_b64u(caller.login_pq.as_ref().unwrap());
+    if checkpoint.by != encode_b64u(&caller.public_key)
+        || pq::pin_checkpoint(
+            origin,
+            account,
+            &local,
+            &checkpoint,
+            &checkpoint.by,
+            &public,
+        )
+        .is_none()
+        || checkpoint.devices.iter().any(|binding| {
+            !state.devices.iter().any(|held| {
+                held.account == account
+                    && held.live
+                    && encode_b64u(&held.public_key) == binding.identity
+                    && held.login_pq.as_ref().map(|pq| encode_b64u(pq))
+                        == Some(binding.public_key.clone())
+            })
+        })
+    {
+        return fail(409, "conflict");
+    }
+    let entry = state.accounts.get_mut(account).unwrap();
+    entry.authority = Some(pq::Authority {
+        checkpoint,
+        entries: Vec::new(),
+    });
+    authority_page(entry, 0)
+}
+
+fn mutation_entry(
+    state: &State,
+    method: &str,
+    rest: &[&str],
+    body: &Value,
+    account: &str,
+    device: &str,
+) -> Option<trust::ListEntry> {
+    let version = body["version"].as_u64()?;
+    let caller = state.devices.iter().find(|entry| entry.id == device)?;
+    let mut entry = trust::ListEntry {
+        version,
+        op: String::new(),
+        key: None,
+        link_hash: None,
+        name: None,
+        by: encode_b64u(&caller.public_key),
+        signature: Some(text(body, "statement").to_owned()),
+        account_id: None,
+        root: None,
+        team_id: None,
+    };
+    match (method, rest) {
+        ("POST", ["list"]) => {
+            entry.op = text(body, "op").to_owned();
+            entry.account_id = body["account_id"].as_str().map(str::to_owned);
+            entry.root = body["root"].as_str().map(str::to_owned);
+            entry.team_id = body["team_id"].as_str().map(str::to_owned);
+        }
+        ("POST", ["vaults"])
+            if !state.stores.iter().any(|store| {
+                store.account == account && store.vault_id == text(body, "vault_id")
+            }) =>
+        {
+            entry.op = "store".to_owned();
+            entry.team_id = Some(text(body, "team_id").to_owned());
+        }
+        ("POST", ["devices", "pending", id, "confirm"]) => {
+            let join = state.joins.iter().find(|join| {
+                join.id == id.parse().unwrap_or(0) && join.state == JoinState::Pending
+            })?;
+            let link = state.links.iter().find(|link| link.id == join.link_id)?;
+            entry.op = "add".to_owned();
+            entry.key = Some(encode_b64u(&join.public_key));
+            entry.link_hash = Some(link.hash.clone());
+            entry.name = Some(join.name.clone());
+        }
+        ("DELETE", ["devices", target]) => {
+            let target = state
+                .devices
+                .iter()
+                .find(|held| held.id == *target && held.account == account && held.live)?;
+            entry.op = "remove".to_owned();
+            entry.key = Some(encode_b64u(&target.public_key));
+        }
+        _ => return None,
+    }
+    Some(entry)
+}
+
+fn authenticated(
+    state: &mut State,
+    method: &str,
+    rest: &[&str],
+    body: &Value,
+    account: &str,
+    device: &str,
+    origin: &str,
+) -> Outgoing {
+    if rest == ["list-authority"] {
+        return match method {
+            "POST" => install_authority(state, origin, account, device, body),
+            "PUT" => stage_authority(state, origin, account, device, body),
+            _ => fail(404, "not_found"),
+        };
+    }
+    let kind = format!("{method} {}", rest.join("/"));
+    if let Some(version) = body["version"].as_u64()
+        && let Some((actor, earlier_kind, earlier, result)) = state
+            .accounts
+            .get(account)
+            .and_then(|entry| entry.receipts.get(&version))
+    {
+        return if actor == device && earlier_kind == &kind && earlier == body {
+            ok(result.clone())
+        } else {
+            fail(409, "conflict")
+        };
+    }
+    let expected = mutation_entry(state, method, rest, body, account, device);
+    let staged = if let Some(expected) = &expected {
+        let Some(staged) = state
+            .accounts
+            .get(account)
+            .and_then(|entry| entry.staged.get(&expected.version))
+            .cloned()
+        else {
+            return fail(409, "conflict");
+        };
+        if staged.entry != *expected {
+            return fail(409, "conflict");
+        }
+        if expected.op == "add"
+            && !state.joins.iter().any(|join| {
+                join.state == JoinState::Pending
+                    && Some(encode_b64u(&join.public_key)) == expected.key
+                    && Some(encode_b64u(&join.login_pq)) == staged.proof.public_key
+            })
+        {
+            return fail(409, "conflict");
+        }
+        Some(staged)
+    } else {
+        None
+    };
+    let answer = authenticated_inner(state, method, rest, body, account, device, origin);
+    if answer.status == 200
+        && let Some(stage) = staged
+    {
+        let entry = state.accounts.get_mut(account).unwrap();
+        let actual: trust::ListEntry =
+            serde_json::from_value(entry.list.last().unwrap().clone()).unwrap();
+        assert_eq!(
+            actual, stage.entry,
+            "fake mutation consumes only its exact prevalidated stage"
+        );
+        entry.authority.as_mut().unwrap().entries.push(stage.proof);
+        entry.staged.remove(&stage.entry.version);
+        let envelope: Value = serde_json::from_slice(&answer.body).unwrap();
+        entry.receipts.insert(
+            stage.entry.version,
+            (
+                device.to_owned(),
+                kind,
+                body.clone(),
+                envelope["result"].clone(),
+            ),
+        );
+    }
+    answer
 }
 
 fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
@@ -1485,7 +2033,16 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
     let body = request.json();
     match (request.method.as_str(), segments.as_slice()) {
         ("POST", ["v1", "account"]) => {
+            // Exact previously accepted body replay precedes the new minimum.
+            if let Some(public) = point(text(&body, "public_key"))
+                && let Some((earlier, answer)) = state.created.get(&public)
+                && *earlier == body
+            {
+                return ok(answer.clone());
+            }
             let keys = [
+                "login_pq_public_key",
+                "login_pq_signature",
                 "account_id",
                 "name",
                 "device_name",
@@ -1501,19 +2058,39 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             let Some(public_key) = point(text(&body, "public_key")) else {
                 return fail(400, "invalid_request");
             };
-            let Some(recovery_key) =
-                decode_b64u(text(&body, "recovery_key")).filter(|key| key.len() == 32)
+            let Some(recovery_key) = decode_b64u(text(&body, "recovery_key"))
+                .filter(|key| words::is_pq_recovery_public_key(key))
+            else {
+                return fail(400, "invalid_request");
+            };
+            let Some(login_pq) =
+                decode_b64u(text(&body, "login_pq_public_key")).filter(|key| key.len() == 1952)
             else {
                 return fail(400, "invalid_request");
             };
             let message = joined(&[
-                "apassy-connect account v1",
+                "apassy-connect login-pq-create v2 ML-DSA-65",
                 &origin,
+                text(&body, "account_id"),
+                text(&body, "name"),
+                text(&body, "device_name"),
+                text(&body, "platform"),
                 text(&body, "public_key"),
                 text(&body, "recovery_key"),
+                text(&body, "statement"),
+                text(&body, "login_pq_public_key"),
             ]);
             let signature = decode_b64u(text(&body, "signature")).unwrap_or_default();
-            if !verify(&public_key, &message, &signature) {
+            let pq_signature = decode_b64u(text(&body, "login_pq_signature")).unwrap_or_default();
+            if !verify(&public_key, &message, &signature)
+                || pq_signature.len() != 3309
+                || aws_lc_rs::signature::UnparsedPublicKey::new(
+                    &aws_lc_rs::signature::ML_DSA_65,
+                    &login_pq,
+                )
+                .verify(&message, &pq_signature)
+                .is_err()
+            {
                 return fail(400, "invalid_request");
             }
             // The device made the id; its root entry names it.
@@ -1556,6 +2133,10 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             state.accounts.insert(
                 account_id.clone(),
                 Account {
+                    authority: None,
+                    before_reset_authority: None,
+                    staged: BTreeMap::new(),
+                    receipts: BTreeMap::new(),
                     name: text(&body, "name").to_owned(),
                     created_at: now(),
                     recovery_key,
@@ -1585,6 +2166,12 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 public_key.clone(),
                 None,
             );
+            state
+                .devices
+                .iter_mut()
+                .find(|entry| entry.id == device.id)
+                .unwrap()
+                .login_pq = Some(login_pq);
             let answer = json!({"account_id": account_id, "device_id": device.id,
                                 "created_at": device.created_at});
             state.created.insert(public_key, (body, answer.clone()));
@@ -1623,14 +2210,37 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 .collect();
             let nonce = encode_b64u(&nonce_bytes);
             let expires_at = now() + 60;
-            state
-                .nonces
-                .insert(nonce.clone(), (account, public_key, expires_at));
+            state.nonces.insert(
+                nonce.clone(),
+                (account.clone(), public_key.clone(), expires_at),
+            );
+            let login_pq = state
+                .devices
+                .iter()
+                .find(|entry| entry.account == account && entry.public_key == public_key)
+                .and_then(|entry| {
+                    entry.login_pq.as_ref().map(
+                        |pq| json!({"version":2,"device_id":entry.id,"public_key":encode_b64u(pq)}),
+                    )
+                });
             let reported = state.reported_origin.clone().unwrap_or(origin);
-            ok(json!({"nonce": nonce, "expires_at": expires_at, "origin": reported}))
+            ok(
+                json!({"nonce": nonce, "expires_at": expires_at, "origin": reported, "login_pq": login_pq}),
+            )
         }
         ("POST", ["v1", "account", "token"]) => {
-            if !strict(&body, &["account_id", "public_key", "nonce", "signature"]) {
+            let keys: &[&str] = if body.get("pq_signature").is_some() {
+                &[
+                    "account_id",
+                    "public_key",
+                    "nonce",
+                    "signature",
+                    "pq_signature",
+                ]
+            } else {
+                &["account_id", "public_key", "nonce", "signature"]
+            };
+            if !strict(&body, keys) {
                 return fail(400, "invalid_request");
             }
             if state.token_restarts > 0 {
@@ -1677,6 +2287,37 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             else {
                 return fail(403, "device_removed");
             };
+            let pq = state
+                .devices
+                .iter()
+                .find(|entry| entry.id == device)
+                .unwrap()
+                .login_pq
+                .as_ref();
+            if let Some(pq) = pq {
+                let message = joined(&[
+                    "apassy-connect login-pq-sign-in v2 ML-DSA-65",
+                    &origin,
+                    &account,
+                    &device,
+                    &encode_b64u(&public_key),
+                    &encode_b64u(pq),
+                    &nonce,
+                ]);
+                let proof = decode_b64u(text(&body, "pq_signature")).unwrap_or_default();
+                if proof.len() != 3309
+                    || aws_lc_rs::signature::UnparsedPublicKey::new(
+                        &aws_lc_rs::signature::ML_DSA_65,
+                        pq,
+                    )
+                    .verify(&message, &proof)
+                    .is_err()
+                {
+                    return fail(401, "unauthenticated");
+                }
+            } else if body.get("pq_signature").is_some() {
+                return fail(401, "unauthenticated");
+            }
             if state.token_unauthenticated > 0 {
                 state.token_unauthenticated -= 1;
                 return fail(401, "unauthenticated");
@@ -1706,6 +2347,8 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 "platform",
                 "public_key",
                 "signature",
+                "login_pq_public_key",
+                "login_pq_signature",
             ];
             if !strict(&body, &keys) {
                 return fail(400, "invalid_request");
@@ -1728,6 +2371,23 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             ]);
             let signature = decode_b64u(text(&body, "signature")).unwrap_or_default();
             if !verify(&public_key, &message, &signature) {
+                return fail(400, "invalid_request");
+            }
+            let Some(login_pq) = decode_b64u(text(&body, "login_pq_public_key"))
+                .filter(|key| key.len() == device_key::LOGIN_PQ_PUBLIC_BYTES)
+            else {
+                return fail(400, "invalid_request");
+            };
+            let proof = decode_b64u(text(&body, "login_pq_signature")).unwrap_or_default();
+            let pq_message = pq::join_message(
+                &origin,
+                &account,
+                text(&body, "link_hash"),
+                text(&body, "public_key"),
+                text(&body, "login_pq_public_key"),
+                name,
+            );
+            if !device_key::verify_login_pq(&login_pq, &pq_message, &proof) {
                 return fail(400, "invalid_request");
             }
             let name = name.to_owned();
@@ -1772,6 +2432,7 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             state.next += 1;
             let join_id = state.next;
             state.joins.push(Join {
+                login_pq,
                 id: join_id,
                 link_id,
                 account: account.clone(),
@@ -1831,6 +2492,20 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             }
         }
         ("POST", ["v1", "account", "recover"]) => {
+            let account = text(&body, "account_id").to_owned();
+            if let Some((earlier, answer, at, device)) = state
+                .accounts
+                .get(&account)
+                .and_then(|entry| entry.recovered.clone())
+                && earlier == body
+                && now() < at + REPEAT_SECONDS
+                && state
+                    .devices
+                    .iter()
+                    .any(|entry| entry.id == device && entry.live)
+            {
+                return ok(answer);
+            }
             let keys = [
                 "account_id",
                 "device_name",
@@ -1841,15 +2516,26 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 "recovery_signature",
                 "statement",
             ];
-            if !strict(&body, &keys) {
+            if body.as_object().is_none_or(|map| {
+                map.len() != keys.len() + 1
+                    || !keys
+                        .iter()
+                        .all(|key| map.get(*key).is_some_and(Value::is_string))
+                    || !map.get("authority").is_some_and(Value::is_object)
+            }) {
                 return fail(400, "invalid_request");
             }
+            let Ok(authority) =
+                serde_json::from_value::<words::RecoveryAuthority>(body["authority"].clone())
+            else {
+                return fail(400, "invalid_request");
+            };
             let account = text(&body, "account_id").to_owned();
             let Some(public_key) = point(text(&body, "public_key")) else {
                 return fail(400, "invalid_request");
             };
-            let Some(new_recovery_key) =
-                decode_b64u(text(&body, "recovery_key")).filter(|key| key.len() == 32)
+            let Some(new_recovery_key) = decode_b64u(text(&body, "recovery_key"))
+                .filter(|key| words::is_pq_recovery_public_key(key))
             else {
                 return fail(400, "invalid_request");
             };
@@ -1887,6 +2573,33 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             {
                 return ok(answer);
             }
+            let Some(new_authority) = words::recovery_authority_state(
+                &origin,
+                &account,
+                text(&body, "public_key"),
+                text(&body, "device_name"),
+                text(&body, "statement"),
+                &authority,
+            ) else {
+                return fail(400, "invalid_request");
+            };
+            let recovery_message = words::recovery_authority_message(
+                &origin,
+                &account,
+                text(&body, "device_name"),
+                text(&body, "platform"),
+                text(&body, "public_key"),
+                text(&body, "recovery_key"),
+                text(&body, "statement"),
+                &authority,
+            );
+            let Some(new_pq) = decode_b64u(&authority.public_key) else {
+                return fail(400, "invalid_request");
+            };
+            let new_proof = decode_b64u(&authority.signature).unwrap_or_default();
+            if !device_key::verify_login_pq(&new_pq, &recovery_message, &new_proof) {
+                return fail(400, "invalid_request");
+            }
             state.recover_tries += 1;
             let recovery_signature =
                 decode_b64u(text(&body, "recovery_signature")).unwrap_or_default();
@@ -1895,7 +2608,12 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 .iter()
                 .any(|device| device.live && device.account == account);
             let proven = state.accounts.get(&account).is_some_and(|entry| {
-                verify_ed25519(&entry.recovery_key, &message, &recovery_signature)
+                (entry.authority.is_none() || words::is_pq_recovery_public_key(&entry.recovery_key))
+                    && words::verify_recovery(
+                        &entry.recovery_key,
+                        &recovery_message,
+                        &recovery_signature,
+                    )
             });
             if live || !proven {
                 return fail(403, "forbidden");
@@ -1929,6 +2647,13 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             state.stores.retain(|store| store.account != account);
             if let Some(entry) = state.accounts.get_mut(&account) {
                 entry.before_reset = std::mem::take(&mut entry.list);
+                entry.before_reset_authority = entry.authority.take();
+                entry.staged.clear();
+                entry.receipts.clear();
+                entry.authority = Some(pq::Authority {
+                    checkpoint: new_authority.checkpoint.clone(),
+                    entries: Vec::new(),
+                });
                 entry.start_list(
                     &origin,
                     &account,
@@ -1945,6 +2670,12 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 public_key,
                 None,
             );
+            state
+                .devices
+                .iter_mut()
+                .find(|held| held.id == device.id)
+                .unwrap()
+                .login_pq = Some(new_pq);
             let answer = json!({"account_id": account, "device_id": device.id,
                                 "deleted_stores": deleted});
             if let Some(entry) = state.accounts.get_mut(&account) {
@@ -1954,11 +2685,41 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
             }
             ok(answer)
         }
+        ("GET", ["v1", "account", "list-authority", account]) => {
+            let after = request
+                .target
+                .split_once('?')
+                .and_then(|(_, query)| {
+                    query
+                        .split('&')
+                        .find_map(|part| part.strip_prefix("after=").and_then(|v| v.parse().ok()))
+                })
+                .unwrap_or(0);
+            state.accounts.get(*account).map_or_else(
+                || fail(404, "not_found"),
+                |entry| authority_page(entry, after),
+            )
+        }
+        ("GET", ["v1", "account", "list-authority"]) => {
+            let Some((account, _)) = caller(&state, request) else {
+                return fail(401, "unauthenticated");
+            };
+            let after = request
+                .target
+                .split_once('?')
+                .and_then(|(_, query)| {
+                    query
+                        .split('&')
+                        .find_map(|part| part.strip_prefix("after=").and_then(|v| v.parse().ok()))
+                })
+                .unwrap_or(0);
+            authority_page(state.accounts.get(&account).unwrap(), after)
+        }
         ("GET", ["v1", "plans"]) => ok(plans()),
         ("GET", [".well-known", "apassy-connect.json"]) => ok(json!({
-            "v": 1,
+            "v": 2,
             "origin": origin,
-            "keys": [{"kid": KID, "alg": "Ed25519",
+            "keys": [{"kid": KID, "alg": "ML-DSA-65",
                       "public_key": FakeConnect::entitlement_public_key()}],
         })),
         (method, ["v1", "account", rest @ ..]) => {
@@ -1971,7 +2732,7 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
     }
 }
 
-fn authenticated(
+fn authenticated_inner(
     state: &mut State,
     method: &str,
     rest: &[&str],
@@ -2006,13 +2767,73 @@ fn authenticated(
                       "recovery_rotated_by": state.rotated.get(account).map(|(_, by)| by.clone())}),
             )
         }
+        ("POST", ["login-pq"]) => {
+            if !strict(body, &["nonce", "public_key", "signature", "pq_signature"]) {
+                return fail(400, "invalid_request");
+            }
+            let index = state
+                .devices
+                .iter()
+                .position(|entry| entry.id == device && entry.live)
+                .unwrap();
+            let legacy = state.devices[index].public_key.clone();
+            let Some(pq) = decode_b64u(text(body, "public_key")).filter(|key| key.len() == 1952)
+            else {
+                return fail(400, "invalid_request");
+            };
+            let nonce = text(body, "nonce");
+            if !state.nonces.get(nonce).is_some_and(|(held, key, until)| {
+                held == account && key == &legacy && *until > now()
+            }) {
+                return fail(401, "unauthenticated");
+            }
+            let message = joined(&[
+                "apassy-connect login-pq-enroll v2 ML-DSA-65",
+                origin,
+                account,
+                device,
+                &encode_b64u(&legacy),
+                text(body, "public_key"),
+                nonce,
+            ]);
+            let signature = decode_b64u(text(body, "signature")).unwrap_or_default();
+            let pq_signature = decode_b64u(text(body, "pq_signature")).unwrap_or_default();
+            if !verify(&legacy, &message, &signature)
+                || pq_signature.len() != 3309
+                || aws_lc_rs::signature::UnparsedPublicKey::new(
+                    &aws_lc_rs::signature::ML_DSA_65,
+                    &pq,
+                )
+                .verify(&message, &pq_signature)
+                .is_err()
+            {
+                return fail(401, "unauthenticated");
+            }
+            if state.devices[index]
+                .login_pq
+                .as_ref()
+                .is_some_and(|existing| existing != &pq)
+            {
+                return fail(409, "conflict");
+            }
+            if state.devices[index].login_pq.is_none() {
+                state.devices[index].login_pq = Some(pq);
+                state.tokens.retain(|_, (_, held, _)| held != device);
+                state.nonces.retain(|_, (_, key, _)| key != &legacy);
+            }
+            ok(
+                json!({"version":2,"account_id":account,"device_id":device,"public_key":text(body,"public_key")}),
+            )
+        }
         ("POST", ["recovery"]) => {
             if !strict(body, &["previous", "recovery_key", "signature"]) {
                 return fail(400, "invalid_request");
             }
             let (Some(previous), Some(recovery_key)) = (
-                decode_b64u(text(body, "previous")).filter(|key| key.len() == 32),
-                decode_b64u(text(body, "recovery_key")).filter(|key| key.len() == 32),
+                decode_b64u(text(body, "previous"))
+                    .filter(|key| words::valid_recovery_public_key(key)),
+                decode_b64u(text(body, "recovery_key"))
+                    .filter(|key| words::is_pq_recovery_public_key(key)),
             ) else {
                 return fail(400, "invalid_request");
             };
@@ -2131,6 +2952,8 @@ fn authenticated(
                            "device_name": join.name, "platform": join.platform,
                            "public_key": encode_b64u(&join.public_key),
                            "signature": encode_b64u(&join.signature),
+                           "login_pq_public_key": encode_b64u(&join.login_pq),
+                           "login_pq_signature": join.body["login_pq_signature"],
                            "created_at": now(), "expires_at": now() + 600})
                 })
                 .map(|mut join| {
@@ -2229,6 +3052,12 @@ fn authenticated(
                 key,
                 Some(device.to_owned()),
             );
+            state
+                .devices
+                .iter_mut()
+                .find(|held| held.id == added.id)
+                .unwrap()
+                .login_pq = Some(state.joins[index].login_pq.clone());
             ok(device_view(state, &added))
         }
         ("DELETE", ["devices", target]) => {
@@ -2432,14 +3261,20 @@ fn authenticated(
                 return fail(403, "plan_required");
             }
             let iat = now();
-            let claims = json!({"v": 1, "kid": KID, "acc": account, "plan": "personal",
+            let claims = json!({"v": 2, "kid": KID, "acc": account, "plan": "personal",
                                 "group": null, "feats": ["brain", "sync", "tunnel"],
                                 "iat": iat, "exp": iat + 86_400});
             let payload = encode_b64u(&serde_json::to_vec(&claims).unwrap());
-            let pair = Ed25519KeyPair::from_seed_unchecked(&entitlement_seed()).expect("seed");
-            let mut message = b"apassy-connect entitlement v1\0".to_vec();
+            let pair = aws_lc_rs::signature::PqdsaKeyPair::from_seed(
+                &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+                &entitlement_seed(),
+            )
+            .expect("seed");
+            let mut message = b"apassy-connect entitlement v2\0".to_vec();
             message.extend_from_slice(payload.as_bytes());
-            let signature = encode_b64u(pair.sign(&message).as_ref());
+            let mut signature = vec![0; entitlement::SIGNATURE_BYTES];
+            pair.sign(&message, &mut signature).unwrap();
+            let signature = encode_b64u(&signature);
             let _ = origin;
             ok(json!({"token": format!("{payload}.{signature}"), "expires_at": iat + 86_400}))
         }

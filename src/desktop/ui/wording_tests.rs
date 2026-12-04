@@ -250,6 +250,7 @@ fn owner_requests(item: u64) -> Vec<(&'static str, OwnerRequest)> {
                 link_id: 1,
                 device_name: "Office computer".to_owned(),
                 public_key: vec![4; 65],
+                approval_enrollment_digest: None,
             },
         ),
         (
@@ -259,6 +260,7 @@ fn owner_requests(item: u64) -> Vec<(&'static str, OwnerRequest)> {
                 link_id: 1,
                 device_name: "Office computer".to_owned(),
                 public_key: vec![4; 65],
+                approval_enrollment_digest: None,
             },
         ),
         (

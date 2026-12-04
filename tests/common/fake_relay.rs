@@ -2,9 +2,9 @@
 //!
 //! It speaks plain HTTP/1.1 on 127.0.0.1, one thread per connection, and keeps
 //! everything in memory: teams, devices, link codes, tokens, heads, and snapshots. It
-//! checks what the real relay checks on a push (section 9) with `ring` directly, not
-//! with the app's code, and it answers every call in the JSON envelope. It is not the
-//! relay crate: the app must not depend on it (another license).
+//! checks legacy signatures with `ring` and strict standalone signatures against an
+//! owner-root registry precommitted at creation. Account stores use the independently
+//! authenticated fixture account mapping. This is a protocol fake, not the relay crate.
 //!
 //! Test hooks change its state the way a broken or hostile relay would: roll back to an
 //! older version, replace the newest heads with a forged chain, damage a snapshot, run a
@@ -17,8 +17,8 @@
 //! question, to replay an action, to act as an old relay or Worker, and to read what the
 //! app sent.
 //!
-//! The chain answer follows the relay's rule: the oldest 1000 heads after `since`, with
-//! the signers of the page (a removed device with the newest version it pushed).
+//! The chain answer returns the oldest 256 strict standalone heads (1000 legacy
+//! heads) after `since`, with the signers of the page and their historical metadata.
 //!
 //! The integration tests (`tests/common/mod.rs`, for the relay and sync modules of
 //! `tests/it.rs`) and the headless app tests (`src/desktop/ui/sync_tests.rs`,
@@ -28,12 +28,14 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::relay_api::standalone_authority::{Authority, RootPin, Scope, SignedRecord};
+use super::relay_api::standalone_bootstrap::RootProposal;
 use super::relay_api::{
     HeadFields, NO_PREVIOUS, decode_b64u, encode_b64u, safety_words, sha256_hex,
 };
@@ -142,6 +144,18 @@ struct Link {
     public_key: Vec<u8>,
     safety: String,
     state: LinkState,
+    expires_at: u64,
+    standalone_enrollment: Option<Value>,
+    approval_enrollment: Option<super::relay_api::ApprovalLinkEnrollment>,
+}
+
+fn standalone_link_digest(value: Option<&Value>) -> Option<String> {
+    value
+        .filter(|v| !v.is_null())
+        .and_then(|v| {
+            serde_json::from_value::<super::relay_api::StandalonePairEnrollment>(v.clone()).ok()
+        })
+        .and_then(|e| e.digest())
 }
 
 /// One head on the relay: its b64u text and signature, and the device that pushed it.
@@ -161,6 +175,9 @@ impl StoredHead {
 
 #[derive(Default)]
 struct Team {
+    standalone_root: Option<RootProposal>,
+    authority: Option<Authority>,
+    strict_store: bool,
     name: String,
     devices: Vec<Device>,
     codes: Vec<String>,
@@ -263,6 +280,55 @@ impl Team {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetirementClaim {
+    team_id: String,
+    device_id: u64,
+    public_key: String,
+    authority_head: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetirementProof {
+    team_id: String,
+    device_id: u64,
+    public_key: String,
+    authority_head: String,
+    nonce: String,
+    signature: String,
+}
+impl RetirementClaim {
+    // Challenge shape validation deliberately makes no existence lookup.
+    fn valid(&self, origin: &str) -> bool {
+        use ring::agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral};
+        if Scope::new(origin, &self.team_id).is_err()
+            || self.device_id == 0
+            || self.device_id > i64::MAX as u64
+            || self.authority_head.len() != 64
+            || !self
+                .authority_head
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return false;
+        }
+        let Some(public) = decode_b64u(&self.public_key)
+            .filter(|key| key.len() == 65 && key[0] == 4 && encode_b64u(key) == self.public_key)
+        else {
+            return false;
+        };
+        let Ok(own) = EphemeralPrivateKey::generate(&ECDH_P256, &ring::rand::SystemRandom::new())
+        else {
+            return false;
+        };
+        agree_ephemeral(own, &UnparsedPublicKey::new(&ECDH_P256, public), |_| ()).is_ok()
+    }
+    fn rate_key(&self) -> String {
+        format!("{}:{}:{}", self.team_id, self.device_id, self.public_key)
+    }
+}
+
 #[derive(Default)]
 struct Relay {
     origin: String,
@@ -278,6 +344,10 @@ struct Relay {
     teams: BTreeMap<String, Team>,
     tokens: BTreeMap<String, (String, u64)>,
     nonces: BTreeMap<String, (String, Vec<u8>)>,
+    strict_nonces: BTreeSet<String>,
+    strict_tokens: BTreeSet<String>,
+    retirement_nonces: BTreeMap<String, (RetirementClaim, u64)>,
+    retirement_rates: BTreeMap<String, (u64, u32)>,
     next_team: u64,
     next_device: u64,
     next_link: u64,
@@ -327,11 +397,14 @@ struct Relay {
     /// a device of the same account, or of a member of the same group). `false` is
     /// `403 not_in_group` at the confirmation.
     store_guard: Option<StoreGuard>,
+    store_sync_verifier: Option<StoreSyncVerifier>,
 }
 
 /// The check of [`FakeRelay::set_store_guard`]: the store, the key of the device that a
 /// link would add, and the device id it would get.
 pub type StoreGuard = Arc<dyn Fn(&str, &[u8], u64) -> bool + Send + Sync>;
+/// Account-side authenticated writer resolver, never a request-supplied key.
+pub type StoreSyncVerifier = Arc<dyn Fn(&str, u64, &[u8], &str, &[u8]) -> bool + Send + Sync>;
 
 /// A running fake relay. It stops when dropped.
 pub struct FakeRelay {
@@ -439,6 +512,7 @@ impl FakeRelay {
         relay.teams.insert(
             team_id.clone(),
             Team {
+                strict_store: true,
                 name: name.to_owned(),
                 devices: vec![Device {
                     id: device_id,
@@ -520,6 +594,9 @@ impl FakeRelay {
     /// The check of a device link of a store ([`StoreGuard`]).
     pub fn set_store_guard(&self, guard: StoreGuard) {
         lock(&self.shared.0).store_guard = Some(guard);
+    }
+    pub fn set_store_sync_verifier(&self, verifier: StoreSyncVerifier) {
+        lock(&self.shared.0).store_sync_verifier = Some(verifier);
     }
 
     /// The ids of the Connect teams that the relay made.
@@ -1262,7 +1339,11 @@ fn head_view(team: &Team, since: u64) -> Value {
         .heads
         .iter()
         .filter(|head| head.version > since && head.version >= team.cut_below)
-        .take(1000)
+        .take(if team.authority.is_some() || team.strict_store {
+            256
+        } else {
+            1000
+        })
         .collect();
     let mut signed: Vec<u64> = page.iter().map(|head| head.device_id).collect();
     signed.push(current.device_id);
@@ -1336,6 +1417,28 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
                 return fail(400, "invalid_request");
             };
             if connect {
+                if body["standalone_sync"] == true {
+                    let Ok(root) =
+                        serde_json::from_value::<RootProposal>(body["standalone_root"].clone())
+                    else {
+                        return fail(400, "invalid_request");
+                    };
+                    if !super::relay_api::standalone_bootstrap::verify_codeless_bootstrap(
+                        &root,
+                        public_text,
+                        body["team"].as_str().unwrap_or_default(),
+                        body["device_name"].as_str().unwrap_or_default(),
+                        body["recovery_nonce"].as_str(),
+                        body["standalone_signature"].as_str().unwrap_or_default(),
+                    ) {
+                        return fail(401, "unauthenticated");
+                    }
+                    if let Some(team_id) = relay.connect_keys.get(&public_key) {
+                        if relay.teams[team_id].standalone_root.as_ref() != Some(&root) {
+                            return fail(409, "connect_key_used");
+                        }
+                    }
+                }
                 let mut message =
                     format!("apassy-relay connect v1\0{}\0{public_text}", relay.origin)
                         .into_bytes();
@@ -1395,6 +1498,7 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
                 team_id.clone(),
                 Team {
                     sync_bytes,
+                    standalone_root: serde_json::from_value(body["standalone_root"].clone()).ok(),
                     name: body["team"].as_str().unwrap_or_default().to_owned(),
                     devices: vec![Device {
                         id: device_id,
@@ -1408,6 +1512,168 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
             ok(
                 json!({"team_id": team_id, "member_id": 1, "device_id": device_id, "kind": if connect { "connect" } else { "operator" }}),
             )
+        }
+        ("POST", ["v1", "standalone", "retirement", "challenge"]) => {
+            if request.header("authorization").is_some() {
+                return fail(401, "unauthenticated");
+            }
+            let Ok(claim) = serde_json::from_slice::<RetirementClaim>(&request.body) else {
+                return fail(400, "invalid_request");
+            };
+            let mut relay = lock(mutex);
+            if !claim.valid(&relay.origin) {
+                return fail(401, "unauthenticated");
+            }
+            let time = now();
+            relay
+                .retirement_nonces
+                .retain(|_, (_, expiry)| *expiry > time);
+            relay
+                .retirement_rates
+                .retain(|_, (expiry, _)| *expiry > time);
+            let rate_key = claim.rate_key();
+            if (relay.retirement_rates.len() >= 1000
+                && !relay.retirement_rates.contains_key(&rate_key))
+                || relay.retirement_nonces.len() >= 1000
+            {
+                return fail(503, "busy");
+            }
+            let count = relay
+                .retirement_rates
+                .entry(rate_key)
+                .or_insert((time + 60, 0));
+            if count.1 >= 30 {
+                return fail(429, "rate_limited");
+            }
+            count.1 += 1;
+            let mut bytes = [0; 32];
+            getrandom::fill(&mut bytes).expect("synthetic retirement nonce");
+            let nonce = encode_b64u(&bytes);
+            relay
+                .retirement_nonces
+                .insert(nonce.clone(), (claim, time + 60));
+            ok(json!({"nonce": nonce, "expires_at": time + 60}))
+        }
+        ("POST", ["v1", "standalone", "retirement"]) => {
+            if request.header("authorization").is_some() {
+                return fail(401, "unauthenticated");
+            }
+            let Ok(proof) = serde_json::from_slice::<RetirementProof>(&request.body) else {
+                return fail(400, "invalid_request");
+            };
+            let claim = RetirementClaim {
+                team_id: proof.team_id,
+                device_id: proof.device_id,
+                public_key: proof.public_key,
+                authority_head: proof.authority_head,
+            };
+            let mut relay = lock(mutex);
+            if !claim.valid(&relay.origin) {
+                return fail(401, "unauthenticated");
+            }
+            let time = now();
+            let Some((issued, expiry)) = relay.retirement_nonces.get(&proof.nonce) else {
+                return fail(401, "unauthenticated");
+            };
+            if issued != &claim || *expiry <= time || *expiry > time + 60 {
+                return fail(401, "unauthenticated");
+            }
+            relay.retirement_nonces.remove(&proof.nonce);
+            let Some(team) = relay
+                .teams
+                .get(&claim.team_id)
+                .filter(|team| !team.strict_store)
+            else {
+                return fail(401, "unauthenticated");
+            };
+            let Some(authority) = &team.authority else {
+                return fail(401, "unauthenticated");
+            };
+            if authority
+                .writer(claim.device_id)
+                .is_none_or(|writer| writer.identity != claim.public_key)
+                || !authority.verify_retirement_request(
+                    claim.device_id,
+                    &claim.authority_head,
+                    &proof.nonce,
+                    &proof.signature,
+                )
+            {
+                return fail(401, "unauthenticated");
+            }
+            let Some(device) = team
+                .devices
+                .iter()
+                .find(|device| device.id == claim.device_id)
+            else {
+                return fail(401, "unauthenticated");
+            };
+            if device.live {
+                return fail(409, "conflict");
+            }
+            let Some(record) = authority.records().iter().find(|record| matches!(record.record.action, super::relay_api::standalone_authority::Action::Revoke { device_id } if device_id == claim.device_id)) else { return fail(401, "unauthenticated"); };
+            ok(json!({"record": record}))
+        }
+        ("POST", ["v1", "standalone", "authority"]) => {
+            let body = request.json();
+            let mut relay = lock(mutex);
+            let team_id = body["team_id"].as_str().unwrap_or_default();
+            let Some(team) = relay.teams.get_mut(team_id) else {
+                return fail(401, "unauthenticated");
+            };
+            let Some(root) = &team.standalone_root else {
+                return fail(403, "standalone_enrollment_required");
+            };
+            let Ok(records) = serde_json::from_value::<Vec<SignedRecord>>(body["records"].clone())
+            else {
+                return fail(400, "invalid_request");
+            };
+            let candidate = if let Some(known) = &team.authority {
+                let mut next = known.clone();
+                if next.apply(&records).is_err() {
+                    return fail(409, "conflict");
+                }
+                next
+            } else {
+                let Ok(scope) = Scope::new(&root.origin, team_id) else {
+                    return fail(400, "invalid_request");
+                };
+                let Ok(pin) = RootPin::new(scope, root.epoch, &root.root_sha256) else {
+                    return fail(400, "invalid_request");
+                };
+                if pin.root_sha256 != root.root_sha256 {
+                    return fail(403, "forbidden");
+                }
+                let Ok(next) = Authority::bootstrap(pin, &root.root_public_key, &records) else {
+                    return fail(403, "forbidden");
+                };
+                next
+            };
+            for record in candidate.records() {
+                let writer = match &record.record.action {
+                    super::relay_api::standalone_authority::Action::Bootstrap {
+                        writer, ..
+                    }
+                    | super::relay_api::standalone_authority::Action::Add { writer } => {
+                        Some(writer)
+                    }
+                    _ => None,
+                };
+                if let Some(writer) = writer {
+                    if !team.devices.iter().any(|d| {
+                        d.id == writer.device_id && encode_b64u(&d.public_key) == writer.identity
+                    }) {
+                        return fail(403, "forbidden");
+                    }
+                }
+            }
+            // The signed registry ends sync authority. It does not delete the
+            // generic device row: the caller subsequently performs that cleanup
+            // through DELETE /devices/{id}, as the real relay does.
+            let result = json!({"pin":candidate.pin(), "root_public_key":candidate.root_public_key(), "records":candidate.records()});
+            team.authority = Some(candidate);
+            changed.notify_all();
+            ok(result)
         }
         ("POST", ["v1", "auth", "challenge"]) => {
             if request.header("authorization").is_some() {
@@ -1433,12 +1699,42 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
                     _ => fail(401, "unauthenticated"),
                 };
             }
+            let standalone = if body["standalone_sync"] == true {
+                let Some(authority) = &team.authority else {
+                    return fail(403, "standalone_enrollment_required");
+                };
+                let id = team
+                    .devices
+                    .iter()
+                    .find(|d| d.live && d.public_key == public_key)
+                    .unwrap()
+                    .id;
+                if authority.live_writer(id).is_none() {
+                    return fail(403, "standalone_enrollment_required");
+                }
+                Some((
+                    id,
+                    authority.head_hash().to_owned(),
+                    json!({"pin":authority.pin(),"root_public_key":authority.root_public_key(),"records":authority.records()}),
+                ))
+            } else {
+                None
+            };
             relay.next_secret += 1;
             let nonce: Vec<u8> = decode_hex(&secret_hex(relay.next_secret));
             let nonce = encode_b64u(&nonce);
             relay.nonces.insert(nonce.clone(), (team_id, public_key));
+            if standalone.is_some() {
+                relay.strict_nonces.insert(nonce.clone());
+            }
             let origin = relay.origin.clone();
-            ok(json!({"nonce": nonce, "expires_at": now() + 60, "origin": origin}))
+            let mut result = json!({"nonce": nonce, "expires_at": now() + 60, "origin": origin});
+            if let Some((id, head, envelope)) = standalone {
+                result["device_id"] = json!(id);
+                result["authority_head"] = json!(head);
+                result["standalone_authority"] = envelope;
+            }
+            ok(result)
         }
         ("POST", ["v1", "auth", "token"]) => {
             let body = request.json();
@@ -1447,6 +1743,10 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
             let Some((team_id, public_key)) = relay.nonces.remove(&nonce) else {
                 return fail(401, "unauthenticated");
             };
+            let strict = relay.strict_nonces.remove(&nonce);
+            if strict != (body["standalone_sync"] == true) {
+                return fail(401, "unauthenticated");
+            }
             let public_b64u = encode_b64u(&public_key);
             let message = format!(
                 "apassy-relay sign-in v1\0{}\0{team_id}\0{public_b64u}\0{nonce}",
@@ -1468,11 +1768,29 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
                 .find(|device| device.live && device.public_key == public_key)
                 .map(|device| device.id)
                 .expect("live device");
+            if body["standalone_sync"] == true {
+                let Some(authority) = &relay.teams[&team_id].authority else {
+                    return fail(403, "standalone_enrollment_required");
+                };
+                if !authority.verify_login(
+                    device_id,
+                    &nonce,
+                    body["standalone_authority_head"]
+                        .as_str()
+                        .unwrap_or_default(),
+                    body["standalone_signature"].as_str().unwrap_or_default(),
+                ) {
+                    return fail(401, "unauthenticated");
+                }
+            }
             relay.next_secret += 1;
             let token = format!("apassy_acc_{team_id}_{}", secret_hex(relay.next_secret));
             relay
                 .tokens
                 .insert(token.clone(), (team_id.clone(), device_id));
+            if strict {
+                relay.strict_tokens.insert(token.clone());
+            }
             let team = relay.teams[&team_id].name.clone();
             let lifetime = match relay.token_seconds {
                 0 => 900,
@@ -1501,6 +1819,25 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
             let Some(public_key) = body["public_key"].as_str().and_then(decode_b64u) else {
                 return fail(400, "invalid_request");
             };
+            let approval_enrollment = match body.get("approval_enrollment") {
+                None | Some(Value::Null) => None,
+                Some(value) => match serde_json::from_value::<
+                    super::relay_api::ApprovalLinkEnrollment,
+                >(value.clone())
+                {
+                    Ok(enrollment)
+                        if enrollment.valid_shape()
+                            && serde_json::to_vec(&enrollment).is_ok_and(|bytes| {
+                                bytes.len()
+                                    <= super::relay_api::ApprovalLinkEnrollment::MAX_JSON_BYTES
+                            }) =>
+                    {
+                        Some(enrollment)
+                    }
+                    _ => return fail(400, "invalid_request"),
+                },
+            };
+            let device_name = body["device_name"].as_str().unwrap_or_default().to_owned();
             relay.next_link += 1;
             let id = relay.next_link;
             let expiry = relay.link_expiry_override.unwrap_or_else(|| now() + 600);
@@ -1513,23 +1850,48 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
                 let Some(link) = team.links.iter().find(|link| {
                     link.code == code
                         && link.public_key == public_key
-                        && link.state == LinkState::Pending
+                        && matches!(link.state, LinkState::Pending | LinkState::Confirmed)
+                        && link.expires_at > now()
                 }) else {
                     return fail(403, "forbidden");
                 };
+                if link.device_name != device_name
+                    || link.approval_enrollment != approval_enrollment
+                    || standalone_link_digest(link.standalone_enrollment.as_ref())
+                        != standalone_link_digest(body.get("standalone_enrollment"))
+                {
+                    return fail(409, "conflict");
+                }
+                if link.state == LinkState::Confirmed {
+                    let Some(device) = team
+                        .devices
+                        .iter()
+                        .find(|d| d.public_key == link.public_key && d.live)
+                    else {
+                        return fail(403, "forbidden");
+                    };
+                    if team.authority.as_ref().is_some_and(|a| {
+                        a.writer(device.id).is_some() && a.live_writer(device.id).is_none()
+                    }) {
+                        return fail(403, "forbidden");
+                    }
+                }
                 let name = team.name.clone();
                 return ok(json!({"id": link.id, "team_id": team_id, "team": name,
-                          "safety": link.safety, "expires_at": expiry, "by": "owner"}));
+                          "safety": link.safety, "expires_at": link.expires_at, "by": "owner"}));
             };
             team.codes.remove(at);
             let safety = safety_words(&team_id, &code, &public_key);
             team.links.push(Link {
                 id,
                 code: code.clone(),
-                device_name: body["device_name"].as_str().unwrap_or_default().to_owned(),
+                device_name,
                 public_key,
                 safety: safety.clone(),
                 state: LinkState::Pending,
+                expires_at: expiry,
+                standalone_enrollment: body.get("standalone_enrollment").cloned(),
+                approval_enrollment,
             });
             let name = team.name.clone();
             ok(
@@ -1567,6 +1929,22 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
             let Some((team_id, device_id)) = caller(&relay, request) else {
                 return fail(401, "unauthenticated");
             };
+            if segments.get(1) == Some(&"sync") && relay.teams[&team_id].authority.is_some() {
+                let strict = request
+                    .header("authorization")
+                    .and_then(|s| s.strip_prefix("Bearer "))
+                    .is_some_and(|token| relay.strict_tokens.contains(token));
+                if !strict {
+                    return fail(403, "standalone_enrollment_required");
+                }
+                if relay.teams[&team_id]
+                    .authority
+                    .as_ref()
+                    .is_some_and(|authority| authority.live_writer(device_id).is_none())
+                {
+                    return fail(401, "unauthenticated");
+                }
+            }
             match (method, &segments[1..]) {
                 ("GET", ["devices"]) => {
                     let team = &relay.teams[&team_id];
@@ -1581,6 +1959,15 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
                 ("DELETE", ["devices", id]) => {
                     let id: u64 = id.parse().unwrap_or(0);
                     let team = relay.teams.get_mut(&team_id).expect("team");
+                    // Cleanup cannot itself revoke a strict writer. The preceding
+                    // root-signed registry update must already have removed it.
+                    if team
+                        .authority
+                        .as_ref()
+                        .is_some_and(|authority| authority.live_writer(id).is_some())
+                    {
+                        return fail(409, "conflict");
+                    }
                     // As the relay: the last device of the (one) owner stays.
                     let others = team
                         .devices
@@ -1604,7 +1991,7 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
                                 team.feed_change += 1;
                             }
                             changed.notify_all();
-                            ok(json!({}))
+                            ok(json!({"id": id}))
                         }
                         None => fail(404, "not_found"),
                     }
@@ -1636,7 +2023,9 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
                         .map(|link| {
                             json!({"id": link.id, "device_name": link.device_name,
                                    "public_key": encode_b64u(&link.public_key),
-                                   "created_at": now(), "expires_at": relay.link_expiry_override.unwrap_or_else(|| now() + 600)})
+                                   "standalone_enrollment": link.standalone_enrollment,
+                                   "approval_enrollment": link.approval_enrollment,
+                                   "created_at": link.expires_at.saturating_sub(600), "expires_at": link.expires_at})
                         })
                         .collect();
                     ok(json!(links))
@@ -1662,19 +2051,49 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
                         )
                         .is_some_and(|(guard, key)| !guard(&team_id, &key, next));
                     let team = relay.teams.get_mut(&team_id).expect("team");
-                    let Some(link) = team
-                        .links
-                        .iter_mut()
-                        .find(|link| link.id == id && link.state == LinkState::Pending)
-                    else {
+                    let Some(link) = team.links.iter_mut().find(|link| {
+                        link.id == id
+                            && matches!(link.state, LinkState::Pending | LinkState::Confirmed)
+                            && link.expires_at > now()
+                    }) else {
                         return fail(409, "conflict");
                     };
                     if *action == "refuse" {
+                        if link.state != LinkState::Pending {
+                            return fail(409, "conflict");
+                        }
                         link.state = LinkState::Refused;
                         return ok(json!({}));
                     }
                     if words != link.safety {
                         return fail(409, "conflict");
+                    }
+                    if let Some(enrollment) = &link.approval_enrollment {
+                        let body = request.json();
+                        if enrollment.digest().as_deref()
+                            != body["approval_enrollment_digest"].as_str()
+                        {
+                            return fail(409, "conflict");
+                        }
+                    }
+                    if let Some(digest) =
+                        standalone_link_digest(link.standalone_enrollment.as_ref())
+                    {
+                        if request.json()["approval_enrollment_digest"].as_str()
+                            != Some(digest.as_str())
+                        {
+                            return fail(409, "conflict");
+                        }
+                    }
+                    if link.state == LinkState::Confirmed {
+                        return match team
+                            .devices
+                            .iter()
+                            .find(|d| d.public_key == link.public_key && d.live)
+                        {
+                            Some(d) => ok(device_view(d, 0)),
+                            None => fail(409, "conflict"),
+                        };
                     }
                     if refused {
                         return fail(403, "not_in_group");
@@ -1885,6 +2304,8 @@ fn put(
     if length > team_bytes.unwrap_or(relay.max_bytes).min(relay.max_bytes) {
         return fail(413, "payload_too_large");
     }
+    let account_store = relay.store_teams.contains(team_id);
+    let account_verifier = relay.store_sync_verifier.clone();
     let team = relay.teams.get_mut(team_id).expect("team");
     let current = team.version();
     let Some(text) = request
@@ -1900,7 +2321,7 @@ fn put(
     else {
         return fail(400, "invalid_request");
     };
-    let Some(fields) = HeadFields::parse(&text) else {
+    let Some(fields) = HeadFields::parse_v2(&text).or_else(|| HeadFields::parse(&text)) else {
         return fail(400, "invalid_request");
     };
     if request.header("if-match") != Some(&format!("\"{current}\"")) {
@@ -1916,11 +2337,26 @@ fn put(
         .last()
         .map_or(NO_PREVIOUS.to_owned(), StoredHead::hash);
     let same_vault = team.heads.last().is_none_or(|head| {
-        HeadFields::parse(&head.text).is_some_and(|last| last.vault_id == fields.vault_id)
+        HeadFields::parse_v2(&head.text)
+            .or_else(|| HeadFields::parse(&head.text))
+            .is_some_and(|last| last.vault_id == fields.vault_id)
     });
+    let valid_signature = if account_store {
+        account_verifier
+            .is_some_and(|verify| verify(team_id, device_id, &device.public_key, &text, &signature))
+    } else {
+        match &team.authority {
+            Some(authority) => authority.verify_head(&super::relay_api::SignedHead {
+                fields: fields.clone(),
+                text: text.clone(),
+                signature: signature.clone(),
+            }),
+            None => verify(&device.public_key, text.as_bytes(), &signature),
+        }
+    };
     if fields.team_id != team_id
         || fields.device_id != device_id
-        || !verify(&device.public_key, text.as_bytes(), &signature)
+        || !valid_signature
         || fields.version != current + 1
         || fields.previous != previous
         || !same_vault
@@ -2382,7 +2818,9 @@ fn settle_question(
 
 /// The ciphertext limits of relay-feed-v1 section 6.3: feed, action, settle.
 const FEED_BYTES: usize = 262_144;
-const ACTION_BYTES: usize = 4_112;
+// Exact ciphertext ceiling of the production feed action route: original field
+// budget + b64u(APQ2 || ML-DSA-65) - legacy DER text + AEAD tag.
+const ACTION_BYTES: usize = 4096 + ((4 + 3309) * 4 + 2) / 3 - 96 + 16;
 const FEED_SETTLE_BYTES: usize = 1_040;
 const MAX_FEED_SEQ: u64 = 9_007_199_254_740_991;
 

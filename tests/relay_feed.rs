@@ -6,7 +6,10 @@
 //! A Mac has the vault and a notifications-only questions team; its questions waiter
 //! publishes the feed of its agents. An "iPhone" joins the team with a link, reads and
 //! opens the feed with the contract's AAD, and sends removals of exceptions back, signed
-//! with the P-256 answer key of the contract test vectors (Face ID) or its relay key.
+//! with a genuinely enrolled ML-DSA-65 owner proof or its relay key for tightening.
+
+#[path = "common/approval_fixture.rs"]
+mod approval_fixture;
 
 use crate::common::fake_relay;
 
@@ -30,7 +33,7 @@ use apassy::questions::{
     FeedActionRecord, OtherFeed, OtherMac, QuestionsClient, QuestionsConfig, QuestionsWorker,
 };
 use apassy::relay::membership::{
-    adopt_questions_team, new_device_uuid, new_questions_team, register_linked_device, this_device,
+    adopt_questions_team, new_device_uuid, new_questions_team, this_device,
 };
 use apassy::sync::{DeviceKey, PendingJoin, decode_b64u};
 use apassy::vault::exceptions::{AgentException, ExceptionKind};
@@ -409,8 +412,10 @@ fn the_contract_test_vectors_reproduce_exactly() {
         assert_eq!(opened.removal, removal);
         assert_eq!(opened.signature, signature);
         assert_eq!(
+            // The persisted historical row and envelope still parse; a P256 grant
+            // without a current owner-confirmed PQ enrollment cannot authorize removal.
             verify_remote_action(&phone, &opened.removal, &opened.signature, clock),
-            Ok(())
+            Err(OwnerAuthError::RemoteRejected)
         );
         assert_eq!(
             still_shown(
@@ -569,7 +574,7 @@ fn the_v2_vectors_reproduce_exactly() {
     let phone = vector_phone(&decode_b64u(SYNC_PUBLIC).unwrap(), &answer_public);
     assert_eq!(
         verify_remote_action(&phone, &removal, &signature, now),
-        Ok(())
+        Err(OwnerAuthError::RemoteRejected)
     );
     assert_eq!(
         verify_remote_action(&phone, &other_names, &signature, now),
@@ -670,11 +675,12 @@ struct World {
     items: [u64; 2],
 }
 
-/// An iPhone of the team: its relay client, its row, and its answer key.
+/// An iPhone of the team: its relay client, row, and enrolled synthetic PQ owner key.
 struct Phone {
+    pq: approval_fixture::ApprovalKey,
+    enrollment: apassy::vault::OwnerApprovalEnrollment,
     client: QuestionsClient,
     uuid: String,
-    answer: DeviceKey,
     /// The question key that the iPhone holds through the vault.
     key: QuestionKey,
     /// The name of the Mac's row in the iPhone's copy of the vault.
@@ -763,31 +769,26 @@ impl World {
         let client = QuestionsClient::from_membership(&self.membership).unwrap();
         let code = client.create_link().expect("link");
         let link_name = link_device_name(name, answer.public_key()).unwrap();
-        let pending = PendingJoin::request_with_key(
-            &code.link,
-            "",
-            &link_name,
-            DeviceKey::generate().unwrap(),
-        )
-        .expect("join");
+        let channel = apassy::relay::pairing::PairingChannel::generate(&code.link).unwrap();
+        let qr = channel.link(&code.link);
+        let relay_key = DeviceKey::generate().unwrap();
+        let pq = approval_fixture::ApprovalKey::new();
+        let capsule = pq.capsule(&channel, self.team(), relay_key.public_key(), &link_name);
+        let pending =
+            PendingJoin::request_via_enrolled(&qr, "", &link_name, relay_key, None, &capsule)
+                .expect("join");
         let links = client.pending_links(Some(&code)).expect("links");
         let device = client.confirm_link(&links[0]).expect("confirm");
         let joined = pending.poll().expect("poll").expect("confirmed");
-        let row = self.with(|vault| {
-            register_linked_device(
-                vault,
-                self.team(),
-                device.id,
-                &links[0].device_name,
-                &links[0].public_key,
-            )
-            .unwrap()
-            .expect("an iPhone row")
-        });
+        let row = self
+            .with(|vault| approval_fixture::register(vault, PASS, &channel, &links[0], device.id));
+        let enrollment =
+            self.with(|vault| vault.owner_approval_enrollment(&row.uuid).unwrap().unwrap());
         Phone {
+            pq,
+            enrollment,
             client: QuestionsClient::from_member(joined.member()),
             uuid: row.uuid,
-            answer,
             key: self.key(),
             mac_name: self.me().name,
         }
@@ -873,6 +874,23 @@ impl Phone {
         wait_until(what, || {
             self.feed(world, world.mac_id()).filter(|feed| wanted(feed))
         })
+    }
+
+    fn owner_signature(&self, message: &[u8]) -> Vec<u8> {
+        let time = std::str::from_utf8(message)
+            .unwrap()
+            .lines()
+            .nth(7)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        self.pq.proof(
+            &self.enrollment,
+            apassy::questions::owner_approval_v2::Role::Phone,
+            apassy::questions::owner_approval_v2::Purpose::FeedRemove,
+            message,
+            time.saturating_add(61),
+        )
     }
 
     /// Sign `removal` with `sign` and post it, sealed for the Mac `to_device`.
@@ -1302,7 +1320,7 @@ fn a_v1_removal_that_gives_authority_back_is_refused() {
     for exception in feed.agents[0].exceptions.clone() {
         let removal = phone.removal_v1(&world, &feed, &exception);
         phone.send(&world, &removal, world.mac_id(), |text| {
-            phone.answer.sign(text).unwrap()
+            phone.owner_signature(text)
         });
         let (outcome, settle) = phone.settle(&world, &removal.action_id);
         assert_eq!(
@@ -1405,6 +1423,68 @@ fn the_names_are_those_of_the_vault_at_the_removal() {
     );
 }
 
+/// The real signed action crosses the production-derived ciphertext boundary. The
+/// extra bytes belong to its proof wrapper, not enlarged feed or action fields.
+#[test]
+fn pq_feed_action_carrier_accepts_exact_limit_and_refuses_one_byte_more() {
+    let mut world = world();
+    let shop = world.items[0];
+    world.with(|vault| {
+        vault
+            .add_agent_exception(world.agent, shop, ExceptionKind::Never)
+            .unwrap()
+    });
+    let phone = world.phone("Test iPhone", answer_key());
+    world.start(config());
+    let feed = phone.wait_feed(&world, "the exception", |feed| {
+        feed.agents
+            .first()
+            .is_some_and(|agent| !agent.exceptions.is_empty())
+    });
+    let removal = phone.removal(&world, &feed, &feed.agents[0].exceptions[0]);
+    let signature = phone.owner_signature(removal.string().unwrap().as_bytes());
+    let body = ActionBody::new(&removal, &signature);
+    let mut plaintext = body.to_plaintext().unwrap();
+    assert!(
+        plaintext.len() > 4096,
+        "the actual owner proof crosses the old cap"
+    );
+    let max = apassy::questions::feed::MAX_ACTION_BYTES;
+    assert_eq!(max, 8418);
+    plaintext.resize(max + 1, b' ');
+    let aad = action_aad(
+        world.team(),
+        &removal.action_id,
+        &phone.key.key_id(),
+        phone.client.device_id().unwrap(),
+        world.mac_id(),
+    );
+    let oversized = Sealed::new(&phone.key, &aad, &plaintext).unwrap();
+    assert_eq!(oversized.ciphertext_len(), max + 17);
+    let error = phone
+        .client
+        .post_feed_action(&removal.action_id, world.mac_id(), &oversized)
+        .unwrap_err();
+    assert_eq!(error.status(), Some(413));
+    assert_eq!(error.code(), Some("payload_too_large"));
+    plaintext.pop();
+    assert!(ActionBody::parse(&plaintext).is_some());
+    let bounded = Sealed::new(&phone.key, &aad, &plaintext).unwrap();
+    assert_eq!(bounded.ciphertext_len(), max + 16);
+    phone
+        .client
+        .post_feed_action(&removal.action_id, world.mac_id(), &bounded)
+        .unwrap();
+    let (outcome, settle) = phone.settle(&world, &removal.action_id);
+    assert_eq!((outcome.as_str(), settle.reason.as_str()), ("applied", ""));
+    assert!(world.exceptions().is_empty());
+
+    let mut too_much_data = body;
+    too_much_data.by = "x".repeat(4096);
+    assert!(too_much_data.to_plaintext().is_none());
+    assert!(ActionBody::parse(&serde_json::to_vec(&too_much_data).unwrap()).is_none());
+}
+
 /// Section 9.3, v2: the feed of this Mac says that it checks the names (its plaintext
 /// ends in a line feed, which the strict reader of 0.5.2 skips), and a removal that signs
 /// the names the owner saw is applied for each kind, with no note in Activity. A Face ID
@@ -1457,7 +1537,7 @@ fn a_removal_that_signs_the_names_is_applied() {
             .starts_with("apassy-feed-action-v2\n")
     );
     phone.send(&world, &removal, world.mac_id(), |text| {
-        phone.answer.sign(text).unwrap()
+        phone.owner_signature(text)
     });
     let (outcome, settle) = phone.settle(&world, &removal.action_id);
     assert_eq!((outcome.as_str(), settle.reason.as_str()), ("applied", ""));
@@ -1575,7 +1655,7 @@ fn a_feed_that_lies_about_the_names_is_stale() {
             removal.names = Some(names_digest(agent, title, mac_name));
             phone.send(&world, &removal, world.mac_id(), |text| {
                 if by_answer_key {
-                    phone.answer.sign(text).unwrap()
+                    phone.owner_signature(text)
                 } else {
                     phone.client.sign(text).unwrap()
                 }
@@ -1619,7 +1699,7 @@ fn a_feed_that_lies_about_the_names_is_stale() {
     // The true names still work.
     let removal = phone.removal(&world, &feed, &pick("never"));
     phone.send(&world, &removal, world.mac_id(), |text| {
-        phone.answer.sign(text).unwrap()
+        phone.owner_signature(text)
     });
     assert_eq!(phone.settle(&world, &removal.action_id).0, "applied");
 }
@@ -1665,7 +1745,7 @@ fn a_title_matches_in_either_form_that_an_iphone_shows() {
     let mut own = phone.removal(&world, &feed, &exception);
     own.names = Some(here[0].clone());
     phone.send(&world, &own, world.mac_id(), |text| {
-        phone.answer.sign(text).unwrap()
+        phone.owner_signature(text)
     });
     assert_eq!(phone.settle(&world, &own.action_id).0, "applied");
 }
@@ -1703,7 +1783,7 @@ fn bad_removals_are_refused_or_stale() {
         assert_eq!(settle.feed_seq, None);
         assert_eq!(world.exceptions(), rows, "nothing changed");
     };
-    let face_id = |text: &[u8]| answer_key().sign(text).unwrap();
+    let face_id = |text: &[u8]| phone.owner_signature(text);
     // A key that is not the registered answer key.
     let other = DeviceKey::generate().unwrap();
     expect(
@@ -1757,7 +1837,7 @@ fn bad_removals_are_refused_or_stale() {
     let removal = gone.removal(&world, &feed, &never);
     expect(
         &removal,
-        &|text| gone.answer.sign(text).unwrap(),
+        &|text| gone.owner_signature(text),
         "refused",
         "the device is not an iPhone of this vault",
     );
@@ -1834,9 +1914,7 @@ fn the_gate_makes_a_remote_action_proof_only_for_its_removal() {
         time: now(),
         names: Some(names_digest("Claude Code", "Shop database", &me.name)),
     };
-    let signature = answer_key()
-        .sign(signed.string().unwrap().as_bytes())
-        .unwrap();
+    let signature = phone.owner_signature(signed.string().unwrap().as_bytes());
     let gate = OwnerGate::new(Arc::clone(&world.shared), None);
     let check = || OwnerCheck::RemoteAction {
         signed: Box::new(signed.clone()),
@@ -2161,7 +2239,7 @@ fn a_bad_copy_before_the_real_action_gets_the_only_settle() {
     std::thread::sleep(Duration::from_millis(300));
     let removal = phone.removal(&world, &feed, &feed.agents[0].exceptions[0]);
     phone.send(&world, &removal, world.mac_id(), |text| {
-        phone.answer.sign(text).unwrap()
+        phone.owner_signature(text)
     });
     world.relay.bad_copy_first(&removal.action_id);
     world.with(|vault| vault.unlock(PASS).unwrap());
@@ -2206,7 +2284,7 @@ fn an_action_that_a_lock_cut_short_is_checked_after_the_unlock() {
     });
     let removal = phone.removal(&world, &feed, &feed.agents[0].exceptions[0]);
     phone.send(&world, &removal, world.mac_id(), |text| {
-        phone.answer.sign(text).unwrap()
+        phone.owner_signature(text)
     });
     wait_until("the lock", || {
         world.with(|vault| vault.is_locked()).then_some(())
@@ -2443,9 +2521,7 @@ fn the_gate_refuses_another_team_or_another_target() {
     let authorize = |signed: &RemovalAction| {
         // The iPhone signs exactly what the caller says, so only the gate's own team and
         // target can refuse it.
-        let signature = answer_key()
-            .sign(signed.string().unwrap().as_bytes())
-            .unwrap();
+        let signature = phone.owner_signature(signed.string().unwrap().as_bytes());
         gate.authorize(
             OwnerAction::RemoveAgentException {
                 agent_id: world.agent,
@@ -2517,7 +2593,7 @@ fn an_action_from_an_older_feed_applies_while_the_row_is_the_same() {
     let removal = phone.removal(&world, &older, &older.agents[0].exceptions[0]);
     assert_eq!(removal.feed_seq, older.seq);
     phone.send(&world, &removal, world.mac_id(), |text| {
-        phone.answer.sign(text).unwrap()
+        phone.owner_signature(text)
     });
     assert_eq!(phone.settle(&world, &removal.action_id).0, "applied");
     assert!(world.exceptions().is_empty());

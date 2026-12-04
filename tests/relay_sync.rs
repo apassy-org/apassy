@@ -7,7 +7,13 @@
 //! 127.0.0.1 with plain HTTP, which the app allows only for a loopback address. Each
 //! "Mac" is a separate data folder with its own local vault file and device key.
 
-use crate::common::fake_relay;
+use crate::common::{
+    fake_relay,
+    standalone_sync::{self, FixtureTeam},
+};
+use apassy::broker::approvals::OwnerAction;
+use apassy::relay::pairing::PairingChannel;
+use apassy::sync::standalone_authority::SigningKey;
 
 use std::fs;
 use std::path::PathBuf;
@@ -90,26 +96,66 @@ struct Pair {
     vault_b: Vault,
 }
 
-fn join(relay: &FakeRelay, a: &Mac, vault_a: &Vault) -> JoinedDevice {
-    let code = a.sync.create_link(vault_a).expect("link");
+fn confirm(
+    sync: &RelaySync,
+    vault: &mut Vault,
+    pass: &str,
+    link: &apassy::sync::PendingLink,
+    channel: &PairingChannel,
+) {
+    let action = OwnerAction::ConfirmSyncDevice {
+        link_id: link.id,
+        device_name: link.device_name.clone(),
+        public_key: link.public_key.clone(),
+        approval_enrollment_digest: link.enrollment_digest(),
+    };
+    standalone_sync::with_owner(vault, pass, action, |shared, proof| {
+        let held = shared.lock().unwrap();
+        let vault = held.as_ref().unwrap();
+        sync.confirm_standalone_link(vault.into(), link, channel, proof, &vault.epoch())
+            .expect("owner confirms rooted writer");
+    });
+}
+fn revoke(sync: &RelaySync, vault: &mut Vault, device_id: u64) {
+    let action = sync
+        .standalone_revoke_action((&*vault).into(), device_id, "Synthetic Mac mini")
+        .unwrap();
+    standalone_sync::with_owner(vault, PASS, action, |shared, proof| {
+        let held = shared.lock().unwrap();
+        let vault = held.as_ref().unwrap();
+        sync.revoke_standalone_device(
+            vault.into(),
+            device_id,
+            "Synthetic Mac mini",
+            proof,
+            &vault.epoch(),
+        )
+        .expect("root revocation");
+    });
+}
+fn join(relay: &FakeRelay, a: &Mac, vault_a: &mut Vault) -> JoinedDevice {
+    join_with_pass(relay, a, vault_a, PASS)
+}
+fn join_with_pass(relay: &FakeRelay, a: &Mac, vault_a: &mut Vault, pass: &str) -> JoinedDevice {
+    let code = a.sync.create_link(&*vault_a).expect("link");
     assert!(
         code.link
             .starts_with(&format!("{}/link#apassy_lnk_", relay.url))
     );
-    let pending = PendingJoin::request(&code.link, "", "Synthetic Mac mini").expect("request");
-    assert!(
-        pending.poll().expect("poll").is_none(),
-        "waits for the confirmation"
-    );
-    let links = a.sync.pending_links(vault_a, Some(&code)).expect("links");
+    let channel = PairingChannel::generate(&code.link).unwrap();
+    let pending = PendingJoin::request_standalone_with_key(
+        &channel.link(&code.link),
+        "",
+        "Synthetic Mac mini",
+        DeviceKey::generate().unwrap(),
+        Arc::new(SigningKey::generate().unwrap()),
+    )
+    .expect("request");
+    assert!(pending.poll().expect("poll").is_none());
+    let links = a.sync.pending_links(&*vault_a, Some(&code)).expect("links");
     assert_eq!(links.len(), 1);
-    assert_eq!(links[0].device_name, "Synthetic Mac mini");
-    assert_eq!(
-        links[0].safety.as_deref(),
-        Some(pending.safety.as_str()),
-        concat!("both ", apassy::computers!(), " show the same words")
-    );
-    a.sync.confirm_link(vault_a, &links[0]).expect("confirm");
+    assert!(links[0].standalone_enrollment.is_some());
+    confirm(&a.sync, vault_a, pass, &links[0], &channel);
     pending.poll().expect("poll").expect("confirmed")
 }
 
@@ -122,7 +168,7 @@ fn pair() -> Pair {
     vault_a.add(item("Alpha", "SYNTH-alpha")).expect("add");
     let report = a
         .sync
-        .create_team(
+        .create_fixture_team(
             &mut vault_a,
             "Personal",
             &relay.team_code(),
@@ -131,7 +177,7 @@ fn pair() -> Pair {
         .expect("create team");
     assert!(report.outcome.pushed);
     assert_eq!(relay.version(), 1);
-    let joined = join(&relay, &a, &vault_a);
+    let joined = join(&relay, &a, &mut vault_a);
     let download = joined.download(&b.data.join("sync")).expect("download");
     let (mut vault_b, _) = b.sync.adopt(&joined, &download, PASS).expect("adopt");
     vault_b.unlock(PASS).expect("unlock");
@@ -158,7 +204,7 @@ fn a_new_team_pushes_version_1_and_stores_the_link_after_the_push() {
     let bad = format!("apassy_tcd_{}", "0".repeat(64));
     assert_eq!(
         a.sync
-            .create_team(&mut vault, "Personal", &bad, "Synthetic MacBook")
+            .create_fixture_team(&mut vault, "Personal", &bad, "Synthetic MacBook")
             .unwrap_err(),
         SyncError::Relay(RelayRefusal::InviteInvalid)
     );
@@ -167,7 +213,7 @@ fn a_new_team_pushes_version_1_and_stores_the_link_after_the_push() {
 
     let report = a
         .sync
-        .create_team(
+        .create_fixture_team(
             &mut vault,
             "  Personal  ",
             &relay.team_code(),
@@ -178,7 +224,7 @@ fn a_new_team_pushes_version_1_and_stores_the_link_after_the_push() {
     assert_eq!(report.link.url, relay.url);
     assert!(report.outcome.pushed);
     let head = &relay.heads()[0];
-    let fields = HeadFields::parse(&head.text).expect("head");
+    let fields = HeadFields::parse_v2(&head.text).expect("head");
     assert_eq!(fields.version, 1);
     assert_eq!(fields.vault_id, identity.vault_id);
     assert_eq!(fields.previous, "0".repeat(64));
@@ -198,7 +244,7 @@ fn a_new_team_pushes_version_1_and_stores_the_link_after_the_push() {
     );
     assert_eq!(
         a.sync
-            .create_team(&mut vault, "Personal", &relay.team_code(), "Mac")
+            .create_fixture_team(&mut vault, "Personal", &relay.team_code(), "Mac")
             .unwrap_err(),
         SyncError::AlreadyEnabled
     );
@@ -266,7 +312,9 @@ fn push_and_pull_between_two_macs() {
     let snapshot_heads = relay.heads();
     assert_eq!(snapshot_heads.len(), 2);
     assert_eq!(
-        HeadFields::parse(&snapshot_heads[1].text).unwrap().previous,
+        HeadFields::parse_v2(&snapshot_heads[1].text)
+            .unwrap()
+            .previous,
         snapshot_heads[0].hash(),
         "the chain links"
     );
@@ -309,9 +357,9 @@ fn a_wrong_passphrase_at_adoption_makes_no_file_and_the_download_stays() {
     let mut vault_a = a.create();
     vault_a.add(item("Alpha", "SYNTH-alpha")).expect("add");
     a.sync
-        .create_team(&mut vault_a, "Personal", &relay.team_code(), "Mac")
+        .create_fixture_team(&mut vault_a, "Personal", &relay.team_code(), "Mac")
         .expect("team");
-    let joined = join(&relay, &a, &vault_a);
+    let joined = join(&relay, &a, &mut vault_a);
     let download = joined.download(&b.data.join("sync")).expect("download");
     assert_eq!(download.version(), 1);
     assert_eq!(
@@ -441,7 +489,7 @@ fn a_412_merges_and_pushes_again_and_three_lost_rounds_leave_the_change() {
 
 /// The forged head of version `version` after `previous`, signed with `key`.
 fn forged(
-    key: &DeviceKey,
+    key: &SigningKey,
     template: &HeadFields,
     version: u64,
     previous: &str,
@@ -454,7 +502,7 @@ fn forged(
         size: bytes.len() as u64,
         ..template.clone()
     };
-    let signed = SignedHead::sign(fields, key).expect("sign");
+    let signed = key.sign_head(fields).expect("sign");
     (
         StoredHead {
             version,
@@ -466,8 +514,8 @@ fn forged(
     )
 }
 
-fn key_of(vault: &Vault) -> DeviceKey {
-    DeviceKey::from_pkcs8(vault.relay_device().unwrap().unwrap().key_pkcs8).expect("key")
+fn key_of(vault: &Vault) -> SigningKey {
+    standalone_sync::writer(vault)
 }
 
 #[test]
@@ -504,7 +552,7 @@ fn the_same_version_with_another_head_is_refused() {
     } = pair();
     vault_b.add(item("Beta", "SYNTH-beta")).expect("add");
     b.sync.sync(&mut vault_b).expect("push version 2");
-    let template = HeadFields::parse(&relay.heads()[1].text).unwrap();
+    let template = HeadFields::parse_v2(&relay.heads()[1].text).unwrap();
     let first = relay.heads()[0].hash();
     relay.replace_from(vec![forged(
         &key_of(&vault_b),
@@ -532,7 +580,7 @@ fn a_forked_chain_is_refused() {
     a.sync.sync(&mut vault_a).expect("A sees version 2");
     // The relay serves A a version 3 on a fork of version 2 that A never saw. Even
     // signed by a real device of the team, it does not include A's anchor.
-    let template = HeadFields::parse(&relay.heads()[1].text).unwrap();
+    let template = HeadFields::parse_v2(&relay.heads()[1].text).unwrap();
     let first = relay.heads()[0].hash();
     let key = key_of(&vault_b);
     let two = forged(&key, &template, 2, &first, b"forged two");
@@ -551,7 +599,7 @@ fn a_forked_chain_is_refused() {
     assert_eq!(titles(&vault_a), ["Alpha", "Beta"]);
 
     // A head signed by a key that is not a device of the team is damaged.
-    let stranger = DeviceKey::generate().expect("key");
+    let stranger = SigningKey::generate().expect("key");
     let three = forged(
         &stranger,
         &template,
@@ -563,6 +611,45 @@ fn a_forked_chain_is_refused() {
     assert_eq!(b.sync.sync(&mut vault_b).unwrap_err(), SyncError::Damaged);
 }
 
+/// A genuine historical P-256 head cannot become a live write after root enrollment.
+#[test]
+fn a_classical_head_is_refused_after_standalone_root_activation() {
+    let Pair {
+        _root,
+        relay,
+        a,
+        mut vault_a,
+        vault_b,
+        ..
+    } = pair();
+    let previous = relay.heads()[0].clone();
+    let row = vault_b.relay_device().unwrap().unwrap();
+    let legacy = DeviceKey::from_pkcs8(row.key_pkcs8).unwrap();
+    let fields = HeadFields {
+        version: 2,
+        previous: previous.hash(),
+        device_id: row.device_id,
+        snapshot_sha256: sha256_hex(b"historical ciphertext"),
+        size: 21,
+        ..HeadFields::parse_v2(&previous.text).unwrap()
+    };
+    let signed = SignedHead::sign(fields, &legacy).unwrap();
+    assert!(HeadFields::parse(&signed.text).is_some());
+    relay.replace_from(vec![(
+        StoredHead {
+            version: 2,
+            text: signed.text,
+            signature: signed.signature,
+            device_id: row.device_id,
+        },
+        b"historical ciphertext".to_vec(),
+    )]);
+    let downloads = relay.count("GET /v1/sync/snapshot");
+    assert_eq!(a.sync.sync(&mut vault_a).unwrap_err(), SyncError::Damaged);
+    assert_eq!(relay.count("GET /v1/sync/snapshot"), downloads);
+    assert_eq!(titles(&vault_a), ["Alpha"]);
+}
+
 #[test]
 fn oversized_snapshots_are_refused() {
     // The app refuses to push a copy over its limit: no PUT.
@@ -572,7 +659,7 @@ fn oversized_snapshots_are_refused() {
     let sync = small.sync.clone().with_snapshot_limit(1024);
     let mut vault = small.create();
     assert_eq!(
-        sync.create_team(&mut vault, "Personal", &relay.team_code(), "Mac")
+        sync.create_fixture_team(&mut vault, "Personal", &relay.team_code(), "Mac")
             .unwrap_err(),
         SyncError::TooLarge
     );
@@ -623,7 +710,7 @@ fn loopback_http_is_allowed_and_plain_http_elsewhere_is_refused() {
         assert_eq!(
             remote
                 .sync
-                .create_team(&mut vault, "Personal", &code, "Mac")
+                .create_fixture_team(&mut vault, "Personal", &code, "Mac")
                 .unwrap_err(),
             SyncError::InvalidRelayAddress,
             "{url}"
@@ -639,7 +726,7 @@ fn loopback_http_is_allowed_and_plain_http_elsewhere_is_refused() {
     assert_eq!(
         lying
             .sync
-            .create_team(&mut vault, "Personal", &relay.team_code(), "Mac")
+            .create_fixture_team(&mut vault, "Personal", &relay.team_code(), "Mac")
             .unwrap_err(),
         SyncError::OriginMismatch
     );
@@ -652,7 +739,7 @@ fn a_removed_mac_is_told_and_keeps_its_vault() {
         relay,
         a,
         b,
-        vault_a,
+        mut vault_a,
         mut vault_b,
         ..
     } = pair();
@@ -660,7 +747,7 @@ fn a_removed_mac_is_told_and_keeps_its_vault() {
     assert_eq!(devices.len(), 2);
     let other = devices.iter().find(|device| !device.current).expect("B");
     assert_eq!(other.name, "Synthetic Mac mini");
-    a.sync.remove_device(&vault_a, other.id).expect("remove");
+    revoke(&a.sync, &mut vault_a, other.id);
     assert_eq!(relay.devices().len(), 1);
     vault_b.add(item("Beta", "SYNTH-beta")).expect("add");
     assert_eq!(
@@ -691,7 +778,7 @@ fn a_removed_mac_signs_in_no_more_until_it_turns_sync_off() {
         ..
     } = pair();
     let b_id = vault_b.relay_device().unwrap().unwrap().device_id;
-    a.sync.remove_device(&vault_a, b_id).expect("remove B");
+    revoke(&a.sync, &mut vault_a, b_id);
     assert!(!b.sync.is_removed());
     let challenges = relay.count("POST /v1/auth/challenge");
     assert_eq!(
@@ -757,7 +844,7 @@ fn a_join_under_another_passphrase_takes_the_passphrase_of_the_copy() {
     assert!(a.sync.sync(&mut vault_a).expect("A pushes").pushed);
     assert_eq!(relay.version(), 2);
 
-    let joined = join(&relay, &a, &vault_a);
+    let joined = join_with_pass(&relay, &a, &mut vault_a, NEW);
     assert_eq!(
         b.sync.enable_joined(&mut vault_b, &joined).unwrap_err(),
         SyncError::NeedsPassphrase
@@ -856,7 +943,7 @@ fn a_refused_challenge_is_asked_again_later_and_sync_comes_back() {
 /// moment ago: the refusal can be a suspended relay, and the device must not stay live
 /// on the relay when its key leaves the vault.
 #[test]
-fn turn_off_asks_the_relay_after_a_refusal() {
+fn a_classical_self_removal_cannot_revoke_a_strict_writer() {
     let Pair {
         _root,
         relay,
@@ -872,10 +959,14 @@ fn turn_off_asks_the_relay_after_a_refusal() {
         SyncError::RemovedFromRelay
     );
     assert!(b.sync.is_removed());
-    b.sync
-        .remove_device(&vault_b, b_id)
-        .expect("the relay hears it");
-    assert!(!relay.devices().contains(&b_id));
+    assert_eq!(
+        b.sync.remove_device(&vault_b, b_id).unwrap_err(),
+        SyncError::StandaloneAuthorityChanged
+    );
+    assert!(
+        relay.devices().contains(&b_id),
+        "only root-signed revocation can remove a strict writer"
+    );
 }
 
 /// A `401` to the token call is a sign-in that failed (contract section 5), not a
@@ -904,7 +995,7 @@ fn a_refused_link_ends_the_join() {
     let a = mac(&root, "a", &relay.url);
     let mut vault_a = a.create();
     a.sync
-        .create_team(&mut vault_a, "Personal", &relay.team_code(), "Mac")
+        .create_fixture_team(&mut vault_a, "Personal", &relay.team_code(), "Mac")
         .expect("team");
     let code = a.sync.create_link(&vault_a).expect("link");
     let bare = code.code.as_str().to_owned();
@@ -1051,7 +1142,7 @@ fn the_contract_vectors_verify_with_ring() {
 }
 
 /// A third Mac that joins the pair with a link and adopts the vault, unlocked.
-fn third_mac(relay: &FakeRelay, root: &TempDir, a: &Mac, vault_a: &Vault) -> (Mac, Vault) {
+fn third_mac(relay: &FakeRelay, root: &TempDir, a: &Mac, vault_a: &mut Vault) -> (Mac, Vault) {
     let c = mac(root, "c", &relay.url);
     let joined = join(relay, a, vault_a);
     let download = joined.download(&c.data.join("sync")).expect("download");
@@ -1073,14 +1164,14 @@ fn removing_the_mac_that_signed_the_head_keeps_sync_working() {
         mut vault_a,
         mut vault_b,
     } = pair();
-    let (c, mut vault_c) = third_mac(&relay, &_root, &a, &vault_a);
+    let (c, mut vault_c) = third_mac(&relay, &_root, &a, &mut vault_a);
     vault_b.add(item("Beta", "SYNTH-beta")).expect("add");
     b.sync.sync(&mut vault_b).expect("B pushes version 2");
     // A sees version 2 now; C stays at version 1.
     a.sync.sync(&mut vault_a).expect("A pulls version 2");
     let b_id = vault_b.relay_device().unwrap().unwrap().device_id;
     // The owner removes B ("Devices…" > Remove, or B turns relay sync off).
-    a.sync.remove_device(&vault_a, b_id).expect("remove B");
+    revoke(&a.sync, &mut vault_a, b_id);
     assert!(!relay.devices().contains(&b_id));
 
     // A's next change goes on top of the head that B signed.
@@ -1107,7 +1198,7 @@ fn removing_the_mac_that_signed_the_head_keeps_sync_working() {
 /// The head of `version` after `previous`, signed by `key` as device `device_id`, for
 /// `bytes`.
 fn head_of(
-    key: &DeviceKey,
+    key: &SigningKey,
     template: &HeadFields,
     device_id: u64,
     version: u64,
@@ -1123,9 +1214,8 @@ fn head_of(
     (head, bytes)
 }
 
-/// Contract section 9: the relay answers the oldest 1000 heads after `since`. A Mac
-/// more than 1000 versions behind reads the chain in pages and catches up, with no
-/// false fork.
+/// Strict ML-DSA history is bounded to 256 entries per page. A Mac more than 1000
+/// versions behind reads every page and catches up without a false fork.
 #[test]
 fn a_mac_far_behind_reads_the_chain_in_pages() {
     let Pair {
@@ -1145,7 +1235,7 @@ fn a_mac_far_behind_reads_the_chain_in_pages() {
     let newest = fs::read(&copy_path).expect("copy bytes");
     let row = vault_b.relay_device().unwrap().unwrap();
     let key = key_of(&vault_b);
-    let template = HeadFields::parse(&relay.heads()[0].text).unwrap();
+    let template = HeadFields::parse_v2(&relay.heads()[0].text).unwrap();
     let mut previous = relay.heads()[0].hash();
     let mut heads = Vec::new();
     for version in 2..=1101u64 {
@@ -1165,8 +1255,8 @@ fn a_mac_far_behind_reads_the_chain_in_pages() {
     assert!(titles(&vault_a).contains(&"Far".to_owned()));
     assert_eq!(a.sync.state().unwrap().unwrap().last_remote_version, 1101);
     assert!(
-        relay.count("GET /v1/sync/head") >= pages + 2,
-        "two pages: versions 2 to 1001, then 1002 to 1101"
+        relay.count("GET /v1/sync/head") >= pages + 5,
+        "1100 ML-DSA heads require at least five bounded pages"
     );
 }
 
@@ -1236,10 +1326,18 @@ fn a_transient_error_keeps_a_join_waiting() {
     let a = mac(&root, "a", &relay.url);
     let mut vault_a = a.create();
     a.sync
-        .create_team(&mut vault_a, "Personal", &relay.team_code(), "Mac")
+        .create_fixture_team(&mut vault_a, "Personal", &relay.team_code(), "Mac")
         .expect("team");
     let code = a.sync.create_link(&vault_a).expect("link");
-    let pending = PendingJoin::request(&code.link, "", "Synthetic Mac mini").expect("request");
+    let channel = PairingChannel::generate(&code.link).unwrap();
+    let pending = PendingJoin::request_standalone_with_key(
+        &channel.link(&code.link),
+        "",
+        "Synthetic Mac mini",
+        DeviceKey::generate().unwrap(),
+        Arc::new(SigningKey::generate().unwrap()),
+    )
+    .expect("request");
     assert_eq!(
         pending.first_retry_wait(),
         Duration::from_secs(2),
@@ -1250,7 +1348,7 @@ fn a_transient_error_keeps_a_join_waiting() {
     relay.fail_next("POST /v1/auth/challenge", 1, 502);
     assert!(pending.poll().expect("a network error waits").is_none());
     let links = a.sync.pending_links(&vault_a, Some(&code)).expect("links");
-    a.sync.confirm_link(&vault_a, &links[0]).expect("confirm");
+    confirm(&a.sync, &mut vault_a, PASS, &links[0], &channel);
     // The next poll waits before it asks the relay again.
     let challenges = relay.count("POST /v1/auth/challenge");
     assert!(pending.poll().expect("backing off").is_none());
@@ -1260,7 +1358,8 @@ fn a_transient_error_keeps_a_join_waiting() {
 }
 
 /// Contract section 7.2 step 7: the new Mac cancels before the confirmation; the first
-/// Mac no longer shows it. After a confirmation, a cancel removes the new device.
+/// Mac no longer shows it. A confirmed standalone writer needs owner revocation;
+/// cancelling locally must preserve the admitted identity and its protected key.
 #[test]
 fn a_pending_join_can_be_cancelled() {
     let root = TempDir::new().expect("temp dir");
@@ -1268,10 +1367,18 @@ fn a_pending_join_can_be_cancelled() {
     let a = mac(&root, "a", &relay.url);
     let mut vault_a = a.create();
     a.sync
-        .create_team(&mut vault_a, "Personal", &relay.team_code(), "Mac")
+        .create_fixture_team(&mut vault_a, "Personal", &relay.team_code(), "Mac")
         .expect("team");
     let code = a.sync.create_link(&vault_a).expect("link");
-    let pending = PendingJoin::request(&code.link, "", "Synthetic Mac mini").expect("request");
+    let channel = PairingChannel::generate(&code.link).unwrap();
+    let pending = PendingJoin::request_standalone_with_key(
+        &channel.link(&code.link),
+        "",
+        "Synthetic Mac mini",
+        DeviceKey::generate().unwrap(),
+        Arc::new(SigningKey::generate().unwrap()),
+    )
+    .expect("request");
     assert_eq!(relay.pending_links(), 1);
     pending.cancel().expect("cancel");
     assert_eq!(relay.pending_links(), 0);
@@ -1282,13 +1389,35 @@ fn a_pending_join_can_be_cancelled() {
             .is_empty()
     );
 
-    // The other Mac confirmed first: the cancel removes the new device.
+    // The other Mac confirmed first: only its root can revoke the new writer.
     let code = a.sync.create_link(&vault_a).expect("link");
-    let pending = PendingJoin::request(&code.link, "", "Synthetic iMac").expect("request");
+    let channel = PairingChannel::generate(&code.link).unwrap();
+    let pending = PendingJoin::request_standalone_with_key(
+        &channel.link(&code.link),
+        "",
+        "Synthetic iMac",
+        DeviceKey::generate().unwrap(),
+        Arc::new(SigningKey::generate().unwrap()),
+    )
+    .expect("request");
     let links = a.sync.pending_links(&vault_a, Some(&code)).expect("links");
-    a.sync.confirm_link(&vault_a, &links[0]).expect("confirm");
+    confirm(&a.sync, &mut vault_a, PASS, &links[0], &channel);
     assert_eq!(relay.devices().len(), 2);
-    pending.cancel().expect("cancel after the confirmation");
+    let joined = pending
+        .poll()
+        .expect("authenticated handoff")
+        .expect("confirmed");
+    assert!(joined.needs_owner_revocation());
+    assert_eq!(pending.cancel(), Err(SyncError::StandaloneAuthorityChanged));
+    assert_eq!(
+        relay.devices().len(),
+        2,
+        "local cancellation must not erase a root-authorized device"
+    );
+    joined
+        .download(root.path())
+        .expect("protected admitted writer remains usable until owner revokes");
+    revoke(&a.sync, &mut vault_a, joined.device_id());
     assert_eq!(relay.devices().len(), 1);
 }
 
@@ -1443,7 +1572,7 @@ fn a_copy_with_a_newer_schema_is_downloaded_once() {
     let first = relay.heads()[0].clone();
     let template = HeadFields {
         device_id: vault_b.relay_device().unwrap().unwrap().device_id,
-        ..HeadFields::parse(&first.text).unwrap()
+        ..HeadFields::parse_v2(&first.text).unwrap()
     };
     relay.replace_from(vec![forged(
         &key_of(&vault_b),
@@ -1472,7 +1601,7 @@ fn a_lone_mac_uses_the_relay_copy_after_a_relay_rollback() {
     let mut vault = a.create();
     vault.add(item("Alpha", "SYNTH-alpha")).expect("add");
     a.sync
-        .create_team(&mut vault, "Personal", &relay.team_code(), "Mac")
+        .create_fixture_team(&mut vault, "Personal", &relay.team_code(), "Mac")
         .expect("team");
     vault.add(item("Beta", "SYNTH-beta")).expect("add");
     a.sync.sync(&mut vault).expect("push version 2");
@@ -1495,7 +1624,7 @@ fn a_lone_mac_uses_the_relay_copy_after_a_relay_rollback() {
     a.sync.sync(&mut vault).expect("syncs again");
     assert_eq!(titles(&vault), ["Alpha", "Beta", "Gamma"]);
     let other = mac(&root, "other", &relay.url);
-    let joined = join(&relay, &a, &vault);
+    let joined = join(&relay, &a, &mut vault);
     let download = joined.download(&other.data.join("sync")).expect("download");
     let (mut copy, _) = other.sync.adopt(&joined, &download, PASS).expect("adopt");
     copy.unlock(PASS).expect("unlock");
@@ -1653,7 +1782,7 @@ fn a_relay_rollback_before_a_passphrase_change_keeps_the_passphrase_of_this_mac(
     let mut vault = a.create();
     vault.add(item("Alpha", "SYNTH-alpha")).expect("add");
     a.sync
-        .create_team(&mut vault, "Personal", &relay.team_code(), "Mac")
+        .create_fixture_team(&mut vault, "Personal", &relay.team_code(), "Mac")
         .expect("team");
     vault.change_passphrase(PASS, NEW).expect("change");
     vault.add(item("Beta", "SYNTH-beta")).expect("add");
@@ -1716,7 +1845,7 @@ fn a_relay_rollback_before_a_passphrase_change_keeps_the_passphrase_of_this_mac(
 
     // A second Mac adopts the copy that went up with the passphrase of this Mac.
     let b = mac(&root, "b", &relay.url);
-    let joined = join(&relay, &a, &vault);
+    let joined = join_with_pass(&relay, &a, &mut vault, NEW);
     let download = joined.download(&b.data.join("sync")).expect("download");
     assert!(b.sync.adopt(&joined, &download, PASS).is_err());
     let (mut vault_b, _) = b.sync.adopt(&joined, &download, NEW).expect("adopt");
@@ -1724,22 +1853,34 @@ fn a_relay_rollback_before_a_passphrase_change_keeps_the_passphrase_of_this_mac(
     assert_eq!(titles(&vault_b), ["Alpha", "Beta", "Gamma"]);
 }
 
-/// A relay address that takes TCP connections and never answers: a TLS handshake waits
-/// for the server hello.
-fn silent_tls_relay() -> String {
+/// A provisioned relay whose valid strict TLS server will hold its first reply.
+/// The test drives it directly, so it leaves no background listener behind.
+fn silent_tls_relay() -> (String, std::net::TcpListener, Arc<rustls::ServerConfig>) {
+    use apassy::connect::client::{ConnectServiceIdentity, install_service_identity};
+
+    let certificate = apassy::net::NodeCertificate::generate("synthetic stalled relay")
+        .expect("ML-DSA service identity");
+    let config = apassy::net::tls_front::server_config(&certificate.der, &certificate.key)
+        .expect("strict service TLS");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for stream in listener.incoming().flatten() {
-            held.push(stream);
-        }
-    });
-    format!("https://127.0.0.1:{port}")
+    listener.set_nonblocking(true).expect("nonblocking accept");
+    let url = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().expect("addr").port()
+    );
+    // Trusted fixture setup, before any connection. Learning this from a network
+    // response would bypass the service-authentication policy under test.
+    install_service_identity(&ConnectServiceIdentity {
+        origin: url.clone(),
+        leaf_sha256: certificate.pin.text(),
+    })
+    .expect("provision the exact service origin");
+    (url, listener, config)
 }
 
 /// A vault with a relay device of `url` and a relay state, as after "Turn on".
 fn relay_vault(dir: &std::path::Path, url: &str) -> (Mutex<Option<Vault>>, RelaySync) {
+    standalone_sync::install();
     let vault_path = dir.join("vault.db");
     let mut vault = Vault::create(&vault_path, PASS).expect("create");
     vault.unlock(PASS).expect("unlock");
@@ -1757,7 +1898,22 @@ fn relay_vault(dir: &std::path::Path, url: &str) -> (Mutex<Option<Vault>>, Relay
         .expect("relay row");
     let config = RelayConfig::in_data_dir(dir, &vault_path, url, "relay");
     fs::create_dir_all(&config.work_dir).expect("work dir");
+    let historical = SignedHead::sign(
+        HeadFields {
+            vault_id: vault.sync_identity().unwrap().vault_id,
+            version: 1,
+            snapshot_sha256: sha256_hex(b"synthetic historical ciphertext"),
+            size: 31,
+            previous: "0".repeat(64),
+            team_id: "t_7k2m5q4x3c".into(),
+            device_id: 2,
+            time: 1790000000,
+        },
+        &key,
+    )
+    .unwrap();
     let state = serde_json::json!({
+        "last_remote_version": 1, "last_head_sha256": head_hash(&historical.text),
         "format": 3, "transport": "relay", "file_name": "",
         "vault_id": vault.sync_identity().expect("identity").vault_id,
         "last_file_sha256": null, "last_content": null, "last_sync_at": null,
@@ -1765,7 +1921,19 @@ fn relay_vault(dir: &std::path::Path, url: &str) -> (Mutex<Option<Vault>>, Relay
     });
     fs::write(&config.state_path, state.to_string()).expect("state");
     let sync = RelaySync::new(config);
-    assert!(sync.state().expect("state").is_some());
+    let state = sync.state().unwrap().unwrap();
+    let pending = apassy::sync::standalone_bootstrap::PendingBootstrap::migration(
+        &sync.config().relay_url().unwrap(),
+        &vault,
+        &state,
+    )
+    .unwrap();
+    standalone_sync::with_owner(&mut vault, PASS, pending.action(), |slot, proof| {
+        let held = slot.lock().unwrap();
+        pending
+            .prepare_migration(proof, &held.as_ref().unwrap().epoch())
+            .unwrap();
+    });
     (Mutex::new(Some(vault)), sync)
 }
 
@@ -1775,14 +1943,60 @@ fn relay_vault(dir: &std::path::Path, url: &str) -> (Mutex<Option<Vault>>, Relay
 #[test]
 fn a_lock_during_the_tls_handshake_ends_the_sync_at_once() {
     let dir = TempDir::new().expect("temp dir");
-    let url = silent_tls_relay();
+    let (url, listener, tls_config) = silent_tls_relay();
     let (slot, sync) = relay_vault(dir.path(), &url);
     let (result, took, waited) = std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
             let started = Instant::now();
             (sync.sync_shared(&slot, |_| true), started.elapsed())
         });
-        std::thread::sleep(Duration::from_millis(500));
+        // Observe the actual TLS phase, rather than assuming a sleep put the
+        // worker there. Missing service trust must fail this test before locking.
+        let accept_deadline = Instant::now() + Duration::from_secs(2);
+        let mut tcp = loop {
+            match listener.accept() {
+                Ok((tcp, _)) => break tcp,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        !worker.is_finished(),
+                        "the sync ended before its TLS handshake"
+                    );
+                    assert!(Instant::now() < accept_deadline, "the sync never connected");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        };
+        tcp.set_nonblocking(false).expect("blocking TLS read");
+        tcp.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read deadline");
+        let mut server = rustls::ServerConnection::new(tls_config).expect("TLS server");
+        while !server.wants_write() {
+            assert!(server.read_tls(&mut tcp).expect("ClientHello") > 0);
+            server
+                .process_new_packets()
+                .expect("valid strict ClientHello");
+        }
+        assert_eq!(
+            server.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            server
+                .negotiated_key_exchange_group()
+                .expect("negotiated group")
+                .name(),
+            rustls::NamedGroup::X25519MLKEM768,
+        );
+        assert!(
+            server.is_handshaking(),
+            "hold the authenticated server flight before sending it"
+        );
+        assert!(
+            !worker.is_finished(),
+            "the sync must still be waiting for TLS"
+        );
+        // Never write the server flight or close its socket before cancellation.
         assert!(sync.has_session(), "the sync has the key");
         sync.forget();
         let started = Instant::now();
@@ -1952,9 +2166,7 @@ fn a_new_relay_copy_without_a_code_pushes_version_one() {
     vault.add(item("Alpha", "SYNTH-alpha")).expect("add");
     let identity = vault.sync_identity().expect("identity");
 
-    let report = a
-        .sync
-        .create_team_codeless(&mut vault, "  Personal  ", "Synthetic MacBook")
+    let report = standalone_sync::create_codeless(&a.sync, &mut vault, PASS, "  Personal  ")
         .expect("codeless relay copy");
     assert_eq!(report.team, "Personal");
     assert!(report.outcome.pushed);
@@ -1969,7 +2181,7 @@ fn a_new_relay_copy_without_a_code_pushes_version_one() {
             .any(|body| body.contains("apassy_tcd_"))
     );
     assert_eq!(relay.version(), 1);
-    let fields = HeadFields::parse(&relay.heads()[0].text).expect("head");
+    let fields = HeadFields::parse_v2(&relay.heads()[0].text).expect("head");
     assert_eq!(fields.vault_id, identity.vault_id);
     assert_eq!(fields.team_id, report.link.team_id);
     assert_eq!(fields.device_id, report.link.device_id);
@@ -1980,20 +2192,14 @@ fn a_new_relay_copy_without_a_code_pushes_version_one() {
         purposes(&vault, &report.link.team_id),
         vec![MembershipPurpose::Sync]
     );
-    assert_eq!(
-        vault
-            .pending_connect()
-            .expect("pending")
-            .expect("kept")
-            .created,
-        Some((report.link.team_id.clone(), report.link.device_id))
+    assert!(
+        vault.pending_connect().unwrap().is_none(),
+        "private root keys are outside the vault"
     );
     let state = a.sync.state().expect("state").expect("on");
     assert_eq!(state.last_remote_version, 1);
     assert_eq!(
-        a.sync
-            .create_team_codeless(&mut vault, "Personal", "Mac")
-            .unwrap_err(),
+        standalone_sync::create_codeless(&a.sync, &mut vault, PASS, "Personal").unwrap_err(),
         apassy::relay::connect::ConnectError::Sync(SyncError::AlreadyEnabled)
     );
     // The questions then use the same team, with no relay call.
@@ -2008,53 +2214,24 @@ fn a_new_relay_copy_without_a_code_pushes_version_one() {
 }
 
 #[test]
-fn a_new_relay_copy_without_a_code_reuses_the_questions_team_of_the_vault() {
+fn a_classical_questions_team_requires_explicit_owner_migration_before_sync() {
     use apassy::relay::connect::ConnectError;
     use apassy::vault::MembershipPurpose;
-    let root = TempDir::new().expect("temp dir");
+    let root = TempDir::new().unwrap();
     let relay = FakeRelay::start();
     let a = mac(&root, "a", &relay.url);
     let mut vault = a.create();
-    vault.add(item("Alpha", "SYNTH-alpha")).expect("add");
-    // The questions team was made before the relay's sync setting: `sync_bytes` 0.
     let team = questions_through_connect(&relay, &mut vault);
-    relay.set_connect_sync_bytes(fake_relay::SYNC_BYTES);
+    relay.set_team_sync_bytes(&team, fake_relay::SYNC_BYTES);
     assert_eq!(
-        a.sync
-            .create_team_codeless(&mut vault, "Personal", "Synthetic MacBook")
-            .unwrap_err(),
-        ConnectError::Sync(SyncError::Relay(RelayRefusal::PlanRequired))
+        standalone_sync::create_codeless(&a.sync, &mut vault, PASS, "Personal").unwrap_err(),
+        ConnectError::Sync(SyncError::StandaloneEnrollmentRequired)
     );
-    // Nothing turned on, no second team, the questions as they were.
-    assert!(a.sync.state().expect("state").is_none());
-    assert!(vault.relay_device().expect("row").is_none());
-    assert_eq!(relay.version(), 0);
+    assert!(a.sync.state().unwrap().is_none());
+    assert!(vault.relay_device().unwrap().is_none());
     assert_eq!(relay.connect_teams(), vec![team.clone()]);
     assert_eq!(purposes(&vault, &team), vec![MembershipPurpose::Questions]);
-
-    // The operator gives the team the size (`admin limits --sync-bytes`): the same team
-    // takes the copy, with no new Connect call.
-    relay.set_team_sync_bytes(&team, fake_relay::SYNC_BYTES);
-    let report = a
-        .sync
-        .create_team_codeless(&mut vault, "Personal", "Synthetic MacBook")
-        .expect("codeless relay copy");
-    assert_eq!(report.link.team_id, team);
-    assert_eq!(relay.count("POST /v1/connect"), 1);
-    assert_eq!(relay.connect_teams(), vec![team.clone()]);
-    assert_eq!(relay.version(), 1);
-    assert_eq!(
-        purposes(&vault, &team),
-        vec![MembershipPurpose::Sync, MembershipPurpose::Questions]
-    );
-    let questions = apassy::relay::membership::questions_membership(&vault)
-        .expect("row")
-        .expect("questions stay on");
-    assert_eq!(questions.team_id, team);
-    assert_eq!(
-        vault.relay_device().expect("row").expect("sync").public_key,
-        questions.public_key
-    );
+    assert_eq!(relay.version(), 0);
 }
 
 #[test]
@@ -2069,23 +2246,21 @@ fn a_new_relay_copy_without_a_code_a_lost_answer_recovers_the_same_team() {
     // The relay makes the team, and both answers are lost on the network.
     relay.lose_next_answers("POST /v1/connect", 2);
     assert_eq!(
-        a.sync
-            .create_team_codeless(&mut vault, "Personal", "Synthetic MacBook")
-            .unwrap_err(),
+        standalone_sync::create_codeless(&a.sync, &mut vault, PASS, "Personal").unwrap_err(),
         ConnectError::Offline
     );
     assert!(a.sync.state().expect("state").is_none());
     let made = relay.connect_teams();
     assert_eq!(made.len(), 1);
-    let saved = vault.pending_connect().expect("pending").expect("kept");
-    assert!(saved.created.is_none());
+    assert!(
+        vault.pending_connect().unwrap().is_none(),
+        "draft keys stay in the device-only store"
+    );
     // After a lock, the next try recovers the team of the saved key (F06).
     vault.lock().expect("lock");
     vault.unlock(PASS).expect("unlock");
-    let report = a
-        .sync
-        .create_team_codeless(&mut vault, "Personal", "Synthetic MacBook")
-        .expect("recovered");
+    let report =
+        standalone_sync::create_codeless(&a.sync, &mut vault, PASS, "Personal").expect("recovered");
     assert_eq!(vec![report.link.team_id.clone()], made);
     assert_eq!(relay.connect_teams(), made);
     assert!(
@@ -2095,12 +2270,7 @@ fn a_new_relay_copy_without_a_code_a_lost_answer_recovers_the_same_team() {
             .any(|body| body.contains("recovery_nonce"))
     );
     assert_eq!(relay.version(), 1);
-    let kept = vault.pending_connect().expect("pending").expect("kept");
-    assert_eq!(kept.key_pkcs8, saved.key_pkcs8);
-    assert_eq!(
-        kept.created.map(|(team, _)| team),
-        Some(report.link.team_id)
-    );
+    assert!(vault.pending_connect().unwrap().is_none());
 }
 
 #[test]
@@ -2117,7 +2287,7 @@ fn a_new_relay_copy_without_a_code_joins_the_team_that_another_mac_holds() {
         a.sync
             .create_team_codeless(&mut vault, "Personal", "Synthetic MacBook")
             .unwrap_err(),
-        ConnectError::JoinOtherMac
+        ConnectError::Sync(SyncError::StandaloneEnrollmentRequired)
     );
     assert!(relay.log().is_empty(), "no relay call");
     assert!(vault.pending_connect().expect("pending").is_none());
@@ -2140,6 +2310,7 @@ mod connect_sync {
     use super::{Mac, PASS, item, mac, titles};
     use crate::common::fake_connect::FakeConnect;
     use crate::common::fake_relay::{FakeRelay, StoredHead};
+    use crate::common::standalone_sync::FixtureTeam;
 
     use std::fs;
     use std::path::PathBuf;
@@ -2157,7 +2328,6 @@ mod connect_sync {
         SyncError, is_plan_refusal, sha256_hex,
     };
     use apassy::vault::Vault;
-    use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 
     /// A head by a key that the policy of `sync` does not hold: the sync first waits for a
     /// fresh device list ("Checking the device list"), and changes nothing; with a list
@@ -2284,10 +2454,30 @@ mod connect_sync {
         }
     }
 
-    fn verifies(public_key: &[u8], text: &str, signature: &[u8]) -> bool {
-        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public_key)
-            .verify(text.as_bytes(), signature)
-            .is_ok()
+    fn verifies(signer: &AccountSigner, text: &str, signature: &[u8]) -> bool {
+        HeadFields::parse_v2(text).is_some()
+            && apassy::connect::device_key::verify_login_pq(
+                &apassy::sync::decode_b64u(&signer.login_pq_public_key().unwrap()).unwrap(),
+                text.as_bytes(),
+                signature,
+            )
+    }
+
+    /// An adversarial identity holds a real independent ML-DSA signing key, but
+    /// receives no binding in the tested account's independently pinned authority.
+    fn untrusted_signer() -> Arc<AccountSigner> {
+        let connect = FakeConnect::start();
+        let data = TempDir::new().expect("independent account data");
+        let keys = MemoryKeyStore::new();
+        let (account, _) = ConnectAccount::create(
+            ConnectClient::new(&connect.url).unwrap(),
+            &keys,
+            &account_file(data.path()),
+            "Independent synthetic owner",
+            "Unlisted synthetic Mac",
+        )
+        .expect("normal independent account creation establishes both signing keys");
+        account.signer().unwrap()
     }
 
     /// A vault of `a` that each of `others` holds too (the same vault id and
@@ -2346,7 +2536,7 @@ mod connect_sync {
         let heads = cloud.relay.heads_of(&team);
         assert_eq!(heads.len(), 1);
         let head = &heads[0];
-        assert!(verifies(signer.public_key(), &head.text, &head.signature));
+        assert!(verifies(&signer, &head.text, &head.signature));
         assert!(head.text.contains(&vault_id));
         let devices = cloud.relay.team_devices(&team);
         assert_eq!(devices.len(), 1);
@@ -2374,11 +2564,7 @@ mod connect_sync {
         assert!(a.mac.sync.sync(&mut vault).expect("sync").pushed);
         assert_eq!(cloud.relay.version_of(&team), 2);
         let heads = cloud.relay.heads_of(&team);
-        assert!(verifies(
-            signer.public_key(),
-            &heads[1].text,
-            &heads[1].signature
-        ));
+        assert!(verifies(&signer, &heads[1].text, &heads[1].signature));
 
         // An account without a plan gets no store, and nothing turns on.
         let c = connect_mac(&cloud, "c");
@@ -2492,7 +2678,7 @@ mod connect_sync {
             snapshot_sha256: sha256_hex(&bytes),
             size: bytes.len() as u64,
             device_id,
-            ..HeadFields::parse(&last.text).expect("head")
+            ..HeadFields::parse_v2(&last.text).expect("head")
         };
         let signed = signer.sign_head(fields).expect("sign");
         (
@@ -2548,7 +2734,7 @@ mod connect_sync {
             }
             // The relay's own key, listed as a device of the store.
             let first = cloud.relay.heads_of(&team)[0].clone();
-            let relay_key = AccountSigner::open_or_create(&MemoryKeyStore::new()).unwrap();
+            let relay_key = untrusted_signer();
             let number = cloud
                 .relay
                 .add_store_device(&team, "Mac Studio", relay_key.public_key());
@@ -2632,7 +2818,7 @@ mod connect_sync {
         assert_eq!(cloud.relay.version_of(&team), 3);
         // A later version that B signs (a relay that still takes it): not taken.
         let heads = cloud.relay.heads_of(&team);
-        let b_number = HeadFields::parse(&heads[1].text).unwrap().device_id;
+        let b_number = HeadFields::parse_v2(&heads[1].text).unwrap().device_id;
         cloud.relay.replace_store_from(
             &team,
             vec![forged_after(
@@ -2682,7 +2868,7 @@ mod connect_sync {
             snapshot_sha256: sha256_hex(&bytes),
             size: bytes.len() as u64,
             device_id,
-            ..HeadFields::parse(&last.text).expect("head")
+            ..HeadFields::parse_v2(&last.text).expect("head")
         };
         let hex: String = copy.sha256.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(sha256_hex(&bytes), hex);
@@ -2705,7 +2891,7 @@ mod connect_sync {
             .iter()
             .find(|head| head.version == version)
             .expect("head");
-        HeadFields::parse(&head.text).expect("fields").device_id
+        HeadFields::parse_v2(&head.text).expect("fields").device_id
     }
 
     /// A second device of the same account gets the vault from the account's store with no
@@ -3051,7 +3237,7 @@ mod connect_sync {
         let mut vault = a.create();
         vault.add(item("Alpha", "SYNTH-alpha")).expect("add");
         a.sync
-            .create_team(
+            .create_fixture_team(
                 &mut vault,
                 "Personal",
                 &old.team_code(),
@@ -3351,7 +3537,7 @@ mod connect_sync {
                 .last()
                 .cloned()
                 .unwrap();
-            let fields = HeadFields::parse(&last.text).expect("fields");
+            let fields = HeadFields::parse_v2(&last.text).expect("fields");
             assert_eq!(head.version, last.version);
             assert_eq!(head.head_hash, last.hash());
             assert_eq!(head.time, fields.time);
@@ -3569,7 +3755,7 @@ mod connect_sync {
         let mut left = b_pushed_last_and_left();
         let heads = left.cloud.relay.heads_of(&left.team);
         let below = heads[heads.len() - 2].clone();
-        let stranger = AccountSigner::open_or_create(&MemoryKeyStore::new()).unwrap();
+        let stranger = untrusted_signer();
         let stranger_number =
             left.cloud
                 .relay
@@ -3634,7 +3820,7 @@ mod connect_sync {
             .expect("enable")
             .team_id;
         let first = cloud.relay.heads_of(&team)[0].clone();
-        let stranger = AccountSigner::open_or_create(&MemoryKeyStore::new()).unwrap();
+        let stranger = untrusted_signer();
         let stranger_number =
             cloud
                 .relay
@@ -3988,7 +4174,7 @@ mod connect_sync {
             .expect("enable")
             .team_id;
         let first = cloud.relay.heads_of(&team)[0].clone();
-        let stranger = AccountSigner::open_or_create(&MemoryKeyStore::new()).unwrap();
+        let stranger = untrusted_signer();
         let number = cloud
             .relay
             .add_store_device(&team, "Mac Studio", stranger.public_key());
@@ -4129,7 +4315,7 @@ mod connect_sync {
             .expect("enable on B");
         a.mac.sync.sync(&mut vault_a).expect("A");
         let last = cloud.relay.heads_of(&team).last().cloned().unwrap();
-        let stranger = AccountSigner::open_or_create(&MemoryKeyStore::new()).unwrap();
+        let stranger = untrusted_signer();
         let number = cloud
             .relay
             .add_store_device(&team, "Mac Studio", stranger.public_key());

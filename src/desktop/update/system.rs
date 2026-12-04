@@ -107,6 +107,8 @@ pub(crate) trait UpdateSystem: Send + Sync {
     /// An error only when `codesign` did not start, did not finish in time, or was
     /// killed: nothing is proven then.
     fn signing_team(&self, app: &Path) -> Result<Option<String>, String>;
+    /// Full SHA-256 CodeDirectory digest, bound after image revalidation.
+    fn code_directory_sha256(&self, app: &Path) -> Result<String, String>;
     /// `codesign --verify --deep --strict` against [`requirement`] for `team`. A
     /// refusal by `codesign` is [`ToolError::Invalid`]; a `codesign` that did
     /// not give an answer is [`ToolError::Unavailable`].
@@ -611,6 +613,24 @@ impl UpdateSystem for Commands {
         let mut command = tool("/usr/bin/codesign");
         command.args(["-d", "--verbose=2"]).arg(app);
         signing_team_answer(run(command, Duration::from_secs(60), 64 * 1024))
+    }
+
+    fn code_directory_sha256(&self, app: &Path) -> Result<String, String> {
+        let mut command = tool("/usr/bin/codesign");
+        command.args(["-d", "--verbose=4"]).arg(app);
+        let output = run(command, Duration::from_secs(60), 64 * 1024)?;
+        if output.ok {
+            let hashes: Vec<_> = output
+                .stderr
+                .lines()
+                .filter_map(|line| line.strip_prefix("CandidateCDHashFull sha256="))
+                .filter(|hash| super::manifest::is_sha256(hash))
+                .collect();
+            if hashes.len() == 1 {
+                return Ok(hashes[0].to_owned());
+            }
+        }
+        Err("Cannot obtain the exact SHA-256 CodeDirectory digest of the checked app.".into())
     }
 
     fn verify_signature(&self, app: &Path, team: &str) -> Result<(), ToolError> {

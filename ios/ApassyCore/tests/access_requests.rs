@@ -3,13 +3,16 @@
 mod questions_fixture;
 #[path = "common/questions_relay.rs"]
 mod questions_relay;
-use apassy::questions::access_request as access;
+use apassy::questions::{access_request as access, owner_approval_v2::Purpose};
 use apassy::sync::{DeviceKey, decode_b64u, encode_b64u};
 use questions_fixture::*;
 use serde_json::{Value, json};
 
 fn publish(s: &Setup) -> (String, access::Card, String) {
     attach(s);
+    publish_attached(s)
+}
+fn publish_attached(s: &Setup) -> (String, access::Card, String) {
     let vault = as_the_mac(s, |v| v.sync_identity().unwrap().vault_id);
     let mut c: access::Card = serde_json::from_str(include_str!(
         "../../../tests/fixtures/access-request-v1/card-body.json"
@@ -64,7 +67,36 @@ fn typed_access_calls_use_mac_authenticity_and_choice_specific_keys() {
             send["signature"] = json!(encode_b64u(&wrong.sign(&bytes).unwrap()));
             assert_eq!(fails(&s.core, send.clone()), "access_unavailable");
             assert!(s.relay.answers().is_empty());
-            send["signature"] = json!(encode_b64u(&key.sign(&bytes).unwrap()));
+            // The enrolled core must reject even the valid historical approval key.
+            let classical = key.sign(&bytes).unwrap();
+            assert!(apassy::companion::crypto::verify_ecdsa(
+                key.public_key(),
+                &bytes,
+                &classical
+            ));
+            send["signature"] = json!(encode_b64u(&classical));
+            assert_eq!(fails(&s.core, send.clone()), "access_unavailable");
+            let proof = approval_signature(
+                &s.approval_key,
+                &p,
+                Purpose::AccessAllow,
+                &bytes,
+                c.expires_at,
+            );
+            let raw = decode_b64u(&proof).unwrap();
+            assert_eq!(&raw[..4], b"APQ2");
+            send["signature"] = json!(encode_b64u(&raw[4..]));
+            assert_eq!(fails(&s.core, send.clone()), "access_unavailable");
+            send["signature"] = json!(approval_signature(
+                &s.approval_key,
+                &p,
+                Purpose::Question,
+                &bytes,
+                c.expires_at
+            ));
+            assert_eq!(fails(&s.core, send.clone()), "access_unavailable");
+            assert!(s.relay.answers().is_empty());
+            send["signature"] = json!(proof);
         }
         assert_eq!(call(&s.core, send.clone())["sent"], true);
         assert_eq!(s.relay.answers().len(), 1);
@@ -75,8 +107,80 @@ fn typed_access_calls_use_mac_authenticity_and_choice_specific_keys() {
         let answer = access::Answer::parse(&plaintext).unwrap();
         assert_eq!(answer.request_id, c.request_id);
         assert_eq!(answer.kind.text(), kind);
+        assert_eq!(answer.v, if kind == "allow_once" { 2 } else { 1 });
+        if kind == "allow_once" {
+            let card = access::VerifiedCard {
+                body: serde_json::to_vec(&c).unwrap(),
+                card: c,
+                digest,
+            };
+            as_the_mac(&s, |vault| {
+                let device = vault.trusted_device(&answer.by).unwrap().unwrap();
+                let enrollment = vault
+                    .owner_approval_enrollment(&answer.by)
+                    .unwrap()
+                    .unwrap();
+                enrollment
+                    .verify_access(device.kind, &card, &answer, questions_relay::now())
+                    .unwrap();
+            });
+        }
     }
 }
+#[test]
+fn historical_unenrolled_phone_cannot_prepare_or_send_an_allow_but_can_deny() {
+    let s = setup_with_history(true);
+    let own_uuid = attach_legacy(&s);
+    let (vault, c, digest) = publish_attached(&s);
+    assert_eq!(
+        fails(
+            &s.core,
+            json!({"op":"access_request_prepare", "vault_id":vault,
+        "qid":QID,"digest":digest,"kind":"allow_once"})
+        ),
+        "owner_approval_required"
+    );
+    // Even a correctly signed historical answer cannot bypass preparation.
+    let card = access::VerifiedCard {
+        body: serde_json::to_vec(&c).unwrap(),
+        card: c,
+        digest: digest.clone(),
+    };
+    let mut answer = access::Answer::prepare(
+        &card,
+        &own_uuid,
+        access::Choice::AllowOnce,
+        questions_relay::now(),
+    )
+    .unwrap();
+    let key =
+        DeviceKey::from_raw(&unhex(ANSWER_PRIVATE), &decode_b64u(ANSWER_PUBLIC).unwrap()).unwrap();
+    answer.signature = encode_b64u(&key.sign(&answer.message(&card).unwrap()).unwrap());
+    answer
+        .verify(&card, key.public_key(), questions_relay::now())
+        .unwrap();
+    assert_eq!(
+        fails(
+            &s.core,
+            json!({"op":"access_request_answer","vault_id":vault,
+        "qid":QID,"digest":digest,"kind":"allow_once","time":answer.time,"signature":answer.signature})
+        ),
+        "owner_approval_required"
+    );
+    assert!(s.relay.answers().is_empty());
+    // The failed grant does not remove the permitted denial path.
+    call(&s.core, json!({"op":"access_requests_list"}));
+    let p = prepare(&s, &vault, &digest, "deny");
+    assert_eq!(
+        call(
+            &s.core,
+            json!({"op":"access_request_answer","vault_id":vault,
+        "qid":QID,"digest":digest,"kind":"deny","time":p["time"]})
+        )["sent"],
+        true
+    );
+}
+
 #[test]
 fn wrong_vault_and_three_uncertain_posts_never_reset_with_history_clear() {
     let s = setup_with_history(true);

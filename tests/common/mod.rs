@@ -8,12 +8,16 @@ use std::sync::{Arc, Mutex};
 
 /// The fake relay names the sync module of the app `relay_api` in its parent module.
 #[cfg(feature = "vault")]
+use apassy::connect as connect_api;
+#[cfg(feature = "vault")]
 use apassy::sync as relay_api;
 
 #[cfg(feature = "vault")]
 pub mod fake_connect;
 #[cfg(feature = "vault")]
 pub mod fake_relay;
+#[cfg(feature = "vault")]
+pub mod standalone_sync;
 
 /// The fake relay keeps the vault stores of the fake Connect (plan s7 unit M3).
 #[cfg(feature = "vault")]
@@ -44,6 +48,9 @@ impl fake_connect::StoreRelay for fake_relay::FakeRelay {
     }
     fn set_store_guard(&self, guard: fake_connect::StoreGuard) {
         fake_relay::FakeRelay::set_store_guard(self, guard);
+    }
+    fn set_store_sync_verifier(&self, verifier: fake_connect::StoreSyncVerifier) {
+        fake_relay::FakeRelay::set_store_sync_verifier(self, verifier);
     }
 }
 

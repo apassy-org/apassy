@@ -268,16 +268,22 @@ fn account_token(base: &str, dev: &Dev) -> String {
     let nonce = challenge["result"]["nonce"].as_str().unwrap();
     let message =
         device::account_sign_in_message(&origin, &dev.account, &dev.key.public_key_b64(), nonce);
+    let mut body = json!({"account_id": dev.account, "public_key": dev.key.public_key_b64(),
+        "nonce": nonce, "signature": encode_b64(&dev.key.sign(&message).unwrap())});
+    connect::login_pq::add_token_proof(
+        &origin,
+        &dev.account,
+        &dev.key,
+        &challenge["result"],
+        &mut body,
+    );
     let (status, granted) = call_url(
         base,
         Some(EDGE_SECRET),
         "POST",
         "/v1/account/token",
         None,
-        Some(
-            &json!({"account_id": dev.account, "public_key": dev.key.public_key_b64(),
-                     "nonce": nonce, "signature": encode_b64(&dev.key.sign(&message).unwrap())}),
-        ),
+        Some(&body),
     );
     assert_eq!(status, 200, "{granted}");
     granted["result"]["token"].as_str().unwrap().to_string()
@@ -1922,7 +1928,7 @@ fn the_backup_and_the_cutover_cover_every_file_and_leave_no_keyed_copy_of_a_stor
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, apassy_relay::server::store::SCHEMA_VERSION);
     let heads: i64 = conn
         .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
         .unwrap();

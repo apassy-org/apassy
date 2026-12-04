@@ -451,6 +451,7 @@ impl RelaySync {
         if url.as_str() != account.client().origin() {
             return Err(StoreError::OtherConnect);
         }
+        let url = account.client().authenticated_url()?;
         let signer = account.signer()?;
         let name = super::clean_name(vault_name, "Vault");
         let store = account.create_vault_store(vault_id, &name)?;
@@ -524,7 +525,7 @@ impl RelaySync {
         if store.shared && !account.shares_store(&store.team_id) {
             return Err(StoreError::OtherAccount);
         }
-        let url = crate::sync::RelayUrl::parse(account.client().origin())?;
+        let url = account.client().authenticated_url()?;
         let me = account.state().device_id.clone();
         let not_in = if account.joined_store_owner(&store.team_id).is_some() {
             StoreError::NotInSharedStore

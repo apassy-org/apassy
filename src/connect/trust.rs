@@ -29,7 +29,7 @@
 //!
 //! Every key taken from Connect must be a point of P-256 ([`valid_key`]).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::device_key::{LIST_NONE, list_hash, list_message};
 use super::share::{self, ListShares, MAX_PEERS, MAX_SHARED};
@@ -56,7 +56,7 @@ pub const MAX_KNOWN: usize = 64;
 pub const MAX_LEFT: usize = 128;
 
 /// One entry of the device list, as Connect carries it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListEntry {
     pub version: u64,
     /// `root`, `add`, or `remove`; or one of section 16: `peer`, `unpeer`, `share`,

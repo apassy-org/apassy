@@ -1,7 +1,7 @@
 //! The Connect ingress for cloud agents (docs/contracts/connect-tunnel-v1.md section 7).
 //!
-//! Port 443 (`APASSY_CONNECT_INGRESS_LISTEN`): read the first TLS record (at most
-//! 16 KiB, within 5 seconds), take only the `server_name` of the ClientHello with a
+//! Port 443 (`APASSY_CONNECT_INGRESS_LISTEN`): read the first ClientHello across TLS
+//! records (at most 16 KiB + 5 wire bytes, within 5 seconds), take its `server_name` with a
 //! strict parser, and forward the exact bytes read as the `open` of a `public` stream to
 //! the node of that name; then copy both ways unchanged. A name of no registered,
 //! online, entitled node gets the fatal alert `unrecognized_name` and a close.
@@ -31,6 +31,8 @@ use super::tunnel::{Broker, IngressRefusal};
 
 /// The largest TLS record payload the ingress reads (2^14, RFC 8446 section 5.1).
 pub const MAX_RECORD: usize = 16 * 1024;
+/// Total buffered TLS wire bytes, retaining the former single-record bound.
+pub const MAX_CLIENT_HELLO_WIRE: usize = MAX_RECORD + 5;
 /// The largest ACME request head.
 pub const MAX_ACME_HEAD: usize = 8 * 1024;
 /// The fatal TLS alert `unrecognized_name` (contract 7.1).
@@ -40,7 +42,7 @@ pub const ACME_NOT_FOUND: &[u8] =
     b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 const ACME_PREFIX: &str = "/.well-known/acme-challenge/";
 
-/// Why a first TLS record is not a ClientHello with one server name.
+/// Why the first TLS handshake is not a bounded ClientHello with one server name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelloError {
     /// The record ended before a field did.
@@ -49,11 +51,11 @@ pub enum HelloError {
     NotHandshake,
     /// A record or hello version that is not TLS 1.0 to 1.2 on the wire.
     BadVersion,
-    /// A record length over 16 KiB, or 0.
+    /// A record length over 16 KiB or 0, or a ClientHello over the ingress byte bound.
     BadRecordLength,
     /// The first handshake message is not a ClientHello.
     NotClientHello,
-    /// The ClientHello does not fit in the first record.
+    /// The supplied records end before the ClientHello is complete.
     Fragmented,
     /// A length or a field that does not add up, a duplicate extension, or extra bytes.
     Malformed,
@@ -63,7 +65,7 @@ pub enum HelloError {
     BadServerName,
 }
 
-/// Why reading the first record stopped.
+/// Why reading the ClientHello stopped.
 #[derive(Debug)]
 pub enum ReadError {
     Hello(HelloError),
@@ -121,32 +123,33 @@ pub fn record_length(header: &[u8; 5]) -> Result<usize, HelloError> {
     Ok(length)
 }
 
-/// The server name of the ClientHello in one whole TLS record (header and payload,
-/// nothing after), lowercased. Strict: every length must add up exactly.
-pub fn server_name(record: &[u8]) -> Result<String, HelloError> {
-    let header: &[u8; 5] = record
-        .get(..5)
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or(HelloError::Truncated)?;
-    let length = record_length(header)?;
-    if record.len() - 5 < length {
-        return Err(HelloError::Truncated);
+/// The server name of a ClientHello in complete TLS handshake records, lowercased.
+/// Record and handshake headers may be split across TCP reads; the handshake itself
+/// may span records. Every supplied record belongs to this one ClientHello.
+pub fn server_name(records: &[u8]) -> Result<String, HelloError> {
+    if records.len() > MAX_CLIENT_HELLO_WIRE {
+        return Err(HelloError::BadRecordLength);
     }
-    if record.len() - 5 > length {
-        return Err(HelloError::Malformed);
+    let mut records = Cursor::new(records);
+    let mut handshake = Vec::new();
+    loop {
+        let header: &[u8; 5] = records
+            .take(5)?
+            .try_into()
+            .map_err(|_| HelloError::Truncated)?;
+        let length = record_length(header)?;
+        let complete = append_hello(&mut handshake, records.take(length)?)?;
+        if complete {
+            if !records.done() {
+                return Err(HelloError::Malformed);
+            }
+            break;
+        }
+        if records.done() {
+            return Err(HelloError::Fragmented);
+        }
     }
-    let mut payload = Cursor::new(&record[5..]);
-    if payload.u8()? != 0x01 {
-        return Err(HelloError::NotClientHello);
-    }
-    let hello_length = payload.u24()?;
-    if hello_length > payload.rest() {
-        return Err(HelloError::Fragmented);
-    }
-    if hello_length < payload.rest() {
-        return Err(HelloError::Malformed);
-    }
-    let mut hello = Cursor::new(payload.take(hello_length)?);
+    let mut hello = Cursor::new(&handshake[4..]);
     let version = hello.u16()?;
     if !(0x0301..=0x0303).contains(&version) {
         return Err(HelloError::BadVersion);
@@ -190,6 +193,27 @@ pub fn server_name(record: &[u8]) -> Result<String, HelloError> {
         }
     }
     name.ok_or(HelloError::NoServerName)
+}
+
+/// Appends one record payload, validating the first handshake header as soon as
+/// it is available. The wire reader applies the aggregate bound before allocating.
+fn append_hello(handshake: &mut Vec<u8>, payload: &[u8]) -> Result<bool, HelloError> {
+    handshake.extend_from_slice(payload);
+    if handshake.first() != Some(&0x01) {
+        return Err(HelloError::NotClientHello);
+    }
+    if handshake.len() < 4 {
+        return Ok(false);
+    }
+    let mut header = Cursor::new(&handshake[1..4]);
+    let expected = 4 + header.u24()?;
+    if expected > MAX_RECORD {
+        return Err(HelloError::BadRecordLength);
+    }
+    if handshake.len() > expected {
+        return Err(HelloError::Malformed);
+    }
+    Ok(handshake.len() == expected)
 }
 
 fn parse_server_name(data: &[u8]) -> Result<String, HelloError> {
@@ -272,6 +296,34 @@ pub fn read_first_record(stream: &mut TcpStream, limit: Duration) -> Result<Vec<
     record[..5].copy_from_slice(&header);
     read_until(stream, &mut record[5..], deadline)?;
     Ok(record)
+}
+
+/// Reads only the complete TLS records containing the first ClientHello. It
+/// preserves their exact wire bytes and leaves every following record unread.
+/// One deadline and one wire-byte bound cover all fragments, including headers.
+pub fn read_client_hello(stream: &mut TcpStream, limit: Duration) -> Result<Vec<u8>, ReadError> {
+    let deadline = Instant::now() + limit;
+    let mut records = Vec::new();
+    let mut handshake = Vec::new();
+    loop {
+        // Even a minimum-sized next record must fit before we wait for its header.
+        if MAX_CLIENT_HELLO_WIRE - records.len() < 6 {
+            return Err(ReadError::Hello(HelloError::BadRecordLength));
+        }
+        let mut header = [0u8; 5];
+        read_until(stream, &mut header, deadline)?;
+        let length = record_length(&header).map_err(ReadError::Hello)?;
+        let payload_at = records.len() + 5;
+        if payload_at + length > MAX_CLIENT_HELLO_WIRE {
+            return Err(ReadError::Hello(HelloError::BadRecordLength));
+        }
+        records.extend_from_slice(&header);
+        records.resize(payload_at + length, 0);
+        read_until(stream, &mut records[payload_at..], deadline)?;
+        if append_hello(&mut handshake, &records[payload_at..]).map_err(ReadError::Hello)? {
+            return Ok(records);
+        }
+    }
 }
 
 /// The host of an ACME HTTP-01 request head (lowercased, without `:80`), if the head is
@@ -625,7 +677,7 @@ fn handle_tls(
     limit: Duration,
     pending: Pending<'_>,
 ) {
-    let record = match read_first_record(&mut connection, limit) {
+    let record = match read_client_hello(&mut connection, limit) {
         Ok(record) => record,
         Err(ReadError::Timeout) => {
             stats.timeouts.fetch_add(1, Ordering::Relaxed);
@@ -745,6 +797,173 @@ mod tests {
         extension.extend_from_slice(&(data.len() as u16).to_be_bytes());
         extension.extend_from_slice(&data);
         extension
+    }
+
+    /// Synthetic TLS 1.3 key_share with a hybrid-sized (X25519 + ML-KEM-768)
+    /// public share. These bytes test framing and SNI routing, not cryptography.
+    fn hybrid_hello() -> Vec<u8> {
+        let share_length = 32 + 1184;
+        let mut key_share = Vec::new();
+        key_share.extend_from_slice(&((4 + share_length) as u16).to_be_bytes());
+        key_share.extend_from_slice(&0x11ecu16.to_be_bytes());
+        key_share.extend_from_slice(&(share_length as u16).to_be_bytes());
+        key_share.extend_from_slice(&[0x5a; 32 + 1184]);
+        let mut extensions = vec![0x00, 0x33];
+        extensions.extend_from_slice(&(key_share.len() as u16).to_be_bytes());
+        extensions.extend(key_share);
+        extensions.extend(sni(&[(0, b"K7M2Q4X3CA.node.example.test")]));
+        hello(&extensions)
+    }
+
+    fn fragment_hello(record: &[u8], cuts: &[usize]) -> Vec<u8> {
+        let payload = &record[5..];
+        let mut records = Vec::new();
+        let mut start = 0;
+        for end in cuts.iter().copied().chain(std::iter::once(payload.len())) {
+            assert!(end > start && end <= payload.len());
+            records.extend_from_slice(&[0x16, 0x03, 0x03]);
+            records.extend_from_slice(&((end - start) as u16).to_be_bytes());
+            records.extend_from_slice(&payload[start..end]);
+            start = end;
+        }
+        records
+    }
+
+    fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (reader, _) = listener.accept().unwrap();
+        (reader, writer)
+    }
+
+    #[test]
+    fn fragmented_hybrid_hello_routes_at_every_handshake_boundary() {
+        let hello = hybrid_hello();
+        assert!(hello.len() > 1200);
+        for split in 1..hello.len() - 5 {
+            let records = fragment_hello(&hello, &[split]);
+            assert_eq!(
+                server_name(&records).unwrap(),
+                "k7m2q4x3ca.node.example.test",
+                "split at {split}"
+            );
+        }
+        // Each byte of the handshake header can arrive in a separate TLS record.
+        let records = fragment_hello(&hello, &[1, 2, 3, 4, 800]);
+        assert!(server_name(&records).is_ok());
+        for cut in 0..records.len() {
+            assert!(server_name(&records[..cut]).is_err(), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn fragmented_hello_reader_preserves_records_and_leaves_following_data_unread() {
+        let records = fragment_hello(&hybrid_hello(), &[1, 2, 3, 800]);
+        let following = b"\x17\x03\x03\x00\x03abc";
+        let (mut reader, mut writer) = socket_pair();
+        let expected = records.clone();
+        let write = std::thread::spawn(move || {
+            // Deliberately split TLS record headers and payloads across writes.
+            for bytes in records.chunks(7) {
+                writer.write_all(bytes).unwrap();
+            }
+            writer.write_all(following).unwrap();
+            writer.shutdown(Shutdown::Write).unwrap();
+        });
+        let actual = read_client_hello(&mut reader, Duration::from_secs(2)).unwrap();
+        assert_eq!(actual, expected);
+        assert!(server_name(&actual).is_ok());
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, following);
+        write.join().unwrap();
+    }
+
+    #[test]
+    fn fragmented_hello_rejects_bad_continuations_and_bounded_lengths() {
+        let hybrid = hybrid_hello();
+        let good = fragment_hello(&hybrid, &[2, 800]);
+        for (byte, value, error) in [
+            (7, 0x17, HelloError::NotHandshake),
+            (9, 0x00, HelloError::BadVersion),
+            (10, 0x40, HelloError::BadRecordLength),
+        ] {
+            let mut bad = good.clone();
+            bad[byte] = value;
+            assert_eq!(server_name(&bad), Err(error));
+            let (mut reader, mut writer) = socket_pair();
+            writer.write_all(&bad).unwrap();
+            assert!(matches!(
+                read_client_hello(&mut reader, Duration::from_secs(1)),
+                Err(ReadError::Hello(actual)) if actual == error
+            ));
+        }
+        let mut extra = good;
+        extra.extend_from_slice(&[0x16, 0x03, 0x03, 0, 1, 0]);
+        assert_eq!(server_name(&extra), Err(HelloError::Malformed));
+        let oversized = [0x16, 0x03, 0x03, 0, 4, 1, 0xff, 0xff, 0xff];
+        assert_eq!(server_name(&oversized), Err(HelloError::BadRecordLength));
+
+        // The largest former single-record input is still accepted. Splitting it
+        // would exceed the same wire-byte cap because of the additional header.
+        let name = sni(&[(0, b"a.example.test")]);
+        let base_length = hello(&name).len() - 5;
+        let mut extensions = name;
+        let padding = MAX_RECORD - base_length - 4;
+        extensions.extend_from_slice(&[0, 21]);
+        extensions.extend_from_slice(&(padding as u16).to_be_bytes());
+        extensions.resize(extensions.len() + padding, 0);
+        let largest = hello(&extensions);
+        assert_eq!(largest.len(), MAX_CLIENT_HELLO_WIRE);
+        assert!(server_name(&largest).is_ok());
+        let (mut reader, mut writer) = socket_pair();
+        writer.write_all(&largest).unwrap();
+        assert_eq!(
+            read_client_hello(&mut reader, Duration::from_secs(1)).unwrap(),
+            largest
+        );
+        let fragmented = fragment_hello(&largest, &[2]);
+        assert_eq!(server_name(&fragmented), Err(HelloError::BadRecordLength));
+        let (mut reader, mut writer) = socket_pair();
+        // Supply only record 1 and record 2's header: its advertised length is
+        // rejected without waiting for or allocating its oversized payload.
+        writer.write_all(&fragmented[..12]).unwrap();
+        assert!(matches!(
+            read_client_hello(&mut reader, Duration::from_secs(1)),
+            Err(ReadError::Hello(HelloError::BadRecordLength))
+        ));
+    }
+
+    #[test]
+    fn fragmented_hello_reader_handles_eof_and_timeouts() {
+        let records = fragment_hello(&hybrid_hello(), &[1, 2, 3, 800]);
+        // Incomplete record header, split handshake header, and incomplete payload.
+        for cut in [1, 5, 6, 12, records.len() - 1] {
+            let (mut reader, mut writer) = socket_pair();
+            writer.write_all(&records[..cut]).unwrap();
+            writer.shutdown(Shutdown::Write).unwrap();
+            assert!(
+                matches!(
+                    read_client_hello(&mut reader, Duration::from_secs(1)),
+                    Err(ReadError::Hello(HelloError::Truncated))
+                ),
+                "cut at {cut}"
+            );
+        }
+        // Missing continuation, partial continuation header, and partial payload.
+        for cut in [6, 8, records.len() - 1] {
+            let (mut reader, mut writer) = socket_pair();
+            writer.write_all(&records[..cut]).unwrap();
+            assert!(matches!(
+                read_client_hello(&mut reader, Duration::from_millis(30)),
+                Err(ReadError::Timeout)
+            ));
+        }
+        let (mut reader, _writer) = socket_pair();
+        assert!(matches!(
+            read_client_hello(&mut reader, Duration::ZERO),
+            Err(ReadError::Timeout)
+        ));
     }
 
     #[test]

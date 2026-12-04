@@ -1335,6 +1335,51 @@ impl Hub {
         let public_key =
             crate::device::decode_public_key(request.public_key.as_deref().ok_or_else(update)?)
                 .map_err(|_| RelayError::invalid("The device public key is not valid."))?;
+        let root = request.standalone_root.as_ref();
+        if request.standalone_sync && root.is_none() {
+            return Err(RelayError::invalid(
+                "Create this sync team with an owner-generated PQ root. Update the client first.",
+            ));
+        }
+        if !request.standalone_sync && root.is_some() {
+            return Err(RelayError::invalid(
+                "Standalone roots require the explicit sync creation profile.",
+            ));
+        }
+        if let Some(root) = root {
+            super::standalone_authority::validate_root(root)?;
+            if !self
+                .config
+                .sign_in_origins()
+                .contains(&root.origin.as_str())
+            {
+                return Err(RelayError::invalid(
+                    "The standalone root origin is not a configured sign-in origin.",
+                ));
+            }
+        }
+        // A lost creation response can be retried only with the same one-use code,
+        // owner-selected root, names, and device identity. It cannot change a root.
+        let retry = self.directory.store.with(|conn| {
+            conn.query_row(
+                "SELECT team_id FROM team_code WHERE code_hash=?1 AND used_at IS NOT NULL",
+                params![token_hash(request.code.expose()).0.as_slice()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db)
+        })?;
+        if let (Some(team), Some(root)) = (retry, root) {
+            let id: TeamId =
+                serde_json::from_value(json!(team)).map_err(|_| directory::team_code_invalid())?;
+            let core = self.team(&id).ok_or_else(directory::team_code_invalid)?;
+            let (owner,device) = core.store.with(|conn| {
+                let authority = super::standalone_authority::load(conn)?.ok_or_else(directory::team_code_invalid)?;
+                if authority.pin.scope.origin != root.origin || authority.pin.epoch != root.epoch || authority.pin.root_sha256 != root.root_sha256 || authority.root_public_key != root.root_public_key || crate::server::store::team_name(conn)? != request.team.trim() { return Err(directory::team_code_invalid()); }
+                conn.query_row("SELECT m.id,d.id FROM device d JOIN member m ON m.id=d.member_id WHERE d.public_key=?1 AND d.name=?2 AND m.name=?3 AND m.role='owner' AND d.revoked_at IS NULL AND m.revoked_at IS NULL", params![public_key.as_slice(),device_name,request.owner.trim()], |r| Ok((MemberId(to_u(r.get(0)?)),DeviceId(to_u(r.get(1)?))))) .optional().map_err(db)?.ok_or_else(directory::team_code_invalid)
+            })?;
+            return Ok((id, owner, device));
+        }
         let mut made: Option<TeamId> = None;
         let new = self.directory.store.tx(|tx| {
             // The code is checked before any work for the team. A node pairing code
@@ -1352,6 +1397,26 @@ impl Hub {
                 None,
             )?;
             made = Some(new.id.clone());
+            if let Some(root) = root {
+                let pin = apassy::sync::standalone_authority::RootPin {
+                    scope: apassy::sync::standalone_authority::Scope {
+                        origin: root.origin.clone(),
+                        team_id: new.id.as_str().to_string(),
+                    },
+                    epoch: root.epoch,
+                    root_sha256: root.root_sha256.clone(),
+                };
+                new.store.tx(|conn| {
+                    super::standalone_authority::provision_root_on(
+                        conn,
+                        &new.id,
+                        &root.origin,
+                        &pin,
+                        &root.root_public_key,
+                    )
+                })?;
+            }
+
             let added = directory::mark_team_code_used(tx, code_id, &new.id, now)
                 .and_then(|()| {
                     directory::insert_team(
@@ -1605,6 +1670,40 @@ impl Hub {
                 "The signature is not one of the device key over the connect message.",
             ));
         }
+        let root = request.standalone_root.as_ref();
+        if request.standalone_sync {
+            let root = root.ok_or_else(|| {
+                RelayError::invalid("Standalone sync creation requires an owner-selected PQ root.")
+            })?;
+            super::standalone_authority::validate_root(root)?;
+            let proposal = apassy::sync::standalone_bootstrap::RootProposal {
+                origin: root.origin.clone(),
+                epoch: root.epoch,
+                root_sha256: root.root_sha256.clone(),
+                root_public_key: root.root_public_key.clone(),
+            };
+            if root.origin != self.config.public_url.trim_end_matches('/')
+                || !request
+                    .standalone_signature
+                    .as_deref()
+                    .is_some_and(|signature| {
+                        apassy::sync::standalone_bootstrap::verify_codeless_bootstrap(
+                            &proposal,
+                            &request.public_key,
+                            &request.team,
+                            &request.device_name,
+                            request.recovery_nonce.as_deref(),
+                            signature,
+                        )
+                    })
+            {
+                return Err(RelayError::unauthenticated());
+            }
+        } else if root.is_some() || request.standalone_signature.is_some() {
+            return Err(RelayError::invalid(
+                "Standalone root proofs require the explicit sync profile.",
+            ));
+        }
         if request.recovery_nonce.is_some() {
             // Hold the directory lock while checking state and the live device. Recovery
             // never changes state, limits, names, or the key tombstone.
@@ -1618,6 +1717,13 @@ impl Hub {
                 let core = self.team(&id).ok_or_else(|| RelayError::internal("The team database is unavailable. Contact the relay operator."))?;
                 core.take_request(now).map_err(|(error, _)| error)?;
                 let (member, device) = core.store.with(|conn| {
+                    if let Some(root) = root {
+                        let state = super::standalone_authority::load(conn)?.ok_or_else(RelayError::unauthenticated)?;
+                        let stored_device_name: String = conn.query_row("SELECT name FROM device WHERE public_key=?1 AND revoked_at IS NULL",[public_key.as_slice()],|r|r.get(0)).map_err(db)?;
+                        if state.pin.scope.team_id != id.as_str() || state.pin.scope.origin != root.origin || state.pin.epoch != root.epoch || state.pin.root_sha256 != root.root_sha256 || state.root_public_key != root.root_public_key || crate::server::store::team_name(conn)? != name || stored_device_name != device_name {
+                            return Err(RelayError::unauthenticated());
+                        }
+                    }
                     conn.query_row(
                         "SELECT d.member_id, d.id FROM device d JOIN member m ON m.id = d.member_id \
                          WHERE d.public_key = ?1 AND d.revoked_at IS NULL AND m.revoked_at IS NULL",
@@ -1662,6 +1768,25 @@ impl Hub {
                 refused = Some(reason);
                 error
             })?;
+            if let Some(root) = root {
+                let pin = apassy::sync::standalone_authority::RootPin {
+                    scope: apassy::sync::standalone_authority::Scope {
+                        origin: root.origin.clone(),
+                        team_id: new.id.as_str().to_string(),
+                    },
+                    epoch: root.epoch,
+                    root_sha256: root.root_sha256.clone(),
+                };
+                new.store.tx(|conn| {
+                    super::standalone_authority::provision_root_on(
+                        conn,
+                        &new.id,
+                        &root.origin,
+                        &pin,
+                        &root.root_public_key,
+                    )
+                })?;
+            }
             directory::insert_connect_team(tx, &new.id, &name, &new.file_key, &limits, now)?;
             directory::insert_connect_key(tx, &key_hash, &new.id, now)?;
             self.directory.audit.write_on(

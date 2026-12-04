@@ -159,8 +159,8 @@ impl TlsClient {
         Self::build(Vec::new())
     }
 
-    /// The client settings, for the run proxy (ADR 0011).
-    pub(crate) fn client_config(&self) -> Arc<ClientConfig> {
+    /// The fully configured TLS policy, for transports in the core and relay crates.
+    pub fn client_config(&self) -> Arc<ClientConfig> {
         Arc::clone(&self.config)
     }
 
@@ -170,7 +170,7 @@ impl TlsClient {
     }
 
     fn build(roots: Vec<CertificateDer<'static>>) -> io::Result<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::net::tls_crypto::external_provider();
         let verifier = if roots.is_empty() {
             rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
         } else {
@@ -189,12 +189,13 @@ impl TlsClient {
     }
 
     /// Trust only the leaf certificate whose SHA-256 is `pin` (contract node-pairing-v1
-    /// section 4): TLS 1.3 only, ALPN `http/1.1`. The names, the dates, the issuer, and
+    /// section 4): TLS 1.3, X25519MLKEM768, ML-DSA-65, ALPN `http/1.1`.
+    /// The names, the dates, the issuer, and
     /// every further certificate of the chain are ignored; nothing falls back to the
     /// system trust store. The handshake signature is still checked with the key of the
     /// pinned leaf, so only the holder of its private key passes.
     pub fn pinned(pin: &Pin) -> io::Result<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::net::tls_crypto::paired_provider();
         let verifier = PinnedVerifier {
             pin: *pin,
             algorithms: provider.signature_verification_algorithms,
@@ -275,11 +276,16 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        if dss.scheme != rustls::SignatureScheme::ML_DSA_65 {
+            return Err(rustls::Error::General(
+                "a paired node requires ML-DSA-65 authentication".into(),
+            ));
+        }
         rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.algorithms.supported_schemes()
+        vec![rustls::SignatureScheme::ML_DSA_65]
     }
 }
 
@@ -1802,8 +1808,7 @@ pub(crate) mod test_support {
         pub(crate) chain_config: Arc<rustls::ServerConfig>,
     }
 
-    /// A self-signed P-256 certificate for `127.0.0.1` and `localhost` (the form of a
-    /// node certificate, contract node-pairing-v1 section 4) and a server that presents
+    /// A self-signed ML-DSA-65 certificate (P-256 for TLS 1.2 fixtures) and a server that presents
     /// it with the protocol `versions` and ALPN `http/1.1`. Returns the server settings
     /// and the DER of the certificate.
     pub(crate) fn self_signed_tls(
@@ -1821,11 +1826,15 @@ pub(crate) mod test_support {
         let mut name = DistinguishedName::new();
         name.push(DnType::CommonName, "Apassy node Synthetic Test");
         params.distinguished_name = name;
-        let key = KeyPair::generate().expect("node key");
+        let key = if versions == [&rustls::version::TLS13] {
+            KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("ML-DSA node key")
+        } else {
+            KeyPair::generate().expect("classical test key")
+        };
         let cert = params.self_signed(&key).expect("node certificate");
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let mut config = rustls::ServerConfig::builder_with_provider(
+            crate::net::tls_crypto::external_provider(),
+        )
         .with_protocol_versions(versions)
         .expect("versions")
         .with_no_client_auth()
@@ -1839,6 +1848,10 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn test_tls() -> TestTls {
+        test_tls_with_leaf(false)
+    }
+
+    pub(crate) fn test_tls_with_leaf(post_quantum: bool) -> TestTls {
         use rcgen::{
             BasicConstraints, CertificateParams, DistinguishedName, DnType,
             ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
@@ -1869,20 +1882,22 @@ pub(crate) mod test_support {
         leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         leaf.use_authority_key_identifier_extension = true;
         validity(&mut leaf);
-        let leaf_key = KeyPair::generate().expect("leaf key");
+        let leaf_key = if post_quantum {
+            KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("ML-DSA leaf key")
+        } else {
+            KeyPair::generate().expect("leaf key")
+        };
         let leaf_cert = leaf.signed_by(&leaf_key, &issuer).expect("leaf cert");
         let server = |chain: Vec<rustls::pki_types::CertificateDer<'static>>| {
-            rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .expect("versions")
-            .with_no_client_auth()
-            .with_single_cert(
-                chain,
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
-            )
-            .expect("server config")
+            rustls::ServerConfig::builder_with_provider(crate::net::tls_crypto::external_provider())
+                .with_safe_default_protocol_versions()
+                .expect("versions")
+                .with_no_client_auth()
+                .with_single_cert(
+                    chain,
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+                )
+                .expect("server config")
         };
         let config = server(vec![leaf_cert.der().clone()]);
         let chain_config = server(vec![leaf_cert.der().clone(), root_cert.der().clone()]);
@@ -4122,7 +4137,7 @@ mod tests {
 
     #[test]
     fn only_the_leaf_counts_in_a_chain() {
-        let pki = test_tls();
+        let pki = test_support::test_tls_with_leaf(true);
         // The root is the second certificate of the chain: its pin does not pass.
         let root_pin = TlsClient::pinned(&Pin::of_certificate(&pki.root)).expect("pinned");
         assert_refused_before_a_request_byte(
@@ -4143,6 +4158,33 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_client_refuses_classical_kex_before_any_request_byte() {
+        let (hybrid, der) = test_support::self_signed_tls(&[&rustls::version::TLS13]);
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let classical = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::clone(&hybrid.cert_resolver));
+        let tls = TlsClient::pinned(&Pin::of_certificate(&der)).unwrap();
+        assert_refused_before_a_request_byte(
+            pinned_post(Arc::new(classical), &tls),
+            "classical key exchange",
+        );
+    }
+
+    #[test]
+    fn a_pinned_client_refuses_classical_authentication_before_any_request_byte() {
+        let pki = test_tls();
+        let tls = TlsClient::pinned(&Pin::of_certificate(&pki.leaf)).unwrap();
+        assert_refused_before_a_request_byte(
+            pinned_post(pki.config, &tls),
+            "classical authentication despite correct pin",
+        );
+    }
+
+    #[test]
     fn a_pinned_client_offers_http11_alpn() {
         let (config, der) = test_support::self_signed_tls(&[&rustls::version::TLS13]);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -4159,11 +4201,15 @@ mod tests {
             let _ = read_request(&mut tls);
             let alpn = tls.conn.alpn_protocol().map(<[u8]>::to_vec);
             let version = tls.conn.protocol_version();
+            let group = tls
+                .conn
+                .negotiated_key_exchange_group()
+                .map(|group| group.name());
             let _ = tls.write_all(OK_ANSWER);
             let _ = tls.flush();
             tls.conn.send_close_notify();
             let _ = tls.conn.complete_io(&mut tls.sock);
-            (alpn, version)
+            (alpn, version, group)
         });
         let tls = TlsClient::pinned(&Pin::of_certificate(&der)).expect("pinned client");
         let response = post_json_with(
@@ -4177,9 +4223,10 @@ mod tests {
         )
         .expect("pinned exchange");
         assert_eq!(response.status, 200);
-        let (alpn, version) = server.join().expect("server");
+        let (alpn, version, group) = server.join().expect("server");
         assert_eq!(alpn.as_deref(), Some(b"http/1.1".as_slice()));
         assert_eq!(version, Some(rustls::ProtocolVersion::TLSv1_3));
+        assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
     }
 
     #[test]

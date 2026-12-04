@@ -121,6 +121,13 @@ impl Probe for SystemProbe {
     fn gateway_date(&self, gateway: &str) -> Option<u64> {
         let agent = ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
+                .tls_config(
+                    ureq::tls::TlsConfig::builder()
+                        .unversioned_rustls_crypto_provider(
+                            apassy::net::tls_crypto::external_provider(),
+                        )
+                        .build(),
+                )
                 .http_status_as_error(false)
                 .max_redirects(0)
                 .timeout_global(Some(std::time::Duration::from_secs(10)))
@@ -275,13 +282,10 @@ fn team_of(value: &Value) -> Option<TeamStatus> {
 
 /// The pin of the certificate in `front/` without opening its key: the pin is public.
 fn pin_on_disk(dir: &Path) -> Option<String> {
-    let der = super::config::read_small(
-        &dir.join(FRONT_DIR)
-            .join(apassy::net::certificate::CERT_FILE),
-    )
-    .ok()
-    .flatten()?;
-    Some(apassy::net::pin::certificate_pin(&der))
+    apassy::net::certificate::NodeCertificate::stored_pin(&dir.join(FRONT_DIR))
+        .ok()
+        .flatten()
+        .map(|pin| pin.text())
 }
 
 /// The service state of the node unit.

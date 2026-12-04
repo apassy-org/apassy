@@ -192,6 +192,7 @@ public struct RelayAccessRequest: Codable, Equatable, Identifiable, Sendable {
   public let state: String
   public let receipt: AccessReceipt?
   public let answer_key: String?
+  public let owner_approval: AccessOwnerApproval?
   public var id: String {
     "\(vault_id):\(card.vault_id):\(card.asker.device):\(card.request_id):\(card.qid):\(digest)"
   }
@@ -201,7 +202,8 @@ public struct RelayAccessRequest: Codable, Equatable, Identifiable, Sendable {
     digest: String,
     state: String,
     receipt: AccessReceipt?,
-    answer_key: String?
+    answer_key: String?,
+    owner_approval: AccessOwnerApproval? = nil
   ) {
     self.vault_id = vault_id
     self.card = card
@@ -209,6 +211,7 @@ public struct RelayAccessRequest: Codable, Equatable, Identifiable, Sendable {
     self.state = state
     self.receipt = receipt
     self.answer_key = answer_key
+    self.owner_approval = owner_approval
   }
 }
 public struct AccessRequestsSnapshot: Decodable, Sendable {
@@ -226,6 +229,18 @@ public struct PreparedAccessAnswer: Decodable, Sendable {
   public let digest: String
   public let needs_face_id: Bool
   public let retry_before: UInt64
+  public let owner_approval: AccessOwnerApproval?
+  public init(bytes: String, time: UInt64, digest: String, needs_face_id: Bool,
+              retry_before: UInt64, owner_approval: AccessOwnerApproval? = nil) {
+    self.bytes = bytes; self.time = time; self.digest = digest
+    self.needs_face_id = needs_face_id; self.retry_before = retry_before
+    self.owner_approval = owner_approval
+  }
+  public func validateApproval(for request: RelayAccessRequest, choice: AccessChoice) throws {
+    guard digest == request.digest, needs_face_id == (choice == .allow_once),
+          choice == .allow_once ? owner_approval == request.owner_approval : owner_approval == nil
+    else { throw VaultError(.notAllowed, "The approval requirement changed. Nothing was sent.") }
+  }
 }
 public struct SentAccessAnswer: Decodable, Sendable { public let sent: Bool }
 

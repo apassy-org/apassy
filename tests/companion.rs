@@ -113,7 +113,7 @@ fn client_config_with_alpn(
     versions: &[&'static rustls::SupportedProtocolVersion],
     alpn: &[&[u8]],
 ) -> Arc<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(versions)
         .expect("versions")
@@ -1990,6 +1990,113 @@ fn stopping_ends_the_listener_the_connections_and_the_window() {
 }
 
 // ----- the transport -----
+
+#[test]
+fn legacy_listener_retry_keeps_trust_until_explicit_reset_then_requires_pairing() {
+    let mut env = env();
+    let (item_id, _) = seed_vault(&env);
+    env.handle.stop();
+    let legacy = companion_support::install_legacy_certificate(&env.fx);
+    let phone = Phone::paired(&env, DEVICE);
+    let options = || {
+        let mut options = CompanionOptions::new(
+            Arc::clone(&env.fx.shared),
+            Arc::clone(&env.queue),
+            env.fx.gate.clone(),
+            "Test Mac",
+            "0.0.0-test",
+            Duration::from_secs(120),
+        );
+        options.allow_local_peers = true;
+        options.bind = Ipv4Addr::LOCALHOST;
+        options.port = Some(0);
+        options.link_hosts = Some(vec!["127.0.0.1".to_owned()]);
+        options
+    };
+    // Merely opening the vault or retrying startup cannot replace an enrolled pin.
+    for _ in 0..2 {
+        let error = start(options()).unwrap_err();
+        assert!(error.to_string().contains("Reset Pairing"), "{error}");
+        env.fx.with(|vault| {
+            assert_eq!(
+                vault.ensure_companion_certificate().unwrap().der,
+                legacy.der
+            );
+            assert_eq!(vault.companion_devices().unwrap().len(), 1);
+            assert_eq!(vault.reveal(item_id, "token").unwrap().expose(), CANARY);
+        });
+    }
+    // Only the explicit owner reset revokes the old identity and device authorization.
+    env.fx.with(|vault| {
+        assert_eq!(
+            vault.companion_certificate().unwrap().unwrap().der,
+            legacy.der
+        );
+        vault
+            .reset_companion_pairing()
+            .expect("owner explicitly resets pairing");
+        assert!(vault.companion_devices().unwrap().is_empty());
+        assert!(vault.companion_certificate().unwrap().is_none());
+        assert_eq!(vault.reveal(item_id, "token").unwrap().expose(), CANARY);
+    });
+    let replacement = start(options()).expect("fresh identity starts the listener");
+    env.handle = replacement;
+    env.client = client_config(env.handle.certificate_pin(), &[&rustls::version::TLS13]);
+    assert_ne!(env.handle.certificate_pin(), certificate_pin(&legacy.der));
+    let old_client = client_config(&certificate_pin(&legacy.der), &[&rustls::version::TLS13]);
+    assert!(
+        try_exchange(
+            env.handle.port(),
+            &old_client,
+            &http_request("GET", "/v1/status", &[], b"")
+        )
+        .is_err()
+    );
+    assert_eq!(env.get(&phone, "/v1/status").status, 401);
+
+    // The existing protocol's re-pair path still needs its code and owner proof.
+    // The retired desktop Wi-Fi UI directs users to Add a Device > iPhone instead.
+    let secret = env.open_window();
+    assert_eq!(
+        env.send(&json_post(
+            "/v1/pair",
+            &phone.pair_body("Test iPhone", &secret)
+        ))
+        .status,
+        200
+    );
+    let controller = env.handle.pairing();
+    let action = controller.submit_code(&phone.code(&secret)).unwrap();
+    let proof = env
+        .fx
+        .gate
+        .authorize(action, OwnerCheck::passphrase(PASS))
+        .unwrap();
+    controller.confirm(proof).unwrap();
+    assert_eq!(env.get(&phone, "/v1/status").status, 200);
+}
+
+#[test]
+fn fresh_companion_negotiates_hybrid_tls_with_ml_dsa_certificate() {
+    let env = env();
+    let mut tls = tls_stream(env.handle.port(), &env.client);
+    tls.write_all(&http_request("GET", "/v1/nothing", &[], b""))
+        .unwrap();
+    tls.flush().unwrap();
+    assert_eq!(read_answer(&mut tls).unwrap().status, 404);
+    assert_eq!(
+        tls.conn.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    assert_eq!(
+        tls.conn.negotiated_key_exchange_group().unwrap().name(),
+        rustls::NamedGroup::X25519MLKEM768
+    );
+    env.fx.with(|vault| {
+        let certificate = vault.companion_certificate().unwrap().unwrap();
+        apassy::net::tls_front::server_config(&certificate.der, &certificate.key).unwrap();
+    });
+}
 
 #[test]
 fn a_client_with_another_pin_cannot_connect() {

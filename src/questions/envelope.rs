@@ -32,7 +32,7 @@ pub const QUESTION_CARD_VERSION: u32 = 1;
 
 /// The largest plaintext of a card, an answer, and a settle (section 6.3).
 pub const MAX_CARD_BYTES: usize = 32_768;
-pub const MAX_ANSWER_BYTES: usize = 8192;
+pub const MAX_ANSWER_BYTES: usize = 16_384;
 pub const MAX_SETTLE_BYTES: usize = 1024;
 /// The ChaCha20-Poly1305 tag.
 pub const TAG_BYTES: usize = 16;
@@ -1946,5 +1946,28 @@ mod tests {
         assert!(Choice::ApproveAsDevelopment.valid_for(&question));
         assert!(Choice::ApproveAsProduction.valid_for(&question));
         assert!(Choice::Approve.valid_for(&question));
+    }
+}
+
+#[cfg(test)]
+mod pq_answer_bounds {
+    use super::*;
+    #[test]
+    fn pq_proof_and_existing_large_action_fit_the_bounded_carrier() {
+        let body = AnswerBody::new(
+            "qid",
+            "phone",
+            &Choice::ApproveInProject {
+                action: ActionKind::Deploy,
+                project_key: "p".repeat(4096),
+            },
+            &"a".repeat(64),
+            100,
+            &vec![7; 3313],
+        );
+        let bytes = body.to_plaintext().unwrap();
+        assert!(bytes.len() > 8192 && bytes.len() <= MAX_ANSWER_BYTES);
+        assert!(AnswerBody::parse(&bytes).is_some());
+        assert!(AnswerBody::parse(&vec![0; MAX_ANSWER_BYTES + 1]).is_none());
     }
 }

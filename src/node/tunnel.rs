@@ -3,7 +3,7 @@
 //!
 //! The node keeps one outbound WebSocket to Connect, `GET /v1/tunnel/node` with the
 //! account token and the subprotocol `apassy-tunnel-v1` (contract 3.2), over the
-//! platform TLS client (`TlsClient::platform`; plain HTTP on the loopback in tests).
+//! provisioned strict Connect service TLS (plain HTTP on the loopback in tests).
 //! Each binary message is one frame of the mux (contract 4); Connect opens streams, the
 //! node never does. Each stream is handed to the TLS front as an accepted connection of
 //! its kind ([`crate::net::tls_front::serve_connection`]):
@@ -685,10 +685,10 @@ fn tcp_to(addrs: &[SocketAddr], deadline: Instant) -> Result<TcpStream, Failure>
 }
 
 /// Open a connection to `destination` before `deadline`: plain TCP on the loopback, or
-/// TLS with `tls` (the platform roots in the product). The TLS handshake is done here.
+/// TLS with the provisioned service identity in `tls`. The TLS handshake is done here.
 pub fn open_socket(
     destination: &DestinationUrl,
-    tls: &TlsClient,
+    tls: Option<&TlsClient>,
     deadline: Instant,
 ) -> Result<Socket, Failure> {
     match destination {
@@ -708,6 +708,9 @@ pub fn open_socket(
             })
         }
         DestinationUrl::Https { host, port } => {
+            let tls = tls.ok_or_else(|| {
+                Failure::Offline("the Connect service identity is missing".to_owned())
+            })?;
             let addrs: Vec<SocketAddr> = (host.as_str(), *port)
                 .to_socket_addrs()
                 .map_err(offline)?
@@ -1528,8 +1531,6 @@ impl TunnelStatus {
 #[derive(Clone)]
 pub struct ConnectSetup {
     pub auth: Arc<dyn TunnelAuth>,
-    /// The TLS client of the Connect origin; `None`: the platform roots.
-    pub tls: Option<TlsClient>,
     /// ACME for the public certificate; `None`: no certificate is requested (public
     /// streams then fail their handshake: "No certificate yet").
     pub acme: Option<AcmeOptions>,
@@ -1553,12 +1554,11 @@ impl std::fmt::Debug for ConnectSetup {
 }
 
 impl ConnectSetup {
-    /// The setup of `auth` with the product's times, the platform TLS, and ACME at the
+    /// The setup of `auth` with the product's times, provisioned service TLS, and ACME at the
     /// configured directory.
     pub fn new(auth: Arc<dyn TunnelAuth>) -> Self {
         Self {
             auth,
-            tls: None,
             acme: Some(AcmeOptions::configured()),
             clock: Arc::new(SystemClock::default()),
             ping_interval: PING_INTERVAL,
@@ -1859,18 +1859,6 @@ fn run(
         });
         return;
     };
-    let tls = match &setup.tls {
-        Some(tls) => tls.clone(),
-        None => match TlsClient::platform() {
-            Ok(tls) => tls,
-            Err(error) => {
-                shared.set_state(TunnelState::Reconnecting {
-                    why: format!("TLS is not available: {error}"),
-                });
-                return;
-            }
-        },
-    };
     let host = destination.host_header();
     let pin = certificate.pin.text();
     let mut registered = registered;
@@ -1898,7 +1886,8 @@ fn run(
             let deadline = Instant::now() + CONNECT_DEADLINE;
             let mut opened: Option<Socket> = None;
             auth.with_token(&mut |token| {
-                let mut socket = open_socket(&destination, &tls, deadline)?;
+                let tls = crate::connect::client::service_tls(&origin).map_err(from_connect)?;
+                let mut socket = open_socket(&destination, tls.as_ref(), deadline)?;
                 *lock(&shared.connecting) = Some(Arc::clone(&socket.shutdown));
                 if stop.load(Ordering::SeqCst) {
                     (socket.shutdown)();

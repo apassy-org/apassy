@@ -117,7 +117,10 @@ pub fn execute(settings: &Settings, command: Command) -> Result<(), CliError> {
                 clean(&link.device_name),
                 clean(&words)
             );
-            let payload = body(&ConfirmRequest { safety: words })?;
+            let payload = body(&ConfirmRequest {
+                safety: words,
+                approval_enrollment_digest: None,
+            })?;
             let device: DeviceView = client.ok(
                 Method::Post,
                 &format!("{}/{id}/confirm", paths::DEVICE_LINKS),
@@ -180,7 +183,10 @@ pub fn execute(settings: &Settings, command: Command) -> Result<(), CliError> {
                 clean(&join.device_name),
                 clean(&words)
             );
-            let payload = body(&ConfirmRequest { safety: words })?;
+            let payload = body(&ConfirmRequest {
+                safety: words,
+                approval_enrollment_digest: None,
+            })?;
             let confirmed: JoinConfirmed = client.ok(
                 Method::Post,
                 &format!("{}/{id}/confirm", paths::JOINS),

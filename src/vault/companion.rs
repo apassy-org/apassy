@@ -172,7 +172,7 @@ fn device_from_parts(parts: (String, String, i64, Option<i64>)) -> VaultResult<C
     })
 }
 
-/// Make the certificate of the listener: ECDSA P-256, self-signed, valid for 20 years.
+/// Make the certificate of the listener: ML-DSA-65, self-signed, valid for 20 years.
 /// The phone pins the certificate by its hash and ignores its name and dates, so the
 /// long validity only keeps other TLS code quiet.
 fn generate_certificate() -> VaultResult<(Vec<u8>, Zeroizing<Vec<u8>>)> {
@@ -188,7 +188,7 @@ fn generate_certificate() -> VaultResult<(Vec<u8>, Zeroizing<Vec<u8>>)> {
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     params.not_before = now - Duration::days(1);
     params.not_after = now + Duration::days(365 * 20);
-    let key = KeyPair::generate().map_err(fail)?;
+    let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).map_err(fail)?;
     let cert = params.self_signed(&key).map_err(fail)?;
     Ok((cert.der().to_vec(), Zeroizing::new(key.serialize_der())))
 }
@@ -277,7 +277,8 @@ impl Vault {
     }
 
     /// The certificate of the listener. The first call makes it. It changes only after
-    /// [`Self::reset_companion_pairing`] or a restore.
+    /// [`Self::reset_companion_pairing`] or a restore. Existing legacy certificates are
+    /// returned unchanged: startup must never rotate a certificate pinned by a phone.
     pub fn ensure_companion_certificate(&mut self) -> VaultResult<CompanionCertificate> {
         if let Some(existing) = self.companion_certificate()? {
             return Ok(existing);

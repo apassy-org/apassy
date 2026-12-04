@@ -31,19 +31,23 @@ pub mod hub;
 pub mod ingress;
 pub mod joins;
 pub mod links;
+pub(crate) mod list_authority;
 pub mod mail;
 pub mod mcp;
 pub mod oauth;
 pub mod operator;
 pub mod peers;
+pub mod prelaunch_service;
 pub mod push;
 pub mod questions;
 pub mod rollback;
 pub mod runkeys;
 pub mod sessions;
+pub mod standalone_authority;
 pub mod store;
 pub mod stripe;
 pub mod sync;
+pub mod tls_carrier;
 pub mod tunnel;
 pub mod tunnel_routes;
 
@@ -720,6 +724,10 @@ impl Relay {
     /// background threads. A relay without the edge must listen on the loopback only
     /// (`RelayConfig::check_listeners`).
     pub fn start(config: RelayConfig) -> RelayResult<RunningRelay> {
+        Self::start_scoped(config, http::Scope::Node)
+    }
+
+    fn start_scoped(config: RelayConfig, scope: http::Scope) -> RelayResult<RunningRelay> {
         config.check_listeners()?;
         config.check_mode()?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -801,7 +809,7 @@ impl Relay {
             proxy: proxy.clone(),
             server,
             stop: stop.clone(),
-            scope: http::Scope::Node,
+            scope,
             limits: hub.config.limits,
             local_route: false,
         };

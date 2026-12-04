@@ -99,6 +99,17 @@ pub(crate) fn create_team_on_relay(
     device: &str,
     key: &DeviceKey,
 ) -> Result<CreatedTeam, SyncError> {
+    create_team_on_relay_with_root(url, team_code, team, device, key, None)
+}
+
+pub(crate) fn create_team_on_relay_with_root(
+    url: &RelayUrl,
+    team_code: &str,
+    team: &str,
+    device: &str,
+    key: &DeviceKey,
+    standalone_root: Option<&crate::sync::standalone_bootstrap::RootProposal>,
+) -> Result<CreatedTeam, SyncError> {
     #[derive(Serialize)]
     struct NewTeam<'a> {
         code: &'a str,
@@ -106,6 +117,9 @@ pub(crate) fn create_team_on_relay(
         owner: &'a str,
         device_name: &'a str,
         public_key: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        standalone_root: Option<&'a crate::sync::standalone_bootstrap::RootProposal>,
+        standalone_sync: bool,
     }
     #[derive(Deserialize)]
     struct Created {
@@ -124,6 +138,8 @@ pub(crate) fn create_team_on_relay(
                 owner: "owner",
                 device_name: &clean_name(device, "Mac"),
                 public_key: &key.public_key_b64u(),
+                standalone_root,
+                standalone_sync: standalone_root.is_some(),
             },
         ),
     )
@@ -654,47 +670,96 @@ fn keep_questions_membership(
     Ok(kept?)
 }
 
-/// Write the row of a device that this Mac confirmed through a device link of the team
-/// `team_id` (relay-questions-v1 section 5.2). The caller passed the owner check for
-/// `OwnerAction::ConfirmSyncDevice` of exactly this link. An iPhone or an Apple Watch
-/// sends its answer key with the link (`crate::questions::device_link`); its row gets a
-/// new UUID, the name of the link, the kind of the marker (`~` an iPhone, `~W` a watch,
-/// ADR 0039 §2), the relay key of the link as `sign_key`, the answer key, and its device
-/// number. A link without an answer key (a Mac) writes nothing: a Mac writes its own row
-/// after its own owner check. `AlreadyExists`: a key of the link is a key of a removed
-/// device.
+/// Legacy pairing has no post-quantum approval authority. Keep this entry point for
+/// old callers, but never create a phone/Watch row from its P-256 display-name key.
+/// A plain Mac membership writes no approval row here, as before.
 pub fn register_linked_device(
-    vault: &mut Vault,
-    team_id: &str,
-    relay_device_id: u64,
+    _vault: &mut Vault,
+    _team_id: &str,
+    _relay_device_id: u64,
     link_device_name: &str,
-    sign_key: &[u8],
+    _sign_key: &[u8],
 ) -> VaultResult<Option<TrustedDevice>> {
-    use crate::questions::device_link::{LinkedDeviceKind, split_linked_device_name};
-    let (name, found) = split_linked_device_name(link_device_name);
-    let Some((linked, answer_key)) = found else {
-        return Ok(None);
-    };
-    let (kind, fallback) = match linked {
-        LinkedDeviceKind::Iphone => (TrustedDeviceKind::Iphone, "iPhone"),
-        LinkedDeviceKind::Watch => (TrustedDeviceKind::Watch, "Apple Watch"),
-    };
-    let name = clean_name(&name, fallback);
-    // The number is checked first: a removal would make the new keys unusable.
-    if !valid_team_id(team_id) || relay_device_id == 0 {
+    if crate::questions::device_link::split_linked_device_name(link_device_name)
+        .1
+        .is_some()
+    {
         return Err(crate::vault::VaultError::new(VaultErrorKind::InvalidInput));
     }
-    if vault
-        .trusted_devices()?
-        .iter()
-        .any(|device| device.relay_devices.get(team_id) == Some(&relay_device_id))
+    Ok(None)
+}
+
+/// The product operation for enabling a new phone/Watch approval identity. The
+/// authenticated local QR channel, exact live owner proof and new-key possession are
+/// all checked here, immediately before the atomic registry/trusted-row write.
+/// It never upgrades or reclassifies an existing legacy row.
+pub fn register_approval_device(
+    vault: &mut Vault,
+    channel: &crate::relay::pairing::PairingChannel,
+    link: &crate::sync::PendingLink,
+    relay_device_id: u64,
+    proof: &crate::broker::approvals::OwnerProof,
+) -> VaultResult<TrustedDevice> {
+    let invalid = || crate::vault::VaultError::new(VaultErrorKind::InvalidInput);
+    let team = channel.team_id().ok_or_else(invalid)?;
+    let enrollment = link.approval_enrollment.as_ref().ok_or_else(invalid)?;
+    if link.standalone_enrollment.is_some()
+        || link.safety.is_none()
+        || link.expires_at
+            <= std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        || !channel.verify_approval_enrollment(
+            team,
+            &link.public_key,
+            &link.device_name,
+            enrollment,
+        )
     {
-        return Err(crate::vault::VaultError::new(VaultErrorKind::AlreadyExists));
+        return Err(invalid());
     }
+    let action = crate::broker::approvals::OwnerAction::ConfirmSyncDevice {
+        link_id: link.id,
+        device_name: link.device_name.clone(),
+        public_key: link.public_key.clone(),
+        approval_enrollment_digest: link.enrollment_digest(),
+    };
+    proof
+        .check(&action, &vault.epoch())
+        .map_err(|_| invalid())?;
+    let team_id = team;
+    let link_device_name = &link.device_name;
+    let sign_key = &link.public_key;
+    use crate::questions::device_link::{LinkedDeviceKind, split_linked_device_name};
+    let (name, found) = split_linked_device_name(link_device_name);
+    let (kind, answer_key) = found.ok_or_else(invalid)?;
+    let kind = match kind {
+        LinkedDeviceKind::Iphone => TrustedDeviceKind::Iphone,
+        LinkedDeviceKind::Watch => TrustedDeviceKind::Watch,
+    };
     let uuid = new_device_uuid()?;
-    vault.register_trusted_device(&uuid, &name, kind, sign_key, Some(&answer_key))?;
-    vault.set_trusted_device_relay_id(&uuid, team_id, relay_device_id)?;
-    vault.trusted_device(&uuid)
+    let vault_id = vault.sync_identity()?.vault_id;
+    let stored = crate::vault::OwnerApprovalEnrollment {
+        v: 2,
+        account: format!("questions-vault:{vault_id}"),
+        team: team_id.to_owned(),
+        vault: vault_id,
+        device: uuid.clone(),
+        relay_device_id,
+        epoch: enrollment.epoch,
+        key_id: enrollment.key_id.clone(),
+        public_key: enrollment.public_key_bytes().ok_or_else(invalid)?,
+    };
+    vault.register_owner_confirmed_approval_device(
+        &uuid,
+        &name,
+        kind,
+        sign_key,
+        &answer_key,
+        team_id,
+        relay_device_id,
+        stored,
+    )
 }
 
 /// Whether the questions membership of the vault is a notifications-only team: it has
@@ -967,56 +1032,37 @@ mod tests {
         }
     }
 
-    /// The marker of the confirmed link picks the kind of the row (ADR 0039 §2): `~W` a
-    /// watch, `~` an iPhone; a name without a valid key writes nothing.
     #[test]
-    fn a_linked_device_row_takes_the_kind_of_its_marker() {
+    fn legacy_pairing_cannot_create_phone_or_watch_authority_in_fresh_or_old_vaults() {
         use crate::questions::device_link::{link_device_name, watch_link_device_name};
         let dir = tempfile::TempDir::new().unwrap();
         let mut vault = Vault::create(&dir.path().join("l.db"), "synthetic-link-pass").unwrap();
         vault.unlock("synthetic-link-pass").unwrap();
-        let team = "t_7k2m5q4x3c";
-        let (watch_relay, watch_answer) = (
-            DeviceKey::generate().unwrap(),
-            DeviceKey::generate().unwrap(),
-        );
-        let name = watch_link_device_name("Test Watch", watch_answer.public_key()).unwrap();
-        let watch = register_linked_device(&mut vault, team, 5, &name, watch_relay.public_key())
-            .unwrap()
-            .unwrap();
-        assert_eq!(watch.kind, TrustedDeviceKind::Watch);
-        assert_eq!(watch.name, "Test Watch");
-        assert_eq!(watch.sign_key, watch_relay.public_key());
-        assert_eq!(watch.answer_key.as_deref(), Some(watch_answer.public_key()));
-        assert_eq!(watch.relay_devices.get(team), Some(&5));
-
-        let (phone_relay, phone_answer) = (
-            DeviceKey::generate().unwrap(),
-            DeviceKey::generate().unwrap(),
-        );
-        let name = link_device_name("Test iPhone", phone_answer.public_key()).unwrap();
-        let phone = register_linked_device(&mut vault, team, 6, &name, phone_relay.public_key())
-            .unwrap()
-            .unwrap();
-        assert_eq!(phone.kind, TrustedDeviceKind::Iphone);
-        assert_eq!(phone.name, "Test iPhone");
-        assert_eq!(phone.answer_key.as_deref(), Some(phone_answer.public_key()));
-
-        // A Mac, and a watch marker with a point off the curve: no row.
-        let other = DeviceKey::generate().unwrap();
-        let mut off = [0xffu8; 33];
-        off[0] = 0x02;
-        for name in [
-            "Mac mini".to_owned(),
-            format!("Test Watch ~W{}", crate::sync::encode_b64u(&off)),
-        ] {
+        let key = DeviceKey::generate().unwrap();
+        let answer = DeviceKey::generate().unwrap();
+        for reopened in [false, true] {
+            if reopened {
+                vault.lock().unwrap();
+                vault.unlock("synthetic-link-pass").unwrap();
+            }
+            for name in [
+                link_device_name("Phone", answer.public_key()).unwrap(),
+                watch_link_device_name("Watch", answer.public_key()).unwrap(),
+            ] {
+                assert!(
+                    register_linked_device(&mut vault, "t_7k2m5q4x3c", 5, &name, key.public_key())
+                        .is_err()
+                );
+            }
+            assert!(vault.trusted_devices().unwrap().is_empty());
+            // Plain membership does not invent an approving row or reclassify the caller.
             assert_eq!(
-                register_linked_device(&mut vault, team, 7, &name, other.public_key()).unwrap(),
-                None,
-                "{name}"
+                register_linked_device(&mut vault, "t_7k2m5q4x3c", 7, "Mac mini", key.public_key())
+                    .unwrap(),
+                None
             );
+            assert!(vault.trusted_devices().unwrap().is_empty());
         }
-        assert_eq!(vault.trusted_devices().unwrap().len(), 2);
     }
 
     #[test]

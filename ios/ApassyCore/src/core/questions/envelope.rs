@@ -22,7 +22,7 @@ const DIGEST_TAG: &str = "apassy-question-v2";
 
 /// The largest plaintexts (section 6.3).
 pub const MAX_CARD_BYTES: usize = 32_768;
-pub const MAX_ANSWER_BYTES: usize = 8_192;
+pub const MAX_ANSWER_BYTES: usize = 16_384;
 pub const MAX_SETTLE_BYTES: usize = 1_024;
 const TAG_BYTES: usize = 16;
 

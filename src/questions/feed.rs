@@ -49,7 +49,9 @@ use zeroize::Zeroizing;
 use super::client::{FeedActionRecord, FeedRecord, MAX_WAIT, QuestionsError};
 use super::envelope::{Sealed, new_nonce, parse_decimal, valid_qid};
 use super::worker::{Active, Shared, lock, unix_now};
-use crate::broker::approvals::{OwnerAction, OwnerAuthError, OwnerCheck, verify_remote_action};
+use crate::broker::approvals::{
+    OwnerAction, OwnerAuthError, OwnerCheck, verify_remote_action_enrolled,
+};
 use crate::sync::decode_b64u;
 use crate::sync::relay_http::Cancel;
 use crate::vault::exceptions::{AgentException, ExceptionKind, MAX_AGENT_NOTE_BYTES};
@@ -92,7 +94,14 @@ pub const REMOVE_EXCEPTION: &str = "remove_exception";
 
 /// The largest plaintexts (section 6.3).
 pub const MAX_FEED_BYTES: usize = 262_128;
-pub const MAX_ACTION_BYTES: usize = 4096;
+const LEGACY_ACTION_BYTES: usize = 4096;
+const LEGACY_SIGNATURE_TEXT_BYTES: usize = 96;
+/// Canonical unpadded b64u of APQ2 plus one ML-DSA-65 signature.
+const OWNER_SIGNATURE_TEXT_BYTES: usize =
+    ((4 + super::owner_approval_v2::SIGNATURE_BYTES) * 4 + 2) / 3;
+/// Only the signature wrapper grows; action fields retain the original budget.
+pub const MAX_ACTION_BYTES: usize =
+    LEGACY_ACTION_BYTES + OWNER_SIGNATURE_TEXT_BYTES - LEGACY_SIGNATURE_TEXT_BYTES;
 pub const MAX_SETTLE_BYTES: usize = 1024;
 /// The plaintext of a feed behind a Worker older than the contract (section 14.2): 95 KiB,
 /// so the body (the b64u of the ciphertext and the other fields) stays within the old
@@ -915,7 +924,7 @@ pub struct ActionBody {
     /// v2: the digest of the names the owner saw (section 9.3). Absent in v1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub names: Option<String>,
-    /// The DER ECDSA signature over the action string, as b64u.
+    /// Canonical b64u: an enrolled APQ2 owner proof, or a relay signature for tightening.
     pub signature: String,
 }
 
@@ -949,7 +958,7 @@ impl ActionBody {
     /// The plaintext: one JSON object, at most [`MAX_ACTION_BYTES`].
     pub fn to_plaintext(&self) -> Option<Zeroizing<Vec<u8>>> {
         let bytes = Zeroizing::new(serde_json::to_vec(self).ok()?);
-        (bytes.len() <= MAX_ACTION_BYTES).then_some(bytes)
+        (bytes.len() <= MAX_ACTION_BYTES && self.within_field_budget(bytes.len())).then_some(bytes)
     }
 
     /// Parse an action plaintext: exactly the fields, the kind of v1, and either `v` 1
@@ -963,7 +972,19 @@ impl ActionBody {
             None => body.v == VERSION,
             Some(names) => body.v == ACTION_VERSION_NAMES && valid_names(names),
         };
-        (version && body.kind == REMOVE_EXCEPTION).then_some(body)
+        let canonical_bytes = serde_json::to_vec(&body).ok()?;
+        (version
+            && body.kind == REMOVE_EXCEPTION
+            && body.within_field_budget(canonical_bytes.len()))
+        .then_some(body)
+    }
+
+    fn within_field_budget(&self, encoded_len: usize) -> bool {
+        self.signature.len() <= OWNER_SIGNATURE_TEXT_BYTES
+            && encoded_len
+                .saturating_sub(self.signature.len())
+                .saturating_add(LEGACY_SIGNATURE_TEXT_BYTES)
+                <= LEGACY_ACTION_BYTES
     }
 
     /// The signed fields of the body for `team_id`, when each has its form. The
@@ -1214,7 +1235,11 @@ pub fn open_action(
     }
     let removal = body.removal(&target.team_id).ok_or(BAD_FORM)?;
     let signature = decode_b64u(&body.signature)
-        .filter(|signature| !signature.is_empty() && signature.len() <= 72)
+        .filter(|signature| {
+            !signature.is_empty()
+                && signature.len() <= super::owner_approval_v2::SIGNATURE_BYTES + 4
+                && crate::sync::encode_b64u(signature) == body.signature
+        })
         .ok_or(BAD_FORM)?;
     if removal.to != target.me.uuid {
         return Err(OTHER_TARGET);
@@ -1997,9 +2022,25 @@ impl Shared {
         // 8. The signature with the key of the kind, before anything that names the sender
         // in Activity for what the action says: the answer key for a removal that gives
         // authority back, the device key for an `only` row.
-        if let Err(error) =
-            verify_remote_action(&opened.sender, removal, &opened.signature, unix_now())
-        {
+        let verified = {
+            let mut guard = lock(&self.vault);
+            let Some(vault) = Self::vault_of(&mut guard, active) else {
+                return Handled::Aborted;
+            };
+            vault
+                .owner_approval_enrollment(&opened.sender.uuid)
+                .map_err(|_| OwnerAuthError::RemoteRejected)
+                .and_then(|enrollment| {
+                    verify_remote_action_enrolled(
+                        &opened.sender,
+                        enrollment.as_ref(),
+                        removal,
+                        &opened.signature,
+                        unix_now(),
+                    )
+                })
+        };
+        if let Err(error) = verified {
             return self.refuse_action(
                 active,
                 record,

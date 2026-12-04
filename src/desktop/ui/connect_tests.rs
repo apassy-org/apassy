@@ -32,7 +32,7 @@ use crate::connect::{
 use crate::desktop::DesktopApp;
 use crate::node::tunnel::{AccountAuth, Failure, TunnelAuth};
 
-/// The fake Connect reads the app's sync module under this name.
+use crate::connect as connect_api;
 use crate::sync as relay_api;
 #[path = "../../../tests/common/fake_connect.rs"]
 pub(super) mod fake_connect;
@@ -79,6 +79,9 @@ impl fake_connect::StoreRelay for crate::desktop::fake_relay::FakeRelay {
     }
     fn set_store_guard(&self, guard: fake_connect::StoreGuard) {
         crate::desktop::fake_relay::FakeRelay::set_store_guard(self, guard);
+    }
+    fn set_store_sync_verifier(&self, verifier: fake_connect::StoreSyncVerifier) {
+        crate::desktop::fake_relay::FakeRelay::set_store_sync_verifier(self, verifier);
     }
 }
 
@@ -217,7 +220,7 @@ pub(super) fn create_account(ctx: &egui::Context, app: &mut DesktopApp, name: &s
     let Some(Sheet::Recovery { words, .. }) = &app.ui.connect.sheet else {
         unreachable!();
     };
-    assert_eq!(words.split_whitespace().count(), 16, "16 words, once");
+    assert_eq!(words.split_whitespace().count(), 32, "32 words, once");
     choose(ctx, app, SheetChoice::Done);
     until(ctx, app, "the account", |app| shown(app).is_some());
     shown(app).expect("account").account_id
@@ -1125,6 +1128,7 @@ fn the_plan_row_shows_its_whole_status_at_the_settings_width() {
     ] {
         let view = ConnectView {
             shown: Shown::Account(Account {
+                protection: super::connect::AccountProtection::Login,
                 account_id: "acc_k7m2q4x3ca".to_owned(),
                 name: "Rafal".to_owned(),
                 email: Some("synthetic@example.test".to_owned()),
@@ -1197,6 +1201,7 @@ fn every_state_of_the_plan_row() {
         };
         let view = ConnectView {
             shown: Shown::Account(Account {
+                protection: super::connect::AccountProtection::Login,
                 account_id: "acc_k7m2q4x3ca".to_owned(),
                 name: "Rafal".to_owned(),
                 email: None,
@@ -2547,7 +2552,7 @@ fn an_account_without_a_seen_recovery_code_says_so_until_a_new_code() {
     let Some(Sheet::Recovery { words, .. }) = &app.ui.connect.sheet else {
         unreachable!();
     };
-    assert_eq!(words.split_whitespace().count(), 16, "16 words, once");
+    assert_eq!(words.split_whitespace().count(), 32, "32 words, once");
     assert_ne!(connect.recovery_key(&account_id), before);
     choose(&ctx, &mut app, SheetChoice::Done);
     // "I Saved It" ends the line.
@@ -3227,7 +3232,7 @@ fn a_recovery_asks_the_owner_then_shows_the_new_code_and_the_deleted_copies() {
         unreachable!();
     };
     assert_eq!(shown_id, &account_id);
-    assert_eq!(words.split_whitespace().count(), 16, "16 words, once");
+    assert_eq!(words.split_whitespace().count(), 32, "32 words, once");
     assert_ne!(words.as_str(), old.as_str());
     let new = words.clone();
     let painted = text(&ctx, &mut app);
@@ -3489,6 +3494,7 @@ fn the_recovery_is_not_offered_with_an_account_file() {
 #[test]
 fn the_recovery_rows_fit_their_column_at_each_width() {
     let account = Account {
+        protection: super::connect::AccountProtection::Login,
         account_id: "acc_k7m2q4x3ca".to_owned(),
         name: "Aleksandra Nowak-Kowalska".to_owned(),
         email: None,
@@ -3666,6 +3672,7 @@ fn menu_account(member: bool, this_listed: bool) -> Account {
         devices.insert(0, device("Desktop", true));
     }
     Account {
+        protection: super::connect::AccountProtection::Login,
         account_id: "acc_k7m2q4x3ca".to_owned(),
         name: "Alex".to_owned(),
         email: None,
@@ -4159,4 +4166,69 @@ fn a_replaced_recovery_code_says_more_behind_its_info_button() {
     ] {
         assert!(text.contains(line), "{line} in {text}");
     }
+}
+
+#[test]
+fn account_protection_steps_require_explicit_actions_and_stop_when_locked() {
+    use super::connect::AccountProtection;
+    for (step, label, expected) in [
+        (
+            AccountProtection::Login,
+            "Strengthen sign-in…",
+            Action::EnablePqLogin,
+        ),
+        (
+            AccountProtection::Recovery,
+            super::connect::NEW_CODE,
+            Action::NewRecoveryCode,
+        ),
+        (
+            AccountProtection::SaveRecovery,
+            super::connect::NEW_CODE,
+            Action::NewRecoveryCode,
+        ),
+        (
+            AccountProtection::Checkpoint,
+            "Confirm authority…",
+            Action::EnablePqAuthority,
+        ),
+        (
+            AccountProtection::Pending,
+            super::connect::ASK_AGAIN,
+            Action::SignIn,
+        ),
+    ] {
+        for locked in [false, true] {
+            let mut account = menu_account(false, true);
+            account.protection = step;
+            let view = menu_view(account, locked, false);
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                nodes = section_frame(&ctx, &view, Vec::new()).1;
+            }
+            assert_eq!(
+                click_node(&ctx, &view, &nodes, label),
+                (!locked).then(|| expected.clone()),
+                "{step:?}"
+            );
+        }
+    }
+    let request = crate::desktop::owner_check::OwnerRequest::EnableConnectPqAuthority {
+        account_id: "acc_k7m2q4x3ca".into(),
+        list_version: 7,
+        list_head: "verified-head".into(),
+        root_fingerprint: "1122 3344 5566".into(),
+    };
+    assert_eq!(
+        request.action(),
+        crate::broker::approvals::OwnerAction::EnableConnectPqAuthority {
+            account_id: "acc_k7m2q4x3ca".into(),
+            list_version: 7,
+            list_head: "verified-head".into(),
+            root_fingerprint: "1122 3344 5566".into(),
+        }
+    );
+    assert!(request.action().needs_fresh_local_check());
 }

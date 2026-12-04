@@ -640,7 +640,7 @@ impl ServerCertVerifier for Capture {
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    apassy::net::tls_crypto::external_provider()
 }
 
 /// A TLS handshake over `transport` to `server_name`; the leaf the server showed, or the

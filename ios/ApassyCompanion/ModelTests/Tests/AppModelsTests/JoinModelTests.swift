@@ -11,6 +11,28 @@ import Testing
 struct JoinModelTests {
     private let link = "https://apassy-relay.example/link#apassy_lnk_abc123"
 
+    @Test("cancellation displays admitted writer revocation instead of dismissing")
+    func cancelAdmittedWriter() async {
+        let fixture = Fixture()
+        fixture.model.handleCode(link)
+        await fixture.model.start()
+        let message = "Remove this admitted iPhone on the owner Mac. Its protected proposal is retained."
+        await fixture.service.failNextJoinCancel(VaultError(.joinOwnerRevocationRequired, message))
+        await fixture.model.cancel()
+        #expect(fixture.cancelled == 0)
+        #expect(fixture.model.step == .failed(title: "Remove this iPhone on the owner Mac", message: message))
+        #expect(!fixture.model.offersICloud)
+    }
+
+    @Test("an uncertain cancellation preserves its warning before switching flows")
+    func cancellationUncertain() async {
+        let fixture = Fixture()
+        await fixture.service.failNextJoinCancel(VaultError(.relayUnreachable, "Retry the same code after reconnecting."))
+        #expect(await fixture.model.endJoin() == false)
+        #expect(fixture.cancelled == 0)
+        #expect(fixture.model.step == .failed(title: "Could not cancel this join", message: "Retry the same code after reconnecting."))
+    }
+
     @MainActor
     final class Fixture {
         let service = PreviewVaultService(empty: true)

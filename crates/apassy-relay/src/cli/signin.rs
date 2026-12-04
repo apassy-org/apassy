@@ -25,6 +25,7 @@ fn challenge_before(
     deadline: Instant,
 ) -> Result<Challenge, CallError> {
     let request = ChallengeRequest {
+        standalone_sync: false,
         team_id: team.clone(),
         public_key: key.public_key_b64(),
     };
@@ -75,6 +76,9 @@ fn token_before(
         .sign(&message)
         .map_err(|_| CallError::Usage("Cannot sign with the device key.".into()))?;
     let request = TokenRequest {
+        standalone_sync: false,
+        standalone_authority_head: None,
+        standalone_signature: None,
         team_id: team.clone(),
         public_key,
         nonce: challenge.nonce,

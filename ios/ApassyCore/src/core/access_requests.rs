@@ -30,6 +30,7 @@ pub(super) struct PreparedAccess {
     selected: Option<String>,
     drops: u64,
     devices: Vec<TrustedDevice>,
+    owner_approval: Option<apassy::vault::OwnerApprovalEnrollment>,
     started: Instant,
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -268,6 +269,12 @@ impl Core {
         // The own row is of the kind of this device: `iphone`, or `watch` on an Apple
         // Watch (ADR 0039 section 2).
         let own = using.keys.own_row_as(self.role)?;
+        if input.kind == access::Choice::AllowOnce && using.keys.owner_approval.is_none() {
+            return Err(CoreError::new(
+                "owner_approval_required",
+                "Reconnect this device with owner approval to allow access. Nothing was sent.",
+            ));
+        }
         if own.relay_devices.get(&using.keys.team_id) != Some(&using.keys.device_id)
             || own.sign_key != using.member.public_key()
             || (input.kind == access::Choice::AllowOnce
@@ -322,7 +329,8 @@ impl Core {
                             });
                             rows.push(json!({"vault_id":vault,"card":card.card,"digest":card.digest,
                                 "state":state_of(record,now()),"receipt":receipt,
-                                "answer_key":own.and_then(|d|d.answer_key).map(|k|encode_b64u(&k))}));
+                                "answer_key":own.as_ref().and_then(|d|d.answer_key.as_ref()).map(|k|encode_b64u(k)),
+                                "owner_approval":context.keys.owner_approval.as_ref().map(|e| owner_approval_view(e,self.role))}));
                         }
                     }
                 }
@@ -368,8 +376,11 @@ impl Core {
                 }
                 let (using, _r, card) = self.access_open(&input)?;
                 let own = using.keys.own_row_as(self.role)?;
-                let answer = access::Answer::prepare(&card, &own.uuid, input.kind, now())
+                let mut answer = access::Answer::prepare(&card, &own.uuid, input.kind, now())
                     .map_err(|_| unavailable())?;
+                if input.kind == access::Choice::AllowOnce {
+                    answer.v = 2;
+                }
                 let bytes = answer.message(&card).map_err(|_| unavailable())?;
                 let (g, _) = self.access_guards(&using.vault_id)?;
                 if g.entries
@@ -385,13 +396,14 @@ impl Core {
                     selected,
                     drops: state.drops,
                     devices: using.keys.devices.clone(),
+                    owner_approval: using.keys.owner_approval.clone(),
                     started: Instant::now(),
                 };
                 state
                     .access_prepared
                     .insert((using.vault_id, input.qid), prepared);
                 Ok(ok(
-                    &json!({"bytes":encode_b64u(&bytes),"time":answer.time,"digest":answer.digest,"needs_face_id":input.kind==access::Choice::AllowOnce,"retry_before":answer.retry_before()}),
+                    &json!({"bytes":encode_b64u(&bytes),"time":answer.time,"digest":answer.digest,"needs_face_id":input.kind==access::Choice::AllowOnce,"retry_before":answer.retry_before(),"owner_approval":if input.kind==access::Choice::AllowOnce { using.keys.owner_approval.as_ref().map(|e| owner_approval_view(e,self.role)) } else {None}}),
                 ))
             }
             "access_request_answer" => {
@@ -423,6 +435,7 @@ impl Core {
                     || prepared.selected != guard(&self.list).selected
                     || prepared.drops != guard(&self.questions).drops
                     || prepared.devices != using.keys.devices
+                    || prepared.owner_approval != using.keys.owner_approval
                     || prepared.started.elapsed() >= Duration::from_secs(50)
                     || now() >= answer.retry_before()
                 {
@@ -432,12 +445,11 @@ impl Core {
                 let own = using.keys.own_row_as(self.role)?;
                 if answer.kind == access::Choice::AllowOnce {
                     answer.signature = input.signature.ok_or_else(unavailable)?;
-                    answer
-                        .verify(
-                            &card,
-                            own.answer_key.as_deref().ok_or_else(unavailable)?,
-                            now(),
-                        )
+                    let enrollment = using.keys.owner_approval.as_ref().ok_or_else(||
+                        CoreError::new("owner_approval_required",
+                            "Reconnect this device with owner approval to allow access. Nothing was sent."))?;
+                    enrollment
+                        .verify_access(own.kind, &card, &answer, now())
                         .map_err(|_| unavailable())?;
                 } else {
                     if input.signature.is_some() {
@@ -454,7 +466,11 @@ impl Core {
                     .contexts
                     .get(&using.vault_id)
                     .filter(|c| Arc::ptr_eq(&c.member, &using.member))
-                    .is_some_and(|c| c.keys.devices == using.keys.devices && !c.keys.is_removed());
+                    .is_some_and(|c| {
+                        c.keys.devices == using.keys.devices
+                            && c.keys.owner_approval == using.keys.owner_approval
+                            && !c.keys.is_removed()
+                    });
                 if !live
                     || !storage_lock
                         .access_prepared

@@ -1034,7 +1034,7 @@ fn binary_account(url: &str, origin: &str) -> String {
     let key = DeviceKey::generate().unwrap();
     let account = connect::new_account_id();
     let public_key = key.public_key_b64();
-    let recovery_key = device::RecoveryKey::from_code(&[9u8; 16])
+    let recovery_key = device::RecoveryKey::from_code(&[9u8; 32])
         .unwrap()
         .public_key_b64();
     let signature = key
@@ -1060,14 +1060,11 @@ fn binary_account(url: &str, origin: &str) -> String {
         assert_eq!(status, 200, "{path}: {value}");
         value["result"].clone()
     };
-    call(
-        "POST",
-        "/v1/account",
-        None,
-        &json!({"account_id": account, "name": "Ada", "device_name": device_name,
-                "platform": "mac", "public_key": public_key, "recovery_key": recovery_key,
-                "signature": encode_b64(&signature), "statement": encode_b64(&statement)}),
-    );
+    let mut body = json!({"account_id": account, "name": "Ada", "device_name": device_name,
+        "platform": "mac", "public_key": public_key, "recovery_key": recovery_key,
+        "signature": encode_b64(&signature), "statement": encode_b64(&statement)});
+    connect::login_pq::sign_creation(origin, &key, &mut body);
+    call("POST", "/v1/account", None, &body);
     let challenge = call(
         "POST",
         "/v1/account/challenge",
@@ -1076,13 +1073,10 @@ fn binary_account(url: &str, origin: &str) -> String {
     );
     let nonce = challenge["nonce"].as_str().unwrap();
     let message = device::account_sign_in_message(origin, &account, &public_key, nonce);
-    let granted = call(
-        "POST",
-        "/v1/account/token",
-        None,
-        &json!({"account_id": account, "public_key": public_key, "nonce": nonce,
-                "signature": encode_b64(&key.sign(&message).unwrap())}),
-    );
+    let mut body = json!({"account_id": account, "public_key": public_key, "nonce": nonce,
+        "signature": encode_b64(&key.sign(&message).unwrap())});
+    connect::login_pq::add_token_proof(origin, &account, &key, &challenge, &mut body);
+    let granted = call("POST", "/v1/account/token", None, &body);
     granted["token"].as_str().unwrap().to_string()
 }
 

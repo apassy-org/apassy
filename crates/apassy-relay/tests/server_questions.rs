@@ -633,20 +633,23 @@ fn limits_sizes_and_forms() {
             Some(&json!({"v": 1, "key_id": key_id, "nonce": ANSWER_NONCE, "ciphertext": encode_b64(&ciphertext)})),
         )
     };
-    let (status, value) = send(vec![2; 8_209], KEY_ID);
+    let (status, value) = send(vec![2; questions::MAX_ANSWER_BYTES + 1], KEY_ID);
     assert_eq!((status, code(&value)), (413, "payload_too_large"));
     // The size comes before the qid is looked up.
     let (status, value) = relay.call(
         "POST",
         &format!("/v1/questions/{}/answers", qid(9)),
         Some(&phone.token),
-        Some(&sealed(ANSWER_NONCE, &encode_b64(&[2; 8_209]))),
+        Some(&sealed(
+            ANSWER_NONCE,
+            &encode_b64(&vec![2; questions::MAX_ANSWER_BYTES + 1]),
+        )),
     );
     assert_eq!((status, code(&value)), (413, "payload_too_large"));
     let (status, value) = send(vec![2; 20], "0000000000000000");
     assert_eq!((status, code(&value)), (400, "invalid_request"));
     for _ in 0..3 {
-        assert_eq!(send(vec![2; 8_208], KEY_ID).0, 200);
+        assert_eq!(send(vec![2; questions::MAX_ANSWER_BYTES], KEY_ID).0, 200);
     }
     let (status, value) = send(vec![2; 20], KEY_ID);
     assert_eq!((status, code(&value)), (403, "too_many_answers"));
@@ -1498,16 +1501,13 @@ fn question_storage_has_a_budget_and_ended_questions_lose_their_ciphertext() {
             .unwrap()
             .contains("question_bytes")
     );
-    // Answers count too: three full answers fit, a fourth does not.
+    // Answers count too: three legacy-size answers fit, a fourth does not.
     let full_answer = |n: u8| {
         relay.call(
             "POST",
             &format!("/v1/questions/{}/answers", qid(n)),
             Some(&phone.token),
-            Some(&sealed(
-                ANSWER_NONCE,
-                &encode_b64(&vec![2; questions::MAX_ANSWER_BYTES]),
-            )),
+            Some(&sealed(ANSWER_NONCE, &encode_b64(&vec![2; 8_208]))),
         )
     };
     for _ in 0..3 {

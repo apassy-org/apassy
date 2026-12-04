@@ -146,6 +146,17 @@ pub struct PendingLink {
     /// for a link of a code that this Mac does not hold (a link that the relay made
     /// before that code): it can only be refused.
     pub safety: Option<String>,
+    pub approval_enrollment: Option<crate::questions::device_link::ApprovalLinkEnrollment>,
+    pub standalone_enrollment: Option<super::standalone_pair::Enrollment>,
+}
+
+impl PendingLink {
+    pub fn enrollment_digest(&self) -> Option<String> {
+        self.standalone_enrollment
+            .as_ref()
+            .and_then(|e| e.digest())
+            .or_else(|| self.approval_enrollment.as_ref().and_then(|e| e.digest()))
+    }
 }
 
 #[derive(Deserialize)]
@@ -157,6 +168,10 @@ struct LinkView {
     created_at: u64,
     #[serde(default)]
     expires_at: u64,
+    #[serde(default)]
+    pub approval_enrollment: Option<crate::questions::device_link::ApprovalLinkEnrollment>,
+    #[serde(default)]
+    standalone_enrollment: Option<super::standalone_pair::Enrollment>,
 }
 
 /// `request` of a device call, bound to `session`: a lock ends it at once.
@@ -172,7 +187,7 @@ fn ended<T>(session: &Session, result: Result<T, ApiError>) -> Result<T, SyncErr
 
 impl RelaySync {
     /// The session of `key`: the one in memory, or one from the unlocked vault.
-    fn session_from(&self, key: KeySource<'_>) -> Result<Arc<Session>, SyncError> {
+    pub(super) fn session_from(&self, key: KeySource<'_>) -> Result<Arc<Session>, SyncError> {
         match key {
             KeySource::Vault(vault) => self.session(vault),
             KeySource::Memory => super::lock(&self.session)
@@ -191,6 +206,21 @@ impl RelaySync {
     /// `POST /v1/devices/links`: a new link code for another Mac.
     pub fn create_link<'a>(&self, key: impl Into<KeySource<'a>>) -> Result<LinkCode, SyncError> {
         let session = self.session_from(key.into())?;
+        if !session.key.is_account() {
+            session.require_standalone_sync()?;
+            let saved = super::super::standalone_store::platform_load_authenticated(
+                session.url.as_str(),
+                &session.team_id,
+                session.device_id().ok_or(SyncError::NotEnabled)?,
+                session.key.public_key(),
+            )
+            .map_err(|_| SyncError::StandaloneEnrollmentRequired)?
+            .ok_or(SyncError::StandaloneEnrollmentRequired)?;
+            if saved.owner.is_none() {
+                return Err(SyncError::StandaloneEnrollmentRequired);
+            }
+            session.publish_authority(&saved.authority)?;
+        }
         #[derive(Deserialize)]
         struct Created {
             secret: String,
@@ -261,6 +291,8 @@ impl RelaySync {
             links.push(PendingLink {
                 id: view.id,
                 device_name: view.device_name,
+                approval_enrollment: view.approval_enrollment,
+                standalone_enrollment: view.standalone_enrollment,
                 public_key,
                 created_at: view.created_at,
                 expires_at: view.expires_at,
@@ -279,6 +311,16 @@ impl RelaySync {
         link: &PendingLink,
     ) -> Result<DeviceView, SyncError> {
         let key = key.into();
+        if !self.session_from(key)?.key.is_account() {
+            return Err(SyncError::StandaloneEnrollmentRequired);
+        }
+        self.confirm_link_inner(key, link)
+    }
+    pub(super) fn confirm_link_inner(
+        &self,
+        key: KeySource<'_>,
+        link: &PendingLink,
+    ) -> Result<DeviceView, SyncError> {
         let safety = link
             .safety
             .as_deref()
@@ -294,7 +336,7 @@ impl RelaySync {
                         "POST",
                         &path,
                         Some(bearer),
-                        &serde_json::json!({"safety": safety}),
+                        &serde_json::json!({"safety": safety, "approval_enrollment_digest": link.enrollment_digest()}),
                     ),
                 ),
             )
@@ -350,20 +392,52 @@ impl RelaySync {
         key: impl Into<KeySource<'a>>,
         device_id: u64,
     ) -> Result<(), SyncError> {
-        let session = self.session_from(key.into())?;
-        session.ask_again();
-        let path = format!("/v1/devices/{device_id}");
-        ended(
-            &session,
-            session.authed(|bearer| {
-                call::<IgnoredAny>(
-                    &session.url,
-                    &bound(&session, Request::new("DELETE", path.clone(), Some(bearer))),
-                )
-            }),
-        )?;
-        *super::lock(&session.devices) = None;
-        Ok(())
+        let session = match key.into() {
+            KeySource::Vault(vault) => {
+                return self.prepare_device_removal(vault)?.execute(device_id);
+            }
+            KeySource::Memory => self.session_from(KeySource::Memory)?,
+        };
+        super::standalone_pair::DeviceRemoval::new(session).execute(device_id)
+    }
+
+    /// Capture only the device identity needed to finish a removal. A revoked
+    /// standalone writer cannot open a sync transport, so teardown must not require
+    /// one. This plan grants no writer authority and performs no network calls.
+    pub fn prepare_device_removal(
+        &self,
+        vault: &Vault,
+    ) -> Result<super::standalone_pair::DeviceRemoval, SyncError> {
+        self.require_unlocked(vault)?;
+        let state = self.require_state()?;
+        let row = vault.relay_device()?.ok_or(SyncError::NotEnabled)?;
+        if state.team_id.as_deref() != Some(row.team_id.as_str())
+            || state.device_id != Some(row.device_id)
+            || state.relay_url.as_deref() != Some(row.relay_url.as_str())
+            || state.vault_id != vault.sync_identity()?.vault_id
+        {
+            return Err(SyncError::WrongVault);
+        }
+        if row.uses_account_key() {
+            return Ok(super::standalone_pair::DeviceRemoval::new(
+                self.session(vault)?,
+            ));
+        }
+        let url = self.config.relay_url()?;
+        if url.as_str() != row.relay_url {
+            return Err(SyncError::WrongVault);
+        }
+        let url = super::membership_url(vault, url, &row.team_id)?;
+        let key = crate::sync::DeviceKey::from_pkcs8(row.key_pkcs8)?;
+        if key.public_key() != row.public_key {
+            return Err(SyncError::Damaged);
+        }
+        let session =
+            Arc::new(Session::new(url, &row.team_id, key, Some(row.device_id)).for_membership());
+        Ok(super::standalone_pair::DeviceRemoval::with_cached(
+            session,
+            super::lock(&self.session).clone(),
+        ))
     }
 
     /// The receipts of the current version: which device merged which version, for
@@ -411,4 +485,22 @@ impl RelaySync {
         )?;
         Ok(deleted.last_version)
     }
+}
+
+/// A membership DELETE is valid only for an account device, or after the caller
+/// independently verified that the target standalone writer was already revoked.
+pub(super) fn remove_device_on(session: &Session, device_id: u64) -> Result<(), SyncError> {
+    session.ask_again();
+    let path = format!("/v1/devices/{device_id}");
+    ended(
+        session,
+        session.authed(|bearer| {
+            call::<IgnoredAny>(
+                &session.url,
+                &bound(session, Request::new("DELETE", path.clone(), Some(bearer))),
+            )
+        }),
+    )?;
+    *super::lock(&session.devices) = None;
+    Ok(())
 }

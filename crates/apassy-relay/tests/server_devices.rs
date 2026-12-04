@@ -7,6 +7,7 @@ mod relay;
 use apassy_relay::api::{ChallengeRequest, DeviceEnroll, TokenRequest};
 use apassy_relay::config::UpstreamOptions;
 use apassy_relay::device::{self, DeviceKey};
+use apassy_relay::error::codes;
 use apassy_relay::hostkeys;
 use apassy_relay::ids::TeamId;
 use apassy_relay::now_unix;
@@ -705,10 +706,11 @@ fn a_nonce_expires_at_60_seconds_and_an_access_token_at_900_seconds() {
     let (_, key, _) = enroll_owner(&mut relay);
     let core = relay.hub().team(&relay.team_id).unwrap();
     let now = now_unix();
-    let request = ChallengeRequest {
-        team_id: relay.team_id.clone(),
-        public_key: key.public_key_b64(),
-    };
+    let request: ChallengeRequest = serde_json::from_value(json!({
+        "team_id": relay.team_id,
+        "public_key": key.public_key_b64(),
+    }))
+    .unwrap();
     let nonce = devices::challenge(&core, &request, now).unwrap();
     assert_eq!(nonce["expires_at"], now + 60);
     let token_request: TokenRequest = serde_json::from_value(signed_request(
@@ -1137,5 +1139,166 @@ fn demotion_and_revocation_win_over_queued_mutations() {
         relay
             .vault_rows("SELECT id, name FROM agent WHERE name = 'revoked-queued'")
             .is_empty()
+    );
+}
+
+/// The relay transports a bounded capsule but cannot authorize a vault approval key:
+/// only the Mac verifies its QR-bound PoP and obtains owner confirmation.
+#[test]
+fn a_structured_approval_link_is_immutable_and_requires_the_full_confirmed_digest() {
+    use apassy::questions::device_link::ApprovalLinkEnrollment;
+    use apassy::sync::encode_b64u;
+    let mut relay = start(UpstreamOptions::default());
+    enroll_owner(&mut relay);
+    let key = DeviceKey::generate().unwrap();
+    let capsule = ApprovalLinkEnrollment {
+        v: 2,
+        key_id: "8f6cd820-d964-4ce7-bfeb-f4ffbaf82eba".to_owned(),
+        epoch: 1,
+        public_key: encode_b64u(&[8; 1952]),
+        proof: encode_b64u(&[9; 3309]),
+    };
+    let made = relay.ok("POST", "/v1/devices/links", &relay.owner_token, None);
+    let request = json!({"code":made["secret"], "device_name":"Synthetic phone", "public_key":key.public_key_b64(),
+        "approval_enrollment":capsule});
+    let mut malformed = request.clone();
+    malformed["approval_enrollment"]["public_key"] = json!(encode_b64u(&[8; 65]));
+    relay.fails(
+        "POST",
+        "/v1/devices/link",
+        None,
+        Some(&malformed),
+        400,
+        codes::INVALID_REQUEST,
+    );
+    let pending = relay.ok("POST", "/v1/devices/link", "", Some(&request));
+    assert_eq!(
+        relay.ok("POST", "/v1/devices/link", "", Some(&request)),
+        pending
+    );
+    let mut changed = request.clone();
+    changed["approval_enrollment"]["proof"] = json!(encode_b64u(&[1; 3309]));
+    relay.fails(
+        "POST",
+        "/v1/devices/link",
+        None,
+        Some(&changed),
+        409,
+        codes::CONFLICT,
+    );
+    let listed = relay.ok("GET", "/v1/devices/links", &relay.owner_token, None);
+    assert_eq!(
+        listed[0]["approval_enrollment"],
+        request["approval_enrollment"]
+    );
+    let path = format!(
+        "/v1/devices/links/{}/confirm",
+        pending["id"].as_u64().unwrap()
+    );
+    let proof = json!({"safety":pending["safety"]});
+    relay.fails(
+        "POST",
+        &path,
+        Some(&relay.owner_token),
+        Some(&proof),
+        409,
+        codes::CONFLICT,
+    );
+    let wrong = json!({"safety":pending["safety"],"approval_enrollment_digest":"wrong"});
+    relay.fails(
+        "POST",
+        &path,
+        Some(&relay.owner_token),
+        Some(&wrong),
+        409,
+        codes::CONFLICT,
+    );
+    let correct =
+        json!({"safety":pending["safety"],"approval_enrollment_digest":capsule.digest().unwrap()});
+    let added = relay.ok("POST", &path, &relay.owner_token, Some(&correct));
+    assert_eq!(added["public_key"], key.public_key_b64());
+}
+
+/// The link API only transports the co-key proof. Its owner checks the QR-bound
+/// possession proof; allocating the classical device row grants no sync authority.
+#[test]
+fn standalone_link_binds_writer_key_and_retries_confirm_without_allocating_again() {
+    use apassy::sync::{StandalonePairEnrollment as Enrollment, encode_b64u};
+    let mut relay = start(UpstreamOptions::default());
+    enroll_owner(&mut relay);
+    let key = DeviceKey::generate().unwrap();
+    let capsule = Enrollment {
+        public_key: encode_b64u(&[8; 1952]),
+        proof: encode_b64u(&[9; 3309]),
+    };
+    let made = relay.ok("POST", "/v1/devices/links", &relay.owner_token, None);
+    let request = json!({"code":made["secret"],"device_name":"Synthetic standalone Mac","public_key":key.public_key_b64(),"standalone_enrollment":capsule});
+    let mut malformed = request.clone();
+    malformed["standalone_enrollment"]["public_key"] = json!(encode_b64u(&[8; 65]));
+    relay.fails(
+        "POST",
+        "/v1/devices/link",
+        None,
+        Some(&malformed),
+        400,
+        codes::INVALID_REQUEST,
+    );
+    let pending = relay.ok("POST", "/v1/devices/link", "", Some(&request));
+    let mut retry = request.clone();
+    retry["standalone_enrollment"]["proof"] = json!(encode_b64u(&[7; 3309]));
+    // ML-DSA proof signatures can be randomized on an unanswered retry; the key,
+    // recipient and route remain fixed and the owner verifies the original proof.
+    assert_eq!(
+        relay.ok("POST", "/v1/devices/link", "", Some(&retry)),
+        pending
+    );
+    let mut substituted = request.clone();
+    substituted["standalone_enrollment"]["public_key"] = json!(encode_b64u(&[6; 1952]));
+    relay.fails(
+        "POST",
+        "/v1/devices/link",
+        None,
+        Some(&substituted),
+        409,
+        codes::CONFLICT,
+    );
+    let listed = relay.ok("GET", "/v1/devices/links", &relay.owner_token, None);
+    assert_eq!(
+        listed[0]["standalone_enrollment"],
+        request["standalone_enrollment"]
+    );
+    let path = format!(
+        "/v1/devices/links/{}/confirm",
+        pending["id"].as_u64().unwrap()
+    );
+    relay.fails(
+        "POST",
+        &path,
+        Some(&relay.owner_token),
+        Some(&json!({"safety":pending["safety"]})),
+        409,
+        codes::CONFLICT,
+    );
+    let correct =
+        json!({"safety":pending["safety"],"approval_enrollment_digest":capsule.digest().unwrap()});
+    let added = relay.ok("POST", &path, &relay.owner_token, Some(&correct));
+    assert_eq!(added["public_key"], key.public_key_b64());
+    assert_eq!(
+        relay.ok("POST", &path, &relay.owner_token, Some(&correct))["id"],
+        added["id"]
+    );
+    relay.ok(
+        "DELETE",
+        &format!("/v1/devices/{}", added["id"]),
+        &relay.owner_token,
+        None,
+    );
+    relay.fails(
+        "POST",
+        &path,
+        Some(&relay.owner_token),
+        Some(&correct),
+        409,
+        codes::CONFLICT,
     );
 }

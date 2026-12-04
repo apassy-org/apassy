@@ -40,6 +40,10 @@ mod fake_relay;
 mod questions_fixture;
 #[path = "common/questions_relay.rs"]
 mod questions_relay;
+// This target uses bootstrap/owner checks; other shared fixture helpers serve other suites.
+#[allow(dead_code)]
+#[path = "../../../tests/common/standalone_sync.rs"]
+mod standalone_sync;
 
 /// The fake relay of relay sync reads the app's sync module under this name.
 use apassy::sync as relay_api;
@@ -54,7 +58,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use apassy::broker::SharedVault;
-use apassy::broker::approvals::{OwnerCheck, OwnerGate};
+use apassy::broker::approvals::{OwnerAction, OwnerCheck, OwnerGate};
 use apassy::connect::{ConnectAccount, ConnectClient, MemoryKeyStore, account_file};
 use apassy::contracts::CredentialKind;
 use apassy::net::certificate::NodeCertificate;
@@ -659,7 +663,6 @@ impl Node {
         let (ping, idle) = self.tunnel_times;
         let setup = ConnectSetup {
             auth: self.auth.clone(),
-            tls: None,
             acme: None,
             clock: Arc::new(SystemClock::default()),
             ping_interval: ping,
@@ -817,26 +820,48 @@ fn link_of(phone: &Phone, node: &Node, connect: &Connect, pin: &str) -> String {
 /// The iPhone joins the questions team of the node with `link`; the Mac confirms and
 /// writes the row of the iPhone.
 fn attach(phone: &Phone, link: &str) {
-    let waiting = call(
+    use apassy::relay::pairing::PairingChannel;
+    use questions_fixture::{approval_fixture, approval_start};
+    let channel = PairingChannel::generate(link).unwrap();
+    let link = channel.link(link);
+    let approval_key = approval_fixture::ApprovalKey::new();
+    call(&phone.core, json!({"op":"lock"}));
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("asking-mac.apassy");
+    std::fs::copy(&phone.file, &file).unwrap();
+    let mut vault = Vault::open(&file).unwrap();
+    vault.unlock(PASS).unwrap();
+    call(&phone.core, json!({"op":"unlock", "passphrase":PASS}));
+    let waiting = approval_start(
         &phone.core,
-        json!({"op": "join_attach", "link": link, "answer_key": ANSWER_PUBLIC}),
+        &approval_key,
+        json!({"op": "join_attach", "link": link.as_str(), "answer_key": ANSWER_PUBLIC}),
     );
     assert_eq!(waiting["state"], "waiting");
     assert_eq!(phone.relay.confirm_links(), vec![2]);
+    assert_eq!(
+        call(&phone.core, json!({"op":"join_attach_poll"}))["state"],
+        "waiting"
+    );
+    let pending = phone.relay.confirmed_link(2, &channel);
+    approval_fixture::register(&mut vault, PASS, &channel, &pending, 2);
+    let sealed = channel
+        .seal_with_enrollment(
+            &vault,
+            TEAM,
+            &pending.public_key,
+            pending.approval_enrollment.as_ref(),
+        )
+        .unwrap();
+    phone.relay.post_question(
+        channel.qid(),
+        &sealed.key_id,
+        &sealed.nonce,
+        &sealed.ciphertext,
+        questions_relay::now() + 600,
+    );
     let attached = call(&phone.core, json!({"op": "join_attach_poll"}));
     assert_eq!(attached["state"], "attached");
-    let (device_id, name, public_key) = phone.relay.confirmed().pop().unwrap();
-    phone.as_the_mac(|vault| {
-        apassy::relay::membership::register_linked_device(
-            vault,
-            TEAM,
-            device_id,
-            &name,
-            &public_key,
-        )
-        .unwrap()
-        .unwrap();
-    });
     let list = call(&phone.core, json!({"op": "questions_list"}));
     assert_eq!(list["status"]["registered"], true, "{list}");
 }
@@ -1144,7 +1169,7 @@ fn a_wrong_pin_ends_the_dial_before_any_request() {
     let link = link_of(&w.phone, &w.node, &w.connect, &other.pin.text());
     let code = fails(
         &w.phone.core,
-        json!({"op": "join_attach", "link": link, "answer_key": ANSWER_PUBLIC}),
+        json!({"op": "join_attach", "link": link.as_str(), "answer_key": ANSWER_PUBLIC}),
     );
     assert_eq!(code, "pin_mismatch");
     assert!(w.phone.core.dials_for_test() >= 1, "the dial was made");
@@ -1490,14 +1515,15 @@ fn a_sync_pull_works_through_the_dial_with_the_same_bytes() {
     let mut mac_vault = Vault::create(&mac_path, PASS).unwrap();
     mac_vault.unlock(PASS).unwrap();
     mac_vault.add(api_item("Alpha")).unwrap();
-    mac_first
-        .create_team(
-            &mut mac_vault,
-            "Personal",
-            &relay.team_code(),
-            "Synthetic MacBook",
-        )
-        .unwrap();
+    standalone_sync::create_team(
+        &mac_first,
+        &mut mac_vault,
+        PASS,
+        "Personal",
+        &relay.team_code(),
+        "Synthetic MacBook",
+    )
+    .unwrap();
 
     // The code of the Mac names the node origin with its pin and its Connect route.
     let code = mac_first.create_link(&mac_vault).unwrap();
@@ -1507,6 +1533,8 @@ fn a_sync_pull_works_through_the_dial_with_the_same_bytes() {
         .with_tunnel(Some(TunnelRoute::new(&connect.url, &node.node_id).unwrap()))
         .unwrap();
     let link = code.for_origin(&advertised, Some("Mac mini")).unwrap();
+    let channel = apassy::relay::pairing::PairingChannel::generate(&link.link).unwrap();
+    let qr = channel.link(&link.link);
     assert!(
         link.link.contains(&format!(
             "&alt={}&node={}",
@@ -1522,12 +1550,43 @@ fn a_sync_pull_works_through_the_dial_with_the_same_bytes() {
     let by_the_mac = node.tailnet.count();
     let join = call(
         &phone.core,
-        json!({"op": "join_start", "link": link.link.as_str(), "device_name": "Synthetic iPhone"}),
+        json!({"op": "join_start", "link": qr.as_str(), "device_name": "Synthetic iPhone"}),
     );
     assert_eq!(join["state"], "waiting", "{join}");
+    let sent = relay.count("POST /v1/devices/link");
+    let retry = call(
+        &phone.core,
+        json!({"op": "join_start", "link": qr.as_str(), "device_name": "Synthetic iPhone"}),
+    );
+    assert_eq!(
+        retry, join,
+        "an ordinary UI retry keeps the staged identity"
+    );
+    assert_eq!(relay.count("POST /v1/devices/link"), sent);
     let links = mac.pending_links(&mac_vault, Some(&code)).unwrap();
     assert_eq!(links.len(), 1);
-    mac.confirm_link(&mac_vault, &links[0]).unwrap();
+    assert!(links[0].standalone_enrollment.is_some());
+    standalone_sync::with_owner(
+        &mut mac_vault,
+        PASS,
+        OwnerAction::ConfirmSyncDevice {
+            link_id: links[0].id,
+            device_name: links[0].device_name.clone(),
+            public_key: links[0].public_key.clone(),
+            approval_enrollment_digest: links[0].enrollment_digest(),
+        },
+        |shared, proof| {
+            let epoch = shared.lock().unwrap().as_ref().unwrap().epoch();
+            mac.confirm_standalone_link(
+                apassy::sync::KeySource::Memory,
+                &links[0],
+                &channel,
+                proof,
+                &epoch,
+            )
+            .unwrap();
+        },
+    );
     assert_eq!(
         call(&phone.core, json!({"op": "join_poll"}))["state"],
         "ready"

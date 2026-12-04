@@ -850,6 +850,7 @@ pub enum OwnerRequest {
         link_id: u64,
         device_name: String,
         public_key: Vec<u8>,
+        approval_enrollment_digest: Option<String>,
     },
     /// Add an iPhone or a Mac to the notifications-only questions team of the vault
     /// `vault` (plan §A7): the same proof as [`OwnerRequest::ConfirmSyncDevice`] for the
@@ -862,6 +863,7 @@ pub enum OwnerRequest {
         link_id: u64,
         device_name: String,
         public_key: Vec<u8>,
+        approval_enrollment_digest: Option<String>,
     },
     /// Turn "Send questions through the relay" on (relay-questions-v1): through the relay
     /// sync team `team_id` of the vault, or through a new notifications-only team on
@@ -924,6 +926,26 @@ pub enum OwnerRequest {
         account_id: String,
     },
     /// "New Recovery Code…" of the Apassy Connect account (section 9.1).
+    RevokeStandaloneSync {
+        vault: String,
+        device_id: u64,
+        device_name: String,
+        action: OwnerAction,
+    },
+    AuthorizeStandaloneSync {
+        vault: String,
+        action: OwnerAction,
+    },
+    EnableConnectPqAuthority {
+        account_id: String,
+        list_version: u64,
+        list_head: String,
+        root_fingerprint: String,
+    },
+    EnableConnectPqLogin {
+        account_id: String,
+        device_id: String,
+    },
     NewRecoveryCode {
         account_id: String,
     },
@@ -1069,6 +1091,10 @@ pub enum OwnerRequest {
     /// S2–S3, unit N7). The node checks nothing itself: the caller asks first.
     SetTailnetRoute {
         on: bool,
+    },
+    /// Explicit local migration of the existing full node certificate fingerprint.
+    MigrateNodeIdentity {
+        pin: String,
     },
     /// Revoke… in Settings > Devices (unit N7): a device of the node team, a device of
     /// another relay, or a Linux node, as the sheet named it.
@@ -1640,17 +1666,20 @@ impl OwnerRequest {
                 link_id,
                 device_name,
                 public_key,
+                approval_enrollment_digest,
                 ..
             }
             | Self::ConfirmQuestionsDevice {
                 link_id,
                 device_name,
                 public_key,
+                approval_enrollment_digest,
                 ..
             } => OwnerAction::ConfirmSyncDevice {
                 link_id: *link_id,
                 device_name: device_name.clone(),
                 public_key: public_key.clone(),
+                approval_enrollment_digest: approval_enrollment_digest.clone(),
             },
             Self::EnableRelayQuestions { relay_url, team_id } => {
                 OwnerAction::EnableRelayQuestions {
@@ -1704,6 +1733,26 @@ impl OwnerRequest {
             },
             Self::DeleteConnectAccount { account_id } => OwnerAction::DeleteConnectAccount {
                 account_id: account_id.clone(),
+            },
+            Self::RevokeStandaloneSync { action, .. } => action.clone(),
+            Self::AuthorizeStandaloneSync { action, .. } => action.clone(),
+            Self::EnableConnectPqAuthority {
+                account_id,
+                list_version,
+                list_head,
+                root_fingerprint,
+            } => OwnerAction::EnableConnectPqAuthority {
+                account_id: account_id.clone(),
+                list_version: *list_version,
+                list_head: list_head.clone(),
+                root_fingerprint: root_fingerprint.clone(),
+            },
+            Self::EnableConnectPqLogin {
+                account_id,
+                device_id,
+            } => OwnerAction::EnableConnectPqLogin {
+                account_id: account_id.clone(),
+                device_id: device_id.clone(),
             },
             Self::NewRecoveryCode { account_id } => OwnerAction::NewRecoveryCode {
                 account_id: account_id.clone(),
@@ -1773,6 +1822,9 @@ impl OwnerRequest {
             | Self::EndConnectShare { .. }
             | Self::ClaimConnectStore { .. }) => share_request_action(share.clone()),
             Self::SetTailnetRoute { on } => OwnerAction::SetTailnetRoute { on: *on },
+            Self::MigrateNodeIdentity { pin } => {
+                OwnerAction::MigrateNodeIdentity { pin: pin.clone() }
+            }
             Self::RevokeNodeDevice(request) => request.action(),
             Self::AllowConnect {
                 id,
@@ -2281,6 +2333,17 @@ impl OwnerRequest {
                 ..
             } => public_link_text(name, secrets, *expires_at, *one_time, addresses),
             Self::DeleteConnectAccount { .. } => "Delete your Apassy Connect account? The plan ends now, and every vault copy, device, and link of the account is deleted at Connect. Your vaults stay on your devices.".to_owned(),
+            Self::RevokeStandaloneSync { device_name, .. } => format!("Remove {device_name} from your node sync? Its local vault remains. This permanently revokes its enrolled sync key. Adding the device again requires a new pairing and your confirmation."),
+            Self::AuthorizeStandaloneSync { action, .. } => match action {
+                OwnerAction::AuthorizeStandaloneSync { origin, transport_pin, team_id, device_id, identity, writer_fingerprint, root_fingerprint, epoch, checkpoint } => format!(
+                    "Authorize your node sync at {origin}? Transport pin: {transport_pin:?}. Team: {team_id}. Device: {device_id}. Identity: {identity}. Writer fingerprint: {writer_fingerprint}. Root fingerprint: {root_fingerprint}. Epoch: {epoch}. Locally verified checkpoint: {checkpoint:?}. Keep this root fingerprint to compare on the node when upgrading an existing team."
+                ),
+                _ => "This sync authority request is invalid.".to_owned(),
+            },
+            Self::EnableConnectPqAuthority { account_id, list_version, list_head, root_fingerprint } => format!(
+                "Confirm this device's post-quantum account authority? Apassy verified account {account_id}, device history version {list_version}, head {list_head}. Confirm this device's root fingerprint: {root_fingerprint}. Your account and vault stores stay in place. This requires the recovery code you saved; it does not recover or delete the account."
+            ),
+            Self::EnableConnectPqLogin { .. } => "Require a post-quantum co-signature for this device's Connect sign-in? Older apps on this device will no longer sign in. This changes login only; account history, sync signatures and other devices are unchanged.".to_owned(),
             Self::NewRecoveryCode { .. } => "Make a new recovery code? Apassy shows it once. The old code stops working.".to_owned(),
             Self::RecoverConnectAccount { account_id } => format!(
                 concat!(
@@ -2547,6 +2610,7 @@ impl OwnerRequest {
             },
             Self::SetTailnetRoute { on: true } => concat!("Turn on the direct connection (Tailscale) of this ", crate::computer!(), ". Your iPhone and ", crate::computers!(), " then reach it directly over Tailscale. Only devices on your tailnet can connect, and each signs in with its own key.").to_owned(),
             Self::SetTailnetRoute { on: false } => concat!("Turn off the direct connection (Tailscale) of this ", crate::computer!(), ".").to_owned(),
+            Self::MigrateNodeIdentity { pin } => format!("Upgrade this computer's node identity to ML-DSA-65. Current full fingerprint: {pin}. Apassy will stop the node before replacing its identity. Every paired device must pair again through Settings > Devices > Add a Device…. Your vault and account stay unchanged."),
             Self::RevokeNodeDevice(request) if request.linux_vault.is_some() => format!(
                 concat!("Remove \"{}\". This ", crate::computer!(), " stops syncing through it. Its copy stays there."),
                 page_text(&request.device_name)
@@ -3803,6 +3867,8 @@ impl DesktopApp {
             | OwnerRequest::ConfirmQuestionsDevice { vault, link_id, .. } => {
                 self.relay_confirm_link(&vault, link_id, proof);
             }
+            OwnerRequest::RevokeStandaloneSync { vault, device_id, device_name, .. } => self.relay_revoke_standalone(&vault, device_id, &device_name, proof),
+            OwnerRequest::AuthorizeStandaloneSync { vault, .. } => self.relay_authorize_standalone(&vault, proof),
             OwnerRequest::EnableRelayQuestions { relay_url, team_id } => {
                 self.questions_enable_with(relay_url, team_id, proof);
             }
@@ -3826,6 +3892,8 @@ impl DesktopApp {
             | OwnerRequest::RevokeConnectDevice { .. }
             | OwnerRequest::CreatePublicLink { .. }
             | OwnerRequest::DeleteConnectAccount { .. }
+            | OwnerRequest::EnableConnectPqAuthority { .. }
+            | OwnerRequest::EnableConnectPqLogin { .. }
             | OwnerRequest::NewRecoveryCode { .. }
             | OwnerRequest::RecoverConnectAccount { .. }
             | OwnerRequest::ForgetOldConnectAccount
@@ -3844,6 +3912,7 @@ impl DesktopApp {
                 self.owner.connect_proof = Some(proof);
             }
             OwnerRequest::SetTailnetRoute { on } => self.devices_set_route(on, proof),
+            OwnerRequest::MigrateNodeIdentity { pin } => self.devices_migrate_identity(pin, proof),
             OwnerRequest::RevokeNodeDevice(request) => self.devices_revoke(&request, proof),
             OwnerRequest::AllowConnect {
                 id,

@@ -70,6 +70,7 @@ public struct QuestionsStatus: Codable, Sendable, Equatable {
     public var deviceUUID: String?
     /// The registered answer key (X9.63), when there is one.
     public var answerKey: Data?
+    public var ownerApproval: AccessOwnerApproval?
     /// Whether the vault holds a question key. Without it no card opens: the vault needs a sync.
     public var hasKey: Bool
     /// Whether the row of this iPhone is in the vault (the Mac that confirmed it wrote the row).
@@ -88,13 +89,14 @@ public struct QuestionsStatus: Codable, Sendable, Equatable {
     public init(
         enabled: Bool, teamID: String? = nil, relayDeviceID: UInt64? = nil, deviceUUID: String? = nil,
         answerKey: Data? = nil, hasKey: Bool = false, registered: Bool = false, removed: Bool = false,
-        relayEnded: Bool = false, node: NodeInfo? = nil
+        relayEnded: Bool = false, node: NodeInfo? = nil, ownerApproval: AccessOwnerApproval? = nil
     ) {
         self.enabled = enabled
         self.teamID = teamID
         self.relayDeviceID = relayDeviceID
         self.deviceUUID = deviceUUID
         self.answerKey = answerKey
+        self.ownerApproval = ownerApproval
         self.hasKey = hasKey
         self.registered = registered
         self.removed = removed
@@ -110,6 +112,7 @@ public struct QuestionsStatus: Codable, Sendable, Equatable {
         case relayDeviceID = "relay_device_id"
         case deviceUUID = "device_uuid"
         case answerKey = "answer_key"
+        case ownerApproval = "owner_approval"
         case hasKey = "has_key"
         case registered
         case removed
@@ -124,6 +127,7 @@ public struct QuestionsStatus: Codable, Sendable, Equatable {
         relayDeviceID = try container.decodeIfPresent(UInt64.self, forKey: .relayDeviceID)
         deviceUUID = try container.decodeIfPresent(String.self, forKey: .deviceUUID)
         answerKey = try container.decodeIfPresent(String.self, forKey: .answerKey).flatMap(Base64URL.decode)
+        ownerApproval = try container.decodeIfPresent(AccessOwnerApproval.self, forKey: .ownerApproval)
         hasKey = try container.decode(Bool.self, forKey: .hasKey)
         registered = try container.decodeIfPresent(Bool.self, forKey: .registered) ?? false
         removed = try container.decodeIfPresent(Bool.self, forKey: .removed) ?? false
@@ -139,6 +143,7 @@ public struct QuestionsStatus: Codable, Sendable, Equatable {
         try container.encodeIfPresent(relayDeviceID, forKey: .relayDeviceID)
         try container.encodeIfPresent(deviceUUID, forKey: .deviceUUID)
         try container.encodeIfPresent(answerKey.map(Base64URL.encode), forKey: .answerKey)
+        try container.encodeIfPresent(ownerApproval, forKey: .ownerApproval)
         try container.encode(hasKey, forKey: .hasKey)
         try container.encode(registered, forKey: .registered)
         try container.encode(removed, forKey: .removed)
@@ -534,17 +539,20 @@ public struct PreparedAnswer: Codable, Sendable, Equatable {
     public var time: Int64
     public var answerString: String
     public var needsFaceID: Bool
+    public var ownerApproval: AccessOwnerApproval?
 
-    public init(time: Int64, answerString: String, needsFaceID: Bool) {
+    public init(time: Int64, answerString: String, needsFaceID: Bool, ownerApproval: AccessOwnerApproval? = nil) {
         self.time = time
         self.answerString = answerString
         self.needsFaceID = needsFaceID
+        self.ownerApproval = ownerApproval
     }
 
     enum CodingKeys: String, CodingKey {
         case time
         case answerString = "answer_string"
         case needsFaceID = "needs_face_id"
+        case ownerApproval = "owner_approval"
     }
 }
 

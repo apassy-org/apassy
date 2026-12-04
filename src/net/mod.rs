@@ -24,6 +24,7 @@ pub mod limits;
 pub mod pin;
 pub mod sealed_key;
 pub mod tailnet;
+pub mod tls_crypto;
 pub mod tls_front;
 
 pub use certificate::NodeCertificate;

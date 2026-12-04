@@ -13,6 +13,10 @@ use apassy_relay::secret::SecretString;
 
 fn request() -> HostRequestView {
     HostRequestView {
+        release_version: apassy_relay::hostkeys::RELEASE_VERSION,
+        release_suite: apassy_relay::hostkeys::RELEASE_SUITE.into(),
+        release_origin: "https://relay.example".into(),
+        release_team_id: "t_abcdefgh23".into(),
         run_id: RunId(7),
         agent: "agent".into(),
         member: "member".into(),

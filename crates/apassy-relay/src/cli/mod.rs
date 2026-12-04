@@ -28,6 +28,7 @@ pub mod devicekey;
 pub mod devices;
 pub mod exec;
 pub mod host;
+pub mod host_identity;
 pub mod keystore;
 pub mod mcp_stdio;
 pub mod onboarding;

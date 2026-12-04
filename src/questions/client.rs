@@ -242,6 +242,10 @@ impl QuestionsClient {
         Ok(client)
     }
 
+    pub(crate) fn origin(&self) -> &str {
+        self.member.url().as_str()
+    }
+
     pub fn team_id(&self) -> &str {
         self.member.team_id()
     }
@@ -599,6 +603,8 @@ struct LinkView {
     created_at: u64,
     #[serde(default)]
     expires_at: u64,
+    #[serde(default)]
+    pub approval_enrollment: Option<crate::questions::device_link::ApprovalLinkEnrollment>,
 }
 
 /// The device calls of a notifications-only team on the Mac that made it (plan §A7):
@@ -654,8 +660,10 @@ impl QuestionsClient {
                     })
                     .map(|code| safety_words(&team, &code.code, &public_key));
                 Some(PendingLink {
+                    standalone_enrollment: None,
                     id: view.id,
                     device_name: view.device_name,
+                    approval_enrollment: view.approval_enrollment,
                     public_key,
                     created_at: view.created_at,
                     expires_at: view.expires_at,
@@ -674,7 +682,7 @@ impl QuestionsClient {
             .as_deref()
             .ok_or(SyncError::Relay(RelayRefusal::Conflict))?;
         let path = format!("/v1/devices/links/{}/confirm", link.id);
-        self.device_call("POST", &path, Some(&serde_json::json!({"safety": safety})))
+        self.device_call("POST", &path, Some(&serde_json::json!({"safety": safety, "approval_enrollment_digest": link.approval_enrollment.as_ref().and_then(|e|e.digest())})))
     }
 
     /// `POST /v1/devices/links/{id}/refuse`.

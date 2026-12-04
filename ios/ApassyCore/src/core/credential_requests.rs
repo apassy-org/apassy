@@ -58,6 +58,7 @@ pub(super) struct PreparedCredential {
     selected: Option<String>,
     drops: u64,
     devices: Vec<TrustedDevice>,
+    owner_approval: Option<apassy::vault::OwnerApprovalEnrollment>,
     started: Instant,
 }
 /// The POSTs of the answers to one card in this process. No secret.
@@ -192,6 +193,12 @@ impl Core {
             return Err(unavailable());
         }
         let own = using.keys.own_row_as(self.role)?;
+        if kind == credential::Choice::Save && using.keys.owner_approval.is_none() {
+            return Err(CoreError::new(
+                "owner_approval_required",
+                "Reconnect this iPhone with owner approval to save credentials. Nothing was sent.",
+            ));
+        }
         if own.relay_devices.get(&using.keys.team_id) != Some(&using.keys.device_id)
             || own.sign_key != using.member.public_key()
             || (kind == credential::Choice::Save
@@ -226,7 +233,8 @@ impl Core {
                         rows.push(
                             json!({"vault_id":vault,"card":card.card,"digest":card.digest,
                             "state":state_of(record,now()),"receipt":receipt,
-                            "answer_key":own.and_then(|d|d.answer_key).map(|k|encode_b64u(&k))}),
+                            "answer_key":own.and_then(|d|d.answer_key).map(|k|encode_b64u(&k)),
+                            "owner_approval":context.keys.owner_approval.as_ref().map(|e| super::owner_approval_view(e,self.role))}),
                         );
                     }
                 }
@@ -279,7 +287,7 @@ impl Core {
                         }
                     }
                 }
-                let answer =
+                let mut answer =
                     credential::Answer::prepare(&card, &own.uuid, input.kind, input.values, now())
                         .map_err(|error| match error {
                             credential::Error::Bounds => too_long(),
@@ -288,11 +296,15 @@ impl Core {
                             }
                             _ => unavailable(),
                         })?;
+                if input.kind == credential::Choice::Save && using.keys.owner_approval.is_some() {
+                    answer.v = 2;
+                }
                 let bytes = answer.message(&card).map_err(|_| unavailable())?;
                 let out = json!({"bytes":encode_b64u(&bytes),"time":answer.time,
                     "digest":answer.digest,"values_digest":answer.values_digest,
                     "needs_face_id":input.kind==credential::Choice::Save,
-                    "retry_before":answer.retry_before()});
+                    "retry_before":answer.retry_before(),
+                    "owner_approval":if input.kind==credential::Choice::Save { using.keys.owner_approval.as_ref().map(|e| super::owner_approval_view(e,self.role)) } else {None}});
                 let selected = guard(&self.list).selected.clone();
                 let mut state = guard(&self.questions);
                 let prepared = PreparedCredential {
@@ -300,6 +312,7 @@ impl Core {
                     selected,
                     drops: state.drops,
                     devices: using.keys.devices.clone(),
+                    owner_approval: using.keys.owner_approval.clone(),
                     started: Instant::now(),
                 };
                 state.credential_prepared.insert(key, prepared);
@@ -334,6 +347,7 @@ impl Core {
                     || prepared.selected != guard(&self.list).selected
                     || prepared.drops != guard(&self.questions).drops
                     || prepared.devices != using.keys.devices
+                    || prepared.owner_approval != using.keys.owner_approval
                     || prepared.started.elapsed() >= Duration::from_secs(50)
                     || now() >= answer.retry_before()
                 {
@@ -342,14 +356,14 @@ impl Core {
                 answer.check(&card, now()).map_err(|_| unavailable())?;
                 match answer.kind {
                     credential::Choice::Save => {
-                        let answer_key = own
-                            .answer_key
-                            .as_deref()
-                            .filter(|answer_key| *answer_key != own.sign_key.as_slice())
-                            .ok_or_else(unavailable)?;
                         answer.signature = input.signature.ok_or_else(unavailable)?;
                         answer
-                            .verify(&card, answer_key, now())
+                            .verify_owner_save(
+                                &card,
+                                &own,
+                                using.keys.owner_approval.as_ref(),
+                                now(),
+                            )
                             .map_err(|_| unavailable())?;
                     }
                     credential::Choice::Dismiss => {
@@ -370,7 +384,9 @@ impl Core {
                         .get(&using.vault_id)
                         .filter(|c| Arc::ptr_eq(&c.member, &using.member))
                         .is_some_and(|c| {
-                            c.keys.devices == using.keys.devices && !c.keys.is_removed()
+                            c.keys.devices == using.keys.devices
+                                && c.keys.owner_approval == using.keys.owner_approval
+                                && !c.keys.is_removed()
                         });
                     if !live || state.drops != prepared.drops {
                         return Err(unavailable());

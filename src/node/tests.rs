@@ -43,6 +43,150 @@ const STRIPE_VALUE: &str = "sk_test_SYNTHnodeStripe0123456789";
 const HTTPBIN_VALUE: &str = "SYNTH-node-httpbin-0123456789";
 const TEAM: &str = "t_fakenode01";
 
+/// Synthetic legacy state for migration tests. Every caller supplies a temporary
+/// node with FakeKeys; this is never part of a production build.
+pub(crate) fn install_legacy_identity(node: &Node) -> crate::net::Pin {
+    use crate::net::{
+        Pin,
+        certificate::{CERT_FILE, KEY_FILE},
+        sealed_key::{self, FRONT_INFO},
+    };
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let (master, _, _) = node.master_key().expect("synthetic master");
+    let front = node.data_dir.join(super::tailnet::FRONT_DIR);
+    fs::create_dir_all(&front).unwrap();
+    fs::set_permissions(&front, fs::Permissions::from_mode(0o700)).unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(Vec::<String>::new())
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let pin = Pin::of_certificate(cert.der());
+    let mut context = b"apassy-node-front-cert\0".to_vec();
+    context.extend_from_slice(pin.as_bytes());
+    let sealed = sealed_key::seal(
+        master.expose().as_bytes(),
+        FRONT_INFO,
+        &context,
+        &key.serialize_der(),
+    )
+    .unwrap();
+    fs::write(front.join(CERT_FILE), cert.der()).unwrap();
+    fs::write(front.join(KEY_FILE), sealed).unwrap();
+    fs::set_permissions(front.join(KEY_FILE), fs::Permissions::from_mode(0o600)).unwrap();
+    pin
+}
+
+#[test]
+fn desktop_identity_upgrade_stops_the_node_preserves_vault_and_restarts_with_new_pin() {
+    let fx = fixture();
+    fx.running();
+    let old = install_legacy_identity(&fx.node);
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let make_proof = |pin: crate::net::Pin| {
+        OwnerGate::new(Arc::clone(&fx.vault), None)
+            .authorize(
+                OwnerAction::MigrateNodeIdentity { pin: pin.text() },
+                OwnerCheck::passphrase(PASS),
+            )
+            .unwrap()
+    };
+    let unknown = crate::net::Pin::of_certificate(b"unknown");
+    assert!(
+        fx.node
+            .migrate_identity(&fx.vault, &unknown.text(), make_proof(unknown))
+            .is_err()
+    );
+    assert!(
+        fx.node.is_running(),
+        "unknown confirmed pin does not stop or change the node"
+    );
+    let new_pin = fx
+        .node
+        .migrate_identity(&fx.vault, &old.text(), make_proof(old))
+        .unwrap();
+    assert_ne!(new_pin, old);
+    assert!(!fx.node.is_running());
+    assert!(
+        fx.state().stopped,
+        "relay teardown finished before the new identity is returned"
+    );
+    fx.with_vault(|vault| {
+        assert_eq!(vault.epoch(), epoch);
+        assert_eq!(
+            vault.reveal(fx.items.stripe, "token").unwrap().expose(),
+            STRIPE_VALUE
+        );
+    });
+    assert_eq!(
+        fx.node.status(&fx.vault).identity_pin.as_deref(),
+        Some(new_pin.text().as_str())
+    );
+    fx.running();
+    assert_eq!(
+        fx.node.status(&fx.vault).identity_pin.as_deref(),
+        Some(new_pin.text().as_str())
+    );
+    assert!(fx.node.status(&fx.vault).identity_migrated);
+    // A repeat of the same confirmed operation cannot rotate to a third identity.
+    assert_eq!(
+        fx.node
+            .migrate_identity(&fx.vault, &old.text(), make_proof(old))
+            .unwrap(),
+        new_pin
+    );
+    fx.node.stop();
+}
+
+#[test]
+fn desktop_identity_upgrade_refuses_stale_wrong_action_and_changed_session_proofs() {
+    use crate::broker::approvals::OwnerProof;
+    let fx = fixture();
+    fx.running();
+    let old = install_legacy_identity(&fx.node);
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let action = OwnerAction::MigrateNodeIdentity { pin: old.text() };
+    for proof in [
+        OwnerProof::issue_for_test(
+            OwnerAction::SetTailnetRoute { on: true },
+            epoch,
+            Instant::now(),
+        ),
+        OwnerProof::issue_for_test(
+            action.clone(),
+            epoch,
+            Instant::now() - Duration::from_secs(86400),
+        ),
+        OwnerProof::issue_for_test(action.clone(), [9; 32], Instant::now()),
+    ] {
+        assert!(
+            fx.node
+                .migrate_identity(&fx.vault, &old.text(), proof)
+                .is_err()
+        );
+        assert!(fx.node.is_running());
+        assert_eq!(
+            crate::net::NodeCertificate::stored_pin(&fx.node.data_dir.join("front")).unwrap(),
+            Some(old)
+        );
+    }
+    // The operation waits behind a start/stop. A vault lock while waiting revokes
+    // the proof before any node teardown or identity commit can happen.
+    let proof = OwnerProof::issue_for_test(action, epoch, Instant::now());
+    let guard = super::lock(&fx.node.start_lock);
+    let node = Arc::clone(&fx.node);
+    let vault = Arc::clone(&fx.vault);
+    let pending = std::thread::spawn(move || node.migrate_identity(&vault, &old.text(), proof));
+    fx.with_vault(|vault| vault.lock().unwrap());
+    drop(guard);
+    assert!(pending.join().unwrap().is_err());
+    assert_eq!(
+        crate::net::NodeCertificate::stored_pin(&fx.node.data_dir.join("front")).unwrap(),
+        Some(old)
+    );
+    fx.node.stop();
+}
+
 /// The items of [`synthetic_vault`].
 pub(crate) struct Items {
     /// Placeholder mode for `api.stripe.com`.

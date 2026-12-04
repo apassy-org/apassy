@@ -342,7 +342,8 @@ extension PreviewVaultService {
                 removal, found: found, actionID: id, time: at, names: [agent.name, credential, mac.name]),
             needsFaceID: removal.kind.needsFaceID,
             faceIDReason: "remove an exception of agent \"\(String(agent.name.prefix(40)))\"",
-            agentName: agent.name, credentialName: credential, macName: mac.name)
+            agentName: agent.name, credentialName: credential, macName: mac.name,
+            ownerApproval: removal.kind.needsFaceID ? vault.ownerApproval : nil)
         feedState.prepared.append(prepared)
         feedState.preparedByID[id] = prepared
         return prepared

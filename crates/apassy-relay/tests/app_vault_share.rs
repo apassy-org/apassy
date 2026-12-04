@@ -30,14 +30,14 @@ use relay::{TestRelay, start_with};
 
 const PASS: &str = "synthetic-share-pass";
 
-/// The Ed25519 seed bytes 32 to 63 as a PKCS#8 v1 DER file: the entitlement key.
+/// The synthetic ML-DSA-65 seed bytes 32 to 63 as a PKCS#8 v1 DER file: the entitlement key.
 fn signing_key() -> ConnectSigningKey {
-    let mut der = vec![
-        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
-        0x20,
-    ];
-    der.extend(32u8..64);
-    ConnectSigningKey::from_file_bytes(&der).expect("signing key")
+    let pair = aws_lc_rs::signature::PqdsaKeyPair::from_seed(
+        &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+        &(32u8..64).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    ConnectSigningKey::from_file_bytes(pair.to_pkcs8v1().unwrap().as_ref()).expect("signing key")
 }
 
 /// Every account of the test has Connect Family.
@@ -185,6 +185,27 @@ fn hand_over(device: &AppDevice, account: &ConnectAccount) {
         .set_account_signers(Some(signer_policy(account.state())));
 }
 
+/// Shared heads are authorized by independently pinned account authorities learned
+/// through the owner ceremony, including each device's exact immutable co-key.
+fn assert_shared_pq_signers(account: &ConnectAccount, team: &str, members: [&ConnectAccount; 2]) {
+    let policy = signer_policy(account.state()).for_team(team);
+    for member in members {
+        let signer = member.signer().unwrap();
+        let public = apassy::sync::decode_b64u(&signer.login_pq_public_key().unwrap()).unwrap();
+        let bindings: Vec<_> = policy
+            .pq
+            .iter()
+            .filter(|binding| binding.identity == signer.public_key())
+            .collect();
+        assert_eq!(
+            bindings.len(),
+            1,
+            "one pinned co-key for each shared identity"
+        );
+        assert_eq!(bindings[0].public_key, public);
+    }
+}
+
 /// `owner` and `member` as active members of one Family group, in the directory as the
 /// groups of connect-billing-v1 keep them.
 fn same_family(relay: &TestRelay, owner: &str, member: &str) {
@@ -226,6 +247,18 @@ fn two_accounts_of_a_family_share_a_vault_and_end_it() {
     let (mut account_x, _) =
         ConnectAccount::create(client(&relay), &x.store, &x.path, "Ola", "Synthetic iMac")
             .expect("create X");
+    for account in [&account_a, &account_x] {
+        let authority = account
+            .state()
+            .pq_authority
+            .as_ref()
+            .expect("fresh owner-pinned PQ root");
+        assert_eq!(authority.pin.root_identity, account.state().public_key);
+        assert_eq!(
+            Some(authority.pin.root_public_key.clone()),
+            account.signer().unwrap().login_pq_public_key()
+        );
+    }
     let (a_id, x_id) = (
         account_a.state().account_id.clone(),
         account_x.state().account_id.clone(),
@@ -285,6 +318,7 @@ fn two_accounts_of_a_family_share_a_vault_and_end_it() {
         .find(|store| store.team_id == team)
         .expect("X is in the store");
     assert!(store.shared);
+    assert_shared_pq_signers(&account_x, &team, [&account_a, &account_x]);
     let joined = RelaySync::joined_from_store(&mut account_x, &store).expect("joined");
     let download = joined.download(&x.data.join("sync")).expect("download");
     let (vault, _) = x.sync.adopt(&joined, &download, PASS).expect("adopt");
@@ -296,6 +330,7 @@ fn two_accounts_of_a_family_share_a_vault_and_end_it() {
 
     // Both sync in both directions.
     account_a.refresh_shares(&[]).expect("A refreshes");
+    assert_shared_pq_signers(&account_a, &team, [&account_a, &account_x]);
     hand_over(&a, &account_a);
     vault_x.add(item("Beta")).unwrap();
     assert!(x.sync.sync(&mut vault_x).expect("X").pushed);

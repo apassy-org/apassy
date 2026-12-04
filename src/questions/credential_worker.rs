@@ -507,6 +507,13 @@ fn apply(
         );
     };
     let name = super::worker::answered_on_label(&sender);
+    if answer.kind == Choice::Save && sender.kind != TrustedDeviceKind::Iphone {
+        return refuse(
+            vault,
+            &name,
+            "remote saves require an enrolled iPhone; paste on the asking Mac",
+        );
+    }
     let (kind, key) = match (sender.kind, answer.kind) {
         (TrustedDeviceKind::Watch, _) => {
             return refuse(vault, &name, "an Apple Watch cannot answer it");
@@ -526,7 +533,19 @@ fn apply(
     let Some(key) = key else {
         return refuse(vault, &name, "the device has no key for this answer");
     };
-    if answer.verify(card, &key, unix_now()).is_err() {
+    let verified = if answer.kind == Choice::Save {
+        let Ok(Some(enrollment)) = vault.owner_approval_enrollment(&sender.uuid) else {
+            return refuse(
+                vault,
+                &name,
+                "reconnect this iPhone with owner approval before saving credentials",
+            );
+        };
+        answer.verify_owner_save(card, &sender, Some(&enrollment), unix_now())
+    } else {
+        answer.verify(card, &key, unix_now())
+    };
+    if verified.is_err() {
         return refuse(
             vault,
             &name,

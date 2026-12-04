@@ -4,6 +4,8 @@
 
 #[path = "../../../tests/common/fake_relay.rs"]
 mod fake_relay;
+#[path = "common/standalone_fixture.rs"]
+mod standalone_fixture;
 
 /// The fake relay reads the app's sync module under this name.
 use apassy::sync as relay_api;
@@ -531,8 +533,10 @@ fn an_iphone_joins_a_mac_vault_on_the_relay_and_syncs_both_ways() {
     let mut mac_vault = Vault::create(&mac_path, PASS).unwrap();
     mac_vault.unlock(PASS).unwrap();
     mac_vault.add(api_item("Alpha", "SYNTH-alpha")).unwrap();
-    mac.create_team(
+    standalone_fixture::create_team(
+        &mac,
         &mut mac_vault,
+        PASS,
         "Personal",
         &relay.team_code(),
         "Synthetic MacBook",
@@ -547,9 +551,11 @@ fn an_iphone_joins_a_mac_vault_on_the_relay_and_syncs_both_ways() {
         "link_invalid"
     );
     let code = mac.create_link(&mac_vault).unwrap();
+    let channel = apassy::relay::pairing::PairingChannel::generate(&code.link).unwrap();
+    let qr = channel.link(&code.link);
     let join = call(
         &phone,
-        json!({"op": "join_start", "link": code.link.as_str(), "device_name": "Synthetic iPhone 18"}),
+        json!({"op": "join_start", "link": qr.as_str(), "device_name": "Synthetic iPhone 18"}),
     );
     assert_eq!(join["state"], "waiting");
     assert_eq!(join["team"], "Personal");
@@ -562,14 +568,19 @@ fn an_iphone_joins_a_mac_vault_on_the_relay_and_syncs_both_ways() {
         .iter()
         .map(|w| w.as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(links[0].safety.as_deref(), Some(words.join(" ").as_str()));
+    // Both screens compare the authenticated PQ enrollment transcript. The relay's
+    // historical wire safety value is not the owner's displayed QR safety words.
+    assert_eq!(
+        standalone_fixture::safety(&channel, &links[0]),
+        words.join(" ")
+    );
     assert_eq!(
         call(&phone, json!({"op": "info"}))["join"]["words"],
         join["words"]
     );
 
     // The owner confirms on the Mac; the iPhone downloads and opens the copy.
-    mac.confirm_link(&mac_vault, &links[0]).unwrap();
+    standalone_fixture::confirm(&mac, &mut mac_vault, PASS, &links[0], &channel);
     assert_eq!(call(&phone, json!({"op": "join_poll"}))["state"], "ready");
     assert_eq!(
         fails(
@@ -681,10 +692,18 @@ fn an_iphone_joins_a_mac_vault_on_the_relay_and_syncs_both_ways() {
     call(&phone, json!({"op": "lock"}));
     assert_eq!(fails(&phone, json!({"op": "sync"})), "locked");
 
-    // Remove: the iPhone leaves the team; the Mac keeps its vault.
+    // The owner root revokes this writer before the iPhone removes its local vault;
+    // a local removal alone cannot revoke signed standalone membership.
     call(
         &phone,
         json!({"op": "unlock", "passphrase": "synthetic-new-pass"}),
+    );
+    standalone_fixture::revoke(
+        &mac,
+        &mut mac_vault,
+        "synthetic-new-pass",
+        vault["device_id"].as_u64().unwrap(),
+        "Synthetic iPhone 18",
     );
     assert_eq!(
         call(

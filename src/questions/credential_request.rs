@@ -31,8 +31,10 @@ pub const LIFETIME: u64 = 540;
 pub const MAX_TIME: u64 = (1 << 53) - 1;
 /// The longest value of one field in an answer, in bytes.
 pub const MAX_VALUE_BYTES: usize = 4096;
-/// The longest answer plaintext: the relay takes 8208 bytes of ciphertext.
-pub const MAX_ANSWER_BYTES: usize = 8192;
+/// Original data/metadata budget including a maximum classical signature.
+const MAX_LEGACY_ANSWER_BYTES: usize = 8192;
+/// PQ proof overhead requires the next existing power-of-two privacy bucket.
+pub const MAX_ANSWER_BYTES: usize = 16384;
 const MAX_CARD_BODY: usize = 10_000;
 const MAX_CARD_WRAPPER: usize = 14_000;
 const MAX_SETTLE_BODY: usize = 512;
@@ -582,7 +584,7 @@ impl Answer {
         };
         answer.check(card, time)?;
         if Zeroizing::new(serde_json::to_vec(&answer).map_err(|_| Error::Malformed)?).len()
-            > MAX_ANSWER_BYTES
+            > MAX_LEGACY_ANSWER_BYTES
         {
             return Err(Error::Bounds);
         }
@@ -625,8 +627,20 @@ impl Answer {
     /// card, and the time at `now`.
     pub fn check(&self, card: &VerifiedCard, now: u64) -> Result<(), Error> {
         let c = &card.card;
+        // Keep the original value/metadata budget; the extra carrier space belongs only
+        // to the typed PQ proof and its privacy padding, never to additional secrets.
+        let encoded = Zeroizing::new(serde_json::to_vec(self).map_err(|_| Error::Malformed)?);
+        if encoded
+            .len()
+            .saturating_sub(self.signature.len())
+            .saturating_add(96)
+            > MAX_LEGACY_ANSWER_BYTES
+            || self.signature.len() > (super::mac_credential_proof::MAX_PROOF_BYTES * 4).div_ceil(3)
+        {
+            return Err(Error::Bounds);
+        }
         if self.protocol != PROTOCOL
-            || self.v != 1
+            || !matches!((self.v, self.kind), (1, _) | (2 | 3, Choice::Save))
             || self.part != "answer"
             || self.qid != c.qid
             || self.request_id != c.request_id
@@ -681,8 +695,12 @@ impl Answer {
         Ok(())
     }
 
-    /// Check the answer and its signature with the key of the answering device.
+    /// Historical v1 cryptography and non-authority dismissals only. This check is not
+    /// permission to apply a save: live saves must use `verify_owner_save` and enrollment.
     pub fn verify(&self, card: &VerifiedCard, key: &[u8], now: u64) -> Result<(), Error> {
+        if self.v != 1 {
+            return Err(Error::Identity);
+        }
         self.check(card, now)?;
         let signature = canonical_b64(&self.signature).ok_or(Error::Malformed)?;
         if signature.is_empty()
@@ -692,6 +710,42 @@ impl Answer {
             return Err(Error::Signature);
         }
         Ok(())
+    }
+
+    /// Select authority from the authenticated registry, never from signature bytes.
+    pub fn verify_owner_save(
+        &self,
+        card: &VerifiedCard,
+        device: &crate::vault::TrustedDevice,
+        enrollment: Option<&crate::vault::OwnerApprovalEnrollment>,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.check(card, now)?;
+        if self.kind != Choice::Save
+            || device.kind != crate::vault::TrustedDeviceKind::Iphone
+            || device.uuid != self.by
+        {
+            return Err(Error::Identity);
+        }
+        let enrollment = enrollment.ok_or(Error::Identity)?;
+        if self.v != 2 {
+            return Err(Error::Identity);
+        }
+        if enrollment.vault != card.card.vault_id {
+            return Err(Error::Identity);
+        }
+        let proof = canonical_b64(&self.signature).ok_or(Error::Malformed)?;
+        super::owner_approval_v2::verify_authority(
+            enrollment,
+            device,
+            super::owner_approval_v2::Purpose::CredentialSave,
+            &card.card.team_id,
+            &self.message(card)?,
+            self.expires_at,
+            &proof,
+            now,
+        )
+        .map_err(|_| Error::Signature)
     }
 
     /// The same signed answer may be posted again until this time.
@@ -761,6 +815,123 @@ mod tests {
             expires_at: c.expires_at,
         };
         verify_card(WIRE, &key("mac_public_key"), &context, c.created_at + 30).unwrap()
+    }
+
+    #[test]
+    fn enrolled_credential_save_binds_values_epoch_and_phone_role() {
+        use crate::questions::owner_approval_v2 as pq;
+        use crate::vault::{OwnerApprovalEnrollment, TrustedDevice, TrustedDeviceKind};
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        let card = vector();
+        let mut answer = Answer::parse(SAVE).unwrap();
+        answer.v = 2;
+        let relay = DeviceKey::generate().unwrap();
+        let legacy = DeviceKey::generate().unwrap();
+        let mut phone = TrustedDevice {
+            uuid: answer.by.clone(),
+            name: "Synthetic phone".into(),
+            kind: TrustedDeviceKind::Iphone,
+            relay_devices: [(card.card.team_id.clone(), 3)].into(),
+            sign_key: relay.public_key().to_vec(),
+            answer_key: Some(legacy.public_key().to_vec()),
+            created_at: 1,
+            updated_at: 1,
+            updated_by: String::new(),
+        };
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[11; 32]).unwrap();
+        let enrollment = OwnerApprovalEnrollment {
+            v: 2,
+            account: format!("questions-vault:{}", card.card.vault_id),
+            team: card.card.team_id.clone(),
+            vault: card.card.vault_id.clone(),
+            device: phone.uuid.clone(),
+            relay_device_id: 3,
+            epoch: 1,
+            key_id: "00000000-0000-4000-8000-000000000001".into(),
+            public_key: key.public_key().as_ref().to_vec(),
+        };
+        let message = answer.message(&card).unwrap();
+        let transcript = pq::Context {
+            account: &enrollment.account,
+            team: &enrollment.team,
+            vault: &enrollment.vault,
+            device: &phone.uuid,
+            role: pq::Role::Phone,
+            purpose: pq::Purpose::CredentialSave,
+            epoch: 1,
+            expires: answer.expires_at,
+            prepared_message: &message,
+        }
+        .transcript(&enrollment.public_key)
+        .unwrap();
+        let mut signature = vec![0; pq::SIGNATURE_BYTES];
+        key.sign(&transcript, &mut signature).unwrap();
+        answer.signature = crate::sync::encode_b64u(&pq::proof(&signature).unwrap());
+        let now = answer.time;
+        assert_eq!(
+            answer.verify_owner_save(&card, &phone, Some(&enrollment), now),
+            Ok(())
+        );
+        assert!(answer.verify_owner_save(&card, &phone, None, now).is_err());
+        let mut changed = enrollment.clone();
+        changed.epoch += 1;
+        assert!(
+            answer
+                .verify_owner_save(&card, &phone, Some(&changed), now)
+                .is_err()
+        );
+        phone.kind = TrustedDeviceKind::Watch;
+        assert!(
+            answer
+                .verify_owner_save(&card, &phone, Some(&enrollment), now)
+                .is_err()
+        );
+        phone.kind = TrustedDeviceKind::Iphone;
+        phone.relay_devices.insert(enrollment.team.clone(), 4);
+        assert!(
+            answer
+                .verify_owner_save(&card, &phone, Some(&enrollment), now)
+                .is_err()
+        );
+        phone.relay_devices.insert(enrollment.team.clone(), 3);
+        let mut changed = Answer::parse(&serde_json::to_vec(&answer).unwrap()).unwrap();
+        changed.values[0].value = SecretText::new("changed synthetic value".into());
+        changed.values_digest = hex(&values_digest(&changed.values).unwrap());
+        assert!(
+            changed
+                .verify_owner_save(&card, &phone, Some(&enrollment), now)
+                .is_err()
+        );
+        answer.signature = crate::sync::encode_b64u(&legacy.sign(&message).unwrap());
+        assert!(
+            answer
+                .verify_owner_save(&card, &phone, Some(&enrollment), now)
+                .is_err()
+        );
+        assert!(answer.verify_owner_save(&card, &phone, None, now).is_err());
+        answer.v = 1;
+        assert!(answer.verify_owner_save(&card, &phone, None, now).is_err());
+        // Historical data remains decodable/verifiable; it grants no live authority.
+        assert_eq!(answer.verify(&card, legacy.public_key(), now), Ok(()));
+    }
+
+    #[test]
+    fn pq_carrier_preserves_legacy_value_budget_without_expanding_it() {
+        let card = vector();
+        let mut answer = Answer::parse(SAVE).unwrap();
+        answer.signature = "A".repeat(96);
+        let remaining = MAX_LEGACY_ANSWER_BYTES - serde_json::to_vec(&answer).unwrap().len();
+        let add = remaining.min(MAX_VALUE_BYTES - answer.values[0].value.expose().len());
+        let value = format!("{}{}", answer.values[0].value.expose(), "x".repeat(add));
+        answer.values[0].value = SecretText::new(value);
+        answer.values_digest = hex(&values_digest(&answer.values).unwrap());
+        assert_eq!(answer.check(&card, answer.time), Ok(()));
+        answer.signature =
+            "A".repeat((super::mac_credential_proof::MAX_PROOF_BYTES * 4).div_ceil(3));
+        assert_eq!(answer.check(&card, answer.time), Ok(()));
+        assert!(padded(&serde_json::to_vec(&answer).unwrap()).is_ok());
+        answer.signature.push('A');
+        assert_eq!(answer.check(&card, answer.time), Err(Error::Bounds));
     }
 
     #[test]

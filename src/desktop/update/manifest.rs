@@ -172,6 +172,12 @@ pub(crate) fn parse_utc(text: &str) -> Option<i64> {
 }
 
 impl Manifest {
+    /// Real updater entry point: authentication precedes all release decisions.
+    pub(crate) fn parse_verified(bytes: &[u8], running_macos: &str) -> Result<Self, String> {
+        super::release_signature::verify(bytes, &super::release_signature::provisioned_roots()?)?;
+        Self::parse(bytes, running_macos).map_err(|error| error.to_string())
+    }
+
     /// Parse and check `bytes`. `running_macos` is the output of
     /// `sw_vers -productVersion`.
     pub(crate) fn parse(bytes: &[u8], running_macos: &str) -> Result<Self, ManifestError> {

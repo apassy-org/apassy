@@ -21,6 +21,10 @@ use crate::vault::VaultErrorKind;
 
 /// The first line of a head.
 pub const HEAD_TAG: &str = "apassy-relay-sync-head-v1";
+/// Strict Connect head domain; historical v1 bytes remain unchanged.
+pub const HEAD_TAG_V2: &str = "apassy-relay-sync-head-v2-mldsa65";
+pub const PQ_SIGNATURE_BYTES: usize = 3309;
+pub const PQ_PUBLIC_KEY_BYTES: usize = 1952;
 /// The first part of the sign-in message.
 pub const SIGN_IN_TAG: &str = "apassy-relay sign-in v1";
 /// The first part of the safety message.
@@ -32,7 +36,7 @@ pub const NO_PREVIOUS: &str = "0000000000000000000000000000000000000000000000000
 /// A head text in the `X-Apassy-Sync-Head` header has at most this many b64u characters.
 pub const MAX_HEAD_B64U: usize = 512;
 /// A signature in the `X-Apassy-Sync-Signature` header has at most this many characters.
-pub const MAX_SIGNATURE_B64U: usize = 96;
+pub const MAX_SIGNATURE_B64U: usize = 4412;
 
 /// b64u: base64url without padding (contract section 2).
 pub fn encode_b64u(bytes: &[u8]) -> String {
@@ -273,6 +277,18 @@ impl HeadFields {
         )
     }
 
+    /// Canonical ML-DSA-65 head. The vault payload and identities are unchanged.
+    pub fn text_v2(&self) -> String {
+        self.text().replacen(HEAD_TAG, HEAD_TAG_V2, 1)
+    }
+
+    /// Parse only the exact v2 grammar; never reinterpret an algorithm tag.
+    pub fn parse_v2(text: &str) -> Option<Self> {
+        let rest = text.strip_prefix(HEAD_TAG_V2)?.strip_prefix('\n')?;
+        let fields = Self::parse(&format!("{HEAD_TAG}\n{rest}"))?;
+        (fields.text_v2() == text).then_some(fields)
+    }
+
     /// Parse a head text. `None` for any text outside the grammar of section 8.1.
     pub fn parse(text: &str) -> Option<Self> {
         if !text.is_ascii() || text.contains('\r') {
@@ -344,10 +360,17 @@ impl SignedHead {
         }
         let text = String::from_utf8(decode_url(head_b64u)?).ok()?;
         let signature = decode_url(signature_b64u)?;
-        if signature.is_empty() || signature.len() > 72 {
-            return None;
-        }
-        let fields = HeadFields::parse(&text)?;
+        let fields = if text.starts_with(&format!("{HEAD_TAG_V2}\n")) {
+            if signature.len() != PQ_SIGNATURE_BYTES {
+                return None;
+            }
+            HeadFields::parse_v2(&text)?
+        } else {
+            if signature.is_empty() || signature.len() > 72 {
+                return None;
+            }
+            HeadFields::parse(&text)?
+        };
         Some(Self {
             fields,
             text,
@@ -372,7 +395,25 @@ impl SignedHead {
 
     /// Whether the signature verifies with `public_key`.
     pub fn verify(&self, public_key: &[u8]) -> bool {
-        verify_ecdsa(public_key, self.text.as_bytes(), &self.signature)
+        !self.is_pq() && verify_ecdsa(public_key, self.text.as_bytes(), &self.signature)
+    }
+
+    pub fn is_pq(&self) -> bool {
+        self.text.starts_with(&format!("{HEAD_TAG_V2}\n"))
+    }
+
+    /// The caller must obtain this key from locally authenticated device authority.
+    pub fn verify_pq(&self, public_key: &[u8]) -> bool {
+        self.is_pq()
+            && HeadFields::parse_v2(&self.text).as_ref() == Some(&self.fields)
+            && public_key.len() == PQ_PUBLIC_KEY_BYTES
+            && self.signature.len() == PQ_SIGNATURE_BYTES
+            && aws_lc_rs::signature::UnparsedPublicKey::new(
+                &aws_lc_rs::signature::ML_DSA_65,
+                public_key,
+            )
+            .verify(self.text.as_bytes(), &self.signature)
+            .is_ok()
     }
 }
 

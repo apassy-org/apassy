@@ -246,6 +246,8 @@ final class QuestionsModel {
 
     @ObservationIgnored private let service: any VaultService
     @ObservationIgnored private let signers: any AnswerSigners
+    @ObservationIgnored private let ownerKeys: any AccessOwnerApprovalKeys
+    @ObservationIgnored private var ownerAttempts: [UUID: any AccessOwnerApprovalAttempt] = [:]
     @ObservationIgnored private weak var push: (any PushPermission)?
     /// The summary keys for the Notification Service Extension (push-gateway-v1 section 12).
     @ObservationIgnored private let summaryKeys: (any PushSummaryKeyStore)?
@@ -294,10 +296,12 @@ final class QuestionsModel {
         onCompanionCode: @escaping @MainActor (String) -> String? = { _ in
             "This code pairs this iPhone with a Mac on Wi-Fi."
         },
-        onDeviceName: @escaping @MainActor (String) -> Void = { _ in }
+        onDeviceName: @escaping @MainActor (String) -> Void = { _ in },
+        ownerKeys: any AccessOwnerApprovalKeys = EnclaveAccessOwnerApprovalKeys()
     ) {
         self.service = service
         self.signers = signers
+        self.ownerKeys = ownerKeys
         self.access = AccessRequestsModel(service:service,signers:signers)
         self.credentials = CredentialRequestsModel(service: service, signers: signers)
         self.push = push
@@ -637,6 +641,11 @@ final class QuestionsModel {
         guard row.registered else {
             return "Waiting for the Mac that confirmed this iPhone: its vault must sync to this iPhone before it can answer."
         }
+        if let enrolled = row.ownerApproval {
+            guard enrolled.role == "phone", let key = try? ownerKeys.publicKey(keyID: enrolled.key_id),
+                  Base64URL.decode(enrolled.public_key) == key else { return Self.noKeyText }
+            return nil
+        }
         guard let signer = signers.signer(team: row.teamID, registered: row.answerKey) else {
             return Self.noKeyText
         }
@@ -779,11 +788,36 @@ final class QuestionsModel {
             }
             var signature: Data?
             if prepared.needsFaceID {
-                guard let signer = signers.signer(team: row.teamID, registered: row.answerKey) else {
-                    throw VaultError(.notRegistered, Self.noKeyText)
+                guard row.ownerApproval == prepared.ownerApproval else {
+                    throw VaultError(.notAllowed, "The enrolled approval requirement changed. Nothing was sent.")
                 }
-                signature = try await signer.sign(
-                    Data(prepared.answerString.utf8), reason: reason, everyTime: everyTime)
+                if let enrolled = row.ownerApproval {
+                    guard enrolled.role == "phone", enrolled.team == row.teamID, enrolled.device == row.deviceUUID,
+                          prepared.time >= 0,
+                          try ownerKeys.publicKey(keyID: enrolled.key_id) == Base64URL.decode(enrolled.public_key)
+                    else { throw VaultError(.notRegistered, Self.noKeyText) }
+                    let attempt = try ownerKeys.attempt(keyID: enrolled.key_id)
+                    let id = UUID()
+                    ownerAttempts[id] = attempt
+                    defer { attempt.cancel(); ownerAttempts[id] = nil }
+                    let remainder = min(55 - (now().timeIntervalSince1970 - Double(prepared.time)),
+                                        Double(question.expiresAt) - now().timeIntervalSince1970)
+                    guard remainder > 0 else { throw VaultError(.expired, "The answer expired. Nothing was sent.") }
+                    let expiry = Task {
+                        do { try await Task.sleep(for: .seconds(remainder)) } catch { return }
+                        attempt.cancel()
+                    }
+                    defer { expiry.cancel() }
+                    signature = try await withTaskCancellationHandler {
+                        try await attempt.signAuthority(enrollment: enrolled,
+                            purpose: question.connect == nil ? "question" : "connect-allow",
+                            message: Data(prepared.answerString.utf8), expires: UInt64(prepared.time) + 61, reason: reason)
+                    } onCancel: { attempt.cancel() }
+                } else {
+                    throw VaultError(.notAllowed, "Reconnect this iPhone with owner approval to approve requests. Nothing was sent.")
+                }
+            } else if prepared.ownerApproval != nil {
+                throw VaultError(.notAllowed, "This action does not use owner approval. Nothing was sent.")
             }
             guard generation == openGeneration else { return }
             if prepared.needsFaceID { await refresh() }
@@ -803,10 +837,15 @@ final class QuestionsModel {
             dismissReceipt(for: question)
         } catch CompanionKeyError.biometryChanged {
             guard generation == openGeneration else { return }
-            scopedDeliveries[question.requestIdentity] = .failed(
-                "Face ID changed on this iPhone, so Apassy made a new answer key. On a Mac, remove this iPhone in Settings › Devices, then connect it again. Answer on the Mac for now.")
-            // A new key for this team only: the rows of the other vaults keep theirs.
-            _ = try? signers.renew(team: row.teamID)
+            if row.ownerApproval != nil {
+                scopedDeliveries[question.requestIdentity] = .failed(
+                    "Face ID changed on this iPhone. Reconnect it with owner confirmation on the Mac. Answer on the Mac for now.")
+            } else {
+                scopedDeliveries[question.requestIdentity] = .failed(
+                    "Face ID changed on this iPhone, so Apassy made a new answer key. On a Mac, remove this iPhone in Settings › Devices, then connect it again. Answer on the Mac for now.")
+                // A new legacy key for this team only.
+                _ = try? signers.renew(team: row.teamID)
+            }
         } catch let error as VaultError {
             guard generation == openGeneration else { return }
             scopedDeliveries[question.requestIdentity] = .failed(Self.message(for: error, asker: question.askerName))
@@ -1119,11 +1158,17 @@ final class QuestionsModel {
             .map { LockedVault(id: $0.id, name: $0.name) }
     }
 
+    private func cancelOwnerAttempts() {
+        for attempt in ownerAttempts.values { attempt.cancel() }
+        ownerAttempts.removeAll()
+    }
+
     /// The vault locked (or the core answered `locked`): no question shows, and every other vault
     /// with questions is locked.
     private func showLocked() {
         access.cancel()
         credentials.cancel()
+        cancelOwnerAttempts()
         openGeneration += 1
         historyGeneration += 1
         historyVaults = []
@@ -1167,6 +1212,7 @@ final class QuestionsModel {
     func vaultDidOpen(reads: (any PassphraseReads)? = nil) {
         access.cancel()
         credentials.cancel()
+        cancelOwnerAttempts()
         openGeneration += 1
         let generation = openGeneration
         reopenTask?.cancel()
@@ -1198,6 +1244,7 @@ final class QuestionsModel {
     func vaultDidLock() {
         access.cancel()
         credentials.cancel()
+        cancelOwnerAttempts()
         openGeneration += 1
         reopenTask?.cancel()
         reopenTask = nil
@@ -1211,6 +1258,7 @@ final class QuestionsModel {
     func vaultWillLeave() {
         access.cancel()
         credentials.cancel()
+        cancelOwnerAttempts()
         openGeneration += 1
         historyGeneration += 1
         historyVaults = []

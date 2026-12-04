@@ -69,7 +69,7 @@ final class RootModel {
         self.world = world
         isDemo = false
         demo = nil
-        companion = AppModel()
+        companion = AppModel(makeTransport: { CoreCompanionTransport(endpoint: $0) })
         settings = VaultSettings(defaults: world.sharedSettings())
         answerSigners = Self.makeAnswerSigners(world: world)
         companion.connectInstead = { [weak self] code in self?.connectInstead(code: code) }
@@ -80,7 +80,7 @@ final class RootModel {
         self.world = world
         isDemo = true
         self.demo = demo
-        companion = AppModel(store: InMemoryPairingStore())
+        companion = AppModel(store: InMemoryPairingStore(), makeTransport: { CoreCompanionTransport(endpoint: $0) })
         settings = demo.settings
         answerSigners = demo.answerSigners
         vault = demo.vault

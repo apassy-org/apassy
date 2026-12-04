@@ -33,9 +33,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use zeroize::Zeroizing;
 
-use apassy::sync::{
-    Cancel, RelayCallError, RelayMember, SyncError, decode_b64u, encode_b64u, verify_signature,
-};
+#[cfg(test)]
+use apassy::sync::verify_signature;
+use apassy::sync::{Cancel, RelayCallError, RelayMember, SyncError, decode_b64u, encode_b64u};
 use apassy::vault::{TrustedDevice, TrustedDeviceKind, Vault};
 
 use super::config::write_private;
@@ -57,7 +57,7 @@ const NAMES_MARK: u8 = b'\n';
 /// The largest plaintexts and the largest feed ciphertext (section 6.3).
 const MAX_FEED_BYTES: usize = 262_128;
 const MAX_FEED_CIPHERTEXT: usize = 262_144;
-const MAX_ACTION_BYTES: usize = 4_096;
+const MAX_ACTION_BYTES: usize = apassy::questions::feed::MAX_ACTION_BYTES;
 const MAX_SETTLE_BYTES: usize = 1_024;
 /// The largest `seq` (section 4).
 const MAX_SEQ: u64 = (1 << 53) - 1;
@@ -206,8 +206,7 @@ struct Pending {
     /// The name of the Mac's row, for the texts.
     mac_name: String,
     target: Target,
-    /// The answer key of this iPhone's row when the string was made.
-    answer_key: Option<Vec<u8>>,
+    owner_approval: Option<apassy::vault::OwnerApprovalEnrollment>,
     /// The digest of the names that the action string signs.
     names: String,
 }
@@ -863,6 +862,7 @@ struct VaultOut {
     registered: bool,
     /// The row of this iPhone has an answer key: it can send the Face ID actions.
     answer_key: bool,
+    owner_approval: Option<serde_json::Value>,
     /// The code of the last failed relay call of this vault, until one works.
     error: Option<&'static str>,
     /// The hosted relay ended the feed of this team (410 `free_connect_ended` or
@@ -975,6 +975,7 @@ struct Prepared {
     feed_seq: u64,
     action_string: String,
     needs_face_id: bool,
+    owner_approval: Option<serde_json::Value>,
     /// The reason of the Face ID prompt.
     face_id_reason: String,
     /// The names that `names` of the action string signs, as `feed_list` shows them: the
@@ -1083,6 +1084,7 @@ fn not_prepared() -> CoreError {
 /// of this iPhone's row when the string was made, `row_key` the one it holds now: two
 /// keys are a real change of the key (`not_registered`); a signature that does not verify
 /// with the unchanged key is not of this string (`invalid_input`).
+#[cfg(test)]
 fn face_id_signature(
     prepared_key: Option<&[u8]>,
     row_key: Option<&[u8]>,
@@ -1801,6 +1803,10 @@ impl Core {
                 team_id: keys.team_id.clone(),
                 registered: own.is_some(),
                 answer_key: own.is_some_and(|own| own.answer_key.is_some()),
+                owner_approval: keys
+                    .owner_approval
+                    .as_ref()
+                    .map(|e| super::questions::owner_approval_view(e, self.role)),
                 error: if copy.relay_ended {
                     Some(super::questions::RELAY_ENDED)
                 } else {
@@ -1907,6 +1913,12 @@ impl Core {
             ));
         }
         let needs_face_id = exception.kind != "only";
+        if needs_face_id && using.keys.owner_approval.is_none() {
+            return Err(CoreError::new(
+                "owner_approval_required",
+                "Reconnect this iPhone with owner approval to remove this rule. Nothing was sent.",
+            ));
+        }
         if needs_face_id && own.answer_key.is_none() {
             return Err(CoreError::new(
                 "not_registered",
@@ -1944,6 +1956,15 @@ impl Core {
             feed_seq: feed.seq,
             action_string,
             needs_face_id,
+            owner_approval: if needs_face_id {
+                using
+                    .keys
+                    .owner_approval
+                    .as_ref()
+                    .map(|e| super::questions::owner_approval_view(e, self.role))
+            } else {
+                None
+            },
             face_id_reason: face_id_reason(&agent.name),
             agent_name,
             credential_name,
@@ -1957,7 +1978,7 @@ impl Core {
                 to_device,
                 mac_name,
                 target,
-                answer_key: own.answer_key.clone(),
+                owner_approval: using.keys.owner_approval.clone(),
                 names,
             },
             using,
@@ -2095,13 +2116,41 @@ impl Core {
         let member = &using.member;
         let keys = &using.keys;
         let text = pending.prepared.action_string.as_bytes();
+        if pending.owner_approval != keys.owner_approval
+            || own.kind != TrustedDeviceKind::Iphone
+            || own.relay_devices.get(&keys.team_id) != Some(&keys.device_id)
+            || member.public_key() != own.sign_key.as_slice()
+        {
+            return Err(not_prepared());
+        }
+        if pending.prepared.needs_face_id && keys.owner_approval.is_none() {
+            return Err(CoreError::new(
+                "owner_approval_required",
+                "Reconnect this iPhone with owner approval to remove this rule. Nothing was sent.",
+            ));
+        }
         let signature = if pending.prepared.needs_face_id {
-            face_id_signature(
-                pending.answer_key.as_deref(),
-                own.answer_key.as_deref(),
+            let enrollment = keys.owner_approval.as_ref().ok_or_else(not_prepared)?;
+            let proof = input
+                .signature
+                .as_deref()
+                .and_then(decode_b64u)
+                .ok_or_else(not_prepared)?;
+            if input.signature.as_deref() != Some(encode_b64u(&proof).as_str()) {
+                return Err(not_prepared());
+            }
+            apassy::questions::owner_approval_v2::verify_authority(
+                enrollment,
+                &own,
+                apassy::questions::owner_approval_v2::Purpose::FeedRemove,
+                &keys.team_id,
                 text,
-                input.signature.as_deref(),
-            )?
+                time.saturating_add(61),
+                &proof,
+                at,
+            )
+            .map_err(|_| not_prepared())?;
+            proof
         } else {
             if input.signature.is_some() {
                 return Err(CoreError::invalid("This action is signed by the core."));
@@ -2127,7 +2176,10 @@ impl Core {
             &pending.names,
             &encode_b64u(&signature),
         ));
-        if plaintext.is_empty() || plaintext.len() > MAX_ACTION_BYTES {
+        if plaintext.is_empty()
+            || plaintext.len() > MAX_ACTION_BYTES
+            || apassy::questions::feed::ActionBody::parse(&plaintext).is_none()
+        {
             return Err(CoreError::new(
                 "too_large",
                 "The action is too large for the relay.",
@@ -2152,6 +2204,21 @@ impl Core {
             "nonce": encode_b64u(&nonce),
             "ciphertext": encode_b64u(&sealed),
         });
+        {
+            let state = guard(&self.questions);
+            let live = state
+                .contexts
+                .get(&using.vault_id)
+                .filter(|context| Arc::ptr_eq(&context.member, member))
+                .is_some_and(|context| {
+                    context.keys.devices == keys.devices
+                        && context.keys.owner_approval == keys.owner_approval
+                        && !context.keys.is_removed()
+                });
+            if !live {
+                return Err(not_prepared());
+            }
+        }
         let posted = match member.call("POST", "/v1/feed/actions", Some(&body), Duration::ZERO) {
             Ok(result) => Some(
                 serde_json::from_value::<PostedWire>(result)

@@ -247,6 +247,7 @@ fn family(role: &str, state: &str) -> Group {
 
 fn account(plan: Plan, group: Option<Group>) -> Account {
     Account {
+        protection: super::AccountProtection::Login,
         account_id: "acc_k7m2q4x3ca".to_owned(),
         name: if group.as_ref().is_some_and(|group| group.role != "owner") {
             "Ola".to_owned()

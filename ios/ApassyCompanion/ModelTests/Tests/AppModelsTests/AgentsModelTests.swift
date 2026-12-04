@@ -2,8 +2,55 @@ import ApassyCompanionKit
 import ApassyVaultKit
 import Foundation
 import Testing
+import Synchronization
 
 @testable import AppModels
+
+private final class FeedPQKeys: AccessOwnerApprovalKeys, AccessOwnerApprovalAttempt, @unchecked Sendable {
+    let publicKeyBytes = Data(repeating: 9, count: 1952)
+    let purposes = Mutex<[String]>([])
+    var count: Int { purposes.withLock { $0.count } }
+    func publicKey(keyID: String) throws -> Data { publicKeyBytes }
+    func attempt(keyID: String) throws -> any AccessOwnerApprovalAttempt { self }
+    func cancel() {}
+    func sign(request: RelayAccessRequest, prepared: PreparedAccessAnswer, reason: String) async throws -> Data {
+        throw VaultError(.notAllowed, "Wrong protocol for feed fixture")
+    }
+    func signAuthority(enrollment: AccessOwnerApproval, purpose: String, message: Data,
+                       expires: UInt64, reason: String) async throws -> Data {
+        guard purpose == "feed-remove", enrollment.role == "phone", !message.isEmpty else {
+            throw VaultError(.notAllowed, "Wrong feed proof context")
+        }
+        purposes.withLock { $0.append(purpose) }
+        return Data("synthetic-PQ-feed-proof".utf8)
+    }
+}
+
+/// Model-only owner provider: reuses existing scripted prompt callbacks/markers, never
+/// a real signing key. Rust/native tests establish cryptographic acceptance separately.
+private final class FeedScriptedOwnerKeys: AccessOwnerApprovalKeys, AccessOwnerApprovalAttempt, @unchecked Sendable {
+    let signers: any AnswerSigners
+    let registered: [String: Data]
+    init(signers: any AnswerSigners, registered: [String: Data] = [:]) {
+        self.signers = signers; self.registered = registered
+    }
+    func publicKey(keyID: String) throws -> Data { Data(repeating: 8, count: 1952) }
+    func attempt(keyID: String) throws -> any AccessOwnerApprovalAttempt { self }
+    func cancel() {}
+    func sign(request: RelayAccessRequest, prepared: PreparedAccessAnswer, reason: String) async throws -> Data {
+        throw VaultError(.notAllowed, "Wrong protocol for feed fixture")
+    }
+    func signAuthority(enrollment: AccessOwnerApproval, purpose: String, message: Data,
+                       expires: UInt64, reason: String) async throws -> Data {
+        guard purpose == "feed-remove", let signer = signers.signer(team: enrollment.team, registered: registered[enrollment.team]) else {
+            throw VaultError(.notAllowed, "Wrong fixture owner key")
+        }
+        if let key = registered[enrollment.team], try signer.publicKey() != key {
+            throw VaultError(.notRegistered, "The answer key of this iPhone changed. On a Mac, remove this iPhone in Settings › Devices, then connect it again.")
+        }
+        return try await signer.sign(message, reason: reason)
+    }
+}
 
 /// The Agents tab on the relay feed (contract relay-feed-v1; ios-core-v1 section 5.12), with the
 /// synthetic feeds of the preview service: two Macs and two vaults. No value is real.
@@ -12,6 +59,17 @@ import Testing
 struct AgentsModelTests {
     static let personalTeam = "t_7k2m5q4x3c"
     static let workTeam = "t_wq3k7m2p5x"
+
+    static func enrolled(_ feed: [FeedVault]) -> [FeedVault] {
+        feed.map { vault in
+            var vault = vault
+            vault.ownerApproval = AccessOwnerApproval(account: "questions-vault:\(vault.vaultID)",
+                team: vault.teamID, vault: vault.vaultID,
+                device: "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b", relay_device_id: 3, epoch: 1,
+                key_id: "00000000-0000-4000-8000-000000000001", public_key: Base64URL.encode(Data(repeating: 8, count: 1952)), role: "phone")
+            return vault
+        }
+    }
 
     @MainActor
     final class Fixture {
@@ -23,10 +81,12 @@ struct AgentsModelTests {
         init(feed: [FeedVault]? = nil, registered: [String: Data] = [:], signers: (any AnswerSigners)? = nil) async {
             keys.add(service: TeamAnswerSigners.service(team: AgentsModelTests.personalTeam))
             keys.add(service: TeamAnswerSigners.service(team: AgentsModelTests.workTeam))
+            let signers = signers ?? TeamAnswerSigners(store: keys)
             model = AgentsModel(
-                service: service, signers: signers ?? TeamAnswerSigners(store: keys),
-                registeredKey: { _, team in registered[team] }, retryInterval: .milliseconds(10), actionWait: 0)
-            await service.setFeed(feed ?? PreviewVaultService.sampleFeed(now: now))
+                service: service, signers: signers,
+                registeredKey: { _, team in registered[team] }, retryInterval: .milliseconds(10), actionWait: 0,
+                ownerKeys: FeedScriptedOwnerKeys(signers: signers, registered: registered))
+            await service.setFeed(AgentsModelTests.enrolled(feed ?? PreviewVaultService.sampleFeed(now: now)))
         }
 
         func entry(vault: String, mac: String, agent: String) throws -> AgentEntry {
@@ -39,6 +99,43 @@ struct AgentsModelTests {
         func exception(_ entry: AgentEntry, _ kind: FeedExceptionKind) throws -> FeedException {
             try #require(entry.agent.exceptions.first { $0.kind == kind })
         }
+    }
+
+    @Test func legacyFeedIsReadableButAuthorityRemovalRequiresEnrollment() async throws {
+        let service = PreviewVaultService()
+        let model = AgentsModel(service: service, signers: TeamAnswerSigners(store: ScriptedKeyStore()), actionWait: 0)
+        await service.setFeed(PreviewVaultService.sampleFeed())
+        await model.refresh()
+        let entry = try #require(model.sections.first?.agents.first { $0.agent.name == "Codex" })
+        let exception = try #require(entry.agent.exceptions.first { $0.kind == .never })
+        #expect(model.removalBlock(of: exception, in: entry)?.contains("Reconnect") == true)
+        await model.remove(exception, in: entry)
+        #expect(await service.preparedFeedActions().isEmpty)
+        #expect(await service.sentFeedActions().isEmpty)
+        #expect(entry.agent.exceptions.contains(exception))
+    }
+
+    @Test func enrolledFeedRemovalUsesThePQProvider() async throws {
+        let pq = FeedPQKeys()
+        let service = PreviewVaultService()
+        var feed = PreviewVaultService.sampleFeed()
+        let enrollment = AccessOwnerApproval(account: "questions-vault:synthetic-vault",
+            team: feed[0].teamID, vault: "synthetic-vault",
+            device: "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b", relay_device_id: 3, epoch: 1,
+            key_id: "00000000-0000-4000-8000-000000000001", public_key: Base64URL.encode(pq.publicKeyBytes), role: "phone")
+        feed[0].ownerApproval = enrollment
+        await service.setFeed(feed)
+        // An empty classical store makes an accidental fallback fail.
+        let model = AgentsModel(service: service, signers: TeamAnswerSigners(store: ScriptedKeyStore()),
+            retryInterval: .milliseconds(10), actionWait: 0, ownerKeys: pq)
+        await model.refresh()
+        let entry = try #require(model.sections.first { $0.vaultID == feed[0].vaultID }?.agents.first {
+            $0.agent.exceptions.contains { $0.kind == .never }
+        })
+        let exception = try #require(entry.agent.exceptions.first { $0.kind == .never })
+        await model.remove(exception, in: entry)
+        #expect(pq.count == 1)
+        #expect(await service.sentFeedActions().count == 1)
     }
 
     // MARK: States
@@ -338,7 +435,7 @@ struct AgentsModelTests {
     @Test func aFeedThatLandsDuringFaceIDStillSendsThePreparedAction() async throws {
         let service = PreviewVaultService()
         let now = Date()
-        var newer = PreviewVaultService.sampleFeed(now: now)
+        var newer = Self.enrolled(PreviewVaultService.sampleFeed(now: now))
         let shown = try #require(newer[0].macs[0].seq)
         newer[0].macs[0].seq = shown + 5
         newer[0].macs[0].generatedAt = Int64(now.timeIntervalSince1970)
@@ -346,8 +443,8 @@ struct AgentsModelTests {
         let signer = SlowFaceID { await service.setFeed(landed) }
         let model = AgentsModel(
             service: service, signers: SharedAnswerSigners(signer: signer), retryInterval: .milliseconds(10),
-            actionWait: 0)
-        await service.setFeed(PreviewVaultService.sampleFeed(now: now))
+            actionWait: 0, ownerKeys: FeedScriptedOwnerKeys(signers: SharedAnswerSigners(signer: signer)))
+        await service.setFeed(Self.enrolled(PreviewVaultService.sampleFeed(now: now)))
         await model.refresh()
         let codex = try #require(model.sections.first?.agents.first { $0.agent.name == "Codex" })
         let never = try #require(codex.agent.exceptions.first { $0.kind == .never })
@@ -367,15 +464,15 @@ struct AgentsModelTests {
     @Test func anExceptionGoneDuringFaceIDSaysTheListChanged() async throws {
         let service = PreviewVaultService()
         let now = Date()
-        var newer = PreviewVaultService.sampleFeed(now: now)
+        var newer = Self.enrolled(PreviewVaultService.sampleFeed(now: now))
         newer[0].macs[0].seq = (newer[0].macs[0].seq ?? 0) + 5
         newer[0].macs[0].agents[1].exceptions = []
         let landed = newer
         let signer = SlowFaceID { await service.setFeed(landed) }
         let model = AgentsModel(
             service: service, signers: SharedAnswerSigners(signer: signer), retryInterval: .milliseconds(10),
-            actionWait: 0)
-        await service.setFeed(PreviewVaultService.sampleFeed(now: now))
+            actionWait: 0, ownerKeys: FeedScriptedOwnerKeys(signers: SharedAnswerSigners(signer: signer)))
+        await service.setFeed(Self.enrolled(PreviewVaultService.sampleFeed(now: now)))
         await model.refresh()
         let codex = try #require(model.sections.first?.agents.first { $0.agent.name == "Codex" })
         let never = try #require(codex.agent.exceptions.first { $0.kind == .never })
@@ -400,7 +497,7 @@ struct AgentsModelTests {
         var newer = PreviewVaultService.sampleFeed(now: fixture.now)
         newer[0].macs[0].seq = (newer[0].macs[0].seq ?? 0) + 1
         newer[0].macs[0].agents[1].name = "Scratch Bot"
-        await fixture.service.setFeed(newer)
+        await fixture.service.setFeed(Self.enrolled(newer))
         await fixture.model.refresh()
 
         await fixture.model.remove(never, in: tapped)
@@ -418,7 +515,7 @@ struct AgentsModelTests {
         // The same feed `seq` with another name for the agent: the core's string names it.
         var renamed = PreviewVaultService.sampleFeed(now: fixture.now)
         renamed[0].macs[0].agents[1].name = "Scratch Bot"
-        await fixture.service.setFeed(renamed)
+        await fixture.service.setFeed(Self.enrolled(renamed))
 
         await fixture.model.remove(never, in: tapped)
 
@@ -504,7 +601,7 @@ struct AgentsModelTests {
         // The core now names another team for this vault than the list did.
         var feed = PreviewVaultService.sampleFeed(now: fixture.now)
         feed[0].teamID = Self.workTeam
-        await fixture.service.setFeed(feed)
+        await fixture.service.setFeed(Self.enrolled(feed))
 
         await fixture.model.remove(never, in: codex)
 

@@ -1,4 +1,5 @@
 import ApassyVaultKit
+import ApassyCompanionKit
 import Foundation
 import Network
 import Security
@@ -143,7 +144,7 @@ struct CoreTransportPinTests {
         #expect(!CorePin.isValid(""))
     }
 
-    @Test("a request with the pin of the server reaches it")
+    @Test("URLSession never accepts a pinned classical server as strict post-quantum TLS")
     func matchingPin() async throws {
         let server = try await CoreTLSServer.start()
         defer { server.stop() }
@@ -151,12 +152,12 @@ struct CoreTransportPinTests {
         let text = transport.perform(
             Self.request(id: 1, url: "https://127.0.0.1:\(server.port)/v1/questions", pin: CoreTLSFixture.pin))
         let answer = try Self.answer(text)
-        #expect(answer["status"] as? Int == 200, "\(text)")
-        #expect(server.requests.joined().hasPrefix("GET /v1/questions HTTP/1.1\r\n"))
-        #expect(transport.problem(since: 0) == nil, "a JSON answer leaves no problem")
+        #expect(answer["error"] as? String == "connect", "\(text)")
+        #expect(server.requests.isEmpty)
+        #expect(transport.problem(since: 0)?.contains("Watch-compatible byte transport") == true)
     }
 
-    @Test("another pin is a pin mismatch before any request byte, each time")
+    @Test("a pinned Watch request never reaches URLSession, including another pin")
     func wrongPin() async throws {
         let server = try await CoreTLSServer.start()
         defer { server.stop() }
@@ -166,12 +167,57 @@ struct CoreTransportPinTests {
         for id in UInt64(2)...3 {
             let text = transport.perform(
                 Self.request(id: id, url: "https://127.0.0.1:\(server.port)/v1/questions", pin: String(other)))
-            #expect(try Self.answer(text)["error"] as? String == "pin_mismatch", "\(text)")
+            #expect(try Self.answer(text)["error"] as? String == "connect", "\(text)")
         }
         #expect(server.requests.isEmpty, "the server never saw an HTTP request")
     }
 
-    @Test("a request without a pin keeps the system trust: the node's certificate is refused, not as a pin")
+    @Test("the installed core companion adapter refuses a classical certificate before HTTP")
+    func companionAdapterRefusesClassicalTLS() async throws {
+        let server = try await CoreTLSServer.start()
+        defer { server.stop() }
+        let endpoint = CompanionEndpoint(hosts: ["127.0.0.1"], port: server.port,
+            pin: try #require(Base64URL.decode(CoreTLSFixture.pin)))
+        let transport = CoreCompanionTransport(endpoint: endpoint)
+        let request = TransportRequest(host: "127.0.0.1", port: server.port, method: "GET",
+            path: "/v1/status", headers: ["X-Apassy-Device": "synthetic"], body: Data())
+        do { _ = try await transport.send(request); Issue.record("classical certificate accepted") }
+        catch { #expect(error == .tls) }
+        #expect(server.requests.isEmpty)
+    }
+
+    @Test("the companion TCP policy retains numeric tailnet cellular access only")
+    func companionCellularPolicy() {
+        for host in ["100.64.0.1", "100.127.255.254"] { #expect(CoreCompanionTransport.permitsCellular(host)) }
+        for host in ["100.63.255.255", "100.128.0.1", "0100.64.0.1", "100.064.0.1",
+            "100.64.0.256", "Mac.local", "192.168.1.2", "100.64.1", "::1"] {
+            #expect(!CoreCompanionTransport.permitsCellular(host))
+        }
+    }
+
+    @Test("the companion adapter binds every request to its paired endpoint and honors cancellation")
+    func companionEndpointAndCancellation() async throws {
+        let server = try await CoreTLSServer.start()
+        defer { server.stop() }
+        let endpoint = CompanionEndpoint(hosts: ["127.0.0.1"], port: server.port,
+            pin: try #require(Base64URL.decode(CoreTLSFixture.pin)))
+        let transport = CoreCompanionTransport(endpoint: endpoint)
+        var request = TransportRequest(host: "another.local", port: server.port, method: "GET",
+            path: "/v1/status", headers: [:], body: Data())
+        do { _ = try await transport.send(request); Issue.record("unpaired host accepted") }
+        catch { #expect(error == .connection) }
+        request.host = "127.0.0.1"
+        let cancelledRequest = request
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            do { _ = try await transport.send(cancelledRequest); Issue.record("cancelled request succeeded") }
+            catch { #expect((error as? TransportFailure) == .cancelled) }
+        }
+        await task.value
+        #expect(server.requests.isEmpty)
+    }
+
+    @Test("historical hosted requests without a node pin cannot fall back to platform TLS")
     func systemTrustRefusesTheNode() async throws {
         let server = try await CoreTLSServer.start()
         defer { server.stop() }
@@ -182,7 +228,7 @@ struct CoreTransportPinTests {
         #expect(error == "connect", "\(text)")
         #expect(server.requests.isEmpty)
         let line = try #require(transport.problem(since: 0))
-        #expect(line.hasPrefix("connect, URLError -12"), "\(line)")
+        #expect(line.contains("trusted Watch carrier configuration"), "\(line)")
         #expect(!line.contains("127.0.0.1") && !line.contains("Bearer"), "codes only: \(line)")
     }
 

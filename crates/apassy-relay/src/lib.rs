@@ -22,6 +22,7 @@ pub mod decision;
 pub mod device;
 pub mod embedded;
 pub mod error;
+pub mod host_identity;
 pub mod hostkeys;
 pub mod ids;
 pub mod secret;

@@ -40,6 +40,7 @@ pub mod connect;
 mod devices;
 mod link;
 mod member;
+pub mod standalone_pair;
 
 pub use devices::{DeviceView, KeySource, LinkCode, PendingLink};
 pub use link::{
@@ -68,6 +69,9 @@ use super::relay_crypto::{
     link_code_team, safety_words, same_words, sha256_hex, sign_in_message, valid_team_code,
 };
 use super::relay_http::{self, Answer, Body, Cancel, HttpError, RelayUrl, Request, TlsTrust};
+use super::standalone_authority::{
+    Authority as StandaloneAuthority, SigningKey as StandaloneSigningKey,
+};
 use super::state::{self, ApprovedHead, SyncState, TransportKind};
 use super::transport::{Precondition, Remote, RemoteHead, SyncTransport};
 use super::{RelayRefusal, SyncError, SyncOutcome, TempFile, copy_error, device_name, unix_now};
@@ -87,7 +91,9 @@ const RATE_WAIT: u64 = 60;
 const MAX_RATE_WAIT: u64 = 300;
 /// A chain answer has at most 1000 heads, oldest first; a Mac reads at most this many
 /// answers (the relay keeps 10000 heads).
-const MAX_CHAIN_PAGES: usize = 20;
+// 256 PQ entries per page preserves the original 20,000-entry traversal bound.
+const MAX_CHAIN_PAGES: usize = 80;
+const MAX_CHAIN_ENTRIES: usize = 20_000;
 /// The heads of a store that a relay keeps (relay-sync-v1 section 12, a fixed part of the
 /// contract; the relay's maintenance uses this constant): it drops a head only while this
 /// many newer ones stay. A first download takes a chain that starts above version 1
@@ -390,6 +396,10 @@ fn call_marked_with<T: DeserializeOwned>(
     scope: Option<&str>,
     marker: Option<&str>,
 ) -> (Result<T, ApiError>, bool) {
+    // This dispatcher is only for the first-party relay protocol, including the
+    // first join/create call before a Session exists. Preserve paired node pins.
+    let authenticated = url.clone().require_first_party_identity();
+    let url = &authenticated;
     let key = scope.map_or_else(|| url.as_str().to_owned(), |scope| scope_key(url, scope));
     let mut attempt = 0;
     loop {
@@ -455,6 +465,19 @@ pub(crate) fn json_request<'a>(
 struct Challenge {
     nonce: String,
     origin: String,
+    #[serde(default)]
+    device_id: Option<u64>,
+    #[serde(default)]
+    authority_head: Option<String>,
+    #[serde(default)]
+    standalone_authority: Option<StandaloneAuthorityEnvelope>,
+}
+
+#[derive(Deserialize)]
+struct StandaloneAuthorityEnvelope {
+    pin: super::standalone_authority::RootPin,
+    root_public_key: String,
+    records: Vec<super::standalone_authority::SignedRecord>,
 }
 
 #[derive(Deserialize)]
@@ -638,7 +661,7 @@ impl SessionKey {
     /// The signed head of `fields`.
     fn sign_head(&self, fields: HeadFields) -> Result<SignedHead, SyncError> {
         match self {
-            Self::Own(key) => SignedHead::sign(fields, key),
+            Self::Own(_) => Err(SyncError::StandaloneEnrollmentRequired),
             Self::Account(signer) => signer.sign_head(fields).map_err(account_key_error),
         }
     }
@@ -678,6 +701,17 @@ pub(crate) struct Session {
     /// For a vault store: the account that made it, as the account file said
     /// ([`Self::for_store_of`]). The state of the sync keeps it.
     store_account: Option<String>,
+    /// Device-local authority and co-key; neither is recovered from the vault or relay.
+    standalone: Mutex<Option<StandaloneCredentials>>,
+    /// A generic questions/member token never grants standalone sync authority.
+    standalone_sync: AtomicBool,
+    /// A newly completed explicit owner ceremony, never a protected-store reload.
+    fresh_standalone_enrollment: AtomicBool,
+}
+
+struct StandaloneCredentials {
+    authority: StandaloneAuthority,
+    writer: Arc<StandaloneSigningKey>,
 }
 
 impl fmt::Debug for Session {
@@ -697,7 +731,7 @@ impl Session {
         device_id: Option<u64>,
     ) -> Self {
         Self {
-            url,
+            url: url.require_first_party_identity(),
             team_id: team_id.to_owned(),
             key: key.into(),
             device_id: Mutex::new(device_id),
@@ -708,8 +742,121 @@ impl Session {
             sign_ins: SignIns::default(),
             signer_keys: None,
             store_account: None,
+            standalone: Mutex::new(None),
+            standalone_sync: AtomicBool::new(true),
+            fresh_standalone_enrollment: AtomicBool::new(false),
         }
         .with_account_default()
+    }
+
+    /// Generic questions/host membership retains its own existing protocol. A later
+    /// sync transport upgrades the session and discards this narrower bearer token.
+    fn for_membership(self) -> Self {
+        self.standalone_sync.store(false, Ordering::SeqCst);
+        self
+    }
+
+    fn uses_standalone_sync(&self) -> bool {
+        !self.key.is_account() && self.standalone_sync.load(Ordering::SeqCst)
+    }
+
+    fn require_standalone_sync(&self) -> Result<(), SyncError> {
+        if self.key.is_account() {
+            return Ok(());
+        }
+        self.load_standalone_authority(
+            self.device_id()
+                .ok_or(SyncError::StandaloneEnrollmentRequired)?,
+        )?;
+        if !self.standalone_sync.swap(true, Ordering::SeqCst) {
+            *lock(&self.token) = None;
+        }
+        Ok(())
+    }
+
+    /// Install only authority already verified against an independently authenticated
+    /// full root fingerprint, with this device's protected local co-key.
+    pub(crate) fn with_standalone_authority(
+        self,
+        authority: StandaloneAuthority,
+        writer: Arc<StandaloneSigningKey>,
+    ) -> Result<Self, SyncError> {
+        let id = self
+            .device_id()
+            .ok_or(SyncError::StandaloneEnrollmentRequired)?;
+        self.install_standalone_authority(id, authority, writer)?;
+        self.fresh_standalone_enrollment
+            .store(true, Ordering::SeqCst);
+        Ok(self)
+    }
+
+    fn install_standalone_authority(
+        &self,
+        device_id: u64,
+        authority: StandaloneAuthority,
+        writer: Arc<StandaloneSigningKey>,
+    ) -> Result<(), SyncError> {
+        if self.key.is_account()
+            || authority.pin().scope.origin != self.url.as_str()
+            || authority.pin().scope.team_id != self.team_id
+            || !authority.authorizes_writer(device_id, self.key.public_key(), &writer.public_key())
+        {
+            // A persisted revocation must also end cached authority in this session.
+            // Retaining the old live writer after refusing the new state would let
+            // a relay replay that old state while this process still runs.
+            *lock(&self.standalone) = None;
+            *lock(&self.token) = None;
+            if let Some(SignerSource::Shared(slot)) = &self.signer_keys {
+                *lock(slot) = None;
+            }
+            return Err(SyncError::StandaloneEnrollmentRequired);
+        }
+        if let Some(SignerSource::Shared(slot)) = &self.signer_keys {
+            *lock(slot) = Some(authority.signer_policy());
+        }
+        *lock(&self.standalone) = Some(StandaloneCredentials { authority, writer });
+        Ok(())
+    }
+
+    /// A restored P-256 vault row is not writer enrollment. The protected local store
+    /// must already hold the matching independently pinned registry and ML-DSA key.
+    fn load_standalone_authority(&self, device_id: u64) -> Result<(), SyncError> {
+        if self.key.is_account() || lock(&self.standalone).is_some() {
+            return Ok(());
+        }
+        let held = super::standalone_store::platform_load_authenticated(
+            self.url.as_str(),
+            &self.team_id,
+            device_id,
+            self.key.public_key(),
+        )
+        .map_err(|_| SyncError::StandaloneEnrollmentRequired)?
+        .ok_or(SyncError::StandaloneEnrollmentRequired)?;
+        self.install_standalone_authority(device_id, held.authority, held.writer)
+    }
+
+    fn sign_head(&self, fields: HeadFields) -> Result<SignedHead, SyncError> {
+        if fields.team_id != self.team_id {
+            return Err(SyncError::WrongVault);
+        }
+        if self.key.is_account() {
+            return self.key.sign_head(fields);
+        }
+        self.load_standalone_authority(fields.device_id)?;
+        let held = lock(&self.standalone);
+        let held = held
+            .as_ref()
+            .ok_or(SyncError::StandaloneEnrollmentRequired)?;
+        if !held.authority.authorizes_writer(
+            fields.device_id,
+            self.key.public_key(),
+            &held.writer.public_key(),
+        ) {
+            return Err(SyncError::StandaloneEnrollmentRequired);
+        }
+        held.writer
+            .sign_head(fields)
+            .map_err(|_| SyncError::Damaged)
     }
 
     /// The session of a vault store that the account `account_id` made.
@@ -733,7 +880,12 @@ impl Session {
     /// store never takes a signer from the relay's word alone.
     fn with_account_default(mut self) -> Self {
         if self.key.is_account() {
+            // Every account-backed path, including a resumed vault row and a rebound
+            // shared store, requires current independently provisioned service trust.
+            self.url = self.url.require_service_identity();
             self.signer_keys = Some(SignerSource::Fixed(Arc::new(SignerPolicy::default())));
+        } else {
+            self.signer_keys = Some(SignerSource::Shared(Arc::new(Mutex::new(None))));
         }
         self
     }
@@ -833,11 +985,17 @@ impl Session {
     /// `Relay(JoinPending)`.
     fn sign_in(&self, deadline: Option<Instant>) -> Result<Token, ApiError> {
         let public_key = self.key.public_key_b64u();
+        if self.uses_standalone_sync()
+            && let Some(device_id) = self.device_id()
+        {
+            self.load_standalone_authority(device_id)?;
+        }
         let mut request = json_request(
             "POST",
             "/v1/auth/challenge",
             None,
-            &serde_json::json!({"team_id": self.team_id, "public_key": public_key}),
+            &serde_json::json!({"team_id": self.team_id, "public_key": public_key,
+                "standalone_sync": self.uses_standalone_sync()}),
         );
         self.bind(&mut request, deadline);
         // A challenge for a key that is no live device of the team gets `401`.
@@ -856,17 +1014,75 @@ impl Session {
             &challenge.nonce,
         );
         let signature = super::relay_crypto::encode_b64u(&self.key.sign(&message)?);
-        let mut request = json_request(
-            "POST",
-            "/v1/auth/token",
-            None,
-            &serde_json::json!({
-                "team_id": self.team_id,
-                "public_key": public_key,
-                "nonce": challenge.nonce,
-                "signature": signature,
-            }),
-        );
+        let mut body = serde_json::json!({
+            "team_id": self.team_id,
+            "public_key": public_key,
+            "nonce": challenge.nonce,
+            "signature": signature,
+            "standalone_sync": self.uses_standalone_sync(),
+        });
+        if self.uses_standalone_sync() {
+            let device_id = challenge
+                .device_id
+                .filter(|id| *id != 0)
+                .ok_or(SyncError::StandaloneEnrollmentRequired)?;
+            if self.device_id().is_some_and(|known| known != device_id) {
+                return Err(SyncError::WrongVault.into());
+            }
+            self.load_standalone_authority(device_id)?;
+            if let Some(envelope) = &challenge.standalone_authority {
+                let update = {
+                    let held = lock(&self.standalone);
+                    let held = held
+                        .as_ref()
+                        .ok_or(SyncError::StandaloneEnrollmentRequired)?;
+                    if &envelope.pin != held.authority.pin()
+                        || envelope.root_public_key != held.authority.root_public_key()
+                    {
+                        return Err(SyncError::StandaloneAuthorityChanged.into());
+                    }
+                    envelope.records.as_slice() != held.authority.records()
+                };
+                if update {
+                    // The relay transports signed records only. Extend the existing
+                    // protected pin and log durably before accepting a new login head.
+                    let fresh = super::standalone_store::platform_apply_authenticated_records(
+                        self.url.as_str(),
+                        &self.team_id,
+                        device_id,
+                        self.key.public_key(),
+                        &envelope.records,
+                    )
+                    .map_err(|_| SyncError::StandaloneAuthorityChanged)?;
+                    self.install_standalone_authority(device_id, fresh.authority, fresh.writer)?;
+                }
+            }
+            let held = lock(&self.standalone);
+            let held = held
+                .as_ref()
+                .ok_or(SyncError::StandaloneEnrollmentRequired)?;
+            if challenge.authority_head.as_deref() != Some(held.authority.head_hash())
+                || !held.authority.authorizes_writer(
+                    device_id,
+                    self.key.public_key(),
+                    &held.writer.public_key(),
+                )
+            {
+                return Err(SyncError::StandaloneAuthorityChanged.into());
+            }
+            body["standalone_authority_head"] = held.authority.head_hash().into();
+            body["standalone_signature"] = held
+                .writer
+                .sign_login(
+                    &held.authority.pin().scope,
+                    device_id,
+                    &challenge.nonce,
+                    held.authority.head_hash(),
+                )
+                .map_err(|_| SyncError::Damaged)?
+                .into();
+        }
+        let mut request = json_request("POST", "/v1/auth/token", None, &body);
         self.bind(&mut request, deadline);
         // A `401` here is a sign-in that failed (the nonce ended, the relay started
         // again), not a removal (contract section 5): it passes by itself.
@@ -880,6 +1096,7 @@ impl Session {
             || !token.starts_with(&prefix)
             || !token[prefix.len()..].bytes().all(|b| b.is_ascii_hexdigit())
             || answer.device_id == 0
+            || (self.uses_standalone_sync() && challenge.device_id != Some(answer.device_id))
         {
             return Err(ApiError::Unreachable);
         }
@@ -1022,6 +1239,8 @@ impl Session {
 pub(crate) struct HeadView {
     version: u64,
     #[serde(default)]
+    snapshot_deleted: bool,
+    #[serde(default)]
     head: Option<String>,
     #[serde(default)]
     signature: Option<String>,
@@ -1064,6 +1283,9 @@ struct Signer {
 /// that Connect marks shared.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SignerPolicy {
+    /// Immutable P-256 identity to ML-DSA key bindings, authenticated by the locally
+    /// pinned account authority. A relay-provided key can never populate this map.
+    pub pq: Vec<SyncSignerKey>,
     /// X9.63 keys of the devices of the signed device list that this Mac verified: each
     /// signs any version.
     pub accepted: Vec<Vec<u8>>,
@@ -1085,15 +1307,24 @@ pub struct SignerPolicy {
 /// Mac alone: as [`SignerPolicy::accepted`] and [`SignerPolicy::left`], for that store.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoreSigners {
+    pub pq: Vec<SyncSignerKey>,
     pub team_id: String,
     pub accepted: Vec<Vec<u8>>,
     pub left: Vec<Vec<u8>>,
+}
+
+/// A device co-key authenticated by the locally pinned account authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncSignerKey {
+    pub identity: Vec<u8>,
+    pub public_key: Vec<u8>,
 }
 
 impl SignerPolicy {
     /// Only `keys` may sign.
     pub fn only(keys: Vec<Vec<u8>>) -> Self {
         Self {
+            pq: Vec::new(),
             accepted: keys,
             left: Vec::new(),
             stores: Vec::new(),
@@ -1105,11 +1336,13 @@ impl SignerPolicy {
     pub fn for_team(&self, team_id: &str) -> Self {
         match self.stores.iter().find(|store| store.team_id == team_id) {
             Some(store) => Self {
+                pq: store.pq.clone(),
                 accepted: store.accepted.clone(),
                 left: store.left.clone(),
                 stores: Vec::new(),
             },
             None => Self {
+                pq: self.pq.clone(),
                 accepted: self.accepted.clone(),
                 left: self.left.clone(),
                 stores: Vec::new(),
@@ -1126,6 +1359,16 @@ impl SignerPolicy {
     /// Whether `key` is a device of the list that counted: it signs any version.
     pub fn accepts(&self, key: &[u8]) -> bool {
         self.accepted.iter().any(|accepted| accepted == key)
+    }
+
+    fn signing(&self, key: &[u8], role: Role, anchor: u64) -> Signing {
+        match role {
+            _ if self.accepts(key) => Signing::Accepted,
+            Role::Head(version) if version <= anchor && self.left_key(key) => Signing::Left,
+            Role::Head(_) if self.left_key(key) => Signing::LeftAfterAnchor,
+            Role::Below if self.left_key(key) => Signing::Left,
+            _ => Signing::Unlisted,
+        }
     }
 
     /// Whether `key` was a device that this Mac knew and that left the list.
@@ -1154,17 +1397,12 @@ impl SignerSource {
 
     /// How `key` may sign a head of the store `team_id`: as the head of `version` with the
     /// anchor `anchor`, or as a head of the chain below such a head ([`Signing`]).
+    #[cfg(test)]
     fn signs(&self, team_id: &str, key: &[u8], role: Role, anchor: u64) -> Signing {
         let Some(policy) = self.policy().map(|policy| policy.for_team(team_id)) else {
             return Signing::No;
         };
-        match role {
-            _ if policy.accepts(key) => Signing::Accepted,
-            Role::Head(version) if version <= anchor && policy.left_key(key) => Signing::Left,
-            Role::Head(_) if policy.left_key(key) => Signing::LeftAfterAnchor,
-            Role::Below if policy.left_key(key) => Signing::Left,
-            _ => Signing::Unlisted,
-        }
+        policy.signing(key, role, anchor)
     }
 }
 
@@ -1282,14 +1520,32 @@ fn signed_by_member(
         })
         .and_then(|signer| decode_b64u(&signer.public_key))
         .filter(|key| key.len() == 65 && key[0] == 0x04)
-        .filter(|key| head.verify(key))
     else {
         return Signing::No;
     };
     match allowed {
-        None => Signing::Accepted,
-        // The head names its store; the callers check it against the session's first.
-        Some(allowed) => allowed.signs(&head.fields.team_id, &key, role, anchor),
+        None if head.verify(&key) => Signing::Accepted,
+        None => Signing::No,
+        Some(allowed) => {
+            let Some(policy) = allowed.policy().map(|p| p.for_team(&head.fields.team_id)) else {
+                return Signing::No;
+            };
+            if head.is_pq() {
+                let mut bindings = policy.pq.iter().filter(|binding| binding.identity == key);
+                let Some(binding) = bindings.next() else {
+                    return Signing::Unlisted;
+                };
+                // Ambiguous authority is refused, even if one key verifies.
+                if bindings.next().is_some() || !head.verify_pq(&binding.public_key) {
+                    return Signing::No;
+                }
+            } else if !head.verify(&key) {
+                return Signing::No;
+            }
+            // v1 is historical evidence only. `RelayTransport::signing` checks the
+            // exact local checkpoint for a current v1 head before reaching here.
+            policy.signing(&key, role, anchor)
+        }
     }
 }
 
@@ -1356,6 +1612,11 @@ struct Anchor {
     /// That head was signed by a device that left the account ([`Signing::Left`]): a live
     /// device of the account pushes a head of its own over it at its next sync.
     current_departed: bool,
+    /// A locally anchored classical account head needs a v2 checkpoint even when
+    /// its vault content did not change.
+    current_legacy: bool,
+    /// Ciphertext deletion is availability only; it never resets this signed anchor.
+    current_deleted: bool,
 }
 
 /// The relay as a [`SyncTransport`]: the head with its checks, the snapshot download,
@@ -1407,6 +1668,8 @@ impl RelayTransport {
                 hash: anchor_hash.map(str::to_owned),
                 current: None,
                 current_departed: false,
+                current_legacy: false,
+                current_deleted: false,
             })),
             deadline: None,
             signer_keys,
@@ -1465,6 +1728,50 @@ impl RelayTransport {
     /// How a device of `signers` that this transport accepts signed `head` in `role`, with
     /// the anchor `anchor` of this copy.
     fn signing(&self, head: &SignedHead, signers: &[Signer], role: Role, anchor: u64) -> Signing {
+        if !self.session.key.is_account() {
+            let credentials = lock(&self.session.standalone);
+            let Some(credentials) = credentials.as_ref() else {
+                return Signing::No;
+            };
+            let authority = &credentials.authority;
+            if head.fields.team_id != self.session.team_id {
+                return Signing::No;
+            }
+            let held = lock(&self.anchor);
+            let exact = held.version == head.fields.version
+                && held.hash.as_deref() == Some(head.hash().as_str());
+            // Legacy signatures do not establish authority. Only the exact bytes
+            // committed by a local anchor or root-signed migration checkpoint count.
+            if !head.is_pq() {
+                if HeadFields::parse(&head.text).as_ref() != Some(&head.fields) {
+                    return Signing::No;
+                }
+                return if exact || authority.is_checkpoint(head) {
+                    Signing::Accepted
+                } else {
+                    Signing::No
+                };
+            }
+            if authority.verify_head(head) {
+                return Signing::Accepted;
+            }
+            return if (role == Role::Below || exact) && authority.verify_historical_head(head) {
+                Signing::Left
+            } else {
+                Signing::No
+            };
+        }
+        if self.signer_keys.is_some() && !head.is_pq() && matches!(role, Role::Head(_)) {
+            let held = lock(&self.anchor);
+            let exact = held.version == head.fields.version
+                && held.hash.as_deref() == Some(head.hash().as_str());
+            let approved = self.approved.as_ref().is_some_and(|(version, hash)| {
+                *version == head.fields.version && *hash == head.hash()
+            });
+            if !exact && !approved {
+                return Signing::No;
+            }
+        }
         match signed_by_member(head, signers, self.signer_keys.as_ref(), role, anchor) {
             Signing::LeftAfterAnchor if self.takes_departed(head, signers) => Signing::Left,
             signing => signing,
@@ -1549,10 +1856,11 @@ impl RelayTransport {
         self
     }
 
-    /// Whether the current head that the last [`SyncTransport::head`] accepted was signed
-    /// by a device that left the account.
-    pub(crate) fn head_by_departed(&self) -> bool {
-        lock(&self.anchor).current_departed
+    /// Re-sign a departed writer's head or an anchored legacy account head even
+    /// when the encrypted vault has no content changes.
+    fn head_needs_checkpoint(&self) -> bool {
+        let anchor = lock(&self.anchor);
+        anchor.current_departed || anchor.current_legacy
     }
 
     /// End every relay call of this transport by `deadline`.
@@ -1580,6 +1888,8 @@ impl RelayTransport {
             .is_none_or(|(held, _)| *held != version)
         {
             anchor.current_departed = false;
+            anchor.current_legacy = false;
+            anchor.current_deleted = false;
         }
         anchor.current = Some((version, hash.to_owned()));
     }
@@ -1587,6 +1897,7 @@ impl RelayTransport {
     /// `GET /v1/sync/head?since=N&wait=S`. A long poll ends at once when the session
     /// closes.
     pub(crate) fn head_view(&self, since: u64, wait: Duration) -> Result<HeadView, ApiError> {
+        self.session.require_standalone_sync()?;
         let seconds = wait.min(MAX_WAIT).as_secs();
         let path = if seconds > 0 {
             format!("/v1/sync/head?since={since}&wait={seconds}")
@@ -1672,7 +1983,12 @@ impl RelayTransport {
     fn check_first_chain(&self, head: &SignedHead, mut view: HeadView) -> Result<(), SyncError> {
         let mut since = 0;
         let mut link: Option<String> = None;
+        let mut checked_entries = 0usize;
         for _ in 0..MAX_CHAIN_PAGES {
+            checked_entries = checked_entries.saturating_add(view.chain.len());
+            if checked_entries > MAX_CHAIN_ENTRIES {
+                return Err(SyncError::Damaged);
+            }
             let mut entries = Vec::with_capacity(view.chain.len());
             for entry in &view.chain {
                 let parsed = SignedHead::from_wire(&entry.head, &entry.signature)
@@ -1786,6 +2102,7 @@ impl RelayTransport {
         let mut anchor = lock(&self.anchor);
         anchor.current = Some((head.fields.version, head.hash()));
         anchor.current_departed = signing == Signing::Left;
+        anchor.current_legacy = self.signer_keys.is_some() && !head.is_pq();
         drop(anchor);
         self.notes.clear();
         Ok(Remote::Head(RemoteHead {
@@ -1806,11 +2123,37 @@ impl SyncTransport for RelayTransport {
     /// empty relay after this Mac saw a version is `StaleCopy`. A chain of more than
     /// 1000 heads comes in pages, oldest first: the Mac reads on from the last one.
     fn head(&self) -> Result<Remote, SyncError> {
+        if !self.session.key.is_account() {
+            self.session.load_standalone_authority(self.device_id()?)?;
+            let held = lock(&self.session.standalone);
+            let held = held
+                .as_ref()
+                .ok_or(SyncError::StandaloneEnrollmentRequired)?;
+            if let Some(checkpoint) = held.authority.checkpoint() {
+                if self
+                    .vault_id
+                    .as_ref()
+                    .is_some_and(|id| id != &checkpoint.vault_id)
+                {
+                    return Err(SyncError::OtherVault);
+                }
+                let mut anchor = lock(&self.anchor);
+                if anchor.version == 0 {
+                    anchor.version = checkpoint.version;
+                    anchor.hash = Some(checkpoint.head_sha256.clone());
+                }
+            }
+        }
         let anchor = lock(&self.anchor).clone();
         let mut since = anchor.version;
         let mut link = anchor.hash.clone();
+        let mut checked_entries = 0usize;
         for _ in 0..MAX_CHAIN_PAGES {
             let view = self.head_view(since, Duration::ZERO).map_err(sync_error)?;
+            checked_entries = checked_entries.saturating_add(view.chain.len());
+            if checked_entries > MAX_CHAIN_ENTRIES {
+                return Err(SyncError::ForkedCopy);
+            }
             if view.version == 0 {
                 if anchor.version > 0 {
                     return Err(SyncError::StaleCopy);
@@ -1826,14 +2169,22 @@ impl SyncTransport for RelayTransport {
                 .filter(|head| head.fields.version == view.version)
                 .ok_or(SyncError::Damaged)?;
             let signing = self.check_identity(&head, &view.signers, anchor.version)?;
-            *lock(&self.notes.served) =
-                signer_key(&view.signers, head.fields.device_id).map(|key| DepartedHead {
-                    key,
-                    device_id: head.fields.device_id,
-                    version: head.fields.version,
-                    head_hash: head.hash(),
-                    time: head.fields.time,
-                });
+            lock(&self.anchor).current_deleted = view.snapshot_deleted;
+            let served_key = if self.session.key.is_account() {
+                signer_key(&view.signers, head.fields.device_id)
+            } else {
+                lock(&self.session.standalone)
+                    .as_ref()
+                    .and_then(|held| held.authority.writer(head.fields.device_id))
+                    .and_then(|writer| decode_b64u(&writer.identity))
+            };
+            *lock(&self.notes.served) = served_key.map(|key| DepartedHead {
+                key,
+                device_id: head.fields.device_id,
+                version: head.fields.version,
+                head_hash: head.hash(),
+                time: head.fields.time,
+            });
             if anchor.version == 0
                 && let Some((version, hash)) = &self.approved
                 && (head.fields.version != *version || head.hash() != *hash)
@@ -1910,6 +2261,9 @@ impl SyncTransport for RelayTransport {
     /// bytes must have the hash and the size of the head. A lock ends it at once, and it
     /// ends after `TRANSFER_LIMIT`.
     fn fetch(&self, head: &RemoteHead, dest: &Path) -> Result<(File, String), SyncError> {
+        if lock(&self.anchor).current_deleted {
+            return Err(SyncError::RelayCopyDeleted);
+        }
         let signed = head.signed.as_ref().ok_or(SyncError::Damaged)?;
         if head.size > self.max_bytes {
             return Err(SyncError::TooLarge);
@@ -1977,6 +2331,7 @@ impl SyncTransport for RelayTransport {
         sha256: &[u8; 32],
         expect: Precondition,
     ) -> Result<RemoteHead, SyncError> {
+        self.session.require_standalone_sync()?;
         let current = lock(&self.anchor).current.clone();
         let base = match expect {
             Precondition::Absent => 0,
@@ -2006,7 +2361,24 @@ impl SyncTransport for RelayTransport {
             device_id: self.device_id()?,
             time: unix_now(),
         };
-        let signed = self.session.key.sign_head(fields)?;
+        let signed = self.session.sign_head(fields)?;
+        {
+            let policy = self
+                .signer_keys
+                .as_ref()
+                .and_then(SignerSource::policy)
+                .map(|p| p.for_team(&self.session.team_id))
+                .ok_or(SyncError::UnknownSigner)?;
+            let identity = self.session.key.public_key();
+            let mut keys = policy.pq.iter().filter(|key| key.identity == identity);
+            let binding = keys.next().ok_or(SyncError::UnknownSigner)?;
+            if keys.next().is_some()
+                || !policy.accepts(identity)
+                || !signed.verify_pq(&binding.public_key)
+            {
+                return Err(SyncError::UnknownSigner);
+            }
+        }
         let (head_header, signature_header) = (signed.head_b64u(), signed.signature_b64u());
         let deadline = self.transfer_deadline();
         let pushed = self
@@ -2113,7 +2485,19 @@ fn store_session_row(
                 created_at: 0,
                 account_key: false,
             };
-            Ok(vault.set_relay_device(&row)?)
+            vault.set_relay_device(&row)?;
+            if session.fresh_standalone_enrollment.load(Ordering::SeqCst) {
+                vault.complete_standalone_sync_reenrollment(
+                    session.url.as_str(),
+                    &session.team_id,
+                    device_id,
+                    key.public_key(),
+                )?;
+                session
+                    .fresh_standalone_enrollment
+                    .store(false, Ordering::SeqCst);
+            }
+            Ok(())
         }
         SessionKey::Account(signer) => Ok(vault.set_account_relay_device(
             session.url.as_str(),
@@ -2233,6 +2617,10 @@ impl RelayConfig {
     /// The same layout with the trust and the alternatives of `url` (a pinned link).
     #[must_use]
     pub fn with_url_trust(self, url: &RelayUrl) -> Self {
+        if url.is_private_service() {
+            // Service identities rotate independently of vault/node pairing metadata.
+            return self.with_trust(TlsTrust::System, &[]);
+        }
         self.with_trust(url.trust(), &url.alternative_list())
     }
 
@@ -2257,8 +2645,12 @@ impl RelayConfig {
 /// The relay link of the vault list for a device of `team_id` at `url`: its origin, and
 /// its pin and alternatives when the address is pinned.
 pub(crate) fn relay_link(url: &RelayUrl, team_id: &str, device_id: u64) -> RelayLink {
-    RelayLink::new(url.as_str(), team_id, device_id)
-        .with_trust(url.trust().pin_text(), url.alternative_list())
+    let link = RelayLink::new(url.as_str(), team_id, device_id);
+    if url.is_private_service() {
+        link
+    } else {
+        link.with_trust(url.trust().pin_text(), url.alternative_list())
+    }
 }
 
 /// The address of the vault's membership of `team_id` on `url`: a membership with a pin
@@ -2273,6 +2665,9 @@ pub(crate) fn membership_url(
     let Some(membership) = vault.relay_membership(team_id)? else {
         return Ok(url);
     };
+    if membership.uses_account_key() {
+        return Ok(url.require_service_identity());
+    }
     let stored = TlsTrust::from_pin_text(membership.pin.as_deref())?;
     match (stored, url.trust()) {
         (TlsTrust::System, _) => Ok(url),
@@ -2289,6 +2684,9 @@ pub(crate) fn keep_membership_trust(
     url: &RelayUrl,
     team_id: &str,
 ) -> Result<(), SyncError> {
+    if url.is_private_service() {
+        return Ok(());
+    }
     if let Some(pin) = url.pin() {
         vault.set_membership_trust(team_id, Some(&pin.text()), &url.alternative_list())?;
     }
@@ -2565,9 +2963,15 @@ impl RelaySync {
     /// the unlocked vault.
     pub(crate) fn session(&self, vault: &Vault) -> Result<Arc<Session>, SyncError> {
         if let Some(session) = lock(&self.session).clone() {
+            if !session.key.is_account() && vault.standalone_sync_requires_enrollment()? {
+                return Err(SyncError::StandaloneEnrollmentRequired);
+            }
             return Ok(session);
         }
         let row = vault.relay_device()?.ok_or(SyncError::NotEnabled)?;
+        if !row.uses_account_key() && vault.standalone_sync_requires_enrollment()? {
+            return Err(SyncError::StandaloneEnrollmentRequired);
+        }
         let url = self.config.relay_url()?;
         if row.relay_url != url.as_str() {
             return Err(SyncError::WrongVault);
@@ -2601,6 +3005,9 @@ impl RelaySync {
             .sharing_removed(&self.removed);
         if let Some(slot) = signer_keys {
             session = session.with_shared_signers(slot);
+        }
+        if !session.key.is_account() {
+            session.load_standalone_authority(row.device_id)?;
         }
         let session = Arc::new(session);
         *lock(&self.session) = Some(Arc::clone(&session));
@@ -2894,6 +3301,9 @@ impl RelaySync {
                     return Err(SyncError::RelayUnreachable);
                 }
             };
+            if lock(&transport.anchor).current_deleted {
+                return Err(SyncError::RelayCopyDeleted);
+            }
             let remote_version = head.as_ref().map_or(0, |head| head.version);
             let mut remote_content = state.last_content.clone();
             if let Some(head) = head.as_ref().filter(|head| {
@@ -2950,10 +3360,13 @@ impl RelaySync {
             // the same content: so a device that is behind takes the copy again (contract
             // connect-account-v1 section 7.5).
             let has_head = head.is_some();
-            let departed = transport.head_by_departed();
+            let needs_checkpoint = transport.head_needs_checkpoint();
             let copy = vault.with(|vault| {
                 let content = to_hex(&vault.sync_content(&self.scope)?);
-                if has_head && !departed && remote_content.as_deref() == Some(content.as_str()) {
+                if has_head
+                    && !needs_checkpoint
+                    && remote_content.as_deref() == Some(content.as_str())
+                {
                     return Ok(Err(content));
                 }
                 let work = TempFile::new(self.work_path("push")?)?;
@@ -3262,23 +3675,38 @@ impl RelaySync {
         transport: &RelayTransport,
     ) -> Result<SyncOutcome, SyncError> {
         for _ in 0..MAX_ROUNDS {
-            let view = transport
-                .head_view(state.last_remote_version, Duration::ZERO)
-                .map_err(sync_error)?;
-            let (base, previous) = if view.version == 0 {
-                (0, NO_PREVIOUS.to_owned())
-            } else {
-                let text = view
-                    .head
-                    .as_deref()
-                    .and_then(decode_b64u)
-                    .ok_or(SyncError::Damaged)?;
-                if let Some(fields) = std::str::from_utf8(&text).ok().and_then(HeadFields::parse)
-                    && fields.vault_id != state.vault_id
-                {
-                    return Err(SyncError::OtherVault);
+            let (base, previous) = if !transport.session.key.is_account() {
+                // An explicit replacement can restore deleted ciphertext, but cannot
+                // reset history or bless an unverified predecessor from the relay.
+                match transport.head()? {
+                    Remote::Head(head) => {
+                        (head.version, head.signed.ok_or(SyncError::Damaged)?.hash())
+                    }
+                    Remote::Empty => (0, NO_PREVIOUS.to_owned()),
+                    Remote::Unavailable | Remote::NotReady => {
+                        return Err(SyncError::RelayUnreachable);
+                    }
                 }
-                (view.version, sha256_hex(&text))
+            } else {
+                let view = transport
+                    .head_view(state.last_remote_version, Duration::ZERO)
+                    .map_err(sync_error)?;
+                if view.version == 0 {
+                    (0, NO_PREVIOUS.to_owned())
+                } else {
+                    let text = view
+                        .head
+                        .as_deref()
+                        .and_then(decode_b64u)
+                        .ok_or(SyncError::Damaged)?;
+                    if let Some(fields) = std::str::from_utf8(&text).ok().and_then(|text| {
+                        HeadFields::parse_v2(text).or_else(|| HeadFields::parse(text))
+                    }) && fields.vault_id != state.vault_id
+                    {
+                        return Err(SyncError::OtherVault);
+                    }
+                    (view.version, sha256_hex(&text))
+                }
             };
             lock(&transport.anchor).current = Some((base, previous));
             let (work, copy) = vault.with(|vault| {
@@ -3307,10 +3735,9 @@ impl RelaySync {
         Err(SyncError::RelayBusy)
     }
 
-    /// Turn relay sync on with a new personal team (contract section 6): a new device
-    /// key, `POST /v1/teams` with the operator team code, a sign-in, and the push of
-    /// version 1. The key, the state, and the link are stored only after the push
-    /// succeeded. The caller puts the link in the vault list.
+    /// Legacy creation entry point. Standalone sync now requires the owner-approved
+    /// root and writer ceremony in [`Self::create_team_standalone_shared`]. This
+    /// method fails before creating a team or sending a classical-only sign-in.
     pub fn create_team(
         &self,
         vault: &mut Vault,
@@ -3320,6 +3747,95 @@ impl RelaySync {
     ) -> Result<RelayEnableReport, SyncError> {
         let _run = self.try_run()?;
         self.create_team_in(vault, vault_name, team_code, device)
+    }
+
+    /// Create a standalone team only after the owner approved the generated local
+    /// root and writer keys. Persist its authenticated registry before the first login.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the setup separately binds the vault slot, team invitation and owner proof"
+    )]
+    pub fn create_team_standalone_shared(
+        &self,
+        slot: &Mutex<Option<Vault>>,
+        accept: impl Fn(&Vault) -> bool,
+        vault_name: &str,
+        team_code: &str,
+        device: &str,
+        pending: &super::standalone_bootstrap::PendingBootstrap,
+        proof: &crate::broker::approvals::OwnerProof,
+    ) -> Result<RelayEnableReport, SyncError> {
+        let _run = self.run_shared()?;
+        if self.state()?.is_some() {
+            return Err(SyncError::AlreadyEnabled);
+        }
+        let expected = pending.action();
+        let authorized_accept =
+            |vault: &Vault| accept(vault) && proof.check(&expected, &vault.epoch()).is_ok();
+        let mut vault = SharedSlot {
+            slot,
+            accept: authorized_accept,
+        };
+        let local = vault.with(|vault| {
+            self.require_unlocked(vault)?;
+            pending.authorize(proof, &vault.epoch())?;
+            Ok(vault.sync_identity()?)
+        })?;
+        let url = self.config.relay_url()?;
+        let team_code = team_code.trim();
+        if !valid_team_code(team_code) {
+            return Err(SyncError::Relay(RelayRefusal::InviteInvalid));
+        }
+        let team = clean_name(vault_name, "Vault");
+        let (_, session) = pending.create(&url, team_code, &team, device)?;
+        let report =
+            self.finish_enable(&mut vault, Arc::new(session), &local.vault_id, team, None)?;
+        // Enrollment is committed. A failed cleanup must not report it as failed or
+        // cause another team to be created; the retry record remains device-protected.
+        let _ = pending.forget_pending();
+        Ok(report)
+    }
+
+    /// Owner-approved fresh codeless setup on a self-host deployment whose existing
+    /// free-Connect policy permits it. Existing memberships/legacy pending attempts
+    /// never silently create a second team or acquire a new root through recovery.
+    pub fn create_team_standalone_codeless_shared(
+        &self,
+        slot: &Mutex<Option<Vault>>,
+        accept: impl Fn(&Vault) -> bool,
+        vault_name: &str,
+        pending: &super::standalone_bootstrap::PendingBootstrap,
+        proof: &crate::broker::approvals::OwnerProof,
+    ) -> Result<RelayEnableReport, crate::relay::connect::ConnectError> {
+        let _run = self.run_shared()?;
+        if self.state()?.is_some() {
+            return Err(SyncError::AlreadyEnabled.into());
+        }
+        let mut vault = SharedSlot { slot, accept };
+        let local = vault.with(|vault| {
+            self.require_unlocked(vault)?;
+            if vault.pending_connect()?.is_some()
+                || crate::relay::membership::existing_questions_team(vault)?.is_some()
+            {
+                return Err(SyncError::StandaloneEnrollmentRequired);
+            }
+            pending.authorize(proof, &vault.epoch())?;
+            Ok(vault.sync_identity()?)
+        })?;
+        let url = self.config.relay_url()?;
+        if crate::relay::membership::on_hosted_relay(url.as_str()) {
+            return Err(SyncError::Relay(RelayRefusal::FreeEnded).into());
+        }
+        let (_, session) = pending.create_codeless(&url)?;
+        let report = self.finish_enable(
+            &mut vault,
+            Arc::new(session),
+            &local.vault_id,
+            clean_name(vault_name, "Vault"),
+            None,
+        )?;
+        let _ = pending.forget_pending();
+        Ok(report)
     }
 
     /// [`Self::create_team`] with the shared vault slot of the app, as
@@ -3345,50 +3861,22 @@ impl RelaySync {
     fn create_team_in<A: VaultAccess + ?Sized>(
         &self,
         vault: &mut A,
-        vault_name: &str,
-        team_code: &str,
-        device: &str,
+        _vault_name: &str,
+        _team_code: &str,
+        _device: &str,
     ) -> Result<RelayEnableReport, SyncError> {
         if self.state()?.is_some() {
             return Err(SyncError::AlreadyEnabled);
         }
-        let local = vault.with(|vault| {
-            self.require_unlocked(vault)?;
-            Ok(vault.sync_identity()?)
-        })?;
-        let url = self.config.relay_url()?;
-        let team_code = team_code.trim();
-        if !valid_team_code(team_code) {
-            return Err(SyncError::Relay(RelayRefusal::InviteInvalid));
-        }
-        let key = DeviceKey::generate()?;
-        let team = clean_name(vault_name, "Vault");
-        let created =
-            crate::relay::membership::create_team_on_relay(&url, team_code, &team, device, &key)?;
-        let session = Arc::new(Session::new(
-            url,
-            &created.team_id,
-            key,
-            Some(created.device_id),
-        ));
-        self.finish_enable(vault, session, &local.vault_id, team, None)
+        vault.with(|vault| self.require_unlocked(vault))?;
+        // The owner-approved PendingBootstrap route commits a root before a team
+        // is created. The old P-256-only API cannot authorize that ceremony.
+        Err(SyncError::StandaloneEnrollmentRequired)
     }
 
-    /// Turn relay sync on without a team code (plans section 4.1): a relay that gives new
-    /// Connect teams a sync size (`APASSY_RELAY_CONNECT_SYNC_BYTES`, the hosted relay until
-    /// Apassy Connect starts) takes a Connect team with the purpose `sync`. The team is
-    /// the vault's one Connect team:
-    ///
-    /// - this Mac's questions membership on the same relay, when the vault asks through
-    ///   one: no relay call; the membership gets the purpose `sync` with the first push;
-    /// - else the saved Connect attempt of the vault (`Vault::pending_connect`), also one
-    ///   that a questions attempt left: its key is committed before `POST /v1/connect`,
-    ///   and a lost answer recovers the same team at the next try (ADR 0032 F06);
-    /// - a vault with a questions team that another Mac holds: `JoinOtherMac`.
-    ///
-    /// Then the sign-in and the push of version 1, as [`Self::create_team`]. A team made
-    /// before the relay's setting answers 403 `plan_required`
-    /// (`RelayRefusal::PlanRequired`); nothing turns on, and the attempt stays for a retry.
+    /// Legacy codeless entry point. A generic questions membership is not standalone
+    /// writer authority; this method fails before network traffic until an owner-root
+    /// enrollment has been completed through the supported bootstrap flow.
     pub fn create_team_codeless(
         &self,
         vault: &mut Vault,
@@ -3399,9 +3887,8 @@ impl RelaySync {
         self.create_team_codeless_in(vault, vault_name, device)
     }
 
-    /// [`Self::create_team_codeless`] with the shared vault slot of the app, as
-    /// [`Self::sync_shared`]: `POST /v1/connect` and the upload of version 1 run without
-    /// the slot's mutex.
+    /// [`Self::create_team_codeless`] using the shared vault slot. The same explicit
+    /// enrollment requirement applies before any request is sent.
     pub fn create_team_codeless_shared(
         &self,
         slot: &Mutex<Option<Vault>>,
@@ -3416,64 +3903,14 @@ impl RelaySync {
     fn create_team_codeless_in<A: VaultAccess + ?Sized>(
         &self,
         vault: &mut A,
-        vault_name: &str,
-        device: &str,
+        _vault_name: &str,
+        _device: &str,
     ) -> Result<RelayEnableReport, crate::relay::connect::ConnectError> {
-        use crate::relay::connect::{self, ConnectError};
-        use crate::vault::MembershipPurpose;
         if self.state()?.is_some() {
             return Err(SyncError::AlreadyEnabled.into());
         }
-        let url = self.config.relay_url()?;
-        let team = clean_name(vault_name, "Vault");
-        let device = clean_name(device, "Mac");
-        // The team of the vault on this relay, or its saved attempt with a committed key.
-        enum Staged {
-            Team(crate::vault::RelayMembership),
-            Attempt(crate::vault::PendingConnect),
-            Refused(ConnectError),
-        }
-        // One local step.
-        let (local, staged) = vault.with(|vault| {
-            self.require_unlocked(vault)?;
-            let local = vault.sync_identity()?;
-            let staged = match crate::relay::membership::questions_team_for_sync(vault, &url)? {
-                Some(membership) => Staged::Team(membership),
-                None => match connect::prepare_connect_for(
-                    vault,
-                    url.as_str(),
-                    &team,
-                    &device,
-                    MembershipPurpose::Sync,
-                ) {
-                    Ok(pending) => Staged::Attempt(pending),
-                    Err(error) => Staged::Refused(error),
-                },
-            };
-            Ok((local, staged))
-        })?;
-        let membership = match staged {
-            Staged::Team(membership) => membership,
-            Staged::Refused(error) => return Err(error),
-            Staged::Attempt(pending) => {
-                // No vault lock across the relay call; the answer is kept before the push.
-                let membership = connect::create_connect_for(&pending, MembershipPurpose::Sync)?;
-                vault.with(|vault| Ok(vault.keep_connect_result(&membership)?))?;
-                membership
-            }
-        };
-        if membership.relay_url != url.as_str() {
-            return Err(ConnectError::OriginChanged);
-        }
-        let key = DeviceKey::from_pkcs8(membership.key_pkcs8.clone())?;
-        let session = Arc::new(Session::new(
-            url,
-            &membership.team_id,
-            key,
-            Some(membership.device_id),
-        ));
-        *lock(&self.refused) = None;
-        Ok(self.finish_enable(vault, session, &local.vault_id, team, None)?)
+        vault.with(|vault| self.require_unlocked(vault))?;
+        Err(SyncError::StandaloneEnrollmentRequired.into())
     }
 
     /// Turn relay sync on for a vault that is already on the relay, with a device that
@@ -3602,6 +4039,16 @@ impl RelaySync {
         passphrase: Option<&str>,
     ) -> Result<RelayEnableReport, SyncError> {
         let device_id = session.device_id().ok_or(SyncError::NotEnabled)?;
+        if !session.key.is_account() {
+            vault.with(|vault| {
+                if vault.standalone_sync_requires_enrollment()?
+                    && !session.fresh_standalone_enrollment.load(Ordering::SeqCst)
+                {
+                    return Err(SyncError::StandaloneEnrollmentRequired);
+                }
+                Ok(())
+            })?;
+        }
         let mut state =
             SyncState::new_relay(session.url.as_str(), &session.team_id, device_id, vault_id);
         session.mark_store(&mut state);
@@ -3772,6 +4219,7 @@ impl RelaySync {
 /// until a vault holds the key. Debug is redacted.
 pub struct PendingJoin {
     session: Arc<Session>,
+    standalone: Option<standalone_pair::PendingEnrollment>,
     /// The link code, for a cancel before the confirmation.
     code: Zeroizing<String>,
     /// When the next poll may ask the relay, and the wait after the next failure.
@@ -3813,6 +4261,10 @@ struct LinkBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     device_name: Option<&'a str>,
     public_key: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_enrollment: Option<&'a crate::questions::device_link::ApprovalLinkEnrollment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    standalone_enrollment: Option<&'a standalone_pair::Enrollment>,
 }
 
 impl PendingJoin {
@@ -3876,7 +4328,15 @@ impl PendingJoin {
         device: &str,
         key: DeviceKey,
     ) -> Result<Self, SyncError> {
-        Self::request_as(text, relay_url, device, SessionKey::Own(key), None)
+        Self::request_as(
+            text,
+            relay_url,
+            device,
+            SessionKey::Own(key),
+            None,
+            None,
+            None,
+        )
     }
 
     /// [`Self::request_with_key`] whose address dials the Connect route of a pinned link
@@ -3890,7 +4350,84 @@ impl PendingJoin {
         key: DeviceKey,
         dialer: Option<Arc<dyn super::relay_http::TunnelDialer>>,
     ) -> Result<Self, SyncError> {
-        Self::request_as(text, relay_url, device, SessionKey::Own(key), dialer)
+        Self::request_as(
+            text,
+            relay_url,
+            device,
+            SessionKey::Own(key),
+            dialer,
+            None,
+            None,
+        )
+    }
+
+    pub fn request_via_enrolled(
+        text: &str,
+        relay_url: &str,
+        device: &str,
+        key: DeviceKey,
+        dialer: Option<Arc<dyn super::relay_http::TunnelDialer>>,
+        enrollment: &crate::questions::device_link::ApprovalLinkEnrollment,
+    ) -> Result<Self, SyncError> {
+        let (_, channel) =
+            crate::relay::pairing::PairingChannel::parse(text).ok_or(SyncError::SafetyMismatch)?;
+        let team = channel.team_id().ok_or(SyncError::SafetyMismatch)?;
+        if !channel.verify_approval_enrollment(team, key.public_key(), device, enrollment) {
+            return Err(SyncError::SafetyMismatch);
+        }
+        Self::request_as(
+            text,
+            relay_url,
+            device,
+            SessionKey::Own(key),
+            dialer,
+            Some(enrollment),
+            None,
+        )
+    }
+
+    /// Join standalone vault sync only through the owner's QR capability. The
+    /// caller retains the co-key across an unanswered request and retries it exactly.
+    pub fn request_standalone_with_key(
+        text: &str,
+        relay_url: &str,
+        device: &str,
+        key: DeviceKey,
+        writer: Arc<super::standalone_authority::SigningKey>,
+    ) -> Result<Self, SyncError> {
+        Self::request_standalone_via(text, relay_url, device, key, writer, None)
+    }
+
+    /// The same authenticated standalone QR join using the native host's existing
+    /// direct/alternative/Connect route policy. The owner-root handoff and every
+    /// subsequent poll/download remain on this exact session and pinned route.
+    pub fn request_standalone_via(
+        text: &str,
+        relay_url: &str,
+        device: &str,
+        key: DeviceKey,
+        writer: Arc<super::standalone_authority::SigningKey>,
+        dialer: Option<Arc<dyn super::relay_http::TunnelDialer>>,
+    ) -> Result<Self, SyncError> {
+        let (_, channel) = crate::relay::pairing::PairingChannel::parse(text)
+            .ok_or(SyncError::StandaloneEnrollmentRequired)?;
+        let name = clean_name(device, "Mac");
+        let enrollment = standalone_pair::Enrollment::new(&channel, &key, &name, &writer)?;
+        let pending = standalone_pair::PendingEnrollment {
+            channel,
+            writer,
+            enrollment,
+            name,
+        };
+        Self::request_as(
+            text,
+            relay_url,
+            device,
+            SessionKey::Own(key),
+            dialer,
+            None,
+            Some(pending),
+        )
     }
 
     fn request_as(
@@ -3899,6 +4436,8 @@ impl PendingJoin {
         device: &str,
         key: SessionKey,
         dialer: Option<Arc<dyn super::relay_http::TunnelDialer>>,
+        approval_enrollment: Option<&crate::questions::device_link::ApprovalLinkEnrollment>,
+        standalone: Option<standalone_pair::PendingEnrollment>,
     ) -> Result<Self, SyncError> {
         let (url, code) = Self::parse_link(text, relay_url)?;
         let url = match dialer {
@@ -3915,6 +4454,8 @@ impl PendingJoin {
                 &LinkBody {
                     code: code.as_str(),
                     device_name: Some(&clean_name(device, "Mac")),
+                    approval_enrollment,
+                    standalone_enrollment: standalone.as_ref().map(|s| &s.enrollment),
                     public_key: &key.public_key_b64u(),
                 },
             ),
@@ -3930,13 +4471,37 @@ impl PendingJoin {
         // The legacy words stay on the relay wire; a Connect screen authenticates both keys.
         let safety = match (crate::relay::pairing::PairingChannel::parse(text), &key) {
             (Some((_, channel)), SessionKey::Own(own)) => channel
-                .phone_safety(&team_id, own, &clean_name(device, "Mac"))
+                .phone_safety_with_enrollment(
+                    &team_id,
+                    own,
+                    &clean_name(device, "Mac"),
+                    approval_enrollment,
+                )
                 .ok_or(SyncError::SafetyMismatch)?,
             (Some(_), SessionKey::Account(_)) => return Err(SyncError::SafetyMismatch),
             (None, _) => safety,
         };
+        let safety = match (&standalone, &key) {
+            (Some(pending), SessionKey::Own(own)) => pending
+                .channel
+                .phone_safety(
+                    &team_id,
+                    own,
+                    &format!(
+                        "{}\0standalone-v2:{}",
+                        pending.name,
+                        pending
+                            .enrollment
+                            .digest()
+                            .ok_or(SyncError::SafetyMismatch)?
+                    ),
+                )
+                .ok_or(SyncError::SafetyMismatch)?,
+            _ => safety,
+        };
         Ok(Self {
-            session: Arc::new(Session::new(url, &team_id, key, None)),
+            standalone,
+            session: Arc::new(Session::new(url, &team_id, key, None).for_membership()),
             code,
             retry: Mutex::new((Instant::now(), Duration::ZERO)),
             retry_first: JOIN_RETRY_FIRST,
@@ -3980,6 +4545,11 @@ impl PendingJoin {
         }
         match self.session.bearer(None) {
             Ok(_) => {
+                if let Some(pending) = &self.standalone
+                    && !pending.receive(&self.session)?
+                {
+                    return waiting();
+                }
                 *lock(&self.retry) = (Instant::now(), Duration::ZERO);
                 Ok(Some(JoinedDevice {
                     session: Arc::clone(&self.session),
@@ -4025,6 +4595,8 @@ impl PendingJoin {
                 &LinkBody {
                     code: self.code.as_str(),
                     device_name: None,
+                    approval_enrollment: None,
+                    standalone_enrollment: None,
                     public_key: &public_key,
                 },
             ),
@@ -4032,6 +4604,11 @@ impl PendingJoin {
         match cancelled {
             Ok(_) => Ok(()),
             Err(ApiError::Relay { status: 409, .. }) => {
+                // Only the owner root can undo an admitted writer. Never report a
+                // classical row deletion as a cryptographic revocation.
+                if self.standalone.is_some() {
+                    return Err(SyncError::StandaloneAuthorityChanged);
+                }
                 JoinedDevice {
                     session: self.session,
                     team: self.team,
@@ -4087,6 +4664,11 @@ impl RelayDownload {
 }
 
 impl JoinedDevice {
+    /// A completed standalone admission can be removed only by its owner root.
+    pub fn needs_owner_revocation(&self) -> bool {
+        self.session.uses_standalone_sync() && !self.session.key.is_account()
+    }
+
     /// The team name.
     pub fn team(&self) -> &str {
         &self.team
@@ -4364,6 +4946,7 @@ mod tests {
     fn a_signer_policy_takes_a_departed_key_only_up_to_the_anchor() {
         let (mine, left, other) = (vec![1u8; 65], vec![3u8; 65], vec![4u8; 65]);
         let policy = SignerPolicy {
+            pq: Vec::new(),
             stores: Vec::new(),
             accepted: vec![mine.clone()],
             left: vec![left.clone()],
@@ -4420,9 +5003,11 @@ mod tests {
         // A store shared between accounts has signers of its own: there they replace the
         // account's, and every other store keeps the account's.
         let shared = SignerPolicy {
+            pq: Vec::new(),
             accepted: vec![mine.clone()],
             left: Vec::new(),
             stores: vec![StoreSigners {
+                pq: Vec::new(),
                 team_id: "t_aaaaaaaaaa".into(),
                 accepted: vec![other.clone()],
                 left: vec![left.clone()],
@@ -4454,6 +5039,357 @@ mod tests {
     /// A vault store of a Connect account accepts a head only from the keys of the
     /// verified devices of the account, also when the relay lists another signer.
     #[test]
+    fn pq_sync_heads_require_local_authority_and_exact_legacy_checkpoints() {
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[17; 32]).unwrap();
+        let other = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[18; 32]).unwrap();
+        let legacy = SignedHead::from_wire(HEAD_2, SIGNATURE_2).unwrap();
+        let identity = decode_b64u(PUBLIC).unwrap();
+        let fields = HeadFields {
+            version: 3,
+            previous: legacy.hash(),
+            ..legacy.fields.clone()
+        };
+        let text = fields.text_v2();
+        let mut signature = vec![0; 3309];
+        pair.sign(text.as_bytes(), &mut signature).unwrap();
+        let current = SignedHead {
+            fields,
+            signature,
+            text,
+        };
+        let signers = [Signer {
+            device_id: 2,
+            public_key: PUBLIC.to_owned(),
+            removed: false,
+            last_version: None,
+        }];
+        let policy = SignerPolicy {
+            accepted: vec![identity.clone()],
+            pq: vec![SyncSignerKey {
+                identity: identity.clone(),
+                public_key: pair.public_key().as_ref().to_vec(),
+            }],
+            ..SignerPolicy::default()
+        };
+        let make = |version, hash: Option<&str>, policy: SignerPolicy| {
+            let session = Arc::new(Session::new(
+                RelayUrl::parse("http://127.0.0.1:9").unwrap(),
+                "t_7k2m5q4x3c",
+                SessionKey::Account(Arc::new(
+                    crate::connect::AccountSigner::open_or_create(
+                        &crate::connect::MemoryKeyStore::new(),
+                    )
+                    .unwrap(),
+                )),
+                Some(1),
+            ));
+            RelayTransport::new(
+                session,
+                Some(&current.fields.vault_id),
+                version,
+                hash,
+                1 << 20,
+            )
+            .with_signer_policy(policy)
+        };
+        let fresh = make(0, None, policy.clone());
+        assert_eq!(
+            fresh.check_identity(&legacy, &signers, 0),
+            Err(SyncError::Damaged)
+        );
+        assert_eq!(
+            fresh.check_identity(&current, &signers, 0),
+            Ok(Signing::Accepted)
+        );
+        let anchor = make(2, Some(&legacy.hash()), policy.clone());
+        assert_eq!(
+            anchor.check_identity(&legacy, &signers, 2),
+            Ok(Signing::Accepted)
+        );
+        let account_signer =
+            crate::connect::AccountSigner::open_or_create(&crate::connect::MemoryKeyStore::new())
+                .unwrap();
+        let session = Arc::new(Session::new(
+            RelayUrl::parse("http://127.0.0.1:9").unwrap(),
+            "t_7k2m5q4x3c",
+            SessionKey::Account(Arc::new(account_signer)),
+            Some(1),
+        ));
+        let migrate = RelayTransport::new(
+            session,
+            Some(&legacy.fields.vault_id),
+            2,
+            Some(&legacy.hash()),
+            1 << 20,
+        )
+        .with_signer_policy(policy.clone());
+        let checked = migrate.check_identity(&legacy, &signers, 2).unwrap();
+        migrate.accept(legacy.clone(), checked).unwrap();
+        assert!(migrate.head_needs_checkpoint());
+        migrate.set_anchor(3, &current.hash());
+        assert!(!migrate.head_needs_checkpoint());
+        let wrong = make(2, Some(NO_PREVIOUS), policy.clone());
+        assert_eq!(
+            wrong.check_identity(&legacy, &signers, 2),
+            Err(SyncError::Damaged)
+        );
+        // History remains historical, beneath a v2 checkpoint, even after revocation.
+        let mut removed = policy.clone();
+        removed.accepted.clear();
+        removed.left.push(identity.clone());
+        let departed = make(2, Some(&legacy.hash()), removed);
+        assert_eq!(
+            departed.check_identity(&legacy, &signers, 2),
+            Ok(Signing::Left)
+        );
+        assert_eq!(
+            departed.check_identity(&current, &signers, 2),
+            Err(SyncError::WaitsForAccountDevice)
+        );
+        assert_eq!(
+            departed.signing(&legacy, &signers, Role::Below, 0),
+            Signing::Left
+        );
+        let mut substituted = policy.clone();
+        substituted.pq[0].public_key = other.public_key().as_ref().to_vec();
+        assert_eq!(
+            make(0, None, substituted).check_identity(&current, &signers, 0),
+            Err(SyncError::Damaged)
+        );
+        assert_eq!(
+            make(0, None, SignerPolicy::only(vec![identity])).check_identity(&current, &signers, 0),
+            Err(SyncError::Damaged)
+        );
+        let mut replay = current.clone();
+        replay.fields.version += 1;
+        assert_eq!(
+            fresh.check_identity(&replay, &signers, 0),
+            Err(SyncError::Damaged)
+        );
+        assert_eq!(
+            link_chain(2, &legacy.hash(), Some(3), &[current.clone()], |h| Ok(
+                h.verify_pq(pair.public_key().as_ref())
+            )),
+            Ok((3, current.hash()))
+        );
+        assert_eq!(
+            link_chain(2, NO_PREVIOUS, Some(3), &[current], |_| Ok(true)),
+            Err(SyncError::ForkedCopy)
+        );
+    }
+
+    #[test]
+    fn standalone_heads_use_the_pinned_device_mapping_and_exact_legacy_anchor() {
+        use super::super::standalone_authority::{
+            Action, Authority, Checkpoint, Record, RootPin, Scope, SigningKey, Writer,
+            root_fingerprint,
+        };
+        let old = SignedHead::from_wire(HEAD_2, SIGNATURE_2).unwrap();
+        let classical = DeviceKey::generate().unwrap();
+        let root = SigningKey::generate().unwrap();
+        let writer = Arc::new(SigningKey::generate().unwrap());
+        let pin = RootPin::new(
+            Scope::new("http://127.0.0.1:9", &old.fields.team_id).unwrap(),
+            1,
+            &root_fingerprint(&root.public_key()).unwrap(),
+        )
+        .unwrap();
+        let record = root
+            .sign_record(
+                Record::bootstrap(
+                    &pin,
+                    Writer {
+                        device_id: 2,
+                        identity: classical.public_key_b64u(),
+                        public_key: writer.public_key(),
+                    },
+                    Some(Checkpoint {
+                        vault_id: old.fields.vault_id.clone(),
+                        version: old.fields.version,
+                        head_sha256: old.hash(),
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let authority = Authority::bootstrap(pin, &root.public_key(), &[record]).unwrap();
+        let session = Arc::new(
+            Session::new(
+                RelayUrl::parse("http://127.0.0.1:9").unwrap(),
+                &old.fields.team_id,
+                classical,
+                Some(2),
+            )
+            .with_standalone_authority(authority, Arc::clone(&writer))
+            .unwrap(),
+        );
+        let transport = RelayTransport::new(
+            Arc::clone(&session),
+            Some(&old.fields.vault_id),
+            2,
+            Some(&old.hash()),
+            1 << 20,
+        );
+        let current = session
+            .sign_head(HeadFields {
+                version: 3,
+                previous: old.hash(),
+                ..old.fields.clone()
+            })
+            .unwrap();
+        assert!(current.is_pq());
+        // Relay signer rows supply no authority, including a forged writer-id alias.
+        assert_eq!(
+            transport.check_identity(&current, &[], 2),
+            Ok(Signing::Accepted)
+        );
+        let alias = writer
+            .sign_head(HeadFields {
+                device_id: 99,
+                ..current.fields.clone()
+            })
+            .unwrap();
+        assert_eq!(
+            transport.check_identity(&alias, &[], 2),
+            Err(SyncError::Damaged)
+        );
+        assert_eq!(
+            transport.check_identity(&old, &[], 2),
+            Ok(Signing::Accepted)
+        );
+        transport.accept(old.clone(), Signing::Accepted).unwrap();
+        assert!(transport.head_needs_checkpoint());
+        let unanchored = SignedHead::from_wire(HEAD_1, SIGNATURE_1).unwrap();
+        assert_eq!(
+            transport.signing(&unanchored, &[], Role::Below, 2),
+            Signing::No
+        );
+        let mut tampered = old.clone();
+        tampered.fields.snapshot_sha256 = "f".repeat(64);
+        assert_eq!(
+            transport.check_identity(&tampered, &[], 2),
+            Err(SyncError::Damaged)
+        );
+        let Remote::Head(known) = transport.accept(old.clone(), Signing::Accepted).unwrap() else {
+            panic!("expected authenticated anchor");
+        };
+        lock(&transport.anchor).current_deleted = true;
+        let dir = tempfile::TempDir::new().unwrap();
+        let absent = dir.path().join("deleted-copy");
+        assert!(matches!(
+            transport.fetch(&known, &absent),
+            Err(SyncError::RelayCopyDeleted)
+        ));
+        assert!(!absent.exists());
+        assert_eq!(lock(&transport.anchor).version, 2);
+        transport.set_anchor(current.fields.version, &current.hash());
+        assert!(!lock(&transport.anchor).current_deleted);
+        // Keep the older local anchor for the removed-writer cases below.
+        transport.set_anchor(2, &old.hash());
+        {
+            let mut held = lock(&session.standalone);
+            let held = held.as_mut().unwrap();
+            let revoke = root
+                .sign_record(
+                    held.authority
+                        .next_record(Action::Revoke { device_id: 2 })
+                        .unwrap(),
+                )
+                .unwrap();
+            held.authority.apply(&[revoke]).unwrap();
+        }
+        assert_eq!(
+            transport.check_identity(&current, &[], 2),
+            Err(SyncError::Damaged)
+        );
+        assert_eq!(
+            transport.signing(&current, &[], Role::Below, 2),
+            Signing::Left
+        );
+        assert_eq!(
+            session.sign_head(current.fields),
+            Err(SyncError::StandaloneEnrollmentRequired)
+        );
+    }
+
+    #[test]
+    fn a_classical_join_cannot_create_standalone_writer_authority() {
+        let session = Session::new(
+            RelayUrl::parse("http://127.0.0.1:9").unwrap(),
+            "t_7k2m5q4x3c",
+            DeviceKey::generate().unwrap(),
+            Some(2),
+        )
+        .for_membership();
+        assert!(!session.uses_standalone_sync());
+        let old = SignedHead::from_wire(HEAD_2, SIGNATURE_2).unwrap();
+        assert_eq!(
+            session.key.sign_head(old.fields),
+            Err(SyncError::StandaloneEnrollmentRequired)
+        );
+        assert!(lock(&session.standalone).is_none());
+    }
+
+    #[test]
+    fn a_restored_vault_cannot_reuse_a_cached_standalone_session() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("restored.db");
+        let mut vault = Vault::create(&path, "synthetic-session-restore-pass").unwrap();
+        vault.unlock("synthetic-session-restore-pass").unwrap();
+        let sync = RelaySync::new(RelayConfig::in_data_dir(
+            dir.path(),
+            &path,
+            "http://127.0.0.1:9",
+            "restored",
+        ));
+        let session = Arc::new(Session::new(
+            RelayUrl::parse("http://127.0.0.1:9").unwrap(),
+            "t_7k2m5q4x3c",
+            DeviceKey::generate().unwrap(),
+            Some(2),
+        ));
+        *lock(&sync.session) = Some(Arc::clone(&session));
+        assert!(Arc::ptr_eq(&sync.session(&vault).unwrap(), &session));
+        let backup = dir.path().join("backup.db");
+        vault.backup(&backup).unwrap();
+        let mut vault = Vault::restore(
+            &backup,
+            &dir.path().join("restored-copy.db"),
+            "synthetic-session-restore-pass",
+        )
+        .unwrap();
+        vault.unlock("synthetic-session-restore-pass").unwrap();
+        assert!(matches!(
+            sync.session(&vault),
+            Err(SyncError::StandaloneEnrollmentRequired)
+        ));
+        // Even a still-cached ceremony cannot bypass the restored-file check.
+        session
+            .fresh_standalone_enrollment
+            .store(true, Ordering::SeqCst);
+        assert!(matches!(
+            sync.session(&vault),
+            Err(SyncError::StandaloneEnrollmentRequired)
+        ));
+        // The separate Connect account authority does not consume this marker.
+        let account = Arc::new(Session::new(
+            RelayUrl::parse("http://127.0.0.1:9").unwrap(),
+            "t_7k2m5q4x3c",
+            SessionKey::Account(Arc::new(
+                crate::connect::AccountSigner::open_or_create(
+                    &crate::connect::MemoryKeyStore::new(),
+                )
+                .unwrap(),
+            )),
+            Some(2),
+        ));
+        *lock(&sync.session) = Some(Arc::clone(&account));
+        assert!(Arc::ptr_eq(&sync.session(&vault).unwrap(), &account));
+        assert!(vault.standalone_sync_requires_enrollment().unwrap());
+    }
+
+    #[test]
     fn an_account_store_accepts_heads_only_from_the_verified_keys() {
         let two = SignedHead::from_wire(HEAD_2, SIGNATURE_2).unwrap();
         let public = decode_b64u(PUBLIC).unwrap();
@@ -4467,14 +5403,19 @@ mod tests {
             let session = Session::new(
                 RelayUrl::parse("http://127.0.0.1:9").unwrap(),
                 "t_7k2m5q4x3c",
-                DeviceKey::generate().unwrap(),
+                SessionKey::Account(Arc::new(
+                    crate::connect::AccountSigner::open_or_create(
+                        &crate::connect::MemoryKeyStore::new(),
+                    )
+                    .unwrap(),
+                )),
                 Some(1),
             );
             let transport = RelayTransport::new(
                 Arc::new(session),
                 Some("0f3c2a10-5b7e-4d9a-8c21-6f0e4b1d9a77"),
-                0,
-                None,
+                2,
+                Some(&two.hash()),
                 1 << 20,
             );
             match keys {
@@ -4484,7 +5425,7 @@ mod tests {
         };
         assert_eq!(
             transport(None).check_identity(&two, &signers, 0),
-            Ok(Signing::Accepted)
+            Err(SyncError::Damaged)
         );
         assert_eq!(
             transport(Some(vec![public.clone()])).check_identity(&two, &signers, 0),
@@ -4533,6 +5474,7 @@ mod tests {
         // A key that left signs the version at the anchor; after it, the client waits for
         // a live device of the account instead of calling the copy damaged.
         let departed = transport(None).with_signer_policy(SignerPolicy {
+            pq: Vec::new(),
             stores: Vec::new(),
             accepted: Vec::new(),
             left: vec![public],
@@ -4746,9 +5688,11 @@ mod tests {
         ));
         assert!(!sync.shares_between_accounts("t_7k2m5q4x3c"));
         sync.set_account_signers(Some(SignerPolicy {
+            pq: Vec::new(),
             accepted: Vec::new(),
             left: Vec::new(),
             stores: vec![StoreSigners {
+                pq: Vec::new(),
                 team_id: "t_7k2m5q4x3c".to_owned(),
                 accepted: Vec::new(),
                 left: Vec::new(),
@@ -4756,5 +5700,88 @@ mod tests {
         }));
         assert!(sync.shares_between_accounts("t_7k2m5q4x3c"));
         assert!(!sync.shares_between_accounts("t_aaaaaaaaaa"));
+    }
+    #[test]
+    fn account_sync_first_contact_and_resumed_vault_require_current_service_identity() {
+        use crate::connect::client::{ConnectServiceIdentity, install_service_identity};
+        use std::io::{Read, Write};
+        let certificate = crate::net::NodeCertificate::generate("synthetic Connect sync").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let config =
+            crate::net::tls_front::server_config(&certificate.der, &certificate.key).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut stream = rustls::StreamOwned::new(
+                    rustls::ServerConnection::new(Arc::clone(&config)).unwrap(),
+                    tcp,
+                );
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                assert!(String::from_utf8_lossy(&head).contains("synthetic-sync-token"));
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"ok\":true,\"result\":{}}").unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let signer = Arc::new(
+            crate::connect::AccountSigner::open_or_create(&crate::connect::MemoryKeyStore::new())
+                .unwrap(),
+        );
+        let first = Session::new(
+            RelayUrl::parse(&origin).unwrap(),
+            "t_7k2m5q4x3c",
+            SessionKey::Account(Arc::clone(&signer)),
+            Some(1),
+        );
+        assert!(first.url.is_private_service());
+        let request = Request::new(
+            "GET",
+            "/v1/sync/head".to_owned(),
+            Some("synthetic-sync-token"),
+        );
+        // Missing identity fails before TCP, despite a live listener and account key.
+        assert!(call::<serde_json::Value>(&first.url, &request).is_err());
+        install_service_identity(&ConnectServiceIdentity {
+            origin: origin.clone(),
+            leaf_sha256: certificate.pin.text(),
+        })
+        .unwrap();
+        call::<serde_json::Value>(&first.url, &request).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("vault.db");
+        let mut vault = Vault::create(&path, "synthetic-sync-passphrase").unwrap();
+        vault.unlock("synthetic-sync-passphrase").unwrap();
+        store_session_row(&mut vault, &first, 1).unwrap();
+        keep_membership_trust(&mut vault, &first.url, "t_7k2m5q4x3c").unwrap();
+        let membership = vault.relay_membership("t_7k2m5q4x3c").unwrap().unwrap();
+        assert!(
+            membership.pin.is_none(),
+            "service pins are not node pairing state"
+        );
+        assert!(
+            membership_relay_url(&membership)
+                .unwrap()
+                .is_private_service()
+        );
+        let link = relay_link(&first.url, "t_7k2m5q4x3c", 1);
+        assert!(link.pin.is_none());
+        let sync =
+            RelaySync::new(RelayConfig::for_link(dir.path(), &path, &link, "vault").unwrap());
+        sync.set_account_signer(Some(signer));
+        sync.set_account_signers(Some(SignerPolicy::default()));
+        let resumed = sync.session(&vault).unwrap();
+        assert!(resumed.key.is_account());
+        assert!(resumed.url.is_private_service());
+        call::<serde_json::Value>(&resumed.url, &request).unwrap();
+        server.join().unwrap();
     }
 }

@@ -6,6 +6,8 @@
 //! starts its own relay on free loopback ports in a temporary directory. Synthetic values
 //! only.
 
+#[path = "common/login_pq.rs"]
+mod login_pq;
 #[path = "common/relay.rs"]
 mod relay;
 
@@ -358,7 +360,7 @@ struct Dev {
 fn create(c: &Connect) -> Dev {
     let key = DeviceKey::generate().unwrap();
     let public_key = key.public_key_b64();
-    let recovery_key = device::RecoveryKey::from_code(&[7u8; 16])
+    let recovery_key = device::RecoveryKey::from_code(&[7u8; 32])
         .unwrap()
         .public_key_b64();
     let signature = key
@@ -391,17 +393,11 @@ fn create(c: &Connect) -> Dev {
             &public_key,
         ))
         .unwrap();
-    let made = c.ok(
-        "POST",
-        "/v1/account",
-        None,
-        Some(
-            &json!({"account_id": account, "name": "Rafal", "device_name": "MacBook Pro",
-                     "platform": "mac", "public_key": public_key,
-                     "recovery_key": recovery_key, "signature": encode_b64(&signature),
-                     "statement": encode_b64(&statement)}),
-        ),
-    );
+    let mut body = json!({"account_id": account, "name": "Rafal", "device_name": "MacBook Pro",
+        "platform": "mac", "public_key": public_key, "recovery_key": recovery_key,
+        "signature": encode_b64(&signature), "statement": encode_b64(&statement)});
+    login_pq::sign_creation(c.origin(), &key, &mut body);
+    let made = c.ok("POST", "/v1/account", None, Some(&body));
     Dev {
         key,
         account: made["account_id"].as_str().unwrap().to_string(),
@@ -423,15 +419,10 @@ fn sign_in(c: &Connect, dev: &Dev) -> String {
         &dev.key.public_key_b64(),
         &nonce,
     );
-    let granted = c.ok(
-        "POST",
-        "/v1/account/token",
-        None,
-        Some(
-            &json!({"account_id": dev.account, "public_key": dev.key.public_key_b64(),
-                     "nonce": nonce, "signature": encode_b64(&dev.key.sign(&message).unwrap())}),
-        ),
-    );
+    let mut body = json!({"account_id": dev.account, "public_key": dev.key.public_key_b64(),
+        "nonce": nonce, "signature": encode_b64(&dev.key.sign(&message).unwrap())});
+    login_pq::add_token_proof(c.origin(), &dev.account, &dev.key, &answer, &mut body);
+    let granted = c.ok("POST", "/v1/account/token", None, Some(&body));
     granted["token"].as_str().unwrap().to_string()
 }
 

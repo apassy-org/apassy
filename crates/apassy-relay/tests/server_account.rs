@@ -4,6 +4,8 @@
 //! directory step. Each test starts its own relay on a free loopback port in a temporary
 //! directory. Synthetic values only.
 
+#[path = "common/login_pq.rs"]
+mod login_pq;
 #[path = "common/relay.rs"]
 mod relay;
 
@@ -45,11 +47,14 @@ fn unhex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// The Ed25519 seed of the vectors (bytes 32 to 63) as a PKCS#8 v1 DER file.
+/// The ML-DSA-65 synthetic seed (bytes 32 to 63) as a PKCS#8 v1 DER file.
 fn signing_key() -> ConnectSigningKey {
-    let mut der = unhex("302e020100300506032b657004220420");
-    der.extend((32u8..64).collect::<Vec<_>>());
-    ConnectSigningKey::from_file_bytes(&der).expect("signing key")
+    let pair = aws_lc_rs::signature::PqdsaKeyPair::from_seed(
+        &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+        &(32u8..64).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    ConnectSigningKey::from_file_bytes(pair.to_pkcs8v1().unwrap().as_ref()).expect("signing key")
 }
 
 // ---- The plans of the tests: billing (C2) fills the real ones. ----
@@ -206,7 +211,7 @@ struct Dev {
     id: String,
 }
 
-fn recovery_key(code: &[u8; 16]) -> device::RecoveryKey {
+fn recovery_key(code: &[u8]) -> device::RecoveryKey {
     device::RecoveryKey::from_code(code).unwrap()
 }
 
@@ -240,7 +245,7 @@ fn root_statement(c: &Connect, account: &str, key: &DeviceKey, name: &str) -> St
     encode_b64(&key.sign(&message).unwrap())
 }
 
-fn account_body(c: &Connect, key: &DeviceKey, recovery: &[u8; 16]) -> Value {
+fn legacy_account_body(c: &Connect, key: &DeviceKey, recovery: &[u8]) -> Value {
     let account = new_account_id();
     let public_key = key.public_key_b64();
     let recovery_key = recovery_key(recovery).public_key_b64();
@@ -257,13 +262,92 @@ fn account_body(c: &Connect, key: &DeviceKey, recovery: &[u8; 16]) -> Value {
            "statement": root_statement(c, &account, key, "MacBook Pro")})
 }
 
+fn account_body(c: &Connect, key: &DeviceKey, recovery: &[u8]) -> Value {
+    let mut body = legacy_account_body(c, key, recovery);
+    login_pq::sign_creation(c.origin(), key, &mut body);
+    body
+}
+
+/// Seed the exact persisted shape from before PQ login, including the old serialized
+/// request hash. This exercises migration without granting fresh legacy creation.
+fn seed_legacy_account(c: &Connect, key: DeviceKey, body: &Value) -> Dev {
+    #[derive(serde::Serialize)]
+    struct HistoricalCreate<'a> {
+        account_id: &'a str,
+        name: &'a str,
+        device_name: &'a str,
+        platform: &'a str,
+        public_key: &'a str,
+        recovery_key: &'a str,
+        signature: &'a str,
+        statement: &'a str,
+    }
+    let text = |field: &str| body[field].as_str().unwrap();
+    let historical = HistoricalCreate {
+        account_id: text("account_id"),
+        name: text("name"),
+        device_name: text("device_name"),
+        platform: text("platform"),
+        public_key: text("public_key"),
+        recovery_key: text("recovery_key"),
+        signature: text("signature"),
+        statement: text("statement"),
+    };
+    let account = text("account_id");
+    let id = "dev_legacytest";
+    let public = device::decode_public_key(text("public_key")).unwrap();
+    let recovery = device::decode_recovery_key(text("recovery_key")).unwrap();
+    let signature = decode_b64(text("statement"), 72).unwrap();
+    let hash = Sha256::digest(serde_json::to_vec(&historical).unwrap());
+    let root = device::account_list_message(
+        c.origin(),
+        account,
+        1,
+        device::LIST_NONE,
+        "root",
+        text("public_key"),
+        device::LIST_NONE,
+        text("device_name"),
+        text("public_key"),
+    );
+    let conn = rusqlite::Connection::open(c.relay.config.directory_path()).unwrap();
+    conn.execute_batch(&format!("PRAGMA key = '{}';", relay::VAULT_KEY))
+        .unwrap();
+    conn.busy_timeout(Duration::from_secs(10)).unwrap();
+    let at = i64::try_from(now()).unwrap();
+    conn.execute(
+        "INSERT INTO account (id,name,created_at,recovery_key,create_hash) VALUES (?1,?2,?3,?4,?5)",
+        rusqlite::params![account, text("name"), at, recovery, hash.as_slice()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO account_id_used (id,created_at) VALUES (?1,?2)",
+        rusqlite::params![account, at],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO account_device (id,account_id,name,platform,public_key,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+        rusqlite::params![id,account,text("device_name"),text("platform"),public,at]).unwrap();
+    conn.execute(
+        "INSERT INTO account_key (key_hash,account_id,created_at) VALUES (?1,?2,?3)",
+        rusqlite::params![Sha256::digest(&public).as_slice(), account, at],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO account_list (account_id,version,op,key,name,by_key,signature,hash,created_at) VALUES (?1,1,'root',?2,?3,?2,?4,?5,?6)",
+        rusqlite::params![account,public,text("device_name"),signature,device::account_list_hash(&root),at]).unwrap();
+    Dev {
+        key,
+        account: account.to_string(),
+        id: id.to_string(),
+    }
+}
+
 fn create(c: &Connect) -> Dev {
     let key = DeviceKey::generate().unwrap();
     let made = c.ok(
         "POST",
         "/v1/account",
         None,
-        Some(&account_body(c, &key, &[7u8; 16])),
+        Some(&account_body(c, &key, &[7u8; 32])),
     );
     Dev {
         key,
@@ -281,9 +365,25 @@ fn challenge(c: &Connect, account: &str, key: &DeviceKey) -> (u16, Value) {
     )
 }
 
-fn token_body(account: &str, key: &DeviceKey, nonce: &str, message: &[u8]) -> Value {
+fn legacy_token_body(account: &str, key: &DeviceKey, nonce: &str, message: &[u8]) -> Value {
     json!({"account_id": account, "public_key": key.public_key_b64(), "nonce": nonce,
            "signature": encode_b64(&key.sign(message).unwrap())})
+}
+
+fn token_body(c: &Connect, account: &str, key: &DeviceKey, nonce: &str, message: &[u8]) -> Value {
+    let mut body = legacy_token_body(account, key, nonce, message);
+    // These low-level nonce/replay tests already hold a particular nonce. Read its
+    // durable public binding without issuing an additional challenge.
+    let bindings = c.directory_rows(&format!(
+        "SELECT d.id || ':' || hex(p.public_key) FROM account_device d JOIN account_login_pq p ON p.device_id=d.id WHERE d.public_key=x'{}'",
+        hex(&device::decode_public_key(&key.public_key_b64()).unwrap())));
+    if let Some(binding) = bindings.first() {
+        let (device_id, public_hex) = binding.split_once(':').unwrap();
+        let challenge =
+            json!({"login_pq":{"device_id":device_id,"public_key":encode_b64(&unhex(public_hex))}});
+        login_pq::add_token_proof(c.origin(), account, key, &challenge, &mut body);
+    }
+    body
 }
 
 fn sign_in(c: &Connect, dev: &Dev) -> String {
@@ -297,12 +397,15 @@ fn sign_in(c: &Connect, dev: &Dev) -> String {
         &dev.key.public_key_b64(),
         &nonce,
     );
-    let granted = c.ok(
-        "POST",
-        "/v1/account/token",
-        None,
-        Some(&token_body(&dev.account, &dev.key, &nonce, &message)),
+    let mut body = legacy_token_body(&dev.account, &dev.key, &nonce, &message);
+    login_pq::add_token_proof(
+        c.origin(),
+        &dev.account,
+        &dev.key,
+        &answer["result"],
+        &mut body,
     );
+    let granted = c.ok("POST", "/v1/account/token", None, Some(&body));
     assert_eq!(granted["device_id"], dev.id.as_str());
     let token = granted["token"].as_str().unwrap().to_string();
     assert!(token.starts_with(&format!("apassy_act_{}_", dev.account)));
@@ -321,7 +424,7 @@ fn token_call(c: &Connect, account: &str, key: &DeviceKey) -> (u16, Option<Strin
         "POST",
         "/v1/account/token",
         None,
-        Some(&token_body(account, key, &nonce, &message)),
+        Some(&token_body(c, account, key, &nonce, &message)),
     );
     (status, answer["error"]["code"].as_str().map(str::to_string))
 }
@@ -684,7 +787,7 @@ fn make_store(c: &Connect, a: &Dev, token: &str) -> (TeamId, u64) {
 fn an_account_needs_a_valid_signature_and_one_key_makes_one_account() {
     let c = start();
     let key = DeviceKey::generate().unwrap();
-    let body = account_body(&c, &key, &[1u8; 16]);
+    let body = account_body(&c, &key, &[1u8; 32]);
     let recovery = body["recovery_key"].as_str().unwrap().to_string();
     // Another origin, another key, another domain, another recovery key: 400, nothing made.
     let mut other_origin = body.clone();
@@ -714,7 +817,7 @@ fn an_account_needs_a_valid_signature_and_one_key_makes_one_account() {
     ));
     // The signature binds the recovery key: another one in the body is refused.
     let mut other_recovery = body.clone();
-    other_recovery["recovery_key"] = json!(recovery_key(&[2u8; 16]).public_key_b64());
+    other_recovery["recovery_key"] = json!(recovery_key(&[2u8; 32]).public_key_b64());
     let mut short_recovery = body.clone();
     short_recovery["recovery_key"] = json!(encode_b64(&[1u8; 31]));
     // The root statement: the key's signature over the root entry of this account id and
@@ -793,14 +896,15 @@ fn an_account_needs_a_valid_signature_and_one_key_makes_one_account() {
         (&made["account_id"], &made["device_id"])
     );
     // The same key with another body is a conflict, and makes nothing.
-    let other = account_body(&c, &key, &[2u8; 16]);
+    let other = account_body(&c, &key, &[2u8; 32]);
     c.fails("POST", "/v1/account", None, Some(&other), 409, "conflict");
     // Another key with an id that exists: 409 `account_id_taken`, told apart from the
     // conflict of a used key, and nothing made (the device makes a new id).
     let taken_key = DeviceKey::generate().unwrap();
-    let mut taken = account_body(&c, &taken_key, &[2u8; 16]);
+    let mut taken = account_body(&c, &taken_key, &[2u8; 32]);
     taken["account_id"] = json!(account);
     taken["statement"] = json!(root_statement(&c, account, &taken_key, "MacBook Pro"));
+    login_pq::sign_creation(c.origin(), &taken_key, &mut taken);
     c.fails(
         "POST",
         "/v1/account",
@@ -831,7 +935,7 @@ fn an_account_needs_a_valid_signature_and_one_key_makes_one_account() {
         "POST",
         "/v1/account",
         None,
-        Some(&account_body(&c, &b.key, &[3u8; 16])),
+        Some(&account_body(&c, &b.key, &[3u8; 32])),
         409,
         "conflict",
     );
@@ -842,6 +946,142 @@ fn an_account_needs_a_valid_signature_and_one_key_makes_one_account() {
             assert!(!detail.contains("apassy_act_"), "{detail}");
         }
     }
+}
+
+/// Fresh accounts bind both identities atomically; the historical v1 retry path is
+/// available only for a body already recorded by the old relay.
+#[test]
+fn new_accounts_require_pq_creation_but_exact_historical_v1_retries_survive() {
+    let c = start();
+    let key = DeviceKey::generate().unwrap();
+    let old_body = legacy_account_body(&c, &key, &[7u8; 32]);
+    c.fails(
+        "POST",
+        "/v1/account",
+        None,
+        Some(&old_body),
+        400,
+        "invalid_request",
+    );
+    assert!(c.directory_rows("SELECT id FROM account").is_empty());
+    let a = seed_legacy_account(&c, key, &old_body);
+    let retried = c.ok("POST", "/v1/account", None, Some(&old_body));
+    assert_eq!(retried["account_id"], a.account);
+    assert_eq!(retried["device_id"], a.id);
+    assert!(
+        c.directory_rows("SELECT device_id FROM account_login_pq")
+            .is_empty()
+    );
+    let mut changed = old_body.clone();
+    changed["name"] = json!("Changed after historical acceptance");
+    c.fails(
+        "POST",
+        "/v1/account",
+        None,
+        Some(&changed),
+        400,
+        "invalid_request",
+    );
+    assert!(!sign_in(&c, &a).is_empty());
+    let c = Connect {
+        relay: c.relay.restart(),
+        plans: c.plans,
+    };
+    assert_eq!(c.ok("POST", "/v1/account", None, Some(&old_body)), retried);
+
+    let key = DeviceKey::generate().unwrap();
+    let body = account_body(&c, &key, &[8u8; 32]);
+    for field in ["login_pq_public_key", "login_pq_signature"] {
+        let mut missing = body.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        c.fails(
+            "POST",
+            "/v1/account",
+            None,
+            Some(&missing),
+            400,
+            "invalid_request",
+        );
+    }
+    let mut wrong_proof = body.clone();
+    wrong_proof["login_pq_signature"] = json!(encode_b64(
+        &[0; apassy::connect::device_key::LOGIN_PQ_SIGNATURE_BYTES]
+    ));
+    c.fails(
+        "POST",
+        "/v1/account",
+        None,
+        Some(&wrong_proof),
+        400,
+        "invalid_request",
+    );
+    let public = body["login_pq_public_key"].as_str().unwrap();
+    let wrong_role = apassy::connect::device_key::login_pq_message(
+        true,
+        c.origin(),
+        body["account_id"].as_str().unwrap(),
+        "dev_wrongrole",
+        &key.public_key_b64(),
+        public,
+        "not-a-creation-challenge",
+    );
+    let mut enrolled_instead = body.clone();
+    enrolled_instead["signature"] = json!(encode_b64(&key.sign(&wrong_role).unwrap()));
+    enrolled_instead["login_pq_signature"] = json!(login_pq::sign(&key, &wrong_role));
+    c.fails(
+        "POST",
+        "/v1/account",
+        None,
+        Some(&enrolled_instead),
+        400,
+        "invalid_request",
+    );
+    // Both proofs cover names, platform, account, root, and the two public identities.
+    for (field, value) in [
+        ("name", "Other"),
+        ("device_name", "Other Mac"),
+        ("platform", "linux"),
+    ] {
+        let mut changed = body.clone();
+        changed[field] = json!(value);
+        c.fails(
+            "POST",
+            "/v1/account",
+            None,
+            Some(&changed),
+            400,
+            "invalid_request",
+        );
+    }
+    let made = c.ok("POST", "/v1/account", None, Some(&body));
+    assert_eq!(c.ok("POST", "/v1/account", None, Some(&body)), made);
+    let (_, challenge) = challenge(&c, made["account_id"].as_str().unwrap(), &key);
+    assert_eq!(
+        challenge["result"]["login_pq"]["device_id"],
+        made["device_id"]
+    );
+    assert_eq!(
+        challenge["result"]["login_pq"]["public_key"],
+        body["login_pq_public_key"]
+    );
+    let nonce = challenge["result"]["nonce"].as_str().unwrap();
+    let account = made["account_id"].as_str().unwrap();
+    let message =
+        device::account_sign_in_message(c.origin(), account, &key.public_key_b64(), nonce);
+    c.fails(
+        "POST",
+        "/v1/account/token",
+        None,
+        Some(&legacy_token_body(account, &key, nonce, &message)),
+        401,
+        "unauthenticated",
+    );
+    c.ok(
+        "POST",
+        "/v1/account/token",
+        None,
+        Some(&token_body(&c, account, &key, nonce, &message)),
+    );
 }
 
 /// Sign-in: a signature for another origin, of another domain (the relay team sign-in,
@@ -863,7 +1103,7 @@ fn sign_in_refuses_another_origin_another_domain_and_a_used_nonce() {
             "POST",
             "/v1/account/token",
             None,
-            Some(&token_body(&a.account, &a.key, nonce, message)),
+            Some(&token_body(&c, &a.account, &a.key, nonce, message)),
             401,
             "unauthenticated",
         );
@@ -907,7 +1147,7 @@ fn sign_in_refuses_another_origin_another_domain_and_a_used_nonce() {
         "POST",
         "/v1/account/token",
         None,
-        Some(&token_body(&a.account, &a.key, &n, &message)),
+        Some(&token_body(&c, &a.account, &a.key, &n, &message)),
     );
     refused(&message, &n);
     // A nonce made up, or one of another account, is refused.
@@ -925,7 +1165,7 @@ fn sign_in_refuses_another_origin_another_domain_and_a_used_nonce() {
         "POST",
         "/v1/account/token",
         None,
-        Some(&token_body(&a.account, &a.key, &first, &message)),
+        Some(&token_body(&c, &a.account, &a.key, &first, &message)),
     );
     // A key that is no device of the account gets no nonce, also with the account id.
     let stranger = DeviceKey::generate().unwrap();
@@ -1547,7 +1787,7 @@ fn a_revoked_device_loses_its_token_at_once_and_vanishes_from_every_store() {
         "POST",
         "/v1/account",
         None,
-        Some(&account_body(&c, &b.key, &[5u8; 16])),
+        Some(&account_body(&c, &b.key, &[5u8; 32])),
         409,
         "conflict",
     );
@@ -1786,18 +2026,38 @@ fn a_device_of_another_account_cannot_read_or_join_a_store_without_a_group() {
 fn recover_body(
     c: &Connect,
     account: &str,
-    code: &[u8; 16],
+    code: &[u8],
     new_key: &DeviceKey,
-    next: &[u8; 16],
+    next: &[u8],
 ) -> Value {
     let public_key = new_key.public_key_b64();
     let next_key = recovery_key(next).public_key_b64();
     let message = device::account_recover_message(c.origin(), account, &public_key, &next_key);
+    let statement = root_statement(c, account, new_key, "MacBook Air");
+    let authority = login_pq::recovery_authority(
+        c.origin(),
+        account,
+        new_key,
+        "MacBook Air",
+        "mac",
+        &next_key,
+        &statement,
+    );
+    let recovery_message = apassy::connect::words::recovery_authority_message(
+        c.origin(),
+        account,
+        "MacBook Air",
+        "mac",
+        &public_key,
+        &next_key,
+        &statement,
+        &authority,
+    );
     json!({"account_id": account, "device_name": "MacBook Air", "platform": "mac",
            "public_key": public_key, "recovery_key": next_key,
            "signature": encode_b64(&new_key.sign(&message).unwrap()),
-           "recovery_signature": encode_b64(&recovery_key(code).sign(&message)),
-           "statement": root_statement(c, account, new_key, "MacBook Air")})
+           "recovery_signature": encode_b64(&recovery_key(code).sign(&recovery_message).unwrap()),
+           "statement": statement, "authority": authority})
 }
 
 /// Recovery works only with zero live devices and a signature of the account's recovery
@@ -1808,7 +2068,7 @@ fn recover_body(
 fn recover_works_only_with_zero_live_devices_and_deletes_the_stores() {
     let c = start();
     let key = DeviceKey::generate().unwrap();
-    let code: [u8; 16] = std::array::from_fn(|index| 16 + index as u8);
+    let code: [u8; 32] = std::array::from_fn(|index| 16 + index as u8);
     let made = c.ok(
         "POST",
         "/v1/account",
@@ -1826,17 +2086,17 @@ fn recover_works_only_with_zero_live_devices_and_deletes_the_stores() {
     let recover = |body: &Value| c.call("POST", "/v1/account/recover", None, Some(body));
     let new_key = DeviceKey::generate().unwrap();
     // With a live device: 403, the same as a wrong recovery key, and not counted.
-    let (status, answer) = recover(&recover_body(&c, &a.account, &code, &new_key, &[9u8; 16]));
+    let (status, answer) = recover(&recover_body(&c, &a.account, &code, &new_key, &[9u8; 32]));
     assert_eq!(
         (status, answer["error"]["code"].as_str()),
         (403, Some("forbidden"))
     );
     for _ in 0..10 {
-        let (status, _) = recover(&recover_body(&c, &a.account, &code, &new_key, &[9u8; 16]));
+        let (status, _) = recover(&recover_body(&c, &a.account, &code, &new_key, &[9u8; 32]));
         assert_eq!(status, 403);
     }
     let (_, wrong) = recover(&recover_body(
-        &c, &a.account, &[0u8; 16], &new_key, &[9u8; 16],
+        &c, &a.account, &[0u8; 32], &new_key, &[9u8; 32],
     ));
     assert_eq!(wrong["error"], answer["error"]);
     // An unknown account is the same 403, and is not counted.
@@ -1845,11 +2105,11 @@ fn recover_works_only_with_zero_live_devices_and_deletes_the_stores() {
         "acc_aaaaaaaaaa",
         &code,
         &new_key,
-        &[9u8; 16],
+        &[9u8; 32],
     ));
     assert_eq!(unknown["error"], answer["error"]);
     // The new device key signs the request too: another signature is 400, not counted.
-    let mut unsigned = recover_body(&c, &a.account, &code, &new_key, &[9u8; 16]);
+    let mut unsigned = recover_body(&c, &a.account, &code, &new_key, &[9u8; 32]);
     unsigned["signature"] = json!(encode_b64(
         &DeviceKey::generate().unwrap().sign(b"other").unwrap()
     ));
@@ -1857,9 +2117,9 @@ fn recover_works_only_with_zero_live_devices_and_deletes_the_stores() {
     assert_eq!(status, 400);
     // The root statement of the new list is checked with it: over another name, or by
     // another key, is 400 and is not counted.
-    let mut other_root = recover_body(&c, &a.account, &code, &new_key, &[9u8; 16]);
+    let mut other_root = recover_body(&c, &a.account, &code, &new_key, &[9u8; 32]);
     other_root["statement"] = json!(root_statement(&c, &a.account, &new_key, "MacBook Pro"));
-    let mut stranger_root = recover_body(&c, &a.account, &code, &new_key, &[9u8; 16]);
+    let mut stranger_root = recover_body(&c, &a.account, &code, &new_key, &[9u8; 32]);
     stranger_root["statement"] = json!(root_statement(
         &c,
         &a.account,
@@ -1874,15 +2134,15 @@ fn recover_works_only_with_zero_live_devices_and_deletes_the_stores() {
         );
     }
     // The recovery signature covers the next recovery key: another one is 403.
-    let mut swapped = recover_body(&c, &a.account, &code, &new_key, &[9u8; 16]);
-    swapped["recovery_key"] = json!(recovery_key(&[6u8; 16]).public_key_b64());
+    let mut swapped = recover_body(&c, &a.account, &code, &new_key, &[9u8; 32]);
+    swapped["recovery_key"] = json!(recovery_key(&[6u8; 32]).public_key_b64());
     swapped["signature"] = json!(encode_b64(
         &new_key
             .sign(&device::account_recover_message(
                 c.origin(),
                 &a.account,
                 &new_key.public_key_b64(),
-                &recovery_key(&[6u8; 16]).public_key_b64()
+                &recovery_key(&[6u8; 32]).public_key_b64()
             ))
             .unwrap()
     ));
@@ -1890,7 +2150,7 @@ fn recover_works_only_with_zero_live_devices_and_deletes_the_stores() {
     assert_eq!(status, 403);
     // No live device: the right recovery key recovers.
     revoke(&c, &a, &token, &a);
-    let body = recover_body(&c, &a.account, &code, &new_key, &[9u8; 16]);
+    let body = recover_body(&c, &a.account, &code, &new_key, &[9u8; 32]);
     let (status, recovered) = recover(&body);
     assert_eq!(status, 200, "{recovered}");
     assert_eq!(recovered["result"]["account_id"], a.account.as_str());
@@ -1927,16 +2187,16 @@ fn recover_works_only_with_zero_live_devices_and_deletes_the_stores() {
     revoke(&c, &b, &b_token, &b);
     let third = DeviceKey::generate().unwrap();
     for _ in 0..3 {
-        let (status, _) = recover(&recover_body(&c, &a.account, &code, &third, &[8u8; 16]));
+        let (status, _) = recover(&recover_body(&c, &a.account, &code, &third, &[8u8; 32]));
         assert_eq!(status, 403);
     }
-    let (status, limited) = recover(&recover_body(&c, &a.account, &code, &third, &[8u8; 16]));
+    let (status, limited) = recover(&recover_body(&c, &a.account, &code, &third, &[8u8; 32]));
     assert_eq!(
         (status, limited["error"]["code"].as_str()),
         (429, Some("rate_limited"))
     );
     let (status, again) = recover(&recover_body(
-        &c, &a.account, &[9u8; 16], &third, &[8u8; 16],
+        &c, &a.account, &[9u8; 32], &third, &[8u8; 32],
     ));
     assert_eq!(status, 200, "{again}");
 }
@@ -1974,7 +2234,7 @@ fn recovery_failures_count_for_each_account_and_each_proven_prefix() {
     let key = DeviceKey::generate().unwrap();
     for a in &accounts[..5] {
         for _ in 0..4 {
-            let body = recover_body(&c, &a.account, &[0u8; 16], &key, &[1u8; 16]);
+            let body = recover_body(&c, &a.account, &[0u8; 32], &key, &[1u8; 32]);
             assert_eq!(
                 recover_from("198.51.100.0/24", &body),
                 (403, Some("forbidden".into()))
@@ -1984,12 +2244,12 @@ fn recovery_failures_count_for_each_account_and_each_proven_prefix() {
     // The prefix made its twenty failures: a further failure from it is 429, also for a
     // sixth account. The right key is never limited: it recovers from that prefix too.
     let sixth = &accounts[5];
-    let wrong = recover_body(&c, &sixth.account, &[0u8; 16], &key, &[1u8; 16]);
+    let wrong = recover_body(&c, &sixth.account, &[0u8; 32], &key, &[1u8; 32]);
     assert_eq!(
         recover_from("198.51.100.0/24", &wrong),
         (429, Some("rate_limited".into()))
     );
-    let body = recover_body(&c, &sixth.account, &[7u8; 16], &key, &[1u8; 16]);
+    let body = recover_body(&c, &sixth.account, &[7u8; 32], &key, &[1u8; 32]);
     let (status, _) = recover_from("198.51.100.0/24", &body);
     assert_eq!(status, 200);
     // A prefix without the Worker's proof counts as `unknown`, not as the prefix it names.
@@ -2006,9 +2266,9 @@ fn recovery_failures_count_for_each_account_and_each_proven_prefix() {
         Some(&recover_body(
             &c,
             &accounts[0].account,
-            &[7u8; 16],
+            &[7u8; 32],
             &DeviceKey::generate().unwrap(),
-            &[1u8; 16],
+            &[1u8; 32],
         )),
     );
     assert_eq!(status, 200, "{text}");
@@ -2033,9 +2293,9 @@ fn recovery_failures_count_for_each_account_and_each_proven_prefix() {
             unproven(&recover_body(
                 &c,
                 &owner.account,
-                &[0u8; 16],
+                &[0u8; 32],
                 &stranger,
-                &[1u8; 16],
+                &[1u8; 32],
             ))
         })
         .collect();
@@ -2043,9 +2303,9 @@ fn recovery_failures_count_for_each_account_and_each_proven_prefix() {
     let right = recover_body(
         &c,
         &owner.account,
-        &[7u8; 16],
+        &[7u8; 32],
         &DeviceKey::generate().unwrap(),
-        &[1u8; 16],
+        &[1u8; 32],
     );
     assert_eq!(unproven(&right), 200);
 }
@@ -2061,20 +2321,16 @@ fn the_entitlement_token_verifies_with_the_published_key_and_fails_after_exp_or_
     let answer = c.ok("GET", "/v1/account/entitlement", Some(&token), None);
     let entitlement = answer["token"].as_str().unwrap();
     let known = c.ok("GET", "/.well-known/apassy-connect.json", None, None);
-    assert_eq!(known["v"], 1);
+    assert_eq!(known["v"], 2);
     assert_eq!(known["origin"], c.origin());
     let published = &known["keys"][0];
-    assert_eq!(published["alg"], "Ed25519");
-    let vector_public = vectors()["entitlement"]["public_b64u"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(published["public_key"], vector_public.as_str());
+    assert_eq!(published["alg"], "ML-DSA-65");
+    let vector_public = published["public_key"].as_str().unwrap().to_string();
     let kid = published["kid"].as_str().unwrap();
-    assert_eq!(kid, key_id(&decode_b64(&vector_public, 32).unwrap()));
+    assert_eq!(kid, key_id(&decode_b64(&vector_public, 1952).unwrap()));
     let keys = [PublishedKey {
         kid: kid.to_string(),
-        public_key: decode_b64(&vector_public, 32).unwrap().try_into().unwrap(),
+        public_key: decode_b64(&vector_public, 1952).unwrap(),
     }];
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2092,7 +2348,7 @@ fn the_entitlement_token_verifies_with_the_published_key_and_fails_after_exp_or_
     assert_eq!(answer["expires_at"], claims.exp);
     // The app's check of the same token, with the well-known document's key.
     let app_key =
-        apassy::connect::EntitlementKey::from_published(kid, "Ed25519", &vector_public).unwrap();
+        apassy::connect::EntitlementKey::from_published(kid, "ML-DSA-65", &vector_public).unwrap();
     apassy::connect::entitlement::verify(
         entitlement,
         std::slice::from_ref(&app_key),
@@ -2119,7 +2375,7 @@ fn the_entitlement_token_verifies_with_the_published_key_and_fails_after_exp_or_
     );
     let other = [PublishedKey {
         kid: kid.to_string(),
-        public_key: [7u8; 32],
+        public_key: vec![7u8; 1952],
     }];
     assert!(Entitlement::verify(&other, entitlement, now).is_err());
     // The token is no credential for Connect.
@@ -2389,7 +2645,7 @@ fn a_challenge_never_ends_another_and_only_the_device_learns_it_was_removed() {
         "POST",
         "/v1/account/token",
         None,
-        Some(&token_body(&a.account, &b.key, &own, &message)),
+        Some(&token_body(&c, &a.account, &b.key, &own, &message)),
     );
     // A key that never was a device of the account gets no nonce.
     let stranger = DeviceKey::generate().unwrap();
@@ -2405,11 +2661,12 @@ fn a_challenge_never_ends_another_and_only_the_device_learns_it_was_removed() {
     let nonce = answer["result"]["nonce"].as_str().unwrap().to_string();
     let message =
         device::account_sign_in_message(c.origin(), &a.account, &b.key.public_key_b64(), &nonce);
-    let mut by_stranger = token_body(&a.account, &stranger, &nonce, &message);
+    let mut by_stranger = token_body(&c, &a.account, &stranger, &nonce, &message);
     by_stranger["public_key"] = json!(b.key.public_key_b64());
-    let mut bad_signature = token_body(&a.account, &b.key, &nonce, &message);
+    let mut bad_signature = token_body(&c, &a.account, &b.key, &nonce, &message);
     bad_signature["signature"] = json!("AAAA");
     let made_up = token_body(
+        &c,
         &a.account,
         &b.key,
         "bm9uY2U",
@@ -2598,7 +2855,7 @@ fn every_route_refuses_a_key_off_the_curve() {
         Some(&token),
         Some(&json!({"link_hash": hash})),
     );
-    let recovery = recovery_key(&[1u8; 16]).public_key_b64();
+    let recovery = recovery_key(&[1u8; 32]).public_key_b64();
     let edge = [
         (
             "/v1/account",
@@ -2912,7 +3169,7 @@ fn new_accounts_have_the_relay_caps_and_a_cap_for_each_proven_prefix() {
             retry,
         )
     };
-    let new_body = |c: &Connect| account_body(c, &DeviceKey::generate().unwrap(), &[1u8; 16]);
+    let new_body = |c: &Connect| account_body(c, &DeviceKey::generate().unwrap(), &[1u8; 32]);
     // Five a day from one proven prefix; the sixth is 429; another prefix goes on.
     let c = start();
     for _ in 0..5 {
@@ -2940,21 +3197,22 @@ fn new_accounts_have_the_relay_caps_and_a_cap_for_each_proven_prefix() {
     let c = start();
     let prefix = Some("198.51.100.0/24");
     let first_key = DeviceKey::generate().unwrap();
-    let first = account_body(&c, &first_key, &[1u8; 16]);
+    let first = account_body(&c, &first_key, &[1u8; 32]);
     let first_id = first["account_id"].as_str().unwrap().to_string();
     assert_eq!(create_from(&c, prefix, &first).0, 200);
     let taken = |c: &Connect| {
         let key = DeviceKey::generate().unwrap();
-        let mut body = account_body(c, &key, &[2u8; 16]);
+        let mut body = account_body(c, &key, &[2u8; 32]);
         body["account_id"] = json!(first_id);
         body["statement"] = json!(root_statement(c, &first_id, &key, "MacBook Pro"));
+        login_pq::sign_creation(c.origin(), &key, &mut body);
         body
     };
     let mut refused = new_body(&c);
     refused.as_object_mut().unwrap().remove("statement");
     let answers: Vec<(u16, Option<String>)> = [
         taken(&c),
-        account_body(&c, &first_key, &[3u8; 16]),
+        account_body(&c, &first_key, &[3u8; 32]),
         refused,
         taken(&c),
     ]
@@ -3146,9 +3404,12 @@ fn the_maintenance_pass_prunes_old_revoked_devices_and_brain_events() {
 fn published_keys_come_from_the_configuration_and_a_new_key_waits_an_hour() {
     use apassy_relay::server::entitlement::key_id;
     let other_key = || {
-        let mut der = unhex("302e020100300506032b657004220420");
-        der.extend([5u8; 32]);
-        ConnectSigningKey::from_file_bytes(&der).unwrap()
+        let pair = aws_lc_rs::signature::PqdsaKeyPair::from_seed(
+            &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+            &[5u8; 32],
+        )
+        .unwrap();
+        ConnectSigningKey::from_file_bytes(pair.to_pkcs8v1().unwrap().as_ref()).unwrap()
     };
     let c = start();
     let a = create(&c);
@@ -3214,13 +3475,21 @@ fn published_keys_come_from_the_configuration_and_a_new_key_waits_an_hour() {
             &dev.key.public_key_b64(),
             &nonce,
         );
+        let mut body = legacy_token_body(&dev.account, &dev.key, &nonce, &message);
+        login_pq::add_token_proof(
+            &config.public_url,
+            &dev.account,
+            &dev.key,
+            &answer["result"],
+            &mut body,
+        );
         let (_, granted) = call_url(
             &base,
             Some(EDGE_SECRET),
             "POST",
             "/v1/account/token",
             None,
-            Some(&token_body(&dev.account, &dev.key, &nonce, &message)),
+            Some(&body),
         );
         granted["result"]["token"].as_str().unwrap().to_string()
     };
@@ -3245,10 +3514,8 @@ fn published_keys_come_from_the_configuration_and_a_new_key_waits_an_hour() {
             kid: new_kid.clone(),
             public_key: decode_b64(
                 known["result"]["keys"][0]["public_key"].as_str().unwrap(),
-                32,
+                1952,
             )
-            .unwrap()
-            .try_into()
             .unwrap(),
         }],
         answer["result"]["token"].as_str().unwrap(),
@@ -3261,7 +3528,7 @@ fn published_keys_come_from_the_configuration_and_a_new_key_waits_an_hour() {
     // is the relay's first and signs at once; both are published.
     let file = dir.path().join("published.json");
     let second = other_key();
-    let second_public: [u8; 32] = {
+    let second_public: Vec<u8> = {
         let signer =
             apassy_relay::server::entitlement::EntitlementSigner::from_key(&second).unwrap();
         signer.public_key()
@@ -3304,13 +3571,21 @@ fn published_keys_come_from_the_configuration_and_a_new_key_waits_an_hour() {
         &dev.key.public_key_b64(),
         &nonce,
     );
+    let mut body = legacy_token_body(&dev.account, &dev.key, &nonce, &message);
+    login_pq::add_token_proof(
+        &config.public_url,
+        &dev.account,
+        &dev.key,
+        &answer["result"],
+        &mut body,
+    );
     let (_, granted) = call_url(
         &base,
         Some(EDGE_SECRET),
         "POST",
         "/v1/account/token",
         None,
-        Some(&token_body(&dev.account, &dev.key, &nonce, &message)),
+        Some(&body),
     );
     let token = granted["result"]["token"].as_str().unwrap().to_string();
     let (status, answer) = call_url(
@@ -3515,7 +3790,7 @@ fn the_end_of_a_device_list_keeps_room_to_remove_every_device_and_recover() {
 
     // 2. A list at 1022: a remove at 1023 and the last device's own remove at 1024 work;
     // the account then recovers with a new list.
-    let code: [u8; 16] = [7u8; 16];
+    let code: [u8; 32] = [7u8; 32];
     let r = create(&c);
     let r_token = sign_in(&c, &r);
     let other = add_device(&c, &r, &r_token);
@@ -3531,7 +3806,7 @@ fn the_end_of_a_device_list_keeps_room_to_remove_every_device_and_recover() {
         "POST",
         "/v1/account/recover",
         None,
-        Some(&recover_body(&c, &r.account, &code, &new_key, &[8u8; 16])),
+        Some(&recover_body(&c, &r.account, &code, &new_key, &[8u8; 32])),
     );
     assert_eq!(status, 200, "{recovered}");
     assert_eq!(stored_head(&c, &r.account).0, 1);
@@ -3564,7 +3839,7 @@ fn a_recovery_answers_an_unknown_and_an_existing_account_the_same() {
     let token = sign_in(&c, &existing);
     revoke(&c, &existing, &token, &existing);
     let key = DeviceKey::generate().unwrap();
-    let wrong = |account: &str| recover_body(&c, account, &[0u8; 16], &key, &[1u8; 16]);
+    let wrong = |account: &str| recover_body(&c, account, &[0u8; 32], &key, &[1u8; 32]);
     // Six wrong tries of one id, each from its own prefix: the same sequence for both.
     let sequence = |account: &str, net: u8| -> Vec<(u16, Value)> {
         (0..6)
@@ -3600,9 +3875,9 @@ fn a_recovery_answers_an_unknown_and_an_existing_account_the_same() {
         Some(&recover_body(
             &c,
             &existing.account,
-            &[7u8; 16],
+            &[7u8; 32],
             &key,
-            &[1u8; 16],
+            &[1u8; 32],
         )),
     );
     assert_eq!(status, 200);
@@ -4050,7 +4325,7 @@ fn rotate_body_at(
 
 /// The body of a new recovery code by `dev`: from the key of the code `previous` to the key
 /// of the code `next`.
-fn rotate_body(c: &Connect, dev: &Dev, previous: &[u8; 16], next: &[u8; 16]) -> Value {
+fn rotate_body(c: &Connect, dev: &Dev, previous: &[u8], next: &[u8]) -> Value {
     rotate_body_at(
         c.origin(),
         dev,
@@ -4061,7 +4336,7 @@ fn rotate_body(c: &Connect, dev: &Dev, previous: &[u8; 16], next: &[u8; 16]) -> 
 }
 
 /// An account made with the recovery code `code`.
-fn create_with_code(c: &Connect, code: &[u8; 16]) -> Dev {
+fn create_with_code(c: &Connect, code: &[u8; 32]) -> Dev {
     let key = DeviceKey::generate().unwrap();
     let made = c.ok(
         "POST",
@@ -4083,8 +4358,8 @@ fn create_with_code(c: &Connect, code: &[u8; 16]) -> Dev {
 #[test]
 fn a_live_device_makes_a_new_recovery_code_and_only_that_code_recovers() {
     let c = start();
-    let code: [u8; 16] = std::array::from_fn(|index| 16 + index as u8);
-    let next: [u8; 16] = std::array::from_fn(|index| 80 + index as u8);
+    let code: [u8; 32] = std::array::from_fn(|index| 16 + index as u8);
+    let next: [u8; 32] = std::array::from_fn(|index| 80 + index as u8);
     let a = create_with_code(&c, &code);
     let token = sign_in(&c, &a);
     let view = c.ok("GET", "/v1/account", Some(&token), None);
@@ -4140,13 +4415,13 @@ fn a_live_device_makes_a_new_recovery_code_and_only_that_code_recovers() {
     revoke(&c, &a, &token, &a);
     let new_key = DeviceKey::generate().unwrap();
     let recover = |body: &Value| c.call("POST", "/v1/account/recover", None, Some(body));
-    let (status, refused) = recover(&recover_body(&c, &a.account, &code, &new_key, &[9u8; 16]));
+    let (status, refused) = recover(&recover_body(&c, &a.account, &code, &new_key, &[9u8; 32]));
     assert_eq!(
         (status, refused["error"]["code"].as_str()),
         (403, Some("forbidden")),
         "{refused}"
     );
-    let (status, recovered) = recover(&recover_body(&c, &a.account, &next, &new_key, &[9u8; 16]));
+    let (status, recovered) = recover(&recover_body(&c, &a.account, &next, &new_key, &[9u8; 32]));
     assert_eq!(status, 200, "{recovered}");
     assert_eq!(recovered["result"]["account_id"], a.account.as_str());
     // The recovery set the key: no device made it.
@@ -4159,7 +4434,7 @@ fn a_live_device_makes_a_new_recovery_code_and_only_that_code_recovers() {
     let view = c.ok("GET", "/v1/account", Some(&token), None);
     assert_eq!(
         view["recovery_key"],
-        recovery_key(&[9u8; 16]).public_key_b64()
+        recovery_key(&[9u8; 32]).public_key_b64()
     );
     assert_eq!(view["recovery_rotated_at"], Value::Null, "{view}");
     assert_eq!(view["recovery_rotated_by"], Value::Null, "{view}");
@@ -4171,7 +4446,7 @@ fn a_live_device_makes_a_new_recovery_code_and_only_that_code_recovers() {
 #[test]
 fn a_new_recovery_code_needs_the_signature_of_a_live_device_over_the_stored_key() {
     let c = start();
-    let code: [u8; 16] = std::array::from_fn(|index| 16 + index as u8);
+    let code: [u8; 32] = std::array::from_fn(|index| 16 + index as u8);
     let a = create_with_code(&c, &code);
     let token = sign_in(&c, &a);
     let b = add_device(&c, &a, &token);
@@ -4183,7 +4458,7 @@ fn a_new_recovery_code_needs_the_signature_of_a_live_device_over_the_stored_key(
             .to_string()
     };
     let old = recovery_key(&code).public_key_b64();
-    let next = recovery_key(&[5u8; 16]).public_key_b64();
+    let next = recovery_key(&[5u8; 32]).public_key_b64();
     let rotate =
         |token: &str, body: &Value| c.call("POST", "/v1/account/recovery", Some(token), Some(body));
     // Signed by another key, by the other device of the account, over another origin, or
@@ -4193,9 +4468,9 @@ fn a_new_recovery_code_needs_the_signature_of_a_live_device_over_the_stored_key(
     short["recovery_key"] = json!(encode_b64(&[1u8; 31]));
     let mut short_previous = rotate_body_at(c.origin(), &a, &a.key, &old, &next);
     short_previous["previous"] = json!(encode_b64(&[1u8; 33]));
-    let mut extra = rotate_body(&c, &a, &code, &[5u8; 16]);
+    let mut extra = rotate_body(&c, &a, &code, &[5u8; 32]);
     extra["device_id"] = json!(a.id);
-    let mut missing = rotate_body(&c, &a, &code, &[5u8; 16]);
+    let mut missing = rotate_body(&c, &a, &code, &[5u8; 32]);
     missing.as_object_mut().unwrap().remove("previous");
     for bad in [
         rotate_body_at(c.origin(), &a, &stranger, &old, &next),
@@ -4219,14 +4494,14 @@ fn a_new_recovery_code_needs_the_signature_of_a_live_device_over_the_stored_key(
         "POST",
         "/v1/account/recovery",
         None,
-        Some(&rotate_body(&c, &a, &code, &[5u8; 16])),
+        Some(&rotate_body(&c, &a, &code, &[5u8; 32])),
     );
     assert_eq!(status, 401);
     // B rotates first; A's statement over the old key is then stale: 409, nothing changes.
-    let by_b = rotate_body(&c, &b, &code, &[5u8; 16]);
+    let by_b = rotate_body(&c, &b, &code, &[5u8; 32]);
     let (status, answer) = rotate(&b_token, &by_b);
     assert_eq!(status, 200, "{answer}");
-    let (status, answer) = rotate(&token, &rotate_body(&c, &a, &code, &[6u8; 16]));
+    let (status, answer) = rotate(&token, &rotate_body(&c, &a, &code, &[6u8; 32]));
     assert_eq!(
         (status, answer["error"]["code"].as_str()),
         (409, Some("conflict")),
@@ -4234,18 +4509,18 @@ fn a_new_recovery_code_needs_the_signature_of_a_live_device_over_the_stored_key(
     );
     assert_eq!(stored(&c), next);
     // A reads the account again and signs once more over the stored key.
-    let (status, answer) = rotate(&token, &rotate_body(&c, &a, &[5u8; 16], &[6u8; 16]));
+    let (status, answer) = rotate(&token, &rotate_body(&c, &a, &[5u8; 32], &[6u8; 32]));
     assert_eq!(status, 200, "{answer}");
-    assert_eq!(stored(&c), recovery_key(&[6u8; 16]).public_key_b64());
+    assert_eq!(stored(&c), recovery_key(&[6u8; 32]).public_key_b64());
     // A revoked device's token cannot rotate: 401, as any revoked token.
     revoke(&c, &a, &token, &b);
-    let (status, answer) = rotate(&b_token, &rotate_body(&c, &b, &[6u8; 16], &[7u8; 16]));
+    let (status, answer) = rotate(&b_token, &rotate_body(&c, &b, &[6u8; 32], &[7u8; 32]));
     assert_eq!(
         (status, answer["error"]["code"].as_str()),
         (401, Some("unauthenticated")),
         "{answer}"
     );
-    assert_eq!(stored(&c), recovery_key(&[6u8; 16]).public_key_b64());
+    assert_eq!(stored(&c), recovery_key(&[6u8; 32]).public_key_b64());
 }
 
 /// A new recovery code of a directory file from before `account.recovery_rotated_by` has a
@@ -4254,8 +4529,8 @@ fn a_new_recovery_code_needs_the_signature_of_a_live_device_over_the_stored_key(
 #[test]
 fn a_new_code_without_its_device_shows_neither_a_time_nor_a_device() {
     let c = start();
-    let code: [u8; 16] = std::array::from_fn(|index| 16 + index as u8);
-    let next: [u8; 16] = std::array::from_fn(|index| 80 + index as u8);
+    let code: [u8; 32] = std::array::from_fn(|index| 16 + index as u8);
+    let next: [u8; 32] = std::array::from_fn(|index| 80 + index as u8);
     let a = create_with_code(&c, &code);
     let token = sign_in(&c, &a);
     let body = rotate_body(&c, &a, &code, &next);
@@ -4508,4 +4783,331 @@ fn open_plans_are_refused_beside_stripe() {
     // Without the account routes, and a value that is not `open`.
     assert!(with(&[key, open]).is_err());
     assert!(with(&[key, accounts, ("APASSY_RELAY_ACCOUNT_PLANS", "free")]).is_err());
+}
+
+/// A vault store and its signed list entry that existed before PQ activation.
+/// Seed the real directory/file shape; never ask current endpoints to accept a
+/// classical-only membership mutation.
+fn seed_historical_recovery_store(c: &Connect, a: &Dev) -> TeamId {
+    let team = TeamId::parse(&new_team_id()).unwrap();
+    let public = a.key.public_key_b64();
+    let root = device::account_list_message(
+        c.origin(),
+        &a.account,
+        1,
+        device::LIST_NONE,
+        "root",
+        &public,
+        device::LIST_NONE,
+        "MacBook Pro",
+        &public,
+    );
+    let message = device::share_list_message(
+        c.origin(),
+        &a.account,
+        2,
+        &device::account_list_hash(&root),
+        "store",
+        device::LIST_NONE,
+        device::LIST_NONE,
+        team.as_str(),
+        &public,
+    );
+    let signature = a.key.sign(&message).unwrap();
+    c.relay.hub().create_vault_store(&a.account, &a.id, &a.key.public_key(), VAULT,
+        "Personal", &team, |tx| {
+            tx.execute("INSERT INTO account_list (account_id,version,op,by_key,signature,hash,created_at,team_id) VALUES (?1,2,'store',?2,?3,?4,?5,?6)",
+                rusqlite::params![a.account,a.key.public_key().as_slice(),signature,device::account_list_hash(&message),now() as i64,team.as_str()])
+                .map_err(apassy_relay::server::store::db).map(drop)
+        }, now()).unwrap();
+    team
+}
+
+/// The exact persisted legacy state after the last device had been revoked.
+/// This is fixture preparation, not acceptance of a v1 mutation by today's relay.
+fn seed_historical_recovery_removal(c: &Connect, a: &Dev) {
+    c.relay.hub().directory.store.tx(|tx| {
+        let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM account_list_authority WHERE account_id=?1) OR EXISTS(SELECT 1 FROM account_login_pq WHERE device_id=?2)",
+            rusqlite::params![a.account,a.id], |row| row.get(0)).unwrap();
+        assert!(!active, "the fixture must be genuine pre-activation state");
+        let (version, previous): (i64,String) = tx.query_row("SELECT version,hash FROM account_list WHERE account_id=?1 ORDER BY version DESC LIMIT 1",
+            [&a.account], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+        let public = a.key.public_key_b64();
+        let message = device::account_list_message(c.origin(), &a.account, version as u64 + 1,
+            &previous, "remove", &public, device::LIST_NONE, device::LIST_NONE, &public);
+        let signature = a.key.sign(&message).unwrap();
+        tx.execute("INSERT INTO account_list (account_id,version,op,key,by_key,signature,hash,created_at) VALUES (?1,?2,'remove',?3,?3,?4,?5,?6)",
+            rusqlite::params![a.account,version+1,a.key.public_key().as_slice(),signature,device::account_list_hash(&message),now() as i64]).unwrap();
+        tx.execute("UPDATE account_device SET revoked_at=?2 WHERE id=?1", rusqlite::params![a.id,now() as i64]).unwrap();
+        Ok(())
+    }).unwrap();
+}
+
+/// Migration changes only the recovery credential: the original vault and account
+/// devices remain available, retries do not rotate twice, and rollback is refused.
+#[test]
+fn legacy_recovery_rotation_preserves_vault_and_prevents_downgrade() {
+    let c = start();
+    let legacy = [41u8; 16];
+    let key = DeviceKey::generate().unwrap();
+    let historical = legacy_account_body(&c, &key, &legacy);
+    let a = seed_legacy_account(&c, key, &historical);
+    c.plans.set(&a.account, entitled());
+    let team = seed_historical_recovery_store(&c, &a);
+    let token = sign_in(&c, &a);
+    let before = c.ok("GET", "/v1/account/vaults", Some(&token), None);
+    let next = [42u8; 32];
+    // Historical lost rotation responses still settle without another write.
+    let historical = rotate_body(&c, &a, &[40u8; 16], &legacy);
+    c.ok(
+        "POST",
+        "/v1/account/recovery",
+        Some(&token),
+        Some(&historical),
+    );
+    let body = rotate_body(&c, &a, &legacy, &next);
+    let answer = c.ok("POST", "/v1/account/recovery", Some(&token), Some(&body));
+    assert_eq!(
+        answer,
+        c.ok("POST", "/v1/account/recovery", Some(&token), Some(&body))
+    );
+    assert_eq!(
+        before,
+        c.ok("GET", "/v1/account/vaults", Some(&token), None)
+    );
+    assert!(c.relay.hub().team(&team).is_some());
+    c.fails(
+        "POST",
+        "/v1/account/recovery",
+        Some(&token),
+        Some(&rotate_body(&c, &a, &next, &legacy)),
+        400,
+        "invalid_request",
+    );
+    // No legacy proof is accepted after activation, even with no live device.
+    seed_historical_recovery_removal(&c, &a);
+    let new_device = DeviceKey::generate().unwrap();
+    c.fails(
+        "POST",
+        "/v1/account/recover",
+        None,
+        Some(&recover_body(
+            &c,
+            &a.account,
+            &legacy,
+            &new_device,
+            &[43u8; 32],
+        )),
+        403,
+        "forbidden",
+    );
+    let recovered = recover_body(&c, &a.account, &next, &new_device, &[43u8; 32]);
+    let answer = c.ok("POST", "/v1/account/recover", None, Some(&recovered));
+    assert_eq!(
+        answer,
+        c.ok("POST", "/v1/account/recover", None, Some(&recovered))
+    );
+}
+
+#[test]
+fn legacy_no_device_recovery_upgrades_and_new_legacy_accounts_are_refused() {
+    let c = start();
+    let legacy = [51u8; 16];
+    let key = DeviceKey::generate().unwrap();
+    let historical = legacy_account_body(&c, &key, &legacy);
+    let a = seed_legacy_account(&c, key, &historical);
+    seed_historical_recovery_removal(&c, &a);
+    let device = DeviceKey::generate().unwrap();
+    let next = [52u8; 32];
+    c.fails(
+        "POST",
+        "/v1/account/recover",
+        None,
+        Some(&recover_body(&c, &a.account, &legacy, &device, &[53u8; 16])),
+        400,
+        "invalid_request",
+    );
+    let body = recover_body(&c, &a.account, &legacy, &device, &next);
+    let answer = c.ok("POST", "/v1/account/recover", None, Some(&body));
+    let recovered = Dev {
+        key: device,
+        account: a.account,
+        id: answer["device_id"].as_str().unwrap().to_owned(),
+    };
+    let token = sign_in(&c, &recovered);
+    assert_eq!(
+        c.ok("GET", "/v1/account", Some(&token), None)["recovery_key"],
+        recovery_key(&next).public_key_b64()
+    );
+    c.fails(
+        "POST",
+        "/v1/account",
+        None,
+        Some(&account_body(&c, &DeviceKey::generate().unwrap(), &legacy)),
+        400,
+        "invalid_request",
+    );
+}
+
+#[test]
+fn pq_login_activation_retires_old_bearers_and_challenges_and_never_rebinds() {
+    use apassy::connect::device_key::{LOGIN_PQ_SIGNATURE_BYTES, login_pq_message};
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+    let c = start();
+    let key = DeviceKey::generate().unwrap();
+    let old_body = legacy_account_body(&c, &key, &[7u8; 32]);
+    let a = seed_legacy_account(&c, key, &old_body);
+    let old_token = sign_in(&c, &a);
+    let before = c.ok("GET", "/v1/account", Some(&old_token), None);
+    let (_, old_challenge) = challenge(&c, &a.account, &a.key);
+    let old_nonce = old_challenge["result"]["nonce"].as_str().unwrap();
+    let pq = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+    let public = encode_b64(pq.public_key().as_ref());
+    let pq_sign = |message: &[u8], key: &PqdsaKeyPair| {
+        let mut signature = vec![0; LOGIN_PQ_SIGNATURE_BYTES];
+        assert_eq!(key.sign(message, &mut signature).unwrap(), signature.len());
+        encode_b64(&signature)
+    };
+    let enroll = |nonce: &str, key: &PqdsaKeyPair| {
+        let public = encode_b64(key.public_key().as_ref());
+        let message = login_pq_message(
+            true,
+            c.origin(),
+            &a.account,
+            &a.id,
+            &a.key.public_key_b64(),
+            &public,
+            nonce,
+        );
+        json!({"nonce":nonce,"public_key":public,"signature":encode_b64(&a.key.sign(&message).unwrap()),
+            "pq_signature":pq_sign(&message, key)})
+    };
+    // Bootstrap needs both proofs even before a minimum exists.
+    let mut bad = enroll(old_nonce, &pq);
+    bad["pq_signature"] = encode_b64(&[0; LOGIN_PQ_SIGNATURE_BYTES]).into();
+    c.fails(
+        "POST",
+        "/v1/account/login-pq",
+        Some(&old_token),
+        Some(&bad),
+        401,
+        "unauthenticated",
+    );
+    c.ok(
+        "POST",
+        "/v1/account/login-pq",
+        Some(&old_token),
+        Some(&enroll(old_nonce, &pq)),
+    );
+    c.fails(
+        "GET",
+        "/v1/account",
+        Some(&old_token),
+        None,
+        401,
+        "unauthenticated",
+    );
+    let old_message =
+        device::account_sign_in_message(c.origin(), &a.account, &a.key.public_key_b64(), old_nonce);
+    c.fails(
+        "POST",
+        "/v1/account/token",
+        None,
+        Some(&legacy_token_body(
+            &a.account,
+            &a.key,
+            old_nonce,
+            &old_message,
+        )),
+        401,
+        "unauthenticated",
+    );
+    let (_, next) = challenge(&c, &a.account, &a.key);
+    let nonce = next["result"]["nonce"].as_str().unwrap();
+    assert_eq!(next["result"]["login_pq"]["public_key"], public);
+    assert_eq!(next["result"]["login_pq"]["device_id"], a.id);
+    let message =
+        device::account_sign_in_message(c.origin(), &a.account, &a.key.public_key_b64(), nonce);
+    let mut body = legacy_token_body(&a.account, &a.key, nonce, &message);
+    // An old client, a bad PQ proof, and a valid proof for the wrong role all fail.
+    c.fails(
+        "POST",
+        "/v1/account/token",
+        None,
+        Some(&body),
+        401,
+        "unauthenticated",
+    );
+    body["pq_signature"] = enroll(nonce, &pq)["pq_signature"].clone();
+    c.fails(
+        "POST",
+        "/v1/account/token",
+        None,
+        Some(&body),
+        401,
+        "unauthenticated",
+    );
+    let pq_message = login_pq_message(
+        false,
+        c.origin(),
+        &a.account,
+        &a.id,
+        &a.key.public_key_b64(),
+        &public,
+        nonce,
+    );
+    body["pq_signature"] = pq_sign(&pq_message, &pq).into();
+    let valid_legacy = body["signature"].clone();
+    body["signature"] = encode_b64(&[0; 72]).into();
+    c.fails(
+        "POST",
+        "/v1/account/token",
+        None,
+        Some(&body),
+        401,
+        "unauthenticated",
+    );
+    body["signature"] = valid_legacy;
+    let granted = c.ok("POST", "/v1/account/token", None, Some(&body));
+    assert_eq!(granted["device_id"], a.id);
+    let token = granted["token"].as_str().unwrap();
+    let after = c.ok("GET", "/v1/account", Some(token), None);
+    assert_eq!(before["device_list"], after["device_list"]);
+    assert_eq!(before["account_id"], after["account_id"]);
+    // A lost ACK is recovered through the normal PQ sign-in and exact-key retry.
+    let (_, retry) = challenge(&c, &a.account, &a.key);
+    let retry_nonce = retry["result"]["nonce"].as_str().unwrap();
+    c.ok(
+        "POST",
+        "/v1/account/login-pq",
+        Some(token),
+        Some(&enroll(retry_nonce, &pq)),
+    );
+    let replacement = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+    c.fails(
+        "POST",
+        "/v1/account/login-pq",
+        Some(token),
+        Some(&enroll(retry_nonce, &replacement)),
+        409,
+        "conflict",
+    );
+    // The durable binding survives relay restart; no legacy-token fallback appears.
+    let c = Connect {
+        relay: c.relay.restart(),
+        plans: c.plans,
+    };
+    let (_, after_restart) = challenge(&c, &a.account, &a.key);
+    assert_eq!(after_restart["result"]["login_pq"]["public_key"], public);
+    let nonce = after_restart["result"]["nonce"].as_str().unwrap();
+    let message =
+        device::account_sign_in_message(c.origin(), &a.account, &a.key.public_key_b64(), nonce);
+    c.fails(
+        "POST",
+        "/v1/account/token",
+        None,
+        Some(&legacy_token_body(&a.account, &a.key, nonce, &message)),
+        401,
+        "unauthenticated",
+    );
 }
