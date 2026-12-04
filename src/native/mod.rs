@@ -808,6 +808,18 @@ enum Trust {
     Anchored(Anchor),
 }
 
+#[cfg(feature = "vault")]
+impl crate::broker::approvals::LocalAuthenticator for NativeHelper {
+    fn authenticate(
+        &self,
+        reason: &str,
+        title: &str,
+        cancel: &AuthCancel,
+    ) -> Result<(), NativeError> {
+        self.authenticate_with(reason, Some(title), Some(cancel))
+    }
+}
+
 impl NativeHelper {
     /// Use explicit helper paths. The notifier is `helper` too;
     /// [`NativeHelper::with_notifier`] changes it.

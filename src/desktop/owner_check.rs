@@ -3053,7 +3053,9 @@ impl DesktopApp {
     pub(crate) fn owner_gate(&self) -> OwnerGate {
         let gate = OwnerGate::new(
             self.owner_ui.session.shared_vault(),
-            self.owner.helper.clone(),
+            self.owner.helper.clone().map(|helper| {
+                Arc::new(helper) as Arc<dyn crate::broker::approvals::LocalAuthenticator>
+            }),
         )
         .with_window(self.owner_ui.session.owner_window.clone());
         // The start screen's Apassy Connect path confirms its few steps while no vault is

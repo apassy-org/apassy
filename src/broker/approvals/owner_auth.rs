@@ -69,7 +69,7 @@ use crate::companion::crypto::{ApproveAction, approve_string, verify_ecdsa};
 use crate::companion::digest::{question_digest_v2_hex, run_digest_hex};
 use crate::companion::wire::valid_device_id;
 use crate::native::{
-    AuthCancel, HelperErrorCode, MAX_AGENT_NAME_CHARS, MAX_REASON_CHARS, NativeError, NativeHelper,
+    AuthCancel, HelperErrorCode, MAX_AGENT_NAME_CHARS, MAX_REASON_CHARS, NativeError,
 };
 use crate::questions::envelope::{Choice, RemoteEnvironment, answer_string};
 use crate::vault::bouncer_scopes::EvaluationConfirmation;
@@ -2264,12 +2264,22 @@ const NO_VAULT_TO_CONFIRM: &str = "No vault is unlocked on this Mac, so its pass
 #[cfg(target_os = "linux")]
 const NO_VAULT_TO_CONFIRM: &str = "No vault is unlocked on this computer, so its passphrase cannot confirm this. Confirm with system authentication, or ask on another device of the account instead.";
 
+/// Performs a local owner check. The gate issues a proof after it verifies the session.
+pub trait LocalAuthenticator: Send + Sync {
+    fn authenticate(
+        &self,
+        reason: &str,
+        title: &str,
+        cancel: &AuthCancel,
+    ) -> Result<(), NativeError>;
+}
+
 /// The owner-authorization gate. It holds the shared vault and, when the app has one,
 /// the native helper for Touch ID.
 #[derive(Clone)]
 pub struct OwnerGate {
     vault: SharedVault,
-    touch_id: Option<NativeHelper>,
+    touch_id: Option<Arc<dyn LocalAuthenticator>>,
     window: super::owner_window::OwnerWindow,
     /// The session of the start screen's Connect path, for the few actions that it may
     /// confirm while no vault is unlocked ([`OwnerAction::allowed_without_vault`]).
@@ -2280,7 +2290,7 @@ impl std::fmt::Debug for OwnerGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OwnerGate")
             .field("vault", &self.vault)
-            .field("touch_id", &self.touch_id)
+            .field("touch_id", &self.touch_id.is_some())
             .field("window", &self.window)
             .field("start", &self.start.is_some())
             .finish()
@@ -2290,7 +2300,7 @@ impl std::fmt::Debug for OwnerGate {
 impl OwnerGate {
     /// `touch_id` is `None` when this build has no native helper. Then only the
     /// passphrase check works.
-    pub fn new(vault: SharedVault, touch_id: Option<NativeHelper>) -> Self {
+    pub fn new(vault: SharedVault, touch_id: Option<Arc<dyn LocalAuthenticator>>) -> Self {
         Self {
             vault,
             touch_id,
@@ -2536,9 +2546,7 @@ impl OwnerGate {
                     });
                 };
                 let reason = action.touch_id_reason_noted(note);
-                helper
-                    .authenticate_titled(&reason, action.touch_id_title(), cancel)
-                    .map_err(from_native)?;
+                authenticate_local(helper.as_ref(), &reason, action.touch_id_title(), cancel)?;
             }
             OwnerCheck::Companion {
                 device_id,
@@ -2832,9 +2840,12 @@ impl OwnerGate {
                         detail: "this build has no Touch ID helper.".to_owned(),
                     });
                 };
-                helper
-                    .authenticate_titled(&action.reason(), action.touch_id_title(), cancel)
-                    .map_err(from_native)?;
+                authenticate_local(
+                    helper.as_ref(),
+                    &action.reason(),
+                    action.touch_id_title(),
+                    cancel,
+                )?;
             }
             #[cfg(target_os = "linux")]
             OwnerCheck::Polkit => {
@@ -2862,6 +2873,25 @@ impl OwnerGate {
             _ => Err(OwnerAuthError::VaultLocked),
         }
     }
+}
+
+fn authenticate_local(
+    authenticator: &dyn LocalAuthenticator,
+    reason: &str,
+    title: &str,
+    cancel: Option<&AuthCancel>,
+) -> Result<(), OwnerAuthError> {
+    let owned_cancel;
+    let cancel = match cancel {
+        Some(cancel) => cancel,
+        None => {
+            owned_cancel = AuthCancel::new();
+            &owned_cancel
+        }
+    };
+    authenticator
+        .authenticate(reason, title, cancel)
+        .map_err(from_native)
 }
 
 /// The parts of [`OwnerCheck::Remote`] for the check.
@@ -3912,6 +3942,63 @@ impl OwnerDeliveryFence {
                 .local_generation
                 .as_ref()
                 .is_none_or(|(w, g)| w.generation() == *g)
+    }
+}
+
+#[cfg(test)]
+mod local_authenticator_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct FakeAuthenticator {
+        cancel_during_check: bool,
+    }
+
+    impl LocalAuthenticator for FakeAuthenticator {
+        fn authenticate(
+            &self,
+            reason: &str,
+            title: &str,
+            cancel: &AuthCancel,
+        ) -> Result<(), NativeError> {
+            let action = OwnerAction::Reveal { item_id: 1 };
+            assert_eq!(reason, action.touch_id_reason());
+            assert_eq!(title, action.touch_id_title());
+            assert!(!cancel.is_cancelled());
+            if self.cancel_during_check {
+                cancel.cancel();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn owner_auth_issues_a_proof_only_if_the_local_check_finishes_without_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault =
+            Vault::create(&dir.path().join("vault.db"), "synthetic-passphrase").unwrap();
+        vault.unlock("synthetic-passphrase").unwrap();
+        let shared = Arc::new(Mutex::new(Some(vault)));
+        let action = OwnerAction::Reveal { item_id: 1 };
+        let gate = OwnerGate::new(
+            Arc::clone(&shared),
+            Some(Arc::new(FakeAuthenticator {
+                cancel_during_check: false,
+            })),
+        );
+        let proof = gate.authorize(action.clone(), OwnerCheck::TouchId).unwrap();
+        assert_eq!(proof.method(), CheckMethod::TouchId);
+
+        let gate = OwnerGate::new(
+            shared,
+            Some(Arc::new(FakeAuthenticator {
+                cancel_during_check: true,
+            })),
+        );
+        assert!(matches!(
+            gate.authorize_cancellable(action, OwnerCheck::TouchId, &AuthCancel::new()),
+            Err(OwnerAuthError::Cancelled)
+        ));
     }
 }
 
