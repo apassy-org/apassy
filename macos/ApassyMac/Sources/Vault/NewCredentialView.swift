@@ -59,10 +59,11 @@ struct NewCredentialView: View {
                 if route == .paste { pasteSections } else { itemSections }
             }
             .formStyle(.grouped)
-            footer
+            // A bar of its own: the form scrolls above it, never under the buttons.
+            .safeAreaInset(edge: .bottom, spacing: 0) { footer }
         }
         // The paste is short until it finds credentials; the forms need the room.
-        .frame(width: 520, height: compact ? (detection?.nothingFound == nil ? 330 : 400) : 580)
+        .frame(width: 520, height: compact ? (detection?.nothingFound == nil ? 315 : 385) : 580)
         .navigationTitle("New Credential")
         .interactiveDismissDisabled(dirty)
         .onAppear(perform: start)
@@ -234,7 +235,7 @@ struct NewCredentialView: View {
     // MARK: The footer
 
     private var footer: some View {
-        HStack(spacing: 8) {
+        DecisionActionBar {
             Picker("Folder", selection: $folder) {
                 Text("No Folder").tag("")
                 ForEach(model.folderChoices, id: \.uuid) { choice in
@@ -257,8 +258,6 @@ struct NewCredentialView: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(!ready || saving)
         }
-        .padding([.horizontal, .bottom], 20)
-        .padding(.top, 8)
     }
 
     private var ready: Bool {

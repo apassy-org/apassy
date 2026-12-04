@@ -71,22 +71,23 @@ struct CredentialEditView: View {
                 }
             }
             .formStyle(.grouped)
-            HStack {
-                if let message {
-                    Label(message, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                        .font(.callout)
-                        .lineLimit(2)
+            // A bar of its own: the form scrolls above it, never under the buttons.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                DecisionActionBar {
+                    if let message {
+                        Label(message, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .font(.callout)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    Button("Cancel", role: .cancel, action: cancel)
+                        .keyboardShortcut(.cancelAction)
+                    Button("Save", action: save)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || saving)
                 }
-                Spacer()
-                Button("Cancel", role: .cancel, action: cancel)
-                    .keyboardShortcut(.cancelAction)
-                Button("Save", action: save)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || saving)
             }
-            .padding([.horizontal, .bottom], 20)
-            .padding(.top, 8)
         }
         .frame(width: 500, height: 600)
         .navigationTitle("Edit Credential")

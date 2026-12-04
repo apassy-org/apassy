@@ -80,6 +80,14 @@ final class CredentialsUITests: UITestCase {
         until("the first field has the focus") { hasFocus(name) }
         shot("credentials: edit sheet")
 
+        // The form scrolls above the buttons' bar: its last part ends above Save.
+        sheet.scrollViews.firstMatch.scroll(byDeltaX: 0, deltaY: -2000)
+        let notes = sheet.textViews["Notes"].firstMatch
+        XCTAssertTrue(notes.waitForExistence(timeout: 3))
+        until("the notes scroll into view") { notes.frame.maxY <= sheet.buttons["Save"].frame.minY }
+        shot("credentials: edit sheet, end")
+        sheet.scrollViews.firstMatch.scroll(byDeltaX: 0, deltaY: 2000)
+
         // Tab moves to the next field.
         app.typeKey(.tab, modifierFlags: [])
         XCTAssertFalse(hasFocus(name), "Tab moves on")
