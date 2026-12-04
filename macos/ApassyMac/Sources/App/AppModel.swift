@@ -23,10 +23,16 @@ final class AppModel {
     private(set) var otherAppRunning = false
     private(set) var startFailed = false
     var place: Place? = .allCredentials
-    /// The window that shows the open owner check (`ownerCheckSheet(window:)`).
+    /// The host (a window or a sheet) that shows the open owner check
+    /// (`ownerCheckSheet(window:)`), and every host, the last opened last.
     var ownerCheckWindow: String?
+    @ObservationIgnored var ownerCheckHosts: [String] = []
     /// A call that failed, for the alert of the main window.
-    var error: BackendError?
+    var error: BackendError? {
+        didSet { if let error { lastAlert = (error.message, .now) } }
+    }
+    /// The last alert's message and time: the status line that repeats it shows no toast.
+    @ObservationIgnored private var lastAlert: (message: String, at: Date)?
 
     let isDemo: Bool
     private var client: Client?
@@ -152,6 +158,14 @@ final class AppModel {
                 await settings.stateChanged(new)
             }
         }
+    }
+
+    /// An alert shows this error now, or showed it a moment ago (the status line of the
+    /// same failure comes with the next `state`).
+    func alertShowsError(_ text: String) -> Bool {
+        guard error == nil else { return true }
+        guard let lastAlert else { return false }
+        return lastAlert.message == text || Date.now.timeIntervalSince(lastAlert.at) < 2
     }
 
     // MARK: Calls
