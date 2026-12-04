@@ -224,6 +224,7 @@ fn legacy_schema_twenty_scopes_neither_require_setup_nor_waive_vetoes() {
             ActionKind::Read,
             Some(ActionKind::Read),
             &[],
+            learning::now(),
         );
         let mut ready = Readiness::new(|| Ok(()));
         let actual = route(&checked, &facts, &known, &mut ready);
@@ -470,7 +471,15 @@ fn a_development_label_is_judged_with_the_development_defaults() {
             hosts: &[],
             remote_brain: false,
         };
-        let known = known_state(vault, &items, checked, ActionKind::Change, None, &[]);
+        let known = known_state(
+            vault,
+            &items,
+            checked,
+            ActionKind::Change,
+            None,
+            &[],
+            learning::now(),
+        );
         let mut ready = Readiness::new(|| Ok(()));
         route(checked, &facts, &known, &mut ready)
     };
@@ -1051,7 +1060,15 @@ fn a_timed_out_question_saved_later_covers_the_next_run() {
             hosts: &[],
             remote_brain: false,
         };
-        let known = known_state(vault, &items, &checked, ActionKind::Change, None, &[]);
+        let known = known_state(
+            vault,
+            &items,
+            &checked,
+            ActionKind::Change,
+            None,
+            &[],
+            learning::now(),
+        );
         let mut ready = Readiness::new(|| Ok(()));
         route(&checked, &facts, &known, &mut ready)
     };
@@ -1343,6 +1360,7 @@ fn a_production_write_asks_once_then_meets_the_production_bar() {
             facts.action,
             Some(facts.action),
             facts.hosts,
+            learning::now(),
         )
     };
     let route_of = |vault: &Vault, checked: &Checked, facts: &RunFacts<'_>| {
@@ -1374,6 +1392,7 @@ fn a_production_write_asks_once_then_meets_the_production_bar() {
 
     // 2. The owner answers "Allow production in PROJECT" for changes.
     let choice = AnswerChoice {
+        duration: crate::vault::answers::AnswerDuration::Always,
         project: checked.project.clone().expect("a project"),
         action: ActionKind::Change,
         production: true,
@@ -1544,6 +1563,96 @@ fn a_production_write_asks_once_then_meets_the_production_bar() {
 /// ADR 0048 leaves development as it was: a remembered answer or a pattern starts a
 /// run, and the model step keeps the development levels.
 #[test]
+fn remembered_answers_stop_matching_at_expiry_or_lock() {
+    use crate::vault::answers::{AnswerDuration, AnswerExpiry};
+
+    let (_dir, cwd, mut vault, agent, item) =
+        owner_declared(Environment::Development, Scope::ReadWrite);
+    let request = RunRequest {
+        access_request_id: None,
+        codes: Default::default(),
+        items: &[item],
+        command: &["node".into(), "script.js".into()],
+        cwd: cwd.to_str().unwrap(),
+        purpose: "Seed the development database.",
+        path: Some("/usr/bin:/bin"),
+        user_request: Some("Seed the development database."),
+        host_session: None,
+    };
+    let checked = check(&vault, &agent, &request).unwrap();
+    let mut choice = AnswerChoice {
+        project: checked.project.clone().unwrap(),
+        action: ActionKind::Change,
+        production: false,
+        duration: AnswerDuration::For24Hours,
+    };
+    let known_at = |vault: &Vault, now: u64| {
+        let checked = check(vault, &agent, &request).unwrap();
+        known_state(
+            vault,
+            request.items,
+            &checked,
+            ActionKind::Change,
+            None,
+            &[],
+            now,
+        )
+        .answer
+    };
+    assert_eq!(
+        save_answer(
+            &mut vault,
+            &checked,
+            request.items,
+            &choice,
+            ANSWERED_ON_MAC,
+            &[]
+        ),
+        Ok(1)
+    );
+    let answer = vault.answers_for_item(item).unwrap().remove(0);
+    let AnswerExpiry::At(expiry) = answer.expiry else {
+        panic!("expected a timestamp");
+    };
+    assert_eq!(known_at(&vault, expiry - 1), [true]);
+    assert_eq!(known_at(&vault, expiry), [false]);
+
+    choice.duration = AnswerDuration::UntilLock;
+    assert_eq!(
+        save_answer(
+            &mut vault,
+            &checked,
+            request.items,
+            &choice,
+            ANSWERED_ON_MAC,
+            &[]
+        ),
+        Ok(1)
+    );
+    assert_eq!(known_at(&vault, expiry), [true]);
+    vault.lock().unwrap();
+    vault.unlock("synthetic-prod-bar").unwrap();
+    assert_eq!(known_at(&vault, expiry), [false]);
+
+    choice.duration = AnswerDuration::Always;
+    let checked = check(&vault, &agent, &request).unwrap();
+    assert_eq!(
+        save_answer(
+            &mut vault,
+            &checked,
+            request.items,
+            &choice,
+            ANSWERED_ON_MAC,
+            &[]
+        ),
+        Ok(1)
+    );
+    vault.lock().unwrap();
+    vault.unlock("synthetic-prod-bar").unwrap();
+    assert_eq!(known_at(&vault, expiry), [true]);
+}
+
+#[test]
 fn development_keeps_its_route_and_levels() {
     let (_dir, cwd, mut vault, agent, item) =
         owner_declared(Environment::Development, Scope::ReadWrite);
@@ -1586,6 +1695,7 @@ fn development_keeps_its_route_and_levels() {
     );
     // A remembered project answer starts the run without the model.
     let choice = AnswerChoice {
+        duration: crate::vault::answers::AnswerDuration::Always,
         project: checked.project.clone().expect("a project"),
         action: ActionKind::Change,
         production: false,
@@ -1594,7 +1704,15 @@ fn development_keeps_its_route_and_levels() {
         save_answer(&mut vault, &checked, &items, &choice, ANSWERED_ON_MAC, &[]),
         Ok(1)
     );
-    let known = known_state(&vault, &items, &checked, ActionKind::Change, None, &[]);
+    let known = known_state(
+        &vault,
+        &items,
+        &checked,
+        ActionKind::Change,
+        None,
+        &[],
+        learning::now(),
+    );
     assert_eq!(route(&checked, &change, &known, &mut ready), Route::Answer);
     // The development levels: 75% task match, 80% for the other answers.
     let context = DecisionContext {

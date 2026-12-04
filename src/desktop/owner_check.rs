@@ -51,6 +51,7 @@ use crate::broker::project::Project;
 pub use crate::host::NativeState;
 use crate::native::{AuthCancel, Biometry, CancelOnDrop};
 use crate::questions::{Choice, RemoteEnvironment};
+use crate::vault::answers::AnswerDuration;
 use crate::vault::bouncer_scopes::EvaluationConfirmation;
 use crate::vault::{EnvDelivery, ExecMode, ExecRule, GrantPlace};
 
@@ -1439,6 +1440,7 @@ impl OwnerRequest {
                 project,
                 action,
             } => OwnerAction::ApproveInProject {
+                duration: AnswerDuration::Always,
                 run: run.clone(),
                 project: project.clone(),
                 action: *action,
@@ -1448,6 +1450,7 @@ impl OwnerRequest {
                 project,
                 action,
             } => OwnerAction::AllowProduction {
+                duration: AnswerDuration::Always,
                 run: run.clone(),
                 project: project.clone(),
                 action: *action,

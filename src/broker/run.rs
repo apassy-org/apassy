@@ -1116,6 +1116,7 @@ fn known_state(
     action: ActionKind,
     certain: Option<ActionKind>,
     hosts: &[String],
+    now: u64,
 ) -> Known {
     let Some(project) = &checked.project else {
         return known_nothing(items.len());
@@ -1128,7 +1129,7 @@ fn known_state(
             AnswerScope::Project
         };
         let answer = vault
-            .answer_for(*item, &project.key, action, scope)
+            .answer_for_at(*item, &project.key, action, scope, now)
             .ok()
             .flatten();
         let unfit = answer.as_ref().and_then(|answer| {
@@ -1477,7 +1478,15 @@ fn run_inner(
             (
                 learning::lookup(vault, pattern.as_ref(), now),
                 shadow::models(vault, bouncer.as_ref()),
-                known_state(vault, &items, &checked, action, certain, &hosts),
+                known_state(
+                    vault,
+                    &items,
+                    &checked,
+                    action,
+                    certain,
+                    &hosts,
+                    learning::now(),
+                ),
                 vault.command_mask(&items).ok(),
             )
         })
@@ -2178,7 +2187,30 @@ fn run_inner(
             certain.is_some(),
             request.path,
         );
-        if rechecked.rechecked() != checked.rechecked() || current_binding != command_binding {
+        // An automatic decision can depend on a remembered answer, including one
+        // that opens the production bar. Check it again before reading the secrets.
+        let answer_changed = !needs_approval
+            && known.answer.contains(&true)
+            && known
+                .answer
+                .iter()
+                .zip(
+                    known_state(
+                        vault,
+                        &items,
+                        &rechecked,
+                        action,
+                        certain,
+                        &hosts,
+                        learning::now(),
+                    )
+                    .answer,
+                )
+                .any(|(before, after)| *before && !after);
+        if rechecked.rechecked() != checked.rechecked()
+            || current_binding != command_binding
+            || answer_changed
+        {
             let reason = "The credential or its access changed while Apassy checked this run. Send the request again.";
             record(
                 vault,
@@ -2910,38 +2942,25 @@ fn save_answer(
     for (index, (item, facts)) in items.iter().zip(&checked.facts).enumerate() {
         let mut covered = hosts.to_vec();
         covered.extend(facts.known_hosts.iter().cloned());
-        let result = if facts.production {
+        let scope = if facts.production {
             if !choice.production {
                 continue;
             }
-            if facts.includes_code {
-                vault.store_answer(
-                    *item,
-                    &project,
-                    choice.action,
-                    AnswerScope::Production,
-                    on,
-                    &covered,
-                    true,
-                    checked.authorization[index].includes_value,
-                )
-            } else {
-                vault.allow_production(*item, &project, choice.action, on, &covered)
-            }
-        } else if facts.includes_code {
-            vault.store_answer(
-                *item,
-                &project,
-                choice.action,
-                AnswerScope::Project,
-                on,
-                &covered,
-                true,
-                checked.authorization[index].includes_value,
-            )
+            AnswerScope::Production
         } else {
-            vault.remember_answer(*item, &project, choice.action, on, &covered)
+            AnswerScope::Project
         };
+        let result = vault.store_answer(
+            *item,
+            &project,
+            choice.action,
+            scope,
+            on,
+            &covered,
+            facts.includes_code,
+            !facts.includes_code || checked.authorization[index].includes_value,
+            choice.duration,
+        );
         if result.is_ok() {
             saved += 1;
         }

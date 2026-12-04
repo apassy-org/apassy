@@ -233,8 +233,12 @@ fn answer_title(answer: &OwnerAnswer) -> String {
 /// The row of a remembered answer that is there: its title with Remove.
 fn rule_row(answer: &OwnerAnswer) -> NextRow {
     let title = answer_title(answer);
+    let text = match kit::answer_expiry_text(answer.expiry) {
+        Some(duration) => format!("Rule: {title} · {duration}"),
+        None => format!("Rule: {title}"),
+    };
     NextRow::with(
-        format!("Rule: {title}"),
+        text,
         "Remove",
         format!("Remove the rule: {title}"),
         Act::RemoveAnswer {

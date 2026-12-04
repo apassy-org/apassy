@@ -190,6 +190,16 @@ Decisions after the security review (Gate 2, 2026-10-12):
 - **Requests show their source as text.** "Where to get it" is plain text with the domain shown, never a link.
 - **Delivery.** Providers whose command-line tools do not accept a placeholder get the real value: AWS, Google Cloud, GitHub, Stripe, Supabase, PlanetScale. Their hosts stay known to the bouncer. Cloudflare keeps the placeholder, because Wrangler works with it.
 
+## Amendment 2026-12-04 · Duration of a project answer
+
+The native Mac request panel offers **Until Apassy Locks**, **For 24 Hours**, and **Always**. The project, credential, and action still apply to every agent in the project. An exception for one agent takes precedence.
+
+- **Until Apassy Locks.** The encrypted answer stores a SHA-256 fingerprint of the random vault session ID. The session ID stays in memory. A lock, vault switch, quit, or crash ends that session. The fingerprint cannot match a new session.
+- **For 24 Hours.** The vault stores a Unix expiry time. Apassy ignores the answer at or after that time.
+- **Always.** The answer has no expiry. Schema 37 gives this duration to existing answers. Answers from the iPhone and the egui app still use Always.
+
+The broker and the lists of current answers ignore inactive answers. History keeps the reason for each past decision. Sync keeps each device's answers and expiry on that device. A new duration replaces the previous answer for the same credential, project, action, and production scope. It cannot extend authority for destinations from an answer with a different expiry.
+
 ## Implementation order
 
 Each stage is useful alone and has its own PR. There is no release until the owner asks.

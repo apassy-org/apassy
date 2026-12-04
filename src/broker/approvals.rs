@@ -64,6 +64,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::action_kind::ActionKind;
 use super::project::Project;
+use crate::vault::answers::AnswerDuration;
 use crate::vault::bouncer_scopes::EvaluationConfirmation;
 use crate::vault::exceptions::ExceptionKind;
 use crate::vault::{
@@ -233,6 +234,7 @@ pub struct AnswerChoice {
     pub action: ActionKind,
     /// "Allow production": the production items get a production allowance.
     pub production: bool,
+    pub duration: AnswerDuration,
 }
 
 /// One credential whose confirmed metadata can authorize future model evaluation.
@@ -986,11 +988,21 @@ impl ApprovalQueue {
             Some(waiting) => {
                 let remember = match proof.action() {
                     OwnerAction::ApproveInProject {
-                        project, action, ..
-                    } => Some(Self::answer_choice(waiting, project, *action, false)?),
+                        project,
+                        action,
+                        duration,
+                        ..
+                    } => Some(Self::answer_choice(
+                        waiting, project, *action, false, *duration,
+                    )?),
                     OwnerAction::AllowProduction {
-                        project, action, ..
-                    } => Some(Self::answer_choice(waiting, project, *action, true)?),
+                        project,
+                        action,
+                        duration,
+                        ..
+                    } => Some(Self::answer_choice(
+                        waiting, project, *action, true, *duration,
+                    )?),
                     _ => None,
                 };
                 let grant = match proof.action() {
@@ -1114,6 +1126,7 @@ impl ApprovalQueue {
         project: &Project,
         action: ActionKind,
         production: bool,
+        duration: AnswerDuration,
     ) -> Result<AnswerChoice, ApprovalRefusal> {
         let question = &waiting.question;
         if question.item_ids.is_empty()
@@ -1135,6 +1148,7 @@ impl ApprovalQueue {
                 project: project.clone(),
                 action,
                 production,
+                duration,
             }),
         }
     }

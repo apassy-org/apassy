@@ -15,6 +15,7 @@ use apassy::agent::client::{self, SendOptions};
 use apassy::agent::wire::{Action, WireResponse};
 use apassy::broker::model_server::{BouncerSettings, SETTINGS_FILE, StartMode};
 use apassy::contracts::CredentialKind;
+use apassy::vault::answers::AnswerExpiry;
 use apassy::vault::{
     Declaration, Environment, ExecMode, Field, ItemDraft, Reversibility, RiskLevel, Scope,
     SecretValue, Vault,
@@ -682,13 +683,21 @@ fn in_project_answer_is_remembered_for_the_next_run() {
     let client = &fixture.client;
     let run = fixture.run();
     let question = client.question();
+    let offered = check_fixture(client, "questions_in_project", |_| {});
     assert_eq!(
-        question["answers"]["in_project"]["scopes"],
-        json!(["always"])
+        offered["result"]["questions"][0]["answers"]["in_project"]["scopes"],
+        s2_fixtures()["questions_in_project"]["response"]["result"]["questions"][0]["answers"]["in_project"]
+            ["scopes"]
     );
-    let mut scoped = answer(&question, "in_project", false);
-    scoped["scope"] = json!("24h");
-    assert_eq!(client.call(scoped)["error"]["code"], "not_offered");
+    for (answer_kind, scope) in [
+        ("in_project", "invalid"),
+        ("once", "24h"),
+        ("deny", "always"),
+    ] {
+        let mut scoped = answer(&question, answer_kind, false);
+        scoped["scope"] = json!(scope);
+        assert_eq!(client.call(scoped)["error"]["code"], "not_offered");
+    }
     let checking = check_fixture(client, "question_in_project", |request| {
         show(request, &question)
     });
@@ -732,6 +741,63 @@ fn in_project_answer_is_remembered_for_the_next_run() {
     let answers = vault.answers_for_item(item).unwrap();
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0].scope.as_str(), "project");
+    assert_eq!(answers[0].expiry, AnswerExpiry::Always);
     assert_eq!(answers[0].project.key, project.to_str().unwrap());
     assert_eq!(answers[0].action.as_str(), question["action"]);
+}
+
+#[test]
+fn in_project_until_lock_asks_again_after_unlock() {
+    let bouncer = Bouncer::new();
+    let fixture = Fixture::with_bouncer(Some(bouncer.address));
+    let client = &fixture.client;
+    let run = fixture.run();
+    let question = client.question();
+    check_fixture(client, "question_in_project_until_lock", |request| {
+        show(request, &question)
+    });
+    let check = client.check();
+    assert_eq!(client.finish(&check, "passed")["ok"], true);
+    assert!(run.join().unwrap().unwrap().ok);
+    let next = fixture.run().join().unwrap().unwrap();
+    assert!(next.ok, "{next:?}");
+    assert_eq!(next.result.unwrap()["decided_by"], "Remembered answer");
+
+    client.ok(json!({"op":"lock"}));
+    client.ok(json!({"op":"unlock","passphrase":PASS}));
+    let run = fixture.run();
+    let next = client.question();
+    assert_ne!(next["id"], question["id"]);
+    check_fixture(client, "question_deny", |request| show(request, &next));
+    assert!(!run.join().unwrap().unwrap().ok);
+}
+
+#[test]
+fn in_project_24h_stores_an_expiry() {
+    let bouncer = Bouncer::new();
+    let fixture = Fixture::with_bouncer(Some(bouncer.address));
+    let client = &fixture.client;
+    let run = fixture.run();
+    let question = client.question();
+    check_fixture(client, "question_in_project_24h", |request| {
+        show(request, &question)
+    });
+    let check = client.check();
+    assert_eq!(client.finish(&check, "passed")["ok"], true);
+    assert!(run.join().unwrap().unwrap().ok);
+
+    let Fixture {
+        client, dir, item, ..
+    } = fixture;
+    drop(client);
+    let mut vault = Vault::open(&dir.path().join("test.apassy")).unwrap();
+    vault.unlock(PASS).unwrap();
+    let answers = vault.answers_for_item(item).unwrap();
+    let [answer] = answers.as_slice() else {
+        panic!("expected one remembered answer");
+    };
+    assert_eq!(
+        answer.expiry,
+        AnswerExpiry::At(answer.created_at + 24 * 60 * 60)
+    );
 }
