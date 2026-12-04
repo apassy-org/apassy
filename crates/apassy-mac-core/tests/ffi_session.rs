@@ -22,9 +22,9 @@ const SECRET: &str = "synthetic-token-s1a-1920";
 const HIDDEN_DETAIL: &str = "synthetic-recovery-s1a-4612";
 
 unsafe extern "C" fn event(ctx: *mut c_void, event: *const c_char) {
-    // SAFETY: Client keeps the sender alive until free returns. The event is a
-    // NUL-terminated string for the duration of this call.
+    // SAFETY: Client keeps the sender alive until free returns.
     let send = unsafe { &*ctx.cast::<Sender<Value>>() };
+    // SAFETY: the event is a NUL-terminated string for the duration of this call.
     let bytes = unsafe { CStr::from_ptr(event) }.to_bytes();
     if let Ok(value) = serde_json::from_slice(bytes) {
         let _ = send.send(value);
@@ -71,6 +71,7 @@ impl Client {
             .to_str()
             .unwrap()
             .to_owned();
+        // SAFETY: the response belongs to this call and is still live.
         unsafe { apassy_mac_free_string(response) };
         text
     }
@@ -144,6 +145,12 @@ fn vault_session_and_read_only_items() {
     );
     assert_eq!(created["state"], "unlocked");
     assert_eq!(created["vault"]["name"], "Personal");
+    assert_eq!(
+        client.call(json!({
+            "op":"vault_create", "name":"Personal", "passphrase":PASSPHRASE, "touch_id":false
+        }))["error"]["code"],
+        "exists"
+    );
     let path = Path::new(created["vault"]["path"].as_str().unwrap());
     assert_eq!(
         client.ok(json!({"op":"vaults"}))["vaults"],
@@ -154,6 +161,10 @@ fn vault_session_and_read_only_items() {
     client.wait_for_session_event();
     assert_eq!(client.ok(json!({"op":"lock"}))["state"], "locked");
     client.wait_for_session_event();
+    assert_eq!(
+        client.call(json!({"op":"unlock_touch_id"}))["error"]["code"],
+        "unavailable"
+    );
     assert_eq!(
         client.call(json!({"op":"unlock", "passphrase":"wrong passphrase"}))["error"]["code"],
         "wrong_passphrase"
@@ -201,6 +212,10 @@ fn vault_session_and_read_only_items() {
         "locked"
     );
     client.ok(json!({"op":"unlock", "passphrase":PASSPHRASE}));
+    assert_eq!(
+        client.call(json!({"op":"item", "id":added.id + 1}))["error"]["code"],
+        "not_found"
+    );
     assert_eq!(
         client.ok(json!({"op":"items", "query":"Stripe", "kind":"api_key"}))["items"],
         json!([
@@ -275,4 +290,77 @@ fn invalid_input_and_null_free() {
         apassy_mac_free(ptr::null_mut());
         apassy_mac_free_string(ptr::null_mut());
     }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn session_auto_lock_sends_an_event() {
+    const TEST: &str = "session_auto_lock_sends_an_event";
+    const LOCK_EVENT_FILE: &str = "APASSY_TEST_LOCK_EVENT_FILE";
+    if let Some(lock_event) = std::env::var_os(LOCK_EVENT_FILE) {
+        let dir = private_temp_dir();
+        let client = Client::new(dir.path(), false);
+        assert_eq!(
+            client.ok(json!({
+                "op":"vault_create", "name":"Test", "passphrase":PASSPHRASE, "touch_id":false
+            }))["state"],
+            "unlocked"
+        );
+        client.wait_for_session_event();
+        std::fs::write(lock_event, "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            client.wait_for_session_event();
+            if client.ok(json!({"op":"session"}))["state"] == "locked" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the native event did not lock the vault"
+            );
+        }
+        return;
+    }
+
+    // Set helper overrides in a new test process. No test changes the environment,
+    // native auto-lock settings, or Keychain of the current process.
+    let dir = private_temp_dir();
+    let helper = dir.path().join("helper");
+    std::fs::write(
+        &helper,
+        r#"#!/bin/sh
+read -r request
+case "$request" in
+    '{"cmd":"auto_lock_read"}')
+        printf '%s\n' '{"ok":true,"policy":"session"}'
+        ;;
+    '{"cmd":"owner_lifecycle"}')
+        while [ ! -f "$APASSY_TEST_LOCK_EVENT_FILE" ]; do sleep 0.05; done
+        n=1
+        while :; do
+            printf '{"ok":true,"sequence":%s,"lock_counter":%s,"active":false,"screen_locked":true,"revoke":true,"idle_seconds":0,"event":"screen_locked"}\n' "$n" "$n"
+            n=$((n + 1))
+            sleep 0.05
+        done
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, Permissions::from_mode(0o700)).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env(apassy::native::HELPER_ENV, &helper)
+        .env(apassy::native::KEYCHAIN_HELPER_ENV, &helper)
+        .env(apassy::native::NOTIFIER_ENV, &helper)
+        .env(LOCK_EVENT_FILE, dir.path().join("lock"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

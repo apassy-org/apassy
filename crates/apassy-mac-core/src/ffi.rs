@@ -78,23 +78,26 @@ pub unsafe extern "C" fn apassy_mac_call(
     mac: *mut ApassyMac,
     request_json: *const c_char,
 ) -> *mut c_char {
-    let response = catch_unwind(AssertUnwindSafe(|| {
-        if mac.is_null() {
-            return ops::reply(Err(ops::Error::internal()));
-        }
-        if request_json.is_null() {
-            return ops::reply(Err(ops::Error::invalid_input()));
-        }
+    let response = if mac.is_null() {
+        ops::reply(Err(ops::Error::internal()))
+    } else if request_json.is_null() {
+        ops::reply(Err(ops::Error::invalid_input()))
+    } else {
         // SAFETY: the caller supplies a live handle and a valid C string. We only
         // take a shared reference. MacCore uses a mutex to serialize Host access.
         let (mac, request) = unsafe { (&*mac, CStr::from_ptr(request_json)) };
-        let result = request
-            .to_str()
-            .map_err(|_| ops::Error::invalid_input())
-            .and_then(|request| ops::call(&mac.0, request));
-        ops::reply(result)
-    }))
-    .unwrap_or_else(|_| ops::reply(Err(ops::Error::internal())));
+        catch_unwind(AssertUnwindSafe(|| {
+            let result = request
+                .to_str()
+                .map_err(|_| ops::Error::invalid_input())
+                .and_then(|request| ops::call(&mac.0, request));
+            ops::reply(result)
+        }))
+        .unwrap_or_else(|_| {
+            mac.0.wake_after_panic();
+            ops::reply(Err(ops::Error::internal()))
+        })
+    };
     CString::new(response)
         .expect("JSON has no NUL bytes")
         .into_raw()
@@ -126,5 +129,53 @@ pub unsafe extern "C" fn apassy_mac_free(mac: *mut ApassyMac) {
             // SAFETY: the caller owns this live handle and all calls have finished.
             drop(unsafe { Box::from_raw(mac) });
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn an_operation_panic_locks_the_vault_and_the_poller_keeps_running() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let (send, events) = std::sync::mpsc::channel();
+        let core = MacCore::new(
+            &json!({"data_dir":dir.path(),"start_broker":false}).to_string(),
+            move |topics| {
+                if topics.contains(&"session") {
+                    let _ = send.send(());
+                }
+            },
+        )
+        .unwrap();
+        let mut mac = ApassyMac(core);
+        let mut call = |request: &CStr| -> serde_json::Value {
+            // SAFETY: the handle and request remain valid for the call.
+            let reply = unsafe { apassy_mac_call(&mut mac, request.as_ptr()) };
+            assert!(!reply.is_null());
+            // SAFETY: the reply is a live NUL-terminated string from this call.
+            let answer = unsafe { CStr::from_ptr(reply) }.to_bytes();
+            let parsed = serde_json::from_slice(answer);
+            // SAFETY: this test owns the reply and has finished reading it.
+            unsafe { apassy_mac_free_string(reply) };
+            parsed.unwrap()
+        };
+
+        assert_eq!(
+            call(c"{\"op\":\"vault_create\",\"name\":\"Test\",\"passphrase\":\"test-passphrase\",\"touch_id\":false}")
+                ["result"]["state"],
+            "unlocked"
+        );
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(call(c"{\"op\":\"panic\"}")["error"]["code"], "internal");
+        assert_eq!(call(c"{\"op\":\"session\"}")["result"]["state"], "locked");
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(call(c"{\"op\":\"lock\"}")["result"]["state"], "locked");
+        assert_eq!(
+            call(c"{\"op\":\"unlock\",\"passphrase\":\"test-passphrase\"}")["result"]["state"],
+            "unlocked"
+        );
     }
 }

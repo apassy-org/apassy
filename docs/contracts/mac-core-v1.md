@@ -3,9 +3,11 @@
 The [C header](../../crates/apassy-mac-core/include/apassy_mac_core.h) defines the four
 entry points and two callback types. Swift imports the `ApassyMacCoreFFI` module.
 
-The configuration is `{"data_dir":null,"start_broker":true}`. An absolute `data_dir`
+The configuration is `{"data_dir":null,"start_broker":true,"updates":false}`. An absolute `data_dir`
 sets the vault registry directory and the directory for the broker, owner, and browser
 sockets. A null `data_dir` uses the paths from `HostOptions::default()`.
+The optional `updates` field defaults to `false`. With this value, the host skips update
+checks and automatic installation at quit.
 
 A call takes `{"op":"…",…}`. It returns `{"ok":true,"result":{…}}` or
 `{"ok":false,"error":{"code":"…","message":"…"}}`. The error codes are `invalid_input`,
@@ -38,7 +40,9 @@ the handle.
 The poll thread calls the event callback after it releases the host lock. It passes
 JSON such as `{"topics":["session"]}`. `session` covers unlock, lock, and auto-lock.
 `items` covers changes such as a sync merge. The other topics are `questions`, `agents`,
-`sync`, `updates`, and `settings`. Copy the event JSON before the callback returns.
+`sync`, `updates`, and `settings`. The host checks Touch ID availability and the vault's
+Touch ID setting in the background. Read `vaults` again on `settings` and `session` again on
+`session`. Copy the event JSON before the callback returns.
 Return promptly and schedule calls to the core on another thread. Keep the callback
 context valid until `apassy_mac_free` returns. S1 reserves the owner-check callback
 for S2.

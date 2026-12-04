@@ -1,8 +1,9 @@
 #![cfg(target_os = "macos")]
 #![deny(unsafe_code)]
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -22,12 +23,15 @@ pub use ffi::{
 struct Config {
     data_dir: Option<String>,
     start_broker: bool,
+    #[serde(default)]
+    updates: bool,
 }
 
 impl Config {
     fn options(self) -> Option<HostOptions> {
         let mut options = HostOptions {
             start_broker: self.start_broker,
+            updates: self.updates,
             ..HostOptions::default()
         };
         if let Some(dir) = self.data_dir {
@@ -49,75 +53,104 @@ impl Config {
 
 struct MacCore {
     host: Arc<Mutex<Host>>,
-    stop: mpsc::Sender<()>,
+    messages: mpsc::Sender<Msg>,
     poller: Option<JoinHandle<()>>,
+}
+
+enum Msg {
+    Stop,
+    Topic(Topic),
 }
 
 impl MacCore {
     fn new(config: &str, emit: impl FnMut(&[&str]) + Send + 'static) -> Option<Self> {
         let options = serde_json::from_str::<Config>(config).ok()?.options()?;
-        let (wake, topics) = mpsc::channel();
+        let (messages, receiver) = mpsc::channel();
+        let wake = messages.clone();
         let host = Host::start(
             Arc::new(move |topic| {
-                let _ = wake.send(topic);
+                let _ = wake.send(Msg::Topic(topic));
             }),
             options,
         )
         .ok()?;
         let host = Arc::new(Mutex::new(host));
-        let (stop, stopped) = mpsc::channel();
         let poll_host = Arc::clone(&host);
         let poller = thread::Builder::new()
             .name("apassy-mac-poll".to_owned())
-            .spawn(move || poll_host_until_stop(poll_host, topics, stopped, emit))
+            .spawn(move || poll_host_until_stop(poll_host, receiver, emit))
             .ok()?;
         Some(Self {
             host,
-            stop,
+            messages,
             poller: Some(poller),
         })
+    }
+
+    fn wake_after_panic(&self) {
+        let _ = self.messages.send(Msg::Topic(Topic::Session));
     }
 }
 
 impl Drop for MacCore {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
+        let _ = self.messages.send(Msg::Stop);
         if let Some(poller) = self.poller.take() {
             let _ = poller.join();
         }
         self.host
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .shutdown();
     }
 }
 
+fn lock_host(host: &Mutex<Host>) -> Result<MutexGuard<'_, Host>, ops::Error> {
+    let guard = host.lock();
+    let poisoned = guard.is_err();
+    let mut guard = guard.unwrap_or_else(std::sync::PoisonError::into_inner);
+    if poisoned {
+        // A panic may have interrupted an operation on an unlocked vault.
+        // Lock it and send a Session topic before allowing further operations.
+        guard.lock()?;
+        host.clear_poison();
+    }
+    Ok(guard)
+}
+
 fn poll_host_until_stop(
     host: Arc<Mutex<Host>>,
-    topics: mpsc::Receiver<Topic>,
-    stopped: mpsc::Receiver<()>,
+    messages: mpsc::Receiver<Msg>,
     mut emit: impl FnMut(&[&str]),
 ) {
     let mut delay = Duration::from_millis(50);
-    while stopped.recv_timeout(delay) == Err(mpsc::RecvTimeoutError::Timeout) {
-        let mut changed = Vec::new();
-        {
-            let Ok(mut host) = host.lock() else { return };
-            delay = host
-                .poll()
-                .unwrap_or(Duration::from_millis(250))
-                .clamp(Duration::from_millis(50), Duration::from_secs(1));
-            // A host operation can send a topic while it holds this mutex. Take the
-            // topics now and call Swift only after the operation and guard are gone.
-            for topic in topics.try_iter() {
-                let name = topic_name(topic);
-                if !changed.contains(&name) {
-                    changed.push(name);
-                }
+    let mut changed = Vec::new();
+    loop {
+        let first = match messages.recv_timeout(delay) {
+            Ok(msg) => Some(msg),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        for msg in first.into_iter().chain(messages.try_iter()) {
+            let Msg::Topic(topic) = msg else { return };
+            let name = topic_name(topic);
+            if !changed.contains(&name) {
+                changed.push(name);
             }
         }
-        if !changed.is_empty() {
+        let polled = catch_unwind(AssertUnwindSafe(|| {
+            let mut host = lock_host(&host)?;
+            Ok::<_, ops::Error>(host.poll())
+        }));
+        delay = match polled {
+            Ok(Ok(next)) => next
+                .unwrap_or(Duration::from_millis(250))
+                .clamp(Duration::from_millis(50), Duration::from_secs(1)),
+            _ => Duration::from_millis(50),
+        };
+        if matches!(polled, Ok(Ok(_))) && !changed.is_empty() {
             emit(&changed);
+            changed.clear();
         }
     }
 }

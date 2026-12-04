@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use crate::MacCore;
+use crate::{MacCore, lock_host};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -75,6 +75,8 @@ enum Operation {
     Activity,
     Items,
     Item,
+    #[cfg(test)]
+    Panic,
 }
 
 // Deserialize directly to avoid an intermediate JSON value that owns a passphrase.
@@ -104,7 +106,7 @@ fn required<T>(value: Option<T>) -> Result<T> {
 
 pub(super) fn call(core: &MacCore, input: &str) -> Result<Value> {
     let request: Request = serde_json::from_str(input).map_err(|_| Error::invalid_input())?;
-    let mut host = core.host.lock().map_err(|_| Error::internal())?;
+    let mut host = lock_host(&core.host)?;
     Ok(match request.op {
         Operation::Info => json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -138,7 +140,19 @@ pub(super) fn call(core: &MacCore, input: &str) -> Result<Value> {
             session::status(&host)
         }
         Operation::UnlockTouchId => {
-            host.unlock_vault_with_touch_id()?;
+            if let Some(ticket) = host.begin_touch_id_unlock()? {
+                drop(host);
+                let keys = ticket.read();
+                host = lock_host(&core.host)?;
+                if let Err(err) = host.finish_touch_id_unlock(&ticket, keys) {
+                    drop(host);
+                    return Err(if err.code == "wrong_key" {
+                        ticket.forget_stale_key().into()
+                    } else {
+                        err.into()
+                    });
+                }
+            }
             session::status(&host)
         }
         Operation::Lock => {
@@ -151,6 +165,8 @@ pub(super) fn call(core: &MacCore, input: &str) -> Result<Value> {
         }
         Operation::Items => items::list(host.session(), &required(request.query)?, request.kind)?,
         Operation::Item => items::detail(host.session(), required(request.id)?)?,
+        #[cfg(test)]
+        Operation::Panic => panic!("test panic while the host is locked"),
     })
 }
 

@@ -69,3 +69,5 @@ mod vault_list;
 pub(crate) use engine::BrokerState;
 #[cfg(feature = "vault")]
 pub use engine::{Host, HostOptions, NativeState};
+#[cfg(all(feature = "vault", target_os = "macos"))]
+pub use session::TouchIdUnlock;
