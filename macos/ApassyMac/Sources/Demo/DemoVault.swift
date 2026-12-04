@@ -76,6 +76,15 @@ actor DemoVault: DemoArea {
     private var importStep: (read: Bool, report: ImportAnswer.Report?) = (false, nil)
     private var declarations: Set<UInt64> = []
 
+    /// One vault for the demo areas: the Share sheet names its credential or folder.
+    static let shared = DemoVault()
+
+    /// The name of the credential `id` or of the folder `folder` of a call.
+    func name(of request: JSONValue) -> String? {
+        if let uuid = request["folder"].string { return folders.first { $0.uuid == uuid }?.name }
+        return request["id"].uint64.flatMap { id in items.first { $0.id == id }?.name }
+    }
+
     init() {
         let uses: [ItemDetail.Use] = [
             .init(id: 1, who: "Claude Code in shop", command: "stripe charges list --limit 5", outcome: "Allowed automatically", mark: "allowed", when: "12 min ago"),

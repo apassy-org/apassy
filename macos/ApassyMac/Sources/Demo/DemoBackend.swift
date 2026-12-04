@@ -44,13 +44,14 @@ actor DemoBackend: Backend {
     private let start = DemoStart.shared
     private let connect = DemoConnect.shared
     private let areas: [(name: String, area: any DemoArea)] = [
-        ("vault", DemoVault()),
+        ("vault", DemoVault.shared),
         ("decisions", DemoDecisions()),
         ("agents", DemoAgents()),
         ("settings", DemoSettings()),
         ("devices", DemoDevices()),
         ("connect", DemoConnect.shared),
         ("bouncer", DemoBouncer()),
+        ("share", DemoShare()),
     ]
 
     /// `-ApassyDemoUnlocked` starts on the list, for screenshots.
@@ -128,6 +129,8 @@ actor DemoBackend: Backend {
                 return .ok(await state())
             }
             if case .ok = reply { changes += 1 }
+            // A call of an area that answers `state` in the backend.
+            if case .ok(.null) = reply { return .ok(await state()) }
             return reply
         }
         return .fail("invalid_input", "Apassy does not know this call.")

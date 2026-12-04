@@ -59,6 +59,10 @@ final class VaultModel {
     var showingDuplicates = false
     var hostsSheet: HostsSheet?
     var duplicateGroups: [DuplicateGroup] = []
+    /// The Share sheet (`ShareSheet`) of a credential or a folder.
+    var sharing: ShareTarget?
+    /// Find (⌘F): the search field of the list takes the focus.
+    var searchFocused = false
     @ObservationIgnored private var summary: JSONValue?
     @ObservationIgnored private var demoStarted = false
 
@@ -86,6 +90,7 @@ final class VaultModel {
         showingDuplicates = false
         hostsSheet = nil
         duplicateGroups = []
+        sharing = nil
         summary = nil
     }
 
@@ -446,7 +451,8 @@ final class VaultModel {
 
     /// `-ApassyDemoSelect <id>`, `-ApassyDemoSelectMany`, `-ApassyDemoFolder <uuid>`,
     /// `-ApassyDemoEdit`, `-ApassyDemoReveal`, `-ApassyDemoHistory`, `-ApassyDemoFilter
-    /// archived|conflicts`: open the window in one state, for the snapshot tool.
+    /// archived|conflicts`, `-ApassyDemoShare`: open the window in one state, for the
+    /// snapshot tool.
     private func startDemo() async {
         demoStarted = true
         let arguments = CommandLine.arguments
@@ -468,5 +474,6 @@ final class VaultModel {
         if arguments.contains("-ApassyDemoEdit") { await openEdit(id) }
         if arguments.contains("-ApassyDemoReveal"), let detail { await toggleReveal(detail) }
         await startOrganizeDemo()
+        if arguments.contains("-ApassyDemoShare") { sharing = .item(id) }
     }
 }

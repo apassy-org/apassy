@@ -763,7 +763,7 @@ pub(crate) struct LinksUi {
 }
 
 impl LinksUi {
-    fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         self.task.is_some()
     }
 
@@ -959,25 +959,7 @@ pub(crate) fn settings_view(app: &DesktopApp) -> SettingsView {
 
 /// The sheet of `target`. Returns true on Escape.
 pub(crate) fn sheet(app: &mut DesktopApp, ctx: &egui::Context, target: LinkTarget) -> bool {
-    if app.ui.connect.links.target.as_ref() != Some(&target) {
-        let links = &mut app.ui.connect.links;
-        links.form = None;
-        links.error = None;
-        links.retry = None;
-        links.target = Some(target.clone());
-        // A new sheet asks Connect again, also a relay that had no links routes.
-        links.listed_at = None;
-        links.no_links = false;
-        let count = match &target {
-            LinkTarget::Folder(uuid) => app
-                .owner_ui
-                .session
-                .with_vault(|vault| crate::connect::link::folder_secret_count(vault, uuid).ok())
-                .flatten(),
-            LinkTarget::Item(_) => None,
-        };
-        app.ui.connect.links.secrets = count.map(|count| (target.clone(), count));
-    }
+    open(app, &target);
     step(app, ctx);
     let mut view = sheet_view(app, &target);
     let mut action = None;
@@ -1000,7 +982,34 @@ pub(crate) fn sheet(app: &mut DesktopApp, ctx: &egui::Context, target: LinkTarge
     response.escape
 }
 
-fn close(app: &mut DesktopApp, ctx: &egui::Context) {
+/// The sheet of `target` opens: a sheet of another target starts clean. The native
+/// window calls it when its sheet opens and again for each read.
+pub(crate) fn open(app: &mut DesktopApp, target: &LinkTarget) {
+    if app.ui.connect.links.target.as_ref() == Some(target) {
+        return;
+    }
+    let links = &mut app.ui.connect.links;
+    links.form = None;
+    links.error = None;
+    links.retry = None;
+    links.target = Some(target.clone());
+    // A new sheet asks Connect again, also a relay that had no links routes.
+    links.listed_at = None;
+    links.no_links = false;
+    let count = match target {
+        LinkTarget::Folder(uuid) => app
+            .owner_ui
+            .session
+            .with_vault(|vault| crate::connect::link::folder_secret_count(vault, uuid).ok())
+            .flatten(),
+        LinkTarget::Item(_) => None,
+    };
+    app.ui.connect.links.secrets = count.map(|count| (target.clone(), count));
+}
+
+/// The sheet closes: its choices and the link that was just made go; a step that runs
+/// keeps its pending link.
+pub(crate) fn forget(app: &mut DesktopApp) {
     let links = &mut app.ui.connect.links;
     links.form = None;
     links.made = None;
@@ -1010,6 +1019,10 @@ fn close(app: &mut DesktopApp, ctx: &egui::Context) {
         links.pending = None;
         links.retry = None;
     }
+}
+
+fn close(app: &mut DesktopApp, ctx: &egui::Context) {
+    forget(app);
     super::close_sheet(app, ctx);
 }
 
@@ -1031,7 +1044,12 @@ pub(crate) fn settings_act(app: &mut DesktopApp, ctx: &egui::Context, action: Li
     act(app, ctx, &LinkTarget::Folder(String::new()), action);
 }
 
-fn act(app: &mut DesktopApp, ctx: &egui::Context, target: &LinkTarget, action: LinkAction) {
+pub(crate) fn act(
+    app: &mut DesktopApp,
+    ctx: &egui::Context,
+    target: &LinkTarget,
+    action: LinkAction,
+) {
     match action {
         LinkAction::OpenForm => {
             let links = &mut app.ui.connect.links;

@@ -19,10 +19,7 @@ struct ApassyMacApp: App {
         }
         .defaultSize(width: 1180, height: 760)
         .commands {
-            AppCommands(model: delegate.model)
-            VaultCommands(model: delegate.model)
-            DecisionsCommands(model: delegate.model)
-            AgentsCommands(model: delegate.model)
+            AppMenuCommands(model: delegate.model)
         }
 
         Settings {
@@ -45,25 +42,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG
         Snapshot.scheduleIfAsked()
+        MenuDump.scheduleIfAsked()
         #endif
     }
 
     /// The vault locks and the backend stops as when the egui window closes.
     func applicationWillTerminate(_ notification: Notification) {
         model.stop()
-    }
-}
-
-/// The commands of the whole app: the lock.
-struct AppCommands: Commands {
-    let model: AppModel
-
-    var body: some Commands {
-        CommandMenu("Vault") {
-            Button("Lock") { Task { await model.runState("lock") } }
-                .keyboardShortcut("l", modifiers: [.command, .control])
-                .disabled(!model.isOpen)
-        }
     }
 }
 

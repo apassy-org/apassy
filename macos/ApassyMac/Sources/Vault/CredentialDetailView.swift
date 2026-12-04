@@ -62,6 +62,7 @@ private struct DetailToolbar: ToolbarContent {
                 if detail.canAddDetail {
                     Button("Add Custom Detail…") { Task { await model.openEdit(detail.id, addDetail: true) } }
                 }
+                Button("Share…") { model.sharing = .item(detail.id) }
                 Button(model.showingHistory ? "Hide History" : "Show History") { Task { await model.toggleHistory() } }
                 Divider()
                 if detail.archived {
@@ -74,8 +75,8 @@ private struct DetailToolbar: ToolbarContent {
                 Label("More", systemImage: "ellipsis.circle")
             }
             .help("More actions for this credential")
+            // ⌘E is the Edit command of the Item menu.
             Button("Edit") { Task { await model.openEdit(detail.id) } }
-                .keyboardShortcut("e")
                 .help("Edit the credential (⌘E)")
         }
     }

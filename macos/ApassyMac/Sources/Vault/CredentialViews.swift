@@ -43,7 +43,7 @@ struct ItemListView: View {
         }
         .overlay { emptyState }
         .safeAreaInset(edge: .top, spacing: 0) { filterBar }
-        .searchable(text: $model.search, placement: .toolbar, prompt: "Search")
+        .searchable(text: $model.search, isPresented: $model.searchFocused, placement: .toolbar, prompt: "Search")
         .searchScopes($model.searchScope, activation: .onSearchPresentation) {
             if model.isFolderPlace {
                 Text("This Folder").tag(VaultModel.SearchScope.folder)
@@ -108,6 +108,9 @@ struct ItemListView: View {
         }
         .sheet(item: $model.folderAction) { action in
             FolderPickerSheet(action: action)
+        }
+        .sheet(item: $model.sharing) { target in
+            ShareSheet(target: target)
         }
         .confirmationDialog(
             "Delete “\(model.confirmingDelete?.name ?? "")”?",
@@ -178,13 +181,12 @@ struct ItemListView: View {
         }
     }
 
-    /// ⌘C: the username of the selected credential, else the copy of its secret, which
-    /// asks for the owner check and goes through Apassy's clipboard.
+    /// ⌘C: the username of the selected credential. Never a secret: "Copy Password…"
+    /// (⇧⌘C) asks for the owner check and goes through Apassy's clipboard.
     private func copySelection() -> [NSItemProvider] {
-        guard model.selection.count == 1, let id = model.selection.first, let row = model.row(id) else { return [] }
-        if !row.username.isEmpty { return [NSItemProvider(object: row.username as NSString)] }
-        Task { await model.copySecret(of: id) }
-        return []
+        guard model.selection.count == 1, let id = model.selection.first, let row = model.row(id),
+              !row.username.isEmpty else { return [] }
+        return [NSItemProvider(object: row.username as NSString)]
     }
 }
 
@@ -201,6 +203,7 @@ private struct ItemContextMenu: View {
                 Button("Copy Username") { model.copyUsername(row.username) }
             }
             Button("Copy \(row.secretLabel)…") { Task { await model.copySecret(of: row.id) } }
+            Button("Share…") { model.sharing = .item(row.id) }
             Divider()
         }
         if !rows.isEmpty {
