@@ -14,9 +14,10 @@ final class AppModel {
         case agents
     }
 
-    /// The bundle of the egui app. Both apps run the same backend on the same data folder,
-    /// so this window starts only while that one is closed.
-    static let eguiBundleID = "com.wydrox.apassy"
+    /// The bundle of the shipped app. The preview (`com.wydrox.apassy.native-preview`)
+    /// runs the same backend on the same data folder, so it starts only while Apassy is
+    /// closed. The shipped app is that bundle: LaunchServices keeps it to one copy.
+    static let shippedBundleID = "com.wydrox.apassy"
 
     private(set) var state: BackendState?
     private(set) var otherAppRunning = false
@@ -56,7 +57,8 @@ final class AppModel {
 
     func start() {
         guard client == nil else { return }
-        if !isDemo, !NSRunningApplication.runningApplications(withBundleIdentifier: Self.eguiBundleID).isEmpty {
+        if !isDemo, Bundle.main.bundleIdentifier != Self.shippedBundleID,
+           !NSRunningApplication.runningApplications(withBundleIdentifier: Self.shippedBundleID).isEmpty {
             otherAppRunning = true
             return
         }
@@ -82,7 +84,7 @@ final class AppModel {
     }
 
     func quitOtherApp() {
-        for app in NSRunningApplication.runningApplications(withBundleIdentifier: Self.eguiBundleID) {
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: Self.shippedBundleID) {
             app.terminate()
         }
         Task {

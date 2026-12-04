@@ -1,8 +1,11 @@
 //! The C interface of the desktop backend for the native Mac window (ADR 0050). The only
 //! `unsafe` code of the crate: it reads the caller's C strings, hands out the backend as
 //! an opaque pointer, and frees the answers. The calls are in `apassy::desktop::headless`.
+//!
+//! The window's executable is also the `apassy` command line (`Apassy.app/Contents/MacOS/
+//! apassy`, ADR 0050 stage 5): with arguments, the app calls [`apassy_desktop_cli_main`].
 
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -10,6 +13,13 @@ use apassy::desktop::RunOptions;
 use apassy::desktop::headless::{Host, Wake};
 use apassy::node::backend::NodeBackend;
 use zeroize::{Zeroize, Zeroizing};
+
+// The owner diagnostics and the terminal owner commands of `crates/apassy-app`: the same
+// files, so the window's command line and the egui app's stay the same.
+#[path = "../../apassy-app/src/owner.rs"]
+mod owner;
+#[path = "../../../src/owner_diagnostics.rs"]
+mod owner_diagnostics;
 
 /// The window's callback: called on the backend thread when the window should read
 /// `state` again. It must return quickly and must not call back into the backend.
@@ -43,6 +53,7 @@ pub extern "C" fn apassy_desktop_start(
             wake(context.0);
         })
     });
+    owner_diagnostics::install();
     let started = catch_unwind(AssertUnwindSafe(|| {
         let node: Arc<dyn NodeBackend> = Arc::new(apassy_relay::embedded::EmbeddedRelay::default());
         Host::start(RunOptions { node: Some(node) }, wake)
@@ -116,6 +127,109 @@ pub unsafe extern "C" fn apassy_desktop_stop(host: *mut Host) {
     let _ = catch_unwind(AssertUnwindSafe(move || drop(host)));
 }
 
+/// The command line of the app's main executable: `main` of `crates/apassy-app` without
+/// the window (macOS, features `window`, `node`, `owner`). Hardens the process first. The
+/// owner commands (`apassy owner`), the node commands (`serve`, `up`, `pair`, `team`),
+/// `--smoke-test`, `--notify-check STEP` (scripts/build-app.sh, scripts/n1-check.sh), and
+/// every other command of the owner command line (`apassy::cli::run`, `setup` included).
+/// Returns the exit status; the caller exits with it.
+///
+/// # Safety
+///
+/// `argv` holds `argc` valid NUL-terminated strings, the program name first, as `main`
+/// receives them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apassy_desktop_cli_main(argc: c_int, argv: *const *const c_char) -> c_int {
+    // Key-memory review F6 and ADR 0011 stage 6: no core file, before anything reads a secret.
+    apassy::harden::harden_process_or_exit("apassy");
+    let count = usize::try_from(argc).unwrap_or(0);
+    let mut args = Vec::with_capacity(count.saturating_sub(1));
+    for index in 1..count {
+        // SAFETY: the caller passes `argc` valid NUL-terminated strings in `argv`.
+        let arg = unsafe { *argv.add(index) };
+        if arg.is_null() {
+            break;
+        }
+        // SAFETY: as above; `arg` is not NULL.
+        match unsafe { CStr::from_ptr(arg) }.to_str() {
+            Ok(text) => args.push(text.to_owned()),
+            Err(_) => {
+                eprintln!("apassy: an argument is not UTF-8.");
+                return 2;
+            }
+        }
+    }
+    // A panic must not unwind into Swift: it ends as the Rust program's does.
+    catch_unwind(AssertUnwindSafe(|| cli_main(args))).unwrap_or(101)
+}
+
+/// `main` of `crates/apassy-app` after the hardening, minus the window.
+fn cli_main(args: Vec<String>) -> c_int {
+    if args.first().is_some_and(|arg| arg == "owner") {
+        return owner::run(&args[1..]);
+    }
+    // macOS with the window: `status` and `doctor` stay owner commands.
+    if matches!(
+        args.first().map(String::as_str),
+        Some("serve" | "up" | "pair" | "team")
+    ) {
+        return apassy_relay::node::main(args);
+    }
+    owner_diagnostics::install();
+    if args.len() == 1 && args[0] == "--smoke-test" {
+        return match apassy::desktop::smoke_test() {
+            Ok(()) => {
+                eprintln!(
+                    "smoke-test: desktop model check passed. This check does not open a window."
+                );
+                eprintln!(
+                    "smoke-test: owner vault round trip passed. No real credentials were used."
+                );
+                0
+            }
+            Err(err) => {
+                eprintln!("smoke-test failed: {err}");
+                1
+            }
+        };
+    }
+    // Goal item N1: scripts/n1-check.sh runs the notifier through the signed app.
+    if args.len() == 2 && args[0] == "--notify-check" {
+        return apassy::native::check::run_notify_check(&args[1]);
+    }
+    apassy::cli::run(args)
+}
+
 fn error(code: &str, message: &str) -> String {
     format!("{{\"ok\":false,\"error\":{{\"code\":\"{code}\",\"message\":\"{message}\"}}}}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `apassy_desktop_cli_main` with `words` as `argv`, the program name first.
+    fn run(words: &[&[u8]]) -> c_int {
+        let strings: Vec<CString> = words
+            .iter()
+            .map(|word| CString::new(*word).unwrap())
+            .collect();
+        let pointers: Vec<*const c_char> = strings.iter().map(|text| text.as_ptr()).collect();
+        let count = c_int::try_from(pointers.len()).unwrap();
+        // SAFETY: `pointers` holds `count` NUL-terminated strings that outlive the call.
+        unsafe { apassy_desktop_cli_main(count, pointers.as_ptr()) }
+    }
+
+    #[test]
+    fn the_command_line_answers_without_a_window() {
+        assert_eq!(run(&[b"apassy", b"--version"]), 0);
+        assert_eq!(run(&[b"apassy", b"--help"]), 0);
+        assert_eq!(run(&[b"apassy", b"owner", b"--help"]), 0);
+        assert_ne!(run(&[b"apassy", b"no-such-command"]), 0);
+    }
+
+    #[test]
+    fn an_argument_that_is_not_utf8_is_refused() {
+        assert_eq!(run(&[b"apassy", b"\xff"]), 2);
+    }
 }

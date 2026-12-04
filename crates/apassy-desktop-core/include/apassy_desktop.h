@@ -16,5 +16,8 @@ char *apassy_desktop_call(const ApassyDesktopHost *host, const char *request);
 void apassy_desktop_free_string(char *answer);
 // Lock the vault and stop the backend, after every call ended.
 void apassy_desktop_stop(ApassyDesktopHost *host);
+// The `apassy` command line of the app's executable (main's argc and argv, the program
+// name first). Hardens the process first. Returns the exit status; exit with it.
+int apassy_desktop_cli_main(int argc, char **argv);
 
 #endif

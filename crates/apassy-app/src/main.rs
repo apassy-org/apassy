@@ -1,10 +1,12 @@
 //! The main executable of Apassy, built as `apassy-app` and installed as `apassy`.
 //!
-//! - macOS (feature `window`, the app bundle's `Contents/MacOS/apassy`): without
-//!   arguments, it opens the window; with a command, it is the `apassy` owner command
-//!   line (ADR 0017) and talks to the running window over the owner socket. It never
-//!   prints a secret value of an item. The window runs the Mac's own node for cloud
-//!   agents (ADR 0037): this binary passes the embedded relay of this workspace in.
+//! - macOS (feature `window`): without arguments, it opens the egui window; with a
+//!   command, it is the `apassy` owner command line (ADR 0017) and talks to the running
+//!   window over the owner socket. It never prints a secret value of an item. The window
+//!   runs the Mac's own node for cloud agents (ADR 0037): this binary passes the embedded
+//!   relay of this workspace in. The app bundle no longer ships it (ADR 0050 stage 5):
+//!   `Contents/MacOS/apassy` is the SwiftUI app, whose command line
+//!   (`apassy_desktop_cli_main` in crates/apassy-desktop-core) mirrors this `main`.
 //! - Linux desktop (features `window`, `node`, `owner`): the shared egui vault.
 //!   `apassy owner ...` provides interactive terminal vault operations; `node,owner`
 //!   also builds without the desktop.

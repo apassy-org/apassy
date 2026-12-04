@@ -51,8 +51,8 @@ zeroize = "=1.9.0"
 tiny_http = { version = "=0.12.0", path = "../apassy-relay/vendor/tiny_http", default-features = false }
 
 # Another name than the root `apassy` target, so the two do not overwrite each other
-# in target/. scripts/build-app.sh copies it into the bundle as Contents/MacOS/apassy;
-# the Linux package installs it as `apassy`.
+# in target/. The Linux packages install it as `apassy`. The Mac bundle's
+# Contents/MacOS/apassy is the SwiftUI app since ADR 0050 stage 5 (scripts/build-app.sh).
 [[bin]]
 name = "apassy-app"
 path = "src/main.rs"
