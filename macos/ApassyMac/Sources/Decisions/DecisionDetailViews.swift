@@ -122,9 +122,11 @@ private struct QuestionSections: View {
     }
 }
 
-/// The answers of a question: Deny on the left, then Allow Once and the answer that the
-/// question offers to remember. Return is Allow Once only for a question without
-/// production; a production allow always needs a click.
+/// The answers of a question: Deny on the left, the other answers on the right, the last
+/// one trailing. Return is Allow Once only for a question without production, and only
+/// that default button has the accent: a production allow always needs a click, so no
+/// button looks like the default then. In the floating window Escape is Deny, as "Don't
+/// Allow" of a macOS permission prompt.
 struct QuestionAnswers: View {
     @Environment(DecisionsModel.self) private var model
     let decision: Decision
@@ -133,35 +135,36 @@ struct QuestionAnswers: View {
     let window: Bool
 
     var body: some View {
-        // A narrow window puts the main answer on a row of its own: its label (the scope
-        // it remembers) must never be cut.
+        // A narrow window puts the other answers on a row of their own: the label of the
+        // answer that remembers (its scope) must never be cut.
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
                 leading
                 Spacer(minLength: 8)
                 others
-                prominent
+                trailing
             }
             VStack(alignment: .trailing, spacing: 8) {
                 HStack(spacing: 8) {
                     leading
                     Spacer(minLength: 8)
-                    others
+                    trailing
                 }
-                prominent
+                HStack(spacing: 8) { others }
             }
         }
     }
 
     @ViewBuilder private var leading: some View {
-        Button("Deny", role: .destructive) { send("deny") }
+        Button("Deny") { send("deny") }
+            .keyboardShortcut(window ? .cancelAction : nil)
             .help(comment.isEmpty ? "Deny this run" : "Deny this run and send the comment")
         if let classify = question.answers.classify, !window, let note = classify.note {
             Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(2)
         }
     }
 
-    /// The answers beside the main one.
+    /// The answers before the trailing one.
     @ViewBuilder private var others: some View {
         let answers = question.answers
         if let classify = answers.classify {
@@ -170,26 +173,23 @@ struct QuestionAnswers: View {
                 .help("Label \(classify.name) as production and allow this run")
         } else if answers.program {
             Button("Allow Once") { send("once") }
-        } else {
-            allowOnce
+        } else if let primary = answers.primary {
+            Button(primary.label) { send(primary.answer) }
+                .lineLimit(1)
         }
     }
 
-    /// The main answer, prominent.
-    @ViewBuilder private var prominent: some View {
+    /// The trailing answer: Allow Once (the default when it is safe), or the answer of a
+    /// classification or a program.
+    @ViewBuilder private var trailing: some View {
         let answers = question.answers
         if let classify = answers.classify {
             Button("Allow as Dev") { send("development") }
-                .buttonStyle(.borderedProminent)
                 .help("Label \(classify.name) as development and allow this run")
         } else if answers.program {
             Button("Allow This Program") { send("program") }
-                .buttonStyle(.borderedProminent)
-        } else if let primary = answers.primary {
-            Button(primary.label) { send(primary.answer) }
-                .buttonStyle(.borderedProminent)
-                .tint(primary.production ? .red : nil)
-                .lineLimit(1)
+        } else {
+            allowOnce
         }
     }
 
@@ -263,10 +263,9 @@ struct ConnectDetail: View {
             .formStyle(.grouped)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 DecisionActionBar {
-                    Button("Deny", role: .destructive) { Task { await model.connect(decision, allow: false) } }
+                    Button("Deny") { Task { await model.connect(decision, allow: false) } }
                     Spacer()
                     Button("Allow…") { Task { await model.connect(decision, allow: true) } }
-                        .buttonStyle(.borderedProminent)
                         .help("Connect \(decision.agent) to this Mac after the owner check")
                 }
             }
@@ -311,11 +310,10 @@ struct AccessDetail: View {
             .formStyle(.grouped)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 DecisionActionBar {
-                    Button("Deny", role: .destructive) { send("deny") }.disabled(!access.live)
+                    Button("Deny") { send("deny") }.disabled(!access.live)
                     Spacer()
                     Button("Grant Access on This Mac…") { send("grant") }.disabled(!access.live)
                     Button("Allow Once") { send("allow_once") }
-                        .buttonStyle(.borderedProminent)
                         .disabled(!access.allowOnce)
                 }
             }
@@ -587,12 +585,9 @@ struct SuggestionDetail: View {
                         Text(caption).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     }
                     Spacer()
-                    ForEach(Array(suggestion.choices.enumerated().reversed()), id: \.offset) { index, choice in
-                        if index == 0 {
-                            Button(choice.label) { send(choice.answer) }.buttonStyle(.borderedProminent)
-                        } else {
-                            Button(choice.label) { send(choice.answer) }
-                        }
+                    // No default: the owner chooses what the key is.
+                    ForEach(Array(suggestion.choices.enumerated().reversed()), id: \.offset) { _, choice in
+                        Button(choice.label) { send(choice.answer) }
                     }
                 }
             }
@@ -651,10 +646,9 @@ struct MailTaskDetail: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 DecisionActionBar {
                     if mail.pending {
-                        Button("Deny Task", role: .destructive) { send("deny") }
+                        Button("Deny Task") { send("deny") }
                         Spacer()
                         Button("Let Bouncer Decide for This Task") { send("review") }
-                            .buttonStyle(.borderedProminent)
                     } else {
                         Spacer()
                         Button("Revoke Task Now", role: .destructive) { send("revoke") }

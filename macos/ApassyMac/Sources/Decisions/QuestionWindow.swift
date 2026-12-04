@@ -139,8 +139,9 @@ private struct QuestionWindowContent: View {
     }
 }
 
-/// The owner check of the answer, inline: Touch ID with a spinner, or the passphrase;
-/// Cancel ends the check and answers nothing; Deny answers at once.
+/// The owner check of the answer, inline: Touch ID with a spinner, or the passphrase.
+/// Deny (leading) answers at once; Cancel (Escape) ends the check and answers nothing;
+/// Allow (Return) checks the passphrase.
 private struct WindowCheck: View {
     @Environment(AppModel.self) private var app
     @Environment(DecisionsModel.self) private var model
@@ -163,16 +164,11 @@ private struct WindowCheck: View {
                     Text(running == "touch_id" ? "Touch ID" : "Checking…").foregroundStyle(.secondary)
                 }
             } else {
-                HStack(spacing: 8) {
-                    SecureField("Passphrase", text: $passphrase)
-                        .textFieldStyle(.roundedBorder)
-                        .focused($focused)
-                        .disabled(check.running != nil || !check.ready)
-                        .onSubmit(confirm)
-                    Button("Allow", action: confirm)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(passphrase.isEmpty || check.running != nil)
-                }
+                SecureField("Passphrase", text: $passphrase)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focused)
+                    .disabled(check.running != nil || !check.ready)
+                    .onSubmit(confirm)
                 if let message = check.message {
                     Text(message).font(.callout).foregroundStyle(.red)
                 }
@@ -181,6 +177,10 @@ private struct WindowCheck: View {
                 }
             }
             HStack(spacing: 8) {
+                Button("Deny") {
+                    Task { await model.answer(decision, "deny", comment: comment, window: true) }
+                }
+                Spacer()
                 if check.touchId, check.running == nil {
                     Button {
                         Task { await app.runState("owner_check_touch_id") }
@@ -190,10 +190,9 @@ private struct WindowCheck: View {
                 }
                 Button("Cancel") { Task { await app.runState("owner_check_cancel") } }
                     .keyboardShortcut(.cancelAction)
-                Spacer()
-                Button("Deny", role: .destructive) {
-                    Task { await model.answer(decision, "deny", comment: comment, window: true) }
-                }
+                Button("Allow", action: confirm)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(passphrase.isEmpty || check.running != nil)
             }
         }
         .onAppear { focused = check.running == nil }

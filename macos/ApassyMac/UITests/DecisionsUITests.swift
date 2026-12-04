@@ -73,21 +73,46 @@ final class DecisionsUITests: UITestCase {
         app.typeText("demo-passphrase\r")
         XCTAssertTrue(field.waitForNonExistence(timeout: 3), "the right one answers")
         shot("question window: next question")
+
+        // Escape is Deny, as "Don't Allow" of a permission prompt: the last question goes.
+        XCTAssertTrue(questionWindow.buttons["Allow Once"].firstMatch.waitForExistence(timeout: 3))
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(questionWindow.waitForNonExistence(timeout: 5), "Escape denies the question, and the window closes")
     }
 
-    /// History: the list's Scope menu stays over the list, without a dead More Answers.
+    func testContextMenuDenies() {
+        launch(["-ApassyDemoPlace", "decisions"])
+        let github = decision("GitHub deploy bot")
+        XCTAssertTrue(github.waitForExistence(timeout: 5))
+        github.rightClick()
+        XCTAssertTrue(contextItem("Show Activity of Cursor").waitForExistence(timeout: 3))
+        shot("decisions: row context menu")
+        contextItem("Deny").click()
+        XCTAssertTrue(github.waitForNonExistence(timeout: 3), "Deny in the context menu answers the question")
+    }
+
+    /// History: the list's Filter menu stays over the list, without a dead More Answers,
+    /// and has History's filters.
     func testHistoryKeepsTheToolbar() {
         launch(["-ApassyDemoPlace", "decisions"])
-        let scope = mainWindow.menuButtons["Scope"].firstMatch
-        XCTAssertTrue(scope.waitForExistence(timeout: 5))
-        let frame = scope.frame
+        let filter = mainWindow.menuButtons["Filter"].firstMatch
+        XCTAssertTrue(filter.waitForExistence(timeout: 5))
+        let frame = filter.frame
         segment("History", in: mainWindow).click()
         let past = mainWindow.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'past.'")).firstMatch
         XCTAssertTrue(past.waitForExistence(timeout: 5), "History lists past decisions")
         past.click()
         sleep(1)
-        XCTAssertEqual(scope.frame, frame, "Scope stays put on a History item")
+        XCTAssertEqual(filter.frame, frame, "Filter stays put on a History item")
         XCTAssertFalse(mainWindow.menuButtons["More Answers"].exists, "no More Answers for a past decision")
         shot("decisions: history item")
+
+        filter.click()
+        let denied = contextItem("Denied")
+        XCTAssertTrue(denied.waitForExistence(timeout: 3), "the Filter menu has History's filters")
+        denied.click()
+        let deniedRow = mainWindow.descendants(matching: .any)["past.102"].firstMatch
+        XCTAssertTrue(deniedRow.waitForExistence(timeout: 3), "the denied decision stays")
+        XCTAssertFalse(mainWindow.descendants(matching: .any)["past.101"].exists, "an allowed decision goes")
     }
 }

@@ -14,6 +14,8 @@ struct DecisionsListView: View {
                 HistorySections()
             }
         }
+        // A list of its own for each mode: the table keeps no row heights of the other.
+        .id(model.mode)
         .listStyle(.inset)
         .environment(\.defaultMinListRowHeight, 44)
         .overlay { emptyState }
@@ -39,7 +41,7 @@ struct DecisionsListView: View {
         .navigationSubtitle(model.list?.subtitle ?? "")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                ScopeMenu()
+                FilterMenu()
             }
         }
         .task(id: model.mode) {
@@ -107,6 +109,14 @@ private struct OpenSections: View {
                 ForEach(decisions) { decision in
                     DecisionRowView(decision: decision, deadline: model.deadline(of: decision))
                         .tag(decision.id)
+                        .contextMenu {
+                            if decision.kind == "question" {
+                                Button("Deny") { Task { await model.answer(decision, "deny") } }
+                            }
+                            if decision.kind != "suggestion" {
+                                Button("Show Activity of \(decision.agent)") { model.showActivity(of: decision.agent) }
+                            }
+                        }
                 }
             }
         }
@@ -151,16 +161,14 @@ private struct HistorySections: View {
 
     var body: some View {
         if let history = model.list?.history {
-            if !history.noneYet {
-                HistoryFilterBar(history: history)
-                    .selectionDisabled()
-                    .listRowSeparator(.hidden)
-            }
             ForEach(history.groups, id: \.title) { group in
                 Section(group.title) {
                     ForEach(group.rows) { row in
                         HistoryRowView(row: row).tag("past:\(row.id)")
                             .accessibilityIdentifier("past.\(row.id)")
+                            .contextMenu {
+                                Button("Show Activity of \(row.agent)") { model.showActivity(of: row.agent) }
+                            }
                     }
                 }
             }
@@ -210,52 +218,38 @@ private struct OutcomeLabelStyle: LabelStyle {
     }
 }
 
-/// "All | Asked You | Automatic | Denied" and the agent.
-private struct HistoryFilterBar: View {
-    @Environment(DecisionsModel.self) private var model
-    let history: DecisionHistory
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Picker("Filter", selection: Binding(
-                get: { history.filter },
-                set: { filter in Task { await model.setScope(filter: filter) } }
-            )) {
-                Text("All").tag("all")
-                Text("Asked You").tag("asked_you")
-                Text("Automatic").tag("automatic")
-                Text("Denied").tag("denied")
-            }
-            .labelsHidden()
-            .fixedSize()
-            Picker("Agent", selection: Binding(
-                get: { history.agent },
-                set: { agent in Task { await model.setScope(agent: .some(agent)) } }
-            )) {
-                Text("All Agents").tag(String?.none)
-                Divider()
-                ForEach(agents, id: \.self) { agent in
-                    Text(agent).tag(String?.some(agent))
-                }
-            }
-            .labelsHidden()
-        }
-        .controlSize(.small)
-    }
-
-    private var agents: [String] {
-        guard let chosen = history.agent, !history.agents.contains(chosen) else { return history.agents }
-        return history.agents + [chosen]
-    }
-}
-
-/// The scope of the Bouncer pages: one environment (a Mac) and one project.
-private struct ScopeMenu: View {
+/// The filters of the list, in the toolbar: History's outcome and agent, and the scope of
+/// the Bouncer pages (one environment and one project).
+private struct FilterMenu: View {
     @Environment(DecisionsModel.self) private var model
 
     var body: some View {
         if let scope = model.list?.scope {
+            let history = model.mode == .history ? model.list?.history : nil
             Menu {
+                if let history, !history.noneYet {
+                    Picker("Show", selection: Binding(
+                        get: { history.filter },
+                        set: { filter in Task { await model.setScope(filter: filter) } }
+                    )) {
+                        Text("All Decisions").tag("all")
+                        Text("Asked You").tag("asked_you")
+                        Text("Automatic").tag("automatic")
+                        Text("Denied").tag("denied")
+                    }
+                    .pickerStyle(.inline)
+                    Picker("Agent", selection: Binding(
+                        get: { history.agent },
+                        set: { agent in Task { await model.setScope(agent: .some(agent)) } }
+                    )) {
+                        Text("All Agents").tag(String?.none)
+                        Divider()
+                        ForEach(agents(history), id: \.self) { agent in
+                            Text(agent).tag(String?.some(agent))
+                        }
+                    }
+                    Divider()
+                }
                 Picker("Environment", selection: Binding(
                     get: { scope.device },
                     set: { device in Task { await model.setScope(device: device) } }
@@ -275,14 +269,19 @@ private struct ScopeMenu: View {
                     }
                 }
             } label: {
-                Label("Scope", systemImage: scoped(scope) ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                Label("Filter", systemImage: filtered(scope, history) ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
             }
-            .help("Choose the environment and the project")
+            .help(history == nil ? "Choose the environment and the project" : "Filter the decisions")
         }
     }
 
-    private func scoped(_ scope: DecisionScope) -> Bool {
-        scope.device != "all" || scope.project != nil
+    private func filtered(_ scope: DecisionScope, _ history: DecisionHistory?) -> Bool {
+        scope.device != "all" || scope.project != nil || (history.map { $0.filter != "all" || $0.agent != nil } ?? false)
+    }
+
+    private func agents(_ history: DecisionHistory) -> [String] {
+        guard let chosen = history.agent, !history.agents.contains(chosen) else { return history.agents }
+        return history.agents + [chosen]
     }
 }
 
@@ -416,11 +415,18 @@ private struct WeekView: View {
                 }
             }
             Section("This Week") {
-                HStack(spacing: 12) {
-                    DecisionStatTile(title: "By You", value: week.byYou, detail: "Questions and checks you answered")
-                    DecisionStatTile(title: "Automatic", value: week.automatic, detail: "Allowed without a question")
+                LabeledContent {
+                    Text(week.byYou, format: .number).monospacedDigit()
+                } label: {
+                    Text("By you")
+                    Text("Questions and checks you answered")
                 }
-                .padding(.vertical, 4)
+                LabeledContent {
+                    Text(week.automatic, format: .number).monospacedDigit()
+                } label: {
+                    Text("Automatic")
+                    Text("Allowed without a question")
+                }
             }
             if !week.firstRun {
                 Section("Environments") {
@@ -457,26 +463,6 @@ private struct WeekView: View {
             }
         }
         .formStyle(.grouped)
-    }
-}
-
-private struct DecisionStatTile: View {
-    let title: String
-    let value: UInt64
-    let detail: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.callout).foregroundStyle(.secondary)
-            Text(value, format: .number)
-                .font(.system(size: 28, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-            Text(detail).font(.caption).foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -544,6 +530,8 @@ struct DecisionsScenes: Scene {
     var body: some Scene {
         Window("Agent Question", id: QuestionWindow.id) {
             QuestionWindow()
+                // A question waits for an answer: never minimized into the Dock.
+                .windowMinimizeBehavior(.disabled)
                 .environment(model)
                 .environment(model.decisions)
         }

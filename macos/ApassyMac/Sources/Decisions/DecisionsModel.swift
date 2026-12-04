@@ -224,6 +224,12 @@ final class DecisionsModel {
         await app.refreshState()
     }
 
+    /// A row's "Show Activity of …": the agent's events in Agents › Activity.
+    func showActivity(of agent: String) {
+        app.place = .agents
+        app.agents.showActivity(of: agent)
+    }
+
     /// An answer: the backend answers the new `state` (an owner check may open).
     private func runAndReload(_ method: String, _ fields: [String: JSONValue]) async {
         if await app.runState(method, fields) { await reload() }

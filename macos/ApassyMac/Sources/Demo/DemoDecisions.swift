@@ -11,6 +11,9 @@ actor DemoDecisions: DemoArea {
     private var suggestions: [Decision]
     private var groups: [DecisionHistory.Group]
     private var windowCheck: String?
+    /// History's filter and agent, as the backend keeps them.
+    private var filter = "all"
+    private var agent: String?
 
     init() {
         let empty = Self.arguments.contains("-ApassyDemoEmpty")
@@ -24,6 +27,8 @@ actor DemoDecisions: DemoArea {
         let id = request["id"].string ?? ""
         switch method {
         case "decisions":
+            if let new = request["filter"].string { filter = new }
+            if request["all_agents"].bool == true { agent = nil } else if let new = request["agent"].string { agent = new }
             return .encode(list())
         case "decision_answer":
             guard let decision = waiting.first(where: { $0.id == id }) else {
@@ -106,6 +111,22 @@ actor DemoDecisions: DemoArea {
         windowCheck = nil
     }
 
+    /// History after its filter and agent.
+    private var shownGroups: [DecisionHistory.Group] {
+        groups.compactMap { group in
+            let rows = group.rows.filter { row in
+                let kept = switch filter {
+                case "denied": row.denied
+                case "asked_you": row.outcome.hasSuffix("by you")
+                case "automatic": row.outcome.hasSuffix("by bouncer")
+                default: true
+                }
+                return kept && (agent == nil || row.agent == agent)
+            }
+            return rows.isEmpty ? nil : DecisionHistory.Group(title: group.title, rows: rows)
+        }
+    }
+
     private func list() -> DecisionsList {
         // Each wait ends five minutes (and some seconds) after the demo started.
         let left = { (seconds: Double) -> UInt64 in
@@ -141,8 +162,8 @@ actor DemoDecisions: DemoArea {
                 firstRun: empty,
                 notes: []
             ),
-            history: DecisionHistory(filter: "all", agent: nil, agents: empty ? [] : ["Claude Code", "Codex", "Cursor"],
-                                     noneYet: empty, groups: groups),
+            history: DecisionHistory(filter: filter, agent: agent, agents: empty ? [] : ["Claude Code", "Codex", "Cursor"],
+                                     noneYet: empty, groups: shownGroups),
             scope: DecisionScope(
                 device: "all", project: nil,
                 environments: [.init(id: "this_mac", name: "This Mac", note: nil),
