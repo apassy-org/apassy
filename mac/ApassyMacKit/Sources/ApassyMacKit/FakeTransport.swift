@@ -6,6 +6,7 @@ public actor FakeTransport: CoreTransport {
     public static let fixturePassphrase = "correct horse battery"
 
     public typealias Handler = @Sendable (isolated FakeTransport, Data) throws -> String
+    public typealias SecretHandler = @Sendable (isolated FakeTransport, Data) throws -> SecretReply
 
     private struct OperationName: Decodable {
         let op: String
@@ -21,6 +22,7 @@ public actor FakeTransport: CoreTransport {
             handlers[op] = handler
         }
     }
+    private var secretHandlers: [String: SecretHandler] = [:]
 
     public enum TouchIDOutcome: Sendable {
         case success, cancelled, unavailable
@@ -104,6 +106,11 @@ public actor FakeTransport: CoreTransport {
         handlers[op] = handler
     }
 
+    /// Only secret calls use this handler.
+    public func registerSecret(op: String, handler: @escaping SecretHandler) {
+        secretHandlers[op] = handler
+    }
+
     public func registerOwnerCheckFinish(subject: String, handler: @escaping Handler) {
         finishHandlers[subject] = handler
     }
@@ -125,6 +132,9 @@ public actor FakeTransport: CoreTransport {
             let data = Data(buffer.dropLast())
             guard let name = try? JSONDecoder().decode(OperationName.self, from: data) else {
                 throw CoreError.invalidInput
+            }
+            if let handler = secretHandlers[name.op] {
+                return try handler(self, data)
             }
             guard let handler = handlers[name.op] else { throw CoreError.unavailable }
             let reply = try handler(self, data)
