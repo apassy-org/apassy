@@ -67,3 +67,18 @@ APASSY_FAKE_STATE=unlocked "$apassy_app/Contents/MacOS/apassy" -ApassyFakeCore Y
 ```
 
 Quit the app when the check is complete. Remove the temporary build directory after the app and build tools stop.
+
+To show a sample request, set `APASSY_FAKE_QUESTION` with the fake core.
+
+```sh
+APASSY_FAKE_QUESTION=queue "$apassy_app/Contents/MacOS/apassy" -ApassyFakeCore YES
+```
+
+Use `queue` for three requests, `production` for a production request, `passphrase` for a check
+with the sample passphrase, `error` for a Touch ID retry, `closed` for an answer from another
+device, or `locked` for a vault that must unlock first. Click the Touch ID glyph in the sample
+request to simulate a match.
+
+The real request panel uses the S2a1 core operations. S2a2 adds the two temporary answer
+durations. S2a3 adds requests that wait for an unlock. The real locked request tray uses the
+passphrase until the core and Keychain helper provide inline Touch ID unlock.

@@ -6,11 +6,23 @@ public protocol CoreTransport: Sendable {
     /// The callback must never call `apassy_mac_call`.
     var events: AsyncStream<String> { get }
 
+    var ownerChecks: AsyncStream<String> { get }
+
     func call(_ request: CoreRequestBytes) async throws -> String
+    func finishOwnerCheck(_ request: CoreRequestBytes) async throws -> String
+}
+
+public extension CoreTransport {
+    var ownerChecks: AsyncStream<String> { AsyncStream { $0.finish() } }
+
+    func finishOwnerCheck(_ request: CoreRequestBytes) async throws -> String {
+        try await call(request)
+    }
 }
 
 public enum CoreError: Error, Equatable, Sendable {
     case invalidInput, noVault, locked, wrongPassphrase, notFound, exists
+    case notWaiting, changed, busy, notOffered
     case cancelled, unavailable, needsPassphrase, transportFailed(String), `internal`(String)
 }
 
@@ -23,9 +35,16 @@ struct CoreRequest: Codable, Sendable {
     var query: String? = nil
     var kind: CredentialKind? = nil
     var id: Int64? = nil
+    var view: String? = nil
+    var answer: QuestionAnswer? = nil
+    var scope: AnswerScope? = nil
+    var auto: Bool? = nil
+    var checkID: String? = nil
+    var outcome: OwnerCheckOutcome? = nil
 
     enum CodingKeys: String, CodingKey {
-        case op, path, name, passphrase, query, kind, id
+        case op, path, name, passphrase, query, kind, id, view, answer, scope, auto, outcome
+        case checkID = "check_id"
         case touchID = "touch_id"
     }
 
@@ -38,6 +57,12 @@ struct CoreRequest: Codable, Sendable {
         try fields.encodeIfPresent(query, forKey: .query)
         if op == "items" { try fields.encode(kind, forKey: .kind) }
         try fields.encodeIfPresent(id, forKey: .id)
+        try fields.encodeIfPresent(view, forKey: .view)
+        try fields.encodeIfPresent(answer, forKey: .answer)
+        try fields.encodeIfPresent(scope, forKey: .scope)
+        try fields.encodeIfPresent(auto, forKey: .auto)
+        try fields.encodeIfPresent(checkID, forKey: .checkID)
+        try fields.encodeIfPresent(outcome, forKey: .outcome)
     }
 }
 
@@ -56,6 +81,10 @@ struct CoreFailure: Codable {
         case "cancelled": .cancelled
         case "unavailable": .unavailable
         case "needs_passphrase": .needsPassphrase
+        case "not_waiting": .notWaiting
+        case "changed": .changed
+        case "busy": .busy
+        case "not_offered": .notOffered
         default: .internal(message)
         }
     }
@@ -76,6 +105,7 @@ public actor MacCore {
     private let transport: any CoreTransport
 
     public nonisolated var events: AsyncStream<String> { transport.events }
+    public nonisolated var ownerChecks: AsyncStream<String> { transport.ownerChecks }
 
     public init(transport: any CoreTransport) {
         self.transport = transport
@@ -126,6 +156,31 @@ public actor MacCore {
         try await call(CoreRequest(op: "item", id: id))
     }
 
+    public func questions() async throws -> QuestionSnapshot {
+        try await call(CoreRequest(op: "questions"))
+    }
+
+    public func questionAnswer(
+        _ question: Question, answer: QuestionAnswer, scope: AnswerScope? = nil, auto: Bool? = nil
+    ) async throws -> QuestionAnswerReply {
+        try await call(CoreRequest(
+            op: "question_answer", id: question.id, view: question.view,
+            answer: answer, scope: scope, auto: auto
+        ))
+    }
+
+    public func questionLater() async throws {
+        let _: EmptyResult = try await call(CoreRequest(op: "question_later"))
+    }
+
+    public func ownerCheckFinish(
+        _ id: String, outcome: OwnerCheckOutcome, passphrase: VaultPassphrase? = nil
+    ) async throws {
+        let _: EmptyResult = try await call(
+            CoreRequest(op: "owner_check_finish", checkID: id, outcome: outcome), passphrase: passphrase
+        )
+    }
+
     private func call<Result: Codable>(
         _ request: CoreRequest, passphrase: VaultPassphrase? = nil, changesSession: Bool = false
     ) async throws -> Result {
@@ -136,7 +191,11 @@ public actor MacCore {
         do {
             try Task.checkCancellation()
             let bytes = try passphrase?.append(to: data) ?? CoreRequestBytes(Array(data) + [0])
-            reply = try await transport.call(bytes)
+            if request.op == "owner_check_finish" {
+                reply = try await transport.finishOwnerCheck(bytes)
+            } else {
+                reply = try await transport.call(bytes)
+            }
             if !changesSession { try Task.checkCancellation() }
         } catch is CancellationError {
             throw CoreError.cancelled

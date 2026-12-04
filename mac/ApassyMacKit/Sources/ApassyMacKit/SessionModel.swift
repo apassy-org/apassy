@@ -114,12 +114,13 @@ public final class SessionModel {
     }
 
     /// Start one reader for the lifetime of the app. It releases the model between events.
-    public func startEventReader() {
+    public func startEventReader(onEvent: @escaping @MainActor (String) -> Void = { _ in }) {
         guard !hasEventReader else { return }
         hasEventReader = true
         Task { [weak self, events = core.events] in
             for await event in events {
                 guard let self else { return }
+                onEvent(event)
                 await receiveEvent(event)
             }
         }
