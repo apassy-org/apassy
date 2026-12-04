@@ -7,6 +7,7 @@ struct DomainContext {
     let core: MacCore
     let session: SessionModel
     let router: AppRouter
+    let panelPresence: PanelPresenceEvents
 }
 
 @MainActor

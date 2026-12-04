@@ -49,8 +49,9 @@ struct ApassyApp: App {
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     let model: SessionModel
     let router = AppRouter()
+    private let panelPresence: PanelPresenceEvents
     var domainContext: DomainContext {
-        DomainContext(core: model.core, session: model, router: router)
+        DomainContext(core: model.core, session: model, router: router, panelPresence: panelPresence)
     }
 
     private static let domains: [any AppDomain.Type] = [
@@ -67,11 +68,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let core = MacCore(transport: transport)
         let isFake = transport is FakeTransport
         let model = SessionModel(core: core)
-        let questions = QuestionsModel(core: core, hasInlineTouchIDUnlock: isFake)
+        let presence = PanelPresenceEvents()
+        let questions = QuestionsModel(core: core, hasInlineTouchIDUnlock: isFake, presence: presence)
+        panelPresence = presence
         self.model = model
         self.questions = questions
         usesTemporaryData = temporary
-        panel = RequestPanelController(model: questions, session: model, simulatedTouchID: isFake)
+        panel = RequestPanelController(model: questions, session: model, simulatedTouchID: isFake, presence: presence)
         super.init()
     }
 
@@ -84,10 +87,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        for domain in Self.domains { domain.start(domainContext) }
         panel.start()
         questions.start()
         Task { [questions] in await questions.load() }
-        for domain in Self.domains { domain.start(domainContext) }
         hotKey = GlobalHotKey(keyCode: UInt32(kVK_ANSI_A), modifiers: UInt32(cmdKey | shiftKey), id: 1) { [weak self] in self?.summon(nil) }
         Task { [model] in await model.load() }
         monitor = NSEvent.addLocalMonitorForEvents(

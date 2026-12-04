@@ -27,6 +27,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
     }
 
     private let model: QuestionsModel
+    private let presence: PanelPresenceEvents?
     private let panel: Panel
     private let host: HostingView
     private var presentation: Presentation?
@@ -36,8 +37,12 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
     private var keyMonitor: Any?
     private var isRunning = false
 
-    init(model: QuestionsModel, session: SessionModel, simulatedTouchID: Bool) {
+    init(
+        model: QuestionsModel, session: SessionModel, simulatedTouchID: Bool,
+        presence: PanelPresenceEvents? = nil
+    ) {
         self.model = model
+        self.presence = presence
         panel = Panel(
             contentRect: CGRect(x: 0, y: 0, width: DS.panel, height: 160),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
@@ -77,6 +82,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
         panel.orderOut(nil)
+        presence?.post(.hidden)
     }
 
     func summon(id: UInt64?) async {
@@ -91,7 +97,10 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         presentation = nil
         entryAnimation = nil
-        Task { await model.panelClosed() }
+        Task {
+            await model.panelClosed()
+            presence?.post(.hidden)
+        }
     }
 
     private func observe() {
@@ -114,7 +123,9 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
                 panel.animator().alphaValue = 0
             } completionHandler: { [weak self] in
                 MainActor.assumeIsolated {
-                    if self?.presentation == nil { self?.panel.orderOut(nil) }
+                    guard let self, self.presentation == nil else { return }
+                    self.panel.orderOut(nil)
+                    self.presence?.post(.hidden)
                 }
             }
             return
@@ -134,6 +145,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
             panel.setFrame(frame.offsetBy(dx: 0, dy: reduceMotion ? 0 : 8), display: false)
             panel.alphaValue = 0
             panel.orderFrontRegardless()
+            presence?.post(.shown)
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.2
                 panel.animator().setFrame(frame, display: true)
