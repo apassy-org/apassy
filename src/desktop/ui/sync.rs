@@ -25,8 +25,8 @@
 //! [`BEFORE_LOCK_LIMIT`]. Each relay call that the owner starts runs on its own thread
 //! (see [`relay`]).
 
-pub(super) mod questions;
-pub(super) mod relay;
+pub(crate) mod questions;
+pub(crate) mod relay;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -265,7 +265,7 @@ impl SyncSheet {
 }
 
 /// "just now", "5 minutes ago", "2 hours ago", or "on 2026-09-28".
-fn ago(unix: u64) -> String {
+pub(crate) fn ago(unix: u64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
@@ -360,7 +360,7 @@ fn status_tag(link: &SyncLink, status: &UiStatus, connect: bool) -> (&'static st
 /// due. Sync works until 10 Dec 2026. …" under the tag "Connect: past due" reads "Sync
 /// works until 10 Dec 2026. …". Any other line stays whole, also "Connect: read-only until
 /// 4 Jan 2027. …".
-pub(super) fn without_tag(line: &str, tag: &str) -> String {
+pub(crate) fn without_tag(line: &str, tag: &str) -> String {
     let Some(rest) = line.strip_prefix(tag) else {
         return line.to_owned();
     };
@@ -2167,7 +2167,7 @@ pub(super) fn sheet(app: &mut DesktopApp, ctx: &egui::Context, sheet: &SyncSheet
     escape
 }
 
-fn cancel_sheet(app: &mut DesktopApp, ctx: &egui::Context) {
+pub(crate) fn cancel_sheet(app: &mut DesktopApp, ctx: &egui::Context) {
     app.relay_sheet_closed();
     app.sync_forget_secrets(Some(ctx));
     close_sheet(app, ctx);

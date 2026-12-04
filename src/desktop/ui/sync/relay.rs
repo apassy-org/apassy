@@ -3906,7 +3906,7 @@ impl DesktopApp {
     // ---- "Add a Device…". ----
 
     /// A new link for another Mac or an iPhone.
-    fn relay_add_mac_start(&mut self, id: &str) {
+    pub(crate) fn relay_add_mac_start(&mut self, id: &str) {
         let ready = self.relay_ready(id);
         self.sync.relay.add = Some(AddMac::new(
             id,
@@ -3928,7 +3928,7 @@ impl DesktopApp {
     /// While the node runs on Apassy Connect, the pinned link carries the Connect route
     /// beside the tailnet address (node-pairing-v1 section 7a, plan s7 unit M5); otherwise
     /// it is the link of today, which an older iPhone app reads.
-    fn relay_add_iphone_start(&mut self, id: &str) {
+    pub(crate) fn relay_add_iphone_start(&mut self, id: &str) {
         let (client, advertise) = match self.questions_move_client(id) {
             Some((client, url, name)) => (Ok(client), Some((url, name))),
             None => (
@@ -4006,7 +4006,7 @@ impl DesktopApp {
     }
 
     /// Ask the relay for the Macs that wait for a confirmation, with their safety words.
-    fn relay_add_mac_poll(&mut self) {
+    pub(crate) fn relay_add_mac_poll(&mut self) {
         if self
             .sync
             .relay
@@ -4049,7 +4049,7 @@ impl DesktopApp {
     }
 
     /// "Confirm…" for the Mac of `link_id`: the owner check first (ADR 0022 decision 6).
-    fn relay_ask_confirm(&mut self, link_id: u64, ctx: Option<&egui::Context>) {
+    pub(crate) fn relay_ask_confirm(&mut self, link_id: u64, ctx: Option<&egui::Context>) {
         let Some(add) = self.sync.relay.add.as_ref() else {
             return;
         };
@@ -4332,7 +4332,7 @@ impl DesktopApp {
     }
 
     /// "Refuse" for the Mac of `link_id`.
-    fn relay_refuse_link(&mut self, link_id: u64) {
+    pub(crate) fn relay_refuse_link(&mut self, link_id: u64) {
         let Some(add) = self.sync.relay.add.as_ref() else {
             return;
         };
@@ -4363,7 +4363,7 @@ impl DesktopApp {
 
     // ---- "Devices…" and "Turn off…". ----
 
-    fn relay_load_devices(&mut self, id: &str) {
+    pub(crate) fn relay_load_devices(&mut self, id: &str) {
         let ready = self.relay_ready(id);
         self.sync.relay.devices = Some(Devices {
             id: id.to_owned(),
@@ -4379,7 +4379,7 @@ impl DesktopApp {
 
     /// Remove another Mac from the relay team, after the confirmation of "Devices…". It
     /// needs no owner check: it only takes authority away (contract section 9).
-    fn relay_remove_device(&mut self, id: &str, device_id: u64, name: &str) {
+    pub(crate) fn relay_remove_device(&mut self, id: &str, device_id: u64, name: &str) {
         let name = name.to_owned();
         // The device leaves the questions too, whatever the relay answers: its trusted
         // device of the sync team is removed, and the vault gets a new question key.
@@ -6054,6 +6054,192 @@ pub(super) fn setup_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &Vau
     response.escape
 }
 
+/// What the sheet of "Add a Device…" shows, for a window that draws it elsewhere (the
+/// native window, `headless/devices.rs`): the values that [`add_mac_sheet`] and
+/// [`questions_add_sheet`] read.
+pub(crate) struct AddState {
+    /// The vault (list ID).
+    pub(crate) id: String,
+    /// The questions mode ("Add an iPhone…" of the vault's team).
+    pub(crate) iphone: bool,
+    /// The link to scan or paste; `None` while it is made, after a confirmation, and for a
+    /// removed Mac.
+    pub(crate) link: Option<Zeroizing<String>>,
+    /// When the link expires (Unix seconds).
+    pub(crate) expires_at: Option<u64>,
+    /// The devices that ask, each with the words to compare (`None`: an older link that
+    /// can only be refused).
+    pub(crate) links: Vec<(PendingLink, Option<String>)>,
+    pub(crate) error: Option<String>,
+    /// The result of a confirmation in words.
+    pub(crate) added: Option<String>,
+    /// The device that the questions mode added, and its kind.
+    pub(crate) added_device: Option<(String, TrustedDeviceKind)>,
+    /// An older device of the same kind that the owner may remove too.
+    pub(crate) older: Option<crate::vault::TrustedDevice>,
+    /// The link names this Mac's node; `via_connect`: it also carries the Apassy Connect
+    /// route.
+    pub(crate) node: bool,
+    pub(crate) via_connect: bool,
+    /// A removed Mac cannot add one.
+    pub(crate) removed: bool,
+}
+
+impl DesktopApp {
+    /// The steps of "Add a Device…" while its sheet is open: a new link when the sheet
+    /// has none for this vault and mode, and the question for the devices that wait every
+    /// 5 seconds (none while the owner check of a confirmation is open).
+    pub(crate) fn relay_add_step(&mut self, id: &str, iphone: bool) {
+        if self
+            .sync
+            .relay
+            .add
+            .as_ref()
+            .is_none_or(|add| add.id != id || add.via.is_some() != iphone)
+        {
+            if iphone {
+                self.relay_add_iphone_start(id);
+            } else {
+                self.relay_add_mac_start(id);
+            }
+        }
+        let due = self.sync.relay.add.as_ref().is_some_and(|add| {
+            add.error.is_none()
+                && add.added.is_none()
+                && add.code.is_some()
+                && Instant::now() >= add.next_poll
+        }) && !self.relay_busy(id, Job::Links);
+        if due && self.owner.check.is_none() {
+            self.relay_add_mac_poll();
+        }
+    }
+
+    /// What the open "Add a Device…" shows now.
+    pub(crate) fn relay_add_state(&self) -> Option<AddState> {
+        let add = self.sync.relay.add.as_ref()?;
+        let iphone = add.via.is_some();
+        let removed = !iphone && self.relay_removed(&add.id);
+        let link = add
+            .code
+            .as_ref()
+            .map(|code| match &add.channel {
+                Some(channel) => channel.link(&code.link),
+                None => Zeroizing::new(code.link.to_string()),
+            })
+            .filter(|_| add.added.is_none() && !removed);
+        let links = add
+            .links
+            .iter()
+            .map(|pending| {
+                let bound =
+                    add.channel
+                        .as_ref()
+                        .zip(add.via.as_ref())
+                        .and_then(|(channel, client)| {
+                            channel.mac_safety(
+                                client.team_id(),
+                                &pending.public_key,
+                                &pending.device_name,
+                            )
+                        });
+                (pending.clone(), bound.or_else(|| pending.safety.clone()))
+            })
+            .collect();
+        Some(AddState {
+            id: add.id.clone(),
+            iphone,
+            expires_at: add
+                .code
+                .as_ref()
+                .map(|code| code.expires_at)
+                .filter(|_| link.is_some()),
+            link,
+            links,
+            error: add.error.clone(),
+            added: add.added.clone(),
+            added_device: add.added_device.clone(),
+            older: add.older.first().map(|(device, _)| device.clone()),
+            node: add.node,
+            via_connect: add.via_connect,
+            removed,
+        })
+    }
+
+    /// The question about an older device of the same kind: "Remove" asks the owner check,
+    /// "Keep" leaves it. Either way the next older device is asked about.
+    pub(crate) fn relay_answer_older(&mut self, remove: bool, ctx: Option<&egui::Context>) {
+        let Some(add) = self
+            .sync
+            .relay
+            .add
+            .as_mut()
+            .filter(|add| !add.older.is_empty())
+        else {
+            return;
+        };
+        let (device, team) = add.older.remove(0);
+        if remove {
+            self.ask_owner(OwnerRequest::RemoveOlderIphone { device, team }, ctx);
+        }
+    }
+
+    /// "Devices…" while its sheet is open: the list of the vault `id`, read once.
+    pub(crate) fn relay_devices_step(&mut self, id: &str) {
+        if self
+            .sync
+            .relay
+            .devices
+            .as_ref()
+            .is_none_or(|devices| devices.id != id)
+        {
+            self.relay_load_devices(id);
+        }
+    }
+
+    /// The list of "Devices…" of the vault `id`: `None` while the relay answers.
+    pub(crate) fn relay_devices_list(&self, id: &str) -> Option<Result<Vec<DeviceView>, String>> {
+        self.sync
+            .relay
+            .devices
+            .as_ref()
+            .filter(|devices| devices.id == id)
+            .and_then(|devices| devices.list.clone())
+    }
+
+    /// "Turn off…" of the open vault `id` while its sheet is open: whether this Mac is the
+    /// last of its team, asked once.
+    pub(crate) fn relay_turn_off_step(&mut self, id: &str) {
+        if self
+            .sync
+            .relay
+            .turn_off
+            .as_ref()
+            .is_none_or(|turn_off| turn_off.id != id)
+        {
+            self.relay_check_turn_off(id);
+        }
+    }
+
+    /// Whether this Mac is the last device of the team of `id` (`None` until the relay
+    /// answered), and the folder that the vault syncs with after the turn off.
+    pub(crate) fn relay_turn_off_state(&self, id: &str) -> (Option<bool>, Option<PathBuf>) {
+        let last = self
+            .sync
+            .relay
+            .turn_off
+            .as_ref()
+            .filter(|turn_off| turn_off.id == id)
+            .and_then(|turn_off| turn_off.last);
+        (last, self.sync.relay.switch_to.clone())
+    }
+
+    /// Cancel of "Turn off…".
+    pub(crate) fn relay_turn_off_cancel(&mut self) {
+        self.sync.relay.turn_off = None;
+        self.sync.relay.switch_to = None;
+    }
+}
+
 /// The width of the QR code of "Add a Device…" in points, about.
 const LINK_QR_POINTS: f32 = 180.0;
 
@@ -6074,29 +6260,7 @@ pub(super) fn add_mac_sheet(
     entry: &VaultEntry,
     iphone: bool,
 ) -> bool {
-    if app
-        .sync
-        .relay
-        .add
-        .as_ref()
-        .is_none_or(|add| add.id != entry.id || add.via.is_some() != iphone)
-    {
-        if iphone {
-            app.relay_add_iphone_start(&entry.id);
-        } else {
-            app.relay_add_mac_start(&entry.id);
-        }
-    }
-    let due = app.sync.relay.add.as_ref().is_some_and(|add| {
-        add.error.is_none()
-            && add.added.is_none()
-            && add.code.is_some()
-            && Instant::now() >= add.next_poll
-    }) && !app.relay_busy(&entry.id, Job::Links);
-    // No new question while the owner check of a confirmation is open.
-    if due && app.owner.check.is_none() {
-        app.relay_add_mac_poll();
-    }
+    app.relay_add_step(&entry.id, iphone);
     ctx.request_repaint_after(POLL_EVERY);
     let Some(add) = app.sync.relay.add.as_ref() else {
         return false;
@@ -6301,14 +6465,7 @@ pub(super) fn add_mac_sheet(
         );
     });
     if remove_older || keep_older {
-        if let Some(add) = app.sync.relay.add.as_mut()
-            && !add.older.is_empty()
-        {
-            add.older.remove(0);
-        }
-        if remove_older && let Some((device, team)) = older {
-            app.ask_owner(OwnerRequest::RemoveOlderIphone { device, team }, Some(ctx));
-        }
+        app.relay_answer_older(remove_older, Some(ctx));
     } else if new_link && iphone {
         app.relay_add_iphone_start(&entry.id);
     } else if new_link {
@@ -6554,14 +6711,7 @@ fn questions_add_sheet(
         );
     });
     if remove_older || keep_older {
-        if let Some(add) = app.sync.relay.add.as_mut()
-            && !add.older.is_empty()
-        {
-            add.older.remove(0);
-        }
-        if remove_older && let Some((device, team)) = older {
-            app.ask_owner(OwnerRequest::RemoveOlderIphone { device, team }, Some(ctx));
-        }
+        app.relay_answer_older(remove_older, Some(ctx));
         return false;
     }
     if check {
@@ -6660,15 +6810,7 @@ fn older_devices(
 
 /// "Devices…": the Macs of the relay team, and "Remove" for each other Mac.
 pub(super) fn devices_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &VaultEntry) -> bool {
-    if app
-        .sync
-        .relay
-        .devices
-        .as_ref()
-        .is_none_or(|devices| devices.id != entry.id)
-    {
-        app.relay_load_devices(&entry.id);
-    }
+    app.relay_devices_step(&entry.id);
     let list = app
         .sync
         .relay
@@ -6821,15 +6963,8 @@ pub(super) fn turn_off_sheet(
 ) -> bool {
     let open = app.vault_list.current.as_deref() == Some(entry.id.as_str())
         && !app.owner_ui.session.is_locked();
-    if open
-        && app
-            .sync
-            .relay
-            .turn_off
-            .as_ref()
-            .is_none_or(|turn_off| turn_off.id != entry.id)
-    {
-        app.relay_check_turn_off(&entry.id);
+    if open {
+        app.relay_turn_off_step(&entry.id);
     }
     let last = app
         .sync
@@ -6916,8 +7051,7 @@ pub(super) fn turn_off_sheet(
         }
     }
     if cancel {
-        app.sync.relay.turn_off = None;
-        app.sync.relay.switch_to = None;
+        app.relay_turn_off_cancel();
         close_sheet(app, ctx);
     }
     response.escape
