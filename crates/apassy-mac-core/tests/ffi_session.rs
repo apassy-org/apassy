@@ -1,0 +1,278 @@
+#![cfg(target_os = "macos")]
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::ptr;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use apassy::contracts::CredentialKind;
+use apassy::owner::owner_store::detail_field_name;
+use apassy::vault::{Field, ItemDraft, SecretValue, Vault};
+use apassy_mac_core::{
+    ApassyMac, apassy_mac_call, apassy_mac_free, apassy_mac_free_string, apassy_mac_new,
+};
+use serde_json::{Value, json};
+
+const PASSPHRASE: &str = "synthetic vault passphrase";
+const SECRET: &str = "synthetic-token-s1a-1920";
+const HIDDEN_DETAIL: &str = "synthetic-recovery-s1a-4612";
+
+unsafe extern "C" fn event(ctx: *mut c_void, event: *const c_char) {
+    // SAFETY: Client keeps the sender alive until free returns. The event is a
+    // NUL-terminated string for the duration of this call.
+    let send = unsafe { &*ctx.cast::<Sender<Value>>() };
+    let bytes = unsafe { CStr::from_ptr(event) }.to_bytes();
+    if let Ok(value) = serde_json::from_slice(bytes) {
+        let _ = send.send(value);
+    }
+}
+
+struct Client {
+    mac: *mut ApassyMac,
+    _sender: Box<Sender<Value>>,
+    events: Receiver<Value>,
+}
+
+impl Client {
+    fn new(dir: &Path, start_broker: bool) -> Self {
+        let config =
+            CString::new(json!({"data_dir": dir, "start_broker": start_broker}).to_string())
+                .unwrap();
+        let (send, events) = mpsc::channel();
+        let mut sender = Box::new(send);
+        // SAFETY: the C string stays alive during new. The sender stays alive
+        // until after the handle stops the poll thread.
+        let mac = unsafe {
+            apassy_mac_new(
+                config.as_ptr(),
+                Some(event),
+                None,
+                ptr::from_mut(&mut *sender).cast(),
+            )
+        };
+        assert!(!mac.is_null());
+        Self {
+            mac,
+            _sender: sender,
+            events,
+        }
+    }
+
+    fn raw(&self, request: &CStr) -> String {
+        // SAFETY: self owns the handle and request is NUL-terminated.
+        let response = unsafe { apassy_mac_call(self.mac, request.as_ptr()) };
+        assert!(!response.is_null());
+        // SAFETY: the response remains valid until freed below.
+        let text = unsafe { CStr::from_ptr(response) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { apassy_mac_free_string(response) };
+        text
+    }
+
+    fn call(&self, request: Value) -> Value {
+        let wire = CString::new(request.to_string()).unwrap();
+        serde_json::from_str(&self.raw(&wire)).unwrap()
+    }
+
+    fn ok(&self, request: Value) -> Value {
+        let answer = self.call(request);
+        assert_eq!(answer["ok"], true, "{answer}");
+        answer["result"].clone()
+    }
+
+    fn wait_for_session_event(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = self
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("session event");
+            if event["topics"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("session"))
+            {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // SAFETY: each Client owns its own handle and all calls have finished.
+        unsafe { apassy_mac_free(self.mac) };
+    }
+}
+
+fn private_temp_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap()
+}
+
+#[test]
+fn vault_session_and_read_only_items() {
+    let dir = private_temp_dir();
+    let client = Client::new(dir.path(), true);
+    let socket = dir.path().join("broker.sock");
+    UnixStream::connect(&socket).expect("broker listens in the private directory");
+    assert_eq!(
+        client.ok(json!({"op":"info"}))["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(
+        client.ok(json!({"op":"session"})),
+        json!({
+            "state":"no_vault", "vault":null, "touch_id_unlock":false,
+        })
+    );
+    assert_eq!(
+        client.call(json!({"op":"items", "query":"", "kind":null}))["error"]["code"],
+        "no_vault"
+    );
+
+    let created = client.ok(
+        json!({"op":"vault_create", "name":"Personal", "passphrase":PASSPHRASE, "touch_id":false}),
+    );
+    assert_eq!(created["state"], "unlocked");
+    assert_eq!(created["vault"]["name"], "Personal");
+    let path = Path::new(created["vault"]["path"].as_str().unwrap());
+    assert_eq!(
+        client.ok(json!({"op":"vaults"}))["vaults"],
+        json!([
+            {"name":"Personal", "path":path, "current":true},
+        ])
+    );
+    client.wait_for_session_event();
+    assert_eq!(client.ok(json!({"op":"lock"}))["state"], "locked");
+    client.wait_for_session_event();
+    assert_eq!(
+        client.call(json!({"op":"unlock", "passphrase":"wrong passphrase"}))["error"]["code"],
+        "wrong_passphrase"
+    );
+    assert_eq!(
+        client.call(json!({"op":"item", "id":42}))["error"]["code"],
+        "locked"
+    );
+    assert_eq!(
+        client.ok(json!({"op":"unlock", "passphrase":PASSPHRASE}))["state"],
+        "unlocked"
+    );
+    client.wait_for_session_event();
+    assert_eq!(client.ok(json!({"op":"activity"})), json!({}));
+
+    // The host owns the vault file lock. Release it before the test API adds the item.
+    drop(client);
+    assert!(!socket.exists());
+    let variable = detail_field_name("Variable");
+    let hidden = detail_field_name("Recovery");
+    let mut vault = Vault::open(path).unwrap();
+    vault.unlock(PASSPHRASE).unwrap();
+    let added = vault
+        .add(ItemDraft {
+            title: "Stripe test".into(),
+            kind: CredentialKind::ApiKey,
+            notes: "Synthetic credential".into(),
+            tags: vec![],
+            fields: vec![
+                field("token", SECRET, true),
+                field("service", "api.stripe.com", false),
+                field("host", "api.stripe.com", false),
+                field(&variable, "STRIPE_SECRET_KEY", false),
+                field(&hidden, HIDDEN_DETAIL, true),
+            ],
+        })
+        .unwrap();
+    drop(vault);
+
+    let client = Client::new(dir.path(), false);
+    assert!(!socket.exists());
+    assert_eq!(client.ok(json!({"op":"session"}))["state"], "locked");
+    assert_eq!(
+        client.ok(json!({"op":"vault_open", "path":path}))["state"],
+        "locked"
+    );
+    client.ok(json!({"op":"unlock", "passphrase":PASSPHRASE}));
+    assert_eq!(
+        client.ok(json!({"op":"items", "query":"Stripe", "kind":"api_key"}))["items"],
+        json!([
+            {"id":added.id, "name":"Stripe test", "kind":"api_key", "service":"api.stripe.com", "project":"", "revision":added.revision},
+        ])
+    );
+    assert_eq!(
+        client.ok(json!({"op":"items", "query":"Stripe", "kind":"login"}))["items"],
+        json!([])
+    );
+
+    let request = CString::new(json!({"op":"item", "id":added.id}).to_string()).unwrap();
+    let text = client.raw(&request);
+    assert!(!text.contains(SECRET));
+    assert!(!text.contains(HIDDEN_DETAIL));
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(answer["ok"], true);
+    let item = &answer["result"];
+    assert_eq!(item["name"], "Stripe test");
+    assert_eq!(item["notes"], "Synthetic credential");
+    assert_eq!(item["host"], "api.stripe.com");
+    assert_eq!(item["revision"], added.revision);
+    assert_eq!(item["archived"], false);
+    assert!(
+        item["secret_fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name":"token", "label":"Token"}))
+    );
+    let details = item["details"].as_array().unwrap();
+    assert!(details.contains(&json!({"name":variable,"label":"Variable","value":"STRIPE_SECRET_KEY","hidden":false,"totp":false})));
+    assert!(details.contains(
+        &json!({"name":hidden,"label":"Recovery","value":null,"hidden":true,"totp":false})
+    ));
+}
+
+fn field(name: &str, value: &str, secret: bool) -> Field {
+    Field {
+        name: name.into(),
+        value: SecretValue::new(value.into()),
+        secret,
+    }
+}
+
+#[test]
+fn invalid_input_and_null_free() {
+    let dir = private_temp_dir();
+    let client = Client::new(dir.path(), true);
+    for request in [
+        c"{",
+        c"\xff",
+        c"{}",
+        c"{\"op\":\"unknown\"}",
+        c"{\"op\":\"unlock\"}",
+    ] {
+        let answer: Value = serde_json::from_str(&client.raw(request)).unwrap();
+        assert_eq!(answer["ok"], false);
+        assert_eq!(answer["error"]["code"], "invalid_input");
+    }
+    // SAFETY: all supplied C strings are valid, and the functions accept NULL for free.
+    unsafe {
+        assert!(
+            apassy_mac_new(
+                c"{\"data_dir\":\"relative\",\"start_broker\":true}".as_ptr(),
+                None,
+                None,
+                ptr::null_mut()
+            )
+            .is_null()
+        );
+        assert!(apassy_mac_new(c"{".as_ptr(), None, None, ptr::null_mut()).is_null());
+        apassy_mac_free(ptr::null_mut());
+        apassy_mac_free_string(ptr::null_mut());
+    }
+}

@@ -49,6 +49,7 @@ pub struct HostOptions {
     pub broker_socket: PathBuf,
     pub owner_socket: PathBuf,
     pub browser_socket: PathBuf,
+    pub start_broker: bool,
     pub node: Option<Arc<dyn NodeBackend>>,
     /// The local owner check. If absent, the host uses the native helper when available.
     pub authenticator: Option<Arc<dyn LocalAuthenticator>>,
@@ -62,6 +63,7 @@ impl Default for HostOptions {
             broker_socket: crate::agent::client::default_socket_path(),
             owner_socket: crate::owner::client::default_socket_path(),
             browser_socket: crate::browser::wire::default_socket_path(),
+            start_broker: true,
             node: None,
             authenticator: None,
             question_feed: true,
@@ -349,7 +351,9 @@ impl Host {
             ),
             crate::broker::model_server::Layout::discover(),
         ));
-        self.start_broker(&options.broker_socket);
+        if options.start_broker {
+            self.start_broker(&options.broker_socket);
+        }
         self.start_native();
     }
 

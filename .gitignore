@@ -5,6 +5,7 @@
 *.pem
 *.key
 /target/
+/crates/apassy-mac-core/build/
 # Local test evidence, app archives, and synthetic vaults.
 /output/
 # Swift package build products can remain after a branch change.

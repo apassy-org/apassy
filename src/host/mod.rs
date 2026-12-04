@@ -46,6 +46,8 @@ pub(crate) mod owner_cli;
 pub(crate) mod passkey_socket;
 #[cfg(feature = "vault")]
 pub mod question_alerts;
+#[cfg(all(feature = "vault", target_os = "macos"))]
+mod session;
 #[cfg(feature = "vault")]
 pub(crate) mod session_watch;
 #[cfg(feature = "vault")]

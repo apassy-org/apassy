@@ -11,7 +11,7 @@ description = "A personal credential manager with controlled agent access"
 autotests = false
 
 [workspace]
-members = [".", "ios/ApassyCore", "crates/apassy-relay", "crates/apassy-app", "crates/apassy-spawn"]
+members = [".", "ios/ApassyCore", "crates/apassy-relay", "crates/apassy-app", "crates/apassy-spawn", "crates/apassy-mac-core"]
 default-members = ["."]
 
 [features]
