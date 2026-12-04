@@ -30,6 +30,7 @@ private struct StatusToast: ViewModifier {
                         .padding(.bottom, 18)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                         .accessibilityAddTraits(.updatesFrequently)
+                        .accessibilityIdentifier("statusToast")
                 }
             }
             .animation(.snappy, value: shown)

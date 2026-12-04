@@ -155,11 +155,13 @@ struct OwnerCheckView: View {
                     .focused($focused)
                     .disabled(running || !check.ready)
                     .onSubmit(submitPassphrase)
+                    .accessibilityIdentifier("ownerCheck.passphrase")
                 if let note = check.touchIdNote, !check.touchId {
                     Text(note).font(.caption).foregroundStyle(.secondary)
                 }
                 if let message = check.message {
                     Text(message).font(.callout).foregroundStyle(.red)
+                        .accessibilityIdentifier("ownerCheck.message")
                 }
                 if let running = check.running {
                     HStack(spacing: 6) {

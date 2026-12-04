@@ -99,3 +99,27 @@ feature that matters keeps working; drop what the egui window only needed for it
 - Remove `macos/ApassyMac/build` in your worktree when you finish.
 - Report: what moved (features), what you dropped or deferred and why, shared files you
   touched, the checks and their results, and the PNG paths.
+
+## UI tests on screen (XCUITest)
+
+`macos/ApassyMac/UITests` (target `ApassyMacUITests`, scheme `ApassyMacUITests`) drives the
+running preview app with the mouse and the keyboard: unlock, selection and context menus,
+Move to Folder and Undo, the edit sheet and Discard Changes?, Delete, the owner check on
+the main window, over a sheet and in Settings, the toast, the menu commands and their
+shortcuts, Decisions and the floating question window, Agents, and Settings. Each test
+launches the demo (`-ApassyDemo…`); `RealBackendUITests` seeds a synthetic vault with
+`-ApassySelfTest` in a fresh `/tmp/apui.*` home and data folder and runs on the dev Rust
+backend (it skips without one). The tests take over the screen, so they are not in CI
+(macOS runners are scarce, and draft runs skip macOS jobs): run them by hand on a Mac
+that nobody uses meanwhile.
+
+    APASSY_MAC_CONFIGURATION=Debug APASSY_CORE_PROFILE=dev bash scripts/build-mac-native.sh  # optional: the real backend
+    cd macos/ApassyMac && xcodegen generate --spec project.yml
+    xcodebuild test -project ApassyMac.xcodeproj -scheme ApassyMacUITests -destination 'platform=macOS' \
+        -derivedDataPath build/DerivedData -resultBundlePath build/ui.xcresult
+
+The test runner needs macOS Automation Mode: the first run asks for an administrator's
+authentication (and Accessibility for the runner) and fails with "Timed out while
+enabling automation mode" when nobody answers within a minute. Screenshots of key steps
+are attachments of the result bundle:
+`xcrun xcresulttool export attachments --path build/ui.xcresult --output-path <folder>`.

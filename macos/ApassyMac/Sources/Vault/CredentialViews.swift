@@ -259,6 +259,7 @@ private struct ItemRowView: View {
         }
         .frame(minHeight: 40)
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("credential.\(item.name)")
     }
 }
 

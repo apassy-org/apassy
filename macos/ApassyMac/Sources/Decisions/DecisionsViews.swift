@@ -142,6 +142,7 @@ private struct DecisionRowView: View {
         }
         .frame(minHeight: 40)
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("decision.\(decision.title)")
     }
 }
 
