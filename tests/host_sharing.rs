@@ -10,10 +10,9 @@ use apassy::host::sharing::{RevokeLink, SharingDesk};
 use apassy::host::{Host, HostOptions, Topic};
 use apassy::owner::model::ItemDraft;
 use apassy::owner::owner_store::SecretForm;
-use apassy::vault::ItemEventKind;
+use apassy::vault::{ItemEventKind, Vault};
 use serde::Serialize;
 use serde_json::Value;
-use zeroize::Zeroizing;
 
 use crate::common::fake_connect::FakeConnect;
 
@@ -55,8 +54,9 @@ impl Fixture {
             },
         )
         .unwrap();
-        host.create_vault("S9 test", Zeroizing::new(PASS.into()), false)
-            .unwrap();
+        let mut vault = Vault::create(&data.join("s9-test.db"), PASS).unwrap();
+        vault.unlock(PASS).unwrap();
+        *host.session().shared_vault().lock().unwrap() = Some(vault);
         let mut secrets = SecretForm::default();
         secrets.token.push_str(SECRET);
         let item = host
