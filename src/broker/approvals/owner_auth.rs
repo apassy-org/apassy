@@ -733,6 +733,13 @@ pub enum OwnerAction {
     /// Turn remote access on: Tailscale Funnel routes the internet to the node of this
     /// Mac. Off is stricter and needs no check.
     TurnOnRemoteAccess,
+    /// Use an existing credential to answer a local request. The proof binds the
+    /// request as shown and the item that the owner selected.
+    LinkCredentialRequest {
+        request_id: u64,
+        item_id: u64,
+        digest: String,
+    },
 }
 
 /// One entry of the signed device list that an owner check of a shared vault covers
@@ -986,6 +993,7 @@ impl OwnerAction {
             Self::RevokeNodeDevice { .. } => "Remove a device",
             Self::RememberAnswer { .. } => "Allow without asking",
             Self::SaveRemoteCredential { .. } => "Send a credential",
+            Self::LinkCredentialRequest { .. } => "Use a credential",
             _ => "Confirm with Touch ID",
         }
     }
@@ -1240,6 +1248,7 @@ impl OwnerAction {
             Self::AnswerRemoteQuestion { asker, answer, .. } => {
                 format!("{} on {}", answer.reason(), short_device_name(asker))
             }
+            Self::LinkCredentialRequest { .. } => "let this agent use an existing credential".to_owned(),
             Self::SaveRemoteCredential { asker, name, .. } => format!(
                 "send \"{}\" to {}",
                 short_device_name(name),

@@ -212,3 +212,56 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
         }
     }
 }
+
+@Test func readsSharedCredentialQuestionFixtures() throws {
+    let file = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in
+        url.deletingLastPathComponent()
+    }.appending(path: "docs/contracts/mac-core-v1/fixtures/questions.json")
+    let cases = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: [String: Any]])
+    let decoder = JSONDecoder()
+
+    func result(_ name: String) throws -> Data {
+        let response = try #require(cases[name]?["response"] as? [String: Any])
+        return try JSONSerialization.data(withJSONObject: #require(response["result"]))
+    }
+
+    let snapshot = try decoder.decode(QuestionSnapshot.self, from: result("credential"))
+    let question = try #require(snapshot.questions.first)
+    #expect(question.kind == .credential)
+    #expect(question.id == 4_503_599_627_370_497)
+    #expect(question.fields?.map(\.envName) == ["TEST_CLIENT_ID", "TEST_CLIENT_SECRET"])
+    #expect(question.fields?.map(\.secret) == [false, true])
+    #expect(question.saveTo == "Personal")
+    #expect(question.panelTitle == question.title)
+    #expect(question.answers.save == true && question.answers.useExisting == true)
+    #expect(!question.allowsReturn)
+
+    var future = try #require(JSONSerialization.jsonObject(with: result("credential")) as? [String: Any])
+    var questions = try #require(future["questions"] as? [[String: Any]])
+    questions[0]["kind"] = "access"
+    future["questions"] = questions
+    let reserved = try decoder.decode(QuestionSnapshot.self, from: JSONSerialization.data(withJSONObject: future))
+    #expect(reserved.questions.first?.kind == .unknown)
+
+    let items = try decoder.decode(QuestionItemsReply.self, from: result("items"))
+    #expect(items.items.first?.envNames == ["TEST_KEY"])
+    for (fixture, outcome, answer) in [
+        ("saved", "saved", QuestionAnswer.save),
+        ("linked", "linked", QuestionAnswer.useExisting),
+    ] {
+        let closed = try decoder.decode(QuestionSnapshot.self, from: result(fixture))
+        #expect(closed.closed.first?.outcome == outcome)
+        #expect(closed.closed.first?.questionKind == .credential)
+        #expect(closed.attempt?.answer == answer)
+    }
+
+    let check = try #require(cases["link_check"]?["callback"])
+    let event = try decoder.decode(OwnerCheckEvent.self, from: JSONSerialization.data(withJSONObject: check))
+    guard case .check(let ownerCheck) = event else {
+        Issue.record("Expected an owner check.")
+        return
+    }
+    #expect(ownerCheck.subject == "credential")
+    #expect(ownerCheck.question == question.id)
+    #expect(ownerCheck.item == items.items.first?.id)
+}

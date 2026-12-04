@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use apassy::agent::client::{self, SendOptions};
-use apassy::agent::wire::{Action, WireResponse};
+use apassy::agent::wire::{Action, RequestFieldKind, RequestFieldSpec, WireResponse};
 use apassy::broker::model_server::{BouncerSettings, SETTINGS_FILE, StartMode};
 use apassy::contracts::CredentialKind;
 use apassy::vault::answers::AnswerExpiry;
@@ -175,6 +175,13 @@ impl Fixture {
     }
 
     fn with_bouncer(bouncer: Option<SocketAddr>) -> Self {
+        Self::configured(bouncer, |_, _, _| {})
+    }
+
+    fn configured(
+        bouncer: Option<SocketAddr>,
+        configure: impl FnOnce(&mut Vault, u64, u64),
+    ) -> Self {
         let dir = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in("/private/tmp")
@@ -226,6 +233,7 @@ impl Fixture {
         vault
             .set_exec_grant(agent.id, item, project.to_str().unwrap(), ExecMode::Ask)
             .unwrap();
+        configure(&mut vault, agent.id, item);
         drop(vault);
 
         let client = Client::new(dir.path());
@@ -854,5 +862,245 @@ fn in_project_24h_stores_an_expiry() {
     assert_eq!(
         answer.expiry,
         AnswerExpiry::At(answer.created_at + 24 * 60 * 60)
+    );
+}
+
+impl Fixture {
+    fn ask(&self) -> JoinHandle<std::io::Result<WireResponse>> {
+        let socket = self.socket.clone();
+        let token = zeroize::Zeroizing::new(self.token.expose().to_owned());
+        let cwd = self.project.display().to_string();
+        thread::spawn(move || {
+            client::send_with(
+                &socket,
+                &token,
+                Action::AskOwnerForCredential {
+                    name: "a test credential".to_owned(),
+                    purpose: "For the sign-in test.".to_owned(),
+                    fields: Some(vec![
+                        RequestFieldSpec {
+                            name: "Client ID".to_owned(),
+                            env_name: Some("TEST_CLIENT_ID".to_owned()),
+                            secret: false,
+                            kind: Some(RequestFieldKind::Text),
+                        },
+                        RequestFieldSpec {
+                            name: "Client secret".to_owned(),
+                            env_name: Some("TEST_CLIENT_SECRET".to_owned()),
+                            secret: true,
+                            kind: Some(RequestFieldKind::Secret),
+                        },
+                    ]),
+                    where_to_get: Some("example.com/credentials".to_owned()),
+                    cwd: Some(cwd),
+                    folder: None,
+                },
+                SendOptions {
+                    timeout: Some(WAIT),
+                    ..SendOptions::default()
+                },
+            )
+        })
+    }
+}
+
+fn credential_fixtures() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../docs/contracts/mac-core-v1/fixtures/questions.json"
+    ))
+    .unwrap()
+}
+
+fn hex(text: &str) -> String {
+    use std::fmt::Write;
+    text.bytes().fold(String::new(), |mut output, byte| {
+        write!(output, "{byte:02x}").unwrap();
+        output
+    })
+}
+
+#[test]
+fn credential_save_needs_no_owner_check_and_returns_field_names() {
+    let fixture = Fixture::new();
+    let client = &fixture.client;
+    let agent = fixture.ask();
+    let question = client.question();
+    let examples = credential_fixtures();
+    assert_shape(
+        &client.questions(),
+        &examples["credential"]["response"]["result"],
+        "credential",
+    );
+    assert_eq!(question["kind"], "credential");
+    assert_eq!(question["where_domain"], "example.com");
+    assert_eq!(question["fields"][1]["label"], "Client secret");
+
+    let denied_auto = client.call(answer(&question, "deny", true));
+    assert_eq!(denied_auto["error"]["code"], "not_offered");
+    let wrong_kind = client.call(answer(&question, "once", false));
+    assert_eq!(wrong_kind["error"]["code"], "not_offered");
+    let mut stale = answer(&question, "deny", false);
+    stale["view"] = json!("stale");
+    assert_eq!(client.call(stale)["error"]["code"], "changed");
+
+    let mut save = answer(&question, "save", false);
+    save["values"] = json!([hex("synthetic client"), null]);
+    assert_eq!(
+        client.call(save.clone())["error"]["message"],
+        "Fill every field. Nothing was saved."
+    );
+    save["values"][1] = json!(hex("abc"));
+    assert_eq!(
+        client.call(save.clone())["error"]["message"],
+        "A secret needs at least 4 characters. Nothing was saved."
+    );
+    save["values"][1] = json!("escaped\nhex");
+    assert_eq!(client.call(save.clone())["error"]["code"], "invalid_input");
+    save["values"][1] = json!("not-lowercase-hex");
+    assert_eq!(client.call(save.clone())["error"]["code"], "invalid_input");
+    let secret_hex = hex(SECRET);
+    save["values"][1] = json!(secret_hex);
+    assert_eq!(client.ok(save)["state"], "checking");
+
+    let snapshot = client.attempt("success");
+    assert_shape(&snapshot, &examples["saved"]["response"]["result"], "saved");
+    assert_eq!(snapshot["closed"][0]["outcome"], "saved");
+    assert!(!snapshot.to_string().contains(&secret_hex));
+    let reply = agent.join().unwrap().unwrap().result.unwrap();
+    assert_eq!(reply["created"], true);
+    let fields = reply["fields"].as_array().unwrap();
+    assert!(
+        fields
+            .iter()
+            .any(|field| field["env_name"] == "TEST_CLIENT_ID" && field["secret"] == false)
+    );
+    assert!(
+        fields
+            .iter()
+            .any(|field| field["env_name"] == "TEST_CLIENT_SECRET" && field["secret"] == true)
+    );
+    assert!(!reply.to_string().contains(SECRET));
+    assert!(
+        !client
+            .events
+            .try_iter()
+            .any(|event| event["type"] == "check")
+    );
+}
+
+#[test]
+fn credential_use_existing_checks_the_owner_and_adds_the_item_to_the_agents_list() {
+    use apassy::vault::exceptions::ExceptionKind;
+
+    let fixture = Fixture::configured(None, |vault, agent, item| {
+        vault.set_agent_sees_all(agent, false).unwrap();
+        vault
+            .add_agent_exception(agent, item, ExceptionKind::Never)
+            .unwrap();
+        let extra = vault
+            .add(ItemDraft {
+                title: "Existing credential".to_owned(),
+                kind: CredentialKind::ApiKey,
+                notes: String::new(),
+                tags: Vec::new(),
+                fields: vec![Field {
+                    name: "token".to_owned(),
+                    value: SecretValue::new(SECRET.to_owned()),
+                    secret: true,
+                }],
+            })
+            .unwrap();
+        vault
+            .set_env_binding(extra.id, "EXISTING_TEST_TOKEN", "token")
+            .unwrap();
+        assert!(!vault.agent_view(agent).unwrap().listed.contains(&extra.id));
+    });
+    let client = &fixture.client;
+    let agent = fixture.ask();
+    let question = client.question();
+    let mut items = credential_fixtures()["items"]["request"].clone();
+    show(&mut items, &question);
+    items["query"] = json!("");
+    let result = client.ok(items);
+    assert_eq!(result["items"].as_array().unwrap().len(), 1);
+    let item = &result["items"][0];
+    assert_eq!(item["name"], "Existing credential");
+    assert_eq!(item["env_names"], json!(["EXISTING_TEST_TOKEN"]));
+
+    let mut link = answer(&question, "use_existing", false);
+    link["item"] = json!(fixture.item);
+    assert_eq!(client.call(link.clone())["error"]["code"], "not_offered");
+    link["item"] = item["id"].clone();
+    let started = client.ok(link);
+    let check = client.check();
+    assert_shape(
+        &check,
+        &credential_fixtures()["link_check"]["callback"],
+        "link check",
+    );
+    assert_eq!(check["attempt"], started["attempt"]);
+    assert_eq!(check["question"], question["id"]);
+    assert_eq!(check["item"], item["id"]);
+    assert_eq!(check["subject"], "credential");
+    assert_eq!(client.finish(&check, "passed")["ok"], true);
+    let snapshot = client.attempt("success");
+    assert_eq!(snapshot["closed"][0]["outcome"], "linked");
+    let reply = agent.join().unwrap().unwrap().result.unwrap();
+    assert_eq!(reply["item_id"], item["id"]);
+    assert_eq!(reply["created"], false);
+    assert_eq!(reply["env_name"], "EXISTING_TEST_TOKEN");
+    assert_eq!(
+        reply["note"],
+        "The owner chose a credential that is already in Apassy. You never get a value. Use the item_id in apassy_run_with_secrets: your command gets each field under the env_name listed here, which can differ from the names you asked for. The bouncer decides each use."
+    );
+    assert!(!reply.to_string().contains(SECRET));
+    let Fixture {
+        client, dir, token, ..
+    } = fixture;
+    drop(client);
+    let mut vault = Vault::open(&dir.path().join("test.apassy")).unwrap();
+    vault.unlock(PASS).unwrap();
+    let agent = vault.authenticate_agent(token.expose()).unwrap();
+    let agent_view = vault.agent_view(agent.id).unwrap();
+    assert!(agent_view.restricted);
+    assert!(agent_view.listed.contains(&item["id"].as_u64().unwrap()));
+}
+
+#[test]
+fn credential_deny_closes_the_request_without_an_owner_check() {
+    let fixture = Fixture::new();
+    let client = &fixture.client;
+    let agent = fixture.ask();
+    let question = client.question();
+    assert_eq!(
+        client.ok(answer(&question, "deny", false))["outcome"],
+        "denied"
+    );
+    assert_eq!(client.questions()["closed"][0]["outcome"], "denied");
+    assert_eq!(
+        agent.join().unwrap().unwrap().error.unwrap().code,
+        "dismissed"
+    );
+}
+
+#[test]
+fn credential_owner_check_cancels_at_vault_lock() {
+    let fixture = Fixture::new();
+    let client = &fixture.client;
+    let agent = fixture.ask();
+    let question = client.question();
+    let mut link = answer(&question, "use_existing", false);
+    link["item"] = json!(fixture.item);
+    client.ok(link.clone());
+    let check = client.check();
+    client.ok(json!({"op":"lock"}));
+    let cancel = client.next_event(|event| event["type"] == "cancel");
+    assert_eq!(cancel["check_id"], check["check_id"]);
+    assert_eq!(client.questions()["attempt"], Value::Null);
+    assert_eq!(client.questions()["closed"], json!([]));
+    assert_eq!(client.call(link)["error"]["code"], "locked");
+    assert_eq!(
+        agent.join().unwrap().unwrap().error.unwrap().code,
+        "waiting"
     );
 }

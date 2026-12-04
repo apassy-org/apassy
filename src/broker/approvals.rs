@@ -906,6 +906,7 @@ impl ApprovalQueue {
 
     /// Ask the desktop app to repaint: a run waits, or an agent asked for access.
     pub(crate) fn notify_owner(&self) {
+        self.notify_watchers();
         let notifier = self
             .notifier
             .lock()

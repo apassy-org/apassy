@@ -8,6 +8,43 @@ public struct QuestionSnapshot: Codable, Equatable, Sendable {
     public let attempt: QuestionAttempt?
 }
 
+public enum QuestionKind: String, Codable, Equatable, Sendable {
+    case run, credential, unknown
+
+    public init(from decoder: any Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: value) ?? .unknown
+    }
+}
+
+public struct RequestField: Codable, Equatable, Sendable {
+    public let label: String
+    public let envName: String?
+    public let secret: Bool
+    public let kind: String
+
+    enum CodingKeys: String, CodingKey {
+        case label, secret, kind
+        case envName = "env_name"
+    }
+}
+
+public struct QuestionItem: Codable, Equatable, Identifiable, Sendable {
+    public let id: UInt64
+    public let name: String
+    public let subtitle: String
+    public let envNames: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, subtitle
+        case envNames = "env_names"
+    }
+}
+
+public struct QuestionItemsReply: Codable, Equatable, Sendable {
+    public let items: [QuestionItem]
+}
+
 public struct Question: Codable, Equatable, Identifiable, Sendable {
     public struct Project: Codable, Equatable, Sendable {
         public let label: String
@@ -37,10 +74,13 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
 
         public let once: Bool
         public let inProject: InProject?
+        public var save: Bool? = nil
+        public var useExisting: Bool? = nil
 
         enum CodingKeys: String, CodingKey {
-            case once
+            case once, save
             case inProject = "in_project"
+            case useExisting = "use_existing"
         }
     }
 
@@ -66,10 +106,21 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
     public let fresh: Bool
     public let secondsLeft: Int
     public var waitingForUnlock: Bool
+    public var kind: QuestionKind = .run
+    public var name: String? = nil
+    public var purpose: String? = nil
+    public var whereToGet: String? = nil
+    public var whereDomain: String? = nil
+    public var saveTo: String? = nil
+    public var fields: [RequestField]? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, view, position, count, agent, credentials, title, project, action, hosts
         case reason, why, command, production, cloud, flags, answers, fresh
+        case kind, name, purpose, fields
+        case whereToGet = "where_to_get"
+        case whereDomain = "where_domain"
+        case saveTo = "save_to"
         case projectText = "project_text"
         case defaultOnce = "default_once"
         case secondsLeft = "seconds_left"
@@ -77,21 +128,67 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var panelTitle: String {
-        guard !credentials.isEmpty else { return title }
+        guard kind == .run, !credentials.isEmpty else { return title }
         return "\(agent) requests \(credentials.joined(separator: ", "))"
     }
 
     public var queueLabel: String? { count > 1 ? "\(position) of \(count)" : nil }
 
     public var allowsReturn: Bool {
-        defaultOnce && answers.once && !production && !isDelete
+        kind == .run && defaultOnce && answers.once && !production && !isDelete
     }
 
     public var isDelete: Bool { action.caseInsensitiveCompare("delete") == .orderedSame }
 }
 
+extension Question.Answers {
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        once = try fields.decodeIfPresent(Bool.self, forKey: .once) ?? false
+        inProject = try fields.decodeIfPresent(InProject.self, forKey: .inProject)
+        save = try fields.decodeIfPresent(Bool.self, forKey: .save)
+        useExisting = try fields.decodeIfPresent(Bool.self, forKey: .useExisting)
+    }
+}
+
+extension Question {
+    public init(from decoder: any Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        id = try data.decode(UInt64.self, forKey: .id)
+        view = try data.decode(String.self, forKey: .view)
+        position = try data.decode(Int.self, forKey: .position)
+        count = try data.decode(Int.self, forKey: .count)
+        agent = try data.decode(String.self, forKey: .agent)
+        title = try data.decodeIfPresent(String.self, forKey: .title) ?? ""
+        project = try data.decodeIfPresent(Project.self, forKey: .project)
+        projectText = try data.decodeIfPresent(String.self, forKey: .projectText) ?? ""
+        kind = try data.decodeIfPresent(QuestionKind.self, forKey: .kind) ?? .run
+        credentials = try data.decodeIfPresent([String].self, forKey: .credentials) ?? []
+        action = try data.decodeIfPresent(String.self, forKey: .action) ?? ""
+        hosts = try data.decodeIfPresent([String].self, forKey: .hosts) ?? []
+        reason = try data.decodeIfPresent(String.self, forKey: .reason) ?? ""
+        why = try data.decodeIfPresent(String.self, forKey: .why) ?? ""
+        command = try data.decodeIfPresent(String.self, forKey: .command)
+        production = try data.decodeIfPresent(Bool.self, forKey: .production) ?? false
+        cloud = try data.decodeIfPresent(Bool.self, forKey: .cloud) ?? false
+        flags = try data.decodeIfPresent([String].self, forKey: .flags) ?? []
+        answers = try data.decodeIfPresent(Answers.self, forKey: .answers) ?? Answers(once: false, inProject: nil)
+        defaultOnce = try data.decodeIfPresent(Bool.self, forKey: .defaultOnce) ?? false
+        fresh = try data.decodeIfPresent(Bool.self, forKey: .fresh) ?? false
+        secondsLeft = try data.decode(Int.self, forKey: .secondsLeft)
+        waitingForUnlock = try data.decodeIfPresent(Bool.self, forKey: .waitingForUnlock) ?? false
+        name = try data.decodeIfPresent(String.self, forKey: .name)
+        purpose = try data.decodeIfPresent(String.self, forKey: .purpose)
+        whereToGet = try data.decodeIfPresent(String.self, forKey: .whereToGet)
+        whereDomain = try data.decodeIfPresent(String.self, forKey: .whereDomain)
+        saveTo = try data.decodeIfPresent(String.self, forKey: .saveTo)
+        fields = try data.decodeIfPresent([RequestField].self, forKey: .fields)
+    }
+}
+
 public enum QuestionAnswer: String, Codable, Equatable, Sendable {
-    case deny, once
+    case deny, once, save
+    case useExisting = "use_existing"
     case inProject = "in_project"
 }
 
@@ -132,6 +229,25 @@ public struct ClosedQuestion: Codable, Equatable, Sendable {
     public var device: String?
     public var outcome: String?
     public var at: TimeInterval?
+    public var questionKind: QuestionKind = .run
+
+    enum CodingKeys: String, CodingKey {
+        case id, agent, kind, device, outcome, at
+        case questionKind = "question_kind"
+    }
+}
+
+extension ClosedQuestion {
+    public init(from decoder: any Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        id = try data.decode(UInt64.self, forKey: .id)
+        agent = try data.decode(String.self, forKey: .agent)
+        kind = try data.decode(Kind.self, forKey: .kind)
+        device = try data.decodeIfPresent(String.self, forKey: .device)
+        outcome = try data.decodeIfPresent(String.self, forKey: .outcome)
+        at = try data.decodeIfPresent(TimeInterval.self, forKey: .at)
+        questionKind = try data.decodeIfPresent(QuestionKind.self, forKey: .questionKind) ?? .run
+    }
 }
 
 public struct OwnerCheck: Codable, Equatable, Sendable {
