@@ -92,15 +92,16 @@ struct VaultSettingsView: View {
                     }
                 }
             }
-            HStack {
+        } header: {
+            Text(data.vaults.count > 1 ? "Vaults" : "Vault")
+        } footer: {
+            // The buttons under the list, as Add Account… of Internet Accounts.
+            HStack(alignment: .firstTextBaseline) {
+                Text("Opening or creating another vault locks this one first.")
                 Spacer()
                 Button("Open Vault File…") { Task { await openVaultFile() } }
                 Button("New Vault…") { Task { await settings.act("start_step", ["step": "create"]) } }
             }
-        } header: {
-            Text(data.vaults.count > 1 ? "Vaults" : "Vault")
-        } footer: {
-            Text("Opening or creating another vault locks this one first.")
         }
     }
 
@@ -333,7 +334,7 @@ private struct SyncPassphraseSheet: View {
                       lead: "The passphrase of “\(vault)” changed on another Mac. Apassy checks it with the synced copy, uses it on this Mac too, and syncs.")
             Form {
                 Section {
-                    SecureField("New passphrase", text: $passphrase)
+                    SecureField("New passphrase", text: $passphrase, prompt: Text("Required"))
                         .focused($focused)
                         .onSubmit(submit)
                 } footer: {

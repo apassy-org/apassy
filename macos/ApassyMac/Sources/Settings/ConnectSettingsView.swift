@@ -188,8 +188,9 @@ private struct AccountSections: View {
         }
         PublicLinksSection(connect: connect, links: data.links)
             .id("links")
-        // The rare account actions at the end of the pane, as Sign Out… of the Apple Account pane.
-        Section {
+        // The rare account actions at the end of the pane, under the last group, as
+        // Sign Out… of the Apple Account pane: not a group of their own.
+        Section {} footer: {
             HStack {
                 Spacer()
                 if let this = account.devices.first(where: \.this) {
@@ -459,12 +460,13 @@ private struct GroupSection: View {
                     }
                 }
             }
+        } header: {
+            Text(group.label)
+        } footer: {
             HStack {
                 Spacer()
                 Button("Invite…") { Task { await connect.act("invite") } }
             }
-        } header: {
-            Text(group.label)
         }
     }
 }

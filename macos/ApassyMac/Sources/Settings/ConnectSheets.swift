@@ -346,7 +346,7 @@ private struct CreateAccountForm: View {
                 TextField("Your name", text: $name, prompt: Text("Your name"))
                     .textContentType(.name)
                     .focused($focused)
-                TextField("This Mac", text: $device)
+                TextField("This Mac", text: $device, prompt: Text("MacBook Pro"))
             } footer: {
                 Text("Members of your family or team see this name.")
             }
@@ -449,7 +449,7 @@ private struct RecoverForm: View {
                         .frame(height: 60)
                         .accessibilityLabel("Recovery code, the 16 words")
                 }
-                TextField("This Mac", text: $device)
+                TextField("This Mac", text: $device, prompt: Text("MacBook Pro"))
             } footer: {
                 Text("The vault copies at Apassy Connect are deleted; the vaults on your devices stay.")
             }

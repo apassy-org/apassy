@@ -96,7 +96,7 @@ private struct TouchIDSetupSheet: View {
             SheetHead(title: "Turn On Touch ID Unlock", lead: "Type the passphrase once. It still works after Touch ID is on.")
             Form {
                 Section {
-                    SecureField("Passphrase", text: $passphrase)
+                    SecureField("Passphrase", text: $passphrase, prompt: Text("Required"))
                         .focused($focused)
                         .onSubmit(submit)
                 } footer: {
@@ -148,14 +148,14 @@ private struct ChangePassphraseSheet: View {
                       lead: "Apassy encrypts the vault file again with the new passphrase. Agent runs that wait for you end.")
             Form {
                 Section {
-                    SecureField("Current passphrase", text: $current)
+                    SecureField("Current passphrase", text: $current, prompt: Text("Required"))
                         .focused($focused)
-                    SecureField("New passphrase", text: $new)
-                    SecureField("Repeat", text: $repeated)
+                    SecureField("New passphrase", text: $new, prompt: Text("12 or more characters"))
+                    SecureField("Repeat", text: $repeated, prompt: Text("Required"))
                         .onSubmit(submit)
                 } footer: {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("12 or more characters. Old backups still need the old passphrase.")
+                        Text("Old backups still need the old passphrase.")
                         if !repeated.isEmpty, new != repeated {
                             Label("The two passphrases are different.", systemImage: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.orange)
