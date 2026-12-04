@@ -110,7 +110,11 @@ pub(super) fn open(app: &mut DesktopApp) {
 }
 
 /// Merge `group` into `keep`. The count of archived items, or the message for the owner.
-fn merge(session: &mut OwnerSession, group: &DuplicateGroup, keep: u64) -> Result<usize, String> {
+pub(crate) fn merge(
+    session: &mut OwnerSession,
+    group: &DuplicateGroup,
+    keep: u64,
+) -> Result<usize, String> {
     let Some(kept) = group.items.iter().find(|item| item.id == keep) else {
         return Err("Choose the item to keep.".to_owned());
     };
@@ -177,7 +181,7 @@ fn count(n: usize, one: &str, many: &str) -> String {
 }
 
 /// The line under the titles: the kind, and what differs.
-fn summary(group: &DuplicateGroup) -> String {
+pub(crate) fn summary(group: &DuplicateGroup) -> String {
     let kind = group.items.first().map_or("", |item| item.kind.label());
     if group.identical {
         format!("{kind} · Same values")
@@ -193,7 +197,7 @@ fn summary(group: &DuplicateGroup) -> String {
 }
 
 /// The picker labels: the title, with its place in the group when two titles are equal.
-fn keep_options(group: &DuplicateGroup) -> Vec<(u64, String)> {
+pub(crate) fn keep_options(group: &DuplicateGroup) -> Vec<(u64, String)> {
     group
         .keep_choices
         .iter()

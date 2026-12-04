@@ -3382,7 +3382,7 @@ fn access_section(app: &mut DesktopApp, ui: &mut egui::Ui, id: u64, kind: Creden
 }
 
 /// Fill the form of a sheet from the vault, so an old cancelled edit does not stay.
-pub(super) fn prepare_sheet(app: &mut DesktopApp, id: u64, sheet: &Sheet) {
+pub(crate) fn prepare_sheet(app: &mut DesktopApp, id: u64, sheet: &Sheet) {
     let state = &mut app.owner_ui;
     match sheet {
         Sheet::Declaration => {
@@ -4287,7 +4287,7 @@ pub(crate) fn set_hidden(detail: &mut DetailDraft, secret: &mut String, hidden: 
     }
 }
 
-fn name_placeholder(kind: CredentialKind) -> &'static str {
+pub(crate) fn name_placeholder(kind: CredentialKind) -> &'static str {
     match kind {
         CredentialKind::ApiKey => "Stripe live key",
         CredentialKind::Login => "GitHub",
@@ -4725,7 +4725,7 @@ pub(super) fn declaration_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bo
 const WHY: &str = "declaration-why";
 
 /// The distinct reasons of the suggestion, one per line.
-fn suggestion_reasons(form: &DeclarationForm) -> Vec<String> {
+pub(crate) fn suggestion_reasons(form: &DeclarationForm) -> Vec<String> {
     let Some(suggestion) = &form.suggestion else {
         return Vec::new();
     };
@@ -4924,7 +4924,7 @@ fn value_hint<T: Copy + PartialEq>(
 }
 
 /// The share of suggested declarations that the owner saved without a change.
-fn acceptance_text(stats: Option<&crate::vault::SuggestionStats>) -> String {
+pub(crate) fn acceptance_text(stats: Option<&crate::vault::SuggestionStats>) -> String {
     let Some(stats) = stats.filter(|stats| stats.total > 0) else {
         return "No suggested declaration is saved yet. Apassy counts the first save of each item."
             .to_owned();
@@ -5104,12 +5104,12 @@ pub(super) fn variable_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool 
     response.escape
 }
 
-const PLACEHOLDER_HINT: &str = "The program gets a placeholder with the form of the key. Apassy puts the real value into HTTPS requests to these hosts and their subdomains, and nowhere else. On macOS the program reaches the network only through Apassy. The program must read HTTPS_PROXY: curl, Python, Node, and most SDKs do. Go programs on macOS (gh, the Stripe CLI) do not trust Apassy yet, so use the real value for them.";
+pub(crate) const PLACEHOLDER_HINT: &str = "The program gets a placeholder with the form of the key. Apassy puts the real value into HTTPS requests to these hosts and their subdomains, and nowhere else. On macOS the program reaches the network only through Apassy. The program must read HTTPS_PROXY: curl, Python, Node, and most SDKs do. Go programs on macOS (gh, the Stripe CLI) do not trust Apassy yet, so use the real value for them.";
 
-const REAL_VALUE_HINT: &str = "The program gets the real value. It can print it, save it, or send it to any host. The output shows [apassy:NAME] in place of the value.";
+pub(crate) const REAL_VALUE_HINT: &str = "The program gets the real value. It can print it, save it, or send it to any host. The output shows [apassy:NAME] in place of the value.";
 
 /// Hosts from the text of the owner: separated by commas, spaces, or lines.
-pub(super) fn host_list(text: &str) -> Vec<String> {
+pub(crate) fn host_list(text: &str) -> Vec<String> {
     text.split([',', ' ', '\n'])
         .map(|host| host.trim().to_ascii_lowercase())
         .filter(|host| !host.is_empty())

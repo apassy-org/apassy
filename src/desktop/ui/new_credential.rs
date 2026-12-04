@@ -40,7 +40,7 @@ const PASTE_FONT: f32 = 12.0;
 const SUMMARY_FONT: f32 = 11.5;
 
 /// The note when a paste has no credential.
-const NOTHING_FOUND: &str = "Apassy found no credential in the text. Paste a secret, a KEY=value line, a .env file, a URL with a password, or an otpauth:// link.";
+pub(crate) const NOTHING_FOUND: &str = "Apassy found no credential in the text. Paste a secret, a KEY=value line, a .env file, a URL with a password, or an otpauth:// link.";
 
 /// The salt of the paste field. It is the custom value field of the add form: both use
 /// the secret buffer `add_secrets.custom_value`, and a lock erases both.
@@ -133,7 +133,7 @@ impl Choices {
 
 /// The identity of a detected row across frames: its line, its variable, and its
 /// detected title. It has no secret value.
-fn row_key(found: &Detected) -> String {
+pub(crate) fn row_key(found: &Detected) -> String {
     format!(
         "{}|{}|{}",
         found.line.unwrap_or(0),
@@ -144,7 +144,7 @@ fn row_key(found: &Detected) -> String {
 
 /// The provider label of a detected credential, or its kind. A value without a provider
 /// and without a kind is a "Secret", as in the mockup.
-fn provider_label(found: &Detected) -> String {
+pub(crate) fn provider_label(found: &Detected) -> String {
     found
         .provider
         .as_deref()
@@ -172,7 +172,7 @@ pub(super) fn row_line(found: &Detected) -> String {
 
 /// The cap of a row: the environment that a signal found. A default shows none: the
 /// bouncer treats it as production until the owner answers.
-pub(super) fn row_cap(found: &Detected) -> Option<(&'static str, bool)> {
+pub(crate) fn row_cap(found: &Detected) -> Option<(&'static str, bool)> {
     if found.sources.environment != Source::Signal {
         return None;
     }
@@ -459,7 +459,7 @@ fn field_frame(ui: &egui::Ui) -> egui::Frame {
 /// The paste without a secret value: `STRIPE_SECRET_KEY=sk_test_••••••••` for each line
 /// of a `.env` file, the masked value alone for one value, and the mask when Apassy found
 /// nothing. A comment line can hold a value, so it does not show.
-pub(super) fn masked_paste(detected: &[Detected]) -> String {
+pub(crate) fn masked_paste(detected: &[Detected]) -> String {
     if detected.is_empty() {
         return MASKED_VALUE.to_owned();
     }
@@ -506,7 +506,7 @@ fn masked_value(found: &Detected) -> String {
 }
 
 /// The examples of the mockup, with synthetic values that look fake.
-const EXAMPLES: [(&str, &str); 3] = [
+pub(crate) const EXAMPLES: [(&str, &str); 3] = [
     ("API key", "sk-ant-api03-EXAMPLE0EXAMPLE0EXAMPLE0EXAMPLE0"),
     (
         ".env file",
