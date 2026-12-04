@@ -111,7 +111,7 @@ pub(crate) const MIN_CLEAR: Duration = Duration::from_secs(10);
 /// The latest clear after a copy.
 pub(crate) const MAX_CLEAR: Duration = Duration::from_secs(30);
 /// A copied public link stays this long.
-#[cfg(any(test, feature = "desktop"))]
+#[cfg(any(test, all(feature = "host", feature = "vault")))]
 pub(crate) const LINK_CLEAR: Duration = Duration::from_secs(120);
 
 /// Why the pasteboard did not take the code. It has no secret value.
@@ -195,7 +195,7 @@ impl CodeClipboard {
 
     /// Copy a public link for [`LINK_CLEAR`]: the owner opens another app and finds the
     /// person to send it to before the paste.
-    #[cfg(any(test, feature = "desktop"))]
+    #[cfg(any(test, all(feature = "host", feature = "vault")))]
     pub(crate) fn copy_link(
         &mut self,
         link: Zeroizing<String>,

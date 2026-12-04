@@ -45,6 +45,8 @@ pub mod inbox;
 #[cfg(feature = "vault")]
 pub mod item_edit;
 #[cfg(feature = "vault")]
+pub mod sharing;
+#[cfg(feature = "vault")]
 pub mod menu;
 #[cfg(feature = "vault")]
 pub(crate) mod node;
