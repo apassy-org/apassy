@@ -705,6 +705,8 @@ struct QueueState {
     evaluation_offers: BTreeMap<u64, EvaluationOffer>,
     /// The question of each waiting run of a known agent (ADR 0025).
     questions: BTreeMap<u64, Question>,
+    /// A caller checked before revocation can still arrive at the queue.
+    revoked_agents: BTreeSet<([u8; 32], u64)>,
     /// Questions that a call with another baseline replaced. The call that waits on one
     /// ends with [`QuestionRefusal::Superseded`].
     replaced: BTreeSet<u64>,
@@ -1213,6 +1215,26 @@ impl ApprovalQueue {
         true
     }
 
+    /// Deny this agent's questions in the revoked vault session.
+    #[cfg(feature = "host")]
+    pub(crate) fn deny_agent(&self, agent_id: u64, session: [u8; 32]) -> usize {
+        let mut state = self.state();
+        state.revoked_agents.insert((session, agent_id));
+        let ids: Vec<_> = state.questions.iter()
+            .filter(|(_, question)| question.agent_id == agent_id && question.session == session)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in &ids {
+            Self::settle(&mut state, *id, Answer::Deny, None, None, None, None);
+        }
+        if !ids.is_empty() {
+            self.changed.notify_all();
+            drop(state);
+            self.notify_watchers();
+        }
+        ids.len()
+    }
+
     /// Deny the exact run shown by the native request panel.
     #[cfg(feature = "host")]
     pub(crate) fn deny_shown(&self, run: &PendingRun) -> Result<(), ApprovalRefusal> {
@@ -1517,6 +1539,7 @@ impl ApprovalQueue {
         state.offers.clear();
         state.evaluation_offers.clear();
         state.questions.clear();
+        state.revoked_agents.clear();
         state.decisions.clear();
         state.answer_devices.clear();
         if vault_locked {
@@ -1654,6 +1677,9 @@ impl ApprovalQueue {
         let mut state = self.state();
         if state.closed || super::operations::cancelled() {
             return Ok(Settled::ended(ApprovalOutcome::Invalidated));
+        }
+        if agent.is_some_and(|asker| state.revoked_agents.contains(&(asker.session, asker.agent_id))) {
+            return Ok(Settled::ended(ApprovalOutcome::Denied));
         }
         let generation = state.generation;
         let template = template_of(&run);

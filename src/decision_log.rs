@@ -104,6 +104,8 @@ pub struct Line {
     /// `mail_task_access`, `mail_task_review`, or `mail_send`.
     pub request: String,
     pub agent: String,
+    /// ID in the local vault. Zero means that the agent is unknown.
+    pub agent_id: u64,
     pub items: Vec<Item>,
     /// The project label. Empty: no project.
     pub project: String,
@@ -301,6 +303,12 @@ pub fn enable(path: PathBuf) {
 /// The process writes lines ([`enable`]).
 pub fn enabled() -> bool {
     TARGET.get().is_some()
+}
+
+/// The file enabled for decisions in this process.
+#[cfg(feature = "host")]
+pub(crate) fn enabled_path() -> Option<&'static Path> {
+    TARGET.get().map(PathBuf::as_path)
 }
 
 /// Append `line` to the file of [`enable`]. A failure to write is ignored: the log
