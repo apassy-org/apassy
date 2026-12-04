@@ -47,6 +47,7 @@ actor DemoBackend: Backend {
         ("decisions", DemoDecisions()),
         ("agents", DemoAgents()),
         ("settings", DemoSettings()),
+        ("bouncer", DemoBouncer()),
     ]
 
     /// `-ApassyDemoUnlocked` starts on the list, for screenshots.

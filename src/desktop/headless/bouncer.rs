@@ -184,6 +184,12 @@ fn brain(app: &DesktopApp) -> Value {
     } else {
         egui_settings::install_offer(&status)
     };
+    // During an install the state says so: its progress and note are below.
+    let (words, level) = if install.installing {
+        ("Installing".to_owned(), Tone::Neutral)
+    } else {
+        (words, level)
+    };
     let current = status.settings.start;
     let active = matches!(
         status.state,
