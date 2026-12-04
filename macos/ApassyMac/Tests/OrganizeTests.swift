@@ -41,6 +41,19 @@ final class OrganizeTests: ModelTestCase {
         XCTAssertNil(vault.listing.undo)
     }
 
+    /// A filter that hides the selected credential clears the selection and its detail.
+    func testFilterThatHidesTheSelectionClearsIt() async throws {
+        vault.selection = [1]
+        try await until("the detail") { self.vault.detail?.id == 1 }
+        vault.filter = .archived
+        XCTAssertTrue(vault.selection.isEmpty, "GitHub is not archived")
+        try await until("no detail") { self.vault.detail == nil }
+        vault.filter = .all
+        vault.selection = [1]
+        vault.filter = .all
+        XCTAssertEqual(vault.selection, [1], "an unchanged filter keeps the selection")
+    }
+
     func testMoveFromAFolderReplacesOnlyThatFolder() async throws {
         app.place = .folder("work")
         vault.selection = [1]

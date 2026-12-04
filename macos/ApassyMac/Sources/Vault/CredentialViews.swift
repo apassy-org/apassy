@@ -55,11 +55,7 @@ struct ItemListView: View {
             guard !Task.isCancelled else { return }
             await model.runSearch()
         }
-        .onChange(of: app.place) {
-            // A credential that is not in the new place is no longer selected.
-            let visible = Set(model.groups.flatMap { $0.items.map(\.id) })
-            model.selection.formIntersection(visible)
-        }
+        .onChange(of: app.place) { model.keepVisibleSelection() }
         .navigationTitle(model.placeTitle)
         .navigationSubtitle(model.shownCount == 1 ? "1 credential" : "\(model.shownCount) credentials")
         .toolbar {

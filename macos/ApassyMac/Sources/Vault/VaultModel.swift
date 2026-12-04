@@ -42,7 +42,9 @@ final class VaultModel {
     var searchScope = SearchScope.folder
     /// The ids that the backend's search found, or nil without a search.
     private(set) var hits: Set<UInt64>?
-    var filter = Filter.all
+    var filter = Filter.all {
+        didSet { if filter != oldValue { keepVisibleSelection() } }
+    }
     var showingNew = false
     var editing: EditForm?
     var folderAction: FolderAction?
@@ -294,6 +296,13 @@ final class VaultModel {
         _ = await app.run("set_order", ["order": .string(order)], as: Empty.self)
     }
 
+    /// A credential that the list no longer shows (another place or filter) is no longer
+    /// selected: the detail never shows a credential that is not in the list.
+    func keepVisibleSelection() {
+        let visible = Set(groups.flatMap { $0.items.map(\.id) })
+        if !selection.isSubset(of: visible) { selection.formIntersection(visible) }
+    }
+
     // MARK: What the views show
 
     var folderTree: [FolderNode] {
@@ -464,7 +473,6 @@ final class VaultModel {
             arguments.firstIndex(of: name).flatMap { $0 + 1 < arguments.count ? arguments[$0 + 1] : nil }
         }
         if let folder = value("-ApassyDemoFolder") { app.place = .folder(folder) }
-        if let raw = value("-ApassyDemoFilter"), let chosen = Filter(rawValue: raw) { filter = chosen }
         showingHistory = arguments.contains("-ApassyDemoHistory")
         if arguments.contains("-ApassyDemoSelectMany") {
             selection = [2, 3, 10]
@@ -473,6 +481,8 @@ final class VaultModel {
         } else if arguments.contains("-ApassyDemoUnlocked"), value("-ApassyDemoFolder") == nil, !listing.items.isEmpty {
             selection = [1]
         }
+        // After the selection: a filter that hides it clears it, as on screen.
+        if let raw = value("-ApassyDemoFilter"), let chosen = Filter(rawValue: raw) { filter = chosen }
         await loadDetail()
         guard let id = selection.first else { return await startOrganizeDemo() }
         if arguments.contains("-ApassyDemoEdit") { await openEdit(id) }
