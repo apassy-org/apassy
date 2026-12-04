@@ -127,7 +127,7 @@ actor DemoConnect: DemoArea {
         case "share_pick":
             shareSheet = .init(kind: "pick", vault: "Travel", people: [.init(account: "acc_demopiotr2", name: "Piotr")], chosen: 0)
         case "share_code":
-            shareSheet = .init(kind: "code", lead: "Send this to Piotr.", expiresAt: 0)
+            shareSheet = .init(kind: "code", lead: "Send this to Piotr.", expiresAt: UInt64(Date.now.timeIntervalSince1970) + 600)
         case "share_match":
             shareSheet = .init(kind: "match", lead: "“Piotr's MacBook” (Piotr) shares vaults with you. Go on only if the other device shows the same words.", words: Self.safety)
         case "store":

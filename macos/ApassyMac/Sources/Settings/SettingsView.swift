@@ -10,16 +10,21 @@ struct SettingsView: View {
         @Bindable var settings = settings
         NavigationSplitView {
             List(SettingsModel.Section.allCases, selection: $settings.section) { section in
-                Label(section.title, systemImage: section.icon)
-                    .tag(section)
+                Label {
+                    Text(section.title)
+                } icon: {
+                    SettingsTile(symbol: section.icon, color: section.color)
+                }
+                .tag(section)
             }
-            .navigationSplitViewColumnWidth(190)
+            .navigationSplitViewColumnWidth(200)
             .toolbar(removing: .sidebarToggle)
         } detail: {
             detail
                 .navigationTitle(settings.section?.title ?? "Settings")
         }
-        .frame(width: 780, height: 560)
+        .frame(width: 800)
+        .frame(minHeight: SettingsModel.minHeight, maxHeight: .infinity)
         .onAppear {
             settings.visible = true
             Task { await settings.reload(refresh: true) }
@@ -62,6 +67,67 @@ struct SettingsView: View {
     }
 }
 
+/// The tile of a section in the sidebar: a white symbol on a colored rounded square, as
+/// the panes of System Settings.
+struct SettingsTile: View {
+    let symbol: String
+    let color: Color
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 20, height: 20)
+            .background(color.gradient, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+/// A state as a small colored dot and its words, the same everywhere in Settings: the
+/// words carry the meaning, the dot only repeats it.
+struct StatusLabel: View {
+    let text: String
+    let tone: String
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "circle.fill")
+                .font(.system(size: 7))
+                .foregroundStyle(tone == "neutral" ? Color.secondary.opacity(0.6) : SettingsData.color(tone))
+                .accessibilityHidden(true)
+            Text(text).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// A small gray capsule after a name: "This Mac", "Open".
+struct NameBadge: View {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    var body: some View {
+        Text(text)
+            .font(.caption)
+            .padding(.horizontal, 6).padding(.vertical, 1)
+            .background(.quaternary, in: Capsule())
+    }
+}
+
+/// A link to another section of Settings, as the "…" links of System Settings.
+struct SectionLink: View {
+    @Environment(SettingsModel.self) private var settings
+    let title: String
+    let section: SettingsModel.Section
+
+    var body: some View {
+        Button(title) { settings.section = section }
+            .buttonStyle(.link)
+    }
+}
+
 /// The color of a tone of the backend: only for meaning (good, warning, problem).
 extension SettingsData {
     static func color(_ tone: String) -> Color {
@@ -69,6 +135,7 @@ extension SettingsData {
         case "good": .green
         case "warning": .orange
         case "critical": .red
+        case "accent": .accentColor
         default: .secondary
         }
     }
