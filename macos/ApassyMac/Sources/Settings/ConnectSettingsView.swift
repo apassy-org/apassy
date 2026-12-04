@@ -140,7 +140,7 @@ private struct NoAccountSections: View {
                     LabeledContent {
                         Button("Try Again") { Task { await connect.act("sign_in") } }
                     } label: {
-                        Text("Connect Unreachable")
+                        Text("Apassy Connect is unreachable")
                         Text(shown.note ?? "").foregroundStyle(.red)
                     }
                 case "removed":
@@ -148,11 +148,11 @@ private struct NoAccountSections: View {
                         Button("Remove This Mac…") { Task { await connect.act("forget_removed") } }
                             .disabled(data.locked)
                     } label: {
-                        Text("Removed from the Account")
+                        Text("Removed from the account")
                         Text(shown.note ?? "")
                     }
                 default:
-                    LabeledContent("Signed Out") {
+                    LabeledContent("Signed out") {
                         Button("Sign In…") { Task { await connect.act("sign_in") } }
                             .buttonStyle(.borderedProminent)
                     }
@@ -171,7 +171,7 @@ private struct AccountSections: View {
 
     var body: some View {
         Section {
-            AccountHeader(account: account, status: data.statusLine)
+            AccountHeader(account: account)
         }
         ProblemLines(connect: connect, account: account, locked: data.locked)
         accountSection
@@ -196,6 +196,7 @@ private struct AccountSections: View {
                     Button("Remove This Mac…") { Task { await connect.act("revoke", ["device_id": .string(this.id)]) } }
                 }
                 Button("Delete Account…", role: .destructive) { Task { await connect.act("delete") } }
+                    .foregroundStyle(.red)
             }
             .disabled(data.locked)
         }
@@ -221,14 +222,14 @@ private struct AccountSections: View {
                     .disabled(data.locked || !account.listVerified)
                     .help("New Recovery Code…")
             } label: {
-                Text("Recovery Code")
+                Text("Recovery code")
                 Text("Recovers the account if every device is lost.")
             }
         } header: {
             Text("Account")
         } footer: {
             if data.locked {
-                Text("Unlock Apassy to change Connect.")
+                Text("Unlock Apassy to change Apassy Connect.")
             }
         }
     }
@@ -247,8 +248,11 @@ private struct AccountSections: View {
                 }
             } label: {
                 Text("Plan")
-                Text(account.plan.value)
-                    .foregroundStyle(ConnectTone.color(account.plan.tone))
+                if ["warning", "critical"].contains(account.plan.tone) {
+                    StatusLabel(text: account.plan.value, tone: account.plan.tone)
+                } else {
+                    Text(account.plan.value)
+                }
             }
             if let note = account.plan.note {
                 Label(note, systemImage: "exclamationmark.triangle.fill")
@@ -276,7 +280,7 @@ private struct AccountSections: View {
                 }
             }
             if account.canJoinGroup {
-                LabeledContent("Family or Team") {
+                LabeledContent("Family or team") {
                     Button("Join…") { Task { await connect.act("join_group") } }
                         .help("Join a Family or Team")
                 }
@@ -285,10 +289,10 @@ private struct AccountSections: View {
     }
 }
 
-/// The name, the email, and the plan, as the head of the Apple Account pane.
+/// The name and the email, as the head of the Apple Account pane. The plan has its row
+/// in Plan & Billing.
 private struct AccountHeader: View {
     let account: ConnectData.Account
-    let status: String
 
     var body: some View {
         HStack(spacing: 14) {
@@ -303,7 +307,6 @@ private struct AccountHeader: View {
                 if let email = account.email {
                     Text(email).foregroundStyle(.secondary)
                 }
-                Text(status).font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
         }
@@ -352,6 +355,7 @@ private struct ProblemLines: View {
 }
 
 private struct DevicesSection: View {
+    @Environment(SettingsModel.self) private var settings
     let connect: ConnectModel
     let account: ConnectData.Account
     let locked: Bool
@@ -369,10 +373,7 @@ private struct DevicesSection: View {
                         HStack(spacing: 6) {
                             Text(device.name)
                             if device.this {
-                                Text("This Mac")
-                                    .font(.caption)
-                                    .padding(.horizontal, 6).padding(.vertical, 1)
-                                    .background(Capsule().fill(.quaternary))
+                                NameBadge("This Mac")
                             }
                         }
                         Text(device.detail).font(.caption).foregroundStyle(.secondary)
@@ -400,20 +401,28 @@ private struct DevicesSection: View {
                     }
                 }
             }
-            HStack {
-                Spacer()
-                Button("Add a Device…") { Task { await connect.act("add_device") } }
-                    .disabled(locked || !account.listVerified)
-            }
         } header: {
             Text("Devices")
         } footer: {
             if !account.listVerified {
-                Label("Apassy could not verify the device list from Connect. Nothing was changed.", systemImage: "exclamationmark.triangle.fill")
+                Label("Apassy could not verify the device list from Apassy Connect. Nothing was changed.", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
-            } else if account.listNearlyFull {
-                Label("The device list of this account is nearly full. Removing a device always works.", systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+            } else {
+                // Settings › Devices is the one home of "Add a Device…": a Mac of this
+                // account comes back here for its code.
+                HStack {
+                    if account.listNearlyFull {
+                        Label("The device list is nearly full. Removing a device always works.", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    Spacer()
+                    Button("Add a Device…") {
+                        settings.section = .devices
+                        Task { await settings.act("devices_action", ["action": "add"]) }
+                    }
+                    .disabled(locked)
+                    .help("Add an iPhone, an Apple Watch, or a Mac in Settings › Devices")
+                }
             }
         }
     }
@@ -652,13 +661,5 @@ private struct PublicLinksSection: View {
 
 /// The color of a tone of the backend: only for meaning.
 enum ConnectTone {
-    static func color(_ tone: String) -> Color {
-        switch tone {
-        case "good": .green
-        case "warning": .orange
-        case "critical": .red
-        case "accent": .accentColor
-        default: .secondary
-        }
-    }
+    static func color(_ tone: String) -> Color { SettingsData.color(tone) }
 }
