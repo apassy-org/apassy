@@ -70,8 +70,15 @@ final class SelfTest {
         let environment = ProcessInfo.processInfo.environment
         guard let data = environment["APASSY_DEBUG_DATA_DIR"], !data.isEmpty,
               let home = environment["HOME"], let entry = getpwuid(getuid()), let real = entry.pointee.pw_dir else { return false }
-        let owner = String(cString: real)
-        return home != owner && !data.hasPrefix(owner + "/")
+        // Compare resolved paths: "~/", "..", or a symlink must not reach the owner's home.
+        func resolved(_ path: String) -> String {
+            URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        }
+        let owner = resolved(String(cString: real))
+        return [home, data].allSatisfy { path in
+            let path = resolved(path)
+            return path != owner && !path.hasPrefix(owner + "/")
+        }
     }
 
     // MARK: The run
