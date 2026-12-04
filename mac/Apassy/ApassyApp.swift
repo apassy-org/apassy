@@ -26,7 +26,7 @@ struct ApassyApp: App {
         }
 
         MenuBarExtra {
-            MenuBarContent(session: model, questions: delegate.questions, summon: delegate.summon)
+            MenuBarRoot(session: model, questions: delegate.questions, summon: delegate.summon)
                 .modifier(DomainEnvironment(context: delegate.domainContext))
         } label: {
             MenuBarLabel(count: delegate.questions.waiting.count)
@@ -76,8 +76,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        model.startEventReader { [weak questions] event in
-            Task { await questions?.receiveEvent(event) }
+        model.startEventReader { [weak questions] json in
+            Task { await questions?.receiveEvent(json) }
+            if let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(json.utf8)) {
+                Task {
+                    for domain in Self.domains { await domain.receive(event) }
+                }
+            }
         }
         panel.start()
         questions.start()

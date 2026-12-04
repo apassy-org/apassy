@@ -11,3 +11,9 @@ struct ItemActions: View, AppDomain {
 
     var body: some View { EmptyView() }
 }
+
+struct NewCredentialControl: ViewModifier {
+    let session: SessionModel
+
+    func body(content: Content) -> some View { content }
+}

@@ -100,10 +100,10 @@
     "response": {"ok": true, "result": {"state": "checking", "attempt": 2}}
   },
   "check": {
-    "callback": {"type": "check", "check_id": "0123456789abcdef0123456789abcdef", "attempt": 1, "question": 42, "method": "touch_id", "title": "Allow once", "reason": "Test agent uses Test key to run /bin/echo ok", "fresh": true, "allow_passphrase": true, "error": null}
+    "callback": {"type": "check", "check_id": "0123456789abcdef0123456789abcdef", "attempt": 1, "subject": "question", "question": 42, "item": null, "method": "touch_id", "title": "Allow once", "reason": "Test agent uses Test key to run /bin/echo ok", "fresh": true, "allow_passphrase": true, "error": null}
   },
   "check_passphrase": {
-    "callback": {"type": "check", "check_id": "11111111111111111111111111111111", "attempt": 1, "question": 42, "method": "passphrase", "title": "Allow once", "reason": "Test agent uses Test key to run /bin/echo ok", "fresh": true, "allow_passphrase": true, "error": "touch_id_failed"}
+    "callback": {"type": "check", "check_id": "11111111111111111111111111111111", "attempt": 1, "subject": "question", "question": 42, "item": null, "method": "passphrase", "title": "Allow once", "reason": "Test agent uses Test key to run /bin/echo ok", "fresh": true, "allow_passphrase": true, "error": "touch_id_failed"}
   },
   "cancel": {
     "callback": {"type": "cancel", "check_id": "0123456789abcdef0123456789abcdef"}

@@ -14,6 +14,7 @@ public final class CoreRequestBytes: Sendable {
         storage.withLock { Self.erase(&$0) }
     }
 
+    /// The buffer includes the trailing NUL.
     public func consume<Result: Sendable>(_ body: (UnsafeBufferPointer<UInt8>) throws -> Result) throws -> Result {
         try storage.withLock { bytes in
             guard !bytes.isEmpty else { throw CoreError.transportFailed("The core request was already used.") }
@@ -40,6 +41,7 @@ public struct SecretReply: Sendable {
         storage = CoreRequestBytes(bytes)
     }
 
+    /// The buffer contains reply bytes without a trailing NUL.
     public func consume<Result: Sendable>(_ body: (UnsafeBufferPointer<UInt8>) throws -> Result) throws -> Result {
         try storage.consume(body)
     }

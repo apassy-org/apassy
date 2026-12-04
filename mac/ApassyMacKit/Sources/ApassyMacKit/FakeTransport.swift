@@ -11,11 +11,16 @@ public actor FakeTransport: CoreTransport {
         let op: String
     }
 
-    private var handlers: [String: Handler] = Dictionary(uniqueKeysWithValues: [
+    private var handlers: [String: Handler] = [
         FakeTransport.historyHandlers, FakeTransport.agentsHandlers, FakeTransport.itemsHandlers,
         FakeTransport.settingsHandlers, FakeTransport.devicesHandlers,
         FakeTransport.menuBarHandlers, FakeTransport.sharingHandlers,
-    ].flatMap { $0 })
+    ].reduce(into: [:]) { handlers, domain in
+        for (op, handler) in domain {
+            precondition(handlers[op] == nil, "Duplicate fake operation: \(op)")
+            handlers[op] = handler
+        }
+    }
 
     public enum TouchIDOutcome: Sendable {
         case success, cancelled, unavailable
@@ -48,7 +53,7 @@ public actor FakeTransport: CoreTransport {
         let ref: Session.Vault
         let passphraseHash: SHA256.Digest
         let touchID: Bool
-        let items: [ItemDetails]
+        var items: [ItemDetails]
     }
 
     private var vaults: [Vault]
@@ -97,9 +102,27 @@ public actor FakeTransport: CoreTransport {
         handlers[op] = handler
     }
 
+    public func emit(topics: [String]) {
+        if let data = try? JSONEncoder().encode(CoreEvent(topics: topics)) {
+            eventContinuation.yield(String(decoding: data, as: UTF8.self))
+        }
+    }
+
     public func call(_ bytes: CoreRequestBytes) async throws -> String {
         try bytes.consume { buffer in
             try respond(to: Data(buffer.dropLast()))
+        }
+    }
+
+    public func callSecret(_ bytes: CoreRequestBytes) async throws -> SecretReply {
+        try bytes.consume { buffer in
+            let data = Data(buffer.dropLast())
+            guard let name = try? JSONDecoder().decode(OperationName.self, from: data) else {
+                throw CoreError.invalidInput
+            }
+            guard let handler = handlers[name.op] else { throw CoreError.unavailable }
+            let reply = try handler(self, data)
+            return SecretReply(Array(reply.utf8))
         }
     }
 
@@ -209,6 +232,16 @@ public actor FakeTransport: CoreTransport {
 
     var session: Session {
         Session(state: state, vault: active?.ref, touchIDUnlock: active?.touchID ?? false)
+    }
+
+    var activeItems: [ItemDetails] {
+        get { active?.items ?? [] }
+        set {
+            guard let path = active?.ref.path,
+                  let index = vaults.firstIndex(where: { $0.ref.path == path }) else { return }
+            vaults[index].items = newValue
+            active = vaults[index]
+        }
     }
 
     private func setState(_ state: Session.State) {

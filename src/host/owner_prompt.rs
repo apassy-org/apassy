@@ -6,7 +6,10 @@ use std::time::Duration;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use crate::broker::approvals::{LocalAuthenticator, owner_window::sleep_inclusive_now};
+use crate::broker::approvals::{
+    LocalAuthenticator, OwnerAction, OwnerAuthError, OwnerCheck, OwnerGate, OwnerProof,
+    owner_window::sleep_inclusive_now,
+};
 use crate::companion::crypto::{constant_time_eq, hex};
 use crate::native::{AuthCancel, HelperErrorCode, NativeError};
 
@@ -19,7 +22,9 @@ pub enum OwnerPromptEvent<'a> {
     Check {
         check_id: &'a str,
         attempt: u64,
-        question: u64,
+        subject: &'static str,
+        question: Option<u64>,
+        item: Option<u64>,
         method: &'static str,
         title: &'a str,
         reason: &'a str,
@@ -161,7 +166,9 @@ impl OwnerPrompt {
         emit(OwnerPromptEvent::Check {
             check_id: &id,
             attempt: context.attempt,
+            subject: context.subject,
             question: context.question,
+            item: context.item,
             method: if presentation.passphrase {
                 "passphrase"
             } else {
@@ -195,7 +202,7 @@ impl OwnerPrompt {
         }
     }
 
-    pub(crate) fn passphrase(
+    fn passphrase(
         &self,
         context: &PromptContext,
         title: &str,
@@ -257,19 +264,78 @@ struct Presentation<'a> {
 
 pub(crate) struct PromptContext {
     pub attempt: u64,
-    pub question: u64,
+    pub subject: &'static str,
+    pub question: Option<u64>,
+    pub item: Option<u64>,
     pub deadline: Duration,
     pub still_shown: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
-pub(crate) struct PromptAuthenticator {
+/// Ask the owner gate for fresh proof through the native prompt. The caller handles
+/// proof reuse and can update its attempt when the owner selects Use Passphrase.
+pub(crate) fn authorize_prompted(
+    prompt: &Arc<OwnerPrompt>,
+    gate: &OwnerGate,
+    action: &OwnerAction,
+    context: Arc<PromptContext>,
+    automatic: bool,
+    cancel: &AuthCancel,
+    passphrase_requested: impl FnOnce() -> Result<(), OwnerAuthError>,
+) -> Result<OwnerProof, OwnerAuthError> {
+    let mut error = None;
+    for failures in 0..3 {
+        let authenticator =
+            PromptAuthenticator::for_attempt(Arc::clone(prompt), Arc::clone(&context), error);
+        let gate = gate
+            .clone()
+            .with_local_authenticator(Arc::new(authenticator));
+        match gate.authorize_deferred(action.clone(), OwnerCheck::TouchId, cancel) {
+            Err(OwnerAuthError::TouchIdFailed) if !automatic => {
+                error = Some("touch_id_failed");
+                if failures < 2 {
+                    continue;
+                }
+                break;
+            }
+            Err(OwnerAuthError::PassphraseRequested) => {
+                passphrase_requested()?;
+                break;
+            }
+            Err(OwnerAuthError::TouchIdUnavailable { .. }) => break,
+            result => return result,
+        }
+    }
+
+    loop {
+        let passphrase = prompt
+            .passphrase(
+                &context,
+                action.touch_id_title(),
+                &action.touch_id_reason(),
+                error,
+                cancel,
+            )
+            .map_err(|error| match error {
+                NativeError::Cancelled | NativeError::Timeout(_) => OwnerAuthError::Cancelled,
+                _ => OwnerAuthError::Other(error.to_string()),
+            })?;
+        match gate.authorize_deferred(action.clone(), OwnerCheck::Passphrase(passphrase), cancel) {
+            Err(OwnerAuthError::WrongPassphrase | OwnerAuthError::EmptyPassphrase) => {
+                error = Some("wrong_passphrase");
+            }
+            result => return result,
+        }
+    }
+}
+
+struct PromptAuthenticator {
     prompt: Arc<OwnerPrompt>,
     context: Arc<PromptContext>,
     error: Option<&'static str>,
 }
 
 impl PromptAuthenticator {
-    pub(crate) fn for_attempt(
+    fn for_attempt(
         prompt: Arc<OwnerPrompt>,
         context: Arc<PromptContext>,
         error: Option<&'static str>,
@@ -327,6 +393,34 @@ mod tests {
     use std::thread;
 
     #[test]
+    fn sends_the_subject_and_item_without_a_question() {
+        let (send, events) = mpsc::channel();
+        let prompt = Arc::new(OwnerPrompt::new(Some(
+            move |event: OwnerPromptEvent<'_>| {
+                send.send(serde_json::to_value(event).unwrap()).unwrap();
+            },
+        )));
+        let context = Arc::new(PromptContext {
+            attempt: 1,
+            subject: "history",
+            question: None,
+            item: Some(42),
+            deadline: prompt.deadline(),
+            still_shown: Box::new(|| true),
+        });
+        let authenticator = PromptAuthenticator::for_attempt(Arc::clone(&prompt), context, None);
+        let worker = thread::spawn(move || {
+            authenticator.authenticate("Test reason", "Test title", &AuthCancel::new())
+        });
+        let check = events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(check["subject"], "history");
+        assert_eq!(check.get("question"), Some(&serde_json::Value::Null));
+        assert_eq!(check["item"], 42);
+        assert!(prompt.finish(check["check_id"].as_str().unwrap(), PromptOutcome::Passed));
+        assert_eq!(worker.join().unwrap(), Ok(()));
+    }
+
+    #[test]
     fn timeout_and_cancel_clear_pending_and_reject_late_replies() {
         let clock = Arc::new(AtomicU64::new(0));
         let (send, events) = mpsc::channel();
@@ -343,7 +437,9 @@ mod tests {
         ] {
             let context = Arc::new(PromptContext {
                 attempt: 1,
-                question: 42,
+                subject: "question",
+                question: Some(42),
+                item: None,
                 deadline: prompt.deadline(),
                 still_shown: Box::new(|| true),
             });

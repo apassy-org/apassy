@@ -1,5 +1,9 @@
 import Foundation
 
+public struct CoreEvent: Codable, Sendable {
+    public let topics: [String]
+}
+
 public protocol CoreTransport: Sendable {
     /// One consumer reads this stream. The C callback must copy the string,
     /// yield the copy to the continuation, and return immediately.
@@ -161,6 +165,11 @@ public actor MacCore {
         try await send(request, passphrase: nil, changesSession: false, ownerCheck: false)
     }
 
+    /// Send an erasable request and get a reply that contains no secret values.
+    func call(raw request: CoreRequestBytes) async throws -> String {
+        try await exchange(request, changesSession: false, ownerCheck: false)
+    }
+
     public func callSecret(_ request: CoreRequestBytes) async throws -> SecretReply {
         do {
             try Task.checkCancellation()
@@ -257,14 +266,31 @@ public actor MacCore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let data = try encoder.encode(request)
+        if Task.isCancelled { throw CoreError.cancelled }
+        let bytes = try passphrase?.append(to: data) ?? CoreRequestBytes(Array(data) + [0])
+        let reply = try await exchange(bytes, changesSession: changesSession, ownerCheck: ownerCheck)
+
+        let envelope: CoreEnvelope<Result>
+        do {
+            envelope = try JSONDecoder().decode(CoreEnvelope<Result>.self, from: Data(reply.utf8))
+        } catch {
+            throw CoreError.internal("Invalid core response.")
+        }
+        if envelope.ok, let result = envelope.result { return result }
+        if !envelope.ok, let error = envelope.error { throw error.error }
+        throw CoreError.internal("Incomplete core response.")
+    }
+
+    private func exchange(
+        _ request: CoreRequestBytes, changesSession: Bool, ownerCheck: Bool
+    ) async throws -> String {
         let reply: String
         do {
             try Task.checkCancellation()
-            let bytes = try passphrase?.append(to: data) ?? CoreRequestBytes(Array(data) + [0])
             if ownerCheck {
-                reply = try await transport.finishOwnerCheck(bytes)
+                reply = try await transport.finishOwnerCheck(request)
             } else {
-                reply = try await transport.call(bytes)
+                reply = try await transport.call(request)
             }
             if !changesSession { try Task.checkCancellation() }
         } catch is CancellationError {
@@ -276,15 +302,6 @@ public actor MacCore {
         } catch {
             throw CoreError.transportFailed(error.localizedDescription)
         }
-
-        let envelope: CoreEnvelope<Result>
-        do {
-            envelope = try JSONDecoder().decode(CoreEnvelope<Result>.self, from: Data(reply.utf8))
-        } catch {
-            throw CoreError.internal("Invalid core response.")
-        }
-        if envelope.ok, let result = envelope.result { return result }
-        if !envelope.ok, let error = envelope.error { throw error.error }
-        throw CoreError.internal("Incomplete core response.")
+        return reply
     }
 }

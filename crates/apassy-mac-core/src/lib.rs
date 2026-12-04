@@ -24,6 +24,7 @@ pub use ffi::{
 struct Config {
     data_dir: Option<String>,
     host_home: Option<PathBuf>,
+    log_decisions: Option<bool>,
     start_broker: bool,
     #[serde(default)]
     updates: bool,
@@ -77,6 +78,14 @@ impl MacCore {
             !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0)
         }) {
             return None;
+        }
+        if config.log_decisions.unwrap_or(true) {
+            let path = if config.data_dir.is_some() {
+                apassy::decision_log::path_in(&options.data_dir)
+            } else {
+                apassy::decision_log::default_path()
+            };
+            apassy::decision_log::enable(path);
         }
         let owner_prompt = Arc::new(OwnerPrompt::new(owner_check));
         let (messages, receiver) = mpsc::channel();
