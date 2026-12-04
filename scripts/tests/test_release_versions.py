@@ -25,6 +25,7 @@ class ReleaseVersionsTests(unittest.TestCase):
         self.version = json.loads((ROOT / "release-versions.json").read_text())["version"]
         for relative in (
             "release-versions.json", "Cargo.toml", "Cargo.lock", "ios/ApassyCore/Cargo.toml",
+            "crates/apassy-desktop-core/Cargo.toml",
             "ios/ApassyCompanion/project.yml", "extension/manifest.json", "CHANGELOG.md",
             "site/src/lib/site.ts", f"{RELAY}/Cargo.toml", f"{RELAY}/deploy/worker/package.json",
             f"{RELAY}/deploy/push-gateway/package.json", f"{APP}/Cargo.toml", "packaging/linux/build.sh", "packaging/linux/deb/control.in",
