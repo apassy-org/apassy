@@ -18,6 +18,21 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
             public let action: String
             public let production: Bool
             public let scopes: [AnswerScope]
+
+            private enum CodingKeys: String, CodingKey { case action, production, scopes }
+
+            init(action: String, production: Bool, scopes: [AnswerScope]) {
+                self.action = action
+                self.production = production
+                self.scopes = scopes
+            }
+
+            public init(from decoder: any Decoder) throws {
+                let fields = try decoder.container(keyedBy: CodingKeys.self)
+                action = try fields.decode(String.self, forKey: .action)
+                production = try fields.decode(Bool.self, forKey: .production)
+                scopes = try fields.decode([String].self, forKey: .scopes).compactMap(AnswerScope.init(rawValue:))
+            }
         }
 
         public let once: Bool
