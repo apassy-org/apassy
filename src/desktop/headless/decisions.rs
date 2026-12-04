@@ -240,7 +240,22 @@ fn list(app: &mut DesktopApp, request: &Request) -> Answer {
         ));
     }
     waiting.extend(mail_tasks_rows(app));
-    let access: Vec<Value> = open.access.iter().map(|r| access_row(app, r)).collect();
+    // Only a request that still waits, as the badge counts it (`ui::badge_count`): one
+    // that a later answer, a revoke, or the clock ended leaves the list at once, before
+    // the access worker writes its end.
+    let access: Vec<Value> = open
+        .access
+        .iter()
+        .filter(|r| {
+            r.state == "open"
+                && app
+                    .owner_ui
+                    .session
+                    .with_vault(|v| v.access_record_live(r))
+                    .unwrap_or(false)
+        })
+        .map(|r| access_row(app, r))
+        .collect();
     let legacy: Vec<Value> = open.legacy_access.iter().map(legacy_row).collect();
     let mut requests: Vec<Value> = open
         .requests
@@ -833,11 +848,15 @@ fn access_row(app: &DesktopApp, r: &crate::vault::access_once::AccessRecord) -> 
         "kind": "access",
         "agent": c.agent.name,
         "title": c.item.name,
-        "subtitle": format!("{} (id {}) · {}", c.agent.name, c.agent.id, r.state),
+        "subtitle": format!(
+            "{} · {}",
+            c.agent.name,
+            c.project.as_ref().map_or("No project", |p| p.label.as_str())
+        ),
         "production": c.item.environment == card_words::Environment::Production,
         "left_ms": (r.state == "open").then(|| c.expires_at.saturating_sub(now) * 1000),
         "access": {
-            "headline": format!("{} (id {}) asks for {}", c.agent.name, c.agent.id, c.item.name),
+            "headline": format!("{} asks for {}", c.agent.name, c.item.name),
             "line": format!("{} · Asked on {}", c.vault_name, c.asker.name),
             "notes": notes,
             "facts": facts.into_iter().map(|(label, value)| json!({"label": label, "value": value})).collect::<Vec<_>>(),
@@ -1655,6 +1674,82 @@ mod tests {
             super::super::settle(&ctx, started);
             super::super::settle(&ctx, started);
         }
+    }
+
+    /// An access request leaves what waits as soon as it can no longer be answered (here
+    /// the agent is revoked), not when the access worker writes its end later.
+    #[test]
+    fn an_access_request_that_ended_leaves_the_list_at_once() {
+        use crate::contracts::CredentialKind;
+        use crate::vault::{Field, ItemDraft, SecretValue};
+        let (mut app, dir) = unlocked_app();
+        let cwd = std::fs::canonicalize(dir.path()).expect("cwd");
+        let (agent, id) = app
+            .owner_ui
+            .session
+            .with_vault(|vault| {
+                let item = vault
+                    .add(ItemDraft {
+                        title: "API token".to_owned(),
+                        kind: CredentialKind::ApiKey,
+                        notes: String::new(),
+                        tags: Vec::new(),
+                        fields: vec![Field {
+                            name: "token".to_owned(),
+                            value: SecretValue::new("SYNTH-headless-access".to_owned()),
+                            secret: true,
+                        }],
+                    })
+                    .expect("item")
+                    .id;
+                let agent = vault.register_agent("claude-code").expect("agent").0.id;
+                vault
+                    .set_env_binding(item, "API_TOKEN", "token")
+                    .expect("binding");
+                vault.set_agent_sees_all(agent, true).expect("sees all");
+                let summary = vault
+                    .list_agents()
+                    .expect("agents")
+                    .into_iter()
+                    .find(|a| a.id == agent)
+                    .expect("summary");
+                let response = crate::broker::access_once::create(
+                    vault,
+                    &summary,
+                    item,
+                    "Synthetic request",
+                    cwd.to_str(),
+                    &crate::questions::access_request::Scope {
+                        action: crate::questions::access_request::Action::Read,
+                        hosts: vec!["api.example.test".into()],
+                    },
+                );
+                assert!(response.ok, "{response:?}");
+                (
+                    agent,
+                    response.result.expect("result")["request_id"]
+                        .as_u64()
+                        .expect("id"),
+                )
+            })
+            .expect("unlocked");
+        let listed = call(&mut app, json!({"method": "decisions"}));
+        let row = &listed["result"]["access"][0];
+        assert_eq!(row["id"], format!("access:{id}"), "{listed}");
+        assert!(row["left_ms"].as_u64().is_some_and(|ms| ms > 0), "{row}");
+        assert!(!listed.to_string().contains("SYNTH-headless-access"));
+        app.owner_ui
+            .session
+            .with_vault(|vault| vault.revoke_agent(agent))
+            .expect("unlocked")
+            .expect("revoke");
+        let listed = call(&mut app, json!({"method": "decisions"}));
+        assert_eq!(listed["result"]["access"], json!([]), "{listed}");
+        let answer = call(
+            &mut app,
+            json!({"method": "decision_access", "id": format!("access:{id}"), "answer": "deny"}),
+        );
+        assert_eq!(answer["error"]["code"], "not_found", "{answer}");
     }
 
     #[test]
