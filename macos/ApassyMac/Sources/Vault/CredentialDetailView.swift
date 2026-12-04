@@ -345,7 +345,7 @@ private struct CredentialDetailForm: View {
                     Text("Local").tag("local")
                 } label: {
                     Text("Environment")
-                    if let note = access.environmentNote { Text(note) }
+                    if let note = access.shownEnvironmentNote { Text(note) }
                 }
                 HostsAndRiskRow(detail: detail, access: access)
                 if let declaration = access.declaration {
@@ -354,8 +354,7 @@ private struct CredentialDetailForm: View {
             } header: {
                 Text("Agent Access")
             } footer: {
-                // The status line often says what the Environment note already says: once.
-                if access.status != access.environmentNote, !access.status.isEmpty {
+                if !access.status.isEmpty {
                     Text(access.status)
                 }
             }

@@ -181,12 +181,26 @@ jobs:
       - name: Lint the C interface of the desktop backend
         run: cargo +1.97.0 clippy --locked -p apassy-desktop-core --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
 
+      # The window's models driven as the owner drives them (macos/ApassyMac/Tests), on
+      # the demo backend: no Rust and no window, so before the backend is built.
+      - name: Test the window's models on the demo backend
+        run: |
+          xcodebuild -version
+          xcodebuild -quiet test -project macos/ApassyMac/ApassyMac.xcodeproj -scheme ApassyMac \
+            -configuration Debug -derivedDataPath "$RUNNER_TEMP/tests-demo"
+
       - name: Build the backend and the app
         env:
           APASSY_CORE_PROFILE: dev
+        run: bash scripts/build-mac-native.sh
+
+      # The same tests linked with the dev backend: RealBackendTests creates a synthetic
+      # vault in a new temporary HOME and data folder.
+      - name: Test the window's models on the real backend
         run: |
-          xcodebuild -version
-          bash scripts/build-mac-native.sh
+          xcodebuild -quiet test -project macos/ApassyMac/ApassyMac.xcodeproj -scheme ApassyMac \
+            -configuration Debug -derivedDataPath "$RUNNER_TEMP/tests-real" \
+            -only-testing:ApassyMacTests/RealBackendTests
 
       # The app's executable is also the `apassy` command line (Main.swift).
       - name: Run the command line of the app

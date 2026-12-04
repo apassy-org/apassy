@@ -20,8 +20,11 @@ actor DemoShare: DemoArea {
     private var noEmail = false
     private var error: String?
     private var next = 1
+    /// The vault whose credential or folder the sheet names.
+    private let vault: DemoVault
 
-    init() {
+    init(vault: DemoVault) {
+        self.vault = vault
         let arguments = CommandLine.arguments
         let state = arguments.firstIndex(of: "-ApassyDemoShareState")
             .flatMap { $0 + 1 < arguments.count ? arguments[$0 + 1] : nil } ?? ""
@@ -60,7 +63,7 @@ actor DemoShare: DemoArea {
 
     func handle(_ method: String, _ request: JSONValue) async -> DemoReply? {
         guard method == "share" || method == "share_act" else { return nil }
-        guard let name = await DemoVault.shared.name(of: request) else {
+        guard let name = await vault.name(of: request) else {
             return .fail("not_found", "The credential is gone.")
         }
         let key = request["folder"].string.map { "folder-\($0)" } ?? "item-\(request["id"].uint64 ?? 0)"

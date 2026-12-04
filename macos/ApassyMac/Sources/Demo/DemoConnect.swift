@@ -12,8 +12,6 @@ import Foundation
 /// `-ApassyDemoConnectStart join|signed_out|open|empty|ready|join_waiting` shows the start
 /// screen's Connect path (without `-ApassyDemoUnlocked`).
 actor DemoConnect: DemoArea {
-    static let shared = DemoConnect()
-
     private typealias Data = ConnectData
 
     private var shown = "account"

@@ -77,6 +77,11 @@ final class AppModel {
             startFailed = true
             return
         }
+        start(with: backend)
+    }
+
+    /// Run the window on `backend` (the tests run the models on a demo that records the calls).
+    func start(with backend: any Backend) {
         client = Client(backend: backend)
         // The backend wakes the window on a change; this read covers a missed wake.
         polling = Task { [weak self] in
@@ -160,12 +165,14 @@ final class AppModel {
         }
     }
 
-    /// An alert shows this error now, or showed it a moment ago (the status line of the
-    /// same failure comes with the next `state`).
-    func alertShowsError(_ text: String) -> Bool {
+    /// An alert shows this error now, or showed it a moment ago: the status line of the
+    /// same failure comes with the next `state` (2 seconds), or the next poll (the same
+    /// text, a little later). The same text long after is a new failure: its toast shows.
+    func alertShowsError(_ text: String, now: Date = .now) -> Bool {
         guard error == nil else { return true }
         guard let lastAlert else { return false }
-        return lastAlert.message == text || Date.now.timeIntervalSince(lastAlert.at) < 2
+        let age = now.timeIntervalSince(lastAlert.at)
+        return age < 2 || (lastAlert.message == text && age < 6)
     }
 
     // MARK: Calls
@@ -174,6 +181,10 @@ final class AppModel {
     func run<T: Decodable & Sendable>(_ method: String, _ fields: [String: JSONValue] = [:], as type: T.Type = T.self) async -> T? {
         do {
             return try await call(method, fields, as: type)
+        } catch let failure as BackendError where failure.code == "locked" {
+            // The vault locked while the call ran (a load beside the Lock button, auto-lock):
+            // the start screen says so, an alert over it would not. Read the lock now.
+            await refreshState()
         } catch let failure as BackendError {
             error = failure
         } catch {

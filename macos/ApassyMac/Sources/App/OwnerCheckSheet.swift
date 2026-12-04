@@ -18,18 +18,12 @@ private struct OwnerCheckPresenter: ViewModifier {
     /// This host among all: two sheets of the same kind can be open at once.
     @State private var id = UUID().uuidString
 
-    private var check: OwnerCheckState? {
-        model.state?.ownerCheck.flatMap { $0.question ? nil : $0 }
-    }
+    private var check: OwnerCheckState? { model.windowOwnerCheck }
 
     func body(content: Content) -> some View {
         content
             .onAppear { model.ownerCheckHosts.append(id) }
-            .onDisappear {
-                model.ownerCheckHosts.removeAll { $0 == id }
-                // A sheet that closes hands an open check to the host below it.
-                if model.ownerCheckWindow == id { model.ownerCheckWindow = nil }
-            }
+            .onDisappear { model.ownerCheckHostGone(id) }
             .onChange(of: check != nil, initial: true) { _, open in
                 if open { claim() } else { model.ownerCheckWindow = nil }
             }
@@ -48,20 +42,44 @@ private struct OwnerCheckPresenter: ViewModifier {
             }
     }
 
-    /// The key window shows the check at once. With none of Apassy in front (a check from
-    /// the command line or the browser) the host that opened last shows it: the topmost
-    /// sheet, else the window.
+    /// The key window shows the check at once; else, a moment later, the host that
+    /// opened last if no other took it (`AppModel.claimOwnerCheck`).
     private func claim() {
-        if activeState == .key {
-            model.ownerCheckWindow = id
-            return
-        }
+        guard !model.claimOwnerCheck(id, key: activeState == .key) else { return }
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(150))
-            if model.ownerCheckWindow == nil, check != nil, model.ownerCheckHosts.last == id {
-                model.ownerCheckWindow = id
-            }
+            model.claimUnclaimedOwnerCheck(id)
         }
+    }
+}
+
+extension AppModel {
+    /// The owner check of the main window and its sheets. The floating question window
+    /// shows its own (`OwnerCheckState.question`).
+    var windowOwnerCheck: OwnerCheckState? {
+        state?.ownerCheck.flatMap { $0.question ? nil : $0 }
+    }
+
+    /// Host `id` claims the open check: the key window shows it at once. False: it is
+    /// not in front, and waits (`claimUnclaimedOwnerCheck`).
+    func claimOwnerCheck(_ id: String, key: Bool) -> Bool {
+        guard key else { return false }
+        ownerCheckWindow = id
+        return true
+    }
+
+    /// With none of Apassy in front (a check from the command line or the browser), the
+    /// host that opened last shows it: the topmost sheet, else the window.
+    func claimUnclaimedOwnerCheck(_ id: String) {
+        if ownerCheckWindow == nil, windowOwnerCheck != nil, ownerCheckHosts.last == id {
+            ownerCheckWindow = id
+        }
+    }
+
+    /// A host closed. A sheet that closes hands an open check to the host below it.
+    func ownerCheckHostGone(_ id: String) {
+        ownerCheckHosts.removeAll { $0 == id }
+        if ownerCheckWindow == id { ownerCheckWindow = nil }
     }
 }
 
