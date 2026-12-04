@@ -37,6 +37,17 @@ final class MenusUITests: UITestCase {
         shot("menus: new folder")
         app.typeKey(.escape, modifierFlags: [])
         XCTAssertTrue(sheet.waitForNonExistence(timeout: 3))
+
+        // The toolbar's New Folder button opens the same sheet.
+        mainWindow.buttons["New Folder"].firstMatch.click()
+        XCTAssertTrue(text(in: sheet, "New Folder").waitForExistence(timeout: 3), "the toolbar's New Folder opens it")
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 3))
+
+        choose("File", "Find Duplicates…")
+        XCTAssertTrue(text(in: sheet, "Find Duplicates").waitForExistence(timeout: 3), "File › Find Duplicates… opens it")
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 3))
     }
 
     func testViewShortcutsSwitchPlaces() {

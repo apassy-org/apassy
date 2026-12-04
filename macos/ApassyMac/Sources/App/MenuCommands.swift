@@ -73,6 +73,11 @@ struct AppMenuCommands: Commands {
                 free?.vault.importFromOnePassword()
             }
             .disabled(free == nil)
+            Button("Find Duplicates…") {
+                free?.showCredentials()
+                free?.vault.findDuplicates()
+            }
+            .disabled(free == nil)
             Button("Connect an Agent…") {
                 free?.place = .agents
                 free?.agents.showingConnect = true

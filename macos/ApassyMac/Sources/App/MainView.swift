@@ -82,12 +82,6 @@ private struct SidebarView: View {
                     .accessibilityHidden(true)
                 VaultSwitcherMenu()
                 Spacer()
-                SettingsLink {
-                    Label("Settings", systemImage: "gearshape")
-                }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.borderless)
-                .help("Settings (⌘,)")
                 Button {
                     Task { await model.runState("lock") }
                 } label: {

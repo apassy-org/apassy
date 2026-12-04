@@ -86,18 +86,11 @@ struct ItemListView: View {
                     Label("View Options", systemImage: "line.3.horizontal.decrease.circle")
                 }
                 .help("Filter and sort the credentials")
-                Menu {
-                    FolderMenuItems(uuid: nil)
-                    if let folder = model.placeFolderID {
-                        FolderMenuItems(uuid: folder, long: true)
-                    }
-                    Divider()
-                    Button("Import from 1Password…") { model.importFromOnePassword() }
-                    Button("Find Duplicates…") { model.findDuplicates() }
-                } label: {
-                    Label("Folder and Import", systemImage: "folder.badge.gearshape")
+                // Folder actions are on the sidebar row, import and duplicates in the File menu.
+                Button { model.newFolder(parent: model.placeFolderID) } label: {
+                    Label("New Folder", systemImage: "folder.badge.plus")
                 }
-                .help("New folder, folder actions, import, and duplicates")
+                .help("New folder (⇧⌘N)")
                 Button { model.newCredential() } label: {
                     Label("New Credential", systemImage: "plus")
                 }
