@@ -112,8 +112,10 @@
 		F19DB5F1AB435B13A3FAC2BF /* CredentialDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A078EA07952A6D2C2CB73A50 /* CredentialDetailView.swift */; };
 		F2FFB9F96ECBB7494365D416 /* DecisionsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF2CB1770F9A3AEBD94C1238 /* DecisionsModel.swift */; };
 		F3346C4F50EE623AF62D656F /* DevicesModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA1B87F4F870FE63484AD8BC /* DevicesModels.swift */; };
+		F3BF7D87A5ECCD288D2A9ACE /* SelfTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAC7CFD07328E9681E80C66E /* SelfTest.swift */; };
 		F51D3CFEFD3F609A61F9562C /* OwnerCheckSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEFE1DF3E14D6FC55B211420 /* OwnerCheckSheet.swift */; };
 		F8DA8A751A5F8E91F3D5D002 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 351603A32A10CA902E8C7747 /* Models.swift */; };
+		F9A017A6C3B0E54F2F96C4D3 /* SelfTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAC7CFD07328E9681E80C66E /* SelfTest.swift */; };
 		FA57FA7159AD17787029B957 /* ToolsSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9FFAE09999D266030321180 /* ToolsSettingsView.swift */; };
 		FA590FA0BBAB7BFFA891BD3D /* BouncerLearningSections.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BCFE8B68C7AB83A43C4586F /* BouncerLearningSections.swift */; };
 		FB83B4A4D73DB3AF92DF9EC8 /* QuestionWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DFAE38A931DCC033F666273 /* QuestionWindow.swift */; };
@@ -178,6 +180,7 @@
 		F9FFAE09999D266030321180 /* ToolsSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolsSettingsView.swift; sourceTree = "<group>"; };
 		FA1B87F4F870FE63484AD8BC /* DevicesModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesModels.swift; sourceTree = "<group>"; };
 		FA7EBD3D655E183772D4309F /* DecisionDetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DecisionDetailViews.swift; sourceTree = "<group>"; };
+		FAC7CFD07328E9681E80C66E /* SelfTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SelfTest.swift; sourceTree = "<group>"; };
 		FD4F77C6CC73CF48B556AA7A /* AgentsModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentsModels.swift; sourceTree = "<group>"; };
 		"TEMP_6BEDB8ED-A45F-42D1-9970-6745B477B0CA" /* Native.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Native.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -310,6 +313,7 @@
 				32A15708F2BB379DF1DB7115 /* MainView.swift */,
 				351603A32A10CA902E8C7747 /* Models.swift */,
 				CEFE1DF3E14D6FC55B211420 /* OwnerCheckSheet.swift */,
+				FAC7CFD07328E9681E80C66E /* SelfTest.swift */,
 				616C45922878AA6350DCB420 /* Snapshot.swift */,
 				D64FB9A87E8C6FFD30EBEFE6 /* StatusToast.swift */,
 			);
@@ -471,6 +475,7 @@
 				89C47762D0F13C8C467E1E22 /* ProviderTile.swift in Sources */,
 				90B2E8C9727F52EC5F3B2377 /* QuestionWindow.swift in Sources */,
 				C286A395DD9EDE15F34472C9 /* SecuritySettingsView.swift in Sources */,
+				F3BF7D87A5ECCD288D2A9ACE /* SelfTest.swift in Sources */,
 				DB356F06D555152C263BD68D /* SettingsModel.swift in Sources */,
 				3716D590D6D71549D388D775 /* SettingsView.swift in Sources */,
 				7A95C8A78CCD09A03BA44564 /* Snapshot.swift in Sources */,
@@ -533,6 +538,7 @@
 				42C3FA6784EFE068AA23911F /* ProviderTile.swift in Sources */,
 				FB83B4A4D73DB3AF92DF9EC8 /* QuestionWindow.swift in Sources */,
 				19C1192A02C8669ECF6D7426 /* SecuritySettingsView.swift in Sources */,
+				F9A017A6C3B0E54F2F96C4D3 /* SelfTest.swift in Sources */,
 				BC3FC41E16E429880C62620F /* SettingsModel.swift in Sources */,
 				ACDA0912586B51E873321E0D /* SettingsView.swift in Sources */,
 				3E81AE67BEE208D48F220064 /* Snapshot.swift in Sources */,
@@ -632,7 +638,7 @@
 				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_TREAT_WARNINGS_AS_ERRORS = YES;
