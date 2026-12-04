@@ -8,15 +8,38 @@
 
 use std::fs;
 use std::io::Write;
-#[cfg(feature = "vault")]
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(all(test, feature = "vault"))]
+use std::path::PathBuf;
 
 use super::args::{Args, usage};
 use super::terminal;
 use super::{Cli, Failure, Outcome};
+pub use crate::agent_hosts::sibling;
+#[cfg(feature = "vault")]
+use crate::agent_hosts::write::stage_connection;
+#[cfg(all(test, feature = "vault"))]
+use crate::agent_hosts::write::{apply_files_checked, write_wrapper};
+use crate::agent_hosts::write::{
+    claude_server_present, claude_timeout, codex_section, codex_section_present, hook_entry,
+    managed_token, merge_hook, merge_hook_checked, migrate_codex_timeout, quote,
+    read_optional_config, writable_destination,
+};
+use crate::agent_hosts::{SetupError, SetupHost as Host, SetupPaths};
 use crate::owner::wire::{Command, Data, SecretText};
+
+impl From<SetupError> for Failure {
+    fn from(error: SetupError) -> Self {
+        match error.code {
+            Some(code) => Self::App {
+                code: code.to_owned(),
+                message: error.message,
+            },
+            None => Self::Other(error.message),
+        }
+    }
+}
 
 pub const HELP: &str = concat!("\
 apassy setup claude|codex [--name NAME] [--token-stdin] [--hook PATH] [--write] [--repair] [--agent-id ID]
@@ -50,84 +73,6 @@ Then there is nothing to give: the agent lists your credentials without values a
 them, and the bouncer decides each use. When it asks you, the question is in Decisions.
 ", crate::setup_start_help!(), "Host approval prompts stay active.
 ");
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Host {
-    Claude,
-    Codex,
-}
-
-impl Host {
-    fn id(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-        }
-    }
-
-    fn default_name(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Codex => "Codex",
-        }
-    }
-}
-
-fn home() -> Result<PathBuf, Failure> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| Failure::App {
-            code: "home_missing".to_owned(),
-            message: "HOME is not set.".to_owned(),
-        })
-}
-
-/// The directory of this program. `apassy-mcp` and `apassy-hook` are next to it in
-/// the app bundle and in a cargo build.
-pub fn program_dir() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| fs::canonicalize(exe).ok())
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-}
-
-/// The path of a sibling program, if it exists.
-pub fn sibling(name: &str) -> Option<PathBuf> {
-    program_dir()
-        .map(|dir| dir.join(name))
-        .filter(|path| path.is_file())
-}
-
-/// A shell word in single quotes.
-fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
-}
-
-/// Write a wrapper with mode 0700. The directory gets mode 0700 too.
-#[cfg(feature = "vault")]
-fn write_wrapper(path: &Path, program: &Path, token: &SecretText) -> Result<(), Failure> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| Failure::Other("The wrapper has no directory.".to_owned()))?;
-    fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    let body = zeroize::Zeroizing::new(format!(
-        "#!/bin/sh\n# Written by apassy setup. It holds an agent token: keep mode 0700, never commit it.\nAPASSY_AGENT_TOKEN={} exec {} \"$@\"\n",
-        quote(token.expose()),
-        quote(&program.display().to_string())
-    ));
-    let temp = path.with_extension("sh.tmp");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o700)
-        .open(&temp)?;
-    file.write_all(body.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&temp, path)?;
-    Ok(())
-}
 
 /// Fixed status codes let the desktop explain errors without reading child output.
 /// The private status file is created by the desktop, never by this command.
@@ -299,17 +244,18 @@ fn run_host(cli: &Cli, mut args: Args, stages: &mut Vec<&'static str>) -> Outcom
             "missing_hook",
         ));
     }
-    let dir = home()?.join(".config").join("apassy");
+    let paths = SetupPaths::from_env()?;
+    let dir = &paths.wrapper_dir;
     let mcp_wrapper = dir.join(format!("apassy-mcp-{}.sh", host.id()));
     if write && host == Host::Codex {
         // Detect an incompatible server before replacing a saved token.
-        let config = codex_home()?.join("config.toml");
+        let config = paths.codex_home.join("config.toml");
         codex_section_present(
             &read_optional_config(&config)?,
             &codex_section(&mcp_wrapper),
         )?;
     } else if write && host == Host::Claude {
-        let (config, _) = claude_paths(&home()?, std::env::var_os("CLAUDE_CONFIG_DIR"));
+        let (config, _) = paths.config_files(Host::Claude);
         claude_server_present(&config, &mcp_wrapper)?;
     }
 
@@ -322,10 +268,10 @@ fn run_host(cli: &Cli, mut args: Args, stages: &mut Vec<&'static str>) -> Outcom
         }
     }
     let (config, hooks) = match host {
-        Host::Claude => claude_paths(&home()?, std::env::var_os("CLAUDE_CONFIG_DIR")),
+        Host::Claude => paths.config_files(Host::Claude),
         Host::Codex => (
-            codex_home()?.join("config.toml"),
-            codex_home()?.join("hooks.json"),
+            paths.codex_home.join("config.toml"),
+            paths.codex_home.join("hooks.json"),
         ),
     };
     if host == Host::Codex {
@@ -370,12 +316,14 @@ fn run_host(cli: &Cli, mut args: Args, stages: &mut Vec<&'static str>) -> Outcom
         eprintln!("Preflight passed. Run with --write to connect and save settings.");
         return match host {
             Host::Claude => claude(
+                &paths,
                 &mcp_wrapper,
                 hook.as_ref().map(|_| hook_wrapper_path.as_path()),
                 false,
                 stages,
             ),
             Host::Codex => codex(
+                &paths,
                 &mcp_wrapper,
                 hook.as_ref().map(|_| hook_wrapper_path.as_path()),
                 false,
@@ -450,19 +398,21 @@ fn run_host(cli: &Cli, mut args: Args, stages: &mut Vec<&'static str>) -> Outcom
         }
     };
 
-    let result = stage_connection(
+    #[cfg(feature = "vault")]
+    let result: Outcome = stage_connection(
+        &paths,
         host,
-        &mcp_wrapper,
-        &hook_wrapper_path,
         &mcp,
         hook.as_deref()
             .ok_or_else(|| Failure::Other("Missing hook.".into()))?,
         &token,
-        &config,
-        &hooks,
-        &identity_path,
         identity.as_deref(),
-    );
+    )
+    .map_err(Into::into);
+    #[cfg(not(feature = "vault"))]
+    let result: Outcome = Err(Failure::Other(
+        "Connection setup requires a vault-enabled build.".into(),
+    ));
     drop(token);
     if let Err(failure) = result {
         stages.push("files_rolled_back");
@@ -556,289 +506,14 @@ fn executable_on_path(name: &str) -> bool {
     })
 }
 
-fn writable_destination(path: &Path) -> Outcome {
-    let mut current = path;
-    loop {
-        match fs::symlink_metadata(current) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || meta.permissions().readonly() {
-                    return Err(Failure::Other(
-                        "A setup destination is a symlink or read-only.".into(),
-                    ));
-                }
-                return Ok(());
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                current = current
-                    .parent()
-                    .ok_or_else(|| Failure::Other("No writable parent.".into()))?;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
-/// Read only the exact private wrapper format generated by setup, never execute it.
-fn managed_token(path: &Path, program: &Path) -> Result<Option<SecretText>, Failure> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let conflict = || {
-        Failure::Other(
-            "An existing wrapper is not managed by setup. No command was replaced.".into(),
-        )
-    };
-    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o700 {
-        return Err(conflict());
-    }
-    let text = zeroize::Zeroizing::new(fs::read_to_string(path)?);
-    let prefix = "#!/bin/sh\n# Written by apassy setup. It holds an agent token: keep mode 0700, never commit it.\nAPASSY_AGENT_TOKEN=";
-    let suffix = format!(" exec {} \"$@\"\n", quote(&program.display().to_string()));
-    let encoded = text
-        .strip_prefix(prefix)
-        .and_then(|text| text.strip_suffix(&suffix))
-        .ok_or_else(conflict)?;
-    let value = encoded
-        .strip_prefix('\'')
-        .and_then(|text| text.strip_suffix('\''))
-        .ok_or_else(conflict)?;
-    let token = SecretText::new(value.replace("'\\''", "'"));
-    if quote(token.expose()) != encoded
-        || !token
-            .expose()
-            .starts_with(crate::owner::wire::AGENT_TOKEN_PREFIX)
-    {
-        return Err(conflict());
-    }
-    Ok(Some(token))
-}
-
-fn claude_timeout(file: &Path, write: bool) -> Outcome {
-    let text = read_optional_config(file)?;
-    let mut root: serde_json::Value = if text.trim().is_empty() {
-        serde_json::json!({})
-    } else {
-        serde_json::from_str(&text)
-            .map_err(|_| Failure::Other("Claude settings are not valid JSON.".into()))?
-    };
-    let env = root
-        .as_object_mut()
-        .ok_or_else(|| Failure::Other("Claude settings are not an object.".into()))?
-        .entry("env")
-        .or_insert_with(|| serde_json::json!({}))
-        .as_object_mut()
-        .ok_or_else(|| Failure::Other("Claude settings env is not an object.".into()))?;
-    let current = env.get("MCP_TOOL_TIMEOUT");
-    if current.is_none() || current == Some(&serde_json::json!("330000")) {
-        env.insert("MCP_TOOL_TIMEOUT".into(), serde_json::json!("660000"));
-        if write {
-            fs::write(
-                file,
-                format!("{}\n", serde_json::to_string_pretty(&root).unwrap()),
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn hook_entry(hook_wrapper: &Path) -> serde_json::Value {
-    serde_json::json!({
-        "hooks": [
-            { "type": "command", "command": quote(&hook_wrapper.display().to_string()), "timeout": 5 }
-        ]
-    })
-}
-
-/// Add the hook to a hooks file. Returns false when it is there already.
-fn merge_hook(file: &Path, hook_wrapper: &Path) -> Result<bool, Failure> {
-    merge_hook_checked(file, hook_wrapper, true)
-}
-
-fn merge_hook_checked(file: &Path, hook_wrapper: &Path, write: bool) -> Result<bool, Failure> {
-    let mut root: serde_json::Value = match fs::read_to_string(file) {
-        Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text).map_err(|err| {
-            at_stage(
-                Failure::Other(format!("{} is not valid JSON ({err}).", file.display())),
-                "hooks_invalid",
-            )
-        })?,
-        Ok(_) => serde_json::json!({}),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(err) => return Err(at_stage(err.into(), "hooks_read")),
-    };
-    if root
-        .get("disableAllHooks")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-    {
-        return Err(at_stage(
-            Failure::Other(
-                "The host settings disable all hooks. Check Advanced setup before you try again."
-                    .to_owned(),
-            ),
-            "hooks_disabled",
-        ));
-    }
-    let object = root.as_object_mut().ok_or_else(|| {
-        at_stage(
-            Failure::Other(format!("{} is not a JSON object.", file.display())),
-            "hooks_invalid",
-        )
-    })?;
-    let hooks = object
-        .entry("hooks")
-        .or_insert_with(|| serde_json::json!({}))
-        .as_object_mut()
-        .ok_or_else(|| {
-            at_stage(
-                Failure::Other(format!("\"hooks\" in {} is not an object.", file.display())),
-                "hooks_invalid",
-            )
-        })?;
-    let list = hooks
-        .entry("UserPromptSubmit")
-        .or_insert_with(|| serde_json::json!([]))
-        .as_array_mut()
-        .ok_or_else(|| {
-            at_stage(
-                Failure::Other(format!(
-                    "\"UserPromptSubmit\" in {} is not a list.",
-                    file.display()
-                )),
-                "hooks_invalid",
-            )
-        })?;
-    let command = quote(&hook_wrapper.display().to_string());
-    for entry in list.iter_mut() {
-        if let Some(hooks) = entry
-            .get_mut("hooks")
-            .and_then(serde_json::Value::as_array_mut)
-        {
-            for hook in hooks {
-                if hook["type"] == "command"
-                    && hook["command"] == hook_wrapper.display().to_string()
-                {
-                    hook["command"] = serde_json::json!(command);
-                }
-            }
-        }
-    }
-    let present = list.iter().any(|entry| {
-        entry
-            .get("hooks")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|hooks| {
-                hooks.iter().any(|hook| {
-                    hook.get("type").and_then(serde_json::Value::as_str) == Some("command")
-                        && hook.get("command").and_then(serde_json::Value::as_str)
-                            == Some(command.as_str())
-                })
-            })
-    });
-    if !present {
-        list.push(hook_entry(hook_wrapper));
-    }
-    if !write {
-        return Ok(!present);
-    }
-    if fs::read_to_string(file)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .as_ref()
-        == Some(&root)
-    {
-        return Ok(false);
-    }
-    if file.exists() {
-        let backup = file.with_extension("json.before-apassy");
-        fs::copy(file, &backup).map_err(|error| at_stage(error.into(), "hooks_write"))?;
-        eprintln!(
-            "Saved a copy of {} as {}.",
-            file.display(),
-            backup.display()
-        );
-    } else if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent).map_err(|error| at_stage(error.into(), "hooks_write"))?;
-    }
-    let mut pretty =
-        serde_json::to_string_pretty(&root).map_err(|err| Failure::Other(err.to_string()))?;
-    pretty.push('\n');
-    fs::write(file, pretty).map_err(|error| at_stage(error.into(), "hooks_write"))?;
-    Ok(true)
-}
-
-fn claude_paths(home: &Path, config_dir: Option<std::ffi::OsString>) -> (PathBuf, PathBuf) {
-    match config_dir.filter(|dir| !dir.is_empty()) {
-        Some(dir) => {
-            let dir = PathBuf::from(dir);
-            (dir.join(".claude.json"), dir.join("settings.json"))
-        }
-        None => (
-            home.join(".claude.json"),
-            home.join(".claude/settings.json"),
-        ),
-    }
-}
-
-/// Only reuse the user-scoped server created by `claude mcp add`. A custom
-/// command, argument, or environment needs manual setup before token replacement.
-fn claude_server_present(config: &Path, mcp_wrapper: &Path) -> Result<bool, Failure> {
-    let text = read_optional_config(config)?;
-    if text.trim().is_empty() {
-        return Ok(false);
-    }
-    let root: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
-        at_stage(
-            Failure::Other(
-                "The Claude Code configuration is not valid JSON. Check Advanced setup.".to_owned(),
-            ),
-            "config_invalid",
-        )
-    })?;
-    let object = root.as_object().ok_or_else(|| {
-        at_stage(
-            Failure::Other(
-                "The Claude Code configuration is not a JSON object. Check Advanced setup."
-                    .to_owned(),
-            ),
-            "config_invalid",
-        )
-    })?;
-    let Some(servers) = object.get("mcpServers") else {
-        return Ok(false);
-    };
-    let servers = servers.as_object().ok_or_else(|| {
-        at_stage(
-            Failure::Other(
-                "The Claude Code MCP configuration is not an object. Check Advanced setup."
-                    .to_owned(),
-            ),
-            "config_invalid",
-        )
-    })?;
-    let Some(server) = servers.get("apassy") else {
-        return Ok(false);
-    };
-    let expected = serde_json::json!({
-        "type": "stdio", "command": mcp_wrapper.display().to_string(), "args": [], "env": {}
-    });
-    if server != &expected {
-        return Err(at_stage(Failure::Other(
-            "The existing Apassy server in Claude Code has different settings. Check Advanced setup before you try again.".to_owned(),
-        ), "config_conflict"));
-    }
-    Ok(true)
-}
-
 fn claude(
+    paths: &SetupPaths,
     mcp_wrapper: &Path,
     hook_wrapper: Option<&Path>,
     write: bool,
     stages: &mut Vec<&'static str>,
 ) -> Outcome {
-    let (config, settings) = claude_paths(&home()?, std::env::var_os("CLAUDE_CONFIG_DIR"));
+    let (config, settings) = paths.config_files(Host::Claude);
     let mcp_json = serde_json::json!({ "mcpServers": { "apassy": { "command": mcp_wrapper.display().to_string() } } });
     if !write {
         eprintln!(
@@ -920,39 +595,14 @@ fn claude(
     Ok(())
 }
 
-fn codex_home() -> Result<PathBuf, Failure> {
-    std::env::var_os("CODEX_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .map_or_else(|| home().map(|home| home.join(".codex")), Ok)
-}
-
-fn codex_section(mcp_wrapper: &Path) -> String {
-    format!(
-        "[mcp_servers.apassy]\ncommand = \"{}\"\ntool_timeout_sec = 660\n",
-        mcp_wrapper
-            .display()
-            .to_string()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-    )
-}
-
-fn read_optional_config(config: &Path) -> Result<String, Failure> {
-    match fs::read_to_string(config) {
-        Ok(text) => Ok(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(at_stage(error.into(), "config_read")),
-    }
-}
-
 fn codex(
+    paths: &SetupPaths,
     mcp_wrapper: &Path,
     hook_wrapper: Option<&Path>,
     write: bool,
     stages: &mut Vec<&'static str>,
 ) -> Outcome {
-    let codex_home = codex_home()?;
+    let codex_home = &paths.codex_home;
     let config = codex_home.join("config.toml");
     let hooks = codex_home.join("hooks.json");
     let section = codex_section(mcp_wrapper);
@@ -988,7 +638,7 @@ fn codex(
                     backup.display()
                 );
             } else {
-                fs::create_dir_all(&codex_home)?;
+                fs::create_dir_all(codex_home)?;
             }
             let mut file = fs::OpenOptions::new()
                 .append(true)
@@ -1024,128 +674,6 @@ fn codex(
     Ok(())
 }
 
-/// Called only after the exact managed block has passed validation.
-fn migrate_codex_timeout(current: &str) -> String {
-    let mut managed = false;
-    current
-        .split_inclusive('\n')
-        .map(|line| {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                managed = trimmed == "[mcp_servers.apassy]";
-            }
-            if managed && trimmed == "tool_timeout_sec = 330" {
-                line.replacen("330", "660", 1)
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect()
-}
-
-/// Recognize only the block that this setup command writes. Do not report success
-/// for an existing server that points elsewhere or disables Apassy. Leave custom
-/// configuration for manual setup rather than silently replacing it.
-fn codex_section_present(current: &str, expected: &str) -> Result<bool, Failure> {
-    let document = current.parse::<toml_edit::DocumentMut>().map_err(|_| {
-        at_stage(
-            Failure::Other(
-                "The Codex configuration is not valid TOML. Check Advanced setup.".to_owned(),
-            ),
-            "config_invalid",
-        )
-    })?;
-    let Some(servers) = document.get("mcp_servers") else {
-        return codex_append_is_valid(current, expected);
-    };
-    let servers = servers.as_table_like().ok_or_else(|| {
-        at_stage(
-            Failure::Other(
-                "The Codex MCP configuration is not a table. Check Advanced setup.".to_owned(),
-            ),
-            "config_invalid",
-        )
-    })?;
-    let Some(server) = servers.get("apassy") else {
-        // Project paths, comments, and other values can contain "apassy".
-        // Only an actual server definition needs conflict checks.
-        return codex_append_is_valid(current, expected);
-    };
-    let conflict = || {
-        at_stage(Failure::Other(
-        "The existing Apassy server in Codex has different settings. Check it in Advanced setup before you try again."
-            .to_owned(),
-    ), "config_conflict")
-    };
-    let expected_owned;
-    let expected = if let Some(timeout) = server
-        .get("tool_timeout_sec")
-        .and_then(toml_edit::Item::as_integer)
-        .filter(|n| *n > 0)
-    {
-        expected_owned = expected.replace(
-            "tool_timeout_sec = 660",
-            &format!("tool_timeout_sec = {timeout}"),
-        );
-        expected_owned.as_str()
-    } else {
-        expected
-    };
-    let expected_document = expected
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| conflict())?;
-    let expected_server = &expected_document["mcp_servers"]["apassy"];
-    let Some(server) = server.as_table() else {
-        return Err(conflict());
-    };
-    if server.len() != 2
-        || server.get("command").and_then(toml_edit::Item::as_str)
-            != expected_server["command"].as_str()
-        || server
-            .get("tool_timeout_sec")
-            .and_then(toml_edit::Item::as_integer)
-            != expected_server["tool_timeout_sec"].as_integer()
-    {
-        return Err(conflict());
-    }
-    // Reuse only the managed block. Quoted, dotted, or inline definitions
-    // remain manual work, even if their values happen to match.
-    let lines: Vec<_> = current.lines().map(str::trim).collect();
-    let start = lines
-        .iter()
-        .position(|line| *line == "[mcp_servers.apassy]")
-        .ok_or_else(conflict)?;
-    let end = lines[start + 1..]
-        .iter()
-        .position(|line| line.starts_with('['))
-        .map_or(lines.len(), |offset| start + 1 + offset);
-    let actual: Vec<_> = lines[start..end]
-        .iter()
-        .copied()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect();
-    let expected: Vec<_> = expected.lines().map(str::trim).collect();
-    if actual != expected {
-        return Err(conflict());
-    }
-    Ok(true)
-}
-
-/// A valid input can still reject an appended table, for example when
-/// `mcp_servers` is an inline table. Check the complete result before a config write.
-fn codex_append_is_valid(current: &str, expected: &str) -> Result<bool, Failure> {
-    let appended = zeroize::Zeroizing::new(format!("{current}\n\n{expected}"));
-    appended.parse::<toml_edit::DocumentMut>().map_err(|_| {
-        at_stage(
-            Failure::Other(
-                "The existing Codex settings cannot accept the Apassy server table. Check Advanced setup before you try again.".to_owned(),
-            ),
-            "config_conflict",
-        )
-    })?;
-    Ok(false)
-}
-
 #[cfg(all(test, feature = "vault"))]
 mod tests {
     use super::*;
@@ -1174,7 +702,7 @@ mod tests {
         let program = Path::new("/tmp/App space/mcp");
         assert!(managed_token(&file, program).unwrap().is_none());
         let token = SecretText::new("apassy_agt_synthetic'quote".into());
-        write_wrapper(&file, program, &token).unwrap();
+        write_wrapper(&file, program, &token, None, None).unwrap();
         assert_eq!(
             managed_token(&file, program).unwrap().unwrap().expose(),
             token.expose()
@@ -1288,15 +816,17 @@ mod tests {
     #[test]
     fn claude_paths_use_the_cli_configuration_directory() {
         let home = Path::new("/fixture/home");
+        let mut paths = SetupPaths::in_home(home, "/fixture/bin");
         assert_eq!(
-            claude_paths(home, None),
+            paths.config_files(Host::Claude),
             (
                 home.join(".claude.json"),
                 home.join(".claude/settings.json")
             )
         );
+        paths.claude_dir = Some("/fixture/custom".into());
         assert_eq!(
-            claude_paths(home, Some("/fixture/custom".into())),
+            paths.config_files(Host::Claude),
             (
                 PathBuf::from("/fixture/custom/.claude.json"),
                 PathBuf::from("/fixture/custom/settings.json")
@@ -1394,7 +924,7 @@ mod tests {
         ] {
             assert!(original.parse::<toml_edit::DocumentMut>().is_ok());
             let failure = codex_section_present(original, &expected).unwrap_err();
-            assert_eq!(status_code(&Err(failure)), "config_conflict");
+            assert_eq!(status_code(&Err(failure.into())), "config_conflict");
         }
     }
 
@@ -1501,15 +1031,15 @@ mod tests {
         ] {
             fs::write(&hooks, original).unwrap();
             let failure = merge_hook(&hooks, wrapper).unwrap_err();
-            assert_eq!(status_code(&Err(failure)), code);
+            assert_eq!(status_code(&Err(failure.into())), code);
             assert_eq!(fs::read_to_string(&hooks).unwrap(), original);
         }
         assert_eq!(
-            status_code(&Err(merge_hook(dir.path(), wrapper).unwrap_err())),
+            status_code(&Err(merge_hook(dir.path(), wrapper).unwrap_err().into())),
             "hooks_read"
         );
         assert_eq!(
-            status_code(&Err(read_optional_config(dir.path()).unwrap_err())),
+            status_code(&Err(read_optional_config(dir.path()).unwrap_err().into())),
             "config_read"
         );
     }
@@ -1523,6 +1053,8 @@ mod tests {
             &wrapper,
             Path::new("/Applications/Apassy.app/Contents/MacOS/apassy-mcp"),
             &token,
+            None,
+            None,
         )
         .expect("write");
         let text = fs::read_to_string(&wrapper).expect("read");
@@ -1562,171 +1094,6 @@ mod tests {
         );
         assert!(dir.path().join("settings.json.before-apassy").is_file());
     }
-}
-
-/// Every replacement is prepared on the destination filesystem before commit.
-/// On an apply error, restore original bytes and modes in reverse order.
-#[cfg(feature = "vault")]
-fn apply_files(files: &[(PathBuf, Vec<u8>, u32)]) -> Outcome {
-    apply_files_checked(files, |_| Ok(()))
-}
-
-#[cfg(feature = "vault")]
-fn apply_files_checked(
-    files: &[(PathBuf, Vec<u8>, u32)],
-    before_apply: impl Fn(usize) -> std::io::Result<()>,
-) -> Outcome {
-    let mut prepared = Vec::new();
-    let mut originals = Vec::new();
-    for (path, bytes, mode) in files {
-        writable_destination(path)?;
-        let old = match fs::read(path) {
-            Ok(bytes) => Some((
-                zeroize::Zeroizing::new(bytes),
-                fs::metadata(path)?.permissions(),
-            )),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        fs::create_dir_all(
-            path.parent()
-                .ok_or_else(|| Failure::Other("Missing parent.".into()))?,
-        )?;
-        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(*mode))?;
-        temp.write_all(bytes)?;
-        temp.as_file().sync_all()?;
-        prepared.push(temp);
-        originals.push(old);
-    }
-    for (index, temp) in prepared.iter().enumerate() {
-        if let Err(error) =
-            before_apply(index).and_then(|()| fs::rename(temp.path(), &files[index].0))
-        {
-            let mut rollback_failed = false;
-            for n in (0..index).rev() {
-                let path = &files[n].0;
-                let restored = match &originals[n] {
-                    Some((bytes, permissions)) => (|| -> std::io::Result<()> {
-                        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-                        temp.as_file().set_permissions(permissions.clone())?;
-                        temp.write_all(bytes)?;
-                        temp.as_file().sync_all()?;
-                        fs::rename(temp.path(), path)
-                    })(),
-                    None => fs::remove_file(path),
-                };
-                rollback_failed |= restored.is_err();
-            }
-            if rollback_failed {
-                return Err(Failure::Other(
-                    "Setup failed and rollback is incomplete. Review host files before retrying."
-                        .into(),
-                ));
-            }
-            return Err(error.into());
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "vault")]
-#[allow(clippy::too_many_arguments)]
-fn stage_connection(
-    host: Host,
-    mcp_wrapper: &Path,
-    hook_wrapper: &Path,
-    mcp: &Path,
-    hook: &Path,
-    token: &SecretText,
-    config: &Path,
-    hooks: &Path,
-    identity_path: &Path,
-    identity: Option<&str>,
-) -> Outcome {
-    let wrapper_dir = mcp_wrapper
-        .parent()
-        .ok_or_else(|| Failure::Other("Missing wrapper directory.".into()))?;
-    fs::create_dir_all(wrapper_dir)?;
-    fs::set_permissions(wrapper_dir, fs::Permissions::from_mode(0o700))?;
-    let scratch = tempfile::tempdir()?;
-    let staged_mcp = scratch.path().join("mcp.sh");
-    let staged_hook = scratch.path().join("hook.sh");
-    write_wrapper(&staged_mcp, mcp, token)?;
-    write_wrapper(&staged_hook, hook, token)?;
-    let staged_hooks = scratch.path().join("hooks.json");
-    fs::write(&staged_hooks, read_optional_config(hooks)?)?;
-    merge_hook(&staged_hooks, hook_wrapper)?;
-    if host == Host::Claude {
-        claude_timeout(&staged_hooks, true)?;
-    }
-    let current = read_optional_config(config)?;
-    let config_bytes = if host == Host::Claude {
-        let mut root: serde_json::Value = if current.trim().is_empty() {
-            serde_json::json!({})
-        } else {
-            serde_json::from_str(&current)
-                .map_err(|_| Failure::Other("Invalid Claude config.".into()))?
-        };
-        if root.get("mcpServers").is_none() {
-            root["mcpServers"] = serde_json::json!({});
-        }
-        root["mcpServers"]["apassy"] =
-            serde_json::json!({"type":"stdio", "command":mcp_wrapper, "args":[], "env":{}});
-        serde_json::to_vec_pretty(&root).map_err(|e| Failure::Other(e.to_string()))?
-    } else {
-        let section = codex_section(mcp_wrapper);
-        if codex_section_present(&current, &section)? {
-            migrate_codex_timeout(&current).into_bytes()
-        } else {
-            format!("{current}\n{section}").into_bytes()
-        }
-    };
-    let mut files = vec![
-        (mcp_wrapper.to_owned(), fs::read(staged_mcp)?, 0o700),
-        (hook_wrapper.to_owned(), fs::read(staged_hook)?, 0o700),
-        (config.to_owned(), config_bytes, 0o600),
-        (hooks.to_owned(), fs::read(staged_hooks)?, 0o600),
-    ];
-    files.push((identity_path.to_owned(), serde_json::to_vec(&serde_json::json!({"agent_id":identity, "host":host.id(), "version":env!("CARGO_PKG_VERSION")})).unwrap(), 0o600));
-    files.push((
-        wrapper_dir.join(format!(
-            "hook-health-{}.json",
-            if host == Host::Claude {
-                "claude-code"
-            } else {
-                "codex"
-            }
-        )),
-        b"{}".to_vec(),
-        0o600,
-    ));
-    let result = apply_files(&files);
-    use zeroize::Zeroize;
-    for (_, bytes, _) in &mut files {
-        bytes.zeroize();
-    }
-    result
-}
-
-#[cfg(not(feature = "vault"))]
-#[allow(clippy::too_many_arguments)]
-fn stage_connection(
-    _: Host,
-    _: &Path,
-    _: &Path,
-    _: &Path,
-    _: &Path,
-    _: &SecretText,
-    _: &Path,
-    _: &Path,
-    _: &Path,
-    _: Option<&str>,
-) -> Outcome {
-    Err(Failure::Other(
-        "Connection setup requires a vault-enabled build.".into(),
-    ))
 }
 
 #[cfg(all(test, feature = "vault"))]
@@ -1799,34 +1166,25 @@ mod transaction_tests {
     #[test]
     fn repair_recreates_missing_hook_without_touching_catalog() {
         let dir = tempfile::tempdir().unwrap();
-        let mcp = dir.path().join("mcp.sh");
-        let hook = dir.path().join("hook.sh");
-        let config = dir.path().join("config.toml");
-        let hooks = dir.path().join("hooks.json");
+        let paths = SetupPaths::in_home(dir.path(), dir.path());
+        let mcp = paths.wrapper(Host::Codex, "mcp");
+        let hook = paths.wrapper(Host::Codex, "hook");
         stage_connection(
+            &paths,
             Host::Codex,
-            &mcp,
-            &hook,
             Path::new("/bin/true"),
             Path::new("/bin/true"),
             &SecretText::new("apassy_agt_synthetic".into()),
-            &config,
-            &hooks,
-            &dir.path().join("identity.json"),
             Some("42"),
         )
         .unwrap();
         fs::remove_file(&hook).unwrap();
         stage_connection(
+            &paths,
             Host::Codex,
-            &mcp,
-            &hook,
             Path::new("/bin/true"),
             Path::new("/bin/true"),
             &SecretText::new("apassy_agt_synthetic".into()),
-            &config,
-            &hooks,
-            &dir.path().join("identity.json"),
             Some("42"),
         )
         .unwrap();

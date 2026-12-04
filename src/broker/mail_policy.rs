@@ -631,6 +631,7 @@ fn audit(
             at: entry.at,
             request: "mail_send".to_owned(),
             agent: agent.id.to_string(),
+            agent_id: agent.id,
             action: "change".to_owned(),
             route: if id.is_none() && outcome.allowed() {
                 "Refused"

@@ -871,6 +871,7 @@ fn call(
         at: super::learning::now(),
         request: "connector".to_owned(),
         agent: checked.agent.name.clone(),
+        agent_id: checked.agent.id,
         items: vec![crate::decision_log::Item {
             id: item_id,
             name: checked.name.clone(),
@@ -1326,6 +1327,7 @@ pub(crate) fn record_mail_task_review(
         at: super::learning::now(),
         request: "mail_task_review".into(),
         agent: agent_name,
+        agent_id: task.binding.agent_id,
         items: vec![crate::decision_log::Item {
             id: task.draft.item_id,
             name: String::new(),
@@ -1380,6 +1382,7 @@ fn check_call(
             at: super::learning::now(),
             request: "connector".to_owned(),
             agent: agent.name.clone(),
+            agent_id: agent.id,
             items: vec![crate::decision_log::Item {
                 id: item_id,
                 name: String::new(),
