@@ -121,16 +121,15 @@ struct ActivityDetailView: View {
 
     var body: some View {
         Form {
-            Section {
-                HStack(spacing: 10) {
-                    OutcomeMark(mark: event.mark).font(.title2)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(event.outcome).font(.title3.weight(.semibold))
+            Section {} header: {
+                PageHeader(title: event.outcome) {
+                    AgentMark(name: event.agent ?? event.kind, remote: event.remoteAgent, size: 52)
+                } line: {
+                    HStack(spacing: 4) {
+                        OutcomeMark(mark: event.mark)
                         Text(event.date, format: .dateTime.weekday(.wide).day().month(.wide).hour().minute().second())
-                            .foregroundStyle(.secondary)
                     }
                 }
-                .padding(.vertical, 2)
             }
             Section {
                 LabeledContent("Event", value: event.kind)
@@ -138,7 +137,7 @@ struct ActivityDetailView: View {
                     LabeledContent("Agent") {
                         HStack(spacing: 4) {
                             Text(agent)
-                            if event.remoteAgent { Image(systemName: "cloud").help("A remote agent") }
+                            if event.remoteAgent { TagLabel(text: "Remote") }
                         }
                     }
                 }
@@ -147,14 +146,7 @@ struct ActivityDetailView: View {
                     LabeledContent("Credential") {
                         HStack(spacing: 6) {
                             Text(credential)
-                            if event.production {
-                                Text("Production")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.red)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .overlay(Capsule().strokeBorder(.red.opacity(0.6)))
-                            }
+                            if event.production { ProductionLabel() }
                         }
                     }
                 }

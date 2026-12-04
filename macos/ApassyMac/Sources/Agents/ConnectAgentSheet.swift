@@ -71,7 +71,7 @@ private struct StepHeader: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Step \(step) of 3")
-            Text(title).font(.title2.weight(.semibold))
+            Text(title).font(.headline)
             Text(subtitle)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -373,7 +373,7 @@ private struct ChooseCredentialsSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Choose What \(target.name) Can See").font(.title2.weight(.semibold))
+            Text("Choose What \(target.name) Can See").font(.headline)
             Text("It sees the names, never the values. Every use still asks the bouncer.")
                 .foregroundStyle(.secondary)
             TextField("Search", text: $search, prompt: Text("Search"))
