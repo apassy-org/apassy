@@ -36,7 +36,7 @@ impl From<&SetupPaths> for HostDirs {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct HostHealth {
     pub mcp: bool,
     pub hook: bool,
@@ -51,6 +51,9 @@ pub struct HostHealth {
 pub fn host_health(dirs: &HostDirs, host: Host) -> HostHealth {
     use std::os::unix::fs::PermissionsExt;
     let home = dirs.home.as_path();
+    if home.as_os_str().is_empty() {
+        return HostHealth::default();
+    }
     let dir = home.join(".config/apassy");
     let executable = |name: &str| {
         std::fs::metadata(dir.join(format!("apassy-{name}-{}.sh", host.id())))
