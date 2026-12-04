@@ -74,4 +74,20 @@ final class DecisionsUITests: UITestCase {
         XCTAssertTrue(field.waitForNonExistence(timeout: 3), "the right one answers")
         shot("question window: next question")
     }
+
+    /// History: the list's Scope menu stays over the list, without a dead More Answers.
+    func testHistoryKeepsTheToolbar() {
+        launch(["-ApassyDemoPlace", "decisions"])
+        let scope = mainWindow.menuButtons["Scope"].firstMatch
+        XCTAssertTrue(scope.waitForExistence(timeout: 5))
+        let frame = scope.frame
+        segment("History", in: mainWindow).click()
+        let past = mainWindow.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'past.'")).firstMatch
+        XCTAssertTrue(past.waitForExistence(timeout: 5), "History lists past decisions")
+        past.click()
+        sleep(1)
+        XCTAssertEqual(scope.frame, frame, "Scope stays put on a History item")
+        XCTAssertFalse(mainWindow.menuButtons["More Answers"].exists, "no More Answers for a past decision")
+        shot("decisions: history item")
+    }
 }

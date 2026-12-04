@@ -160,6 +160,7 @@ private struct HistorySections: View {
                 Section(group.title) {
                     ForEach(group.rows) { row in
                         HistoryRowView(row: row).tag("past:\(row.id)")
+                            .accessibilityIdentifier("past.\(row.id)")
                     }
                 }
             }
@@ -344,10 +345,15 @@ struct DecisionDetailView: View {
             }
         }
         .id(model.selection)
-        // Always there, off without stricter answers: the list's button stays over the list.
+        // Always an item here, so the list's button stays over the list: More Answers of a
+        // question that has them, else nothing.
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                MoreAnswersMenu(decision: model.selectedDecision, disconnecting: $disconnecting)
+            if let decision = model.selectedDecision, let answers = decision.question?.answers, answers.hasStricter {
+                ToolbarItem(placement: .primaryAction) {
+                    MoreAnswersMenu(decision: decision, answers: answers, disconnecting: $disconnecting)
+                }
+            } else {
+                ToolbarPlaceholder()
             }
         }
         .confirmationDialog("Disconnect “\(disconnecting?.agent ?? "")”?",
@@ -360,32 +366,29 @@ struct DecisionDetailView: View {
     }
 }
 
-/// The stricter answers of a question (they need no owner check); off for anything else.
+/// The stricter answers of a question (they need no owner check).
 private struct MoreAnswersMenu: View {
     @Environment(DecisionsModel.self) private var model
-    let decision: Decision?
+    let decision: Decision
+    let answers: DecisionQuestion.Answers
     @Binding var disconnecting: Decision?
 
     var body: some View {
-        let answers = decision?.question?.answers
         Menu {
-            if let decision, let answers {
-                if answers.never {
-                    Button("Never for \(decision.agent)") { send(decision, "never") }
-                }
-                if answers.alwaysAsk {
-                    Button("Always Ask for \(decision.agent)") { send(decision, "always_ask") }
-                }
-                if answers.disconnect {
-                    Divider()
-                    Button("Disconnect \(decision.agent)…", role: .destructive) { disconnecting = decision }
-                }
+            if answers.never {
+                Button("Never for \(decision.agent)") { send(decision, "never") }
+            }
+            if answers.alwaysAsk {
+                Button("Always Ask for \(decision.agent)") { send(decision, "always_ask") }
+            }
+            if answers.disconnect {
+                Divider()
+                Button("Disconnect \(decision.agent)…", role: .destructive) { disconnecting = decision }
             }
         } label: {
             Label("More Answers", systemImage: "ellipsis.circle")
         }
         .help("Stricter answers for this agent")
-        .disabled(answers?.hasStricter != true)
     }
 
     private func send(_ decision: Decision, _ answer: String) {

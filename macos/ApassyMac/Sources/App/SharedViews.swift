@@ -69,3 +69,28 @@ private struct ProductionStyle: LabelStyle {
         }
     }
 }
+
+/// The toolbar item of a detail column with no action of its own: with an item there,
+/// macOS keeps the list column's buttons over the list instead of moving them over the
+/// detail. Nothing to see or to click: no glass behind it on macOS 26 and later.
+struct ToolbarPlaceholder: ToolbarContent {
+    var body: some ToolbarContent {
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            item.sharedBackgroundVisibility(.hidden)
+        } else {
+            item
+        }
+        #else
+        item
+        #endif
+    }
+
+    private var item: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            Color.clear
+                .frame(width: 1, height: 1)
+                .accessibilityHidden(true)
+        }
+    }
+}

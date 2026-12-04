@@ -251,9 +251,14 @@ struct AgentDetailView: View {
 
     var body: some View {
         page
-            // Always there, off without an agent: the list's button stays over the list.
+            // Always an item here, so the list's button stays over the list: More of the
+            // agents (off without one), nothing for an event of Activity.
             .toolbar {
-                ToolbarItem(placement: .primaryAction) { AgentMoreMenu(detail: shownAgent) }
+                if model.mode == .agents {
+                    ToolbarItem(placement: .primaryAction) { AgentMoreMenu(detail: shownAgent) }
+                } else {
+                    ToolbarPlaceholder()
+                }
             }
     }
 

@@ -57,4 +57,23 @@ final class AgentsUITests: UITestCase {
         app.buttons["Disconnect"].firstMatch.click()
         XCTAssertTrue(disconnected("Claude Code").waitForExistence(timeout: 5), "Claude Code is disconnected")
     }
+
+    /// Activity: the list's buttons stay over the list, and the detail has no dead control.
+    func testActivityKeepsTheToolbarAndHasNoDeadMenu() {
+        launch(["-ApassyDemoPlace", "agents"])
+        let connect = mainWindow.buttons["Connect an Agent…"].firstMatch
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+        segment("Activity", in: mainWindow).click()
+        let event = mainWindow.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'activity.'")).firstMatch
+        XCTAssertTrue(event.waitForExistence(timeout: 5), "Activity lists events")
+        // Activity adds its Filter beside it, over the list (the rows end where the list does).
+        let frame = connect.frame
+        XCTAssertLessThanOrEqual(frame.maxX, event.frame.maxX + 20, "Connect an Agent is over the list")
+        XCTAssertFalse(mainWindow.menuButtons["More"].exists, "no agent menu under Activity")
+        event.click()
+        sleep(1)
+        XCTAssertEqual(connect.frame, frame, "Connect an Agent stays put with an event")
+        XCTAssertFalse(mainWindow.menuButtons["More"].exists, "no agent menu for an event")
+        shot("agents: activity event")
+    }
 }

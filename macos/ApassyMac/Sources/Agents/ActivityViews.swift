@@ -90,6 +90,7 @@ private struct ActivityRow: View {
         }
         .frame(minHeight: 36)
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("activity.\(event.key)")
     }
 }
 
