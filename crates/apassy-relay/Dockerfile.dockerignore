@@ -20,6 +20,8 @@
 !crates/apassy-app/Cargo.toml
 !crates/apassy-app/src/
 !crates/apassy-app/tests/
+!crates/apassy-desktop-core/Cargo.toml
+!crates/apassy-desktop-core/src/
 !crates/apassy-spawn/Cargo.toml
 !crates/apassy-spawn/src/
 !crates/apassy-relay/Cargo.toml

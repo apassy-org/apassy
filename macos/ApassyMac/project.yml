@@ -3,6 +3,12 @@
 #   scripts/build-mac-native.sh          # the Rust backend, then the app (macos/ApassyMac/build)
 #   cd macos/ApassyMac && xcodegen generate --spec project.yml
 #
+# Two targets of the same sources:
+# - ApassyMac: "Apassy Preview" (com.wydrox.apassy.native-preview), for development. It
+#   starts only while Apassy is closed (the same data folder).
+# - Apassy: the shipped app (com.wydrox.apassy, executable `apassy`, packaging/Info.plist).
+#   scripts/build-app.sh puts its executable into Apassy.app and signs the bundle.
+#
 # Without the backend (build/Native.generated.xcconfig is missing) the app builds with the
 # synthetic demo only. The project is committed, as ios/ApassyCompanion's is.
 name: ApassyMac
@@ -43,3 +49,17 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.wydrox.apassy.native-preview
         PRODUCT_NAME: Apassy Preview
+  Apassy:
+    type: application
+    platform: macOS
+    sources:
+      - Sources
+      - path: ../../packaging/AppIcon.icns
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wydrox.apassy
+        PRODUCT_NAME: Apassy
+        # The app is also the `apassy` command line (Main.swift).
+        EXECUTABLE_NAME: apassy
+        INFOPLIST_FILE: ../../packaging/Info.plist

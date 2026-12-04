@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// The native Mac window (ADR 0050): SwiftUI over the Rust desktop backend in this process.
-@main
+/// `Main` starts it when the executable runs without a command.
 struct ApassyMacApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
 

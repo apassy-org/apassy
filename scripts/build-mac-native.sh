@@ -4,6 +4,10 @@
 #
 #   scripts/build-mac-native.sh              # release backend, Release app
 #   APASSY_CORE_PROFILE=dev scripts/build-mac-native.sh
+#   APASSY_MAC_SCHEME=Apassy scripts/build-mac-native.sh
+#                                            # the shipped app, macos/ApassyMac/build/Apassy.app
+#                                            # (com.wydrox.apassy, executable `apassy`), signed
+#                                            # ad hoc: scripts/build-app.sh takes its executable
 #
 # A dev backend honors APASSY_DEBUG_DATA_DIR (src/paths.rs): use it to try the window on a
 # synthetic vault. A release backend opens the owner's real data folder, so the window
@@ -15,6 +19,12 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
 profile=${APASSY_CORE_PROFILE:-release}
+scheme=${APASSY_MAC_SCHEME:-ApassyMac}
+case "$scheme" in
+    ApassyMac) product="Apassy Preview" ;;
+    Apassy) product=Apassy ;;
+    *) echo "build-mac-native: APASSY_MAC_SCHEME must be ApassyMac or Apassy" >&2; exit 2 ;;
+esac
 dir=$([ "$profile" = dev ] && echo debug || echo "$profile")
 target=aarch64-apple-darwin
 export MACOSX_DEPLOYMENT_TARGET=15.0
@@ -43,8 +53,8 @@ SWIFT_INCLUDE_PATHS = \$(inherited) \$(PROJECT_DIR)/../../crates/apassy-desktop-
 SWIFT_ACTIVE_COMPILATION_CONDITIONS = \$(inherited) APASSY_FFI
 XCCONFIG
 
-xcodebuild -project "$app/ApassyMac.xcodeproj" -scheme ApassyMac -configuration Release \
+xcodebuild -project "$app/ApassyMac.xcodeproj" -scheme "$scheme" -configuration Release \
     -derivedDataPath "$out/DerivedData" build | tail -1
-rm -rf "$out/Apassy Preview.app"
-cp -R "$out/DerivedData/Build/Products/Release/Apassy Preview.app" "$out/"
-echo "build-mac-native: $out/Apassy Preview.app ($profile backend)"
+rm -rf "${out:?}/$product.app"
+cp -R "$out/DerivedData/Build/Products/Release/$product.app" "$out/"
+echo "build-mac-native: $out/$product.app ($profile backend)"

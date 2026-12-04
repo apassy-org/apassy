@@ -10,6 +10,7 @@ description = "The Apassy desktop backend as a C library for the native Mac wind
 
 # The native Mac window (macos/ApassyMac) links the static library into its own process:
 # the owner channel stays in one process (ADR 0050). scripts/build-mac-native.sh builds it.
+# The window's executable is also the `apassy` command line (`apassy_desktop_cli_main`).
 [lib]
 name = "apassy_desktop"
 crate-type = ["staticlib", "rlib"]
@@ -19,7 +20,13 @@ crate-type = ["staticlib", "rlib"]
 # passes it to the egui window (ADR 0037, cloud slice, decision 1).
 apassy = { path = "../..", features = ["vault", "desktop"] }
 apassy-relay = { path = "../apassy-relay" }
+# The owner diagnostics sink (src/owner_diagnostics.rs), as crates/apassy-app has it.
+tracing = "=0.1.44"
 zeroize = "=1.9.0"
+
+[dev-dependencies]
+# The tests of crates/apassy-app/src/owner.rs, which this crate compiles too.
+tempfile = "=3.27.0"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

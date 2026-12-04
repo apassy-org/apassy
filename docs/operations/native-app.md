@@ -35,7 +35,7 @@ The protocol is one JSON line in and one JSON line out.
 
 | Path in `Apassy.app/Contents` | Program | Bundle ID or signing ID | Entitlements |
 | --- | --- | --- | --- |
-| `MacOS/apassy` | Rust desktop app, main executable | `com.wydrox.apassy` | none. With the provider: AutoFill, and the profile in `embedded.provisionprofile` |
+| `MacOS/apassy` | The SwiftUI app (`macos/ApassyMac`, target `Apassy`) with the Rust desktop backend linked in (`crates/apassy-desktop-core`, ADR 0050), main executable. Without a command it opens the window; with one it is the `apassy` command line (`apassy_desktop_cli_main`) | `com.wydrox.apassy` | none. With the provider: AutoFill, and the profile in `embedded.provisionprofile` |
 | `MacOS/apassy-mcp` | Rust MCP adapter for agents | `com.wydrox.apassy.mcp` | none |
 | `MacOS/apassy-browser-guard` | Swift caller check of the browser host (`native/ApassyBrowserGuard`) | `com.wydrox.apassy.browser-guard` | none |
 | `MacOS/apassy-helper` | Swift helper: `authenticate`, clipboard, iCloud status | `com.wydrox.apassy.helper` | none |
@@ -67,14 +67,14 @@ scripts/build-app.sh
 
 The script:
 
-1. Selects the only valid "Apple Development" identity, or `APASSY_SIGN_IDENTITY`. It refuses ad hoc signing.
+1. Selects the only valid "Apple Development" identity, or `APASSY_SIGN_IDENTITY`. `APASSY_SIGN_IDENTITY=-` signs ad hoc, for a local check of the bundle only: the helpers refuse an app without a team, so the script skips the checks that need a signed parent (the helpers under the signed probe and `apassy --notify-check`), and the app is not for installing.
 2. Finds a profile for the keychain helper: `APASSY_KEYCHAIN_PROFILE`, or a valid profile in the Xcode profile folders. It checks the platform, team, App ID, expiry, keychain group, this Mac, and the signing certificate.
 3. Builds the credential provider. It runs `scripts/build-credential-provider.sh --sign <identity> --with-passwords-and-codes`, with the two provider profiles when they are set. It reads `target/credential-provider/provider-status.txt`. The result is `included` or `not included`. See [Credential provider variants](#credential-provider-variants).
-4. Runs `cargo build --release --locked --features desktop,vault --bin apassy --bin apassy-mcp --bin apassy-hook --bin apassy-sandbox --bin apassy-browser-host`. With `APASSY_PREBUILT_DIR`, it checks the CI artifact and skips this build.
+4. Builds the Rust tools (`apassy-mcp`, `apassy-hook`, `apassy-sandbox`, `apassy-browser-host`) with `cargo build --release --locked`, and the main executable with `APASSY_MAC_SCHEME=Apassy scripts/build-mac-native.sh`: the static Rust backend (release profile, with the build identity), then the Release build of the SwiftUI target `Apassy`. It takes `Contents/MacOS/apassy` from that app; `packaging/Info.plist`, the icon, and the signature are its own. With `APASSY_PREBUILT_DIR`, it checks the CI artifact (the same five executables) and skips both builds.
 5. Builds the helper with `xcrun --sdk macosx swiftc -O -swift-version 5 -warnings-as-errors -target arm64-apple-macos15.0`, without `-D APASSY_HELPER_DEV`. It builds the notifier the same way from `native/ApassyNotify/*.swift` and the shared `Protocol.swift` and `Caller.swift`. It builds the browser guard with Swift 6. It fails when the helper or the notifier contains the development override `APASSY_HELPER_DEV_ANY_CALLER`. It builds the caller probe (`native/ApassyCallerProbe/main.swift`) in a temporary directory. The probe never goes into the bundle.
 6. Assembles the bundle in `target/app-stage`. With the provider, it copies the bridge to `Contents/MacOS`, the extension to `Contents/PlugIns`, and the profile of the main app to `Contents/embedded.provisionprofile`. It signs from the inside out and verifies with `codesign --verify --deep --strict`. The bridge and the extension keep the signatures that the provider script made. The notifier gets `packaging/ApassyNotify-Info.plist` and a bundle-level signature, so its signing identifier is its bundle ID. The main app gets the empty `packaging/Apassy.entitlements`, or with the provider the generated `Apassy-provider.entitlements`.
 7. Checks the hardened runtime flag, the team, the strict signature, and the entitlements of each program. The notifier and the programs in `Contents/MacOS`, except the main app and the bridge, must have no entitlements. The main app, and with the provider the bridge and the extension, must have exactly the entitlements of their variant. The script fails when a program has `get-task-allow`, `disable-library-validation`, `allow-dyld-environment-variables`, `allow-unsigned-executable-memory`, or `allow-jit`. The bundle must have 9 programs without the provider and 11 with it.
-8. Runs the signed programs: `apassy --smoke-test`, `apassy-mcp --version`, the browser host, and the caller checks of the helpers and the notifier (see [Caller check](#caller-check)). With the provider, it also runs the bridge from the shell and from signed probe parents. The notifier requests of the script never ask for permission and never post.
+8. Runs the signed programs: `apassy --smoke-test`, `apassy --version` (the command line of the SwiftUI app), `apassy-mcp --version`, the browser host, and the caller checks of the helpers and the notifier (see [Caller check](#caller-check)). With the provider, it also runs the bridge from the shell and from signed probe parents. The notifier requests of the script never ask for permission and never post.
 9. Runs the agent profile with the signed bundle: the helpers, the notifier, the browser host, the browser guard, the bridge, the extension, and the main program do not start, `open` of the notifier bundle fails, `apassy-mcp` starts, a copy of the keychain helper fails, and a copy that exists outside the bundle refuses the caller.
 10. Moves the bundle to `target/Apassy.app`.
 
@@ -92,7 +92,7 @@ The script uses `xcrun --sdk macosx`, which selects the Xcode MacOSX26.2 SDK.
 | Variable or flag | Effect |
 | --- | --- |
 | `--provision` | Runs Xcode automatic signing for `native/ApassyKeychain/ApassyKeychain.xcodeproj` with `-allowProvisioningUpdates`. This registers the App ID and gets a development profile. It needs an Apple ID in Xcode. |
-| `APASSY_SIGN_IDENTITY` | SHA-1 or name of the signing identity. |
+| `APASSY_SIGN_IDENTITY` | SHA-1 or name of the signing identity. `-` signs ad hoc: a local check only (step 1). |
 | `APASSY_KEYCHAIN_PROFILE` | Path to a macOS development profile for the keychain helper. |
 | `APASSY_TEAM_ID` | Team for `--provision`. Default: the team (OU) of the certificate. |
 | `APASSY_KEYCHAIN_BUNDLE_ID` | Bundle ID and App ID of the keychain helper. Default: `com.wydrox.apassy.keychain`. |
