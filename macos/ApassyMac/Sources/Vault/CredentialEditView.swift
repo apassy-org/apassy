@@ -43,9 +43,13 @@ struct CredentialEditView: View {
                 .padding(.top, 18)
             Form {
                 Section {
-                    TextField("Name", text: $name)
+                    // `axis: .vertical`: a single-line field takes its text's width in a
+                    // grouped form and grew past the row; this one wraps inside it.
+                    TextField("Name", text: $name, axis: .vertical)
+                        .lineLimit(1...3)
                     ForEach(form.fields, id: \.key) { field in
-                        TextField(field.label, text: fieldBinding(field.key), prompt: placeholder(field.key))
+                        TextField(field.label, text: fieldBinding(field.key), prompt: placeholder(field.key), axis: .vertical)
+                            .lineLimit(1...3)
                     }
                 } header: {
                     Text(form.kindLabel)
@@ -64,8 +68,10 @@ struct CredentialEditView: View {
                 }
                 customDetails
                 Section("Agent Settings") {
-                    TextField("Service", text: $service, prompt: Text("stripe, github, supabase…"))
-                    TextField("Project", text: $project, prompt: Text("shop"))
+                    TextField("Service", text: $service, prompt: Text("stripe, github, supabase…"), axis: .vertical)
+                        .lineLimit(1...3)
+                    TextField("Project", text: $project, prompt: Text("shop"), axis: .vertical)
+                        .lineLimit(1...3)
                 }
                 Section("Notes") {
                     TextEditor(text: $notes)

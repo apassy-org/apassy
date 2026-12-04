@@ -122,6 +122,37 @@ final class CredentialsUITests: UITestCase {
         XCTAssertTrue(credential("GitHub").exists, "nothing was saved")
     }
 
+    /// A long value wraps inside its row: no field of Edit or New Credential grows past
+    /// the sheet (a single-line field took its text's width in a grouped form).
+    func testLongValuesStayInsideTheirRows() {
+        launch(["-ApassyDemoLong", "-ApassyDemoEdit"])
+        let sheet = mainWindow.sheets.firstMatch
+        XCTAssertTrue(text(in: sheet, "BEGINSWITH", "Edit “GitHub Enterprise").waitForExistence(timeout: 5), "the edit sheet opens")
+        let fields = sheet.textFields
+        until("the fields show") { fields.count >= 2 }
+        shot("credentials: edit, long values")
+        for index in 0..<2 {
+            let field = fields.element(boundBy: index)
+            XCTAssertLessThanOrEqual(field.frame.maxX, sheet.frame.maxX - 16, "field \(index) stays inside its row")
+        }
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 3))
+
+        app.typeKey("n", modifierFlags: .command)
+        XCTAssertTrue(sheet.waitForExistence(timeout: 3))
+        segment("Login", in: sheet).click()
+        let name = sheet.textFields.firstMatch
+        XCTAssertTrue(name.waitForExistence(timeout: 3))
+        name.click()
+        name.typeText("A very long credential name that keeps going past the width of the row")
+        let password = sheet.secureTextFields.firstMatch
+        password.click()
+        password.typeText("a-very-long-password-value-that-keeps-going-past-the-width-of-the-row-0123456789")
+        shot("credentials: new, long values")
+        XCTAssertLessThanOrEqual(name.frame.maxX, sheet.frame.maxX - 16, "the name stays inside its row")
+        XCTAssertLessThanOrEqual(password.frame.maxX, sheet.frame.maxX - 16, "the password stays inside its row")
+    }
+
     func testDeleteConfirmationCancelThenDelete() {
         launch()
         select("Netflix")

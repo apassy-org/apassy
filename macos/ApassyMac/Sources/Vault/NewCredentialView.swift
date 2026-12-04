@@ -178,9 +178,13 @@ struct NewCredentialView: View {
         }
         if let form, form.kind == itemKind {
             Section {
-                TextField("Name", text: $name, prompt: Text(form.namePlaceholder))
+                // `axis: .vertical`: a long value wraps inside the row (a single-line field
+                // takes its text's width in a grouped form and grew past the row).
+                TextField("Name", text: $name, prompt: Text(form.namePlaceholder), axis: .vertical)
+                    .lineLimit(1...3)
                 ForEach(form.fields, id: \.key) { field in
-                    TextField(field.label, text: fieldBinding(field.key), prompt: Text(placeholder(field)))
+                    TextField(field.label, text: fieldBinding(field.key), prompt: Text(placeholder(field)), axis: .vertical)
+                        .lineLimit(1...3)
                 }
             }
             Section("Secret") {
@@ -189,7 +193,8 @@ struct NewCredentialView: View {
                         HStack {
                             Group {
                                 if showPassword {
-                                    TextField("Password", text: secretBinding(secret.key), prompt: Text("Required"))
+                                    TextField("Password", text: secretBinding(secret.key), prompt: Text("Required"), axis: .vertical)
+                                        .lineLimit(1...3)
                                 } else {
                                     SecureField("Password", text: secretBinding(secret.key), prompt: Text("Required"))
                                 }
@@ -215,8 +220,10 @@ struct NewCredentialView: View {
                 }
             }
             Section {
-                TextField("Service", text: $service, prompt: Text("stripe, github, supabase…"))
-                TextField("Project", text: $project, prompt: Text("shop"))
+                TextField("Service", text: $service, prompt: Text("stripe, github, supabase…"), axis: .vertical)
+                    .lineLimit(1...3)
+                TextField("Project", text: $project, prompt: Text("shop"), axis: .vertical)
+                    .lineLimit(1...3)
             } header: {
                 Text("Agent Settings")
             } footer: {
