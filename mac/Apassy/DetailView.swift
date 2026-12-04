@@ -11,8 +11,10 @@ struct DetailView: View {
     var body: some View {
         Form {
             Section {
-                ForEach(item.secretFields) { field in maskedRow(field.label) }
-                ForEach(hiddenDetails) { detail in maskedRow(detail.label) }
+                ForEach(item.secretFields.filter { field in !hiddenDetails.contains { $0.name == field.name } }) { field in
+                    maskedRow(field.name, label: field.label)
+                }
+                ForEach(hiddenDetails) { detail in maskedRow(detail.name, label: detail.label) }
                 visibleRow("Username", item.username)
                 visibleRow("Website", item.website)
             } header: {
@@ -23,6 +25,7 @@ struct DetailView: View {
                         Text(item.kind.title).font(.body).foregroundStyle(.secondary)
                     }
                     Spacer()
+                    ItemHeaderActions(item: item)
                 }
                 .padding(.bottom, DS.s2)
                 .textCase(nil)
@@ -35,18 +38,17 @@ struct DetailView: View {
                 if item.service != item.host { visibleRow("Service", item.service) }
                 visibleRow("Project", item.project)
                 visibleRow("Notes", item.notes)
+                ItemProductionRow(item: item)
                 if item.archived { LabeledContent("Status", value: "Archived") }
             }
             ItemActions(session: session, item: item)
         }
         .formStyle(.grouped)
+        .modifier(ItemActionsSheets(item: item))
     }
 
-    private func maskedRow(_ label: String) -> some View {
-        fieldRow(label, "••••••••••••", mono: true)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(label)
-            .accessibilityValue("Hidden")
+    private func maskedRow(_ name: String, label: String) -> some View {
+        ItemSecretRow(item: item, field: name, label: label)
     }
 
     @ViewBuilder private func visibleRow(_ label: String, _ value: String) -> some View {

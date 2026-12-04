@@ -1,0 +1,126 @@
+import Foundation
+import Testing
+@testable import ApassyMacKit
+
+@Test func sendsOnlyHexAndConsumesEachSecretInputOnce() throws {
+    let source = "synthetic \"\\\né"
+    let bytes = Array(source.utf8)
+    let hex = bytes.map { String(format: "%02x", $0) }.joined()
+    let secret = SecretInput(source)
+    let request = ItemRequest(op: "item_create", draft: ItemDraft())
+    let input = try request.bytes(secrets: [.token: secret], detailSecrets: [nil, SecretInput(source)])
+    try input.consume { buffer in
+        let data = Data(buffer.dropLast())
+        let rawSecretFound = data.range(of: Data(bytes)) != nil
+        #expect(!rawSecretFound)
+        let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect((object["secrets"] as? [String: String])?["token"] == hex)
+        let details = try #require(object["detail_secrets"] as? [Any])
+        #expect(details.first is NSNull)
+        #expect(details.last as? String == hex)
+        #expect(buffer.last == 0)
+    }
+    #expect(throws: CoreError.self) { try request.bytes(secrets: [.token: secret]) }
+    #expect(throws: CoreError.self) { try input.consume { _ in () } }
+}
+
+@Test func erasesItemBytesBeforeReleasingStorage() {
+    var bytes = Array("synthetic erase check".utf8)
+    zeroItemBytes(&bytes)
+    #expect(bytes.count == 21)
+    #expect(bytes.allSatisfy { $0 == 0 })
+}
+
+@Test func deleteConfirmationHasNoReturnAction() {
+    #expect(!ItemConfirmation.delete.allowsDefaultAction)
+    #expect(ItemConfirmation.archive.allowsDefaultAction)
+}
+
+@MainActor
+@Test func fakeOwnerCheckRevealsAndClearsOnTheClockAndLock() async throws {
+    let clock = ItemTestClock()
+    let transport = FakeTransport(state: .unlocked)
+    let model = ItemEditModel(core: MacCore(transport: transport), sleep: { await clock.sleep($0) })
+    model.start()
+    defer { model.stop() }
+    await model.select(id: 12, revision: 3)
+    #expect(model.actions?.production == false)
+
+    await model.reveal(id: 12, revision: 3)
+    let check = try await waitForCheck(model)
+    #expect(check.subject == "item")
+    #expect(check.item == 12)
+    #expect(model.status == .checking(check.attempt))
+    await model.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: check.checkID)
+    let first = try #require(model.revealed)
+    #expect(first.hasValue("secret"))
+    #expect(first.withValue("secret") { $0.elementsEqual("synthetic-only".utf8) } == true)
+    #expect(await clock.advance() == .seconds(30))
+    try await waitUntil { model.revealed == nil }
+    #expect(!first.hasValue("secret"))
+
+    await model.reveal(id: 12, revision: 3)
+    let secondCheck = try await waitForCheck(model)
+    await model.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: secondCheck.checkID)
+    let second = try #require(model.revealed)
+    await transport.simulateAutoLock()
+    await model.receive(CoreEvent(topics: ["session"]))
+    #expect(model.revealed == nil)
+    #expect(!second.hasValue("secret"))
+    _ = await clock.advance()
+}
+
+@MainActor
+@Test func cancelsItemCheckWithoutDeletingOrHandlingQuestionChecks() async throws {
+    let fake = FakeTransport(state: .unlocked)
+    let core = MacCore(transport: fake)
+    let model = ItemEditModel(core: core)
+    model.start()
+    defer { model.stop() }
+
+    await model.select(id: 12, revision: 3)
+    await model.delete(id: 12, revision: 3)
+    let check = try await waitForCheck(model)
+    await fake.emitOwnerCheck(.check(OwnerCheck(
+        checkID: "different-subject", attempt: check.attempt, question: 1, method: .touchID,
+        title: "Test", reason: "Test", fresh: true, allowPassphrase: true, error: nil, subject: "question"
+    )))
+    await model.cancel(checkID: check.checkID)
+    #expect(model.ownerCheck == nil)
+    #expect(model.status == .idle)
+    #expect(try await core.item(id: 12).id == 12)
+}
+
+private actor ItemTestClock {
+    private var waits: [(Duration, CheckedContinuation<Void, Never>)] = []
+
+    func sleep(_ duration: Duration) async {
+        await withCheckedContinuation { waits.append((duration, $0)) }
+    }
+
+    func advance() async -> Duration? {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while waits.isEmpty && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        guard !waits.isEmpty else { return nil }
+        let (duration, next) = waits.removeFirst()
+        next.resume()
+        return duration
+    }
+}
+
+@MainActor
+private func waitForCheck(_ model: ItemEditModel) async throws -> OwnerCheck {
+    try await waitUntil { model.ownerCheck != nil }
+    return try #require(model.ownerCheck)
+}
+
+@MainActor
+private func waitUntil(_ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !condition() && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    try #require(condition())
+}
