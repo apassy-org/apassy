@@ -29,6 +29,15 @@ struct ApassyApp: App {
             MenuBarLabel(count: delegate.questions.waiting.count)
         }
         .menuBarExtraStyle(.window)
+
+        Settings {
+            SettingsRoot(session: model)
+        }
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                if SettingsRoot.isAvailable { SettingsLink() }
+            }
+        }
     }
 }
 

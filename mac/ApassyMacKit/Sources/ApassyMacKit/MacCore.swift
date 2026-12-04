@@ -26,7 +26,11 @@ public enum CoreError: Error, Equatable, Sendable {
     case cancelled, unavailable, needsPassphrase, transportFailed(String), `internal`(String)
 }
 
-struct CoreRequest: Codable, Sendable {
+protocol MacOperationRequest: Encodable, Sendable {
+    var op: String { get }
+}
+
+struct CoreRequest: Codable, MacOperationRequest {
     enum ID: Codable, Sendable {
         case item(Int64)
         case question(UInt64)
@@ -217,8 +221,8 @@ public actor MacCore {
         )
     }
 
-    private func call<Result: Codable>(
-        _ request: CoreRequest, passphrase: VaultPassphrase? = nil, changesSession: Bool = false
+    func call<Request: MacOperationRequest, Result: Codable>(
+        _ request: Request, passphrase: VaultPassphrase? = nil, changesSession: Bool = false
     ) async throws -> Result {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys

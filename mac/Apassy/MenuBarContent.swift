@@ -19,9 +19,18 @@ struct MenuBarContent: View {
     let questions: QuestionsModel
     let summon: (UInt64?) -> Void
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        if MenuBarRoot.isAvailable {
+            MenuBarRoot(session: session, questions: questions, summon: summon)
+        } else {
+            currentMenu
+        }
+    }
+
+    private var currentMenu: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let vault = session.session?.vault {
                 vaultRow(vault.name)
@@ -43,8 +52,12 @@ struct MenuBarContent: View {
             }
             divider
             MenuAction("Open Apassy", action: openMainWindow)
-            MenuAction("Settings…", shortcut: "⌘,") {}
-                .disabled(true)
+            MenuAction("Settings…", shortcut: "⌘,") {
+                dismiss()
+                openSettings()
+                NSApplication.shared.activate()
+            }
+            .disabled(!SettingsRoot.isAvailable)
             divider
             MenuAction("Quit Apassy", shortcut: "⌘Q") { NSApplication.shared.terminate(nil) }
         }

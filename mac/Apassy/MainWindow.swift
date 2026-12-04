@@ -1,10 +1,16 @@
 import ApassyMacKit
 import SwiftUI
 
+enum MainRoute: String {
+    case credentials = "all"
+    case history, agents, sharing
+}
+
 struct MainWindow: View {
     @Bindable var model: SessionModel
     var usesTemporaryData = false
     @State private var showCreateVault = false
+    @State private var route: MainRoute = .credentials
     @FocusState private var credentialListFocused: Bool
     @State private var didFocusCredentialList = false
 
@@ -14,24 +20,7 @@ struct MainWindow: View {
     }
 
     var body: some View {
-        NavigationSplitView {
-            Sidebar(model: model)
-                .navigationSplitViewColumnWidth(min: DS.sidebar, ideal: DS.sidebar)
-        } content: {
-            credentials
-                .navigationTitle(Sidebar.categoryTitle(model.kind))
-                #if DEBUG
-                .navigationSubtitle(usesTemporaryData ? "Temporary data" : "")
-                #endif
-                .navigationSplitViewColumnWidth(DS.list)
-                .toolbarBackgroundVisibility(hideToolbarBackground ? .hidden : .automatic, for: .windowToolbar)
-        } detail: {
-            if let item = model.selectedItem {
-                DetailView(item: item)
-            } else {
-                Color.clear
-            }
-        }
+        columns
         .defaultFocus($credentialListFocused, true)
         .frame(minWidth: 700, minHeight: 450)
         .searchable(
@@ -43,6 +32,7 @@ struct MainWindow: View {
         }
         .onChange(of: model.session?.state, initial: true) { _, state in
             showCreateVault = state == .noVault
+            if state != .unlocked { route = .credentials }
         }
         .sheet(isPresented: $showCreateVault) {
             CreateVaultSheet(model: model)
@@ -52,6 +42,48 @@ struct MainWindow: View {
             Button("Dismiss", role: .cancel) { model.clearError() }
         } message: {
             Text(model.error?.userMessage ?? "")
+        }
+    }
+
+    @ViewBuilder private var columns: some View {
+        switch route {
+        case .credentials:
+            NavigationSplitView {
+                sidebar
+            } content: {
+                credentials
+                    .navigationTitle(Sidebar.categoryTitle(model.kind))
+                    #if DEBUG
+                    .navigationSubtitle(usesTemporaryData ? "Temporary data" : "")
+                    #endif
+                    .navigationSplitViewColumnWidth(DS.list)
+                    .toolbarBackgroundVisibility(hideToolbarBackground ? .hidden : .automatic, for: .windowToolbar)
+            } detail: {
+                if let item = model.selectedItem {
+                    DetailView(item: item, session: model)
+                } else {
+                    Color.clear
+                }
+            }
+        case .history:
+            domainColumns(HistoryRoot(session: model))
+        case .agents:
+            domainColumns(AgentsRoot(session: model))
+        case .sharing:
+            domainColumns(SharingRoot(session: model))
+        }
+    }
+
+    private var sidebar: some View {
+        Sidebar(model: model, route: $route)
+            .navigationSplitViewColumnWidth(min: DS.sidebar, ideal: DS.sidebar)
+    }
+
+    private func domainColumns(_ root: some View) -> some View {
+        NavigationSplitView {
+            sidebar
+        } detail: {
+            root
         }
     }
 

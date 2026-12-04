@@ -3,6 +3,7 @@ import SwiftUI
 
 struct Sidebar: View {
     let model: SessionModel
+    @Binding var route: MainRoute
     @State private var showVaults = false
 
     private static let categories: [CredentialKind] = [.login, .apiKey, .sshKey, .database, .custom]
@@ -18,17 +19,21 @@ struct Sidebar: View {
         }
     }
 
-    private var category: Binding<String?> {
+    private var selection: Binding<String?> {
         Binding {
-            model.kind?.rawValue ?? "all"
+            route == .credentials ? model.kind?.rawValue ?? route.rawValue : route.rawValue
         } set: { value in
             guard model.session?.state == .unlocked else { return }
-            model.kind = value.flatMap(CredentialKind.init(rawValue:))
+            let nextRoute = value.flatMap(MainRoute.init(rawValue:)) ?? .credentials
+            if nextRoute == .credentials {
+                model.kind = value.flatMap(CredentialKind.init(rawValue:))
+            }
+            route = nextRoute
         }
     }
 
     var body: some View {
-        List(selection: category) {
+        List(selection: selection) {
             if let session = model.session, let vault = session.vault {
                 Button { showVaults.toggle() } label: {
                     VaultHeader(name: vault.name, state: session.state)
@@ -44,9 +49,18 @@ struct Sidebar: View {
                 }
             }
             Group {
-                categoryLabel(nil).tag("all")
+                categoryLabel(nil).tag(MainRoute.credentials.rawValue)
                 ForEach(Self.categories, id: \.self) { kind in
                     categoryLabel(kind).tag(kind.rawValue)
+                }
+                if HistoryRoot.isAvailable {
+                    Label("History", systemImage: "clock").tag(MainRoute.history.rawValue)
+                }
+                if AgentsRoot.isAvailable {
+                    Label("Agents", systemImage: "person.2").tag(MainRoute.agents.rawValue)
+                }
+                if SharingRoot.isAvailable {
+                    Label("Sharing", systemImage: "folder").tag(MainRoute.sharing.rawValue)
                 }
             }
             .disabled(model.session?.state != .unlocked || model.isWorking)
@@ -94,13 +108,13 @@ struct VaultHeader: View {
 
 #if DEBUG
 #Preview("Sidebar · Light") {
-    FixturePreview { Sidebar(model: $0) }
+    FixturePreview { Sidebar(model: $0, route: .constant(.credentials)) }
         .frame(width: DS.sidebar, height: 300)
         .preferredColorScheme(.light)
 }
 
 #Preview("Sidebar · Dark") {
-    FixturePreview { Sidebar(model: $0) }
+    FixturePreview { Sidebar(model: $0, route: .constant(.credentials)) }
         .frame(width: DS.sidebar, height: 300)
         .preferredColorScheme(.dark)
 }

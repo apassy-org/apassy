@@ -1,0 +1,13 @@
+# Session operations
+
+| Operation | Request fields | Result |
+| --- | --- | --- |
+| `info` | None | `{"version":"0.5.23","commit":"<short SHA or empty>"}` |
+| `vaults` | None | `{"vaults":[{"name":"Personal","path":"/…/Personal.apassy","current":true}],"touch_id":true}` |
+| `session` | None | `{"state":"no_vault","vault":null,"touch_id_unlock":false}`. A selected vault has state `locked` or `unlocked` and a `vault` object with `name` and `path`. |
+| `vault_open` | `{"path":"/…"}` | Session |
+| `vault_create` | `{"name":"Personal","passphrase":"…","touch_id":false}` | Unlocked session |
+| `unlock` | `{"passphrase":"…"}` | Unlocked session, or `wrong_passphrase` if the passphrase is incorrect |
+| `unlock_touch_id` | None | Session, or `cancelled`, `unavailable`, or `needs_passphrase` |
+| `lock` | None | Session |
+| `activity` | None | `{}`. Resets the auto-lock idle timer. |

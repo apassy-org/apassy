@@ -5,6 +5,18 @@ import Foundation
 public actor FakeTransport: CoreTransport {
     public static let fixturePassphrase = "correct horse battery"
 
+    typealias Handler = @Sendable (isolated FakeTransport, Data) throws -> String
+
+    private struct OperationName: Decodable {
+        let op: String
+    }
+
+    private let handlers: [String: Handler] = Dictionary(uniqueKeysWithValues: [
+        FakeTransport.historyHandlers, FakeTransport.agentsHandlers, FakeTransport.itemsHandlers,
+        FakeTransport.settingsHandlers, FakeTransport.devicesHandlers,
+        FakeTransport.menuBarHandlers, FakeTransport.sharingHandlers,
+    ].flatMap { $0 })
+
     public enum TouchIDOutcome: Sendable {
         case success, cancelled, unavailable
     }
@@ -82,10 +94,20 @@ public actor FakeTransport: CoreTransport {
     }
 
     public func call(_ bytes: CoreRequestBytes) async throws -> String {
-        let request = try bytes.consume { buffer in
-            try? JSONDecoder().decode(CoreRequest.self, from: Data(buffer.dropLast()))
+        try bytes.consume { buffer in
+            try respond(to: Data(buffer.dropLast()))
         }
-        guard let request else {
+    }
+
+    private func respond(to data: Data) throws -> String {
+        let decoder = JSONDecoder()
+        guard let name = try? decoder.decode(OperationName.self, from: data) else {
+            return try failure("invalid_input", "Invalid request.")
+        }
+        if let handler = handlers[name.op] {
+            return try handler(self, data)
+        }
+        guard let request = try? decoder.decode(CoreRequest.self, from: data) else {
             return try failure("invalid_input", "Invalid request.")
         }
         switch request.op {
@@ -181,7 +203,7 @@ public actor FakeTransport: CoreTransport {
         SHA256.hash(data: Data(text.utf8))
     }
 
-    private var session: Session {
+    var session: Session {
         Session(state: state, vault: active?.ref, touchIDUnlock: active?.touchID ?? false)
     }
 
@@ -196,12 +218,12 @@ public actor FakeTransport: CoreTransport {
         eventContinuation.yield(#"{"topics":["session"]}"#)
     }
 
-    private func success<Result: Codable>(_ result: Result) throws -> String {
+    func success<Result: Codable>(_ result: Result) throws -> String {
         let envelope = CoreEnvelope(ok: true, result: result, error: nil)
         return String(decoding: try JSONEncoder().encode(envelope), as: UTF8.self)
     }
 
-    private func failure(_ code: String, _ message: String) throws -> String {
+    func failure(_ code: String, _ message: String) throws -> String {
         let envelope = CoreEnvelope<EmptyResult>(
             ok: false, result: nil, error: CoreFailure(code: code, message: message)
         )

@@ -36,6 +36,8 @@ If you change `project.yml` or the list of app source files, generate the projec
 
 Commit the generated project and the change to its source.
 
+project.pbxproj is generated: never hand-edit; run xcodegen; on a merge conflict take either side and regenerate.
+
 ## Use a temporary vault
 
 The Debug app creates a new temporary directory for each launch and shows the subtitle "Temporary data".

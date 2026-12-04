@@ -80,7 +80,7 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
 
 @Test func readsSharedS2ContractFixtures() async throws {
     let cases = try loadS2Fixtures()
-    #expect(cases.count == 13)
+    #expect(cases.count == 16)
     let snapshot = try #require(cases["questions"]?["response"] as? [String: Any])
     let result = try #require(snapshot["result"])
     let data = try JSONSerialization.data(withJSONObject: result)
@@ -119,6 +119,9 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
         switch name {
         case "questions":
             #expect(try await core.questions().questions == [question])
+        case "questions_in_project":
+            let projectQuestion = try #require(try await core.questions().questions.first)
+            #expect(projectQuestion.answers.inProject?.scopes == [.untilLock, .day, .always])
         case "questions_closed":
             let closed = try await core.questions()
             #expect(closed.attempt?.state == .success)
@@ -128,8 +131,14 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
             #expect(reply.state == .checking)
         case "question_deny":
             #expect(try await core.questionAnswer(question, answer: .deny).outcome == "denied")
-        case "question_in_project":
-            #expect(try await core.questionAnswer(question, answer: .inProject, scope: .always).state == .checking)
+        case "question_in_project", "question_in_project_until_lock", "question_in_project_24h":
+            let scopes: [String: AnswerScope] = [
+                "question_in_project": .always,
+                "question_in_project_until_lock": .untilLock,
+                "question_in_project_24h": .day,
+            ]
+            let scope = try #require(scopes[name])
+            #expect(try await core.questionAnswer(question, answer: .inProject, scope: scope).state == .checking)
         case "changed":
             let staleData = try JSONSerialization.data(withJSONObject: result)
             let staleJSON = String(decoding: staleData, as: UTF8.self).replacingOccurrences(

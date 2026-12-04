@@ -1,8 +1,30 @@
 use apassy::contracts::CredentialKind;
 use apassy::owner::owner_store::{OwnerSession, field_label};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Error, Result};
+use crate::{MacCore, lock_host};
+
+use super::{Error, Result, parse, required};
+
+pub(super) const OPS: &[&str] = &["items", "item"];
+
+#[derive(Deserialize)]
+struct Request {
+    query: Option<String>,
+    kind: Option<CredentialKind>,
+    id: Option<u64>,
+}
+
+pub(super) fn call(core: &MacCore, op: &str, input: &str) -> Result<Value> {
+    let request: Request = parse(input)?;
+    let host = lock_host(&core.host)?;
+    match op {
+        "items" => list(host.session(), &required(request.query)?, request.kind),
+        "item" => detail(host.session(), required(request.id)?),
+        _ => Err(Error::invalid_input()),
+    }
+}
 
 fn require_unlocked(session: &OwnerSession) -> Result<()> {
     if !session.has_file() {
@@ -14,11 +36,7 @@ fn require_unlocked(session: &OwnerSession) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn list(
-    session: &OwnerSession,
-    query: &str,
-    kind: Option<CredentialKind>,
-) -> Result<Value> {
+fn list(session: &OwnerSession, query: &str, kind: Option<CredentialKind>) -> Result<Value> {
     require_unlocked(session)?;
     let rows: Vec<_> = session
         .search(query)?
@@ -34,7 +52,7 @@ pub(super) fn list(
     Ok(json!({"items": rows}))
 }
 
-pub(super) fn detail(session: &OwnerSession, id: u64) -> Result<Value> {
+fn detail(session: &OwnerSession, id: u64) -> Result<Value> {
     require_unlocked(session)?;
     let item = session.details(id)?;
     if item.hidden {
