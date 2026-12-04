@@ -11,34 +11,48 @@ struct SecuritySettingsView: View {
 
     var body: some View {
         Form {
+            // How the vault opens: Touch ID and the passphrase.
             Section {
                 Toggle("Unlock with Touch ID", isOn: touchID)
                     .disabled(security.touchId.busy || !(security.touchId.on || security.touchId.canSetUp))
-            } footer: {
-                HStack(spacing: 6) {
-                    if security.touchId.busy { ProgressView().controlSize(.small) }
-                    Text(security.touchId.on ? "The passphrase still works. \(security.touchId.note)" : security.touchId.note)
-                        .foregroundStyle(security.touchId.warning ? .orange : .secondary)
-                }
-            }
-            Section {
                 LabeledContent("Passphrase") {
                     Button("Change Passphrase…") { changingPassphrase = true }
                 }
             } footer: {
-                Text("Old backups still need the old passphrase.")
+                HStack(spacing: 6) {
+                    if security.touchId.busy { ProgressView().controlSize(.small) }
+                    if security.touchId.warning {
+                        Label(note, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    } else {
+                        Text(note)
+                    }
+                }
             }
-            choice("Ask for Touch ID", security.ownerFrequency, method: "owner_frequency",
-                   footer: "After you confirm with Touch ID or your passphrase, Apassy doesn’t ask again until this time is up. The time ends when your Mac locks or sleeps.")
-            choice("Lock after inactivity", security.autoLock, method: "auto_lock",
-                   footer: "Agents can’t use your credentials while the vault is locked.")
+            // When Apassy asks again, and when it locks.
+            Section {
+                choice(security.touchId.on ? "Ask for Touch ID" : "Ask for the passphrase",
+                       security.ownerFrequency, method: "owner_frequency")
+                choice("Lock after inactivity", security.autoLock, method: "auto_lock")
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("After you confirm, Apassy doesn’t ask again until this time is up or your Mac locks. Agents can’t use your credentials while the vault is locked.")
+                    ForEach([security.ownerFrequency.note, security.autoLock.note].compactMap { $0 }, id: \.self) { note in
+                        Label(note, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
         .sheet(isPresented: $settingUpTouchID) { TouchIDSetupSheet() }
         .sheet(isPresented: $changingPassphrase) { ChangePassphraseSheet() }
         .onAppear {
             if CommandLine.arguments.contains("-ApassyDemoChangePassphrase") { changingPassphrase = true }
+            if CommandLine.arguments.contains("-ApassyDemoTouchIDSetup") { settingUpTouchID = true }
         }
+    }
+
+    private var note: String {
+        security.touchId.on ? "The passphrase still works. \(security.touchId.note)" : security.touchId.note
     }
 
     private var touchID: Binding<Bool> {
@@ -54,26 +68,17 @@ struct SecuritySettingsView: View {
     }
 
     /// A picker whose change goes to the backend; the value shows once it is saved.
-    private func choice(_ title: String, _ choice: SettingsData.Choice, method: String, footer: String) -> some View {
-        Section {
-            Picker(title, selection: Binding {
-                choice.value
-            } set: { code in
-                Task { await settings.act(method, ["policy": .string(code)]) }
-            }) {
-                ForEach(choice.options, id: \.code) { option in
-                    Text(option.label).tag(option.code)
-                }
-            }
-            .disabled(!choice.enabled)
-        } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(footer)
-                if let note = choice.note {
-                    Text(note).foregroundStyle(.orange)
-                }
+    private func choice(_ title: String, _ choice: SettingsData.Choice, method: String) -> some View {
+        Picker(title, selection: Binding {
+            choice.value
+        } set: { code in
+            Task { await settings.act(method, ["policy": .string(code)]) }
+        }) {
+            ForEach(choice.options, id: \.code) { option in
+                Text(option.label).tag(option.code)
             }
         }
+        .disabled(!choice.enabled)
     }
 }
 
@@ -83,36 +88,35 @@ private struct TouchIDSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var passphrase = ""
     @State private var failure: String?
+    @State private var working = false
+    @FocusState private var focused: Bool
 
     var body: some View {
-        Form {
-            Section {
-                SecureField("Passphrase", text: $passphrase)
-                    .onSubmit(submit)
-            } header: {
-                Text("Turn On Touch ID Unlock")
-            } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Touch ID setup, a restore, and recovery need the passphrase. A fingerprint change turns Touch ID unlock off.")
-                    if let failure { Text(failure).foregroundStyle(.red) }
+        VStack(alignment: .leading, spacing: 14) {
+            SheetHead(title: "Turn On Touch ID Unlock", lead: "Type the passphrase once. It still works after Touch ID is on.")
+            Form {
+                Section {
+                    SecureField("Passphrase", text: $passphrase)
+                        .focused($focused)
+                        .onSubmit(submit)
+                } footer: {
+                    Text("A restore and recovery still need the passphrase. A fingerprint change turns Touch ID unlock off.")
                 }
             }
+            .sheetForm()
+            SheetButtons(label: "Turn On", enabled: !passphrase.isEmpty, busy: working, go: submit, cancel: { dismiss() })
+                .environment(\.sheetFailure, failure)
         }
-        .formStyle(.grouped)
+        .padding(20)
         .frame(width: 440)
-        .fixedSize(horizontal: false, vertical: true)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Turn On", action: submit).disabled(passphrase.isEmpty)
-            }
-        }
+        .onAppear { focused = true }
     }
 
     private func submit() {
-        guard !passphrase.isEmpty else { return }
+        guard !passphrase.isEmpty, !working else { return }
         let typed = passphrase
         passphrase = ""
+        working = true
         Task {
             do {
                 try await settings.attempt("touch_id_on", ["passphrase": .string(typed)])
@@ -120,6 +124,7 @@ private struct TouchIDSetupSheet: View {
             } catch {
                 failure = (error as? BackendError)?.message ?? "Touch ID unlock is still off."
             }
+            working = false
         }
     }
 }
@@ -133,41 +138,38 @@ private struct ChangePassphraseSheet: View {
     @State private var repeated = ""
     @State private var failure: String?
     @State private var working = false
+    @FocusState private var focused: Bool
 
     private var ready: Bool { !current.isEmpty && new.count >= 12 && new == repeated && !working }
 
     var body: some View {
-        Form {
-            Section {
-                SecureField("Current Passphrase", text: $current)
-            } header: {
-                Text("Change Passphrase")
-            } footer: {
-                Text("Apassy encrypts the vault file again with the new passphrase. Agent runs that wait for you end.")
-            }
-            Section {
-                SecureField("New Passphrase", text: $new)
-                SecureField("Repeat", text: $repeated)
-                    .onSubmit(submit)
-            } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("12 or more characters. Old backups still need the old passphrase.")
-                    if !repeated.isEmpty, new != repeated {
-                        Text("The two passphrases are different.").foregroundStyle(.orange)
+        VStack(alignment: .leading, spacing: 14) {
+            SheetHead(title: "Change Passphrase",
+                      lead: "Apassy encrypts the vault file again with the new passphrase. Agent runs that wait for you end.")
+            Form {
+                Section {
+                    SecureField("Current passphrase", text: $current)
+                        .focused($focused)
+                    SecureField("New passphrase", text: $new)
+                    SecureField("Repeat", text: $repeated)
+                        .onSubmit(submit)
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("12 or more characters. Old backups still need the old passphrase.")
+                        if !repeated.isEmpty, new != repeated {
+                            Label("The two passphrases are different.", systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                        }
                     }
-                    if let failure { Text(failure).foregroundStyle(.red) }
                 }
             }
+            .sheetForm()
+            SheetButtons(label: "Change Passphrase", enabled: ready, busy: working, go: submit, cancel: { dismiss() })
+                .environment(\.sheetFailure, failure)
         }
-        .formStyle(.grouped)
-        .frame(width: 460)
-        .fixedSize(horizontal: false, vertical: true)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Change Passphrase", action: submit).disabled(!ready)
-            }
-        }
+        .padding(20)
+        .frame(width: 440)
+        .onAppear { focused = true }
     }
 
     private func submit() {

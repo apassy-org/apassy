@@ -19,7 +19,7 @@ struct ToolsSettingsView: View {
                 Section("Passkeys") {
                     LabeledContent("macOS AutoFill") {
                         HStack {
-                            Text(autofill.value).foregroundStyle(SettingsData.color(autofill.tone))
+                            StatusLabel(text: autofill.value, tone: autofill.tone)
                             if autofill.button {
                                 Button("Open System Settings…") { Task { await settings.act("autofill_open_settings") } }
                                     .help("Turn on Apassy in AutoFill & Passwords.")
@@ -39,7 +39,7 @@ struct ToolsSettingsView: View {
 
     private var commandLine: some View {
         Section {
-            LabeledContent("apassy") {
+            LabeledContent {
                 HStack {
                     Text(tools.cli.value).foregroundStyle(.secondary)
                     if tools.cli.install {
@@ -47,6 +47,8 @@ struct ToolsSettingsView: View {
                             .help("Install links in ~/.local/bin. Existing commands are not replaced.")
                     }
                 }
+            } label: {
+                Text(verbatim: "apassy").monospaced()
             }
             if tools.cli.sessions > 0 {
                 LabeledContent("Sessions") {
@@ -77,7 +79,7 @@ struct ToolsSettingsView: View {
                 ForEach(tools.browser.rows) { row in
                     LabeledContent {
                         HStack {
-                            Text(row.status).foregroundStyle(SettingsData.color(row.tone))
+                            StatusLabel(text: row.status, tone: row.tone)
                             ForEach(row.buttons, id: \.self) { button in
                                 Button(button.label) {
                                     Task { await settings.act("browser_action", ["browser": .string(row.id), "action": .string(button.action)]) }
@@ -95,9 +97,6 @@ struct ToolsSettingsView: View {
                 }
                 ForEach(tools.browser.warnings, id: \.self) { warning in
                     Label(warning, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                }
-                if let seen = tools.browser.lastSeen {
-                    LabeledContent("Extension", value: seen)
                 }
                 if let problem = tools.browser.problem {
                     Label(problem, systemImage: "exclamationmark.octagon.fill").foregroundStyle(.red)
