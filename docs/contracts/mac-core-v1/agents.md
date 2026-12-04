@@ -23,7 +23,7 @@ Each project has `label`, `requests_today`, and `last_at`. Pass local midnight a
 
 `agent_add` returns immediately with a 32-digit hexadecimal setup identifier and state `checking`. The owner check uses `subject: "agent_setup"` with null `question` and `item`. A valid owner proof permits setup to enter `writing`. Terminal states are `done`, `failed`, and `cancelled`. Errors may include a setup `reason` such as `config_conflict`.
 
-Read `agent_setup` after the `agents` topic changes. Call `agent_setup_finish` when the sheet closes or reads a terminal state. It cancels a pending check and erases an unread token. Only Other returns a token, on the first read of `done`. The core erases an unread token after ten minutes. Read setup results with the secret transport and free the FFI reply with `apassy_mac_free_string`. The synthetic test credential stays in Rust. The test command checks the variable `SANDBOX_TEST_TOKEN` without printing its value.
+Read `agent_setup` after the `agents` topic changes. Call `agent_setup_finish` when the sheet closes or reads a terminal state. It cancels a pending check. Only Other returns a token, on the first read of `done`. If setup is cancelled before delivery or if the token is unread after ten minutes, the core erases the token and revokes the agent in the same open vault session. Read setup results with the secret transport and free the FFI reply with `apassy_mac_free_string`. The synthetic test credential stays in Rust. The test command checks the variable `SANDBOX_TEST_TOKEN` without printing its value.
 
 `agent_remove` revokes the token and denies the agent's waiting requests. It returns the revoked ID and the number of requests denied. The host configuration files stay in place.
 
