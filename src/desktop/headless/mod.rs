@@ -294,6 +294,16 @@ impl Request<'_> {
     }
 }
 
+/// The result line without what the window already shows: the detail's note (a reveal),
+/// or the vault that it just unlocked.
+fn toast_text(status: &str) -> &str {
+    if vault::note_shows(status) {
+        ""
+    } else {
+        start::after_unlock(status)
+    }
+}
+
 /// What every view needs at once. Each area adds its summary under `areas`.
 pub(super) fn state(app: &DesktopApp) -> Value {
     let session = &app.owner_ui.session;
@@ -304,8 +314,7 @@ pub(super) fn state(app: &DesktopApp) -> Value {
         "changes": CHANGES.load(Ordering::Relaxed),
         "status": {
             "seq": app.status_seq,
-            // The detail's note says these already: the toast would repeat it.
-            "text": if vault::note_shows(&app.status_text) { "" } else { &app.status_text },
+            "text": toast_text(&app.status_text),
             "kind": match app.status_kind {
                 StatusKind::Neutral => "neutral",
                 StatusKind::Ok => "ok",

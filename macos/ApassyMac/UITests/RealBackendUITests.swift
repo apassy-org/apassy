@@ -66,6 +66,7 @@ final class RealBackendUITests: UITestCase {
         until("the focus comes back") { hasFocus(field) }
         app.typeText(passphrase + "\r")
         XCTAssertTrue(credential("Self-test Login").waitForExistence(timeout: 20), "the vault opens with its credentials")
+        XCTAssertFalse(toastShows(in: mainWindow, timeout: 2), "the open vault says it: no toast repeats it")
         shot("real backend: open")
 
         select("Self-test Login")

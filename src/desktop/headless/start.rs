@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroize;
 
 use super::{Answer, Request, fail, model_error, state};
+use crate::desktop::owner_check::TOUCH_ID_UNLOCKED;
 use crate::desktop::ui::start::{self as egui_start, Step};
 use crate::desktop::ui::{sync, vaults};
 use crate::desktop::{DesktopApp, StatusKind};
@@ -206,10 +207,22 @@ fn unlock(app: &mut DesktopApp, passphrase: &str) -> Answer {
     app.owner.unlock.check_generation = None;
     let line = app.sync_after_unlock();
     app.set_ok(match line {
-        Some(line) => format!("The vault is unlocked. {line}"),
-        None => "The vault is unlocked.".to_owned(),
+        Some(line) => format!("{UNLOCKED} {line}"),
+        None => UNLOCKED.to_owned(),
     });
     Ok(state(app))
+}
+
+/// The result of the window's passphrase unlock.
+const UNLOCKED: &str = "The vault is unlocked.";
+
+/// A result line without the unlock that the window just did: it shows the open vault,
+/// so only what follows (a sync line) is news. Only the window unlocks this backend.
+pub(super) fn after_unlock(status: &str) -> &str {
+    [UNLOCKED, TOUCH_ID_UNLOCKED]
+        .iter()
+        .find_map(|said| status.strip_prefix(said))
+        .map_or(status, str::trim_start)
 }
 
 /// "Unlock with Touch ID" (`ui::start::touch_id_unlock`). The backend polls the result
@@ -388,6 +401,8 @@ mod tests {
         assert_eq!(kept["ok"], false);
         let unlocked = call(&mut app, json!({"method": "unlock", "passphrase": PASS}));
         assert_eq!(unlocked["result"]["locked"], false);
+        // The window shows the open vault: no toast says it again.
+        assert_eq!(unlocked["result"]["status"]["text"], "", "{unlocked}");
 
         // Opening the file of a listed vault is a switch.
         let work = vaults

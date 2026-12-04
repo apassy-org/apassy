@@ -90,6 +90,9 @@ impl<T: Send + 'static> Task<T> {
 
 /// The note of every owner check on Linux, one line: the passphrase confirms, and the
 /// system authentication needs the polkit policy of the package.
+/// The result of the window's Touch ID unlock.
+pub(crate) const TOUCH_ID_UNLOCKED: &str = "The vault is unlocked with Touch ID.";
+
 /// The result of showing a one-time password.
 pub(crate) const CODE_SHOWN: &str =
     "The code is visible for 30 seconds, or until you hide it or lock the vault.";
@@ -4593,8 +4596,8 @@ impl DesktopApp {
         };
         match result {
             Ok(()) => self.set_ok(match loaded {
-                Some(line) => format!("The vault is unlocked with Touch ID. {line}"),
-                None => "The vault is unlocked with Touch ID.".to_owned(),
+                Some(line) => format!("{TOUCH_ID_UNLOCKED} {line}"),
+                None => TOUCH_ID_UNLOCKED.to_owned(),
             }),
             Err(err) if err.code == "wrong_key" => {
                 if let (Some(helper), Some(path)) = (
