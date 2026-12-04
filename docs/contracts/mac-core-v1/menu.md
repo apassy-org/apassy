@@ -16,14 +16,15 @@ Extra fields and invalid requests return `invalid_input`.
 
 ## `panel_presence`
 
-This operation requires the Rust banner gate update.
-
 Send `{"op":"panel_presence","state":"shown"}`. The result is `{}`. Permitted
 states are `shown`, `hidden`, `later`, `screen_locked`, and `screen_unlocked`.
 Unknown states and extra fields return `invalid_input`.
 
-The native app reports when the panel shows or closes. After **Later**, a local
-request that still waits can show a banner when the panel stays hidden for 120
-seconds. A screen lock permits the banner immediately. The screen unlock restores
-the panel's current presence state. Remote notifications and summary notifications
+The current core validates these requests. A follow-up update will use them to
+set banner timing.
+
+The native app reports when the panel shows or closes. With the banner update, a
+local request that still waits can show a banner after **Later** keeps the panel
+hidden for 120 seconds. A screen lock permits the banner immediately. Screen
+unlock restores the panel's current presence state. Remote and summary notifications
 keep their current rules.

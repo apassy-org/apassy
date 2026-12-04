@@ -36,7 +36,7 @@ struct VaultSwitcher: View {
                     actionRow("New Vault…", icon: "plus", action: newVault)
                 }
                 if let openFile {
-                    actionRow("Open Vault File…", icon: "folder") {
+                    actionRow("Open Vault File…", icon: "folder-open") {
                         Task { await pickVaultFile(openFile) }
                     }
                 }
@@ -92,7 +92,7 @@ struct VaultSwitcher: View {
     private func actionRow(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         MenuRow(action: action) {
             HStack(spacing: DS.s3) {
-                Image(systemName: icon).frame(width: 28).accessibilityHidden(true)
+                Icon(name: icon).frame(width: 28)
                 Text(title)
             }
         }

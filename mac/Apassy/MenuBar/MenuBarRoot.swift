@@ -16,7 +16,7 @@ struct MenuBarRoot: View, AppDomain {
         ) { [weak model] _ in
             Task { @MainActor in await model?.load() }
         }
-        let observer = ScreenLockObserver(core: context.core)
+        let observer = ScreenLockObserver(menu: model)
         screen = observer
         let events = context.panelPresence.subscribe()
         panelReader = Task {
@@ -54,6 +54,8 @@ struct MenuBarRoot: View, AppDomain {
     var body: some View {
         if let menu = Self.menu {
             window(menu)
+        } else {
+            EmptyView()
         }
     }
 

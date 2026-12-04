@@ -4,6 +4,7 @@ import Observation
 @MainActor @Observable
 public final class MenuModel {
     public private(set) var snapshot: MenuSnapshot?
+    public private(set) var panelPresenceError: CoreError?
 
     @ObservationIgnored private let core: MacCore
     @ObservationIgnored private var read = 0
@@ -24,5 +25,15 @@ public final class MenuModel {
     public func receive(_ event: CoreEvent) async {
         guard !Set(event.topics).isDisjoint(with: ["session", "items", "history", "questions"]) else { return }
         await load()
+    }
+
+    public func reportPanelPresence(_ state: MenuPanelState) async {
+        do {
+            try await core.panelPresence(state)
+            panelPresenceError = nil
+        } catch {
+            let coreError = error as? CoreError ?? .internal("The core operation failed.")
+            if coreError != .cancelled { panelPresenceError = coreError }
+        }
     }
 }

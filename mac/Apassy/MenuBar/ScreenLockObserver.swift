@@ -7,13 +7,13 @@ final class ScreenLockObserver {
     private let sender: Task<Void, Never>
     private var tokens: [NSObjectProtocol] = []
 
-    init(core: MacCore) {
+    init(menu: MenuModel) {
         let (states, continuation) = AsyncStream<MenuPanelState>.makeStream()
         self.continuation = continuation
         sender = Task {
             // Send panel and screen events in order, even while the core is busy.
             for await state in states {
-                try? await core.panelPresence(state)
+                await menu.reportPanelPresence(state)
             }
         }
         let center = DistributedNotificationCenter.default()

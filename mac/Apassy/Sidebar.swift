@@ -81,7 +81,7 @@ struct Sidebar: View {
         }
         .listStyle(.sidebar)
         .sheet(isPresented: $showNewVault) {
-            CreateVaultSheet(model: model)
+            CreateVaultSheet(model: model, cancel: { showNewVault = false })
                 .onChange(of: model.session?.vault?.path) { _, _ in
                     showNewVault = false
                 }

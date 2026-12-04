@@ -38,6 +38,23 @@ import Testing
 }
 
 @MainActor
+@Test func menuRecordsPanelPresenceRejectionsAndRecovers() async {
+    let transport = FakeTransport()
+    await transport.register(op: "panel_presence") { fake, data in
+        let request = try JSONDecoder().decode(PanelPresenceRequest.self, from: data)
+        if request.state == .shown {
+            return try fake.failure("invalid_input", "Invalid request.")
+        }
+        return try fake.success(EmptyResult())
+    }
+    let model = MenuModel(core: MacCore(transport: transport))
+    await model.reportPanelPresence(.shown)
+    #expect(model.panelPresenceError == .invalidInput)
+    await model.reportPanelPresence(.hidden)
+    #expect(model.panelPresenceError == nil)
+}
+
+@MainActor
 @Test func menuReloadsForItsTopics() async throws {
     let transport = RecordingMenuTransport()
     let core = MacCore(transport: transport)

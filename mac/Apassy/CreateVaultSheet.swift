@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct CreateVaultSheet: View {
     let model: SessionModel
+    var cancel: (() -> Void)? = nil
     @State private var name = "Personal"
     @State private var passphrase = ""
     @State private var repeatedPassphrase = ""
@@ -74,6 +75,11 @@ struct CreateVaultSheet: View {
                 }
                 .disabled(model.isWorking)
                 Spacer()
+                if let cancel {
+                    Button("Cancel", role: .cancel, action: cancel)
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(model.isWorking)
+                }
                 PrimaryButton(title: "Create Vault", enabled: canCreate) {
                     let input = VaultPassphrase(passphrase)
                     let name = vaultName

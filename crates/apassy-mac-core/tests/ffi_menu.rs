@@ -345,3 +345,37 @@ fn menu_rejects_bad_json_and_extra_fields() {
         assert_eq!(client.call_raw(request)["error"]["code"], "invalid_input");
     }
 }
+
+#[test]
+fn panel_presence_matches_contract_fixtures() {
+    let dir = test_directory();
+    let client = Client::new(dir.path(), false);
+    let cases = fixtures();
+    for state in [
+        "shown",
+        "hidden",
+        "later",
+        "screen_locked",
+        "screen_unlocked",
+    ] {
+        let fixture = &cases[format!("panel_presence_{state}")];
+        assert_eq!(
+            client.call(&fixture["request"]),
+            fixture["response"],
+            "{state}"
+        );
+    }
+}
+
+#[test]
+fn panel_presence_rejects_invalid_requests() {
+    let dir = test_directory();
+    let client = Client::new(dir.path(), false);
+    for request in [
+        r#"{"op":"panel_presence"}"#,
+        r#"{"op":"panel_presence","state":"unknown"}"#,
+        r#"{"op":"panel_presence","state":"shown","extra":true}"#,
+    ] {
+        assert_eq!(client.call_raw(request)["error"]["code"], "invalid_input");
+    }
+}
