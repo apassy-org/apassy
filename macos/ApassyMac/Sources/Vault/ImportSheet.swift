@@ -60,6 +60,7 @@ struct ImportSheet: View {
     @State private var busy = false
     @State private var message: String?
     @State private var showingDuplicates = false
+    @State private var confirmingFileDelete = false
     @State private var started = false
 
     private static let types: [UTType] = [UTType(filenameExtension: "1pux") ?? .data, .commaSeparatedText]
@@ -74,7 +75,8 @@ struct ImportSheet: View {
                 fileView
             }
         }
-        .frame(width: 560, height: 520)
+        .frame(minWidth: 540, idealWidth: 560, minHeight: 400, idealHeight: 520)
+        .presentationSizing(.fitted)
         .navigationTitle("Import from 1Password")
         .onAppear(perform: demo)
         .onDisappear {
@@ -232,11 +234,16 @@ struct ImportSheet: View {
                             if let error = report.deleteError {
                                 Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
                             }
-                            Button("Delete the Export File", role: .destructive) {
-                                Task {
-                                    if let new: ImportAnswer = await model.app.run("import_delete_file") { answer = new }
+                            Button("Delete Export File…", role: .destructive) { confirmingFileDelete = true }
+                                .confirmationDialog("Delete the Export File?", isPresented: $confirmingFileDelete) {
+                                    Button("Delete", role: .destructive) {
+                                        Task {
+                                            if let new: ImportAnswer = await model.app.run("import_delete_file") { answer = new }
+                                        }
+                                    }
+                                } message: {
+                                    Text("Apassy deletes the file at once. It doesn’t go to the Trash. You can’t undo this.")
                                 }
-                            }
                         }
                     } header: {
                         Text("The Export File")
@@ -313,8 +320,8 @@ struct ImportSheet: View {
     }
 }
 
-/// One item of the preview: its title, where it comes from, what it becomes, its notes,
-/// and its switch.
+/// One item of the preview: its checkbox (a choice in a list, not a setting: no switch),
+/// its title, where it comes from, what it becomes, and its notes.
 private struct ImportItemRow: View {
     let item: ImportAnswer.Preview.Item
     @Binding var on: Bool
@@ -341,6 +348,7 @@ private struct ImportItemRow: View {
                 }
             }
         }
+        .toggleStyle(.checkbox)
         .disabled(!item.canImport)
     }
 }

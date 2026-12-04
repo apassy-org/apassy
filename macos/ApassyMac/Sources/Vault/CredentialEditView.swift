@@ -98,7 +98,8 @@ struct CredentialEditView: View {
                 }
             }
         }
-        .frame(width: 500, height: 600)
+        .frame(minWidth: 460, idealWidth: 500, minHeight: 420, idealHeight: 600)
+        .presentationSizing(.fitted)
         .navigationTitle("Edit Credential")
         .interactiveDismissDisabled(dirty)
         .onAppear(perform: load)

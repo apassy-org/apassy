@@ -116,7 +116,8 @@ struct DuplicatesSheet: View {
             }
             .padding(20)
         }
-        .frame(width: 560, height: 500)
+        .frame(minWidth: 480, idealWidth: 560, minHeight: 360, idealHeight: 500)
+        .presentationSizing(.fitted)
         // Escape closes it, as "Done" does.
         .onExitCommand { dismiss() }
         .task { await model.loadDuplicates() }

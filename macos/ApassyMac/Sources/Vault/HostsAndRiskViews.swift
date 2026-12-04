@@ -284,7 +284,8 @@ private struct DeclarationSheet: View {
             }
             SheetFooter(message: message, ready: form != nil && !saving, save: save) { EmptyView() }
         }
-        .frame(width: 580, height: 620)
+        .frame(minWidth: 520, idealWidth: 580, minHeight: 480, idealHeight: 620)
+        .presentationSizing(.fitted)
         .task {
             var fields: [String: JSONValue] = ["id": JSONValue(id)]
             if let environment { fields["environment"] = .string(environment) }
@@ -469,7 +470,8 @@ private struct VariableSheet: View {
                 }
             }
         }
-        .frame(width: 520, height: 520)
+        .frame(minWidth: 460, idealWidth: 520, minHeight: 400, idealHeight: 520)
+        .presentationSizing(.fitted)
         .task {
             guard let loaded: VariableForm = await model.app.run("variable_form", ["id": JSONValue(id)]) else { return }
             envName = loaded.envName
@@ -541,7 +543,8 @@ private struct ConnectorSheet: View {
                 }
             }
         }
-        .frame(width: 500, height: 340)
+        .frame(minWidth: 440, idealWidth: 500, minHeight: 300, idealHeight: 340)
+        .presentationSizing(.fitted)
         .task {
             guard let loaded: ConnectorForm = await model.app.run("connector_form", ["id": JSONValue(id)]) else { return }
             address = loaded.baseUrl

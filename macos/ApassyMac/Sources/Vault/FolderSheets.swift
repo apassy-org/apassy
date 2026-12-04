@@ -256,7 +256,8 @@ private struct MoveFolderSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 400, height: 380)
+        .frame(minWidth: 360, idealWidth: 400, minHeight: 320, idealHeight: 380)
+        .presentationSizing(.fitted)
         .onAppear {
             chosen = model.listing.folders.first { $0.uuid == uuid }.map { $0.parent ?? "" }
         }
