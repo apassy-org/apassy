@@ -449,7 +449,6 @@ private struct GroupSection: View {
                     Spacer()
                     if member.pending {
                         Button("Confirm…") { Task { await connect.act("confirm_member", ["account_id": .string(member.accountId)]) } }
-                            .buttonStyle(.borderedProminent)
                             .disabled(locked)
                             .help("Confirm \(member.name)")
                     }
@@ -573,7 +572,6 @@ private struct SharedVaultsSection: View {
                         Button("Leave…") { send("leave", fields) }.help("Leave \(store.title)")
                         if store.download {
                             Button("Open…") { send("download", fields) }
-                                .buttonStyle(.borderedProminent)
                                 .help("Open \(store.title)")
                         }
                     }

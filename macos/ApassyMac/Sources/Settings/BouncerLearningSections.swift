@@ -70,6 +70,7 @@ struct BouncerLearningSections: View {
         Section {
             LabeledContent {
                 HStack {
+                    Text(calibration.level).foregroundStyle(.secondary)
                     if calibration.custom {
                         Button("Reset to 75%") { act("bouncer_reset") }
                             .help("Back to the default threshold")
@@ -77,7 +78,7 @@ struct BouncerLearningSections: View {
                     Button("Compute Proposal") { act("bouncer_compute") }
                 }
             } label: {
-                Text("Match threshold: \(calibration.level)")
+                Text("Match threshold")
                 Text(calibration.since)
             }
             if let proposal = calibration.proposal {

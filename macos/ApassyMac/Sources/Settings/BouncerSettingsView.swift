@@ -216,7 +216,6 @@ private struct BouncerBrainRows: View {
         switch action {
         case "install":
             Button("Install") { run(action) }
-                .buttonStyle(.borderedProminent)
                 .help(brain.installHelp ?? "")
         case "cancel_install":
             Button("Cancel Install") { run(action) }
@@ -224,7 +223,6 @@ private struct BouncerBrainRows: View {
             Button("Stop") { run(action) }
         case "start":
             Button("Start") { run(action) }
-                .buttonStyle(.borderedProminent)
         default:
             EmptyView()
         }

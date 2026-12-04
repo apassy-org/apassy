@@ -48,7 +48,7 @@ struct VaultSettingsView: View {
                 Task { await settings.act("vault_remove", ["id": .string(vault.id)]) }
             }
         } message: { vault in
-            Text("The file stays at \(vault.path). Apassy does not delete it, and you can open it again with Open Vault File…. A vault file outside the Apassy data folder stays open to agents that start later: move it to a safe place or delete it yourself.\(vault.sync.method == "Not synced" ? "" : " Sync of this vault stops. Its synced copy stays in its folder.")")
+            Text("The file stays at \(vault.path); Open Vault File… opens it again. Agents that start later can still open a file outside the Apassy data folder: move or delete it yourself.\(vault.sync.method == "Not synced" ? "" : " Its sync stops; the synced copy stays.")")
         }
         .confirmationDialog("Stop syncing “\(stopping?.name ?? "")”?", isPresented: Binding(get: { stopping != nil }, set: { if !$0 { stopping = nil } }), presenting: stopping) { vault in
             Button("Turn Off", role: .destructive) {
