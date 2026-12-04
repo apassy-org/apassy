@@ -1,47 +1,219 @@
 import SwiftUI
 
+/// The list column: the credentials of the place, grouped by folder, with search, the
+/// filter and order menu, multi-selection, context menus, drag to a folder, ⌘C and ⌫.
 struct ItemListView: View {
+    @Environment(AppModel.self) private var app
     @Environment(VaultModel.self) private var model
+    @Environment(\.undoManager) private var undoManager
 
     var body: some View {
         @Bindable var model = model
+        let groups = model.groups
         List(selection: $model.selection) {
-            ForEach(model.groups) { group in
-                Section(group.title) {
+            ForEach(groups) { group in
+                Section {
                     ForEach(group.items) { item in
-                        ItemRowView(item: item).tag(item.id)
+                        ItemRowView(item: item)
+                            .tag(item.id)
+                            .draggable(model.dragPayload(for: item.id))
                     }
+                } header: {
+                    if groups.count > 1 || model.filter == .conflicts { Text(group.title) }
                 }
             }
-        }
-        .overlay {
-            if model.groups.isEmpty {
-                if model.search.isEmpty {
-                    ContentUnavailableView {
-                        Label("No Credentials", systemImage: "key")
-                    } description: {
-                        Text("Add a login or an API key. Agents use it without seeing the value.")
-                    } actions: {
-                        Button("New Credential") { model.showingNew = true }
+            if model.hiddenArchived > 0 {
+                Section {
+                    Button(model.hiddenArchived == 1 ? "Show 1 Archived Credential" : "Show \(model.hiddenArchived) Archived Credentials") {
+                        model.filter = .archived
                     }
-                } else {
-                    ContentUnavailableView.search(text: model.search)
+                    .buttonStyle(.link)
+                    .font(.callout)
                 }
             }
         }
         .listStyle(.inset)
         .environment(\.defaultMinListRowHeight, 44)
+        .contextMenu(forSelectionType: UInt64.self) { ids in
+            ItemContextMenu(ids: ids)
+        }
+        .onCopyCommand(perform: copySelection)
+        .onDeleteCommand {
+            if model.selection.count == 1, let detail = model.detail { model.confirmingDelete = detail }
+        }
+        .overlay { emptyState }
+        .safeAreaInset(edge: .top, spacing: 0) { filterBar }
         .searchable(text: $model.search, placement: .toolbar, prompt: "Search")
+        .searchScopes($model.searchScope, activation: .onSearchPresentation) {
+            if model.isFolderPlace {
+                Text("This Folder").tag(VaultModel.SearchScope.folder)
+                Text("All Credentials").tag(VaultModel.SearchScope.all)
+            }
+        }
+        .task(id: model.search) {
+            // A short pause, so a fast typist starts one search.
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            await model.runSearch()
+        }
+        .onChange(of: app.place) {
+            // A credential that is not in the new place is no longer selected.
+            let visible = Set(model.groups.flatMap { $0.items.map(\.id) })
+            model.selection.formIntersection(visible)
+        }
         .navigationTitle(model.placeTitle)
         .navigationSubtitle(model.shownCount == 1 ? "1 credential" : "\(model.shownCount) credentials")
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Menu {
+                    Picker("Show", selection: $model.filter) {
+                        Text("All Credentials").tag(VaultModel.Filter.all)
+                        Text("Archived").tag(VaultModel.Filter.archived)
+                        if model.conflictCount > 0 {
+                            Text("Conflicting Changes (\(model.conflictCount))").tag(VaultModel.Filter.conflicts)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    Picker("Sort By", selection: Binding(get: { model.listing.order }, set: { order in
+                        Task { await model.setOrder(order) }
+                    })) {
+                        Text("Newest First").tag("newest")
+                        Text("Name").tag("name")
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Label("View Options", systemImage: "line.3.horizontal.decrease.circle")
+                }
+                .help("Filter and sort the credentials")
                 Button { model.showingNew = true } label: {
                     Label("New Credential", systemImage: "plus")
                 }
                 .help("New credential (⌘N)")
             }
         }
+        .sheet(item: $model.folderAction) { action in
+            FolderPickerSheet(action: action)
+        }
+        .confirmationDialog(
+            "Delete “\(model.confirmingDelete?.name ?? "")”?",
+            isPresented: Binding(get: { model.confirmingDelete != nil }, set: { if !$0 { model.confirmingDelete = nil } }),
+            presenting: model.confirmingDelete
+        ) { detail in
+            Button("Delete", role: .destructive) { Task { await model.delete(detail) } }
+        } message: { _ in
+            Text("Apassy removes the credential and its agent settings from the vault. You can’t undo this.")
+        }
+        .confirmationDialog(
+            "Archive “\(model.confirmingArchive?.name ?? "")”?",
+            isPresented: Binding(get: { model.confirmingArchive != nil }, set: { if !$0 { model.confirmingArchive = nil } }),
+            presenting: model.confirmingArchive
+        ) { detail in
+            Button("Archive") { Task { await model.archive(detail) } }
+        } message: { _ in
+            Text("Agents can’t use an archived credential. It stays in the vault with its history, and a search finds it. Restoring it asks for your passphrase.")
+        }
+    }
+
+    /// The filter of the list when it is not "All Credentials", with the way back.
+    @ViewBuilder private var filterBar: some View {
+        if model.filter != .all {
+            HStack {
+                Label(model.filter == .archived ? "Archived" : "Conflicting Changes",
+                      systemImage: model.filter == .archived ? "archivebox" : "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Show All") { model.filter = .all }
+                    .buttonStyle(.link)
+                    .font(.callout)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .background(.bar)
+        }
+    }
+
+    @ViewBuilder private var emptyState: some View {
+        if model.groups.isEmpty, model.hiddenArchived == 0 {
+            if !model.search.isEmpty {
+                ContentUnavailableView.search(text: model.search)
+            } else if model.filter == .archived {
+                ContentUnavailableView("No Archived Credentials", systemImage: "archivebox")
+            } else if model.filter == .conflicts {
+                ContentUnavailableView("No Conflicting Changes", systemImage: "checkmark.circle",
+                                       description: Text("No archived conflict copy needs review."))
+            } else if model.isFolderPlace {
+                ContentUnavailableView {
+                    Label("No Credentials in This Folder", systemImage: "folder")
+                } description: {
+                    Text("Drag credentials here, or add a new one.")
+                } actions: {
+                    Button("New Credential") { model.showingNew = true }
+                }
+            } else {
+                ContentUnavailableView {
+                    Label("No Credentials", systemImage: "key")
+                } description: {
+                    Text("Add a login or an API key. Agents use it without seeing the value.")
+                } actions: {
+                    Button("New Credential") { model.showingNew = true }
+                }
+            }
+        }
+    }
+
+    /// ⌘C: the username of the selected credential, else the copy of its secret, which
+    /// asks for the owner check and goes through Apassy's clipboard.
+    private func copySelection() -> [NSItemProvider] {
+        guard model.selection.count == 1, let id = model.selection.first, let row = model.row(id) else { return [] }
+        if !row.username.isEmpty { return [NSItemProvider(object: row.username as NSString)] }
+        Task { await model.copySecret(of: id) }
+        return []
+    }
+}
+
+/// The context menu of one row, or of the selected rows.
+private struct ItemContextMenu: View {
+    @Environment(VaultModel.self) private var model
+    @Environment(\.undoManager) private var undoManager
+    let ids: Set<UInt64>
+
+    var body: some View {
+        let rows = ids.compactMap(model.row)
+        if rows.count == 1, let row = rows.first {
+            if !row.username.isEmpty {
+                Button("Copy Username") { model.copyUsername(row.username) }
+            }
+            Button("Copy \(row.secretLabel)…") { Task { await model.copySecret(of: row.id) } }
+            Divider()
+        }
+        if !rows.isEmpty {
+            Button("Move to Folder…") { model.folderAction = .init(mode: .move, ids: rows.map(\.id)) }
+            if !model.listing.folders.isEmpty {
+                Button("Add to Folder…") { model.folderAction = .init(mode: .add, ids: rows.map(\.id)) }
+            }
+            if model.canRemoveFromThisFolder(ids) {
+                Button("Remove from This Folder") {
+                    Task { await model.removeFromThisFolder(rows.map(\.id), undoManager: undoManager) }
+                }
+            }
+        }
+        if rows.count == 1, let row = rows.first {
+            Divider()
+            if row.archived {
+                Button("Restore from Archive…") { Task { await model.unarchive(row.id) } }
+            } else {
+                Button("Archive…") { Task { await confirm(row.id) { model.confirmingArchive = $0 } } }
+            }
+            Button("Delete…", role: .destructive) { Task { await confirm(row.id) { model.confirmingDelete = $0 } } }
+        }
+    }
+
+    /// The dialogs name the credential at the revision the owner saw: select it first.
+    private func confirm(_ id: UInt64, _ open: (ItemDetail) -> Void) async {
+        model.selection = [id]
+        await model.loadDetail()
+        if let detail = model.detail, detail.id == id { open(detail) }
     }
 }
 
@@ -58,98 +230,69 @@ private struct ItemRowView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-        }
-        .frame(minHeight: 40)
-    }
-}
-
-struct ItemDetailView: View {
-    @Environment(VaultModel.self) private var model
-
-    var body: some View {
-        if let detail = model.detail, model.selection == detail.id {
-            Form {
-                Section {
-                    LabeledField("Username", detail.username)
-                    LabeledField("Website", detail.website)
-                    LabeledField("Host", detail.host)
-                    LabeledField("Database", detail.databaseName)
-                    LabeledField("Service", detail.service)
-                    LabeledField("Project", detail.project)
-                    ForEach(detail.secrets, id: \.self) { secret in
-                        LabeledContent(secret.label) {
-                            Text(verbatim: "••••••••••••")
-                                .foregroundStyle(.secondary)
-                                .accessibilityLabel("Hidden")
-                        }
-                    }
-                } header: {
-                    DetailHeader(detail: detail)
-                }
-                let visible = detail.details.filter { !$0.hidden }
-                if !visible.isEmpty {
-                    Section("Details") {
-                        ForEach(visible, id: \.self) { line in
-                            LabeledField(line.label, line.value ?? "")
-                        }
-                    }
-                }
-                if !detail.notes.isEmpty {
-                    Section("Notes") {
-                        Text(detail.notes).textSelection(.enabled)
-                    }
-                }
-            }
-            .formStyle(.grouped)
-        } else {
-            ContentUnavailableView("No Credential Selected", systemImage: "key",
-                                   description: Text("Select a credential in the list."))
-        }
-    }
-}
-
-private struct DetailHeader: View {
-    let detail: ItemDetail
-
-    var body: some View {
-        HStack(spacing: 14) {
-            ProviderTile(name: detail.name, service: detail.service, kind: detail.kind, size: 52)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(detail.name)
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(.primary)
-                Text([detail.service, detail.kindLabel].filter { !$0.isEmpty }.joined(separator: " · "))
+            Spacer(minLength: 4)
+            if item.archived {
+                Text(item.conflict ? "Conflict Copy" : "Archived")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            Spacer()
-            if detail.archived {
-                Text("Archived")
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(.quaternary, in: Capsule())
+            if item.production {
+                Image(systemName: "circle.fill")
+                    .font(.system(size: 7))
+                    .foregroundStyle(.red)
+                    .help("Production")
+                    .accessibilityLabel("Production")
             }
         }
-        .textCase(nil)
-        .padding(.bottom, 8)
+        .frame(minHeight: 40)
+        .accessibilityElement(children: .combine)
     }
 }
 
-/// A row with a value the owner can select; no row for an empty value.
-private struct LabeledField: View {
-    let label: String
-    let value: String
+/// "Move to Folder…" and "Add to Folder…": the folders with their paths. A move offers
+/// the top level ("No Folder") too.
+private struct FolderPickerSheet: View {
+    @Environment(VaultModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.undoManager) private var undoManager
+    let action: VaultModel.FolderAction
 
-    init(_ label: String, _ value: String) {
-        self.label = label
-        self.value = value
-    }
+    /// The chosen folder; "" is the top level.
+    @State private var chosen: String?
 
     var body: some View {
-        if !value.isEmpty {
-            LabeledContent(label) {
-                Text(value).textSelection(.enabled)
+        let noun = action.ids.count == 1 ? (model.row(action.ids[0])?.name).map { "“\($0)”" } ?? "1 credential"
+            : "\(action.ids.count) credentials"
+        VStack(alignment: .leading, spacing: 12) {
+            Text(action.mode == .move ? "Move \(noun) to a Folder" : "Add \(noun) to a Folder")
+                .font(.headline)
+            Text(action.mode == .move ? "Sharing, rules, and history don’t change." :
+                 action.ids.count == 1 ? "Its other folders stay." : "Their other folders stay.")
+                .foregroundStyle(.secondary)
+            List(selection: $chosen) {
+                if action.mode == .move {
+                    Label("No Folder", systemImage: "tray").tag("")
+                }
+                ForEach(model.folderChoices, id: \.uuid) { choice in
+                    Label(choice.path, systemImage: "folder").tag(choice.uuid)
+                }
+            }
+            .listStyle(.bordered)
+            .frame(minHeight: 180)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(action.mode == .move ? "Move" : "Add") {
+                    let folder = chosen.flatMap { $0.isEmpty ? nil : $0 }
+                    dismiss()
+                    Task { await model.changeFolders(action, to: folder, undoManager: undoManager) }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(chosen == nil)
             }
         }
+        .padding(20)
+        .frame(width: 400, height: 380)
     }
 }

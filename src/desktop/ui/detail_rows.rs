@@ -425,7 +425,7 @@ fn pop_menu_styled<T: PartialEq + Clone>(
 
 /// How a use of a credential ended, for its round mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mark {
+pub(crate) enum Mark {
     /// Allowed without the owner: a green check.
     Allowed,
     /// The owner answered: a blue person.

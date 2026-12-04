@@ -619,7 +619,7 @@ fn change(
     }
 }
 
-pub(super) fn undo_move(app: &mut DesktopApp) {
+pub(crate) fn undo_move(app: &mut DesktopApp) {
     if app.ui.move_undo.is_empty() {
         return;
     }

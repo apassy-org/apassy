@@ -98,7 +98,7 @@ fn look_alike_key(name: &str) -> String {
 /// Sets of look-alike credentials: two or more of the same kind with the same
 /// [`look_alike_key`]. Each set keeps the order of `items`, and the sets follow the
 /// order of their first credential. Nothing is merged or renamed.
-fn look_alike_groups<'a>(
+pub(crate) fn look_alike_groups<'a>(
     items: impl IntoIterator<Item = (u64, CredentialKind, &'a str)>,
 ) -> Vec<Vec<u64>> {
     let mut groups: Vec<Vec<u64>> = Vec::new();
@@ -132,7 +132,7 @@ fn sets_among(sets: &[Vec<u64>], ids: &[u64]) -> Vec<Vec<u64>> {
 
 /// The host of a website or a host field: `https://odealo-admin.vercel.app/login`
 /// gives `odealo-admin.vercel.app`. The website comes first. Empty without one.
-fn list_host(website: &str, host: &str) -> String {
+pub(crate) fn list_host(website: &str, host: &str) -> String {
     [website, host]
         .into_iter()
         .map(bare_host)
@@ -168,7 +168,7 @@ fn bare_host(text: &str) -> String {
 
 /// The second line of a look-alike row: `line · host` with a known host, else
 /// `line · folder` when its look-alikes are in other folders, else the line.
-fn look_alike_line(line: &str, host: &str, folder: Option<&str>) -> String {
+pub(crate) fn look_alike_line(line: &str, host: &str, folder: Option<&str>) -> String {
     let extra = if host.is_empty() { folder } else { Some(host) };
     match extra {
         Some(extra) if line.is_empty() => extra.to_owned(),
@@ -874,7 +874,7 @@ fn credential_row(ui: &mut egui::Ui, item: &ListedItem, selected: bool) -> egui:
 
 /// A plain (not secret) field of a credential, such as its username. Empty when the
 /// credential has none.
-fn plain_field(app: &DesktopApp, item_id: u64, name: &str) -> String {
+pub(crate) fn plain_field(app: &DesktopApp, item_id: u64, name: &str) -> String {
     app.owner_ui
         .session
         .with_vault(|vault| {
@@ -889,7 +889,7 @@ fn plain_field(app: &DesktopApp, item_id: u64, name: &str) -> String {
 
 /// What the owner knows of the environment of a credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EnvState {
+pub(crate) enum EnvState {
     /// No declaration: each run waits for the owner.
     None,
     /// Only a default or the usage found it (ADR 0025 §4). The bouncer treats the
@@ -902,7 +902,7 @@ pub(super) enum EnvState {
 }
 
 impl EnvState {
-    pub(super) fn of(app: &DesktopApp, item_id: u64) -> Self {
+    pub(crate) fn of(app: &DesktopApp, item_id: u64) -> Self {
         let session = &app.owner_ui.session;
         let Some(declaration) = session.declaration(item_id).ok().flatten() else {
             return Self::None;
@@ -921,7 +921,7 @@ impl EnvState {
     }
 
     /// The cap of the header: "Production" in red, or the environment in gray.
-    fn cap(self) -> Option<(&'static str, bool)> {
+    pub(crate) fn cap(self) -> Option<(&'static str, bool)> {
         match self {
             Self::Production => Some(("Production", true)),
             Self::Known(environment) => Some((environment_label(environment), false)),
@@ -931,7 +931,7 @@ impl EnvState {
 }
 
 /// "Production", "Staging", "Development", "Local".
-fn environment_label(environment: Environment) -> &'static str {
+pub(crate) fn environment_label(environment: Environment) -> &'static str {
     match environment {
         Environment::Production => "Production",
         Environment::Staging => "Staging",
@@ -942,21 +942,27 @@ fn environment_label(environment: Environment) -> &'static str {
 
 /// How a credential looks in the list and in its header: its tile, its provider, its
 /// environment, and its shared vaults.
-struct Looks {
+pub(crate) struct Looks {
     tile: kit::Tile,
     /// The label of its provider, such as "Stripe": the provider of its declaration,
     /// else the provider that its service or its name names (the one of its tile).
-    provider: Option<String>,
+    pub(crate) provider: Option<String>,
     /// Its kind as its provider names it, such as "Secret key" (see [`field_kind`]).
-    kind_label: String,
-    environment: EnvState,
+    pub(crate) kind_label: String,
+    pub(crate) environment: EnvState,
     /// The names of the shared vaults that hold it. Empty until shared vaults land
     /// (ADR 0026 §6).
     shared: Vec<String>,
 }
 
 impl Looks {
-    fn of(app: &DesktopApp, item_id: u64, kind: CredentialKind, service: &str, name: &str) -> Self {
+    pub(crate) fn of(
+        app: &DesktopApp,
+        item_id: u64,
+        kind: CredentialKind,
+        service: &str,
+        name: &str,
+    ) -> Self {
         let session = &app.owner_ui.session;
         let declared = session
             .with_vault(|vault| vault.declaration_provider(item_id))
@@ -2027,7 +2033,7 @@ fn website_row(group: &mut rows::Group<'_>, value: &str) -> Option<String> {
 /// open it: a scheme other than http and https, or a value that is not a web address.
 /// A value without a scheme opens with https, as the browser match reads it
 /// (`Website::parse`).
-pub(super) fn website_link(value: &str) -> Option<(String, String)> {
+pub(crate) fn website_link(value: &str) -> Option<(String, String)> {
     let value = value.trim();
     // The browser match takes http, https, or no scheme, and a valid host with no user.
     crate::browser::site::Website::parse(value)?;
@@ -2126,7 +2132,7 @@ const RECENT_USES: usize = 3;
 const ALL_USES: usize = 200;
 
 /// What a use of a credential came to, for its row: the round mark and the words.
-pub(super) fn use_outcome(item_use: &ItemUse) -> (rows::Mark, String) {
+pub(crate) fn use_outcome(item_use: &ItemUse) -> (rows::Mark, String) {
     use rows::Mark;
     let on = if item_use.answered_on.is_empty() {
         String::new()
@@ -2284,19 +2290,23 @@ fn evaluation_scopes_group(app: &mut DesktopApp, ui: &mut egui::Ui, item_id: u64
     });
     ui.add_space(rows::GROUP_GAP);
     if let Some(id) = remove {
-        let result = app.owner_ui.session.remove_evaluation_scope(id);
-        match result {
-            Ok(true) => {
-                app.set_ok("Stored bouncer scope removed. The bouncer still evaluates each use.")
-            }
-            Ok(false) => app.set_note("This stored bouncer scope was already removed."),
-            Err(error) => app.set_err(error.message),
+        remove_evaluation_scope(app, id);
+    }
+}
+
+/// Remove one stored bouncer scope. Stricter: no owner check.
+pub(crate) fn remove_evaluation_scope(app: &mut DesktopApp, id: u64) {
+    match app.owner_ui.session.remove_evaluation_scope(id) {
+        Ok(true) => {
+            app.set_ok("Stored bouncer scope removed. The bouncer still evaluates each use.")
         }
+        Ok(false) => app.set_note("This stored bouncer scope was already removed."),
+        Err(error) => app.set_err(error.message),
     }
 }
 
 /// One rule of the "Rules from your answers" group.
-enum Rule {
+pub(crate) enum Rule {
     /// "Allow ACTION in PROJECT". Removing it is stricter: no owner check (ADR 0025 §3b).
     Answer(OwnerAnswer),
     /// "Never for AGENT" or "Always ask for AGENT". Removing it gives authority back:
@@ -2305,7 +2315,7 @@ enum Rule {
 }
 
 impl Rule {
-    fn title(&self) -> String {
+    pub(crate) fn title(&self) -> String {
         match self {
             Self::Answer(answer) => format!(
                 "Allow {} in {}",
@@ -2323,7 +2333,7 @@ impl Rule {
 
 /// The remembered answers of the owner for the credential and the exceptions of
 /// agents. "Only these credentials" belongs to the agent page, not to one credential.
-fn rules_of(app: &DesktopApp, id: u64) -> Vec<Rule> {
+pub(crate) fn rules_of(app: &DesktopApp, id: u64) -> Vec<Rule> {
     let session = &app.owner_ui.session;
     let agents = session.agents().unwrap_or_default();
     let agent_name = |agent_id: u64| {
@@ -2360,7 +2370,7 @@ fn rules_of(app: &DesktopApp, id: u64) -> Vec<Rule> {
 
 /// The line under a remembered answer, as in the mockup: "All agents · production ·
 /// your answer on iPhone, Oct 10".
-fn answer_line(answer: &OwnerAnswer, now: u64) -> String {
+pub(crate) fn answer_line(answer: &OwnerAnswer, now: u64) -> String {
     let mut parts = vec!["All agents".to_owned()];
     if answer.includes_codes {
         parts.push(
@@ -2438,6 +2448,12 @@ fn rules_group(app: &mut DesktopApp, ui: &mut egui::Ui, details: &OwnerDetails) 
     let Some(rule) = remove.and_then(|index| rules.into_iter().nth(index)) else {
         return;
     };
+    remove_rule(app, Some(ui.ctx()), rule);
+}
+
+/// Remove one rule of "Rules from your answers": an answer at once (stricter), an
+/// exception of an agent after the owner check (it gives authority back).
+pub(crate) fn remove_rule(app: &mut DesktopApp, ctx: Option<&egui::Context>, rule: Rule) {
     match rule {
         Rule::Answer(answer) => {
             // Stricter: the bouncer asks again. No owner check (ADR 0025 §3b).
@@ -2453,7 +2469,6 @@ fn rules_group(app: &mut DesktopApp, ui: &mut egui::Ui, details: &OwnerDetails) 
             }
         }
         Rule::Exception(exception, agent_name) => {
-            let ctx = ui.ctx().clone();
             app.ask_owner(
                 OwnerRequest::RemoveAgentException {
                     agent_id: exception.agent_id,
@@ -2461,7 +2476,7 @@ fn rules_group(app: &mut DesktopApp, ui: &mut egui::Ui, details: &OwnerDetails) 
                     item_id: exception.item_id,
                     kind: exception.kind,
                 },
-                Some(&ctx),
+                ctx,
             );
         }
     }
@@ -2584,17 +2599,17 @@ fn agent_settings_group(app: &mut DesktopApp, ui: &mut egui::Ui, details: &Owner
         ui.spacing_mut().item_spacing.y = 0.0;
     }
     if ask != always_ask {
-        set_always_ask(app, ui.ctx(), details, ask);
+        set_always_ask(app, Some(ui.ctx()), details, ask);
     }
     if environment != chosen
         && let Some(environment) = environment
     {
-        set_environment(app, ui.ctx(), details, environment);
+        set_environment(app, Some(ui.ctx()), details, environment);
     }
 }
 
 /// The line of "Always ask me" while it is on, and its hover text.
-const ALWAYS_ASK_NOTE: &str = "Each use by an agent waits for you.";
+pub(crate) const ALWAYS_ASK_NOTE: &str = "Each use by an agent waits for you.";
 
 /// The hover text and the description of "Agent Settings (Optional)" in the forms.
 const AGENT_SETTINGS_HINT: &str =
@@ -2607,7 +2622,7 @@ const PASSKEY_ONLY_NOTE: &str = "This login signs in with a passkey. A password 
 /// The line of "Hosts and risk" without a known host. A destination host of a run must
 /// be a known host of the item, unless a fitting answer of the owner names it (`route`
 /// in `crate::broker::run`).
-const NO_HOST_NOTE: &str =
+pub(crate) const NO_HOST_NOTE: &str =
     "A command that names a host waits for you, unless your answer covers it.";
 
 /// What decides a use of a credential by an agent now, as far as the page can read it:
@@ -2615,7 +2630,7 @@ const NO_HOST_NOTE: &str =
 /// `crate::broker::decide` (ADR 0025 §3, ADR 0031, ADR 0034). The first rule that makes
 /// each use wait wins; else the bouncer decides.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct AccessFacts {
+pub(crate) struct AccessFacts {
     /// An archived credential is not for agents.
     archived: bool,
     /// Settings from a restored backup wait for the owner review.
@@ -2639,7 +2654,7 @@ struct AccessFacts {
 }
 
 impl AccessFacts {
-    fn of(app: &DesktopApp, details: &OwnerDetails) -> Self {
+    pub(crate) fn of(app: &DesktopApp, details: &OwnerDetails) -> Self {
         let id = details.id;
         let session = &app.owner_ui.session;
         let declaration = session.declaration(id).ok().flatten();
@@ -2699,7 +2714,7 @@ impl AccessFacts {
 
     /// One or two short sentences: what decides each use, then the one-time codes and
     /// the rules of the owner when they change the outcome.
-    fn status(self) -> String {
+    pub(crate) fn status(self) -> String {
         let decides = self.bouncer_decides();
         // A requested code waits unless a fitting answer includes codes; a production
         // credential always asks for a code.
@@ -2728,7 +2743,7 @@ impl AccessFacts {
 /// The line under "Environment" for a value that the owner did not set. Without a
 /// declaration each run waits for the owner (`route` in `crate::broker::run`). A value
 /// that only a default or the usage found counts until the owner chooses one.
-fn environment_note(state: EnvState) -> Option<String> {
+pub(crate) fn environment_note(state: EnvState) -> Option<String> {
     match state {
         EnvState::None => Some("Each run waits for you until you set it.".to_owned()),
         EnvState::Unconfirmed(environment) => Some(format!(
@@ -2807,7 +2822,7 @@ mod agent_access_tests;
 /// `push_item` in `crate::broker::run`): the hosts of the stored provider, the hosts of
 /// a placeholder, and the plain `host` field. Lowercase, without a port, sorted. The
 /// website of a login is not one of them.
-fn bouncer_hosts(app: &DesktopApp, id: u64) -> Vec<String> {
+pub(crate) fn bouncer_hosts(app: &DesktopApp, id: u64) -> Vec<String> {
     use crate::vault::answers::normal_host;
     let session = &app.owner_ui.session;
     let mut hosts: Vec<String> = session
@@ -2849,9 +2864,9 @@ fn ui_expanded(response: &egui::Response, open: bool) {
 }
 
 /// Turn "Always ask me" on at once; turning it off asks for the owner check first.
-pub(super) fn set_always_ask(
+pub(crate) fn set_always_ask(
     app: &mut DesktopApp,
-    ctx: &egui::Context,
+    ctx: Option<&egui::Context>,
     details: &OwnerDetails,
     on: bool,
 ) {
@@ -2876,16 +2891,16 @@ pub(super) fn set_always_ask(
                 item_id: id,
                 name: details.name.clone(),
             },
-            Some(ctx),
+            ctx,
         );
     }
 }
 
 /// Set the environment as the answer of the owner. Production is stricter and needs no
 /// check. Another environment makes the bouncer less careful: the owner check first.
-pub(super) fn set_environment(
+pub(crate) fn set_environment(
     app: &mut DesktopApp,
-    ctx: &egui::Context,
+    ctx: Option<&egui::Context>,
     details: &OwnerDetails,
     environment: Environment,
 ) {
@@ -2907,7 +2922,7 @@ pub(super) fn set_environment(
                 name: details.name.clone(),
                 environment,
             },
-            Some(ctx),
+            ctx,
         );
         return;
     }
@@ -2929,7 +2944,7 @@ pub(super) fn set_environment(
 }
 
 /// The kinds that a "development key?" question fits: a key or a token.
-fn asks_for_environment(details: &OwnerDetails) -> bool {
+pub(crate) fn asks_for_environment(details: &OwnerDetails) -> bool {
     match details.kind {
         CredentialKind::ApiKey => true,
         CredentialKind::Custom => {
@@ -2943,29 +2958,8 @@ fn asks_for_environment(details: &OwnerDetails) -> bool {
 /// "Is this a development key?" (ADR 0025 §4): only a default found the environment, so
 /// the bouncer treats the key as production until the owner answers.
 fn environment_question(app: &mut DesktopApp, ui: &mut egui::Ui, details: &OwnerDetails) {
-    if !matches!(EnvState::of(app, details.id), EnvState::Unconfirmed(_))
-        || !asks_for_environment(details)
-    {
+    let Some(message) = environment_question_text(app, details) else {
         return;
-    }
-    let hosts = app
-        .owner_ui
-        .session
-        .with_vault(|vault| vault.declaration_provider(details.id))
-        .and_then(Result::ok)
-        .flatten()
-        .and_then(|id| providers::find(&id))
-        .map(|provider| provider.known_hosts.clone())
-        .unwrap_or_default();
-    let host = hosts
-        .first()
-        .cloned()
-        .or_else(|| (!details.host.is_empty()).then(|| details.host.clone()));
-    let message = match host {
-        Some(host) => {
-            format!("It goes to {host}. Until you answer, the bouncer treats it as production.")
-        }
-        None => "Until you answer, the bouncer treats it as production.".to_owned(),
     };
     // The banner of the mockup: an icon, the question and its line, and two buttons.
     let mut answer = None;
@@ -3004,8 +2998,40 @@ fn environment_question(app: &mut DesktopApp, ui: &mut egui::Ui, details: &Owner
     });
     ui.add_space(rows::GROUP_GAP);
     if let Some(environment) = answer {
-        set_environment(app, ui.ctx(), details, environment);
+        set_environment(app, Some(ui.ctx()), details, environment);
     }
+}
+
+/// The line of "Is this a development key?", or `None` when the question does not fit:
+/// only a default found the environment of a key (ADR 0025 §4).
+pub(crate) fn environment_question_text(
+    app: &DesktopApp,
+    details: &OwnerDetails,
+) -> Option<String> {
+    if !matches!(EnvState::of(app, details.id), EnvState::Unconfirmed(_))
+        || !asks_for_environment(details)
+    {
+        return None;
+    }
+    let hosts = app
+        .owner_ui
+        .session
+        .with_vault(|vault| vault.declaration_provider(details.id))
+        .and_then(Result::ok)
+        .flatten()
+        .and_then(|id| providers::find(&id))
+        .map(|provider| provider.known_hosts.clone())
+        .unwrap_or_default();
+    let host = hosts
+        .first()
+        .cloned()
+        .or_else(|| (!details.host.is_empty()).then(|| details.host.clone()));
+    Some(match host {
+        Some(host) => {
+            format!("It goes to {host}. Until you answer, the bouncer treats it as production.")
+        }
+        None => "Until you answer, the bouncer treats it as production.".to_owned(),
+    })
 }
 
 /// The link of the footer that shows and hides the import rows.
@@ -3172,7 +3198,7 @@ fn value_row(section: &mut Section<'_>, label: &str, value: &str) {
 /// JSON) or "Source record". The footer shows these rows, not the main card. Only the
 /// page uses this; the vault and the agents see each detail as before. A one-time
 /// password and a visible setup key stay where the page hides their values.
-fn is_import_data(detail: &DetailLine) -> bool {
+pub(crate) fn is_import_data(detail: &DetailLine) -> bool {
     (detail.label.starts_with("1Password ") || detail.label == "Source record")
         && !otp::is_otp_detail(detail)
         && !otp::exposes_setup_key(detail)
@@ -3399,9 +3425,45 @@ pub(super) fn prepare_sheet(app: &mut DesktopApp, id: u64, sheet: &Sheet) {
 
 /// Review and confirm the agent settings of one restored item (goal item V4).
 fn review_card(app: &mut DesktopApp, ui: &mut egui::Ui, item_id: u64) {
+    let Some(rows) = review_rows(app, item_id) else {
+        return;
+    };
+    let confirm = kit::notice(
+        ui,
+        Tone::Warning,
+        "Review after restore",
+        Some(REVIEW_NOTE),
+        |ui| {
+            egui::Grid::new(("review", item_id))
+                .num_columns(2)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    for (term, value) in &rows {
+                        ui.label(kit::medium(*term, Font::Callout).color(kit::palette().label));
+                        ui.label(kit::text(value, Font::Callout).color(kit::palette().label));
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(4.0);
+            kit::small_button(ui, "Confirm settings", Style::Prominent).clicked()
+        },
+    );
+    if confirm {
+        // Agents can use the item again after this, so it needs an owner check (A4).
+        let ctx = ui.ctx().clone();
+        app.ask_owner(OwnerRequest::ConfirmReview { item_id }, Some(&ctx));
+    }
+}
+
+/// What the review of a restored item asks the owner to check.
+pub(crate) const REVIEW_NOTE: &str = "This credential came from a restored backup. An old or changed backup can have wrong agent settings, for example a connector to another host or a production credential with a lower declaration. Check the settings below and correct them. Agents cannot use this credential before you confirm.";
+
+/// The settings of a restored item that wait for the owner review, or `None` when it
+/// needs none (goal item V4).
+pub(crate) fn review_rows(app: &DesktopApp, item_id: u64) -> Option<[(&'static str, String); 3]> {
     let session = &app.owner_ui.session;
     if !session.needs_review(item_id).unwrap_or(false) {
-        return;
+        return None;
     }
     // The provider gives known hosts to the command analysis, so the owner reviews it.
     let provider = session
@@ -3432,37 +3494,11 @@ fn review_card(app: &mut DesktopApp, ui: &mut egui::Ui, item_id: u64) {
         .ok()
         .flatten()
         .map_or_else(|| "None".to_owned(), |destination| destination.base_url);
-    let confirm = kit::notice(
-        ui,
-        Tone::Warning,
-        "Review after restore",
-        Some(
-            "This credential came from a restored backup. An old or changed backup can have wrong agent settings, for example a connector to another host or a production credential with a lower declaration. Check the settings below and correct them. Agents cannot use this credential before you confirm.",
-        ),
-        |ui| {
-            egui::Grid::new(("review", item_id))
-                .num_columns(2)
-                .spacing([12.0, 4.0])
-                .show(ui, |ui| {
-                    for (term, value) in [
-                        ("Declaration", &declaration),
-                        ("Environment variable", &variable),
-                        ("Connector", &connector),
-                    ] {
-                        ui.label(kit::medium(term, Font::Callout).color(kit::palette().label));
-                        ui.label(kit::text(value, Font::Callout).color(kit::palette().label));
-                        ui.end_row();
-                    }
-                });
-            ui.add_space(4.0);
-            kit::small_button(ui, "Confirm settings", Style::Prominent).clicked()
-        },
-    );
-    if confirm {
-        // Agents can use the item again after this, so it needs an owner check (A4).
-        let ctx = ui.ctx().clone();
-        app.ask_owner(OwnerRequest::ConfirmReview { item_id }, Some(&ctx));
-    }
+    Some([
+        ("Declaration", declaration),
+        ("Environment variable", variable),
+        ("Connector", connector),
+    ])
 }
 
 /// The delete confirmation alert.
@@ -4237,7 +4273,7 @@ fn detail_rows(ui: &mut egui::Ui, form: &mut ItemDraft, secrets: &mut SecretForm
 
 /// Make a detail hidden or visible. A typed value moves with it, so the owner does not
 /// type it again. A value that moves out of the secret buffer is erased there.
-pub(super) fn set_hidden(detail: &mut DetailDraft, secret: &mut String, hidden: bool) {
+pub(crate) fn set_hidden(detail: &mut DetailDraft, secret: &mut String, hidden: bool) {
     use zeroize::Zeroize;
 
     detail.hidden = hidden;
@@ -4394,7 +4430,7 @@ const DELETE_LOGIN: &str = "Delete login";
 
 /// The passkey of a login, for the page. `None` for another kind and for a login
 /// without a passkey. It has no key: the vault gives only the metadata.
-fn passkey_of(app: &DesktopApp, details: &OwnerDetails) -> Option<PasskeyItem> {
+pub(crate) fn passkey_of(app: &DesktopApp, details: &OwnerDetails) -> Option<PasskeyItem> {
     if details.kind != CredentialKind::Login {
         return None;
     }
@@ -4402,7 +4438,7 @@ fn passkey_of(app: &DesktopApp, details: &OwnerDetails) -> Option<PasskeyItem> {
 }
 
 /// The credential ID for the screen: the first characters of its base64url text.
-fn short_credential_id(id: &[u8]) -> String {
+pub(crate) fn short_credential_id(id: &[u8]) -> String {
     let text = crate::vault::passkey::b64url_encode(id);
     if text.chars().count() <= 16 {
         return text;

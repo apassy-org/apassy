@@ -1,7 +1,64 @@
 import Foundation
 
-/// The credentials of the demo.
+/// The credentials of the demo: the calls of `src/desktop/headless/vault.rs` on synthetic
+/// data in memory. No value is a real credential; a revealed value says it is a demo.
 actor DemoVault: DemoArea {
+    struct Detail {
+        var label: String
+        var value: String
+        var hidden: Bool
+    }
+
+    struct Item {
+        var id: UInt64
+        var name: String
+        var kind: String
+        var service = ""
+        var project = ""
+        var username = ""
+        var website = ""
+        var host = ""
+        var databaseName = ""
+        var publicLabel = ""
+        var variable: String?
+        var notes = ""
+        var folders: [String] = []
+        var archived = false
+        var daysAgo: UInt64
+        var revision: UInt64 = 3
+        /// "production", "staging", "development", "local", or nil (no declaration).
+        var environment: String?
+        /// Only a default found the environment: the page asks "Is this a development key?".
+        var confirmed = true
+        var otp = false
+        var details: [Detail] = []
+        var alwaysAsk = false
+        var uses: [ItemDetail.Use] = []
+        var rules: [ItemDetail.Rule] = []
+        var hosts: [String] = []
+        var revealed = false
+        var codeShown = false
+
+        var kindLabel: String {
+            switch kind {
+            case "login": "Login"
+            case "api_key": variable?.hasSuffix("_SECRET_KEY") == true ? "Secret key" : "API key"
+            case "ssh_key": "SSH key"
+            case "database": "Database"
+            default: "Custom"
+            }
+        }
+
+        var secretField: (name: String, label: String) {
+            switch kind {
+            case "login", "database": ("password", "Password")
+            case "ssh_key": ("private", "Private key")
+            case "api_key": ("token", "Secret")
+            default: ("custom", "Secret")
+            }
+        }
+    }
+
     private var folders: [Folder] = [
         Folder(uuid: "work", parent: nil, name: "Work", position: 0),
         Folder(uuid: "acme", parent: "work", name: "Acme", position: 0),
@@ -9,67 +66,394 @@ actor DemoVault: DemoArea {
         Folder(uuid: "side", parent: nil, name: "Side Projects", position: 1),
         Folder(uuid: "infra", parent: nil, name: "Infra", position: 2),
         Folder(uuid: "home", parent: nil, name: "Home", position: 3),
+        Folder(uuid: "taxes", parent: "home", name: "Taxes", position: 0),
     ]
-    private var items: [ItemDetail] = [
-        demo(1, "Home Wi-Fi", "custom", "Custom"),
-        demo(2, "Netflix", "login", "Login", username: "family@example.com", website: "netflix.com"),
-        demo(3, "Build server", "ssh_key", "SSH key", host: "build.internal"),
-        demo(4, "Cloudflare Workers", "api_key", "API key", service: "Cloudflare"),
-        demo(5, "Fly.io", "login", "Login", username: "rafal@example.com", website: "fly.io"),
-        demo(6, "OpenAI API", "api_key", "API key", service: "OpenAI"),
-        demo(7, "Billing database", "database", "Database", username: "billing_rw", host: "db.acme.internal"),
-        demo(8, "Stripe live", "api_key", "API key", service: "Stripe"),
-        demo(9, "Stripe test", "api_key", "API key", service: "Stripe"),
-        demo(10, "Anthropic API", "api_key", "API key", service: "Anthropic"),
-        demo(11, "GitHub deploy bot", "api_key", "API key", service: "GitHub"),
-    ]
-    private var itemFolders: [UInt64: String] = [
-        1: "home", 2: "home", 3: "infra", 4: "infra", 5: "infra", 6: "side",
-        7: "acme", 8: "acme", 9: "acme", 10: "apassy", 11: "apassy",
-    ]
+    private var items: [Item]
+    private var order = "newest"
+    private var changes: UInt64 = 0
+    private var undo: (label: String, folders: [UInt64: [String]])?
 
-    private static func demo(
-        _ id: UInt64, _ name: String, _ kind: String, _ label: String,
-        service: String = "", username: String = "", website: String = "", host: String = ""
-    ) -> ItemDetail {
-        let secret = kind == "login" ? "password" : kind == "ssh_key" ? "private" : "token"
-        return ItemDetail(
-            id: id, name: name, kind: kind, kindLabel: label, service: service, project: "",
-            username: username, website: website, host: host, databaseName: "", notes: "",
-            archived: false,
-            secrets: [.init(name: secret, label: secret == "password" ? "Password" : secret == "private" ? "Private key" : "Token")],
-            details: []
-        )
+    init() {
+        let uses: [ItemDetail.Use] = [
+            .init(id: 1, who: "Claude Code in shop", command: "stripe charges list --limit 5", outcome: "Allowed automatically", mark: "allowed", when: "12 min ago"),
+            .init(id: 2, who: "Cursor in shop", command: "curl api.stripe.com/v1/refunds", outcome: "You allowed once, on this Mac", mark: "owner", when: "2 h ago"),
+            .init(id: 3, who: "Codex in billing", command: "stripe customers delete cus_…", outcome: "You denied it, on iPhone", mark: "refused", when: "Yesterday"),
+            .init(id: 4, who: "Claude Code in shop", command: "stripe balance retrieve", outcome: "Allowed by your answer", mark: "allowed", when: "2 days ago"),
+        ]
+        items = [
+            Item(id: 1, name: "GitHub", kind: "login", username: "octo@example.com", website: "https://github.com/login",
+                 notes: "Recovery codes are in the safe.", folders: ["apassy"], daysAgo: 1, environment: "development",
+                 otp: true, details: [Detail(label: "Recovery code", value: "demo-recovery-code", hidden: true)],
+                 uses: [uses[0]]),
+            Item(id: 2, name: "Stripe live", kind: "api_key", service: "Stripe", project: "shop", variable: "STRIPE_SECRET_KEY",
+                 folders: ["acme"], daysAgo: 3, environment: "production", uses: uses,
+                 rules: [
+                    .init(title: "Allow read in shop", line: "All agents · production · your answer on this Mac, 3 days ago", checked: false),
+                    .init(title: "Never for Cursor", line: nil, checked: true),
+                 ],
+                 hosts: ["api.stripe.com"]),
+            Item(id: 3, name: "Stripe test", kind: "api_key", service: "Stripe", project: "shop", variable: "STRIPE_SECRET_KEY",
+                 folders: ["acme"], daysAgo: 4, environment: "development", hosts: ["api.stripe.com"]),
+            Item(id: 4, name: "Netflix", kind: "login", username: "family@example.com", website: "netflix.com",
+                 folders: ["home"], daysAgo: 30),
+            Item(id: 5, name: "Home Wi-Fi", kind: "custom", notes: "Guest network: Apassy-Guest.", folders: ["home"], daysAgo: 60,
+                 details: [Detail(label: "Network", value: "Apassy-Home", hidden: false)]),
+            Item(id: 6, name: "Build server", kind: "ssh_key", host: "build.internal", publicLabel: "ed25519 build@ci",
+                 folders: ["infra"], daysAgo: 12, environment: "staging", hosts: ["build.internal"]),
+            Item(id: 7, name: "Cloudflare Workers", kind: "api_key", service: "Cloudflare", variable: "CLOUDFLARE_API_TOKEN",
+                 folders: ["infra"], daysAgo: 0, environment: "production", confirmed: false, hosts: ["api.cloudflare.com"]),
+            Item(id: 8, name: "Fly.io", kind: "login", username: "ops@example.com", website: "https://fly.io/app/sign-in",
+                 folders: ["infra"], daysAgo: 20),
+            Item(id: 9, name: "OpenAI API", kind: "api_key", service: "OpenAI", variable: "OPENAI_API_KEY",
+                 folders: ["side"], daysAgo: 8, environment: "development", hosts: ["api.openai.com"]),
+            Item(id: 10, name: "Billing database", kind: "database", username: "billing_rw", host: "db.acme.internal",
+                 databaseName: "billing", folders: ["acme"], daysAgo: 15, environment: "production", alwaysAsk: true,
+                 hosts: ["db.acme.internal"]),
+            Item(id: 11, name: "Anthropic API", kind: "api_key", service: "Anthropic", variable: "ANTHROPIC_API_KEY",
+                 folders: ["apassy"], daysAgo: 2, environment: "development", hosts: ["api.anthropic.com"]),
+            Item(id: 12, name: "GitHub deploy bot", kind: "api_key", service: "GitHub", variable: "GITHUB_TOKEN",
+                 folders: ["apassy"], daysAgo: 5, environment: "production", hosts: ["api.github.com"]),
+            Item(id: 13, name: "Heroku (old)", kind: "login", username: "octo@example.com", website: "heroku.com",
+                 archived: true, daysAgo: 400),
+            Item(id: 14, name: "AWS root", kind: "login", username: "root@example.com", website: "https://console.aws.amazon.com",
+                 folders: ["infra"], daysAgo: 90, environment: "production", otp: true, alwaysAsk: true),
+        ]
+        if CommandLine.arguments.contains("-ApassyDemoRevealed") {
+            for index in items.indices { items[index].revealed = true }
+        }
     }
 
+    // MARK: Calls
+
     func handle(_ method: String, _ request: JSONValue) async -> DemoReply? {
+        let id = request["id"].uint64
         switch method {
         case "items":
-            let rows = items.map { item in
-                ItemRow(
-                    id: item.id, name: item.name, kind: item.kind, kindLabel: item.kindLabel, service: item.service,
-                    project: item.project, folders: itemFolders[item.id].map { [$0] } ?? [], archived: item.archived
-                )
+            return .encode(listing())
+        case "search":
+            let query = (request["query"].string ?? "").lowercased()
+            let found = items.filter { item in
+                [item.name, item.username, item.website, item.host, item.service, item.project, item.notes]
+                    .contains { $0.lowercased().contains(query) }
             }
-            return .encode(Listing(folders: folders, items: rows))
+            return .encode(SearchResult(ids: found.map(\.id)))
+        case "set_order":
+            order = request["order"].string ?? order
+            return .ok([:])
         case "item":
-            guard let item = items.first(where: { $0.id == request["id"].uint64 }) else {
-                return .fail("not_found", "The credential is gone.")
-            }
-            return .encode(item)
+            guard let item = find(id) else { return gone }
+            return .encode(detail(item, history: request["history"].bool ?? false))
+        case "edit_form":
+            guard let item = find(id) else { return gone }
+            return .encode(editForm(item))
         case "add":
-            let id = (items.map(\.id).max() ?? 0) + 1
-            let login = request["kind"].string == "login"
-            items.append(Self.demo(
-                id, request["name"].string ?? "", login ? "login" : "api_key", login ? "Login" : "API key",
-                username: request["username"].string ?? "", website: request["website"].string ?? ""
-            ))
-            itemFolders[id] = request["folder"].string
-            return .encode(Added(id: id))
+            return add(request)
+        case "update":
+            return update(request)
+        case "reveal":
+            guard let id, find(id) != nil else { return gone }
+            return .ownerCheck(action: "Show the secret values of this item for 30 seconds.") { await self.set(id) { $0.revealed = true } }
+        case "hide":
+            guard let id else { return gone }
+            return mutate(id) { $0.revealed = false; $0.codeShown = false }
+        case "copy_field":
+            guard let item = find(id) else { return gone }
+            return .ownerCheck(action: "Copy the \(item.secretField.label.lowercased()) of “\(item.name)”. Apassy clears the clipboard soon after.") {}
+        case "show_code":
+            guard let item = find(id) else { return gone }
+            return .ownerCheck(action: "Show the one-time password of “\(item.name)” for 30 seconds.") { await self.set(item.id) { $0.codeShown = true } }
+        case "copy_code":
+            guard let item = find(id) else { return gone }
+            return .ownerCheck(action: "Copy the one-time password of “\(item.name)”. Apassy clears the clipboard soon after.") {}
+        case "hide_code":
+            guard let id else { return gone }
+            return mutate(id) { $0.codeShown = false }
+        case "archive":
+            guard let id else { return gone }
+            return mutate(id) { $0.archived = true; $0.revealed = false }
+        case "unarchive":
+            guard let item = find(id) else { return gone }
+            return .ownerCheck(action: "Bring “\(item.name)” back from the archive. Agents can use it again.") { await self.set(item.id) { $0.archived = false } }
+        case "delete":
+            guard let item = find(id) else { return gone }
+            return .ownerCheck(action: "Delete “\(item.name)” for good.") { await self.remove(item.id) }
+        case "set_always_ask":
+            guard let item = find(id) else { return gone }
+            if request["on"].bool == true { return mutate(item.id) { $0.alwaysAsk = true } }
+            return .ownerCheck(action: "Turn off “Always ask me” for “\(item.name)”. The bouncer decides each use.") { await self.set(item.id) { $0.alwaysAsk = false } }
+        case "set_environment":
+            guard let item = find(id), let environment = request["environment"].string else { return gone }
+            if environment == "production" { return mutate(item.id) { $0.environment = environment; $0.confirmed = true } }
+            return .ownerCheck(action: "Mark “\(item.name)” as \(environment). The bouncer is less careful with it.") {
+                await self.set(item.id) { $0.environment = environment; $0.confirmed = true }
+            }
+        case "remove_rule":
+            guard let item = find(id), let index = request["index"].uint64.map(Int.init), index < item.rules.count else { return gone }
+            if !item.rules[index].checked { return mutate(item.id) { $0.rules.remove(at: index) } }
+            return .ownerCheck(action: "Remove “\(item.rules[index].title)”. The bouncer decides each use.") { await self.set(item.id) { $0.rules.remove(at: index) } }
+        case "move_items", "add_to_folder", "remove_from_folder":
+            return changeFolders(method, request)
+        case "undo_move":
+            guard let undo else { return .fail("invalid_input", "Nothing to undo.") }
+            for (id, previous) in undo.folders { _ = mutateItem(id) { $0.folders = previous } }
+            self.undo = nil
+            changes += 1
+            return .ok([:])
         default:
             return nil
         }
     }
 
-    func summary() async -> JSONValue { .null }
+    func summary() async -> JSONValue {
+        ["changes": .number(Double(changes)), "revealed": .bool(items.contains { $0.revealed || $0.codeShown })]
+    }
+
+    // MARK: Answers
+
+    private var gone: DemoReply { .fail("not_found", "The credential is gone.") }
+
+    private func find(_ id: UInt64?) -> Item? { items.first { $0.id == id } }
+
+    private func set(_ id: UInt64, _ change: (inout Item) -> Void) {
+        _ = mutateItem(id, change)
+    }
+
+    private func remove(_ id: UInt64) {
+        items.removeAll { $0.id == id }
+        changes += 1
+    }
+
+    private func mutateItem(_ id: UInt64, _ change: (inout Item) -> Void) -> Bool {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return false }
+        change(&items[index])
+        changes += 1
+        return true
+    }
+
+    private func mutate(_ id: UInt64, _ change: (inout Item) -> Void) -> DemoReply {
+        mutateItem(id, change) ? .ok([:]) : gone
+    }
+
+    private func listing() -> Listing {
+        let now = UInt64(Date().timeIntervalSince1970)
+        let rows = items.map { item in
+            ItemRow(
+                id: item.id, name: item.name, kind: item.kind, kindLabel: item.kindLabel, service: item.service,
+                project: item.project, folders: item.folders, archived: item.archived, conflict: false,
+                subtitle: item.username.isEmpty ? item.kindLabel : item.username, username: item.username,
+                production: item.environment == "production" && item.confirmed, createdAt: now - item.daysAgo * 86_400
+            )
+        }
+        return Listing(folders: folders, items: rows, order: order, review: [], undo: undo?.label)
+    }
+
+    private func path(_ uuid: String) -> String {
+        var names: [String] = []
+        var current: String? = uuid
+        while let id = current, let folder = folders.first(where: { $0.uuid == id }) {
+            names.insert(folder.name, at: 0)
+            current = folder.parent
+        }
+        return names.joined(separator: " › ")
+    }
+
+    private func detail(_ item: Item, history: Bool) -> ItemDetail {
+        let secret = item.secretField
+        let environment = item.environment.map { $0.prefix(1).uppercased() + $0.dropFirst() }
+        let cap: ItemDetail.Cap? = item.confirmed ? environment.map { .init(label: $0, production: $0 == "Production") } : nil
+        let status: String
+        if item.archived {
+            status = "Agents cannot use it while it is archived."
+        } else if item.alwaysAsk {
+            status = "Each use by an agent waits for you."
+        } else if item.environment == nil {
+            status = "Each run waits for you until you set the environment."
+        } else if item.environment == "production" {
+            status = "You allow production once; then the bouncer decides each use more strictly."
+        } else {
+            status = "The bouncer decides each use and asks you when it is not sure."
+        }
+        let link: ItemDetail.Link? = item.website.isEmpty ? nil : {
+            let url = item.website.contains("://") ? item.website : "https://\(item.website)"
+            let host = URL(string: url)?.host() ?? item.website
+            return .init(host: host, url: url)
+        }()
+        return ItemDetail(
+            id: item.id, revision: item.revision, name: item.name, kind: item.kind, kindLabel: item.kindLabel,
+            provider: item.service.isEmpty ? nil : item.service, cap: cap, service: item.service, project: item.project,
+            username: item.username, website: item.website, websiteLink: link,
+            addWebsite: item.kind == "login" && item.website.isEmpty && !item.archived,
+            host: item.host, databaseName: item.databaseName, publicLabel: item.publicLabel, variable: item.variable,
+            notes: item.notes, archived: item.archived,
+            secrets: [.init(name: secret.name, label: secret.label, value: item.revealed ? demoValue(item) : nil, copyable: true)],
+            codes: item.otp ? [.init(name: "detail_one_time_password", label: "One-time password",
+                                     code: item.codeShown ? "482 913" : nil, left: 30 - Int(Date().timeIntervalSince1970) % 30,
+                                     period: 30, error: nil)] : [],
+            details: item.details.enumerated().map { index, detail in
+                .init(name: "detail_\(index)", label: detail.label, value: detail.hidden ? nil : detail.value, hidden: detail.hidden,
+                      setupKey: false, revealed: detail.hidden && item.revealed ? detail.value : nil, copyable: detail.hidden,
+                      imported: false)
+            },
+            revealed: item.revealed,
+            note: item.revealed ? "Anyone who can see your screen can read the values. They hide after 30 seconds." :
+                item.codeShown ? "The code is visible for 30 seconds, or until you hide it or lock the vault." : nil,
+            folders: item.folders, folderLabel: item.folders.isEmpty ? "No folder" : item.folders.map(path).joined(separator: ", "),
+            canAddFolder: item.folders.count < folders.count, canAddDetail: item.details.count < 20,
+            conflict: nil, review: nil,
+            environmentQuestion: !item.confirmed && !item.archived
+                ? "It goes to \(item.hosts.first ?? "its provider"). Until you answer, the bouncer treats it as production." : nil,
+            passkey: nil, agentsUseIt: true, uses: item.uses, scopes: [], rules: item.rules,
+            access: .init(
+                status: item.rules.isEmpty ? status : "\(status) Your rules also apply.",
+                alwaysAsk: item.alwaysAsk, alwaysAskNote: "Each use by an agent waits for you.",
+                environment: item.environment == nil ? "Not set" : item.confirmed ? environment ?? "" : "Not confirmed",
+                canChooseEnvironment: item.environment != nil,
+                environmentNote: item.environment == nil ? "Each run waits for you until you set it."
+                    : item.confirmed ? nil : "Treated as production until you choose one.",
+                hosts: item.hosts,
+                hostsNote: item.hosts.isEmpty ? "A command that names a host waits for you, unless your answer covers it." : nil,
+                declaration: item.environment == nil ? nil : item.confirmed ? "Set by you" : "Set automatically"
+            ),
+            history: history ? .init(
+                events: [
+                    .init(id: 3, text: "Edited name, Username", detail: nil, when: "Yesterday"),
+                    .init(id: 2, text: "Moved", detail: item.folders.isEmpty ? "No folder" : path(item.folders[0]), when: "3 days ago"),
+                    .init(id: 1, text: "Added", detail: nil, when: "\(item.daysAgo) days ago"),
+                ],
+                requests: item.uses.prefix(2).enumerated().map { index, use in
+                    .init(id: UInt64(index), agent: use.who, operation: use.command, decision: use.mark == "refused" ? "Denied" : "Allowed",
+                          reason: "", when: use.when)
+                }
+            ) : nil,
+            footer: item.daysAgo == 0 ? "Added today" : "Added \(item.daysAgo) days ago · Changed yesterday"
+        )
+    }
+
+    /// A revealed value of the demo: plainly not a real credential.
+    private func demoValue(_ item: Item) -> String {
+        switch item.kind {
+        case "login", "database": "demo-password-not-real"
+        case "ssh_key": "-----BEGIN DEMO KEY-----\nnot-a-real-private-key\n-----END DEMO KEY-----"
+        default: "demo-token-not-a-real-key"
+        }
+    }
+
+    private func editForm(_ item: Item) -> EditForm {
+        let fields: [EditForm.Field] = switch item.kind {
+        case "login": [.init(key: "username", label: "Username", value: item.username), .init(key: "website", label: "Website", value: item.website)]
+        case "database": [.init(key: "username", label: "Username", value: item.username), .init(key: "host", label: "Host", value: item.host),
+                          .init(key: "database_name", label: "Database", value: item.databaseName)]
+        case "ssh_key": [.init(key: "public_label", label: "Public key", value: item.publicLabel)]
+        case "custom": [.init(key: "field_name", label: "Field name", value: "secret")]
+        default: []
+        }
+        let secrets: [EditForm.SecretField] = switch item.kind {
+        case "login", "database": [.init(key: "password", label: "Password")]
+        case "ssh_key": [.init(key: "private_key", label: "Private key"), .init(key: "key_passphrase", label: "Key passphrase")]
+        case "custom": [.init(key: "custom_value", label: "Secret value")]
+        default: [.init(key: "token", label: "Token")]
+        }
+        var details = item.details.enumerated().map { index, detail in
+            EditForm.CustomDetail(label: detail.label, value: detail.hidden ? "" : detail.value, hidden: detail.hidden,
+                                  stored: detail.hidden ? "detail_\(index)" : nil, locked: false)
+        }
+        if item.otp {
+            details.insert(.init(label: "One-time password", value: "", hidden: true, stored: "detail_one_time_password", locked: true), at: 0)
+        }
+        return EditForm(
+            id: item.id, revision: item.revision, kind: item.kind, kindLabel: item.kindLabel, name: item.name, fields: fields,
+            secrets: secrets, service: item.service, project: item.project, notes: item.notes, details: details,
+            maxDetails: 20, otpLabel: "One-time password", passkeyOnly: false
+        )
+    }
+
+    private func add(_ request: JSONValue) -> DemoReply {
+        let id = (items.map(\.id).max() ?? 0) + 1
+        let login = request["kind"].string == "login"
+        var item = Item(id: id, name: request["name"].string ?? "", kind: login ? "login" : "api_key", daysAgo: 0)
+        item.username = request["username"].string ?? ""
+        item.website = request["website"].string ?? ""
+        item.folders = request["folder"].string.map { [$0] } ?? []
+        items.append(item)
+        changes += 1
+        return .encode(Added(id: id))
+    }
+
+    private func update(_ request: JSONValue) -> DemoReply {
+        guard let item = find(request["id"].uint64) else { return gone }
+        guard request["revision"].uint64 == item.revision else {
+            return .fail("conflict", "The credential changed on another device. Close the sheet and edit again.")
+        }
+        guard let name = request["name"].string, !name.trimmingCharacters(in: .whitespaces).isEmpty else {
+            return .fail("invalid_input", "Type a name.")
+        }
+        let rows: [JSONValue] = if case .array(let rows) = request["details"] { rows } else { [] }
+        return mutate(item.id) { item in
+            item.name = name
+            item.username = request["username"].string ?? item.username
+            item.website = request["website"].string ?? item.website
+            item.host = request["host"].string ?? item.host
+            item.databaseName = request["database_name"].string ?? item.databaseName
+            item.publicLabel = request["public_label"].string ?? item.publicLabel
+            item.service = request["service"].string ?? item.service
+            item.project = request["project"].string ?? item.project
+            item.notes = request["notes"].string ?? item.notes
+            item.otp = rows.contains { $0["label"].string == "One-time password" }
+            item.details = rows.filter { $0["label"].string != "One-time password" }.map { row in
+                Detail(label: row["label"].string ?? "", value: row["value"].string ?? "demo-hidden-value", hidden: row["hidden"].bool ?? false)
+            }
+            item.revision += 1
+            item.revealed = false
+        }
+    }
+
+    /// The folder changes of `ui::folders`, with one Undo.
+    private func changeFolders(_ method: String, _ request: JSONValue) -> DemoReply {
+        let ids: [UInt64] = if case .array(let ids) = request["ids"] { ids.compactMap(\.uint64) } else { [] }
+        let folder = request["folder"].string
+        let place = request["place"].string
+        var previous: [UInt64: [String]] = [:]
+        for id in ids {
+            guard let item = find(id) else { continue }
+            previous[id] = item.folders
+            _ = mutateItem(id) { item in
+                switch method {
+                case "add_to_folder":
+                    if let folder, !item.folders.contains(folder) { item.folders.append(folder) }
+                case "remove_from_folder":
+                    item.folders.removeAll { $0 == folder }
+                default:
+                    if let place {
+                        // The folder through which the credential is in the list goes.
+                        let below = subtree(place)
+                        if let from = item.folders.first(where: { $0 == place }) ?? item.folders.first(where: below.contains) {
+                            item.folders.removeAll { $0 == from }
+                        }
+                    } else {
+                        item.folders = []
+                    }
+                    if let folder, !item.folders.contains(folder) { item.folders.append(folder) }
+                }
+            }
+        }
+        let label = switch method {
+        case "add_to_folder": "Undo Add"
+        case "remove_from_folder": "Undo Remove"
+        default: "Undo Move"
+        }
+        undo = previous.isEmpty ? undo : (label, previous)
+        struct Result: Encodable { var changed: Bool; var undo: String? }
+        return .encode(Result(changed: !previous.isEmpty, undo: previous.isEmpty ? nil : label))
+    }
+
+    private func subtree(_ uuid: String) -> Set<String> {
+        var found: Set<String> = [uuid]
+        var grew = true
+        while grew {
+            let more = folders.filter { $0.parent.map(found.contains) == true && !found.contains($0.uuid) }.map(\.uuid)
+            grew = !more.isEmpty
+            found.formUnion(more)
+        }
+        return found
+    }
 }

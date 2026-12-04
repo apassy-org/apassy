@@ -86,7 +86,7 @@ pub(crate) mod folders;
 #[cfg(feature = "vault")]
 pub(crate) mod import;
 #[cfg(feature = "vault")]
-mod items;
+pub(crate) mod items;
 #[cfg(all(test, feature = "vault"))]
 mod keyboard_tests;
 pub(crate) mod kit;
@@ -102,7 +102,7 @@ mod new_credential;
 mod node_tests;
 /// One-time passwords (TOTP) on the credential pages.
 #[cfg(feature = "vault")]
-mod otp;
+pub(crate) mod otp;
 #[cfg(all(test, feature = "vault"))]
 mod otp_tests;
 /// Bouncer > Overview (implementation-plan-bouncer-section §3).
@@ -135,7 +135,7 @@ pub(crate) mod sync;
 #[cfg(all(test, feature = "vault"))]
 mod sync_tests;
 #[cfg(feature = "vault")]
-mod timeline;
+pub(crate) mod timeline;
 #[cfg(feature = "vault")]
 pub(crate) mod updates;
 #[cfg(all(test, feature = "vault"))]
