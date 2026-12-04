@@ -23,7 +23,7 @@ pub(super) const CLAUDE_TOOL_TIMEOUT: &str = "MCP_TOOL_TIMEOUT=660000";
 
 /// The hosts of "Connect an Agent".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum ConnectHost {
+pub(crate) enum ConnectHost {
     #[default]
     Claude,
     Codex,
@@ -34,9 +34,9 @@ pub(super) enum ConnectHost {
 }
 
 impl ConnectHost {
-    pub(super) const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::T3, Self::Other];
+    pub(crate) const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::T3, Self::Other];
 
-    pub(super) fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
@@ -46,14 +46,14 @@ impl ConnectHost {
     }
 
     /// The name of a new agent for this host.
-    pub(super) fn agent_name(self) -> &'static str {
+    pub(crate) fn agent_name(self) -> &'static str {
         match self {
             Self::Other => "Other agent",
             other => other.name(),
         }
     }
 
-    fn detail(self) -> &'static str {
+    pub(crate) fn detail(self) -> &'static str {
         match self {
             Self::Claude | Self::Codex => "MCP server and prompt hook",
             Self::T3 => "Through Claude Code or Codex",
@@ -71,7 +71,7 @@ impl ConnectHost {
     }
 
     /// The host whose settings `apassy setup` writes. Other has none.
-    pub(super) fn setup(self) -> Option<Host> {
+    pub(crate) fn setup(self) -> Option<Host> {
         match self {
             Self::Claude | Self::T3 => Some(Host::Claude),
             Self::Codex => Some(Host::Codex),
@@ -80,7 +80,7 @@ impl ConnectHost {
     }
 
     /// The host of an agent from its name, for a reconnect.
-    pub(super) fn guess(name: &str) -> Self {
+    pub(crate) fn guess(name: &str) -> Self {
         let name = name.to_ascii_lowercase();
         if name.contains("codex") {
             Self::Codex
@@ -95,7 +95,7 @@ impl ConnectHost {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct State {
+pub(crate) struct State {
     /// The host that the sheet selects.
     pub(super) host: ConnectHost,
     /// The agent whose connection waits for the owner check, and its host.
@@ -124,7 +124,7 @@ pub(super) fn open_for(app: &mut DesktopApp, host: Host) {
 /// One owner check gives the token; a new agent also sees the credential names without
 /// values. Nothing changes before the check passes. Agents shows next, except over
 /// Settings: there a cancelled check leaves the owner where they were.
-pub(super) fn connect(
+pub(crate) fn connect(
     app: &mut DesktopApp,
     ctx: Option<&egui::Context>,
     host: ConnectHost,
@@ -185,7 +185,7 @@ pub(super) fn reconnect(app: &mut DesktopApp, ctx: &egui::Context, agent_name: &
 
 /// The token sheet opened: the host of the connection, and whether its settings are
 /// saved at once.
-pub(super) fn token_shown(app: &mut DesktopApp) -> (ConnectHost, bool) {
+pub(crate) fn token_shown(app: &mut DesktopApp) -> (ConnectHost, bool) {
     let state = &mut app.ui.agent_onboarding;
     let pending = state.pending.take();
     let fresh = match (pending, app.owner_ui.selected_agent) {
@@ -320,7 +320,7 @@ fn host_row(ui: &mut egui::Ui, host: ConnectHost, selected: bool) {
 /// Linux has no Apassy sandbox launcher (Seatbelt is macOS only): the host starts
 /// as itself.
 #[cfg(target_os = "linux")]
-pub(super) fn launch_command(host: Host) -> String {
+pub(crate) fn launch_command(host: Host) -> String {
     match host {
         Host::Claude => format!("{CLAUDE_TOOL_TIMEOUT} claude"),
         Host::Codex => "codex".to_owned(),
@@ -329,7 +329,7 @@ pub(super) fn launch_command(host: Host) -> String {
 
 /// The start of the host in a terminal, with the tool time-out of the 5-minute wait.
 #[cfg(not(target_os = "linux"))]
-pub(super) fn launch_command(host: Host) -> String {
+pub(crate) fn launch_command(host: Host) -> String {
     let launcher = std::env::current_exe()
         .ok()
         .and_then(|exe| std::fs::canonicalize(exe).ok())

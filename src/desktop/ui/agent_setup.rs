@@ -13,13 +13,13 @@ use eframe::egui;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Host {
+pub(crate) enum Host {
     Claude,
     Codex,
 }
 
 impl Host {
-    pub(super) fn from_index(index: usize) -> Self {
+    pub(crate) fn from_index(index: usize) -> Self {
         if index == 1 {
             Self::Codex
         } else {
@@ -27,18 +27,18 @@ impl Host {
         }
     }
 
-    pub(super) fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         usize::from(self == Self::Codex)
     }
 
-    pub(super) fn id(self) -> &'static str {
+    pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
         }
     }
 
-    pub(super) fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
@@ -59,17 +59,17 @@ impl Drop for Pending {
 }
 
 #[derive(Default)]
-pub(super) struct SetupState {
+pub(crate) struct SetupState {
     identity: Option<[u8; 32]>,
     pending: Option<Pending>,
-    pub(super) result: Option<Result<Host, String>>,
+    pub(crate) result: Option<Result<Host, String>>,
     pub(super) advanced: bool,
 }
 
 impl SetupState {
     /// Keep no extra plaintext token in UI state. Each new token starts a new
     /// sheet, including a rotation for an agent with the same name.
-    pub(super) fn prepare(&mut self, token: &str, agent_name: &str, host: &mut usize) {
+    pub(crate) fn prepare(&mut self, token: &str, agent_name: &str, host: &mut usize) {
         let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
         let mut identity = [0; 32];
         identity.copy_from_slice(digest.as_ref());
@@ -85,11 +85,11 @@ impl SetupState {
         }
     }
 
-    pub(super) fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         self.pending.is_some()
     }
 
-    pub(super) fn poll(&mut self, ctx: &egui::Context) {
+    pub(crate) fn poll(&mut self, ctx: &egui::Context) {
         let Some(pending) = &self.pending else { return };
         let result = match pending.answer.try_recv() {
             Ok(result) => result,
@@ -106,7 +106,7 @@ impl SetupState {
         self.result = Some(result.map(|()| host));
     }
 
-    pub(super) fn start(&mut self, host: Host, token: &str, ctx: &egui::Context) {
+    pub(crate) fn start(&mut self, host: Host, token: &str, ctx: &egui::Context) {
         self.start_with(host, token, ctx, setup);
     }
 
