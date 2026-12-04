@@ -116,6 +116,8 @@ struct DuplicatesSheet: View {
             .padding(20)
         }
         .frame(width: 560, height: 500)
+        // Escape closes it, as "Done" does.
+        .onExitCommand { dismiss() }
         .task { await model.loadDuplicates() }
     }
 

@@ -126,7 +126,7 @@ private struct AgentRowView: View {
         .frame(minHeight: 40)
         .opacity(row.disconnected ? 0.6 : 1)
         .contextMenu {
-            Button("Show Activity") { model.showActivity(of: row.name) }
+            Button("Show All Activity") { model.showActivity(of: row.name) }
             if let id = row.id, !row.disconnected {
                 Divider()
                 Button("Disconnect…", role: .destructive) {
@@ -191,7 +191,9 @@ struct AgentTile: View {
                         .offset(x: size * 0.14, y: size * 0.14)
                 }
             }
-            .accessibilityHidden(true)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Remote agent")
+            .accessibilityHidden(!remote)
     }
 
     private var letter: String {
@@ -301,31 +303,18 @@ private struct AgentPageView: View {
 
     private var page: some View {
         Form {
-            Section {
-                HStack(spacing: 14) {
-                    AgentTile(name: detail.name, client: detail.client, remote: detail.remote, size: 48)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(detail.name).font(.title2.weight(.semibold))
-                            if detail.remote {
-                                Text("Remote")
-                                    .font(.caption.weight(.medium))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Capsule().fill(.quaternary))
-                            }
-                            if detail.disconnected {
-                                Text("Disconnected")
-                                    .font(.caption.weight(.medium))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Capsule().fill(.quaternary))
-                            }
-                        }
-                        Text(detail.line).foregroundStyle(.secondary)
+            Section {} header: {
+                PageHeader(title: detail.name) {
+                    AgentTile(name: detail.name, client: detail.client, remote: detail.remote, size: 52)
+                } line: {
+                    HStack(spacing: 6) {
+                        Text(detail.line)
+                        if detail.remote { TagLabel(text: "Remote") }
+                        if detail.disconnected { TagLabel(text: "Disconnected") }
                     }
                 }
-                .padding(.vertical, 4)
+                // The egui page's help button: the rows below say the rest.
+                .help(detail.help.joined(separator: " "))
             }
 
             if detail.tokenExpired, let target {
@@ -345,7 +334,7 @@ private struct AgentPageView: View {
                         Text(AgentsTime.date(connected), format: .dateTime.day().month().year())
                     }
                 }
-                LabeledContent("Last Use") {
+                LabeledContent("Last use") {
                     if let last = detail.lastActive {
                         Text(AgentsTime.date(last), format: .relative(presentation: .named))
                     } else {
@@ -353,15 +342,11 @@ private struct AgentPageView: View {
                     }
                 }
                 ForEach(detail.tiles, id: \.self) { tile in
-                    LabeledContent(tile.label + (tile.label == "Runs" ? " (7 Days)" : "")) {
+                    LabeledContent(tile.label + (tile.label == "Runs" ? " (7 days)" : "")) {
                         Text([tile.value, tile.share.map { "(\($0))" }].compactMap { $0 }.joined(separator: " "))
                             .monospacedDigit()
                     }
                 }
-            } header: {
-                Text("Overview")
-            } footer: {
-                if !detail.help.isEmpty { Text(detail.help.joined(separator: " ")) }
             }
 
             Section("Projects") {
@@ -444,7 +429,7 @@ private struct AgentPageView: View {
                     if detail.remote {
                         LabeledContent("Access", value: "Renews while it stays connected")
                     } else {
-                        LabeledContent(detail.tokenExpired ? "Expired" : "Valid Until") {
+                        LabeledContent(detail.tokenExpired ? "Expired" : "Valid until") {
                             if let end = detail.tokenEnd {
                                 Text(AgentsTime.date(end), format: .dateTime.day().month().year())
                             } else {
@@ -452,7 +437,7 @@ private struct AgentPageView: View {
                             }
                         }
                         if let days = detail.tokenLifetimeDays {
-                            LabeledContent("New Tokens Last", value: days == 1 ? "1 day" : "\(days) days")
+                            LabeledContent("New tokens last", value: days == 1 ? "1 day" : "\(days) days")
                         }
                         if detail.canRotate, let target {
                             Button("Rotate Token…") { model.rotating = target }
@@ -480,6 +465,23 @@ private struct AgentPageView: View {
         }
         .formStyle(.grouped)
         .navigationTitle(detail.name)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Button("Show All Activity") { model.showActivity(of: detail.name) }
+                    if detail.thisMac, !detail.disconnected, !detail.remote, detail.canRotate, let target {
+                        Button("Rotate Token…") { model.rotating = target }
+                    }
+                    if detail.editable, let target {
+                        Divider()
+                        Button("Disconnect…", role: .destructive) { model.disconnecting = target }
+                    }
+                } label: {
+                    Label("More", systemImage: "ellipsis.circle")
+                }
+                .help("More actions for this agent")
+            }
+        }
         .task(id: detail.key + "\u{1}" + detail.note) { note = detail.note }
     }
 }
@@ -601,7 +603,7 @@ private struct RemoteAccessView: View {
                     }
                 }
                 if let address = access.address {
-                    AddressRow(title: "MCP Address", address: address)
+                    AddressRow(title: "MCP address", address: address)
                 }
                 if let problem = access.problem {
                     HStack {
@@ -636,7 +638,7 @@ private struct RemoteAccessView: View {
                         AgentStatus(text: connect.line, tone: connect.tone)
                     }
                     if let address = connect.address {
-                        AddressRow(title: "Connect Address", address: address)
+                        AddressRow(title: "Connect address", address: address)
                     }
                     if let certificate = connect.certificate {
                         Label(certificate, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)

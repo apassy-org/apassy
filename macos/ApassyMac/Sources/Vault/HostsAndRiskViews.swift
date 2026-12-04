@@ -420,14 +420,14 @@ private struct VariableSheet: View {
             if let form {
                 Form {
                     Section {
-                        LabeledContent("Variable Name") {
-                            TextField("Variable Name", text: $envName, prompt: Text("Automatic"))
+                        LabeledContent("Variable name") {
+                            TextField("Variable name", text: $envName, prompt: Text("Automatic"))
                                 .labelsHidden()
                                 .multilineTextAlignment(.trailing)
                                 .font(.system(.body, design: .monospaced))
                         }
                         if form.fields.count > 1 {
-                            Picker("Secret Field", selection: $field) {
+                            Picker("Secret field", selection: $field) {
                                 ForEach(form.fields, id: \.name) { Text($0.label).tag($0.name) }
                             }
                         }

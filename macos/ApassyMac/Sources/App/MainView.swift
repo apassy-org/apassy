@@ -28,7 +28,7 @@ struct MainView: View {
             }
         }
         .sheet(isPresented: $vault.showingNew) {
-            NewCredentialView()
+            NewCredentialView().ownerCheckSheet(window: "sheet")
         }
         .agentsSheets()
         .organizeSheets()
@@ -76,20 +76,22 @@ private struct SidebarView: View {
             HStack(spacing: 8) {
                 Image(systemName: "person.crop.circle.fill")
                     .font(.title2)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
                 VaultSwitcherMenu()
                 Spacer()
                 SettingsLink {
-                    Image(systemName: "gearshape")
+                    Label("Settings", systemImage: "gearshape")
                 }
+                .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
                 .help("Settings (⌘,)")
                 Button {
                     Task { await model.runState("lock") }
                 } label: {
-                    Image(systemName: "lock")
+                    Label("Lock", systemImage: "lock")
                 }
+                .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
                 .help("Lock the vault (⌃⌘L)")
             }

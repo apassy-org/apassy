@@ -107,7 +107,7 @@ struct ItemListView: View {
             }
         }
         .sheet(item: $model.folderAction) { action in
-            FolderPickerSheet(action: action)
+            FolderPickerSheet(action: action).ownerCheckSheet(window: "sheet")
         }
         .sheet(item: $model.sharing) { target in
             ShareSheet(target: target)
@@ -243,7 +243,10 @@ private struct ItemRowView: View {
         HStack(spacing: 10) {
             ProviderTile(name: item.name, service: item.service, kind: item.kind, size: 28)
             VStack(alignment: .leading, spacing: 1) {
-                Text(item.name).lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(item.name).lineLimit(1)
+                    if item.production { ProductionLabel(compact: true) }
+                }
                 Text(item.subtitle)
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -252,15 +255,8 @@ private struct ItemRowView: View {
             Spacer(minLength: 4)
             if item.archived {
                 Text(item.conflict ? "Conflict Copy" : "Archived")
-                    .font(.caption)
+                    .font(.callout)
                     .foregroundStyle(.secondary)
-            }
-            if item.production {
-                Image(systemName: "circle.fill")
-                    .font(.system(size: 7))
-                    .foregroundStyle(.red)
-                    .help("Production")
-                    .accessibilityLabel("Production")
             }
         }
         .frame(minHeight: 40)

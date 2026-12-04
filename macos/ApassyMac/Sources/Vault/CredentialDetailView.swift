@@ -21,7 +21,7 @@ struct ItemDetailView: View {
             }
         }
         .sheet(item: $model.editing) { form in
-            CredentialEditView(form: form)
+            CredentialEditView(form: form).ownerCheckSheet(window: "sheet")
         }
         .confirmationDialog(
             model.confirmingPasskey?.passkey?.hasPassword == false ? "Delete This Login?" : "Remove This Passkey?",
@@ -385,45 +385,22 @@ private struct CredentialDetailForm: View {
     }
 }
 
-/// The header of a credential: its tile, its name, its provider and kind, and its caps.
+/// The header of a credential: its tile, its name, its provider and kind, and its tags.
 private struct DetailHeader: View {
     let detail: ItemDetail
 
     var body: some View {
-        HStack(spacing: 14) {
+        PageHeader(title: detail.name) {
             ProviderTile(name: detail.name, service: detail.provider ?? detail.service, kind: detail.kind, size: 52)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(detail.name)
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(.primary)
+        } line: {
+            HStack(spacing: 6) {
                 Text(detail.subtitle)
-                    .foregroundStyle(.secondary)
-                if detail.cap != nil || detail.archived {
-                    HStack(spacing: 6) {
-                        if let cap = detail.cap { Cap(text: cap.label, red: cap.production) }
-                        if detail.archived { Cap(text: "Archived", red: false) }
-                    }
+                if let cap = detail.cap {
+                    if cap.production { ProductionLabel() } else { TagLabel(text: cap.label) }
                 }
+                if detail.archived { TagLabel(text: "Archived") }
             }
-            Spacer()
         }
-        .textCase(nil)
-        .padding(.bottom, 4)
-    }
-}
-
-/// A small label in a capsule: red for production, gray for the others.
-private struct Cap: View {
-    let text: String
-    let red: Bool
-
-    var body: some View {
-        Text(text)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(red ? Color.white : Color.secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background(red ? AnyShapeStyle(Color.red) : AnyShapeStyle(.quaternary), in: Capsule())
     }
 }
 

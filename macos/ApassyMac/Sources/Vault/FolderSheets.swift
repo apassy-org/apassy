@@ -118,15 +118,18 @@ private struct OrganizeSheets: ViewModifier {
         @Bindable var model = model
         content
             .sheet(item: $model.folderSheet) { sheet in
-                switch sheet {
-                case .new(let parent): FolderNameSheet(uuid: nil, parent: parent)
-                case .rename(let uuid): FolderNameSheet(uuid: uuid, parent: nil)
-                case .move(let uuid): MoveFolderSheet(uuid: uuid)
+                Group {
+                    switch sheet {
+                    case .new(let parent): FolderNameSheet(uuid: nil, parent: parent)
+                    case .rename(let uuid): FolderNameSheet(uuid: uuid, parent: nil)
+                    case .move(let uuid): MoveFolderSheet(uuid: uuid)
+                    }
                 }
+                .ownerCheckSheet(window: "sheet")
             }
-            .sheet(isPresented: $model.showingImport) { ImportSheet() }
-            .sheet(isPresented: $model.showingDuplicates) { DuplicatesSheet() }
-            .sheet(item: $model.hostsSheet) { sheet in HostsAndRiskSheet(sheet: sheet) }
+            .sheet(isPresented: $model.showingImport) { ImportSheet().ownerCheckSheet(window: "sheet") }
+            .sheet(isPresented: $model.showingDuplicates) { DuplicatesSheet().ownerCheckSheet(window: "sheet") }
+            .sheet(item: $model.hostsSheet) { sheet in HostsAndRiskSheet(sheet: sheet).ownerCheckSheet(window: "sheet") }
             .confirmationDialog(
                 "Delete “\(model.deletingFolder.flatMap(model.folderName) ?? "")”?",
                 isPresented: Binding(get: { model.deletingFolder != nil }, set: { if !$0 { model.deletingFolder = nil } }),
@@ -159,7 +162,7 @@ private struct FolderNameSheet: View {
                 Text(parent.flatMap { model.folderName($0) != nil ? $0 : nil }.map { "In \(model.path(of: $0))." } ?? "At the top level.")
                     .foregroundStyle(.secondary)
             }
-            TextField("Folder Name", text: $name, prompt: Text("Name"))
+            TextField("Folder name", text: $name, prompt: Text("Name"))
                 .textFieldStyle(.roundedBorder)
                 .onSubmit(save)
             if let message {

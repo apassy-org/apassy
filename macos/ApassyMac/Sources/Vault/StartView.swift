@@ -509,7 +509,7 @@ struct RestoreForm: View {
             }
             Form {
                 Section {
-                    LabeledContent("Backup File") {
+                    LabeledContent("Backup file") {
                         HStack {
                             Text(source?.lastPathComponent ?? "None").foregroundStyle(.secondary)
                                 .lineLimit(1).truncationMode(.middle)

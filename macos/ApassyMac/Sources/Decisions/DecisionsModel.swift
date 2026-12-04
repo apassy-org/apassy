@@ -20,7 +20,11 @@ final class DecisionsModel {
     private(set) var loadedAt = Date()
     private(set) var summary: DecisionsSummary?
     private(set) var past: PastDecision?
-    var mode: Mode = .open
+    /// Waiting or History. A switch drops the selection: the detail never shows a row
+    /// of the other list.
+    var mode: Mode = .open {
+        didSet { if mode != oldValue { selection = nil } }
+    }
     /// A decision id, or `past:KEY` for a decision of History.
     var selection: String? {
         didSet {
