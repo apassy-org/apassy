@@ -1061,8 +1061,6 @@ mod tests {
         assert!(
             text.contains("APASSY_AGENT_TOKEN='apassy_agt_it'\\''s-a-canary' exec"),
             "{text}"
-            None,
-            None,
         );
         let mode = fs::metadata(&wrapper).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
@@ -1081,8 +1079,6 @@ mod tests {
         fs::write(
             &settings,
             r#"{"model":"opus","hooks":{"Stop":[{"hooks":[]}]}}"#,
-            None,
-            None,
         )
         .expect("write");
         let wrapper = Path::new("/Users/me/.config/apassy/apassy-hook-claude.sh");
@@ -1095,8 +1091,6 @@ mod tests {
         assert_eq!(
             value["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
             quote(&wrapper.display().to_string())
-            None,
-            None,
         );
         assert!(dir.path().join("settings.json.before-apassy").is_file());
     }
@@ -1122,29 +1116,23 @@ mod transaction_tests {
         ];
         for failure in 0..files.len() {
             assert!(
-                    apply_files_checked(&files, |n| if n == failure {
-                        Err(std::io::Error::other("synthetic apply failure"))
-                    } else {
-                        Ok(())
-                    })
-                    .is_err()
-                    None,
-                None,
+                apply_files_checked(&files, |n| if n == failure {
+                    Err(std::io::Error::other("synthetic apply failure"))
+                } else {
+                    Ok(())
+                })
+                .is_err()
             );
             assert_eq!(fs::read(&first).unwrap(), b"original");
             assert_eq!(
-                    fs::metadata(&first).unwrap().permissions().mode() & 0o777,
-                    0o640
-                    None,
-                None,
+                fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+                0o640
             );
             for (path, _, _) in &files[1..] {
                 assert!(
-                            !path.exists(),
-                            "{} remained after failure {failure}",
-                            path.display()
-                            None,
-                    None,
+                    !path.exists(),
+                    "{} remained after failure {failure}",
+                    path.display()
                 );
             }
         }
@@ -1188,8 +1176,6 @@ mod transaction_tests {
             Path::new("/bin/true"),
             &SecretText::new("apassy_agt_synthetic".into()),
             Some("42"),
-            None,
-            None,
         )
         .unwrap();
         fs::remove_file(&hook).unwrap();

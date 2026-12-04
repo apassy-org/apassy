@@ -41,7 +41,6 @@ impl ConnectHost {
             Self::Other => kit::fixed::GRAY,
         }
     }
-
 }
 
 #[derive(Debug, Default)]
@@ -660,7 +659,14 @@ pub(crate) use crate::agent_hosts::HostDirs;
 
 pub(super) fn host_health(dirs: &HostDirs, host: Host) -> HostHealth {
     let crate::agent_hosts::HostHealth {
-        mcp, hook, mcp_executable, hook_executable, configured, broker_ack_at, version, ..
+        mcp,
+        hook,
+        mcp_executable,
+        hook_executable,
+        configured,
+        broker_ack_at,
+        version,
+        ..
     } = crate::agent_hosts::host_health(dirs, host);
     let version = version.as_deref().unwrap_or("unknown");
     let seen = broker_ack_at
@@ -693,16 +699,8 @@ pub(super) fn host_health(dirs: &HostDirs, host: Host) -> HostHealth {
             } else {
                 "missing/disabled"
             },
-            if mcp_executable {
-                "exists"
-            } else {
-                "missing"
-            },
-            if hook_executable {
-                "exists"
-            } else {
-                "missing"
-            }
+            if mcp_executable { "exists" } else { "missing" },
+            if hook_executable { "exists" } else { "missing" }
         ),
     }
 }

@@ -1220,7 +1220,9 @@ impl ApprovalQueue {
     pub(crate) fn deny_agent(&self, agent_id: u64, session: [u8; 32]) -> usize {
         let mut state = self.state();
         state.revoked_agents.insert((session, agent_id));
-        let ids: Vec<_> = state.questions.iter()
+        let ids: Vec<_> = state
+            .questions
+            .iter()
             .filter(|(_, question)| question.agent_id == agent_id && question.session == session)
             .map(|(&id, _)| id)
             .collect();
@@ -1678,7 +1680,11 @@ impl ApprovalQueue {
         if state.closed || super::operations::cancelled() {
             return Ok(Settled::ended(ApprovalOutcome::Invalidated));
         }
-        if agent.is_some_and(|asker| state.revoked_agents.contains(&(asker.session, asker.agent_id))) {
+        if agent.is_some_and(|asker| {
+            state
+                .revoked_agents
+                .contains(&(asker.session, asker.agent_id))
+        }) {
             return Ok(Settled::ended(ApprovalOutcome::Denied));
         }
         let generation = state.generation;
