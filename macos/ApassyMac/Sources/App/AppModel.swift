@@ -137,7 +137,7 @@ final class AppModel {
             agents.clear()
             settings.clear()
         }
-        if opened || (new.isOpen && new.changes != old?.changes) {
+        if opened || (new.isOpen && (new.changes != old?.changes || new.areas != old?.areas)) {
             Task {
                 await vault.stateChanged(new)
                 await decisions.stateChanged(new)

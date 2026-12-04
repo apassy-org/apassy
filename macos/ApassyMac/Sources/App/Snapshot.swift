@@ -38,7 +38,10 @@ enum Snapshot {
                 : nil
             // A sheet is a window of its own: prefer it over its parent.
             let sheet = visible.first { $0.isSheet }
-            guard let window = sheet ?? settings ?? visible.last,
+            let question = arguments.contains("-ApassyDemoQuestion")
+                ? visible.first { $0.identifier?.rawValue.localizedCaseInsensitiveContains("question") == true }
+                : nil
+            guard let window = question ?? sheet ?? settings ?? visible.last,
                   let frameView = window.contentView?.superview,
                   let bitmap = frameView.bitmapImageRepForCachingDisplay(in: frameView.bounds) else {
                 FileHandle.standardError.write(Data("snapshot: no window\n".utf8))

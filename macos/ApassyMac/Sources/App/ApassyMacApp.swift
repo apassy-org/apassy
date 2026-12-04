@@ -9,6 +9,7 @@ struct ApassyMacApp: App {
     var body: some Scene {
         Window("Apassy", id: "main") {
             ContentView()
+                .decisionsQuestionWindow()
                 .environment(delegate.model)
                 .environment(delegate.model.vault)
                 .environment(delegate.model.decisions)
