@@ -40,9 +40,16 @@ class UITestCase: XCTestCase {
 
     // MARK: Helpers
 
+    /// The app's window in front (with its sheets and open menus), not the whole screen:
+    /// the other apps on this Mac stay out of the result bundle.
+    func frontWindowScreenshot() -> XCUIScreenshot {
+        let front = app.windows.firstMatch
+        return front.exists ? front.screenshot() : app.screenshot()
+    }
+
     /// A screenshot of the app for the result bundle.
     func shot(_ name: String) {
-        let attachment = XCTAttachment(screenshot: app.screenshot())
+        let attachment = XCTAttachment(screenshot: frontWindowScreenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)

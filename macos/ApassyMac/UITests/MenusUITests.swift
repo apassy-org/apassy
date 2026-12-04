@@ -20,7 +20,7 @@ final class MenusUITests: UITestCase {
         XCTAssertTrue(sheet.waitForNonExistence(timeout: 3))
 
         app.typeKey("n", modifierFlags: [.command, .shift])
-        XCTAssertTrue(sheet.staticTexts["New Folder"].waitForExistence(timeout: 3), "⇧⌘N opens New Folder")
+        XCTAssertTrue(text(in: sheet, "New Folder").waitForExistence(timeout: 3), "⇧⌘N opens New Folder")
         let name = sheet.textFields.firstMatch
         until("the folder name has the focus") { hasFocus(name) }
         shot("menus: new folder")
@@ -31,11 +31,11 @@ final class MenusUITests: UITestCase {
     func testViewShortcutsSwitchPlaces() {
         launch()
         app.typeKey("2", modifierFlags: .command)
-        XCTAssertTrue(mainWindow.staticTexts["Stripe live"].waitForExistence(timeout: 3), "⌘2 shows Decisions")
+        XCTAssertTrue(text(in: mainWindow, "ENDSWITH", "Stripe live").waitForExistence(timeout: 3), "⌘2 shows Decisions")
         shot("menus: decisions")
         app.typeKey("3", modifierFlags: .command)
-        XCTAssertTrue(mainWindow.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Claude Code'")).firstMatch
-            .waitForExistence(timeout: 3), "⌘3 shows Agents")
+        XCTAssertTrue(mainWindow.descendants(matching: .any)["agent.Claude Code"].firstMatch.waitForExistence(timeout: 3),
+                      "⌘3 shows Agents")
         shot("menus: agents")
         app.typeKey("1", modifierFlags: .command)
         XCTAssertTrue(credential("GitHub").waitForExistence(timeout: 3), "⌘1 shows the credentials")
@@ -45,7 +45,7 @@ final class MenusUITests: UITestCase {
         launch()
         XCTAssertTrue(credential("GitHub").waitForExistence(timeout: 5))
         app.typeKey("l", modifierFlags: [.command, .control])
-        XCTAssertTrue(mainWindow.staticTexts["Apassy Is Locked"].waitForExistence(timeout: 3), "⌃⌘L locks")
+        XCTAssertTrue(text(in: mainWindow, "Apassy Is Locked").waitForExistence(timeout: 3), "⌃⌘L locks")
         let field = mainWindow.secureTextFields.firstMatch
         until("the passphrase field has the focus") { hasFocus(field) }
         XCTAssertFalse(menuEnabled("File", "New Credential…"), "File commands are off while locked")
@@ -53,6 +53,6 @@ final class MenusUITests: UITestCase {
         app.typeText("demo-passphrase\r")
         XCTAssertTrue(credential("GitHub").waitForExistence(timeout: 5))
         choose("Vault", "Lock")
-        XCTAssertTrue(mainWindow.staticTexts["Apassy Is Locked"].waitForExistence(timeout: 3), "Vault › Lock locks")
+        XCTAssertTrue(text(in: mainWindow, "Apassy Is Locked").waitForExistence(timeout: 3), "Vault › Lock locks")
     }
 }

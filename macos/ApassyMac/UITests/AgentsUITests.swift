@@ -6,6 +6,13 @@ final class AgentsUITests: UITestCase {
         mainWindow.descendants(matching: .any)["agent.\(name)"].firstMatch
     }
 
+    /// The row of a disconnected agent: its status reads "Disconnected".
+    private func disconnected(_ name: String) -> XCUIElement {
+        mainWindow.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == %@ AND (label CONTAINS 'Disconnected' OR value CONTAINS 'Disconnected')", "agent.\(name)"
+        )).firstMatch
+    }
+
     func testConnectAnAgentThroughTheCheckToTheToken() {
         launch(["-ApassyDemoPlace", "agents"])
         choose("File", "Connect an Agent…")
@@ -28,17 +35,17 @@ final class AgentsUITests: UITestCase {
         launch(["-ApassyDemoPlace", "agents"])
         let row = agent("Claude Code")
         XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertFalse(disconnected("Claude Code").exists, "the demo's Claude Code agents are connected")
         row.rightClick()
-        app.menuItems["Disconnect…"].click()
-        XCTAssertTrue(app.staticTexts["Disconnect “Claude Code”?"].waitForExistence(timeout: 3), "Disconnect asks first")
+        contextItem("Disconnect…").click()
+        XCTAssertTrue(text(in: mainWindow, "Disconnect “Claude Code”?").waitForExistence(timeout: 3), "Disconnect asks first")
         shot("agents: disconnect dialog")
         app.buttons["Cancel"].firstMatch.click()
-        XCTAssertTrue(app.staticTexts["Disconnect “Claude Code”?"].waitForNonExistence(timeout: 3))
+        XCTAssertTrue(text(in: mainWindow, "Disconnect “Claude Code”?").waitForNonExistence(timeout: 3))
 
         row.rightClick()
-        app.menuItems["Disconnect…"].click()
+        contextItem("Disconnect…").click()
         app.buttons["Disconnect"].firstMatch.click()
-        XCTAssertTrue(mainWindow.staticTexts["Disconnected"].firstMatch.waitForExistence(timeout: 3),
-                      "Claude Code is disconnected")
+        XCTAssertTrue(disconnected("Claude Code").waitForExistence(timeout: 5), "Claude Code is disconnected")
     }
 }

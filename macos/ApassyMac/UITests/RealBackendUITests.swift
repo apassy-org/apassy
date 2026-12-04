@@ -5,63 +5,55 @@ import XCTest
 /// data folder: never the owner's data. The app seeds the vault itself (`-ApassySelfTest`,
 /// which exits), then the test unlocks it, reveals a secret through the owner check, and
 /// locks it.
+///
+/// The test runner is sandboxed: it reads /tmp but cannot write there. The app makes the
+/// folders (0700) of a fresh short name in /tmp (the owner socket's path has a length
+/// limit), and the folder stays after the test: `rm -rf /tmp/apui.*`.
 final class RealBackendUITests: UITestCase {
     /// `SelfTest.passphrase`: synthetic, not a secret.
     private let passphrase = "self-test-passphrase-not-secret-1"
-    private var root: URL?
 
-    override func tearDown() async throws {
-        try await super.tearDown()
-        if let root { try? FileManager.default.removeItem(at: root) }
-    }
-
-    /// A short 0700 folder in /tmp (the owner socket's path has a length limit) with
-    /// `home` and `data` inside.
-    private func isolatedEnvironment() throws -> [String: String] {
-        var template = Array("/tmp/apui.XXXXXX".utf8CString)
-        guard let made = mkdtemp(&template) else { throw XCTSkip("mkdtemp failed") }
-        let root = URL(fileURLWithPath: String(cString: made))
-        self.root = root
-        for name in ["home", "data"] {
-            try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: false,
-                                                    attributes: [.posixPermissions: 0o700])
-        }
-        return ["HOME": root.appendingPathComponent("home").path, "APASSY_DEBUG_DATA_DIR": root.appendingPathComponent("data").path]
+    /// `/tmp/apui.<random>` with `home` and `data` inside, for the app to make.
+    private func isolatedEnvironment() -> (root: String, environment: [String: String]) {
+        var root: String
+        repeat {
+            root = "/tmp/apui." + String(UUID().uuidString.prefix(8)).lowercased()
+        } while FileManager.default.fileExists(atPath: root)
+        return (root, ["HOME": root + "/home", "APASSY_DEBUG_DATA_DIR": root + "/data"])
     }
 
     func testUnlockRevealAndLockOnTheRustBackend() throws {
-        let environment = try isolatedEnvironment()
-        let report = root!.appendingPathComponent("self-test.json").path
+        // The app has the dev backend when the build used it (`APASSY_DEV_CORE`).
+        let generated = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../build/Native.generated.xcconfig").standardized
+        guard let config = try? String(contentsOf: generated, encoding: .utf8), config.contains("APASSY_DEV_CORE") else {
+            throw XCTSkip("the app has no dev Rust backend (build it with APASSY_MAC_CONFIGURATION=Debug APASSY_CORE_PROFILE=dev scripts/build-mac-native.sh)")
+        }
+        let (root, environment) = isolatedEnvironment()
+        let report = root + "/self-test.json"
 
-        // Seed: the self-test creates and fills the vault, writes its report, and exits.
-        // It runs as a plain process: it opens no window.
-        let products = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-        let seed = Process()
-        seed.executableURL = products.appendingPathComponent("Apassy Preview.app/Contents/MacOS/Apassy Preview")
-        seed.arguments = ["-ApassySelfTest", report]
-        seed.environment = environment
-        try seed.run()
-        let end = Date.now.addingTimeInterval(120)
-        while seed.isRunning, Date.now < end { RunLoop.current.run(until: .now.addingTimeInterval(0.2)) }
-        if seed.isRunning {
+        // Seed: the self-test makes the folders, creates and fills the vault, writes its
+        // report, and exits. It opens no window.
+        let seed = XCUIApplication()
+        seed.launchArguments = ["-ApplePersistenceIgnoreState", "YES", "-ApassySelfTest", report]
+        seed.launchEnvironment = environment
+        seed.launch()
+        guard seed.wait(for: .notRunning, timeout: 180) else {
             seed.terminate()
             return XCTFail("the self-test did not finish")
         }
-        guard FileManager.default.fileExists(atPath: report) else {
-            throw XCTSkip("the app has no dev Rust backend (build it with APASSY_MAC_CONFIGURATION=Debug APASSY_CORE_PROFILE=dev scripts/build-mac-native.sh)")
-        }
-        XCTAssertEqual(seed.terminationStatus, 0, "the self-test passes")
+        let result = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: report))) as? [String: Any]
+        XCTAssertEqual(result?["passed"] as? Bool, true, "the self-test passes (\(report))")
 
         app = XCUIApplication()
         app.launchArguments = ["-ApplePersistenceIgnoreState", "YES"]
         app.launchEnvironment = environment
         app.launch()
         XCTAssertTrue(mainWindow.waitForExistence(timeout: 15))
-        XCTAssertFalse(mainWindow.staticTexts["Apassy Is Open"].waitForExistence(timeout: 2),
+        XCTAssertFalse(text(in: mainWindow, "Apassy Is Open").waitForExistence(timeout: 2),
                        "the shipped Apassy is running: quit it to test the preview")
-        XCTAssertTrue(mainWindow.staticTexts["Apassy Is Locked"].waitForExistence(timeout: 15), "the seeded vault is locked")
-        XCTAssertFalse(mainWindow.staticTexts["Demo: the passphrase is “demo-passphrase”."].exists, "this is not the demo")
+        XCTAssertTrue(text(in: mainWindow, "Apassy Is Locked").waitForExistence(timeout: 15), "the seeded vault is locked")
+        XCTAssertFalse(text(in: mainWindow, "Demo: the passphrase is “demo-passphrase”.").exists, "this is not the demo")
         let field = mainWindow.secureTextFields.firstMatch
         until("the passphrase field has the focus") { hasFocus(field) }
         shot("real backend: locked")
@@ -88,10 +80,10 @@ final class RealBackendUITests: UITestCase {
         shot("real backend: owner check, wrong")
         app.typeText(passphrase + "\r")
         XCTAssertTrue(check.waitForNonExistence(timeout: 15))
-        XCTAssertTrue(mainWindow.staticTexts["not-a-real-password-1"].waitForExistence(timeout: 5), "the revealed value shows")
+        XCTAssertTrue(text(in: mainWindow, "not-a-real-password-1").waitForExistence(timeout: 5), "the revealed value shows")
         shot("real backend: revealed")
 
         app.typeKey("l", modifierFlags: [.command, .control])
-        XCTAssertTrue(mainWindow.staticTexts["Apassy Is Locked"].waitForExistence(timeout: 10), "⌃⌘L locks")
+        XCTAssertTrue(text(in: mainWindow, "Apassy Is Locked").waitForExistence(timeout: 10), "⌃⌘L locks")
     }
 }

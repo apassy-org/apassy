@@ -6,7 +6,7 @@ final class UnlockUITests: UITestCase {
         launch(locked: true)
         let field = mainWindow.secureTextFields.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 5))
-        XCTAssertTrue(mainWindow.staticTexts["Apassy Is Locked"].exists)
+        XCTAssertTrue(text(in: mainWindow, "Apassy Is Locked").exists)
         until("the passphrase field has the focus on appear") { hasFocus(field) }
         shot("unlock: locked")
 
@@ -16,7 +16,7 @@ final class UnlockUITests: UITestCase {
         XCTAssertTrue(ok.waitForExistence(timeout: 5), "a wrong passphrase shows an alert")
         shot("unlock: wrong passphrase")
         ok.click()
-        XCTAssertTrue(mainWindow.staticTexts["Apassy Is Locked"].exists)
+        XCTAssertTrue(text(in: mainWindow, "Apassy Is Locked").exists)
         until("the focus comes back to the passphrase field") { hasFocus(field) }
 
         // The right one with Return: the list shows.

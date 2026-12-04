@@ -4,7 +4,7 @@ import XCTest
 /// floating question window with its own owner check.
 final class DecisionsUITests: UITestCase {
     private var countdown: XCUIElement {
-        mainWindow.staticTexts.matching(NSPredicate(format: "label ENDSWITH 'seconds left'")).firstMatch
+        text(in: mainWindow.splitGroups.firstMatch, "ENDSWITH", "seconds left")
     }
 
     private func decision(_ title: String) -> XCUIElement {
@@ -17,9 +17,10 @@ final class DecisionsUITests: UITestCase {
         XCTAssertTrue(stripe.waitForExistence(timeout: 5), "the production question waits")
         stripe.click()
         XCTAssertTrue(countdown.waitForExistence(timeout: 3), "the detail counts down")
-        let first = countdown.label
+        let first = countdown.value as? String
+        XCTAssertNotNil(first)
         sleep(2)
-        XCTAssertNotEqual(countdown.label, first, "the countdown ticks")
+        XCTAssertNotEqual(countdown.value as? String, first, "the countdown ticks")
         shot("decisions: production question")
 
         // Return is not an allow of a production action.
@@ -31,8 +32,8 @@ final class DecisionsUITests: UITestCase {
         let more = mainWindow.menuButtons["More Answers"].firstMatch
         XCTAssertTrue(more.waitForExistence(timeout: 3))
         more.click()
-        XCTAssertTrue(app.menuItems["Never for Claude Code"].waitForExistence(timeout: 3), "More Answers opens")
-        XCTAssertTrue(app.menuItems["Disconnect Claude Code…"].exists)
+        XCTAssertTrue(contextItem("Never for Claude Code").waitForExistence(timeout: 3), "More Answers opens")
+        XCTAssertTrue(contextItem("Disconnect Claude Code…").exists)
         shot("decisions: more answers")
         app.typeKey(.escape, modifierFlags: [])
 
@@ -66,8 +67,8 @@ final class DecisionsUITests: UITestCase {
         XCTAssertFalse(ownerCheckField(in: mainWindow).exists, "not on the main window")
         until("the passphrase field has the focus") { hasFocus(field) }
         app.typeText("wrong\r")
-        XCTAssertTrue(questionWindow.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'The passphrase is wrong'"))
-            .firstMatch.waitForExistence(timeout: 3), "a wrong passphrase says so")
+        XCTAssertTrue(text(in: questionWindow, "BEGINSWITH", "The passphrase is wrong").waitForExistence(timeout: 3),
+                      "a wrong passphrase says so")
         shot("question window: wrong passphrase")
         app.typeText("demo-passphrase\r")
         XCTAssertTrue(field.waitForNonExistence(timeout: 3), "the right one answers")

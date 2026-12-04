@@ -109,9 +109,12 @@ the main window, over a sheet and in Settings, the toast, the menu commands and 
 shortcuts, Decisions and the floating question window, Agents, and Settings. Each test
 launches the demo (`-ApassyDemo…`); `RealBackendUITests` seeds a synthetic vault with
 `-ApassySelfTest` in a fresh `/tmp/apui.*` home and data folder and runs on the dev Rust
-backend (it skips without one). The tests take over the screen, so they are not in CI
-(macOS runners are scarce, and draft runs skip macOS jobs): run them by hand on a Mac
-that nobody uses meanwhile.
+backend (it skips unless `build/Native.generated.xcconfig` has `APASSY_DEV_CORE`). The
+test runner is sandboxed: it reads `/tmp` but cannot write there, so the self-test makes
+the two folders (0700) and the folder stays after the run (`rm -rf /tmp/apui.*`). The
+tests take over the screen, so they are not in CI (macOS runners are scarce, and draft
+runs skip macOS jobs): run them by hand on a Mac that nobody uses meanwhile. All 22 pass
+on the dev backend build (about seven minutes).
 
     APASSY_MAC_CONFIGURATION=Debug APASSY_CORE_PROFILE=dev bash scripts/build-mac-native.sh  # optional: the real backend
     cd macos/ApassyMac && xcodegen generate --spec project.yml
@@ -121,5 +124,19 @@ that nobody uses meanwhile.
 The test runner needs macOS Automation Mode: the first run asks for an administrator's
 authentication (and Accessibility for the runner) and fails with "Timed out while
 enabling automation mode" when nobody answers within a minute. Screenshots of key steps
-are attachments of the result bundle:
+are attachments of the result bundle, of the app's front window only (not the screen):
 `xcrun xcresulttool export attachments --path build/ui.xcresult --output-path <folder>`.
+
+Queries that hold on this SwiftUI (`UITests/Elements.swift`):
+
+- A `Text` has its words as the value; a section header or a sidebar row as the label.
+  `text(in:_:)` matches either; a `staticTexts["…"]` subscript misses labels.
+- A Form's field has its label beside it, not on it: take the fields in order
+  (`secureTextFields.element(boundBy: 1)`), or give the field an identifier.
+- The context menu is a child of the window (`contextItem`): `app.menuItems["…"]` also
+  matches the menu bar's item of the same name.
+- `firstMatch` misses the title of a sidebar folder with subfolders; `element(boundBy: 0)`
+  finds it. Rows below the visible part of the list are not hittable: open a folder that
+  fits.
+- The toast stays three seconds; `waitForExistence` checks once a second, `toastShows`
+  polls.

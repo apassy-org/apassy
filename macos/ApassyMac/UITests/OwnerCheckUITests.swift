@@ -62,7 +62,7 @@ final class OwnerCheckUITests: UITestCase {
         XCTAssertTrue(sheet.waitForNonExistence(timeout: 3))
 
         credential("GitHub").rightClick()
-        app.menuItems["Share…"].click()
+        contextItem("Share…").click()
         XCTAssertTrue(sheet.waitForExistence(timeout: 3), "Share… opens its sheet")
         sheet.buttons["Create Link…"].click()
         let create = sheet.buttons["Create Link"]
@@ -87,8 +87,9 @@ final class OwnerCheckUITests: UITestCase {
         launch()
         app.typeKey(",", modifierFlags: .command)
         XCTAssertTrue(settingsWindow.waitForExistence(timeout: 5), "⌘, opens Settings")
-        settingsWindow.outlines.firstMatch.staticTexts["Security"].click()
-        let picker = settingsWindow.popUpButtons["Ask for the passphrase"].firstMatch
+        text(in: settingsWindow.outlines.firstMatch, "Security").click()
+        // "Ask for the passphrase": the first picker of Security (a Form's label is beside it).
+        let picker = settingsWindow.popUpButtons.element(boundBy: 0)
         XCTAssertTrue(picker.waitForExistence(timeout: 5))
         picker.click()
         // Another choice than the current one.
@@ -108,8 +109,7 @@ final class OwnerCheckUITests: UITestCase {
         XCTAssertTrue(field.waitForNonExistence(timeout: 3))
 
         // The result line shows only in the window in front.
-        let toast = settingsWindow.descendants(matching: .any)["statusToast"]
-        XCTAssertTrue(toast.waitForExistence(timeout: 3), "the toast shows in Settings")
+        XCTAssertTrue(toastShows(in: settingsWindow), "the toast shows in Settings")
         XCTAssertFalse(mainWindow.descendants(matching: .any)["statusToast"].exists, "not on the main window behind")
         shot("toast: in Settings only")
 
