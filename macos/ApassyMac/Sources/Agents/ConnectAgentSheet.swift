@@ -104,7 +104,8 @@ private struct ConnectAgentSheet: View {
             }
             .listStyle(.bordered)
             .alternatingRowBackgrounds(.disabled)
-            .frame(height: 216)
+            // The four clients, without an empty band below them.
+            .frame(height: 186)
 
             Form {
                 TextField("Name", text: $name, prompt: Text(client.agentName))

@@ -90,10 +90,12 @@ struct StatusLabel: View {
     let tone: String
 
     var body: some View {
-        HStack(spacing: 5) {
+        // Text baseline: a row's label lines up with the text, not with the small dot.
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
             Image(systemName: "circle.fill")
                 .font(.system(size: 7))
                 .foregroundStyle(tone == "neutral" ? Color.secondary.opacity(0.6) : SettingsData.color(tone))
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
                 .accessibilityHidden(true)
             Text(text).foregroundStyle(.secondary)
         }
