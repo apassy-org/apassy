@@ -402,6 +402,7 @@ private func model(_ transport: FakeTransport, inlineUnlock: Bool = false) async
 
 private actor SettlementTransport: CoreTransport {
     nonisolated let events = AsyncStream<String> { $0.finish() }
+    private var started = false
     private var closed = false
     private var succeeded = false
     private(set) var outcomes: [OwnerCheckOutcome] = []
@@ -413,8 +414,15 @@ private actor SettlementTransport: CoreTransport {
         switch request.op {
         case "questions":
             if !closed {
-                let response = try #require(loadS2Fixtures()["questions"]?["response"])
-                return String(decoding: try JSONSerialization.data(withJSONObject: response), as: UTF8.self)
+                let response = try #require(loadS2Fixtures()["questions"]?["response"] as? [String: Any])
+                var result = try #require(response["result"] as? [String: Any])
+                if started {
+                    result["attempt"] = [
+                        "id": 1, "question": 42, "answer": "once", "state": "checking", "message": NSNull()
+                    ]
+                }
+                let data = try JSONSerialization.data(withJSONObject: ["ok": true, "result": result])
+                return String(decoding: data, as: UTF8.self)
             }
             let state = succeeded ? "success" : "checking"
             return """
@@ -423,6 +431,7 @@ private actor SettlementTransport: CoreTransport {
             "attempt":{"id":1,"question":42,"answer":"once","state":"\(state)","message":null}}}
             """
         case "question_answer":
+            started = true
             return #"{"ok":true,"result":{"state":"checking","attempt":1}}"#
         case "owner_check_finish":
             if let outcome = request.outcome { outcomes.append(outcome) }
