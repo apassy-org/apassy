@@ -1,0 +1,81 @@
+import ApassyMacKit
+import SwiftUI
+
+struct DetailView: View {
+    let item: ItemDetails
+
+    private var hiddenDetails: [Detail] { item.details.filter { $0.hidden || $0.totp } }
+    private var visibleDetails: [Detail] { item.details.filter { !$0.hidden && !$0.totp } }
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(item.secretFields) { field in maskedRow(field.label) }
+                ForEach(hiddenDetails) { detail in maskedRow(detail.label) }
+                visibleRow("Username", item.username)
+                visibleRow("Website", item.website)
+            } header: {
+                HStack(spacing: DS.s3) {
+                    Tile(icon: item.kind.icon, size: DS.lead)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.name).font(.system(size: 20, weight: .bold)).foregroundStyle(.primary)
+                        Text(item.kind.title).font(.body).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.bottom, DS.s2)
+                .textCase(nil)
+            }
+            Section {
+                ForEach(visibleDetails) { detail in
+                    if let value = detail.value { fieldRow(detail.label, value, mono: detail.name == "var") }
+                }
+                visibleRow("Hosts", item.host)
+                if item.service != item.host { visibleRow("Service", item.service) }
+                visibleRow("Project", item.project)
+                visibleRow("Notes", item.notes)
+                if item.archived { LabeledContent("Status", value: "Archived") }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func maskedRow(_ label: String) -> some View {
+        fieldRow(label, "••••••••••••", mono: true)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            .accessibilityValue("Hidden")
+    }
+
+    @ViewBuilder private func visibleRow(_ label: String, _ value: String) -> some View {
+        if !value.isEmpty { fieldRow(label, value) }
+    }
+
+    private func fieldRow(_ label: String, _ value: String, mono: Bool = false) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: DS.s0_5) {
+                Text(label).font(.callout).foregroundStyle(.secondary)
+                Text(value).font(mono ? .system(size: 12, design: .monospaced) : .body)
+            }
+            Spacer()
+        }
+    }
+}
+
+#if DEBUG
+#Preview("Credential detail · Light") {
+    FixturePreview { model in
+        if let item = model.selectedItem { DetailView(item: item) }
+    }
+    .frame(width: 386, height: 360)
+    .preferredColorScheme(.light)
+}
+
+#Preview("Credential detail · Dark") {
+    FixturePreview { model in
+        if let item = model.selectedItem { DetailView(item: item) }
+    }
+    .frame(width: 386, height: 360)
+    .preferredColorScheme(.dark)
+}
+#endif

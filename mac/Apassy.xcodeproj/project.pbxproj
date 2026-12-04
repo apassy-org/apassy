@@ -1,0 +1,371 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0402573F2325B7D2A898EC6C /* Sidebar.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8C028F2768A4E96B0FBB439 /* Sidebar.swift */; };
+		091814F08892FB46166166C1 /* CreateVaultSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0277736310985ACC398AED7C /* CreateVaultSheet.swift */; };
+		1CF35548E61B5050B321557F /* MainWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95E65CF43A8648C2FF3AFD78 /* MainWindow.swift */; };
+		4A79BE21F6D455C235C3E155 /* VaultSwitcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A15F7FFC026E78716104927 /* VaultSwitcher.swift */; };
+		52B459739F748E7ED73ABF8C /* ApassyMacKit in Frameworks */ = {isa = PBXBuildFile; productRef = 71CB1861BEBD1E8F252179CD /* ApassyMacKit */; };
+		984733879C1662E96109F41C /* UnlockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48A77997B55202F27DE28171 /* UnlockView.swift */; };
+		A1DBCF22B80C93F78D7FBD81 /* DetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8EB8BA66747689E3D4D9329 /* DetailView.swift */; };
+		AC753C4E19DA4158BCF7D17B /* EmptyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00A3B81BA29A1BFB571AC01F /* EmptyView.swift */; };
+		AFD390E7431BF6A305FB0D3C /* ApassyApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47E0968C8596503570B75317 /* ApassyApp.swift */; };
+		CA746CB4C41A5990BB912F13 /* LockedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07CB6C141CA0C5F77489007A /* LockedView.swift */; };
+		F1EBD038C5BA2BC8A0052E96 /* FixturePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = E769EF6598DD9EEE25E3F44E /* FixturePreview.swift */; };
+		F9317D04CD00CB7B17C46F10 /* CredentialList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11CFF0929EECEE4885A55D3B /* CredentialList.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		00A3B81BA29A1BFB571AC01F /* EmptyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmptyView.swift; sourceTree = "<group>"; };
+		0277736310985ACC398AED7C /* CreateVaultSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreateVaultSheet.swift; sourceTree = "<group>"; };
+		07CB6C141CA0C5F77489007A /* LockedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LockedView.swift; sourceTree = "<group>"; };
+		0A15F7FFC026E78716104927 /* VaultSwitcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSwitcher.swift; sourceTree = "<group>"; };
+		11CFF0929EECEE4885A55D3B /* CredentialList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialList.swift; sourceTree = "<group>"; };
+		47E0968C8596503570B75317 /* ApassyApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApassyApp.swift; sourceTree = "<group>"; };
+		48A77997B55202F27DE28171 /* UnlockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnlockView.swift; sourceTree = "<group>"; };
+		95E65CF43A8648C2FF3AFD78 /* MainWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindow.swift; sourceTree = "<group>"; };
+		B8C028F2768A4E96B0FBB439 /* Sidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sidebar.swift; sourceTree = "<group>"; };
+		B8EB8BA66747689E3D4D9329 /* DetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailView.swift; sourceTree = "<group>"; };
+		D04A0199C3965BC9AB73E0EF /* Apassy Next.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Apassy Next.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		E769EF6598DD9EEE25E3F44E /* FixturePreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FixturePreview.swift; sourceTree = "<group>"; };
+		F9C7FA3A8B114BF478CF9582 /* ApassyMacKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ApassyMacKit; path = ApassyMacKit; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		16347B42F6648FEBB78CE300 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				52B459739F748E7ED73ABF8C /* ApassyMacKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		16E6B02B7CE9E51478EF3B35 = {
+			isa = PBXGroup;
+			children = (
+				73045DDF8DB7C734933CFE54 /* Apassy */,
+				6AB6A1F964EBCADC6440B0F9 /* Packages */,
+				D0BAECD944B672EAFDEDC83C /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		6AB6A1F964EBCADC6440B0F9 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				F9C7FA3A8B114BF478CF9582 /* ApassyMacKit */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+		73045DDF8DB7C734933CFE54 /* Apassy */ = {
+			isa = PBXGroup;
+			children = (
+				47E0968C8596503570B75317 /* ApassyApp.swift */,
+				0277736310985ACC398AED7C /* CreateVaultSheet.swift */,
+				11CFF0929EECEE4885A55D3B /* CredentialList.swift */,
+				B8EB8BA66747689E3D4D9329 /* DetailView.swift */,
+				00A3B81BA29A1BFB571AC01F /* EmptyView.swift */,
+				E769EF6598DD9EEE25E3F44E /* FixturePreview.swift */,
+				07CB6C141CA0C5F77489007A /* LockedView.swift */,
+				95E65CF43A8648C2FF3AFD78 /* MainWindow.swift */,
+				B8C028F2768A4E96B0FBB439 /* Sidebar.swift */,
+				48A77997B55202F27DE28171 /* UnlockView.swift */,
+				0A15F7FFC026E78716104927 /* VaultSwitcher.swift */,
+			);
+			path = Apassy;
+			sourceTree = "<group>";
+		};
+		D0BAECD944B672EAFDEDC83C /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				D04A0199C3965BC9AB73E0EF /* Apassy Next.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		5C30FF3FBDC5D30AF8E61C78 /* Apassy */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 777F91A22939B528AF56D028 /* Build configuration list for PBXNativeTarget "Apassy" */;
+			buildPhases = (
+				F23E2FAC11A70EEC8A7AAF61 /* Sources */,
+				16347B42F6648FEBB78CE300 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Apassy;
+			packageProductDependencies = (
+				71CB1861BEBD1E8F252179CD /* ApassyMacKit */,
+			);
+			productName = Apassy;
+			productReference = D04A0199C3965BC9AB73E0EF /* Apassy Next.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		BF7D0F6FB07C41C7A9E73466 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+				};
+			};
+			buildConfigurationList = 0DC710710348819B4A1C733B /* Build configuration list for PBXProject "Apassy" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 16E6B02B7CE9E51478EF3B35;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				C6A550B1E87537805996AD1B /* XCLocalSwiftPackageReference "ApassyMacKit" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = D0BAECD944B672EAFDEDC83C /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				5C30FF3FBDC5D30AF8E61C78 /* Apassy */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		F23E2FAC11A70EEC8A7AAF61 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AFD390E7431BF6A305FB0D3C /* ApassyApp.swift in Sources */,
+				091814F08892FB46166166C1 /* CreateVaultSheet.swift in Sources */,
+				F9317D04CD00CB7B17C46F10 /* CredentialList.swift in Sources */,
+				A1DBCF22B80C93F78D7FBD81 /* DetailView.swift in Sources */,
+				AC753C4E19DA4158BCF7D17B /* EmptyView.swift in Sources */,
+				F1EBD038C5BA2BC8A0052E96 /* FixturePreview.swift in Sources */,
+				CA746CB4C41A5990BB912F13 /* LockedView.swift in Sources */,
+				1CF35548E61B5050B321557F /* MainWindow.swift in Sources */,
+				0402573F2325B7D2A898EC6C /* Sidebar.swift in Sources */,
+				984733879C1662E96109F41C /* UnlockView.swift in Sources */,
+				4A79BE21F6D455C235C3E155 /* VaultSwitcher.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		077202182C73D68C441D53FB /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				EXECUTABLE_NAME = apassy;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "Apassy Next";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LM_SKIP_METADATA_EXTRACTION = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.wydrox.apassy;
+				PRODUCT_NAME = "Apassy Next";
+				SDKROOT = macosx;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		648401EA40A6D41DAB64231B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				EXECUTABLE_NAME = apassy;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "Apassy Next";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LM_SKIP_METADATA_EXTRACTION = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.wydrox.apassy;
+				PRODUCT_NAME = "Apassy Next";
+				SDKROOT = macosx;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		7479BBF4F3033F1AA074A554 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		EB7C29ABDF4E8A0480536D75 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		0DC710710348819B4A1C733B /* Build configuration list for PBXProject "Apassy" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				EB7C29ABDF4E8A0480536D75 /* Debug */,
+				7479BBF4F3033F1AA074A554 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		777F91A22939B528AF56D028 /* Build configuration list for PBXNativeTarget "Apassy" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				648401EA40A6D41DAB64231B /* Debug */,
+				077202182C73D68C441D53FB /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		C6A550B1E87537805996AD1B /* XCLocalSwiftPackageReference "ApassyMacKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ApassyMacKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		71CB1861BEBD1E8F252179CD /* ApassyMacKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = ApassyMacKit;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = BF7D0F6FB07C41C7A9E73466 /* Project object */;
+}
