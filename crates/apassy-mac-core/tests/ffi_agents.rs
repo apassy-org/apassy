@@ -40,6 +40,7 @@ fn contains_token(bytes: &[u8]) -> bool {
 unsafe extern "C" fn event(context: *mut c_void, event: *const c_char) {
     // SAFETY: Client keeps the sender alive through MacCore shutdown.
     let state = unsafe { &*context.cast::<EventState>() };
+    // SAFETY: Rust supplies a NUL-terminated string valid through the callback.
     let bytes = unsafe { CStr::from_ptr(event) }.to_bytes();
     if contains_token(bytes) {
         state.leaked.store(true, Ordering::Relaxed);
@@ -102,6 +103,7 @@ impl Client {
             bytes.starts_with(b"sandbox-") && bytes[8..].iter().all(u8::is_ascii_hexdigit)
         }));
         let parsed = serde_json::from_slice(bytes).unwrap();
+        // SAFETY: this test owns the reply and has finished reading it.
         unsafe { apassy_mac_free_string(reply) };
         parsed
     }
