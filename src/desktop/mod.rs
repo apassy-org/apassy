@@ -380,9 +380,10 @@ impl DesktopApp {
     /// Start the backend on `ctx`: the egui window's context, or the headless context of
     /// the native window (ADR 0050, [`headless`]).
     pub(crate) fn with_context(ctx: &egui::Context, options: RunOptions) -> Self {
+        #[cfg_attr(not(feature = "vault"), allow(unused_mut))]
         let mut app = Self::new();
         #[cfg(not(feature = "vault"))]
-        let _ = options;
+        let _ = (ctx, options);
         #[cfg(feature = "vault")]
         {
             // The one Apassy Connect account session: it opens with each unlock (plan s7
