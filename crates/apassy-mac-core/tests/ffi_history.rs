@@ -50,7 +50,13 @@ struct Client {
 impl Client {
     fn new(dir: &Path) -> Self {
         let config = CString::new(
-            json!({"data_dir": dir, "host_home": dir, "start_broker": true}).to_string(),
+            json!({
+                "data_dir": dir,
+                "host_home": dir,
+                "start_broker": true,
+                "log_decisions": false,
+            })
+            .to_string(),
         )
         .unwrap();
         let (send, events) = mpsc::channel();
