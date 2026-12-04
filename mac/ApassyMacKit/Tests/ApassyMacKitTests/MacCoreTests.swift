@@ -82,6 +82,24 @@ func decodesErrorEnvelope(_ code: String, _ expected: CoreError) async {
     #expect(await second.next() == nil)
 }
 
+@Test func sendsRawAndSecretCallsToRegisteredFakeHandlers() async throws {
+    let transport = FakeTransport(state: .unlocked)
+    await transport.register(op: "test_action") { fake, data in
+        let request = try JSONSerialization.jsonObject(with: data) as? [String: String]
+        #expect(request?["value"] == "sample")
+        #expect(fake.session.state == .unlocked)
+        #expect(!fake.activeItems.isEmpty)
+        return #"{"ok":true,"result":{}}"#
+    }
+    let core = MacCore(transport: transport)
+    let bytes = Array(#"{"op":"test_action","value":"sample"}"#.utf8) + [0]
+    let reply = try await core.call(raw: CoreRequestBytes(bytes))
+    let secret = try await core.callSecret(CoreRequestBytes(bytes))
+
+    #expect(reply == #"{"ok":true,"result":{}}"#)
+    #expect(try secret.consume { Array($0) } == Array(reply.utf8))
+}
+
 @Test func sendsExplicitNullKind() async throws {
     struct RequestCheck: CoreTransport {
         let events = AsyncStream<String> { $0.finish() }

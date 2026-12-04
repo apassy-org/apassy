@@ -9,13 +9,18 @@ sockets. A null `data_dir` uses the paths from `HostOptions::default()`.
 The optional `updates` field defaults to `false`. With this value, the host skips update
 checks and automatic installation at quit. An optional absolute `host_home` path sets the home
 directory that agents use for host configuration. Set `host_home` to null to use the normal home
-directory.
+directory. The core writes the decision log to `Library/Logs/Apassy/bouncer-decisions.log` under
+the data directory. When `data_dir` is null, it uses that path under the normal home directory.
+The first core to enable the log sets its path for the process. Use a fresh process to test a log
+path. Set `log_decisions` to `false` on temporary cores that share a process and do not need a log.
 
 A call takes `{"op":"…",…}`. It returns `{"ok":true,"result":{…}}` or
 `{"ok":false,"error":{"code":"…","message":"…"}}`. The error codes are `invalid_input`,
 `no_vault`, `locked`, `wrong_passphrase`, `not_found`, `exists`, `cancelled`, `unavailable`,
 and `internal`. Touch ID can also return `needs_passphrase`. See [Questions](mac-core-v1/questions.md) for question errors.
-A Rust panic during a call returns `internal`.
+A Rust panic during a call returns `internal`. The domain request type receives the complete
+input, including `op`. A type that uses `deny_unknown_fields` must declare `op`. Use
+`serde::de::IgnoredAny` if the type does not need its value.
 
 ## Operations
 
@@ -44,6 +49,9 @@ Touch ID setting in the background. Read `vaults` again on `settings` and `sessi
 `session`. Copy the event JSON before the callback returns.
 Return promptly and schedule calls to the core on another thread. Keep the callback
 context valid until `apassy_mac_free` returns.
+
+Owner checks use a separate callback. Its `subject` identifies the domain. The `question` and
+`item` fields can be null. See the [owner-check contract](mac-core-v1/questions.md#owner-check-callback).
 
 ## Swift transport
 

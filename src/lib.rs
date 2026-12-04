@@ -59,7 +59,7 @@ pub mod desktop;
 #[cfg(feature = "host")]
 pub mod host;
 
-#[cfg(all(feature = "vault", feature = "host"))]
+#[cfg(feature = "host")]
 pub mod agent_hosts;
 #[cfg(feature = "host")]
 pub mod clipboard;

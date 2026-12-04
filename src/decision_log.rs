@@ -10,8 +10,7 @@
 //! the secret values of the items masked), and the outcome. The decision log in the
 //! vault keeps the full entry.
 //!
-//! Only the Apassy window writes it (`desktop::run_with` calls [`enable`]). Tests and
-//! other hosts write nothing.
+//! The Apassy desktop and Mac app enable this log. Other hosts leave it disabled.
 //! The file moves to `bouncer-decisions.log.1` at [`MAX_BYTES`].
 
 use serde::{Deserialize, Serialize};
@@ -282,7 +281,12 @@ impl Line {
 /// `~/Library/Logs/Apassy/bouncer-decisions.log`, next to `bouncer.log`.
 pub fn default_path() -> PathBuf {
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    home.join("Library")
+    path_in(&home)
+}
+
+/// The log path relative to the given home or isolated data directory.
+pub fn path_in(root: &Path) -> PathBuf {
+    root.join("Library")
         .join("Logs")
         .join("Apassy")
         .join(FILE_NAME)

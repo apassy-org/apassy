@@ -160,6 +160,8 @@ pub(super) fn call(core: &MacCore, input: &str) -> Result<Reply> {
         .iter()
         .find(|domain| domain.ops.contains(&op.as_str()))
         .ok_or_else(Error::invalid_input)?;
+    // The domain gets the complete input, including op. With deny_unknown_fields,
+    // declare op in its request type, for example as serde::de::IgnoredAny.
     (domain.call)(core, &op, input)
 }
 

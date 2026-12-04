@@ -8,12 +8,14 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::owner_prompt::{OwnerPrompt, PromptAuthenticator, PromptContext};
+use super::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
 use super::{Host, Topic, Waker};
 use crate::broker::action_kind::ActionKind;
+#[cfg(test)]
+use crate::broker::approvals::OwnerCheck;
 use crate::broker::approvals::{
     AnswerKind, ApprovalOutcome, ApprovalQueue, ApprovalRefusal, CheckMethod, EndNote,
-    LocalWindowSource, OwnerAction, OwnerAuthError, OwnerCheck, OwnerGate, OwnerProof, PendingRun,
+    LocalWindowSource, OwnerAction, OwnerAuthError, OwnerGate, OwnerProof, PendingRun,
     QuestionInfo, shell_words,
 };
 use crate::broker::route_diagnostics::ReasonKind;
@@ -390,72 +392,32 @@ impl AnswerWork {
         let expected = self.action.run().expect("an exact run").clone();
         let context = Arc::new(PromptContext {
             attempt: self.attempt,
-            question: self.question,
+            subject: "question",
+            question: Some(self.question),
+            item: None,
             deadline: self.prompt.deadline(),
             still_shown: Box::new(move || queue.is_waiting(&expected)),
         });
-        let mut error = None;
-        for failures in 0..3 {
-            let authenticator = PromptAuthenticator::for_attempt(
-                Arc::clone(&self.prompt),
-                Arc::clone(&context),
-                error,
-            );
-            let gate = self
-                .gate
-                .clone()
-                .with_local_authenticator(Arc::new(authenticator));
-            match gate.authorize_deferred(self.action.clone(), OwnerCheck::TouchId, &self.cancel) {
-                Err(OwnerAuthError::TouchIdFailed) if !automatic => {
-                    error = Some("touch_id_failed");
-                    if failures < 2 {
-                        continue;
-                    }
-                    break;
-                }
-                Err(OwnerAuthError::PassphraseRequested) => {
-                    let mut state = lock(&self.state);
-                    let attempt = state
-                        .attempt
-                        .as_mut()
-                        .filter(|attempt| {
-                            attempt.view.id == self.attempt && !self.cancel.is_cancelled()
-                        })
-                        .ok_or(OwnerAuthError::Cancelled)?;
-                    attempt.automatic = false;
-                    break;
-                }
-                Err(OwnerAuthError::TouchIdUnavailable { .. }) => break,
-                result => return result,
-            }
-        }
-
-        loop {
-            let passphrase = self
-                .prompt
-                .passphrase(
-                    &context,
-                    self.action.touch_id_title(),
-                    &self.action.touch_id_reason(),
-                    error,
-                    &self.cancel,
-                )
-                .map_err(|error| match error {
-                    crate::native::NativeError::Cancelled
-                    | crate::native::NativeError::Timeout(_) => OwnerAuthError::Cancelled,
-                    _ => OwnerAuthError::Other(error.to_string()),
-                })?;
-            match self.gate.authorize_deferred(
-                self.action.clone(),
-                OwnerCheck::Passphrase(passphrase),
-                &self.cancel,
-            ) {
-                Err(OwnerAuthError::WrongPassphrase | OwnerAuthError::EmptyPassphrase) => {
-                    error = Some("wrong_passphrase");
-                }
-                result => return result,
-            }
-        }
+        authorize_prompted(
+            &self.prompt,
+            &self.gate,
+            &self.action,
+            context,
+            automatic,
+            &self.cancel,
+            || {
+                let mut state = lock(&self.state);
+                let attempt = state
+                    .attempt
+                    .as_mut()
+                    .filter(|attempt| {
+                        attempt.view.id == self.attempt && !self.cancel.is_cancelled()
+                    })
+                    .ok_or(OwnerAuthError::Cancelled)?;
+                attempt.automatic = false;
+                Ok(())
+            },
+        )
     }
 
     fn approve(&self, mut proof: OwnerProof) -> Result<(), QuestionError> {

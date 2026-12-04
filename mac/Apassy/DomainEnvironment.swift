@@ -12,11 +12,13 @@ struct DomainContext {
 @MainActor
 protocol AppDomain {
     static func start(_ context: DomainContext)
+    static func receive(_ event: CoreEvent) async
     static func stop()
 }
 
 extension AppDomain {
     static func start(_ context: DomainContext) {}
+    static func receive(_ event: CoreEvent) async {}
     static func stop() {}
 }
 

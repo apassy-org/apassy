@@ -134,8 +134,10 @@ struct MainWindow: View {
                 ProgressView()
             } else if model.items.isEmpty {
                 EmptyVaultView(filtered: !model.query.isEmpty || model.kind != nil)
+                    .modifier(NewCredentialControl(session: model))
             } else {
                 CredentialList(model: model)
+                    .modifier(NewCredentialControl(session: model))
                     .focused($credentialListFocused)
                     .onAppear {
                         guard !didFocusCredentialList, model.query.isEmpty, model.kind == nil else { return }
