@@ -1,71 +1,7 @@
 import SwiftUI
 
-/// Sidebar, list, detail: the layout of ADR 0026 §1, with the system's own split view,
-/// toolbar, search field, lists, and grouped form.
-struct MainView: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        @Bindable var model = model
-        NavigationSplitView {
-            SidebarView()
-                .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 300)
-        } content: {
-            ItemListView()
-                .navigationSplitViewColumnWidth(min: 260, ideal: 320, max: 420)
-        } detail: {
-            ItemDetailView()
-        }
-        .sheet(isPresented: $model.showingNew) {
-            NewCredentialView()
-        }
-    }
-}
-
-private struct SidebarView: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        @Bindable var model = model
-        List(selection: $model.place) {
-            Section("Personal") {
-                Label("All Credentials", systemImage: "key")
-                    .badge(model.count(in: .all))
-                    .tag(AppModel.Place.all)
-                OutlineGroup(model.folderTree, children: \.children) { node in
-                    Label(node.name, systemImage: "folder")
-                        .badge(model.count(in: .folder(node.id)))
-                        .tag(AppModel.Place.folder(node.id))
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom) {
-            HStack(spacing: 8) {
-                Image(systemName: "person.crop.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(model.state?.vaultName ?? "Vault").font(.callout.weight(.medium))
-                    Text("On this Mac").font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button {
-                    Task { await model.lock() }
-                } label: {
-                    Image(systemName: "lock")
-                }
-                .buttonStyle(.borderless)
-                .help("Lock the vault (⌃⌘L)")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-        }
-    }
-}
-
-private struct ItemListView: View {
-    @Environment(AppModel.self) private var model
+struct ItemListView: View {
+    @Environment(VaultModel.self) private var model
 
     var body: some View {
         @Bindable var model = model
@@ -127,8 +63,8 @@ private struct ItemRowView: View {
     }
 }
 
-private struct ItemDetailView: View {
-    @Environment(AppModel.self) private var model
+struct ItemDetailView: View {
+    @Environment(VaultModel.self) private var model
 
     var body: some View {
         if let detail = model.detail, model.selection == detail.id {

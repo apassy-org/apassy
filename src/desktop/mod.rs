@@ -59,6 +59,9 @@ pub use crate::owner::owner_store;
 /// Shared with the headless owner service (`apassy owner serve`): [`crate::owner::socket`].
 #[cfg(feature = "vault")]
 pub(crate) use crate::owner::socket as owner_socket;
+/// The backend for the native Mac window (ADR 0050).
+#[cfg(feature = "vault")]
+pub mod headless;
 /// Tests of the browser passkeys, the browser one-time codes, and the macOS passkey sheet.
 #[cfg(all(test, feature = "vault"))]
 mod passkey_controller_tests;
@@ -77,9 +80,6 @@ pub(crate) mod sync_health;
 /// Folder sync in the background (ADR 0014).
 #[cfg(feature = "vault")]
 pub(crate) mod sync_worker;
-/// The backend for the native Mac window (ADR 0050).
-#[cfg(feature = "vault")]
-pub mod headless;
 mod ui;
 /// The view settings that survive a restart: `ui.json`.
 #[cfg(feature = "vault")]

@@ -1,18 +1,5 @@
 import Foundation
 
-struct BackendState: Codable, Equatable, Sendable {
-    struct Status: Codable, Equatable, Sendable {
-        var seq: UInt64
-        var text: String
-        var kind: String
-    }
-
-    var hasVault: Bool
-    var locked: Bool
-    var vaultName: String?
-    var status: Status
-}
-
 struct Folder: Codable, Hashable, Identifiable, Sendable {
     var uuid: String
     var parent: String?

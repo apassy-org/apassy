@@ -68,9 +68,9 @@ struct StartView: View {
         repeated = ""
         Task {
             if creating {
-                await model.create(name: name, passphrase: typed)
+                await model.runState("create", ["name": .string(name), "passphrase": .string(typed)])
             } else {
-                await model.unlock(passphrase: typed)
+                await model.runState("unlock", ["passphrase": .string(typed)])
             }
             working = false
             focused = true

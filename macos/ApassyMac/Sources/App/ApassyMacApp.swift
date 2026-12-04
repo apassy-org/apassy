@@ -10,21 +10,28 @@ struct ApassyMacApp: App {
         Window("Apassy", id: "main") {
             ContentView()
                 .environment(delegate.model)
+                .environment(delegate.model.vault)
+                .environment(delegate.model.decisions)
+                .environment(delegate.model.agents)
+                .environment(delegate.model.settings)
                 .task { delegate.model.start() }
         }
         .defaultSize(width: 1180, height: 760)
         .commands {
-            CommandGroup(after: .newItem) {
-                Button("New Credential…") { delegate.model.showingNew = true }
-                    .keyboardShortcut("n")
-                    .disabled(delegate.model.state?.locked != false)
-            }
-            CommandMenu("Vault") {
-                Button("Lock") { Task { await delegate.model.lock() } }
-                    .keyboardShortcut("l", modifiers: [.command, .control])
-                    .disabled(delegate.model.state?.locked != false)
-            }
+            AppCommands(model: delegate.model)
+            VaultCommands(model: delegate.model)
+            DecisionsCommands(model: delegate.model)
+            AgentsCommands(model: delegate.model)
         }
+
+        Settings {
+            SettingsView()
+                .environment(delegate.model)
+                .environment(delegate.model.settings)
+                .environment(delegate.model.vault)
+        }
+
+        DecisionsScenes(model: delegate.model)
     }
 }
 
@@ -34,9 +41,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        Snapshot.scheduleIfAsked()
+        #endif
+    }
+
     /// The vault locks and the backend stops as when the egui window closes.
     func applicationWillTerminate(_ notification: Notification) {
         model.stop()
+    }
+}
+
+/// The commands of the whole app: the lock.
+struct AppCommands: Commands {
+    let model: AppModel
+
+    var body: some Commands {
+        CommandMenu("Vault") {
+            Button("Lock") { Task { await model.runState("lock") } }
+                .keyboardShortcut("l", modifiers: [.command, .control])
+                .disabled(!model.isOpen)
+        }
     }
 }
 
@@ -64,14 +90,12 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 900, minHeight: 560)
+        .ownerCheckSheet()
+        .statusToast()
         .alert(isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } }), error: model.error) {
             Button("OK") { model.error = nil }
         }
     }
-}
-
-extension BackendError: LocalizedError {
-    var errorDescription: String? { message }
 }
 
 private struct OtherAppView: View {

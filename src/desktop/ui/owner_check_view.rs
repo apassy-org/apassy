@@ -60,19 +60,19 @@ pub(super) fn browser_question(app: &mut DesktopApp, ui: &mut egui::Ui) {
 
 /// The accounts of a passkey request with more than one account. The owner chooses one
 /// before any check starts.
-struct AccountChoice {
-    rp_id: String,
+pub(crate) struct AccountChoice {
+    pub(crate) rp_id: String,
     /// The origin of the page, or `None` for the macOS passkey sheet.
-    origin: Option<String>,
+    pub(crate) origin: Option<String>,
     /// The login name, the user, and when the login was added ("Added …", empty when
     /// unknown) of each account, as the dialog shows them, the newest first.
-    rows: Vec<(String, String, String)>,
+    pub(crate) rows: Vec<(String, String, String)>,
     /// The index of the account that the owner chose, if they chose one.
-    chosen: Option<usize>,
+    pub(crate) chosen: Option<usize>,
 }
 
 impl AccountChoice {
-    fn of(request: &OwnerRequest) -> Option<Self> {
+    pub(crate) fn of(request: &OwnerRequest) -> Option<Self> {
         let OwnerRequest::SignPasskey {
             request,
             accounts,

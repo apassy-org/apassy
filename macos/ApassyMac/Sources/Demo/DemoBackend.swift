@@ -1,0 +1,148 @@
+import Foundation
+
+/// The answer of a demo area to one call.
+enum DemoReply: Sendable {
+    case ok(JSONValue)
+    case fail(String, String)
+    /// A guarded action: the demo shows the owner check, and runs `then` after the demo
+    /// passphrase (or Touch ID) confirms it. The call answers the new `state`.
+    case ownerCheck(action: String, then: @Sendable () async -> Void)
+
+    /// Any Encodable value, with snake_case keys as the backend writes them.
+    static func encode(_ value: some Encodable) -> DemoReply {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        guard let data = try? encoder.encode(value), let json = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+            return .fail("internal", "The demo could not write its answer.")
+        }
+        return .ok(json)
+    }
+}
+
+/// One area of the demo: its own synthetic data and calls. No value is a real credential.
+protocol DemoArea: Actor {
+    /// The answer to `method`, or nil when it is not a call of this area. Calls of an
+    /// open vault only come while it is unlocked.
+    func handle(_ method: String, _ request: JSONValue) async -> DemoReply?
+    /// What this area adds to `state.areas`.
+    func summary() async -> JSONValue
+}
+
+/// Synthetic data in memory: the window without the Rust backend (`-ApassyDemo`, or a build
+/// without `APASSY_FFI`). It answers the calls of `src/desktop/headless` in their shape.
+actor DemoBackend: Backend {
+    static let passphrase = "demo-passphrase"
+
+    private var locked: Bool
+    private var seq: UInt64 = 0
+    private var changes: UInt64 = 0
+    private var statusText = ""
+    private var check: (action: String, then: @Sendable () async -> Void)?
+    private var checkMessage: String?
+    private let start = DemoStart()
+    private let areas: [(name: String, area: any DemoArea)] = [
+        ("vault", DemoVault()),
+        ("decisions", DemoDecisions()),
+        ("agents", DemoAgents()),
+        ("settings", DemoSettings()),
+    ]
+
+    /// `-ApassyDemoUnlocked` starts on the list, for screenshots.
+    init(unlocked: Bool = false) {
+        locked = !unlocked
+    }
+
+    func send(_ data: Data) async -> Data {
+        guard let request = try? JSONDecoder().decode(JSONValue.self, from: data), let method = request["method"].string else {
+            return Self.answer(.fail("invalid_input", "The call is not JSON."))
+        }
+        return Self.answer(await handle(method, request))
+    }
+
+    nonisolated func stop() {}
+
+    private func handle(_ method: String, _ request: JSONValue) async -> DemoReply {
+        switch method {
+        case "state":
+            return .ok(await state())
+        case "unlock":
+            guard request["passphrase"].string == Self.passphrase else {
+                return .fail("wrong_passphrase", "The passphrase does not open this vault. The demo passphrase is “\(Self.passphrase)”.")
+            }
+            locked = false
+            return .ok(await state())
+        case "lock":
+            locked = true
+            check = nil
+            return .ok(await state())
+        case "owner_check_passphrase", "owner_check_touch_id":
+            guard let pending = check else { return .fail("invalid_input", "No check is open.") }
+            guard method == "owner_check_touch_id" || request["passphrase"].string == Self.passphrase else {
+                checkMessage = "The passphrase is wrong. The demo passphrase is “\(Self.passphrase)”."
+                return .ok(await state())
+            }
+            check = nil
+            checkMessage = nil
+            await pending.then()
+            changes += 1
+            return .ok(await state())
+        case "owner_check_cancel":
+            check = nil
+            checkMessage = nil
+            return .ok(await state())
+        default:
+            break
+        }
+        if let reply = await start.handle(method, request) { return reply }
+        guard !locked else { return .fail("locked", "The vault is locked.") }
+        for (_, area) in areas {
+            guard let reply = await area.handle(method, request) else { continue }
+            if case .ownerCheck(let action, let then) = reply {
+                check = (action, then)
+                return .ok(await state())
+            }
+            if case .ok = reply { changes += 1 }
+            return reply
+        }
+        return .fail("invalid_input", "Apassy does not know this call.")
+    }
+
+    private func state() async -> JSONValue {
+        var summaries: [String: JSONValue] = [:]
+        for (name, area) in areas { summaries[name] = await area.summary() }
+        let ownerCheck: JSONValue = check.map { pending in
+            [
+                "action": .string(pending.action), "notes": [], "remote_control": nil, "variables": [],
+                "accounts": nil, "ready": true, "running": nil, "message": JSONValue(checkMessage),
+                "touch_id": false,
+                "touch_id_note": .string("Demo: Touch ID is not available. The passphrase is “\(Self.passphrase)”."),
+                "question": false,
+            ]
+        } ?? .null
+        return [
+            "has_vault": true, "locked": .bool(locked), "vault_name": "Personal (demo)",
+            "changes": .number(Double(changes)),
+            "status": ["seq": .number(Double(seq)), "text": .string(statusText), "kind": "neutral"],
+            "owner_check": ownerCheck,
+            "areas": .object(summaries),
+        ]
+    }
+
+    private static func answer(_ reply: DemoReply) -> Data {
+        let envelope: JSONValue = switch reply {
+        case .ok(let result): ["ok": true, "result": result]
+        case .fail(let code, let message): ["ok": false, "error": ["code": .string(code), "message": .string(message)]]
+        case .ownerCheck: ["ok": false, "error": ["code": "internal", "message": "The demo did not open the check."]]
+        }
+        return (try? JSONEncoder().encode(envelope)) ?? Data()
+    }
+}
+
+/// The start screens of the demo: the vault exists; `create` is refused.
+actor DemoStart: DemoArea {
+    func handle(_ method: String, _ request: JSONValue) async -> DemoReply? {
+        method == "create" ? .fail("invalid_input", "The demo already has a vault.") : nil
+    }
+
+    func summary() async -> JSONValue { .null }
+}

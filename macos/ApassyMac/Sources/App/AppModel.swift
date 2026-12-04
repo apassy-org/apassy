@@ -1,0 +1,168 @@
+import AppKit
+import Observation
+
+/// The window's core: the backend, its `state`, the navigation, and the calls. Each area
+/// keeps its own data in its own model (`vault`, `decisions`, `agents`, `settings`).
+@MainActor
+@Observable
+final class AppModel {
+    /// What the main window shows. Settings is its own scene (⌘,).
+    enum Place: Hashable {
+        case allCredentials
+        case folder(String)
+        case decisions
+        case agents
+    }
+
+    /// The bundle of the egui app. Both apps run the same backend on the same data folder,
+    /// so this window starts only while that one is closed.
+    static let eguiBundleID = "com.wydrox.apassy"
+
+    private(set) var state: BackendState?
+    private(set) var otherAppRunning = false
+    private(set) var startFailed = false
+    var place: Place? = .allCredentials
+    /// A call that failed, for the alert of the main window.
+    var error: BackendError?
+
+    let isDemo: Bool
+    private var client: Client?
+    private var polling: Task<Void, Never>?
+    private var refreshing = false
+    private var refreshAgain = false
+
+    // The areas. Each reloads its own data when `state.changes` grows (`stateChanged`).
+    @ObservationIgnored private(set) lazy var vault = VaultModel(app: self)
+    @ObservationIgnored private(set) lazy var decisions = DecisionsModel(app: self)
+    @ObservationIgnored private(set) lazy var agents = AgentsModel(app: self)
+    @ObservationIgnored private(set) lazy var settings = SettingsModel(app: self)
+
+    init(demo: Bool) {
+        isDemo = demo
+    }
+
+    var isOpen: Bool { state?.isOpen ?? false }
+
+    // MARK: Start and stop
+
+    func start() {
+        guard client == nil else { return }
+        if !isDemo, !NSRunningApplication.runningApplications(withBundleIdentifier: Self.eguiBundleID).isEmpty {
+            otherAppRunning = true
+            return
+        }
+        otherAppRunning = false
+        guard let backend = makeBackend() else {
+            startFailed = true
+            return
+        }
+        client = Client(backend: backend)
+        // The backend wakes the window on a change; this read covers a missed wake.
+        polling = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshState()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    func stop() {
+        polling?.cancel()
+        client?.backend.stop()
+        client = nil
+    }
+
+    func quitOtherApp() {
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: Self.eguiBundleID) {
+            app.terminate()
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            start()
+        }
+    }
+
+    private func makeBackend() -> (any Backend)? {
+        #if APASSY_FFI
+        if !isDemo {
+            return FFIBackend { [weak self] in
+                Task { @MainActor in self?.wake() }
+            }
+        }
+        #endif
+        return DemoBackend(unlocked: CommandLine.arguments.contains("-ApassyDemoUnlocked"))
+    }
+
+    /// A wake from the backend: read `state` once, however many wakes came meanwhile.
+    private func wake() {
+        Task { await refreshState() }
+    }
+
+    // MARK: State
+
+    func refreshState() async {
+        if refreshing {
+            refreshAgain = true
+            return
+        }
+        refreshing = true
+        defer { refreshing = false }
+        repeat {
+            refreshAgain = false
+            guard let client, let new = try? await client.call("state", as: BackendState.self) else { return }
+            apply(new)
+        } while refreshAgain
+    }
+
+    /// Take a new `state` (from `state` or from a call that answers it).
+    func apply(_ new: BackendState) {
+        let old = state
+        state = new
+        let opened = new.isOpen && !(old?.isOpen ?? false)
+        let closed = !new.isOpen && (old?.isOpen ?? false)
+        if closed {
+            // A lock from anywhere (auto-lock, the command line) clears every area.
+            place = .allCredentials
+            vault.clear()
+            decisions.clear()
+            agents.clear()
+            settings.clear()
+        }
+        if opened || (new.isOpen && new.changes != old?.changes) {
+            Task {
+                await vault.stateChanged(new)
+                await decisions.stateChanged(new)
+                await agents.stateChanged(new)
+                await settings.stateChanged(new)
+            }
+        }
+    }
+
+    // MARK: Calls
+
+    /// A call whose failure shows in the alert of the main window. Nil after a failure.
+    func run<T: Decodable & Sendable>(_ method: String, _ fields: [String: JSONValue] = [:], as type: T.Type = T.self) async -> T? {
+        do {
+            return try await call(method, fields, as: type)
+        } catch let failure as BackendError {
+            error = failure
+        } catch {
+            self.error = BackendError(code: "internal", message: "Apassy gave an answer that this window cannot read.")
+        }
+        return nil
+    }
+
+    /// A call whose failure the caller shows itself (a form shows it under its field).
+    func call<T: Decodable & Sendable>(_ method: String, _ fields: [String: JSONValue] = [:], as type: T.Type = T.self) async throws -> T {
+        guard let client else { throw BackendError(code: "stopped", message: "Apassy is not started.") }
+        return try await client.call(method, fields, as: type)
+    }
+
+    /// A call that answers the new `state` (lock, unlock, the owner check, ...).
+    @discardableResult
+    func runState(_ method: String, _ fields: [String: JSONValue] = [:]) async -> Bool {
+        guard let new: BackendState = await run(method, fields) else { return false }
+        apply(new)
+        return true
+    }
+}

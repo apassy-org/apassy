@@ -1,0 +1,296 @@
+//! The desktop backend without the egui window (ADR 0050). The native Mac window
+//! (SwiftUI, `macos/ApassyMac`) links this crate into its own process and drives it
+//! with JSON calls through `crates/apassy-desktop-core`.
+//!
+//! One thread owns the [`DesktopApp`]: it answers each call, and between calls it runs
+//! [`DesktopApp::tick`], the step that the egui window runs each frame (broker, node,
+//! owner socket, browser, sync, auto-lock), and the polls that the egui views ran while
+//! they drew (owner checks, sync, and each area's own `tick`). The owner channel stays
+//! in this process: no port and no socket for the window (ADR 0001, ADR 0041).
+//!
+//! Calls: `{"method": "<name>", ...}`. Answers: `{"ok": true, "result": {...}}` or
+//! `{"ok": false, "error": {"code": "...", "message": "..."}}`, as in ios-core-v1 §4.
+//! No answer has a secret value. Each area of the window has its own file; `state`
+//! carries what every view needs at once (lock, toast, owner check, area summaries).
+//!
+//! The backend tells the window that something changed through the `wake` callback (an
+//! egui repaint request); `state.changes` counts them, so a view reloads only after one.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use eframe::egui;
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use super::{DesktopApp, RunOptions, StatusKind};
+
+mod agents;
+mod decisions;
+mod owner;
+mod settings;
+mod start;
+mod vault;
+
+/// How often the backend steps without a call. The egui window steps at least as often
+/// while it repaints for a timer.
+const TICK: Duration = Duration::from_millis(100);
+
+/// Called on the backend thread when the window should read `state` again.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+enum Job {
+    Call(Zeroizing<String>, mpsc::Sender<String>),
+    Stop,
+}
+
+/// The running backend. Drop stops it as a window close does: waiting runs end, the
+/// vault locks, typed secrets are erased.
+pub struct Host {
+    jobs: mpsc::Sender<Job>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Host {
+    /// Start the backend on its own thread, with the options of the app binary.
+    pub fn start(options: RunOptions, wake: Option<Wake>) -> Self {
+        crate::decision_log::enable(crate::decision_log::default_path());
+        let (jobs, inbox) = mpsc::channel::<Job>();
+        let thread = std::thread::Builder::new()
+            .name("apassy-desktop".to_owned())
+            .spawn(move || run(options, wake, &inbox))
+            .expect("start the desktop thread");
+        Self {
+            jobs,
+            thread: Some(thread),
+        }
+    }
+
+    /// Answer one call. The request is erased after it is read: it can hold a passphrase.
+    pub fn call(&self, request: Zeroizing<String>) -> String {
+        let (reply, answer) = mpsc::channel();
+        if self.jobs.send(Job::Call(request, reply)).is_err() {
+            return error("stopped", "Apassy stopped.");
+        }
+        answer
+            .recv()
+            .unwrap_or_else(|_| error("stopped", "Apassy stopped."))
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.jobs.send(Job::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The repaint requests of the backend: each one is a change for the window.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+fn run(options: RunOptions, wake: Option<Wake>, inbox: &mpsc::Receiver<Job>) {
+    let ctx = egui::Context::default();
+    ctx.set_request_repaint_callback(move |_| {
+        CHANGES.fetch_add(1, Ordering::Relaxed);
+        if let Some(wake) = &wake {
+            wake();
+        }
+    });
+    let mut app = DesktopApp::with_context(&ctx, options);
+    loop {
+        match inbox.recv_timeout(TICK) {
+            Ok(Job::Call(request, reply)) => {
+                let _ = reply.send(answer(&mut app, &request));
+            }
+            Ok(Job::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        tick(&mut app, &ctx);
+    }
+    app.shut_down_window();
+}
+
+/// The backend step and the polls of the egui views (`ui::draw`).
+fn tick(app: &mut DesktopApp, ctx: &egui::Context) {
+    app.tick(ctx);
+    app.poll_owner_flows(ctx);
+    app.poll_sync(ctx);
+    if let Some(id) = app.sync.adopted_vault.take() {
+        app.ui.setup_vault = Some(id);
+    }
+    start::tick(app, ctx);
+    vault::tick(app, ctx);
+    decisions::tick(app, ctx);
+    agents::tick(app, ctx);
+    settings::tick(app, ctx);
+}
+
+fn answer(app: &mut DesktopApp, request: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(request) else {
+        return error("invalid_input", "The call is not JSON.");
+    };
+    let request = Request(&value);
+    let method = request.str("method");
+    let result = if method == "state" {
+        Ok(state(app))
+    } else {
+        owner::call(app, method, &request)
+            .or_else(|| start::call(app, method, &request))
+            .or_else(|| vault::call(app, method, &request))
+            .or_else(|| decisions::call(app, method, &request))
+            .or_else(|| agents::call(app, method, &request))
+            .or_else(|| settings::call(app, method, &request))
+            .unwrap_or_else(|| Err(fail("invalid_input", "Apassy does not know this call.")))
+    };
+    match result {
+        Ok(result) => json!({"ok": true, "result": result}).to_string(),
+        Err((code, message)) => error(code, &message),
+    }
+}
+
+/// The answer of one call: a result, or an error code and a message for the owner.
+pub(super) type Answer = Result<Value, (&'static str, String)>;
+
+/// An error of a call. `code` is one of ios-core-v1 §4, or a code of this window.
+pub(super) fn fail(code: &'static str, message: impl Into<String>) -> (&'static str, String) {
+    (code, message.into())
+}
+
+fn error(code: &str, message: &str) -> String {
+    json!({"ok": false, "error": {"code": code, "message": message}}).to_string()
+}
+
+pub(super) fn model_error(error: super::ModelError) -> (&'static str, String) {
+    (error.code, error.message)
+}
+
+/// The fields of one call.
+pub(super) struct Request<'a>(&'a Value);
+
+impl Request<'_> {
+    /// A text field; empty when it is missing.
+    pub(super) fn str(&self, name: &str) -> &str {
+        self.0[name].as_str().unwrap_or_default()
+    }
+
+    /// A text field that may be absent or null.
+    pub(super) fn opt_str(&self, name: &str) -> Option<&str> {
+        self.0[name].as_str()
+    }
+
+    /// A field that can hold a secret (a passphrase, a value): erased when dropped.
+    pub(super) fn secret(&self, name: &str) -> Zeroizing<String> {
+        Zeroizing::new(self.str(name).to_owned())
+    }
+
+    pub(super) fn u64(&self, name: &str) -> Result<u64, (&'static str, String)> {
+        self.0[name]
+            .as_u64()
+            .ok_or_else(|| fail("invalid_input", format!("The call needs `{name}`.")))
+    }
+
+    #[allow(dead_code)] // TODO(ADR 0050 integration): drop once an area uses it.
+    pub(super) fn bool(&self, name: &str) -> bool {
+        self.0[name].as_bool().unwrap_or(false)
+    }
+
+    /// The raw field, for a list or an object.
+    #[allow(dead_code)] // TODO(ADR 0050 integration): drop once an area uses it.
+    pub(super) fn get(&self, name: &str) -> &Value {
+        &self.0[name]
+    }
+}
+
+/// What every view needs at once. Each area adds its summary under `areas`.
+pub(super) fn state(app: &DesktopApp) -> Value {
+    let session = &app.owner_ui.session;
+    json!({
+        "has_vault": session.has_file(),
+        "locked": session.is_locked(),
+        "vault_name": app.current_vault_name(),
+        "changes": CHANGES.load(Ordering::Relaxed),
+        "status": {
+            "seq": app.status_seq,
+            "text": app.status_text,
+            "kind": match app.status_kind {
+                StatusKind::Neutral => "neutral",
+                StatusKind::Ok => "ok",
+                StatusKind::Error => "error",
+            },
+        },
+        "owner_check": owner::check_state(app),
+        "areas": {
+            "start": start::summary(app),
+            "vault": vault::summary(app),
+            "decisions": decisions::summary(app),
+            "agents": agents::summary(app),
+            "settings": settings::summary(app),
+        },
+    })
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// One call and its answer, for the tests of every area.
+    pub(crate) fn call(app: &mut DesktopApp, request: Value) -> Value {
+        serde_json::from_str(&answer(app, &request.to_string())).expect("JSON answer")
+    }
+
+    /// A new vault in a temporary folder, created and unlocked through the calls.
+    pub(crate) fn unlocked_app() -> (DesktopApp, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut app = DesktopApp::new();
+        app.load_vault_list(dir.path().to_path_buf(), false);
+        let created = call(
+            &mut app,
+            json!({"method": "create", "name": "Test", "passphrase": PASS}),
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        (app, dir)
+    }
+
+    pub(crate) const PASS: &str = "headless-vault-pass-1";
+
+    #[test]
+    fn a_vault_round_trip_never_answers_a_secret() {
+        let (mut app, _dir) = unlocked_app();
+        let secret = "sk_live_headless_secret_value";
+        let added = call(
+            &mut app,
+            json!({"method": "add", "kind": "api_key", "name": "Stripe", "secret": secret}),
+        );
+        assert_eq!(added["ok"], true, "{added}");
+        let id = added["result"]["id"].as_u64().expect("id");
+
+        let listed = call(&mut app, json!({"method": "items"}));
+        assert_eq!(listed["result"]["items"][0]["name"], "Stripe");
+        let detail = call(&mut app, json!({"method": "item", "id": id}));
+        assert_eq!(detail["result"]["kind"], "api_key");
+        assert!(!detail.to_string().contains(secret));
+        assert!(!listed.to_string().contains(secret));
+        let state = call(&mut app, json!({"method": "state"}));
+        assert!(!state.to_string().contains(secret));
+
+        let locked = call(&mut app, json!({"method": "lock"}));
+        assert_eq!(locked["result"]["locked"], true);
+        let refused = call(&mut app, json!({"method": "items"}));
+        assert_eq!(refused["ok"], false);
+        let wrong = call(
+            &mut app,
+            json!({"method": "unlock", "passphrase": "not the pass 1"}),
+        );
+        assert_eq!(wrong["ok"], false);
+        let unlocked = call(&mut app, json!({"method": "unlock", "passphrase": PASS}));
+        assert_eq!(unlocked["result"]["locked"], false, "{unlocked}");
+
+        assert_eq!(call(&mut app, json!({"method": "nope"}))["ok"], false);
+        assert!(answer(&mut app, "not json").contains("invalid_input"));
+    }
+}

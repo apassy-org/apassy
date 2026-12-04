@@ -4,8 +4,12 @@
 
 typedef struct ApassyDesktopHost ApassyDesktopHost;
 
-// Start the backend. NULL when it could not start. Call once.
-ApassyDesktopHost *apassy_desktop_start(void);
+// Called on the backend thread when the window should read `state` again.
+typedef void (*ApassyDesktopWake)(void *context);
+
+// Start the backend. NULL when it could not start. Call once. `wake` may be NULL;
+// `context` is passed back to it and must stay valid until apassy_desktop_stop returns.
+ApassyDesktopHost *apassy_desktop_start(ApassyDesktopWake wake, void *context);
 // One JSON call. The answer is never NULL: free it with apassy_desktop_free_string.
 char *apassy_desktop_call(const ApassyDesktopHost *host, const char *request);
 // Erase and free an answer.

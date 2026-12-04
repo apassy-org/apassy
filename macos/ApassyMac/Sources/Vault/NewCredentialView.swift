@@ -2,7 +2,7 @@ import SwiftUI
 
 /// A login or an API key, saved in the selected folder.
 struct NewCredentialView: View {
-    @Environment(AppModel.self) private var model
+    @Environment(VaultModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
     @State private var kind = "login"

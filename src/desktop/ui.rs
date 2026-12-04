@@ -108,7 +108,7 @@ mod otp_tests;
 /// Bouncer > Overview (implementation-plan-bouncer-section §3).
 mod overview;
 #[cfg(feature = "vault")]
-mod owner_check_view;
+pub(crate) mod owner_check_view;
 #[cfg(all(test, feature = "vault"))]
 mod owner_tests;
 /// The colors by role (implementation-plan-misc M13).

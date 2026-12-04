@@ -2,27 +2,51 @@
 //! `unsafe` code of the crate: it reads the caller's C strings, hands out the backend as
 //! an opaque pointer, and frees the answers. The calls are in `apassy::desktop::headless`.
 
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use apassy::desktop::RunOptions;
-use apassy::desktop::headless::Host;
+use apassy::desktop::headless::{Host, Wake};
 use apassy::node::backend::NodeBackend;
 use zeroize::{Zeroize, Zeroizing};
 
+/// The window's callback: called on the backend thread when the window should read
+/// `state` again. It must return quickly and must not call back into the backend.
+pub type WakeCallback = extern "C" fn(context: *mut c_void);
+
+struct WakeContext(*mut c_void);
+
+// SAFETY: the window passes a context that it keeps alive and that it allows to be used
+// from any thread (`apassy_desktop_start`). The backend only hands it back to `wake`.
+unsafe impl Send for WakeContext {}
+// SAFETY: as above; the backend never reads or writes through the pointer.
+unsafe impl Sync for WakeContext {}
+
 /// Harden the process and start the backend: broker, node, owner socket, and the last
-/// vault, locked. NULL when it could not start. Call once, on any thread.
+/// vault, locked. NULL when it could not start. Call once, on any thread. `wake` may be
+/// NULL; `context` is passed back to it and must stay valid until [`apassy_desktop_stop`]
+/// returns.
 #[unsafe(no_mangle)]
-pub extern "C" fn apassy_desktop_start() -> *mut Host {
+pub extern "C" fn apassy_desktop_start(
+    wake: Option<WakeCallback>,
+    context: *mut c_void,
+) -> *mut Host {
     // Key-memory review F6: no core file, before anything reads a secret.
     if apassy::harden::harden_process().is_err() {
         return std::ptr::null_mut();
     }
-    let started = catch_unwind(|| {
-        let node: Arc<dyn NodeBackend> = Arc::new(apassy_relay::embedded::EmbeddedRelay::default());
-        Host::start(RunOptions { node: Some(node) })
+    let context = WakeContext(context);
+    let wake: Option<Wake> = wake.map(|wake| -> Wake {
+        Arc::new(move || {
+            let context = &context;
+            wake(context.0);
+        })
     });
+    let started = catch_unwind(AssertUnwindSafe(|| {
+        let node: Arc<dyn NodeBackend> = Arc::new(apassy_relay::embedded::EmbeddedRelay::default());
+        Host::start(RunOptions { node: Some(node) }, wake)
+    }));
     match started {
         Ok(host) => Box::into_raw(Box::new(host)),
         Err(_) => std::ptr::null_mut(),
