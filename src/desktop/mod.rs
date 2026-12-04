@@ -26,6 +26,7 @@ pub(crate) mod clipboard;
 #[cfg(feature = "vault")]
 mod companion;
 #[cfg(feature = "vault")]
+#[path = "../host/inbox.rs"]
 pub mod inbox;
 #[cfg(feature = "vault")]
 mod learning_ui;
@@ -37,6 +38,7 @@ mod native_menu;
 #[cfg(feature = "vault")]
 pub(crate) mod node;
 #[cfg(feature = "vault")]
+#[path = "../host/notify.rs"]
 pub mod notify;
 /// Tests of the guarded show and copy of one-time codes.
 #[cfg(all(test, feature = "vault"))]
@@ -49,6 +51,7 @@ pub(crate) mod owner_cli;
 mod owner_frequency;
 /// When a question notifies, reminds, and counts as missed (ALERT-01).
 #[cfg(feature = "vault")]
+#[path = "../host/question_alerts.rs"]
 pub mod question_alerts;
 /// The question windows above every app, on every Space (owner 2026-12-02).
 #[cfg(all(feature = "vault", target_os = "macos", not(test)))]
@@ -70,21 +73,26 @@ pub(crate) mod passkey_socket;
 pub(crate) mod remote_feeds;
 /// Linux screen lock, sleep and inactivity in the owner window and auto-lock.
 #[cfg(feature = "vault")]
+#[path = "../host/session_watch.rs"]
 pub(crate) mod session_watch;
 /// The sync log and the notice of a vault that does not sync.
 #[cfg(feature = "vault")]
+#[path = "../host/sync_health.rs"]
 pub(crate) mod sync_health;
 /// Folder sync in the background (ADR 0014).
 #[cfg(feature = "vault")]
+#[path = "../host/sync_worker.rs"]
 pub(crate) mod sync_worker;
 mod ui;
 /// The view settings that survive a restart: `ui.json`.
 #[cfg(feature = "vault")]
 pub(crate) mod ui_prefs;
 #[cfg(feature = "vault")]
+#[path = "../host/unlock.rs"]
 pub mod unlock;
 /// Automatic updates of the macOS app (ADR 0015).
 #[cfg(feature = "vault")]
+#[path = "../host/update/mod.rs"]
 pub(crate) mod update;
 
 use eframe::egui;
