@@ -107,7 +107,7 @@ struct OwnerCheckView: View {
             HStack(spacing: 12) {
                 // Touch ID first when the Mac has it: it starts at once (`onAppear`).
                 Image(systemName: check.touchId ? "touchid" : "lock.shield.fill")
-                    .font(.system(size: 30))
+                    .font(.largeTitle)
                     .foregroundStyle(.tint)
                     .symbolRenderingMode(.hierarchical)
                     .accessibilityHidden(true)

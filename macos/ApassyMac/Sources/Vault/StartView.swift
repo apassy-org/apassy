@@ -205,16 +205,13 @@ private struct UnlockView: View {
                             ProgressView().controlSize(.small)
                             Text("Waiting for Touch ID…")
                         }
-                        .frame(maxWidth: .infinity)
                     } else {
                         Label("Unlock with Touch ID", systemImage: "touchid")
-                            .frame(maxWidth: .infinity)
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .disabled(touchID.waiting)
-                .frame(width: 300)
                 if let note = touchID.note {
                     Label(note, systemImage: "exclamationmark.triangle.fill")
                         .font(.callout).foregroundStyle(.orange)
@@ -226,23 +223,20 @@ private struct UnlockView: View {
                     .focused($focused)
                     .onSubmit(submit)
                     .accessibilityLabel("Passphrase of \(name)")
+                    .frame(width: 300)
+                // Buttons of their own size, not as wide as the field: a Mac sign-in.
                 if touchID == nil {
-                    Button(action: submit) {
-                        Text("Unlock").frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(passphrase.isEmpty || working)
+                    Button("Unlock", action: submit)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(passphrase.isEmpty || working)
                 } else {
-                    Button(action: submit) {
-                        Text("Unlock with Passphrase").frame(maxWidth: .infinity)
-                    }
-                    .controlSize(.large)
-                    .disabled(passphrase.isEmpty || working)
+                    Button("Unlock with Passphrase", action: submit)
+                        .controlSize(.large)
+                        .disabled(passphrase.isEmpty || working)
                 }
             }
-            .frame(width: 300)
             if model.isDemo {
                 Text("Demo: the passphrase is “demo-passphrase”.")
                     .font(.footnote).foregroundStyle(.tertiary)
@@ -315,41 +309,38 @@ private struct WelcomeView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
-            GroupBox("Your Vaults") {
-                VStack(spacing: 0) {
+            // A grouped form, as the Apassy Connect list of the start screen: each vault
+            // opens (locked) with its button, not with a row-wide navigation chevron.
+            Form {
+                Section("Your Vaults") {
                     ForEach(vaults) { vault in
-                        Button {
-                            Task { await model.runState("vault_switch", ["id": .string(vault.id)]) }
+                        LabeledContent {
+                            Button("Open…") {
+                                Task { await model.runState("vault_switch", ["id": .string(vault.id)]) }
+                            }
+                            .accessibilityLabel("Open \(vault.name)")
                         } label: {
-                            HStack {
+                            Label {
+                                Text(vault.name)
+                                Text(vault.missing ? "The file is missing: \(vault.path)" : vault.path)
+                                    .lineLimit(1).truncationMode(.middle)
+                            } icon: {
                                 Image(systemName: vault.missing ? "exclamationmark.lock" : "lock.rectangle")
                                     .foregroundStyle(vault.missing ? .orange : .secondary)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(vault.name)
-                                    Text(vault.missing ? "The file is missing: \(vault.path)" : vault.path)
-                                        .font(.caption).foregroundStyle(.secondary)
-                                        .lineLimit(1).truncationMode(.middle)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
                             }
-                            .contentShape(Rectangle())
-                            .padding(.vertical, 6)
                         }
-                        .buttonStyle(.plain)
-                        if vault != vaults.last { Divider() }
+                        .help(vault.path)
                     }
                 }
-                .padding(.horizontal, 4)
             }
-            Button {
+            .formStyle(.grouped)
+            .scrollDisabled(true)
+            .frame(height: CGFloat(60 + 52 * vaults.count))
+            Button("Create a New Vault") {
                 Task { await model.runState("start_step", ["step": "create"]) }
-            } label: {
-                Text("Create a New Vault").frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .frame(width: 300)
             StartLinks(create: false)
         }
     }
@@ -393,7 +384,7 @@ struct CreateVaultForm: View {
                     SecureField("Passphrase", text: $passphrase)
                         .focused($focused, equals: .passphrase)
                         .onSubmit { focused = .repeated }
-                    SecureField("Repeat", text: $repeated)
+                    SecureField("Verify", text: $repeated)
                         .focused($focused, equals: .repeated)
                         .onSubmit(submit)
                 } footer: {
@@ -429,13 +420,11 @@ struct CreateVaultForm: View {
                         .keyboardShortcut(.cancelAction)
                         .controlSize(.large)
                 }
-                Button(action: submit) {
-                    Text("Create Vault").frame(minWidth: 140)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .keyboardShortcut(.defaultAction)
-                .disabled(!ready)
+                Button("Create Vault", action: submit)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!ready)
             }
             if first {
                 StartLinks(create: false)

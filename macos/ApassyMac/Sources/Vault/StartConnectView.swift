@@ -22,7 +22,8 @@ struct StartConnectView: View {
             } else {
                 VStack(spacing: 20) {
                     Image(systemName: "network")
-                        .font(.system(size: 44))
+                        .font(.largeTitle)
+                        .imageScale(.large)
                         .foregroundStyle(.tint)
                         .accessibilityHidden(true)
                     VStack(spacing: 6) {
@@ -87,13 +88,9 @@ private struct StartConnectBody: View {
             VStack(spacing: 12) {
                 Text("This Mac is not in an Apassy Connect account yet.")
                     .multilineTextAlignment(.center)
-                Button {
-                    Task { await connect.act("add_this_mac") }
-                } label: {
-                    Text("Add This Mac…").frame(width: 260)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                Button("Add This Mac…") { Task { await connect.act("add_this_mac") } }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                 Text("No other device? Make a vault on this Mac, then recover the account in Settings › Connect.")
                     .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 if let error = account.error {
