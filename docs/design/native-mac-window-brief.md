@@ -113,8 +113,7 @@ backend (it skips unless `build/Native.generated.xcconfig` has `APASSY_DEV_CORE`
 test runner is sandboxed: it reads `/tmp` but cannot write there, so the self-test makes
 the two folders (0700) and the folder stays after the run (`rm -rf /tmp/apui.*`). The
 tests take over the screen, so they are not in CI (macOS runners are scarce, and draft
-runs skip macOS jobs): run them by hand on a Mac that nobody uses meanwhile. All 26 pass
-on the dev backend build (about nine minutes).
+runs skip macOS jobs): run them by hand on a Mac that nobody uses meanwhile. All 31 pass on the dev backend build (about twelve minutes).
 
     APASSY_MAC_CONFIGURATION=Debug APASSY_CORE_PROFILE=dev bash scripts/build-mac-native.sh  # optional: the real backend
     cd macos/ApassyMac && xcodegen generate --spec project.yml
