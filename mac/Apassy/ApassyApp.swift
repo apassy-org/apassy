@@ -4,22 +4,13 @@ import SwiftUI
 
 @main
 struct ApassyApp: App {
-    @State private var model = SessionModel(core: MacCore(transport: Self.makeTransport()))
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    private var model: SessionModel { delegate.model }
 
     var body: some Scene {
         Window("Apassy", id: "main") {
             MainWindow(model: model)
-                .task { await model.load() }
-                .task {
-                    let monitor = NSEvent.addLocalMonitorForEvents(
-                        matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
-                    ) { event in
-                        Task { await model.noteActivity() }
-                        return event
-                    }
-                    defer { if let monitor { NSEvent.removeMonitor(monitor) } }
-                    await model.observeEvents()
-                }
         }
         .defaultSize(width: 840, height: 560)
         .commands {
@@ -32,6 +23,28 @@ struct ApassyApp: App {
             }
         }
     }
+}
+
+@MainActor
+private final class AppDelegate: NSObject, NSApplicationDelegate {
+    let model = SessionModel(core: MacCore(transport: makeTransport()))
+    private var monitor: Any?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        model.startEventReader()
+        Task { [model] in await model.load() }
+        monitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+        ) { [weak model] event in
+            MainActor.assumeIsolated { model?.noteActivity() }
+            return event
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
 
     private static func makeTransport() -> any CoreTransport {
         #if DEBUG
@@ -42,6 +55,7 @@ struct ApassyApp: App {
             return FakeTransport(state: fixture.flatMap(Session.State.init(rawValue:)) ?? .noVault)
         }
         #endif
+        if let transport = try? FFITransport() { return transport }
         return UnavailableTransport()
     }
 }
@@ -49,7 +63,7 @@ struct ApassyApp: App {
 private struct UnavailableTransport: CoreTransport {
     let events = AsyncStream<String> { $0.finish() }
 
-    func call(_ json: String) async throws -> String {
+    func call(_ request: CoreRequestBytes) async throws -> String {
         throw CoreError.transportFailed("The Apassy core is unavailable.")
     }
 }
@@ -64,7 +78,7 @@ extension CoreError {
         case .notFound: "The vault or credential does not exist."
         case .exists: "A vault with that name already exists."
         case .cancelled: "The operation stopped."
-        case .unavailable: "Touch ID is not available. Enter your passphrase."
+        case .unavailable: "This operation is not available."
         case .transportFailed: "The Apassy core is unavailable."
         case .needsPassphrase: "Enter your passphrase to unlock the vault."
         case .internal: "Apassy could not complete the operation."

@@ -183,6 +183,132 @@ fn vault_session_and_read_only_items() {
     // The host owns the vault file lock. Release it before the test API adds the item.
     drop(client);
     assert!(!socket.exists());
+    let (id, revision) = seed_item(path);
+    let variable = detail_field_name("Variable");
+    let hidden = detail_field_name("Recovery");
+
+    let client = Client::new(dir.path(), false);
+    assert!(!socket.exists());
+    assert_eq!(client.ok(json!({"op":"session"}))["state"], "locked");
+    assert_eq!(
+        client.ok(json!({"op":"vault_open", "path":path}))["state"],
+        "locked"
+    );
+    client.ok(json!({"op":"unlock", "passphrase":PASSPHRASE}));
+    assert_eq!(
+        client.call(json!({"op":"item", "id":id + 1}))["error"]["code"],
+        "not_found"
+    );
+    assert_eq!(
+        client.ok(json!({"op":"items", "query":"Stripe", "kind":"api_key"}))["items"],
+        json!([
+            {"id":id, "name":"Stripe test", "kind":"api_key", "service":"api.stripe.com", "project":"", "revision":revision},
+        ])
+    );
+    assert_eq!(
+        client.ok(json!({"op":"items", "query":"Stripe", "kind":"login"}))["items"],
+        json!([])
+    );
+
+    let request = CString::new(json!({"op":"item", "id":id}).to_string()).unwrap();
+    let text = client.raw(&request);
+    assert!(!text.contains(SECRET));
+    assert!(!text.contains(HIDDEN_DETAIL));
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(answer["ok"], true);
+    let item = &answer["result"];
+    assert_eq!(item["name"], "Stripe test");
+    assert_eq!(item["notes"], "Synthetic credential");
+    assert_eq!(item["host"], "api.stripe.com");
+    assert_eq!(item["revision"], revision);
+    assert_eq!(item["archived"], false);
+    assert!(
+        item["secret_fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name":"token", "label":"Token"}))
+    );
+    let details = item["details"].as_array().unwrap();
+    assert!(details.contains(&json!({"name":variable,"label":"Variable","value":"STRIPE_SECRET_KEY","hidden":false,"totp":false})));
+    assert!(details.contains(
+        &json!({"name":hidden,"label":"Recovery","value":null,"hidden":true,"totp":false})
+    ));
+}
+
+#[test]
+fn shared_contract_fixtures_match_real_responses() {
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../docs/contracts/mac-core-v1/fixtures/s1.json"
+    ))
+    .unwrap();
+    let dir = private_temp_dir();
+    let mut client = Client::new(dir.path(), false);
+    let check = |client: &Client, name: &str, adapt: &dyn Fn(&mut Value)| {
+        let fixture = &fixtures[name];
+        let mut request = fixture["request"].clone();
+        adapt(&mut request);
+        let actual = client.call(request);
+        assert_eq!(actual["ok"], fixture["response"]["ok"], "{name}: {actual}");
+        if actual["ok"] == false {
+            assert_eq!(
+                actual["error"]["code"],
+                fixture["response"]["error"]["code"]
+            );
+        }
+        assert_shape(&actual, &fixture["response"], name);
+        actual
+    };
+    let unchanged = &|_: &mut Value| {};
+    for name in ["info", "session_no_vault", "unlock_touch_id_no_vault"] {
+        check(&client, name, unchanged);
+    }
+    let created = check(&client, "vault_create", unchanged);
+    let path = Path::new(created["result"]["vault"]["path"].as_str().unwrap());
+    for name in ["vaults", "activity", "lock"] {
+        check(&client, name, unchanged);
+    }
+
+    drop(client);
+    let (id, _) = seed_item(path);
+    client = Client::new(dir.path(), false);
+    check(&client, "vault_open", &|request| {
+        request["path"] = json!(path)
+    });
+
+    for name in ["unlock", "unlock_touch_id", "items"] {
+        check(&client, name, unchanged);
+    }
+    check(&client, "item", &|request| request["id"] = json!(id));
+}
+
+fn assert_shape(actual: &Value, expected: &Value, key: &str) {
+    match (actual, expected) {
+        (Value::Object(actual), Value::Object(expected)) => {
+            assert_eq!(actual.len(), expected.len(), "{key}: {actual:?}");
+            for (field, shape) in expected {
+                let key = format!("{key}.{field}");
+                assert_shape(
+                    actual.get(field).unwrap_or_else(|| panic!("Missing {key}")),
+                    shape,
+                    &key,
+                );
+            }
+        }
+        (Value::Array(actual), Value::Array(expected)) => {
+            assert_eq!(actual.len(), expected.len(), "{key}: {actual:?}");
+            for (index, (value, shape)) in actual.iter().zip(expected).enumerate() {
+                assert_shape(value, shape, &format!("{key}[{index}]"));
+            }
+        }
+        (Value::String(_), Value::String(_))
+        | (Value::Number(_), Value::Number(_))
+        | (Value::Bool(_), Value::Bool(_))
+        | (Value::Null, Value::Null) => {}
+        _ => panic!("{key}: expected the shape of {expected}, got {actual}"),
+    }
+}
+
+fn seed_item(path: &Path) -> (u64, u64) {
     let variable = detail_field_name("Variable");
     let hidden = detail_field_name("Recovery");
     let mut vault = Vault::open(path).unwrap();
@@ -202,54 +328,7 @@ fn vault_session_and_read_only_items() {
             ],
         })
         .unwrap();
-    drop(vault);
-
-    let client = Client::new(dir.path(), false);
-    assert!(!socket.exists());
-    assert_eq!(client.ok(json!({"op":"session"}))["state"], "locked");
-    assert_eq!(
-        client.ok(json!({"op":"vault_open", "path":path}))["state"],
-        "locked"
-    );
-    client.ok(json!({"op":"unlock", "passphrase":PASSPHRASE}));
-    assert_eq!(
-        client.call(json!({"op":"item", "id":added.id + 1}))["error"]["code"],
-        "not_found"
-    );
-    assert_eq!(
-        client.ok(json!({"op":"items", "query":"Stripe", "kind":"api_key"}))["items"],
-        json!([
-            {"id":added.id, "name":"Stripe test", "kind":"api_key", "service":"api.stripe.com", "project":"", "revision":added.revision},
-        ])
-    );
-    assert_eq!(
-        client.ok(json!({"op":"items", "query":"Stripe", "kind":"login"}))["items"],
-        json!([])
-    );
-
-    let request = CString::new(json!({"op":"item", "id":added.id}).to_string()).unwrap();
-    let text = client.raw(&request);
-    assert!(!text.contains(SECRET));
-    assert!(!text.contains(HIDDEN_DETAIL));
-    let answer: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(answer["ok"], true);
-    let item = &answer["result"];
-    assert_eq!(item["name"], "Stripe test");
-    assert_eq!(item["notes"], "Synthetic credential");
-    assert_eq!(item["host"], "api.stripe.com");
-    assert_eq!(item["revision"], added.revision);
-    assert_eq!(item["archived"], false);
-    assert!(
-        item["secret_fields"]
-            .as_array()
-            .unwrap()
-            .contains(&json!({"name":"token", "label":"Token"}))
-    );
-    let details = item["details"].as_array().unwrap();
-    assert!(details.contains(&json!({"name":variable,"label":"Variable","value":"STRIPE_SECRET_KEY","hidden":false,"totp":false})));
-    assert!(details.contains(
-        &json!({"name":hidden,"label":"Recovery","value":null,"hidden":true,"totp":false})
-    ));
+    (added.id, added.revision)
 }
 
 fn field(name: &str, value: &str, secret: bool) -> Field {

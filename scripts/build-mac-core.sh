@@ -27,7 +27,8 @@ if [[ -z "$flags" ]]; then
 fi
 
 core=crates/apassy-mac-core
-mkdir -p "$core/build"
-cp "$CARGO_TARGET_DIR/$target/$profile/libapassy_mac_core.a" "$core/build/"
-cp "$core/include/apassy_mac_core.h" "$core/include/module.modulemap" "$core/build/"
-printf '%s\n' "$flags" > "$core/build/link-flags.txt"
+output=${APASSY_MAC_CORE_BUILD_DIR:-"$core/build"}
+mkdir -p "$output"
+cp "$CARGO_TARGET_DIR/$target/$profile/libapassy_mac_core.a" "$output/"
+cp "$core/include/apassy_mac_core.h" "$core/include/module.modulemap" "$output/"
+printf '%s\n' "$flags" > "$output/link-flags.txt"

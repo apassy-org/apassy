@@ -57,7 +57,9 @@ jobs:
               ;;
             *) base=HEAD^1 ;;
           esac
-          paths=$(git diff --name-only --no-renames "$base" HEAD -- mac/ .github/workflows/ci.yml)
+          paths=$(git diff --name-only --no-renames "$base" HEAD -- \
+            mac/ crates/apassy-mac-core/ docs/contracts/mac-core-v1/ scripts/build-mac-core.sh \
+            .github/workflows/ci.yml)
           if [ -n "$paths" ]; then
             echo 'changed=true' >>"$GITHUB_OUTPUT"
           fi
@@ -195,8 +197,8 @@ jobs:
   mac-app:
     needs: reuse-pr
     if: needs.reuse-pr.outputs.mac-app-changed == 'true' && needs.reuse-pr.outputs.reuse != 'true'
-    runs-on: macos-15
-    timeout-minutes: 15
+    runs-on: macos-26
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -217,12 +219,30 @@ jobs:
           esac
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
           echo "macOS SDK $sdk, $(xcodebuild -version | tr '\n' ' ')"
+      - name: Install Rust 1.97.0
+        run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: mac-app
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Build the Mac app static library
+        env:
+          APASSY_MAC_CORE_BUILD_DIR: ${{ github.workspace }}/crates/apassy-mac-core/build/Debug
+        run: rustup run 1.97.0 bash scripts/build-mac-core.sh debug
       - name: Test ApassyMacKit
         run: swift test --package-path mac/ApassyMacKit
       - name: Build Apassy Next
         run: >-
           xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -destination 'platform=macOS'
           -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
+
+      - name: Test the Swift to Rust connection
+        run: |
+          xcodebuild -project mac/Apassy.xcodeproj -scheme ApassyCoreSmoke -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
+          "$RUNNER_TEMP/dd/Build/Products/Debug/ApassyCoreSmoke"
 
   portable:
     needs: reuse-pr

@@ -28,12 +28,6 @@ struct CreateVaultSheet: View {
         return nil
     }
 
-    private var touchIDSelection: Binding<Bool> {
-        Binding {
-            model.touchIDAvailable && touchID
-        } set: { touchID = $0 }
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             Form {
@@ -56,20 +50,21 @@ struct CreateVaultSheet: View {
                         .font(.callout)
                         .foregroundStyle(Color.productionText)
                 }
-                Section {
-                    Toggle(isOn: touchIDSelection) {
-                        Text("Unlock with Touch ID")
-                        Text(model.touchIDAvailable
-                             ? "Touch ID unlocks the vault. The passphrase still works."
-                             : "Touch ID is not available on this Mac.")
+                if model.touchIDAvailable {
+                    Section {
+                        Toggle(isOn: $touchID) {
+                            Text("Unlock with Touch ID")
+                            Text("Touch ID unlocks the vault. The passphrase still works.")
+                        }
                     }
-                    .disabled(!model.touchIDAvailable)
                 }
                 if let errorText {
                     Text(errorText).font(.callout).foregroundStyle(Color.productionText)
                 }
             }
             .formStyle(.grouped)
+            .scrollDisabled(true)
+            .fixedSize(horizontal: false, vertical: true)
             .disabled(model.isWorking)
             HStack(spacing: DS.s2) {
                 Button("Open Vault File…") {
@@ -80,9 +75,9 @@ struct CreateVaultSheet: View {
                 .disabled(model.isWorking)
                 Spacer()
                 PrimaryButton(title: "Create Vault", enabled: canCreate) {
-                    let input = passphrase
+                    let input = VaultPassphrase(passphrase)
                     let name = vaultName
-                    let enableTouchID = touchIDSelection.wrappedValue
+                    let enableTouchID = model.touchIDAvailable && touchID
                     passphrase = ""
                     repeatedPassphrase = ""
                     fileError = false
@@ -93,7 +88,7 @@ struct CreateVaultSheet: View {
             .frame(maxWidth: .infinity)
             .frame(height: DS.tray)
         }
-        .frame(width: DS.sheet, height: 400)
+        .frame(width: DS.sheet)
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [UTType(filenameExtension: "apassy") ?? .data]) {
             switch $0 {
             case .success(let url):

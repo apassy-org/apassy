@@ -1,14 +1,16 @@
 # Apassy Next for Mac
 
-This SwiftUI development app implements slice S1b of [ADR 0050](../docs/adr/0050-native-mac-app.md).
+This SwiftUI development app implements slice S1c of [ADR 0050](../docs/adr/0050-native-mac-app.md).
 It shows the vault, credential list, and read-only credential details. This app is not released.
 
-`ApassyMacKit` uses JSON requests over `CoreTransport`. Slice S1c will link `apassy-mac-core`.
-Until then, a normal launch reports that the core is unavailable.
+The Xcode app links the `apassy-mac-core` static library. The app builds the library and reads its
+system linker flags from `crates/apassy-mac-core/build/<configuration>/link-flags.txt`.
+`ApassyMacKit` and its Swift tests can build without the library.
 
 ## Build and test
 
-Use Xcode with the macOS 26 SDK or later. Set `DEVELOPER_DIR` to your Xcode developer directory.
+Use an Apple silicon Mac with Xcode and the macOS 26 SDK or later. Install Rust 1.97.0 with rustup.
+Set `DEVELOPER_DIR` to your Xcode developer directory.
 The Mac owner must accept the full Xcode license once with `sudo xcodebuild -license accept`.
 Run the commands below from the repository root.
 
@@ -18,15 +20,34 @@ apassy_build=$(mktemp -d)
 swift test --package-path mac/ApassyMacKit --scratch-path "$apassy_build/swiftpm"
 xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -destination 'platform=macOS' \
   -derivedDataPath "$apassy_build/xcode" CODE_SIGNING_ALLOWED=NO build
+xcodebuild -project mac/Apassy.xcodeproj -scheme ApassyCoreSmoke -destination 'platform=macOS' \
+  -derivedDataPath "$apassy_build/xcode" CODE_SIGNING_ALLOWED=NO build
+"$apassy_build/xcode/Build/Products/Debug/ApassyCoreSmoke"
 ```
 
-If you change `project.yml` or the list of app source files, generate the project again with XcodeGen.
+The smoke test uses a temporary data directory. It creates, locks, and unlocks a vault. It checks
+that Rust events update the model and that the unlocked vault has an empty credential list.
+
+If you change `project.yml` or the list of app source files, generate the project again with XcodeGen 2.49.0.
 
 ```sh
 (cd mac && xcodegen generate --spec project.yml)
 ```
 
 Commit the generated project and the change to its source.
+
+## Use a temporary vault
+
+Set `APASSY_DEBUG_DATA_DIR` to an absolute path for a debug app. Use a short path for its Unix sockets.
+Release builds use the standard data directory.
+
+```sh
+apassy_app="$apassy_build/xcode/Build/Products/Debug/Apassy Next.app"
+apassy_data=$(mktemp -d /private/tmp/apassy-data.XXXXXX)
+APASSY_DEBUG_DATA_DIR="$apassy_data" "$apassy_app/Contents/MacOS/apassy"
+```
+
+Quit the app before you remove the temporary data directory and build files.
 
 ## Use the fake core
 

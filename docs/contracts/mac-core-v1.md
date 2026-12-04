@@ -46,3 +46,13 @@ Touch ID setting in the background. Read `vaults` again on `settings` and `sessi
 Return promptly and schedule calls to the core on another thread. Keep the callback
 context valid until `apassy_mac_free` returns. S1 reserves the owner-check callback
 for S2.
+
+## Swift transport
+
+`FFITransport` calls the core on a serial dispatch queue. It erases the UTF-8 request buffer after
+each call and frees the C reply. Transport failures throw `CoreError.transportFailed`. The core
+reports operation errors through the JSON envelope.
+
+The [S1 fixtures](mac-core-v1/fixtures/s1.json) contain synthetic requests and replies. The Swift
+tests check the requests and decode the replies. The Rust tests check reply keys and value types
+against the fixtures with a real core and a temporary vault.

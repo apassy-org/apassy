@@ -10,22 +10,38 @@
 		0402573F2325B7D2A898EC6C /* Sidebar.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8C028F2768A4E96B0FBB439 /* Sidebar.swift */; };
 		091814F08892FB46166166C1 /* CreateVaultSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0277736310985ACC398AED7C /* CreateVaultSheet.swift */; };
 		1CF35548E61B5050B321557F /* MainWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95E65CF43A8648C2FF3AFD78 /* MainWindow.swift */; };
+		2AFA3E7E8B89BD4284D261D3 /* FFITransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B99DC8B085A86547EC03ED0 /* FFITransport.swift */; };
 		4A79BE21F6D455C235C3E155 /* VaultSwitcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A15F7FFC026E78716104927 /* VaultSwitcher.swift */; };
 		52B459739F748E7ED73ABF8C /* ApassyMacKit in Frameworks */ = {isa = PBXBuildFile; productRef = 71CB1861BEBD1E8F252179CD /* ApassyMacKit */; };
 		984733879C1662E96109F41C /* UnlockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48A77997B55202F27DE28171 /* UnlockView.swift */; };
+		9951C1F2711F005C1034132D /* Smoke.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35BAF08DF3CD57BE4A9199AF /* Smoke.swift */; };
 		A1DBCF22B80C93F78D7FBD81 /* DetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8EB8BA66747689E3D4D9329 /* DetailView.swift */; };
+		AEBCEE400B2B552332EF62C3 /* ApassyMacKit in Frameworks */ = {isa = PBXBuildFile; productRef = DFECDE15CB9B01C14AC782CC /* ApassyMacKit */; };
 		AFD390E7431BF6A305FB0D3C /* ApassyApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47E0968C8596503570B75317 /* ApassyApp.swift */; };
 		CA746CB4C41A5990BB912F13 /* LockedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07CB6C141CA0C5F77489007A /* LockedView.swift */; };
 		E9C15668C7E39E440AEEEF07 /* EmptyVaultView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2FEC4D2FA3554CA25ECCEC5 /* EmptyVaultView.swift */; };
 		F1EBD038C5BA2BC8A0052E96 /* FixturePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = E769EF6598DD9EEE25E3F44E /* FixturePreview.swift */; };
+		F38050436A4F6408968384FC /* FFITransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B99DC8B085A86547EC03ED0 /* FFITransport.swift */; };
 		F9317D04CD00CB7B17C46F10 /* CredentialList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11CFF0929EECEE4885A55D3B /* CredentialList.swift */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		485D20072C24A12EF542E394 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = BF7D0F6FB07C41C7A9E73466 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 5C30FF3FBDC5D30AF8E61C78;
+			remoteInfo = Apassy;
+		};
+/* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
 		0277736310985ACC398AED7C /* CreateVaultSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreateVaultSheet.swift; sourceTree = "<group>"; };
 		07CB6C141CA0C5F77489007A /* LockedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LockedView.swift; sourceTree = "<group>"; };
 		0A15F7FFC026E78716104927 /* VaultSwitcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSwitcher.swift; sourceTree = "<group>"; };
+		0B99DC8B085A86547EC03ED0 /* FFITransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FFITransport.swift; sourceTree = "<group>"; };
 		11CFF0929EECEE4885A55D3B /* CredentialList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialList.swift; sourceTree = "<group>"; };
+		35BAF08DF3CD57BE4A9199AF /* Smoke.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Smoke.swift; sourceTree = "<group>"; };
 		47E0968C8596503570B75317 /* ApassyApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApassyApp.swift; sourceTree = "<group>"; };
 		48A77997B55202F27DE28171 /* UnlockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnlockView.swift; sourceTree = "<group>"; };
 		95E65CF43A8648C2FF3AFD78 /* MainWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindow.swift; sourceTree = "<group>"; };
@@ -35,6 +51,7 @@
 		D04A0199C3965BC9AB73E0EF /* Apassy Next.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Apassy Next.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		E769EF6598DD9EEE25E3F44E /* FixturePreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FixturePreview.swift; sourceTree = "<group>"; };
 		F9C7FA3A8B114BF478CF9582 /* ApassyMacKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ApassyMacKit; path = ApassyMacKit; sourceTree = SOURCE_ROOT; };
+		FBC659CE3098A998412ED206 /* ApassyCoreSmoke */ = {isa = PBXFileReference; includeInIndex = 0; path = ApassyCoreSmoke; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -46,6 +63,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		250753CADECCC77583D7B9AA /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AEBCEE400B2B552332EF62C3 /* ApassyMacKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -53,9 +78,18 @@
 			isa = PBXGroup;
 			children = (
 				73045DDF8DB7C734933CFE54 /* Apassy */,
+				2D8570FEBDF6BE5910F7BB68 /* ApassyCoreSmoke */,
 				6AB6A1F964EBCADC6440B0F9 /* Packages */,
 				D0BAECD944B672EAFDEDC83C /* Products */,
 			);
+			sourceTree = "<group>";
+		};
+		2D8570FEBDF6BE5910F7BB68 /* ApassyCoreSmoke */ = {
+			isa = PBXGroup;
+			children = (
+				35BAF08DF3CD57BE4A9199AF /* Smoke.swift */,
+			);
+			path = ApassyCoreSmoke;
 			sourceTree = "<group>";
 		};
 		6AB6A1F964EBCADC6440B0F9 /* Packages */ = {
@@ -74,6 +108,7 @@
 				11CFF0929EECEE4885A55D3B /* CredentialList.swift */,
 				B8EB8BA66747689E3D4D9329 /* DetailView.swift */,
 				C2FEC4D2FA3554CA25ECCEC5 /* EmptyVaultView.swift */,
+				0B99DC8B085A86547EC03ED0 /* FFITransport.swift */,
 				E769EF6598DD9EEE25E3F44E /* FixturePreview.swift */,
 				07CB6C141CA0C5F77489007A /* LockedView.swift */,
 				95E65CF43A8648C2FF3AFD78 /* MainWindow.swift */,
@@ -88,6 +123,7 @@
 			isa = PBXGroup;
 			children = (
 				D04A0199C3965BC9AB73E0EF /* Apassy Next.app */,
+				FBC659CE3098A998412ED206 /* ApassyCoreSmoke */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -99,6 +135,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 777F91A22939B528AF56D028 /* Build configuration list for PBXNativeTarget "Apassy" */;
 			buildPhases = (
+				0B017C83E34D1D679F7670A0 /* Build Apassy Mac core */,
 				F23E2FAC11A70EEC8A7AAF61 /* Sources */,
 				16347B42F6648FEBB78CE300 /* Frameworks */,
 			);
@@ -113,6 +150,26 @@
 			productName = Apassy;
 			productReference = D04A0199C3965BC9AB73E0EF /* Apassy Next.app */;
 			productType = "com.apple.product-type.application";
+		};
+		E203742D5A69A58964DD3694 /* ApassyCoreSmoke */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A9EABE9F710D668421462CDC /* Build configuration list for PBXNativeTarget "ApassyCoreSmoke" */;
+			buildPhases = (
+				4F032A162F0816C852DAA796 /* Sources */,
+				250753CADECCC77583D7B9AA /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				BED1CA380411B37A2DE2188F /* PBXTargetDependency */,
+			);
+			name = ApassyCoreSmoke;
+			packageProductDependencies = (
+				DFECDE15CB9B01C14AC782CC /* ApassyMacKit */,
+			);
+			productName = ApassyCoreSmoke;
+			productReference = FBC659CE3098A998412ED206 /* ApassyCoreSmoke */;
+			productType = "com.apple.product-type.tool";
 		};
 /* End PBXNativeTarget section */
 
@@ -143,11 +200,43 @@
 			projectRoot = "";
 			targets = (
 				5C30FF3FBDC5D30AF8E61C78 /* Apassy */,
+				E203742D5A69A58964DD3694 /* ApassyCoreSmoke */,
 			);
 		};
 /* End PBXProject section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		0B017C83E34D1D679F7670A0 /* Build Apassy Mac core */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build Apassy Mac core";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nexport PATH=\"$HOME/.cargo/bin:$PATH\"\nprofile=release\nif [ \"$CONFIGURATION\" = Debug ]; then profile=debug; fi\n\"$SRCROOT/../scripts/build-mac-core.sh\" \"$profile\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
+		4F032A162F0816C852DAA796 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F38050436A4F6408968384FC /* FFITransport.swift in Sources */,
+				9951C1F2711F005C1034132D /* Smoke.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		F23E2FAC11A70EEC8A7AAF61 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -157,6 +246,7 @@
 				F9317D04CD00CB7B17C46F10 /* CredentialList.swift in Sources */,
 				A1DBCF22B80C93F78D7FBD81 /* DetailView.swift in Sources */,
 				E9C15668C7E39E440AEEEF07 /* EmptyVaultView.swift in Sources */,
+				2AFA3E7E8B89BD4284D261D3 /* FFITransport.swift in Sources */,
 				F1EBD038C5BA2BC8A0052E96 /* FixturePreview.swift in Sources */,
 				CA746CB4C41A5990BB912F13 /* LockedView.swift in Sources */,
 				1CF35548E61B5050B321557F /* MainWindow.swift in Sources */,
@@ -168,12 +258,23 @@
 		};
 /* End PBXSourcesBuildPhase section */
 
+/* Begin PBXTargetDependency section */
+		BED1CA380411B37A2DE2188F /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 5C30FF3FBDC5D30AF8E61C78 /* Apassy */;
+			targetProxy = 485D20072C24A12EF542E394 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
 /* Begin XCBuildConfiguration section */
 		077202182C73D68C441D53FB /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				APASSY_MAC_CORE_BUILD_DIR = "$(SRCROOT)/../crates/apassy-mac-core/build/$(CONFIGURATION)";
+				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				EXECUTABLE_NAME = apassy;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "Apassy Next";
@@ -182,9 +283,38 @@
 					"@executable_path/../Frameworks",
 				);
 				LM_SKIP_METADATA_EXTRACTION = YES;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"$(APASSY_MAC_CORE_BUILD_DIR)/libapassy_mac_core.a",
+					"-Wl,@$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.wydrox.apassy;
 				PRODUCT_NAME = "Apassy Next";
 				SDKROOT = macosx;
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/../crates/apassy-mac-core/include";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		40792A39A119576F659EAB43 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APASSY_MAC_CORE_BUILD_DIR = "$(SRCROOT)/../crates/apassy-mac-core/build/$(CONFIGURATION)";
+				ARCHS = arm64;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"$(APASSY_MAC_CORE_BUILD_DIR)/libapassy_mac_core.a",
+					"-Wl,@$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt",
+				);
+				SDKROOT = macosx;
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/../crates/apassy-mac-core/include";
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
 			};
@@ -193,8 +323,11 @@
 		648401EA40A6D41DAB64231B /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				APASSY_MAC_CORE_BUILD_DIR = "$(SRCROOT)/../crates/apassy-mac-core/build/$(CONFIGURATION)";
+				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				EXECUTABLE_NAME = apassy;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "Apassy Next";
@@ -203,9 +336,15 @@
 					"@executable_path/../Frameworks",
 				);
 				LM_SKIP_METADATA_EXTRACTION = YES;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"$(APASSY_MAC_CORE_BUILD_DIR)/libapassy_mac_core.a",
+					"-Wl,@$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.wydrox.apassy;
 				PRODUCT_NAME = "Apassy Next";
 				SDKROOT = macosx;
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/../crates/apassy-mac-core/include";
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
 			};
@@ -266,6 +405,29 @@
 				SWIFT_VERSION = 5.0;
 			};
 			name = Release;
+		};
+		88399CA6AE9CB68A259B6D87 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APASSY_MAC_CORE_BUILD_DIR = "$(SRCROOT)/../crates/apassy-mac-core/build/$(CONFIGURATION)";
+				ARCHS = arm64;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"$(APASSY_MAC_CORE_BUILD_DIR)/libapassy_mac_core.a",
+					"-Wl,@$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt",
+				);
+				SDKROOT = macosx;
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/../crates/apassy-mac-core/include";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
 		};
 		EB7C29ABDF4E8A0480536D75 /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -351,6 +513,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
+		A9EABE9F710D668421462CDC /* Build configuration list for PBXNativeTarget "ApassyCoreSmoke" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				88399CA6AE9CB68A259B6D87 /* Debug */,
+				40792A39A119576F659EAB43 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
@@ -362,6 +533,10 @@
 
 /* Begin XCSwiftPackageProductDependency section */
 		71CB1861BEBD1E8F252179CD /* ApassyMacKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = ApassyMacKit;
+		};
+		DFECDE15CB9B01C14AC782CC /* ApassyMacKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = ApassyMacKit;
 		};

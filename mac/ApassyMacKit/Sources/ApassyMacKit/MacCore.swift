@@ -6,7 +6,7 @@ public protocol CoreTransport: Sendable {
     /// The callback must never call `apassy_mac_call`.
     var events: AsyncStream<String> { get }
 
-    func call(_ json: String) async throws -> String
+    func call(_ request: CoreRequestBytes) async throws -> String
 }
 
 public enum CoreError: Error, Equatable, Sendable {
@@ -14,7 +14,7 @@ public enum CoreError: Error, Equatable, Sendable {
     case cancelled, unavailable, needsPassphrase, transportFailed(String), `internal`(String)
 }
 
-struct CoreRequest: Codable {
+struct CoreRequest: Codable, Sendable {
     let op: String
     var path: String? = nil
     var name: String? = nil
@@ -34,7 +34,6 @@ struct CoreRequest: Codable {
         try fields.encode(op, forKey: .op)
         try fields.encodeIfPresent(path, forKey: .path)
         try fields.encodeIfPresent(name, forKey: .name)
-        try fields.encodeIfPresent(passphrase, forKey: .passphrase)
         try fields.encodeIfPresent(touchID, forKey: .touchID)
         try fields.encodeIfPresent(query, forKey: .query)
         if op == "items" { try fields.encode(kind, forKey: .kind) }
@@ -95,23 +94,23 @@ public actor MacCore {
     }
 
     public func vaultOpen(path: String) async throws -> Session {
-        try await call(CoreRequest(op: "vault_open", path: path))
+        try await call(CoreRequest(op: "vault_open", path: path), changesSession: true)
     }
 
-    public func vaultCreate(name: String, passphrase: String, touchID: Bool) async throws -> Session {
-        try await call(CoreRequest(op: "vault_create", name: name, passphrase: passphrase, touchID: touchID))
+    public func vaultCreate(name: String, passphrase: VaultPassphrase, touchID: Bool) async throws -> Session {
+        try await call(CoreRequest(op: "vault_create", name: name, touchID: touchID), passphrase: passphrase, changesSession: true)
     }
 
-    public func unlock(passphrase: String) async throws -> Session {
-        try await call(CoreRequest(op: "unlock", passphrase: passphrase))
+    public func unlock(passphrase: VaultPassphrase) async throws -> Session {
+        try await call(CoreRequest(op: "unlock"), passphrase: passphrase, changesSession: true)
     }
 
     public func unlockTouchID() async throws -> Session {
-        try await call(CoreRequest(op: "unlock_touch_id"))
+        try await call(CoreRequest(op: "unlock_touch_id"), changesSession: true)
     }
 
     public func lock() async throws -> Session {
-        try await call(CoreRequest(op: "lock"))
+        try await call(CoreRequest(op: "lock"), changesSession: true)
     }
 
     public func activity() async throws {
@@ -127,15 +126,18 @@ public actor MacCore {
         try await call(CoreRequest(op: "item", id: id))
     }
 
-    private func call<Result: Codable>(_ request: CoreRequest) async throws -> Result {
+    private func call<Result: Codable>(
+        _ request: CoreRequest, passphrase: VaultPassphrase? = nil, changesSession: Bool = false
+    ) async throws -> Result {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let data = try encoder.encode(request)
         let reply: String
         do {
             try Task.checkCancellation()
-            reply = try await transport.call(String(decoding: data, as: UTF8.self))
-            try Task.checkCancellation()
+            let bytes = try passphrase?.append(to: data) ?? CoreRequestBytes(Array(data) + [0])
+            reply = try await transport.call(bytes)
+            if !changesSession { try Task.checkCancellation() }
         } catch is CancellationError {
             throw CoreError.cancelled
         } catch CoreError.cancelled {

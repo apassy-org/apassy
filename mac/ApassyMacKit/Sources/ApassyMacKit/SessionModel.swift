@@ -10,6 +10,7 @@ public final class SessionModel {
     public private(set) var selection: Int64?
     public private(set) var selectedItem: ItemDetails?
     public private(set) var error: CoreError?
+    public private(set) var touchIDUnlockUnavailable = false
     public private(set) var isWorking = false
     public private(set) var isLoadingItems = false
     public var query = ""
@@ -18,9 +19,11 @@ public final class SessionModel {
     @ObservationIgnored private let core: MacCore
     // Each counter invalidates older replies from the same type of read.
     @ObservationIgnored private var sessionRead = 0
+    @ObservationIgnored private var vaultsRead = 0
     @ObservationIgnored private var itemsRead = 0
     @ObservationIgnored private var detailRead = 0
     @ObservationIgnored private var pendingSessionEvent = false
+    @ObservationIgnored private var hasEventReader = false
     @ObservationIgnored private var lastActivity: TimeInterval?
 
     public init(core: MacCore) {
@@ -46,28 +49,28 @@ public final class SessionModel {
         await changeSession { try await core.vaultOpen(path: path) }
     }
 
-    public func create(name: String, passphrase: String, touchID: Bool) async {
+    public func create(name: String, passphrase: VaultPassphrase, touchID: Bool) async {
         await changeSession { try await core.vaultCreate(name: name, passphrase: passphrase, touchID: touchID) }
     }
 
-    public func unlock(passphrase: String) async {
+    public func unlock(passphrase: VaultPassphrase) async {
         await changeSession { try await core.unlock(passphrase: passphrase) }
     }
 
     public func unlockTouchID() async {
-        await changeSession { try await core.unlockTouchID() }
+        await changeSession(touchIDUnlock: true) { try await core.unlockTouchID() }
     }
 
     public func lock() async {
         await changeSession { try await core.lock() }
     }
 
-    public func noteActivity() async {
+    public func noteActivity() {
         guard session?.state == .unlocked, !isWorking else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if let lastActivity, now - lastActivity < 30 { return }
         lastActivity = now
-        try? await core.activity()
+        Task { [core] in try? await core.activity() }
     }
 
     public func search() async {
@@ -110,10 +113,15 @@ public final class SessionModel {
         }
     }
 
-    public func observeEvents() async {
-        for await event in core.events {
-            guard !Task.isCancelled else { return }
-            await receiveEvent(event)
+    /// Start one reader for the lifetime of the app. It releases the model between events.
+    public func startEventReader() {
+        guard !hasEventReader else { return }
+        hasEventReader = true
+        Task { [weak self, events = core.events] in
+            for await event in events {
+                guard let self else { return }
+                await receiveEvent(event)
+            }
         }
     }
 
@@ -126,29 +134,45 @@ public final class SessionModel {
             } else {
                 await load()
             }
-        } else if event.topics.contains("items") {
-            await search()
+        } else {
+            if event.topics.contains("settings") {
+                await loadVaults(read: sessionRead)
+            }
+            if event.topics.contains("items") {
+                await search()
+            }
         }
     }
 
     public func clearError() {
         error = nil
+        touchIDUnlockUnavailable = false
     }
 
-    private func changeSession(_ operation: () async throws -> Session) async {
+    private func changeSession(touchIDUnlock: Bool = false, _ operation: () async throws -> Session) async {
         guard !isWorking else { return }
         isWorking = true
-        error = nil
+        clearError()
         sessionRead += 1
         let read = sessionRead
         invalidateCredentialReads()
         do {
             apply(try await operation())
         } catch {
+            touchIDUnlockUnavailable = touchIDUnlock && (error as? CoreError) == .unavailable
             record(error)
         }
         isWorking = false
 
+        // Complete the refresh after a mutation even if its caller was cancelled.
+        if Task.isCancelled {
+            await Task { await refreshAfterChange(read: read) }.value
+        } else {
+            await refreshAfterChange(read: read)
+        }
+    }
+
+    private func refreshAfterChange(read: Int) async {
         if pendingSessionEvent {
             pendingSessionEvent = false
             await load()
@@ -159,13 +183,16 @@ public final class SessionModel {
     }
 
     private func loadVaults(read: Int) async {
+        guard read == sessionRead else { return }
+        vaultsRead += 1
+        let vaultRead = vaultsRead
         do {
             let list = try await core.vaults()
-            guard read == sessionRead, !Task.isCancelled else { return }
+            guard read == sessionRead, vaultRead == vaultsRead, !Task.isCancelled else { return }
             vaults = list.vaults
             touchIDAvailable = list.touchID
         } catch {
-            if read == sessionRead, !Task.isCancelled, self.error == nil { record(error) }
+            if read == sessionRead, vaultRead == vaultsRead, !Task.isCancelled, self.error == nil { record(error) }
         }
     }
 
