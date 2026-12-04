@@ -637,11 +637,12 @@ struct VaultSwitcherMenu: View {
             Divider()
             Button("Lock “\(model.state?.vaultName ?? "Vault")”") { Task { await model.runState("lock") } }
         } label: {
-            Text(model.state?.vaultName ?? "Vault").font(.callout.weight(.medium))
+            Text(model.state?.vaultName ?? "Vault").font(.callout.weight(.medium)).lineLimit(1)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.visible)
-        .fixedSize()
+        // Not `fixedSize`: a long vault name widened the sidebar past its column.
+        .fixedSize(horizontal: false, vertical: true)
         .help("Switch vaults or lock. The open vault locks first.")
         Text("On this Mac").font(.caption).foregroundStyle(.secondary).fixedSize()
     }
