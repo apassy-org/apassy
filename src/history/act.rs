@@ -82,9 +82,6 @@ pub(crate) fn tighten(vault: &mut Vault, act: NextAct) -> Result<String, String>
 }
 
 fn remove_answer(vault: &mut Vault, id: u64, title: &str) -> Result<String, String> {
-    if vault.is_locked() {
-        return Err("The vault is locked.".to_owned());
-    }
     vault
         .remove_answer(id)
         .map(|_| format!("“{title}” is removed. The bouncer asks again."))
@@ -118,9 +115,6 @@ fn except(
     item: &str,
     kind: ExceptionKind,
 ) -> Result<String, String> {
-    if vault.is_locked() {
-        return Err("The vault is locked.".to_owned());
-    }
     vault
         .add_agent_exception(agent_id, item_id, kind)
         .map_err(|err| format!("The rule did not change: {err}."))?;
