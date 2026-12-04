@@ -1,0 +1,148 @@
+import Foundation
+import Testing
+@testable import ApassyMacKit
+
+private struct AgentFixtureTransport: CoreTransport {
+    let events = AsyncStream<String> { $0.finish() }
+    let request: Data
+    let response: Data
+
+    func call(_ bytes: CoreRequestBytes) async throws -> String {
+        try await String(decoding: callSecret(bytes).consume { Array($0) }, as: UTF8.self)
+    }
+
+    func callSecret(_ request: CoreRequestBytes) async throws -> SecretReply {
+        try request.consume { bytes in
+            let actual = try JSONSerialization.jsonObject(with: Data(bytes.dropLast())) as? NSDictionary
+            let expected = try JSONSerialization.jsonObject(with: self.request) as? NSDictionary
+            #expect(actual == expected)
+        }
+        return SecretReply(Array(response))
+    }
+}
+
+@Test func agentContractDecodesAllFixtures() async throws {
+    let fixtureFile = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in
+        url.deletingLastPathComponent()
+    }.appending(path: "docs/contracts/mac-core-v1/fixtures/agents.json")
+    let examples = try #require(
+        JSONSerialization.jsonObject(with: Data(FakeAgents.fixtureJSON.utf8)) as? NSDictionary
+    )
+    if FileManager.default.fileExists(atPath: fixtureFile.path) {
+        let contract = try #require(
+            JSONSerialization.jsonObject(with: Data(contentsOf: fixtureFile)) as? NSDictionary
+        )
+        #expect(contract == examples)
+    }
+    let cases = try #require(examples as? [String: [String: Any]])
+    #expect(cases.count == 12)
+    for (name, fixture) in cases {
+        let request = try #require(fixture["request"] as? [String: Any])
+        let response = try #require(fixture["response"])
+        let core = MacCore(transport: AgentFixtureTransport(
+            request: try JSONSerialization.data(withJSONObject: request),
+            response: try JSONSerialization.data(withJSONObject: response)
+        ))
+        switch name {
+        case "agents_empty": #expect(try await core.agents().agents.isEmpty)
+        case "agents_two": #expect(try await core.agents().agents.count == 2)
+        case "agent_setting_up", "agent_ready", "agent_hook_untrusted":
+            let id = try #require(request["id"] as? UInt64)
+            let detail = try await core.agent(id: id)
+            #expect(detail.id == id)
+            #expect(detail.checklist.count == 3)
+        case "agent_add":
+            #expect(try await core.addAgent(.codex).state == .checking)
+        case "agent_add_busy":
+            await #expect(throws: CoreError.busy) { try await core.addAgent(.codex) }
+        case "agent_setup_done_codex", "agent_setup_done_other_token",
+             "agent_setup_done_other_again", "agent_setup_failed_conflict":
+            let setup = try #require(request["setup"] as? String)
+            let status = try await core.agentSetup(setup)
+            #expect((status.token != nil) == (name == "agent_setup_done_other_token"))
+            #expect((status.error?.reason == "config_conflict") == (name == "agent_setup_failed_conflict"))
+            status.token?.clear()
+        case "agent_remove": #expect(try await core.removeAgent(id: 7).denied == 2)
+        default: Issue.record("Unknown agent fixture: \(name)")
+        }
+    }
+}
+
+@Test func futureAgentStatusStillDecodes() throws {
+    let step = try JSONDecoder().decode(ChecklistStep.self, from: Data(
+        #"{"step":"future_step","state":"future_state","reason":"future_reason","at":null}"#.utf8
+    ))
+    #expect(step.step == .unknown)
+    #expect(step.state == .unknown)
+    #expect(step.reason == .unknown)
+}
+
+@Test func addMachineClearsTheTokenOnDoneAndDismiss() {
+    var machine = AddAgentMachine()
+    machine.choose(.other)
+    machine.begin()
+    machine.apply(.init(state: .writing, agentID: nil, error: nil, token: nil, mcpCommand: nil))
+    guard case .writing = machine.phase else { Issue.record("Expected writing."); return }
+    let token = AgentSetupToken("synthetic")
+    machine.apply(.init(state: .done, agentID: 1, error: nil, token: token, mcpCommand: "/fake/apassy-mcp"))
+    #expect(token.text == "synthetic")
+    machine.clearToken()
+    #expect(token.text.isEmpty)
+    machine = AddAgentMachine(host: .other)
+    machine.begin()
+    let second = AgentSetupToken("synthetic")
+    machine.apply(.init(state: .done, agentID: 2, error: nil, token: second, mcpCommand: nil))
+    machine.dismiss()
+    #expect(second.text.isEmpty)
+}
+
+@Test @MainActor func setupModelFinishesAndShowsTheTokenOnce() async throws {
+    let transport = await FakeAgents.transport(.other)
+    let core = MacCore(transport: transport)
+    let model = AgentsModel(core: core, simulated: true)
+    let eventTask = Task {
+        for await event in core.events {
+            if let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(event.utf8)) {
+                await model.receive(event)
+            }
+        }
+    }
+    defer { eventTask.cancel() }
+
+    await model.reload()
+    model.showAdd()
+    model.choose(.other)
+    await model.startSetup()
+    await waitFor { model.ownerCheck?.subject == "agent_setup" }
+    let check = try #require(model.ownerCheck)
+    await model.finishTouch(check.checkID, outcome: .passed)
+    await waitFor {
+        if case .done = model.add.phase { return true }
+        return false
+    }
+    guard case .done(let token?, _) = model.add.phase else {
+        Issue.record("The first Other reply did not contain the token.")
+        return
+    }
+    #expect(!token.text.isEmpty)
+    await waitFor { model.agents.count == 1 }
+    await model.dismissAdd()
+    #expect(token.text.isEmpty)
+
+    // The fake refuses a new setup until it receives agent_setup_finish.
+    model.showAdd()
+    await model.startSetup()
+    await waitFor { model.ownerCheck != nil }
+    await model.dismissAdd()
+    #expect(!model.isAdding)
+    #expect(try await core.agents().agents.count == 1)
+}
+
+@MainActor private func waitFor(_ predicate: () -> Bool) async {
+    let clock = ContinuousClock()
+    let deadline = clock.now + .seconds(3)
+    while !predicate(), clock.now < deadline {
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(predicate())
+}

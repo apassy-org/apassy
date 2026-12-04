@@ -1,14 +1,120 @@
 import ApassyMacKit
+import Observation
 import SwiftUI
 
 struct AgentsRoot: View, AppDomain {
-    static let isAvailable = false
-
-    let session: SessionModel
-
-    static func inject(_ context: DomainContext) -> some ViewModifier {
-        EmptyDomainModifier()
+    static let isAvailable = true
+    @MainActor @Observable private final class Domain {
+        var model: AgentsModel?
     }
 
-    var body: some View { EmptyView() }
+    private static let domain = Domain()
+    let session: SessionModel
+
+    @Environment(AgentsModel.self) private var model: AgentsModel?
+
+    static func start(_ context: DomainContext) {
+        domain.model = AgentsModel(core: context.core)
+    }
+
+    static func receive(_ event: CoreEvent) async {
+        await domain.model?.receive(event)
+    }
+
+    static func stop() { domain.model = nil }
+
+    static func inject(_ context: DomainContext) -> some ViewModifier {
+        AgentsEnvironment()
+    }
+
+    var body: some View {
+        if let model, session.session?.state == .unlocked {
+            AgentsContent(model: model)
+                .task { await model.reload() }
+        }
+    }
+
+    private struct AgentsEnvironment: ViewModifier {
+        func body(content: Content) -> some View {
+            content.environment(AgentsRoot.domain.model)
+        }
+    }
+}
+
+struct AgentsContent: View {
+    private struct Removal: Identifiable {
+        let id: UInt64
+        let name: String
+    }
+
+    let model: AgentsModel
+    @State private var removal: Removal?
+
+    var body: some View {
+        Group {
+            if !model.loaded {
+                ProgressView()
+            } else if model.agents.isEmpty {
+                ContentUnavailableView {
+                    Label("No agents yet", systemImage: "terminal")
+                } description: {
+                    Text("Add Claude Code, Codex or T3 Code. Apassy sets it up and checks it works.")
+                } actions: {
+                    Button("Add Agent…", action: model.showAdd)
+                        .disabled(model.hosts.isEmpty)
+                }
+            } else {
+                HSplitView {
+                    AgentsList(model: model, remove: requestRemoval)
+                        .frame(minWidth: 200, idealWidth: DS.list, maxWidth: DS.list + DS.s6)
+                    Group {
+                        if let detail = model.detail {
+                            AgentDetailView(detail: detail) {
+                                removal = Removal(id: detail.id, name: detail.name)
+                            }
+                        } else {
+                            ContentUnavailableView("Select an agent", systemImage: "terminal")
+                        }
+                    }
+                    .frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .navigationTitle("Agents")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button(action: model.showAdd) { Image(systemName: "plus") }
+                    .help("Add Agent…")
+                    .accessibilityLabel("Add Agent…")
+                    .disabled(model.hosts.isEmpty)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { model.isAdding },
+            set: { shown in if !shown { Task { await model.dismissAdd() } } }
+        )) {
+            AddAgentSheet(model: model)
+                .onDisappear { Task { await model.dismissAdd() } }
+        }
+        .sheet(item: $removal) { item in
+            RemoveAgentSheet(name: item.name, cancel: { removal = nil }) {
+                if await model.remove(item.id) { removal = nil }
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let message = model.message, !model.isAdding {
+                Text(message)
+                    .foregroundStyle(Color.productionText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(DS.s3)
+                    .background(.bar)
+            }
+        }
+    }
+
+    private func requestRemoval() {
+        guard let id = model.selection, let selected = model.agents.first(where: { $0.id == id }) else { return }
+        removal = Removal(id: id, name: selected.name)
+    }
 }
