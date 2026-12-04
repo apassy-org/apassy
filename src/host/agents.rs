@@ -367,7 +367,7 @@ impl AgentDesk {
             agents,
             mut activity,
             epoch,
-        } = self.read(None)?;
+        } = self.read(None, None)?;
         let connections = Connections::read(self.paths.as_ref());
         let agents: Vec<_> = agents
             .into_iter()
@@ -411,12 +411,12 @@ impl AgentDesk {
         Ok(AgentList { agents, hosts })
     }
 
-    pub fn detail(&self, id: u64) -> Result<AgentDetail> {
+    pub fn detail(&self, id: u64, since: Option<u64>) -> Result<AgentDetail> {
         let Snapshot {
             agents,
             mut activity,
             epoch,
-        } = self.read(Some(id))?;
+        } = self.read(Some(id), since)?;
         let agent = agents
             .into_iter()
             .next()
@@ -704,7 +704,7 @@ impl AgentDesk {
         Ok(())
     }
 
-    fn read(&self, only: Option<u64>) -> Result<Snapshot> {
+    fn read(&self, only: Option<u64>, since: Option<u64>) -> Result<Snapshot> {
         let (agents, epoch) = with_vault(&self.vault, |vault| {
             let mut agents = local_agents(vault)?;
             agents.retain(|agent| only.is_none_or(|id| id == agent.id));
@@ -721,12 +721,10 @@ impl AgentDesk {
             .iter()
             .map(|agent| (agent.id, agent.created_at))
             .collect();
-        let now = unix_now();
-        let offset = stats::local_offset(now);
-        let local = i64::try_from(now)
-            .unwrap_or(i64::MAX)
-            .saturating_add(offset);
-        let today = u64::try_from(local - local.rem_euclid(86_400) - offset).unwrap_or(0);
+        let today = since.unwrap_or_else(|| {
+            let now = unix_now();
+            now - now % 86_400
+        });
         let mut before = None;
         let mut activity = BTreeMap::<_, Activity>::new();
         loop {

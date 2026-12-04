@@ -364,6 +364,12 @@ fn run_cases(root: &Path) {
     });
     assert_eq!(ready["first_request"]["outcome"], "allowed");
     assert_eq!(ready["first_request"]["credential"], "Sandbox test");
+    let request_at = ready["first_request"]["at"].as_u64().unwrap();
+    let from_midnight = client.ok(json!({"op":"agent","id":agent_id,"since":request_at}));
+    assert_eq!(from_midnight["projects"][0]["requests_today"], 1);
+    let after_request = client.ok(json!({"op":"agent","id":agent_id,"since":request_at + 1}));
+    assert_eq!(after_request["projects"][0]["requests_today"], 0);
+    assert_eq!(after_request["projects"][0]["last_at"], request_at);
     let at = ready["first_request"]["log_at"].as_u64().unwrap();
     let lines = apassy::decision_log::read(&apassy::decision_log::path_in(&data));
     assert!(
