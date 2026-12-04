@@ -10,7 +10,6 @@ struct QuestionDetail: View {
     let decision: Decision
 
     @State private var comment = ""
-    @State private var disconnecting = false
 
     var body: some View {
         if let question = decision.question {
@@ -42,37 +41,7 @@ struct QuestionDetail: View {
                     QuestionAnswers(decision: decision, question: question, comment: comment, window: false)
                 }
             }
-            .toolbar {
-                if question.answers.hasStricter {
-                    ToolbarItem(placement: .primaryAction) {
-                        Menu {
-                            if question.answers.never {
-                                Button("Never for \(decision.agent)") { send("never") }
-                            }
-                            if question.answers.alwaysAsk {
-                                Button("Always Ask for \(decision.agent)") { send("always_ask") }
-                            }
-                            if question.answers.disconnect {
-                                Divider()
-                                Button("Disconnect \(decision.agent)…", role: .destructive) { disconnecting = true }
-                            }
-                        } label: {
-                            Label("More Answers", systemImage: "ellipsis.circle")
-                        }
-                        .help("Stricter answers for this agent")
-                    }
-                }
-            }
-            .confirmationDialog("Disconnect “\(decision.agent)”?", isPresented: $disconnecting) {
-                Button("Disconnect", role: .destructive) { send("disconnect") }
-            } message: {
-                Text("Apassy denies this question, and the token of the agent stops working at once. You can connect it again later in Agents.")
-            }
         }
-    }
-
-    private func send(_ answer: String) {
-        Task { await model.answer(decision, answer) }
     }
 }
 

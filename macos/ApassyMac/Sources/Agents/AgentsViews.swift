@@ -250,6 +250,22 @@ struct AgentDetailView: View {
     @Environment(AgentsModel.self) private var model
 
     var body: some View {
+        page
+            // Always there, off without an agent: the list's button stays over the list.
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) { AgentMoreMenu(detail: shownAgent) }
+            }
+    }
+
+    /// The agent whose page shows, if any.
+    private var shownAgent: AgentDetail? {
+        guard model.mode == .agents, case .agent(let key) = model.selection, let detail = model.detail, detail.key == key else {
+            return nil
+        }
+        return detail
+    }
+
+    @ViewBuilder private var page: some View {
         switch model.mode {
         case .activity:
             if let event = model.selectedEvent {
@@ -278,6 +294,32 @@ struct AgentDetailView: View {
                                        description: Text("Select an agent to see what it can use and what it did."))
             }
         }
+    }
+}
+
+/// Show All Activity, Rotate Token…, and Disconnect… of the agent on screen.
+private struct AgentMoreMenu: View {
+    @Environment(AgentsModel.self) private var model
+    let detail: AgentDetail?
+
+    var body: some View {
+        Menu {
+            if let detail {
+                let target = detail.id.map { AgentsModel.Target(id: $0, name: detail.name, remote: detail.remote) }
+                Button("Show All Activity") { model.showActivity(of: detail.name) }
+                if detail.thisMac, !detail.disconnected, !detail.remote, detail.canRotate, let target {
+                    Button("Rotate Token…") { model.rotating = target }
+                }
+                if detail.editable, let target {
+                    Divider()
+                    Button("Disconnect…", role: .destructive) { model.disconnecting = target }
+                }
+            }
+        } label: {
+            Label("More", systemImage: "ellipsis.circle")
+        }
+        .help("More actions for this agent")
+        .disabled(detail == nil)
     }
 }
 
@@ -468,23 +510,6 @@ private struct AgentPageView: View {
         }
         .formStyle(.grouped)
         .navigationTitle(detail.name)
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Menu {
-                    Button("Show All Activity") { model.showActivity(of: detail.name) }
-                    if detail.thisMac, !detail.disconnected, !detail.remote, detail.canRotate, let target {
-                        Button("Rotate Token…") { model.rotating = target }
-                    }
-                    if detail.editable, let target {
-                        Divider()
-                        Button("Disconnect…", role: .destructive) { model.disconnecting = target }
-                    }
-                } label: {
-                    Label("More", systemImage: "ellipsis.circle")
-                }
-                .help("More actions for this agent")
-            }
-        }
         .task(id: detail.key + "\u{1}" + detail.note) { note = detail.note }
     }
 }

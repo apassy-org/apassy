@@ -12,13 +12,14 @@ struct ItemDetailView: View {
                 ManySelectedView(ids: model.selection)
             } else if let detail = model.detail, model.selection == [detail.id] {
                 CredentialDetailForm(detail: detail)
-                    .toolbar { DetailToolbar(model: model, detail: detail) }
             } else if model.selection.isEmpty {
                 OverviewView()
             } else {
                 ProgressView()
             }
         }
+        // Always there, off without one credential: the list's buttons stay over the list.
+        .toolbar { DetailToolbar(model: model, detail: model.detail.flatMap { model.selection == [$0.id] ? $0 : nil }) }
         .sheet(item: $model.editing) { form in
             CredentialEditView(form: form).ownerCheckSheet(window: "sheet")
         }
@@ -40,43 +41,49 @@ struct ItemDetailView: View {
     }
 }
 
-/// Edit (⌘E) and the ⋯ menu of a credential.
+/// Edit (⌘E) and the ⋯ menu of a credential; off when the detail shows none.
 private struct DetailToolbar: ToolbarContent {
     let model: VaultModel
-    let detail: ItemDetail
+    let detail: ItemDetail?
 
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             Menu {
-                Button("Move to Folder…") { model.folderAction = .init(mode: .move, ids: [detail.id]) }
-                if detail.canAddFolder {
-                    Button("Add to Folder…") { model.folderAction = .init(mode: .add, ids: [detail.id]) }
-                }
-                if model.canRemoveFromThisFolder([detail.id]) {
-                    Button("Remove from This Folder") {
-                        Task { await model.removeFromThisFolder([detail.id]) }
-                    }
-                }
-                if detail.canAddDetail {
-                    Button("Add Custom Detail…") { Task { await model.openEdit(detail.id, addDetail: true) } }
-                }
-                Button("Share…") { model.sharing = .item(detail.id) }
-                Button(model.showingHistory ? "Hide History" : "Show History") { Task { await model.toggleHistory() } }
-                Divider()
-                if detail.archived {
-                    Button("Restore from Archive…") { Task { await model.unarchive(detail.id) } }
-                } else {
-                    Button("Archive…") { model.confirmingArchive = detail }
-                }
-                Button("Delete…", role: .destructive) { model.confirmingDelete = detail }
+                if let detail { menuItems(detail) }
             } label: {
                 Label("More", systemImage: "ellipsis.circle")
             }
             .help("More actions for this credential")
+            .disabled(detail == nil)
             // ⌘E is the Edit command of the Item menu.
-            Button("Edit") { Task { await model.openEdit(detail.id) } }
+            Button("Edit") { if let detail { Task { await model.openEdit(detail.id) } } }
                 .help("Edit the credential (⌘E)")
+                .disabled(detail == nil)
         }
+    }
+
+    @ViewBuilder private func menuItems(_ detail: ItemDetail) -> some View {
+        Button("Move to Folder…") { model.folderAction = .init(mode: .move, ids: [detail.id]) }
+        if detail.canAddFolder {
+            Button("Add to Folder…") { model.folderAction = .init(mode: .add, ids: [detail.id]) }
+        }
+        if model.canRemoveFromThisFolder([detail.id]) {
+            Button("Remove from This Folder") {
+                Task { await model.removeFromThisFolder([detail.id]) }
+            }
+        }
+        if detail.canAddDetail {
+            Button("Add Custom Detail…") { Task { await model.openEdit(detail.id, addDetail: true) } }
+        }
+        Button("Share…") { model.sharing = .item(detail.id) }
+        Button(model.showingHistory ? "Hide History" : "Show History") { Task { await model.toggleHistory() } }
+        Divider()
+        if detail.archived {
+            Button("Restore from Archive…") { Task { await model.unarchive(detail.id) } }
+        } else {
+            Button("Archive…") { model.confirmingArchive = detail }
+        }
+        Button("Delete…", role: .destructive) { model.confirmingDelete = detail }
     }
 }
 

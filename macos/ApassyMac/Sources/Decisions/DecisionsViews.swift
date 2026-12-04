@@ -315,6 +315,7 @@ private struct NotificationsOffFooter: View {
 /// The detail column: the selected decision, a decision of History, or the week.
 struct DecisionDetailView: View {
     @Environment(DecisionsModel.self) private var model
+    @State private var disconnecting: Decision?
 
     var body: some View {
         Group {
@@ -343,6 +344,52 @@ struct DecisionDetailView: View {
             }
         }
         .id(model.selection)
+        // Always there, off without stricter answers: the list's button stays over the list.
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                MoreAnswersMenu(decision: model.selectedDecision, disconnecting: $disconnecting)
+            }
+        }
+        .confirmationDialog("Disconnect “\(disconnecting?.agent ?? "")”?",
+                            isPresented: Binding(get: { disconnecting != nil }, set: { if !$0 { disconnecting = nil } }),
+                            presenting: disconnecting) { decision in
+            Button("Disconnect", role: .destructive) { Task { await model.answer(decision, "disconnect") } }
+        } message: { _ in
+            Text("Apassy denies this question, and the token of the agent stops working at once. You can connect it again later in Agents.")
+        }
+    }
+}
+
+/// The stricter answers of a question (they need no owner check); off for anything else.
+private struct MoreAnswersMenu: View {
+    @Environment(DecisionsModel.self) private var model
+    let decision: Decision?
+    @Binding var disconnecting: Decision?
+
+    var body: some View {
+        let answers = decision?.question?.answers
+        Menu {
+            if let decision, let answers {
+                if answers.never {
+                    Button("Never for \(decision.agent)") { send(decision, "never") }
+                }
+                if answers.alwaysAsk {
+                    Button("Always Ask for \(decision.agent)") { send(decision, "always_ask") }
+                }
+                if answers.disconnect {
+                    Divider()
+                    Button("Disconnect \(decision.agent)…", role: .destructive) { disconnecting = decision }
+                }
+            }
+        } label: {
+            Label("More Answers", systemImage: "ellipsis.circle")
+        }
+        .help("Stricter answers for this agent")
+        .disabled(answers?.hasStricter != true)
+    }
+
+    private func send(_ decision: Decision, _ answer: String) {
+        Task { await model.answer(decision, answer) }
     }
 }
 

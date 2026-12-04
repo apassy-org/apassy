@@ -36,6 +36,15 @@ final class AgentsUITests: UITestCase {
         let row = agent("Claude Code")
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         XCTAssertFalse(disconnected("Claude Code").exists, "the demo's Claude Code agents are connected")
+        // The list's button stays over the list, with or without an agent's page.
+        let connect = mainWindow.buttons["Connect an Agent…"].firstMatch
+        XCTAssertTrue(connect.exists)
+        let frame = connect.frame
+        row.click()
+        let more = mainWindow.menuButtons["More"].firstMatch
+        until("the agent's page shows") { more.exists && more.isEnabled }
+        XCTAssertEqual(connect.frame, frame, "Connect an Agent stays put")
+        shot("agents: agent page")
         row.rightClick()
         contextItem("Disconnect…").click()
         XCTAssertTrue(text(in: mainWindow, "Disconnect “Claude Code”?").waitForExistence(timeout: 3), "Disconnect asks first")

@@ -11,10 +11,13 @@ final class CredentialsUITests: UITestCase {
         XCTAssertTrue(credential("Stripe test").waitForExistence(timeout: 3), "Work shows its subfolders' credentials")
         select("GitHub")
         XCTAssertTrue(detailShows("GitHub"), "a click selects one credential")
+        let new = mainWindow.buttons["New Credential"].firstMatch
+        let frame = new.frame
 
         select("Anthropic API")
         XCUIElement.perform(withKeyModifiers: .command) { credential("GitHub").click() }
         XCTAssertTrue(text(in: mainWindow, "2 Credentials Selected").waitForExistence(timeout: 3), "⌘-click adds a row")
+        XCTAssertEqual(new.frame, frame, "the list's toolbar buttons stay over the list")
         shot("credentials: two selected")
 
         select("GitHub")
