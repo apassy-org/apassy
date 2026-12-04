@@ -1,0 +1,92 @@
+{
+  "questions": {
+    "request": {"op": "questions"},
+    "response": {
+      "ok": true,
+      "result": {
+        "broker": true,
+        "vault": "unlocked",
+        "questions": [{
+          "id": 42,
+          "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "position": 1,
+          "count": 1,
+          "agent": "Test agent",
+          "credentials": ["Test key"],
+          "title": "This request needs your approval.",
+          "project": {"label": "project"},
+          "project_text": "project",
+          "action": "change",
+          "hosts": [],
+          "reason": "Other",
+          "why": "",
+          "command": "/bin/echo ok",
+          "production": false,
+          "cloud": false,
+          "flags": [],
+          "answers": {"once": true, "in_project": null},
+          "default_once": true,
+          "fresh": true,
+          "seconds_left": 119,
+          "waiting_for_unlock": false
+        }],
+        "closed": [],
+        "attempt": null
+      }
+    }
+  },
+  "question_answer": {
+    "request": {"op": "question_answer", "id": 42, "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "answer": "once", "auto": false},
+    "response": {"ok": true, "result": {"state": "checking", "attempt": 1}}
+  },
+  "question_later": {
+    "request": {"op": "question_later"},
+    "response": {"ok": true, "result": {}}
+  },
+  "changed": {
+    "request": {"op": "question_answer", "id": 42, "view": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "answer": "once"},
+    "response": {"ok": false, "error": {"code": "changed", "message": "The request changed. Read the current request."}}
+  },
+  "question_deny": {
+    "request": {"op": "question_answer", "id": 42, "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "answer": "deny"},
+    "response": {"ok": true, "result": {"state": "done", "outcome": "denied"}}
+  },
+  "question_in_project": {
+    "request": {"op": "question_answer", "id": 42, "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "answer": "in_project", "scope": "always"},
+    "response": {"ok": true, "result": {"state": "checking", "attempt": 2}}
+  },
+  "check": {
+    "callback": {"type": "check", "check_id": "0123456789abcdef0123456789abcdef", "attempt": 1, "question": 42, "method": "touch_id", "title": "Allow once", "reason": "Test agent uses Test key to run /bin/echo ok", "fresh": true, "allow_passphrase": true, "error": null}
+  },
+  "check_passphrase": {
+    "callback": {"type": "check", "check_id": "11111111111111111111111111111111", "attempt": 1, "question": 42, "method": "passphrase", "title": "Allow once", "reason": "Test agent uses Test key to run /bin/echo ok", "fresh": true, "allow_passphrase": true, "error": "touch_id_failed"}
+  },
+  "cancel": {
+    "callback": {"type": "cancel", "check_id": "0123456789abcdef0123456789abcdef"}
+  },
+  "owner_check_finish": {
+    "request": {"op": "owner_check_finish", "check_id": "0123456789abcdef0123456789abcdef", "outcome": "passed"},
+    "response": {"ok": true, "result": {}}
+  },
+  "owner_check_finish_passphrase": {
+    "request": {"op": "owner_check_finish", "check_id": "11111111111111111111111111111111", "outcome": "passphrase", "passphrase": "synthetic vault passphrase"},
+    "response": {"ok": true, "result": {}}
+  },
+  "stale_check_id": {
+    "request": {"op": "owner_check_finish", "check_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "outcome": "passed"},
+    "response": {"ok": false, "error": {"code": "not_found", "message": "The owner check no longer waits for a reply."}}
+  },
+  "questions_closed": {
+    "request": {"op": "questions"},
+    "response": {
+      "ok": true,
+      "result": {
+        "broker": true,
+        "vault": "unlocked",
+        "questions": [],
+        "closed": [{"id": 42, "agent": "Test agent", "kind": "answered_here", "outcome": "allowed", "at": 1796380000}],
+        "attempt": {"id": 1, "question": 42, "answer": "once", "state": "success", "message": null}
+      }
+    }
+  }
+}
