@@ -285,6 +285,7 @@ fn security(app: &DesktopApp) -> Value {
     json!({
         "touch_id": {
             "on": on,
+            "asks_for": asks_for(app),
             "can_set_up": can_set_up,
             "busy": busy,
             "note": note,
@@ -705,6 +706,15 @@ fn auto_lock(app: &mut DesktopApp, code: &str) -> Answer {
     Ok(state(app))
 }
 
+/// What an owner check asks for now: the words of "Ask for …" and of its owner check.
+pub(super) fn asks_for(app: &DesktopApp) -> &'static str {
+    if app.owner.touch_id_note().is_none() {
+        "Touch ID"
+    } else {
+        "the passphrase"
+    }
+}
+
 /// How often to confirm: an owner check first (`OwnerRequest::ChangeOwnerFrequency`).
 fn owner_frequency(app: &mut DesktopApp, code: &str) -> Answer {
     let new =
@@ -733,6 +743,8 @@ mod tests {
     use serde_json::json;
 
     use super::super::tests::{PASS, call, unlocked_app};
+    use crate::broker::approvals::OwnerFrequency;
+    use crate::desktop::owner_check::OwnerRequest;
 
     #[test]
     fn settings_show_the_vault_and_refuse_while_locked() {
@@ -747,6 +759,24 @@ mod tests {
         assert!(settings["tools"]["cli"]["value"].is_string());
         assert!(settings["updates"]["version"].is_string());
         assert!(!answer.to_string().contains(PASS));
+        // "Ask for …" and its owner check name the same thing: here the passphrase.
+        assert_eq!(
+            settings["security"]["touch_id"]["asks_for"],
+            "the passphrase"
+        );
+        app.ask_owner(
+            OwnerRequest::ChangeOwnerFrequency {
+                old: OwnerFrequency::ALL[0],
+                new: OwnerFrequency::ALL[1],
+            },
+            None,
+        );
+        let asked = call(&mut app, json!({"method": "state"}));
+        let action = asked["result"]["owner_check"]["action"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(action.contains("asks for the passphrase to"), "{asked}");
+        call(&mut app, json!({"method": "owner_check_cancel"}));
 
         // A guarded backup opens the owner check; nothing is written before it.
         let target = dir.path().join("out.backup");

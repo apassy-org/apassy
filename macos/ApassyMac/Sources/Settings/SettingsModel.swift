@@ -218,6 +218,8 @@ struct SettingsData: Codable, Equatable, Sendable {
 
     struct TouchID: Codable, Equatable, Sendable {
         var on: Bool
+        /// What an owner check asks for: "Touch ID" or "the passphrase".
+        var asksFor: String
         var canSetUp: Bool
         var busy: Bool
         var note: String

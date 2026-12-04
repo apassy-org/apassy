@@ -30,7 +30,7 @@ struct SecuritySettingsView: View {
             }
             // When Apassy asks again, and when it locks.
             Section {
-                choice(security.touchId.on ? "Ask for Touch ID" : "Ask for the passphrase",
+                choice("Ask for \(security.touchId.asksFor)",
                        security.ownerFrequency, method: "owner_frequency")
                 choice("Lock after inactivity", security.autoLock, method: "auto_lock")
             } footer: {

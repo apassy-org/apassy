@@ -6,6 +6,7 @@ actor DemoSettings: DemoArea {
     private let start: DemoStart
     private var touchID = false
     private var touchIDNote = "Owner checks use the passphrase."
+    private var asksFor: String { touchID ? "Touch ID" : "the passphrase" }
     private var ownerFrequency = "5m"
     private var autoLock = "1h"
     private var cliInstalled = false
@@ -63,7 +64,7 @@ actor DemoSettings: DemoArea {
         case "owner_frequency":
             let policy = request["policy"].string ?? ownerFrequency
             let label = Self.frequencies.first { $0.0 == policy }?.1 ?? policy
-            return .ownerCheck(action: "Change how often Apassy asks for Touch ID to \(label) on this Mac?") { [self] in
+            return .ownerCheck(action: "Change how often Apassy asks for \(asksFor) to \(label) on this Mac?") { [self] in
                 await self.setFrequency(policy)
             }
         case "cli_install":
@@ -141,7 +142,7 @@ actor DemoSettings: DemoArea {
                 "notice": nil,
             ],
             "security": [
-                "touch_id": ["on": .bool(touchID), "can_set_up": true, "busy": false, "note": .string(touchIDNote), "warning": false],
+                "touch_id": ["on": .bool(touchID), "asks_for": .string(asksFor), "can_set_up": true, "busy": false, "note": .string(touchIDNote), "warning": false],
                 "owner_frequency": ["value": .string(ownerFrequency), "options": options(Self.frequencies), "enabled": true, "note": nil],
                 "auto_lock": ["value": .string(autoLock), "options": options(Self.lockTimes), "enabled": true, "note": nil],
             ],

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::{Answer, Request, fail, state};
 use crate::broker::approvals::{CheckMethod, OwnerCheck};
 use crate::desktop::DesktopApp;
+use crate::desktop::owner_check::OwnerRequest;
 use crate::desktop::ui::owner_check_view::AccountChoice;
 use crate::desktop::{browser, owner_cli};
 
@@ -68,7 +69,7 @@ pub(super) fn check_state(app: &DesktopApp) -> Value {
         .as_ref()
         .and_then(browser::BrowserTicket::remote_control_note);
     let variables: Vec<Value> = match &dialog.request {
-        crate::desktop::owner_check::OwnerRequest::BindVariables { variables } => variables
+        OwnerRequest::BindVariables { variables } => variables
             .iter()
             .map(|binding| json!({"item": binding.item_name, "variable": binding.env_name}))
             .collect(),
@@ -85,7 +86,15 @@ pub(super) fn check_state(app: &DesktopApp) -> Value {
         })
     });
     json!({
-        "action": dialog.request.describe(),
+        "action": match &dialog.request {
+            // The words of the setting ("Ask for the passphrase"), not always Touch ID.
+            OwnerRequest::ChangeOwnerFrequency { new, .. } => format!(
+                "Change how often Apassy asks for {} to {} on this Mac?",
+                super::settings::asks_for(app),
+                new.label()
+            ),
+            request => request.describe(),
+        },
         "notes": notes,
         "remote_control": remote,
         "variables": variables,
