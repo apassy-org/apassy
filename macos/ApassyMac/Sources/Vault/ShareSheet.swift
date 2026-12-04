@@ -138,8 +138,6 @@ struct ShareSheet: View {
                 if view.made != nil {
                     LabeledContent {
                         Button("Copy Link") { act("copy_made") }
-                            .keyboardShortcut(.defaultAction)
-                            .buttonStyle(.borderedProminent)
                     } label: {
                         Label("Link Ready", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
@@ -228,15 +226,10 @@ struct ShareSheet: View {
                 // An account without a plan makes links too: only the sign-in is needed.
                 Button("Create Link…") { act("open_form") }
                     .disabled(!canCreate)
-                // One prominent button: "Copy Link" of a new link, else Done.
-                if view.made == nil {
-                    Button("Done") { close() }
-                        .keyboardShortcut(.defaultAction)
-                        .buttonStyle(.borderedProminent)
-                } else {
-                    Button("Done") { close() }
-                        .keyboardShortcut(.cancelAction)
-                }
+                // Return and Escape (`onExitCommand`) close the sheet.
+                Button("Done") { close() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
             }
         }
     }

@@ -82,6 +82,14 @@ final class OwnerCheckUITests: UITestCase {
         passOwnerCheck(in: sheet)
         XCTAssertTrue(sheet.buttons["Copy Link"].waitForExistence(timeout: 3), "the link is made")
         shot("owner check: link made")
+        // Done is the default button: Return closes the sheet, and so does Escape.
+        app.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 3), "Return closes the Share sheet")
+        credential("GitHub").rightClick()
+        contextItem("Share…").click()
+        XCTAssertTrue(sheet.waitForExistence(timeout: 3))
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 3), "Escape closes the Share sheet")
     }
 
     func testSettingsCheckShowsInSettingsOnly() {
