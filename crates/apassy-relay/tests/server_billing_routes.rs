@@ -226,6 +226,9 @@ fn a_checkout_over_http_sends_the_contract_form_and_changes_nothing() {
 
 #[test]
 fn the_webhook_takes_the_raw_body_and_checks_size_signature_and_repeats() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
     let c = start();
     let a = c.account("Rafal");
     let secret = SecretString::new(WEBHOOK_SECRET.to_string());
@@ -257,15 +260,33 @@ fn the_webhook_takes_the_raw_body_and_checks_size_signature_and_repeats() {
     }
     assert!(c.rows("SELECT id FROM stripe_event").is_empty());
     assert!(c.rows("SELECT customer_id FROM stripe_customer").is_empty());
-    // A body over 256 KiB is 413 before the signature: the relay reads at most one byte
-    // more than the cap.
+    // The relay must return 413 for an oversized Content-Length before it reads the body.
+    // Send only the headers to avoid a write after the relay closes the connection.
     let mut large = body.clone();
-    large.extend(std::iter::repeat_n(b' ', 256 * 1024));
-    let (status, answer) = c.deliver_bytes(&large, &signature_header(&secret, now(), &large));
-    assert_eq!(
-        (status, answer["error"]["code"].as_str()),
-        (413, Some("payload_too_large"))
-    );
+    large.resize(256 * 1024 + 1, b' ');
+    let signature = signature_header(&secret, now(), &large);
+    let address = c.relay.url.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    write!(
+        stream,
+        "POST /v1/stripe/webhook HTTP/1.1\r\nHost: {address}\r\nX-Apassy-Edge: {}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nStripe-Signature: {signature}\r\n\
+         Connection: close\r\n\r\n",
+        c.relay.edge_secret,
+        large.len(),
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("a response before the webhook body");
+    let (head, text) = response.split_once("\r\n\r\n").expect("webhook response");
+    assert!(head.starts_with("HTTP/1.1 413 "), "{response}");
+    let answer: Value = serde_json::from_str(text).expect("webhook error JSON");
+    assert_eq!(answer["error"]["code"], "payload_too_large");
     // The real one, once; its repeat changes nothing.
     let (status, answer) = c.deliver_bytes(&body, &header);
     assert_eq!(status, 200, "{answer}");
