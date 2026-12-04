@@ -50,7 +50,7 @@ from ten pieces": it must look professional and native.
 - The calls reuse the backend's own functions (`OwnerSession::search`, `details`,
   `add_in_folder`, `unlock`, `lock_vault`, `sync_after_unlock`, the vault list). The native
   window adds no vault logic of its own.
-- `src/desktop/headless.rs` is safe Rust. The only `unsafe` code is the C interface in
+- `src/desktop/headless/` is safe Rust. The only `unsafe` code is the C interface in
   `crates/apassy-desktop-core/src/lib.rs`: it reads C strings, hands out the host as an opaque
   pointer, and erases and frees the answers.
 
@@ -105,15 +105,15 @@ egui UI ships only on Linux.
 - `scripts/build-mac-native.sh` builds the backend and `macos/ApassyMac/build/Apassy Preview.app`
   (bundle `com.wydrox.apassy.native-preview`, signed ad hoc). CI builds it in the `mac-native`
   job and uploads it as `apassy-native-preview`.
-- It opens the same data folder as the egui app: the same vaults, the same broker, the same
+- It opens the same data folder as Apassy.app: the same vaults, the same broker, the same
   node. The vault file has an exclusive lock and the broker one socket, so the preview starts
-  only while the egui app is closed. It offers to quit it.
+  only while Apassy is closed. It offers to quit it.
 - A dev backend (`APASSY_CORE_PROFILE=dev`) honors `APASSY_DEBUG_DATA_DIR`, for a synthetic
   vault. `-ApassyDemo` (and `-ApassyDemoUnlocked`) runs the window on synthetic data in memory,
   without the backend; a build without the backend has only the demo.
 - Ad hoc signing has no Touch ID helper and no Keychain unlock (they answer only the signed
-  Apassy app): the passphrase unlocks. No owner check is offered, so values stay hidden. The
-  shipped app (stage 5) has them: `scripts/build-app.sh` signs it as before.
+  Apassy app): the passphrase unlocks, and owner checks take the passphrase. The shipped app
+  (stage 5) has them: `scripts/build-app.sh` signs it as before.
 
 ## What this does not protect
 
@@ -121,7 +121,7 @@ egui UI ships only on Linux.
   passphrase) and clears the passphrase field at once, as the iPhone app does. Best effort.
 - The preview runs the full backend: agents can use the vault while it is unlocked, as with the
   egui window.
-- Starting the egui app while the preview runs is not prevented; the vault lock refuses the
+- Starting Apassy.app while the preview runs is not prevented; the vault lock refuses the
   second open.
 
 ## Relation to other records

@@ -14,7 +14,7 @@
 #
 # A dev backend honors APASSY_DEBUG_DATA_DIR (src/paths.rs): use it to try the window on a
 # synthetic vault. A release backend opens the owner's real data folder, so the window
-# starts only while the egui Apassy app is closed. The app is signed ad hoc: no Touch ID
+# starts only while Apassy is closed. The app is signed ad hoc: no Touch ID
 # helper and no Keychain unlock yet; the passphrase works.
 set -euo pipefail
 
