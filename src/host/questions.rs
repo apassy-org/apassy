@@ -364,14 +364,14 @@ impl AnswerWork {
     }
 
     fn authorize(&self) -> Result<OwnerProof, OwnerAuthError> {
-        let (automatic, answer) = {
+        let automatic = {
             let state = lock(&self.state);
             let attempt = state
                 .attempt
                 .as_ref()
                 .filter(|attempt| attempt.view.id == self.attempt && !self.cancel.is_cancelled())
                 .ok_or(OwnerAuthError::Cancelled)?;
-            (attempt.automatic, attempt.view.answer)
+            attempt.automatic
         };
         let source = if automatic {
             LocalWindowSource::QuestionShown
@@ -402,9 +402,7 @@ impl AnswerWork {
                 .clone()
                 .with_local_authenticator(Arc::new(authenticator));
             match gate.authorize_deferred(self.action.clone(), OwnerCheck::TouchId, &self.cancel) {
-                Err(OwnerAuthError::TouchIdFailed)
-                    if !automatic && answer == QuestionAnswer::Once =>
-                {
+                Err(OwnerAuthError::TouchIdFailed) if !automatic => {
                     error = Some("touch_id_failed");
                     if failures < 2 {
                         continue;

@@ -644,6 +644,38 @@ impl Drop for Bouncer {
 }
 
 #[test]
+fn in_project_answer_offers_the_passphrase_after_three_touch_id_failures() {
+    let bouncer = Bouncer::new();
+    let fixture = Fixture::with_bouncer(Some(bouncer.address));
+    let client = &fixture.client;
+    let run = fixture.run();
+    let question = client.question();
+    let mut request = answer(&question, "in_project", false);
+    request["scope"] = json!("always");
+    assert_eq!(client.ok(request)["state"], "checking");
+    let mut check = client.check();
+    for _ in 0..2 {
+        assert_eq!(client.finish(&check, "failed")["ok"], true);
+        let retry = client.check();
+        assert_ne!(retry["check_id"], check["check_id"]);
+        assert_eq!(retry["error"], "touch_id_failed");
+        assert_eq!(retry["method"], "touch_id");
+        check = retry;
+    }
+    assert_eq!(client.finish(&check, "failed")["ok"], true);
+    let passphrase = client.check();
+    assert_eq!(passphrase["method"], "passphrase");
+    assert_eq!(passphrase["error"], "touch_id_failed");
+    client.ok(json!({
+        "op":"owner_check_finish","check_id":passphrase["check_id"],
+        "outcome":"passphrase","passphrase":PASS,
+    }));
+    let done = run.join().unwrap().unwrap();
+    assert!(done.ok, "{done:?}");
+    assert_eq!(client.attempt("success")["closed"][0]["outcome"], "allowed");
+}
+
+#[test]
 fn in_project_answer_is_remembered_for_the_next_run() {
     let bouncer = Bouncer::new();
     let fixture = Fixture::with_bouncer(Some(bouncer.address));
