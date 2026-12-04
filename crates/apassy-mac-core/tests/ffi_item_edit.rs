@@ -66,7 +66,7 @@ struct Client {
 impl Client {
     fn new(dir: &Path, secret: &str, hidden: &str) -> Self {
         let config = CString::new(
-            json!({"data_dir":dir,"start_broker":false,"log_decisions":false}).to_string(),
+            json!({"data_dir":dir,"start_broker":false,"log_decisions":true}).to_string(),
         )
         .unwrap();
         let (send, events) = mpsc::channel();
@@ -205,6 +205,7 @@ fn edits_and_discloses_only_through_the_correct_channel() {
     let token = format!("synthetic-s6-{nonce:x}\"\\\né");
     let hidden = format!("synthetic-s6-hidden-{nonce:x}");
     let client = Client::new(dir.path(), &token, &hidden);
+    apassy::decision_log::append(&apassy::decision_log::Line::default());
     let fixtures: Value = serde_json::from_str(include_str!(
         "../../../docs/contracts/mac-core-v1/fixtures/item_edit.json"
     ))
@@ -254,6 +255,12 @@ fn edits_and_discloses_only_through_the_correct_channel() {
     let revision = saved["revision"].as_u64().unwrap();
 
     let actions = client.ok(json!({"op":"item_actions","id":id}));
+    let mut expected = fixtures["actions"]["response"]["result"].clone();
+    expected["copyable"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("field"));
+    assert_shape(&actions, &expected, "actions");
     assert_eq!(actions["production"], false);
     assert!(
         actions["copyable"]
@@ -282,6 +289,10 @@ fn edits_and_discloses_only_through_the_correct_channel() {
     assert_eq!(attempt["outcome"], "revealed");
     let take = json!({"op":"item_revealed","attempt":started["attempt"]});
     let revealed = client.call_raw(&take.to_string(), true);
+    let mut expected = fixtures["revealed"]["response"].clone();
+    let values = expected["result"]["values"].as_array_mut().unwrap();
+    values.push(values[0].clone());
+    assert_shape(&revealed, &expected, "revealed");
     assert!(revealed["ok"] == true);
     assert!((1..=30).contains(&revealed["result"]["seconds"].as_u64().unwrap()));
     let fields = revealed["result"]["values"].as_array().unwrap();
@@ -299,6 +310,7 @@ fn edits_and_discloses_only_through_the_correct_channel() {
     assert_eq!(client.call(take)["error"]["code"], "not_found");
 
     let stale_delete = client.ok(json!({"op":"item_delete","id":id,"revision":revision}));
+    shape(&stale_delete, "delete");
     let check = client.check(&stale_delete, id);
     draft["notes"] = json!("A newer revision");
     let saved = client.ok(json!({"op":"item_update","id":id,"revision":revision,"draft":draft}));
@@ -313,10 +325,10 @@ fn edits_and_discloses_only_through_the_correct_channel() {
         revision
     );
 
-    let copied = client.approve(
-        json!({"op":"item_copy","id":id,"revision":revision,"field":"token"}),
-        id,
-    );
+    let copy = client.ok(json!({"op":"item_copy","id":id,"revision":revision,"field":"token"}));
+    shape(&copy, "copy");
+    client.finish(&client.check(&copy, id), "passed", None);
+    let copied = client.attempt(&copy, "done");
     assert_eq!(copied["clear_in"], 30);
     let code = client.approve(json!({"op":"item_code_copy","id":id,"field":otp}), id);
     assert!((10..=30).contains(&code["clear_in"].as_u64().unwrap()));
@@ -324,14 +336,27 @@ fn edits_and_discloses_only_through_the_correct_channel() {
         client.call(json!({"op":"item_copy","id":id,"revision":revision,"field":otp}))["error"]["code"],
         "not_offered"
     );
-    let saved = client.approve(
-        json!({"op":"item_environment","id":id,"revision":revision,"environment":"production"}),
-        id,
-    );
+    let production =
+        json!({"op":"item_environment","id":id,"revision":revision,"environment":"production"});
+    let started = client.ok(production.clone());
+    shape(&started, "environment");
+    assert_eq!(started["state"], "done");
+    let saved = client.attempt(&started, "done");
     assert_eq!(saved["outcome"], "saved");
     assert_eq!(
         client.ok(json!({"op":"item_actions","id":id}))["production"],
         true
+    );
+    assert_eq!(client.call(production)["error"]["code"], "invalid_input");
+    let development = client.ok(
+        json!({"op":"item_environment","id":id,"revision":revision,"environment":"development"}),
+    );
+    let check = client.check(&development, id);
+    client.finish(&check, "passed", None);
+    assert_eq!(client.attempt(&development, "done")["outcome"], "saved");
+    assert_eq!(
+        client.ok(json!({"op":"item_actions","id":id}))["production"],
+        false
     );
 
     shape(
@@ -350,6 +375,10 @@ fn edits_and_discloses_only_through_the_correct_channel() {
     let check = client.check(&started, id);
     client.finish(&check, "cancelled", None);
     client.attempt(&started, "failed");
+    shape(
+        &client.ok(json!({"op":"item_cancel","attempt":started["attempt"]})),
+        "cancel",
+    );
     assert_eq!(client.ok(json!({"op":"item_form","id":id}))["id"], id);
     let deleted = client.approve(delete, id);
     assert_eq!(deleted["outcome"], "deleted");
@@ -357,6 +386,10 @@ fn edits_and_discloses_only_through_the_correct_channel() {
         client.call(json!({"op":"item_form","id":id}))["error"]["code"],
         "not_found"
     );
+
+    let custom = client.ok(json!({"op":"item_create","draft":{"kind":"custom","name":"Custom credential","field_name":"old_key"},"secrets":{"custom_value":hex(&token)}}));
+    let rename = client.call(json!({"op":"item_update","id":custom["id"],"revision":custom["revision"],"draft":{"kind":"custom","name":"Custom credential","field_name":"new_key"}}));
+    assert_eq!(rename["error"]["message"], "Enter the custom secret.");
 
     client.ok(json!({"op":"lock"}));
     assert_eq!(
@@ -366,6 +399,12 @@ fn edits_and_discloses_only_through_the_correct_channel() {
     assert_eq!(
         client.call_raw(r#"{"op":"item_update","id":"#, false)["error"]["code"],
         "invalid_input"
+    );
+    let decisions = std::fs::read(apassy::decision_log::path_in(dir.path())).unwrap();
+    assert!(!decisions.is_empty());
+    assert!(
+        !client.callback.has_secret(&decisions),
+        "The decision log contains a secret."
     );
 }
 

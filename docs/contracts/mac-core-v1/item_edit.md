@@ -10,7 +10,7 @@ the active vault session.
 | `item_form` | `id` | The draft fields, `id`, `revision`, `secrets` presence flags, and `environment` |
 | `item_create` | `draft`, optional `secrets` and `detail_secrets` | `id`, `revision` |
 | `item_update` | `id`, `revision`, `draft`, optional `secrets` and `detail_secrets` | `id`, `revision` |
-| `item_environment` | `id`, `revision`, `environment` | Owner-check attempt |
+| `item_environment` | `id`, `revision`, `environment` | Attempt |
 | `item_reveal` | `id`, `revision` | Owner-check attempt |
 | `item_revealed` | `attempt` | `id`, `seconds`, `values` |
 | `item_copy` | `id`, `revision`, `field` | Owner-check attempt |
@@ -25,7 +25,10 @@ the active vault session.
 `label`. `clipboard_note` is null when copying is available. The details
 view displays the `production` flag as read-only. The Edit form can change
 this flag through `item_environment`. Accepted environments are `local`,
-`development`, `staging`, and `production`. An unset or unconfirmed
+`development`, `staging`, and `production`. Turning Production on returns
+a completed attempt without an owner check. Turning it off requires an
+owner check. A request that leaves Production unchanged returns
+`invalid_input`. An unset or unconfirmed
 environment displays as Off. The vault applies its conservative policy
 until the owner sets an environment.
 

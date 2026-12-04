@@ -9,7 +9,7 @@ use crate::broker::approvals::{
     LocalWindowSource, OwnerAction, OwnerAuthError, OwnerGate, OwnerProof,
 };
 use crate::clipboard::{self, CodeClipboard};
-use crate::native::AuthCancel;
+use crate::native::{AuthCancel, NativeError};
 use crate::owner::model::{ItemDraft, ModelError, ModelResult};
 use crate::owner::owner_store::{
     OwnerDetails, OwnerSession, OwnerSummary, REVEAL_TIME, SecretForm, field_label, is_setup_key,
@@ -194,7 +194,16 @@ impl ItemDesk {
             let epoch = locked.session.epoch().ok_or_else(locked_error)?;
             let gate = locked.owner_gate();
             locked.check_item_action(&details, &action)?;
-            let environment = if matches!(action, ItemAction::Environment(_)) {
+            let tightening = matches!(action, ItemAction::Environment(Environment::Production));
+            let environment = if let ItemAction::Environment(environment) = &action {
+                let current = locked.item_edit_environment(item)?;
+                if (current == Environment::Production) == (*environment == Environment::Production)
+                {
+                    return Err(fail(
+                        "invalid_input",
+                        "The Production setting is unchanged.",
+                    ));
+                }
                 locked.session.declaration(item)?
             } else {
                 None
@@ -204,7 +213,9 @@ impl ItemDesk {
             if state.stopped {
                 return Err(cancelled());
             }
-            if self.prompt.busy() || state.current.as_ref().is_some_and(|a| a.result.is_none()) {
+            if (!tightening && self.prompt.busy())
+                || state.current.as_ref().is_some_and(|a| a.result.is_none())
+            {
                 return Err(fail("busy", "An owner check is active."));
             }
             if let Some(attempt) = &mut state.current {
@@ -214,7 +225,7 @@ impl ItemDesk {
             state.next = state.next.checked_add(1).ok_or_else(internal)?;
             let number = state.next;
             let cancel = AuthCancel::new();
-            state.current = Some(Attempt {
+            let mut attempt = Attempt {
                 number,
                 item,
                 action: action.name(),
@@ -223,7 +234,21 @@ impl ItemDesk {
                 cancel: cancel.clone(),
                 result: None,
                 reveal_until: None,
-            });
+            };
+            if tightening {
+                locked.item_set_environment(item, Environment::Production, None)?;
+                attempt.result = Some(Ok(Completed {
+                    outcome: "saved",
+                    clear_in: None,
+                }));
+                state.current = Some(attempt);
+                (self.wake)(Topic::Items);
+                return Ok(Started {
+                    attempt: number,
+                    state: "done",
+                });
+            }
+            state.current = Some(attempt);
             let work = ItemWork {
                 number,
                 id: item,
@@ -420,6 +445,12 @@ impl ItemWork {
             | OwnerAuthError::TouchIdCancelled
             | OwnerAuthError::SessionChanged => cancelled(),
             OwnerAuthError::VaultLocked => locked_error(),
+            OwnerAuthError::Other(detail)
+                if detail
+                    == NativeError::Protocol("An owner check is active.".into()).to_string() =>
+            {
+                fail("busy", "An owner check is active.")
+            }
             _ => fail("internal", "The owner check failed. Try again."),
         })
     }
@@ -446,7 +477,7 @@ impl ItemWork {
                         "The Production setting changed. Open the credential again.",
                     ));
                 }
-                host.item_set_environment(self.id, *environment, proof)?;
+                host.item_set_environment(self.id, *environment, Some(proof))?;
                 ("saved", None)
             }
             ItemAction::Reveal => {
@@ -627,18 +658,21 @@ impl Host {
         &mut self,
         id: u64,
         environment: Environment,
-        proof: OwnerProof,
+        proof: Option<OwnerProof>,
     ) -> ModelResult<()> {
         // This edits just the environment and its source. In particular, it
         // preserves the project and any other owner or signal declarations.
         self.session
             .with_vault(|vault| {
-                proof
-                    .check(
-                        &OwnerAction::ChangeItemRules { item_id: id },
-                        &vault.epoch(),
-                    )
-                    .map_err(|_| cancelled())?;
+                if environment != Environment::Production {
+                    proof
+                        .ok_or_else(internal)?
+                        .check(
+                            &OwnerAction::ChangeItemRules { item_id: id },
+                            &vault.epoch(),
+                        )
+                        .map_err(|_| cancelled())?;
+                }
                 vault
                     .set_declaration_environment(id, environment)
                     .map_err(|_| internal())
@@ -701,25 +735,16 @@ impl Host {
         id: u64,
         revision: u64,
         draft: &ItemDraft,
-        secrets: &mut SecretForm,
+        secrets: &SecretForm,
     ) -> ModelResult<OwnerSummary> {
         let current = self.edit_item(id, Some(revision))?;
         validate_details(Some(&current), draft, secrets)?;
         if draft.kind == crate::contracts::CredentialKind::Custom
             && current.kind == draft.kind
-            && secrets.custom_value.is_empty()
-            && !current.field_name.is_empty()
             && current.field_name != draft.field_name.trim()
+            && secrets.custom_value.is_empty()
         {
-            // Moving a custom secret to its new field name keeps the old
-            // value if the owner leaves the secret input blank.
-            let mut secret = self
-                .session
-                .with_vault(|vault| vault.reveal(id, &current.field_name))
-                .ok_or_else(locked_error)?
-                .map_err(|_| internal())?
-                .into_zeroizing();
-            secrets.custom_value = std::mem::take(&mut *secret);
+            return Err(fail("invalid_input", "Enter the custom secret."));
         }
         let saved = self.session.update(id, revision, draft, secrets)?;
         (self.waker)(Topic::Items);

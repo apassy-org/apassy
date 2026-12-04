@@ -247,7 +247,7 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
         "item_form" => form(&host, required(request.id)?)?,
         "item_create" | "item_update" => {
             let draft: ItemDraft = required(request.draft)?.into();
-            let mut secrets = request
+            let secrets = request
                 .secrets
                 .into_form(request.detail_secrets, draft.details.len())?;
             let saved = if op == "item_create" {
@@ -257,7 +257,7 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
                     required(request.id)?,
                     required(request.revision)?,
                     &draft,
-                    &mut secrets,
+                    &secrets,
                 )
             }
             .map_err(item_error)?;

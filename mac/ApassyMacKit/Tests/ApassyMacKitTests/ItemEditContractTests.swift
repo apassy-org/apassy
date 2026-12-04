@@ -30,7 +30,7 @@ import Testing
             #expect(reply.result != nil)
         case "environment", "reveal", "copy", "code_copy", "unarchive", "delete":
             let reply = try JSONDecoder().decode(CoreEnvelope<ItemStarted>.self, from: data)
-            #expect(reply.result?.state == .checking)
+            #expect(reply.result?.state == (name == "environment" ? .done : .checking))
         case "attempt":
             let reply = try JSONDecoder().decode(CoreEnvelope<ItemAttempt>.self, from: data)
             #expect(reply.result?.outcome == .revealed)
