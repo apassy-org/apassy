@@ -102,6 +102,16 @@ struct HistoryTests {
         let groups = HistoryPresentation.groups(entries, calendar: calendar, now: start)
         #expect(groups.map(\.day) == [.today, .yesterday, .earlier])
         #expect(groups.map { $0.entries[0].id } == [0, 1, 2])
+
+        var time = Date.FormatStyle.dateTime.hour().minute()
+        time.calendar = calendar
+        time.timeZone = calendar.timeZone
+        #expect(HistoryPresentation.timestamp(entries[0].at, calendar: calendar, now: start)
+                == start.formatted(time))
+        for entry in entries.dropFirst() {
+            #expect(HistoryPresentation.timestamp(entry.at, calendar: calendar, now: start)
+                    == Date(timeIntervalSince1970: entry.at).formatted(time.month(.abbreviated).day()))
+        }
     }
 
     @Test func modelFiltersAndKeepsRowsOnAnUnchangedReply() async throws {
@@ -119,13 +129,33 @@ struct HistoryTests {
         #expect(model.entries.map(\.key) == ["d:811"])
         await model.act(.forget)
         #expect(model.message == "Forgotten. Matching runs ask you again.")
+        #expect(model.actionMessage?.tone == .success)
         #expect(model.detail?.next.flatMap(\.buttons).allSatisfy { $0.id != .forget } == true)
+        model.stop()
+    }
+
+    @Test(arguments: ["items", "agents"])
+    func nameChangesReloadAnUnchangedStamp(topic: String) async throws {
+        let transport = FakeTransport(state: .unlocked)
+        let model = HistoryModel(core: MacCore(transport: transport))
+        await model.show()
+        let expected = HistorySnapshot(
+            stamp: "0000000000000000", unchanged: false, entries: model.entries,
+            agents: ["Updated Name"], more: false, noneYet: false, attempt: nil
+        )
+        await transport.register(op: "history") { fake, data in
+            let request = try JSONDecoder().decode(HistoryRequest.self, from: data)
+            #expect(request.stamp == nil)
+            return try fake.success(expected)
+        }
+        await model.receive(CoreEvent(topics: [topic]))
+        #expect(model.agents == ["Updated Name"])
         model.stop()
     }
 
     @Test func ownerCheckHandlesOnlyHistoryAndUpdatesTheRule() async throws {
         let transport = FakeTransport(state: .unlocked)
-        let model = HistoryModel(core: MacCore(transport: transport), resultHold: .seconds(30))
+        let model = HistoryModel(core: MacCore(transport: transport), resultHold: .milliseconds(150))
         await model.show()
         await model.act(.allow)
         let id = try #require(model.attempt?.id)
@@ -145,6 +175,13 @@ struct HistoryTests {
         await model.finishTouch(check.checkID, outcome: .passed)
         #expect(model.machine.state == .success("Saved. Safety rules can still ask."))
         #expect(model.detail?.next.flatMap(\.buttons).contains { $0.id == .removeAnswer } == true)
+        let resetDeadline = ContinuousClock.now + .seconds(2)
+        while model.machine.state != .idle, ContinuousClock.now < resetDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(model.machine.state == .idle)
+        #expect(model.actionMessage?.text == "Saved. Safety rules can still ask.")
+        #expect(model.actionMessage?.tone == .success)
         await transport.simulateAutoLock()
         await model.receive(CoreEvent(topics: ["session"]))
         #expect(model.detail == nil)

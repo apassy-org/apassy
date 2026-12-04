@@ -15,11 +15,16 @@ struct HistoryListView: View {
             if model.entries.isEmpty, model.isLoading {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if model.entries.isEmpty, model.noneYet || !model.more {
-                ContentUnavailableView(
-                    model.error ?? (model.noneYet ? "No decisions yet" : "No matching decisions"),
-                    systemImage: "clock.arrow.circlepath"
-                )
+                ContentUnavailableView {
+                    Text(model.error ?? (model.noneYet ? "No decisions yet" : "No matching decisions"))
+                }
             } else {
+                if let error = model.error, !model.entries.isEmpty {
+                    Text(error)
+                        .foregroundStyle(Color.warningText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(DS.s3)
+                }
                 List(selection: selection) {
                     if model.entries.isEmpty {
                         Text("No matching decisions").foregroundStyle(.secondary)
@@ -68,14 +73,14 @@ struct HistoryListView: View {
         let agent = entry.agent ?? "Agent"
         let item = entry.credential.flatMap { $0.isEmpty ? nil : $0 } ?? "Credential request"
         let status = HistoryPresentation.status(entry.outcome, device: entry.device)
-        let time = Date(timeIntervalSince1970: entry.at).formatted(date: .omitted, time: .shortened)
+        let time = model.timestamp(entry.at)
         return HStack(spacing: DS.s3) {
-            Tile(icon: "square-terminal", size: 28)
+            Tile(icon: "terminal", size: 28)
             VStack(alignment: .leading, spacing: DS.s0_5) {
                 Text("\(agent) · \(item)")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .medium))
                     .lineLimit(1)
-                HistoryStatus(outcome: entry.outcome, device: entry.device, at: entry.at, muted: true)
+                HistoryStatus(outcome: entry.outcome, device: entry.device, timestamp: time, muted: true)
                     .font(.callout)
             }
         }
@@ -88,7 +93,7 @@ struct HistoryListView: View {
 struct HistoryStatus: View {
     let outcome: HistoryOutcome
     let device: String?
-    let at: TimeInterval
+    let timestamp: String
     var muted = false
 
     var body: some View {
@@ -101,7 +106,7 @@ struct HistoryStatus: View {
                 .lineLimit(1)
             Text("·")
                 .accessibilityHidden(true)
-            Text(Date(timeIntervalSince1970: at), format: .dateTime.hour().minute())
+            Text(timestamp)
                 .monospacedDigit()
                 .fixedSize()
         }

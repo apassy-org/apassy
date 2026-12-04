@@ -11,21 +11,24 @@ struct HistoryDetailView: View {
     var body: some View {
         Form {
             Section {
+                LabeledContent("Agent", value: placeholder(detail.facts.agent))
+                LabeledContent("Project · action", value: projectAction)
+                LabeledContent(detail.facts.hosts.count > 1 ? "Hosts" : "Host", value: placeholder(detail.facts.hosts.joined(separator: ", ")))
+            } header: {
                 HStack(spacing: DS.s3) {
                     Tile(icon: "key-round", size: DS.lead)
                     VStack(alignment: .leading, spacing: DS.s0_5) {
                         Text(detail.facts.credentials.isEmpty ? "Decision" : detail.facts.credentials.joined(separator: " · "))
-                            .font(.title2.bold())
-                        HistoryStatus(outcome: detail.facts.outcome, device: detail.facts.device, at: detail.facts.at)
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundStyle(.primary)
+                        HistoryStatus(
+                            outcome: detail.facts.outcome, device: detail.facts.device, timestamp: model.timestamp(detail.facts.at)
+                        )
                     }
                 }
                 .accessibilityAddTraits(.isHeader)
             }
-            Section {
-                LabeledContent("Agent", value: placeholder(detail.facts.agent))
-                LabeledContent("Project · action", value: projectAction)
-                LabeledContent(detail.facts.hosts.count > 1 ? "Hosts" : "Host", value: placeholder(detail.facts.hosts.joined(separator: ", ")))
-            }
+            .textCase(nil)
             Section("Why") {
                 Text(detail.reason)
                     .help(detail.note)
@@ -52,9 +55,9 @@ struct HistoryDetailView: View {
                         nextRow(row)
                     }
                     check
-                    if let message = model.message {
-                        Text(message)
-                            .foregroundStyle(messageTone)
+                    if let message = model.actionMessage {
+                        Text(message.text)
+                            .foregroundStyle(message.tone == .success ? Color.successText : Color.warningText)
                     }
                 } header: {
                     Text("Next time")
@@ -73,12 +76,6 @@ struct HistoryDetailView: View {
 
     private func placeholder(_ value: String) -> String {
         value.isEmpty ? "—" : value
-    }
-
-    private var messageTone: Color {
-        if case .failed = model.machine.state { return .warningText }
-        if case .success = model.machine.state { return .successText }
-        return .secondary
     }
 
     private func nextRow(_ row: NextRow) -> some View {

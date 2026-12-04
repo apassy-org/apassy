@@ -74,13 +74,15 @@ struct HistoryContent: View {
                 } else if let selected = model.selected, !selected.detail {
                     Form {
                         Section {
-                            HistoryStatus(outcome: selected.outcome, device: selected.device, at: selected.at)
+                            HistoryStatus(
+                                outcome: selected.outcome, device: selected.device, timestamp: model.timestamp(selected.at)
+                            )
                             if let text = selected.text { Text(text).textSelection(.enabled) }
                         }
                     }
                     .formStyle(.grouped)
                 } else if let error = model.error {
-                    ContentUnavailableView(error, systemImage: "clock.arrow.circlepath")
+                    ContentUnavailableView { Text(error) }
                 } else if model.selected != nil {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {

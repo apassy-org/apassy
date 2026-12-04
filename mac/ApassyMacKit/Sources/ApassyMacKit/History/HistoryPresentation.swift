@@ -44,4 +44,15 @@ public enum HistoryPresentation {
             byDay[day].map { Group(day: day, entries: $0) }
         }
     }
+
+    static func timestamp(_ at: TimeInterval, calendar: Calendar, now: Date) -> String {
+        let date = Date(timeIntervalSince1970: at)
+        var format = Date.FormatStyle.dateTime.hour().minute()
+        if date < calendar.startOfDay(for: now) {
+            format = format.month(.abbreviated).day()
+        }
+        format.calendar = calendar
+        format.timeZone = calendar.timeZone
+        return date.formatted(format)
+    }
 }

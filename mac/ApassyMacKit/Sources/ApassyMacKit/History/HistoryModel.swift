@@ -3,6 +3,11 @@ import Observation
 
 @MainActor @Observable
 public final class HistoryModel: OwnerCheckHandling {
+    public struct ActionMessage {
+        public let text: String
+        public let tone: Tone
+    }
+
     public private(set) var entries: [HistoryEntry] = []
     public private(set) var groups: [HistoryPresentation.Group] = []
     public private(set) var agents: [String] = []
@@ -16,7 +21,7 @@ public final class HistoryModel: OwnerCheckHandling {
     public private(set) var detail: PastDetail?
     public private(set) var attempt: HistoryAttempt?
     public private(set) var machine = HistoryMachine()
-    public private(set) var message: String?
+    public private(set) var actionMessage: ActionMessage?
     public private(set) var error: String?
     public private(set) var isLoading = true
     public private(set) var isSending = false
@@ -49,6 +54,12 @@ public final class HistoryModel: OwnerCheckHandling {
     public var ownerCheck: OwnerCheck? { machine.strip?.check }
 
     public var selected: HistoryEntry? { entries.first { $0.key == selection } }
+
+    public var message: String? { actionMessage?.text }
+
+    public func timestamp(_ at: TimeInterval) -> String {
+        HistoryPresentation.timestamp(at, calendar: calendar, now: now())
+    }
 
     public var isChecking: Bool {
         if case .checking = machine.state { return true }
@@ -110,8 +121,9 @@ public final class HistoryModel: OwnerCheckHandling {
         if event.topics.contains("session") {
             invalidate()
         }
-        guard visible, event.topics.contains(where: { ["session", "history", "questions"].contains($0) }) else { return }
-        await load(force: event.topics.contains("questions"))
+        let force = event.topics.contains { ["questions", "items", "agents"].contains($0) }
+        guard visible, force || event.topics.contains("session") || event.topics.contains("history") else { return }
+        await load(force: force)
     }
 
     public func setFilter(_ filter: HistoryFilter) async {
@@ -145,7 +157,7 @@ public final class HistoryModel: OwnerCheckHandling {
         routedDecision = nil
         selection = key
         detail = nil
-        message = nil
+        actionMessage = nil
         await loadDetail()
     }
 
@@ -177,7 +189,7 @@ public final class HistoryModel: OwnerCheckHandling {
             attempt = snapshot.attempt
             if let attempt, let text = machine.update(attempt) {
                 releaseTouch()
-                message = text
+                actionMessage = ActionMessage(text: text, tone: attempt.state == .success ? .success : .warning)
                 holdResult()
             }
             error = nil
@@ -199,20 +211,24 @@ public final class HistoryModel: OwnerCheckHandling {
         let current = generation
         hold?.cancel()
         machine.reset()
-        message = nil
+        actionMessage = nil
         do {
             let result: HistoryActResult = try await core.send(
                 HistoryActRequest(id: detail.id, view: detail.view, button: button)
             )
             guard current == generation else { return }
             switch result.state {
-            case .done: message = result.message
+            case .done:
+                actionMessage = result.message.map { ActionMessage(text: $0, tone: .success) }
             case .checking:
                 if let id = result.attempt { machine.begin(id) }
             }
         } catch {
             guard current == generation else { return }
-            message = failureMessage(error, fallback: "Apassy could not change the rule.")
+            actionMessage = ActionMessage(
+                text: failureMessage(error, fallback: "Apassy could not change the rule."),
+                tone: .warning
+            )
         }
         isSending = false
         if let earlyCheck {
@@ -332,7 +348,7 @@ public final class HistoryModel: OwnerCheckHandling {
         detail = nil
         attempt = nil
         machine.reset()
-        message = nil
+        actionMessage = nil
         error = nil
         noneYet = false
         more = false
