@@ -92,7 +92,7 @@ impl DesktopApp {
                 TaskPoll::Done(status) => {
                     if status.tailnet.on || status.route_on {
                         cache.last_on = status.tailnet.on;
-                    } else if self.owner_ui.session.epoch().is_some() {
+                    } else if self.host.session.epoch().is_some() {
                         cache.last_on = false;
                     }
                     cache.status = Some(status);
@@ -111,7 +111,7 @@ impl DesktopApp {
         }
         cache.stale = false;
         cache.reads += 1;
-        let vault = self.owner_ui.session.shared_vault();
+        let vault = self.host.session.shared_vault();
         cache.reading = Some(Task::spawn(Some(ctx.clone()), move || node.status(&vault)));
     }
 
@@ -151,7 +151,7 @@ impl DesktopApp {
     /// (`OwnerRequest::SetTailnetRoute`): the setting on its own thread, then the node
     /// starts or stops at the next comparison.
     pub(crate) fn devices_set_route(&mut self, on: bool, proof: OwnerProof) {
-        let Some(epoch) = self.owner_ui.session.epoch() else {
+        let Some(epoch) = self.host.session.epoch() else {
             return self.set_err("Unlock the vault first.");
         };
         if proof
@@ -163,7 +163,7 @@ impl DesktopApp {
         let Some(node) = self.cloud_node() else {
             return self.set_err("This build has no node. Nothing changed.");
         };
-        let vault = self.owner_ui.session.shared_vault();
+        let vault = self.host.session.shared_vault();
         let repaint = self.ui.devices.cache.repaint.clone();
         self.ui.devices.cache.call_then = None;
         self.ui.devices.cache.call = Some(Task::spawn(repaint, move || {
@@ -190,7 +190,7 @@ impl DesktopApp {
     /// confirmed leaves it.
     pub(crate) fn devices_revoke(&mut self, request: &RevokeRequest, proof: OwnerProof) {
         let then_account = self.ui.devices.then_account.take();
-        let Some(epoch) = self.owner_ui.session.epoch() else {
+        let Some(epoch) = self.host.session.epoch() else {
             return self.set_err("Unlock the vault first.");
         };
         if proof.check(&request.action(), &epoch).is_err() {
@@ -233,7 +233,7 @@ impl DesktopApp {
         let Some(node) = self.cloud_node() else {
             return self.set_err("This build has no node. Nothing was removed.");
         };
-        let vault = self.owner_ui.session.shared_vault();
+        let vault = self.host.session.shared_vault();
         let devices = request.devices.clone();
         let repaint = self.ui.devices.cache.repaint.clone();
         self.ui.devices.cache.call_then = then_account;
@@ -297,7 +297,7 @@ impl RevokeRequest {
 /// The status line of Settings › Devices in the list of sections.
 pub(crate) fn status_line(app: &DesktopApp) -> String {
     let broken = app
-        .owner
+        .host
         .notifications
         .as_ref()
         .is_some_and(|center| !center.view().channel.can_deliver());
@@ -311,7 +311,7 @@ pub(crate) fn status_line(app: &DesktopApp) -> String {
 
 /// The owner's setting of the direct connection, without Tailscale.
 fn direct_setting(app: &DesktopApp) -> bool {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| vault.cloud_node_setting().ok().map(|s| s.tailnet_on))
         .flatten()
@@ -322,7 +322,7 @@ fn direct_setting(app: &DesktopApp) -> bool {
 /// start.
 fn node_state(app: &DesktopApp) -> (NodeState, Option<NodeProblem>, bool) {
     let locked = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.is_locked())
         .unwrap_or(true);
@@ -362,7 +362,12 @@ fn node_state(app: &DesktopApp) -> (NodeState, Option<NodeProblem>, bool) {
     let origin = tailnet.origin.clone().filter(|_| tailnet.running);
     let Some(origin) = origin else {
         // On, without a bound front: "Starting…", then the problem.
-        let failure = app.node.failed.as_ref().map(|(_, message)| message.clone());
+        let failure = app
+            .host
+            .node
+            .failed
+            .as_ref()
+            .map(|(_, message)| message.clone());
         let waited = cache
             .starting_since
             .is_none_or(|since| since.elapsed() >= super::STARTING_FOR);
@@ -384,7 +389,7 @@ fn node_state(app: &DesktopApp) -> (NodeState, Option<NodeProblem>, bool) {
     };
     // The paired devices know another address of this Mac.
     let changed = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| questions_membership(vault).ok().flatten())
         .flatten()
@@ -401,7 +406,7 @@ fn node_state(app: &DesktopApp) -> (NodeState, Option<NodeProblem>, bool) {
 
 /// No device paired with this Mac's node yet: the port may still change.
 fn before_pairing(app: &DesktopApp) -> bool {
-    !app.owner_ui
+    !app.host
         .session
         .with_vault(|vault| questions_membership(vault).ok().flatten())
         .flatten()
@@ -452,7 +457,7 @@ fn place_of(membership: &RelayMembership) -> TeamPlace {
 
 /// The team of the open, unlocked vault: its availability and the membership of this Mac.
 fn team_of(app: &DesktopApp) -> Option<(QuestionsAvailability, Option<RelayMembership>)> {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             if vault.is_locked() {
@@ -602,7 +607,7 @@ fn requests_view(app: &DesktopApp, ended: bool) -> RequestsView {
 /// other devices.
 pub(crate) fn set_feed_shown(app: &mut DesktopApp, on: bool) {
     app.ui.set_feed_off(!on);
-    if let Some(questions) = &app.owner.questions {
+    if let Some(questions) = &app.host.questions {
         questions.set_feed(on);
     }
 }
@@ -627,6 +632,7 @@ fn this_mac_row(hosts: bool) -> DeviceEntry {
 fn notes(app: &DesktopApp) -> Vec<(String, super::Tone)> {
     let mut notes = Vec::new();
     if app
+        .host
         .node
         .node
         .as_ref()
@@ -642,7 +648,7 @@ fn notes(app: &DesktopApp) -> Vec<(String, super::Tone)> {
         notes.push((note, super::Tone::Warning));
     }
     let Some(view) = app
-        .owner
+        .host
         .questions
         .as_ref()
         .map(|questions| questions.view())
@@ -674,7 +680,7 @@ fn device_rows(
     let entry = app.current_vault();
     let vault_name = entry.map(|entry| entry.name.clone()).unwrap_or_default();
     let syncs = entry.is_some_and(|entry| entry.sync_relay().is_some());
-    let found = app.owner_ui.session.with_vault(|vault| {
+    let found = app.host.session.with_vault(|vault| {
         let membership = questions_membership(vault).ok().flatten();
         let me = membership
             .as_ref()
@@ -822,7 +828,7 @@ fn device_rows(
     }
     // The Linux nodes: a pinned sync link that is not this Mac's node.
     let own = tailnet.and_then(|tailnet| tailnet.origin.clone());
-    for entry in app.vault_list.registry.entries() {
+    for entry in app.host.vault_list.registry.entries() {
         let Some(link) = entry.sync_relay() else {
             continue;
         };
@@ -1008,7 +1014,7 @@ fn act(app: &mut DesktopApp, ctx: &egui::Context, view: &DevicesView, action: Ac
             let Some(node) = app.cloud_node() else {
                 return;
             };
-            let vault = app.owner_ui.session.shared_vault();
+            let vault = app.host.session.shared_vault();
             match node.set_tailnet_port(&vault, Some(port)) {
                 Ok(()) => {
                     app.ui.devices.cache.invalidate();
@@ -1314,7 +1320,7 @@ fn notice_due(app: &mut DesktopApp) {
     if app.ui.wifi_notice_seen || app.ui.sheet.is_some() || app.owner.check.is_some() {
         return;
     }
-    let Some(epoch) = app.owner_ui.session.epoch() else {
+    let Some(epoch) = app.host.session.epoch() else {
         return;
     };
     if app.ui.devices.notice_epoch == Some(epoch) {
@@ -1322,7 +1328,7 @@ fn notice_due(app: &mut DesktopApp) {
     }
     app.ui.devices.notice_epoch = Some(epoch);
     let paired = !app
-        .owner_ui
+        .host
         .session
         .companion_devices()
         .unwrap_or_default()

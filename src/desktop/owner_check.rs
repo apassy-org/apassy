@@ -14,20 +14,33 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
 use eframe::egui;
 use zeroize::{Zeroize, Zeroizing};
 
+pub(crate) use crate::host::task::{Task, TaskPoll};
+
+impl<T: Send + 'static> Task<T> {
+    /// Start a task and repaint its window when a result arrives.
+    pub(crate) fn spawn(
+        repaint: Option<egui::Context>,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Self {
+        Self::spawn_with(
+            repaint.map(|ctx| Box::new(move || ctx.request_repaint()) as Box<dyn FnOnce() + Send>),
+            work,
+        )
+    }
+}
+
+use super::DesktopApp;
 use super::clipboard::CodeClipboard;
 use super::inbox::EventKey;
-use super::notify::NotificationCenter;
 use super::owner_store::{DeclarationForm, ENDED_BY_LOCK, ENDED_BY_QUIT, Ephemeral, FreshToken};
 use super::unlock::{
     self, PASSPHRASE_CHANGED_NOTE, TouchIdUnlockError, UnlockMethod, UnlockSetting,
 };
-use super::{BrokerState, DesktopApp};
 use crate::broker::action_kind::ActionKind;
 use crate::broker::approvals::{
     ApprovalQueue, CheckMethod, EvaluationOffer, OwnerAction, OwnerAuthError, OwnerCheck,
@@ -35,58 +48,11 @@ use crate::broker::approvals::{
 };
 use crate::broker::profile::REPORTING_API_V0;
 use crate::broker::project::Project;
-use crate::native::{AuthCancel, Biometry, CancelOnDrop, NativeHelper};
+pub use crate::host::NativeState;
+use crate::native::{AuthCancel, Biometry, CancelOnDrop};
 use crate::questions::{Choice, RemoteEnvironment};
 use crate::vault::bouncer_scopes::EvaluationConfirmation;
 use crate::vault::{EnvDelivery, ExecMode, ExecRule, GrantPlace};
-
-/// The result of a poll of a [`Task`].
-pub(crate) enum TaskPoll<T> {
-    Waiting,
-    Done(T),
-    /// The worker thread ended without a result.
-    Lost,
-}
-
-/// Work on a worker thread. The UI thread polls the result.
-pub(crate) struct Task<T> {
-    result: Receiver<T>,
-}
-
-impl<T: Send + 'static> Task<T> {
-    /// Run `work` on a new thread. `repaint` wakes the UI when the work ends.
-    pub(crate) fn spawn(
-        repaint: Option<egui::Context>,
-        work: impl FnOnce() -> T + Send + 'static,
-    ) -> Self {
-        let (sender, result) = mpsc::channel();
-        let _ = std::thread::Builder::new()
-            .name("apassy-owner-task".to_owned())
-            .spawn(move || {
-                let _ = sender.send(work());
-                if let Some(ctx) = repaint {
-                    ctx.request_repaint();
-                }
-            });
-        Self { result }
-    }
-
-    /// A task whose result is there already, for a test.
-    #[cfg(test)]
-    pub(crate) fn ready(value: T) -> Self {
-        let (sender, result) = mpsc::channel();
-        let _ = sender.send(value);
-        Self { result }
-    }
-
-    pub(crate) fn poll(&self) -> TaskPoll<T> {
-        match self.result.try_recv() {
-            Ok(value) => TaskPoll::Done(value),
-            Err(TryRecvError::Empty) => TaskPoll::Waiting,
-            Err(TryRecvError::Disconnected) => TaskPoll::Lost,
-        }
-    }
-}
 
 /// The note of every owner check on Linux, one line: the passphrase confirms, and the
 /// system authentication needs the polkit policy of the package.
@@ -2783,15 +2749,6 @@ fn describe_sign(
     text
 }
 
-/// Touch ID and keychain state from `ping`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct NativeState {
-    /// `None` until the helper answers, or when it cannot answer.
-    pub biometry: Option<Biometry>,
-    /// Why the helper did not answer.
-    pub problem: Option<String>,
-}
-
 /// Dropping this state cancels the native helper that belongs to the check.
 type RunningCheck = (
     CheckMethod,
@@ -2872,26 +2829,13 @@ pub(crate) struct UnlockState {
 /// [`DesktopApp`].
 #[derive(Default)]
 pub struct OwnerFlows {
-    /// `None` in tests and when the app cannot find its own executable.
-    pub(crate) helper: Option<NativeHelper>,
-    pub(crate) lifecycle: Option<crate::native::owner_lifecycle::OwnerLifecycle>,
-    /// Linux: screen lock, sleep and session observation (D-Bus), the counterpart of
-    /// `lifecycle`. Empty on macOS and in tests.
-    pub(crate) session: crate::desktop::session_watch::SessionWatch,
-    pub(crate) frequency_read:
-        Option<Task<Result<crate::broker::approvals::OwnerFrequency, String>>>,
     pub(crate) frequency_write:
         Option<Task<Result<crate::broker::approvals::OwnerFrequency, String>>>,
     pub(crate) frequency_note: Option<String>,
     pub(crate) native: NativeState,
-    native_probe: Option<Task<NativeState>>,
     pub(crate) check_probe: Option<(u64, Task<NativeState>)>,
     pub(crate) check: Option<CheckDialog>,
     pub(crate) unlock: UnlockState,
-    pub(crate) notifications: Option<NotificationCenter>,
-    /// The questions waiter: the questions through the relay (ADR 0025 §3e). It does
-    /// nothing until the open vault has a membership with the purpose `questions`.
-    pub(crate) questions: Option<crate::questions::QuestionsWorker>,
     /// Inbox events that the owner marked as seen. This is not an approval (N4).
     pub(crate) acknowledged: BTreeSet<EventKey>,
     /// A copied one-time code and its clear.
@@ -2914,18 +2858,20 @@ impl OwnerFlows {
     pub(crate) fn take_connect_proof(&mut self) -> Option<OwnerProof> {
         self.connect_proof.take()
     }
+}
 
+impl DesktopApp {
     /// Text about Touch ID for the owner check. `None` when Touch ID can run.
     pub(crate) fn touch_id_note(&self) -> Option<String> {
         if cfg!(target_os = "linux") {
             return Some(LINUX_PASSPHRASE_NOTE.to_owned());
         }
-        if self.helper.is_none() {
+        if self.host.helper.is_none() {
             return Some(
                 "Touch ID is not available: this build has no Touch ID helper. Touch ID works only in Apassy.app. Type the passphrase to confirm.".to_owned(),
             );
         }
-        match (&self.native.biometry, &self.native.problem) {
+        match (&self.owner.native.biometry, &self.owner.native.problem) {
             (Some(Biometry::Available), _) => None,
             (Some(Biometry::Unavailable(code)), _) => Some(format!(
                 "Touch ID is not available: {} Type the passphrase to confirm.",
@@ -2939,133 +2885,15 @@ impl OwnerFlows {
     }
 
     pub(crate) fn touch_id_ready(&self) -> bool {
-        self.helper.is_some() && self.native.biometry == Some(Biometry::Available)
+        self.host.helper.is_some() && self.owner.native.biometry == Some(Biometry::Available)
     }
-}
 
-impl DesktopApp {
     pub(crate) fn approvals(&self) -> Option<Arc<ApprovalQueue>> {
-        match &self.broker {
-            BrokerState::Running(handle) => Some(Arc::clone(handle.approvals())),
-            _ => None,
-        }
+        self.host.approvals()
     }
 
-    /// Start the helper probe and the notification center. The window calls this once.
-    pub(crate) fn start_native(&mut self, ctx: &egui::Context) {
-        // Apple helpers must never become an accidental Linux authentication path.
-        let helper = if cfg!(target_os = "macos") {
-            NativeHelper::locate().ok()
-        } else {
-            None
-        };
-        self.owner.helper = helper.clone();
-        // Linux: the D-Bus observer feeds the owner window and auto-lock, and the two
-        // device settings live in a private file (no helper, no keychain).
-        #[cfg(target_os = "linux")]
-        {
-            use crate::desktop::session_watch::{SessionWatch, store};
-            self.owner.session = SessionWatch::start(
-                self.owner_ui.session.owner_window.clone(),
-                self.auto_lock.source.clone(),
-                ctx.clone(),
-            );
-            self.start_auto_lock_task(ctx, store::read_auto_lock);
-            self.owner.frequency_read =
-                Some(Task::spawn(Some(ctx.clone()), store::read_owner_frequency));
-        }
-        if let Some(helper) = &helper {
-            self.owner.lifecycle = crate::native::owner_lifecycle::OwnerLifecycle::start(
-                helper,
-                self.owner_ui.session.owner_window.clone(),
-                self.auto_lock.source.clone(),
-                ctx.clone(),
-            )
-            .ok();
-            self.start_auto_lock_read(helper.clone(), ctx);
-            let helper = helper.clone();
-            self.owner.frequency_read = Some(Task::spawn(Some(ctx.clone()), move || {
-                helper.owner_policy_read().map_err(|e| e.to_string())
-            }));
-        }
-        if let Some(helper) = helper.clone() {
-            self.owner.native_probe = Some(Task::spawn(Some(ctx.clone()), move || {
-                match helper.ping() {
-                    Ok(info) => NativeState {
-                        biometry: Some(info.biometry),
-                        problem: None,
-                    },
-                    Err(err) => NativeState {
-                        biometry: None,
-                        problem: Some(err.to_string()),
-                    },
-                }
-            }));
-        }
-        if let (Some(approvals), Some(helper)) = (self.approvals(), helper) {
-            let repaint = ctx.clone();
-            let center = NotificationCenter::start(
-                approvals,
-                self.owner_ui.session.shared_vault(),
-                helper,
-                move || repaint.request_repaint(),
-            );
-            if let BrokerState::Running(handle) = &self.broker {
-                center.set_question_wait(handle.approval_timeout());
-            }
-            self.owner.notifications = Some(center);
-        }
-        if let Some(approvals) = self.approvals() {
-            let worker = crate::questions::QuestionsWorker::start(
-                approvals,
-                self.owner_ui.session.shared_vault(),
-                self.owner_gate(),
-                crate::questions::QuestionsConfig::default(),
-            );
-            let repaint = ctx.clone();
-            worker.set_on_change(move || repaint.request_repaint());
-            if let Some(center) = &self.owner.notifications {
-                center.set_question_hook(worker.waker());
-                // ALERT-01: the questions of the other computers notify here too.
-                let remote = worker.remote_source();
-                // ADR 0049: a credential request of another Mac notifies the same way.
-                let credentials = worker.remote_credential_source();
-                center.set_remote_source(move || {
-                    remote().map(|questions| {
-                        questions
-                            .iter()
-                            .map(crate::desktop::question_alerts::open_remote)
-                            .chain(
-                                credentials()
-                                    .unwrap_or_default()
-                                    .iter()
-                                    .map(crate::desktop::question_alerts::open_remote_credential),
-                            )
-                            .collect()
-                    })
-                });
-            }
-            self.owner.questions = Some(worker);
-        }
-    }
-
-    /// The owner-authorization gate for this app.
     pub(crate) fn owner_gate(&self) -> OwnerGate {
-        let gate = OwnerGate::new(
-            self.owner_ui.session.shared_vault(),
-            self.owner.helper.clone().map(|helper| {
-                Arc::new(helper) as Arc<dyn crate::broker::approvals::LocalAuthenticator>
-            }),
-        )
-        .with_window(self.owner_ui.session.owner_window.clone());
-        // The start screen's Apassy Connect path confirms its few steps while no vault is
-        // unlocked (`OwnerAction::allowed_without_vault`), bound to its session.
-        #[cfg(feature = "vault")]
-        let gate = {
-            let session = self.connect_session();
-            gate.with_start_session(std::sync::Arc::new(move || session.start_epoch()))
-        };
-        gate
+        self.host.owner_gate()
     }
 
     /// Ask the owner to confirm `request` (goal item A4). Nothing happens before the
@@ -3092,7 +2920,7 @@ impl DesktopApp {
                 delivery,
             } => OwnerRequest::ConfirmVariable {
                 setup_key: self
-                    .owner_ui
+                    .host
                     .session
                     .holds_setup_key(item_id, &field)
                     .unwrap_or_else(|_| labelled_setup_key(&field)),
@@ -3164,7 +2992,7 @@ impl DesktopApp {
     }
 
     fn probe_owner_biometry(&mut self, ctx: Option<egui::Context>) {
-        let Some(helper) = self.owner.helper.clone() else {
+        let Some(helper) = self.host.helper.clone() else {
             tracing::info!(biometry = "no_helper", "owner check biometry");
             return;
         };
@@ -3341,20 +3169,20 @@ impl DesktopApp {
             return self.complete_passkey(&request.action(), proof);
         }
         let approvals = self.approvals();
-        let session = &mut self.owner_ui.session;
+        let session = &mut self.host.session;
         match request {
             OwnerRequest::ActivateMailTask { task } => self.complete_mail_task(task, proof),
             OwnerRequest::BrowserDebugging { identity, scope, binding, .. } => {
                 let action = OwnerAction::BrowserDebugging { identity: identity.clone(), scope, binding: binding.clone() };
                 if !session.epoch().is_some_and(|epoch| proof.check(&action, &epoch).is_ok()) { self.set_err("The owner check changed."); return; }
                 if let Some(scope) = scope {
-                    self.browser.bypass = Some(crate::browser::bypass::OwnerPasskeyCodeBypass::approved(identity, scope, Instant::now()));
-                    if let Some(grant) = &mut self.browser.bypass { grant.binding = binding; }
-                    self.browser.bypass_epoch = session.epoch();
-                    self.browser.bypass_generation = session.owner_window.generation();
+                    self.host.browser.bypass = Some(crate::browser::bypass::OwnerPasskeyCodeBypass::approved(identity, scope, Instant::now()));
+                    if let Some(grant) = &mut self.host.browser.bypass { grant.binding = binding; }
+                    self.host.browser.bypass_epoch = session.epoch();
+                    self.host.browser.bypass_generation = session.owner_window.generation();
                     self.set_ok("Browser bypass approved.");
                 } else {
-                    self.browser.trusted_instances = None;
+                    self.host.browser.trusted_instances = None;
                     let Some(epoch) = session.epoch() else { return; };
                     match crate::browser::trust::add(&identity, proof, epoch) { Ok(()) => self.set_ok(concat!("Instance trusted on this ", crate::computer!(), ".")), Err(e) => self.set_err(e) }
                 }
@@ -3646,7 +3474,7 @@ impl DesktopApp {
                 if self.apply(result, "The declaration is saved.").is_some() {
                     self.owner_ui.declaration_form.stored = true;
                     // The owner saw and confirmed each value (ADR 0025 §4).
-                    let _ = self.owner_ui.session.with_vault(|vault| {
+                    let _ = self.host.session.with_vault(|vault| {
                         vault.set_declaration_sources(item_id, &Default::default())
                     });
                 }
@@ -3906,7 +3734,7 @@ impl DesktopApp {
         delete_login: bool,
         proof: OwnerProof,
     ) {
-        let session = &mut self.owner_ui.session;
+        let session = &mut self.host.session;
         match session.passkey_item(item_id) {
             Ok(Some(item)) if item.has_password != delete_login => {}
             Ok(_) | Err(_) => {
@@ -3941,10 +3769,7 @@ impl DesktopApp {
     /// "Delete" after its owner check (FLOW-19): the credential goes at the revision that
     /// the owner saw. The proof is used up, also on a failure.
     fn complete_delete(&mut self, item_id: u64, revision: u64, proof: OwnerProof) {
-        let result = self
-            .owner_ui
-            .session
-            .delete_checked(item_id, revision, proof);
+        let result = self.host.session.delete_checked(item_id, revision, proof);
         self.pending_delete = false;
         if self.apply(result, "The credential is deleted.").is_some()
             && self.selected_item_id.as_deref() == Some(item_id.to_string().as_str())
@@ -3967,7 +3792,7 @@ impl DesktopApp {
         proof: OwnerProof,
     ) {
         let action = OwnerAction::ChangeItemRules { item_id };
-        let result = self.owner_ui.session.with_vault(|vault| {
+        let result = self.host.session.with_vault(|vault| {
             proof
                 .check(&action, &vault.epoch())
                 .map_err(|refusal| refusal.message().to_owned())?;
@@ -4001,7 +3826,7 @@ impl DesktopApp {
             kind,
             on,
         };
-        let result = self.owner_ui.session.with_vault(|vault| {
+        let result = self.host.session.with_vault(|vault| {
             proof
                 .check(&action, &vault.epoch())
                 .map_err(|refusal| refusal.message().to_owned())?;
@@ -4038,7 +3863,7 @@ impl DesktopApp {
 
     /// Show the stored declaration of an item in the declaration form.
     pub(crate) fn reload_declaration_form(&mut self, item_id: u64) {
-        if let Ok(mut form) = self.owner_ui.session.declaration_form(item_id) {
+        if let Ok(mut form) = self.host.session.declaration_form(item_id) {
             form.stored = true;
             self.owner_ui.declaration_form = form;
         }
@@ -4047,7 +3872,7 @@ impl DesktopApp {
     /// Copy the current code of one one-time password with `proof`. The seed stays in the
     /// session call. The clipboard gets the code only.
     fn complete_copy_code(&mut self, item_id: u64, field: &str, proof: OwnerProof) {
-        let session = &mut self.owner_ui.session;
+        let session = &mut self.host.session;
         let Some(epoch) = session.epoch() else {
             self.set_err("The vault is locked. Nothing was copied.");
             return;
@@ -4076,12 +3901,12 @@ impl DesktopApp {
     /// Release only the exact approved field to the expiring clipboard. No revealed
     /// value or reusable authorization is left in the view.
     fn complete_copy_field(&mut self, item_id: u64, field: &str, revision: u64, proof: OwnerProof) {
-        let Some(epoch) = self.owner_ui.session.epoch() else {
+        let Some(epoch) = self.host.session.epoch() else {
             self.set_err("The vault is locked. Nothing was copied.");
             return;
         };
         let value = match self
-            .owner_ui
+            .host
             .session
             .copy_field(item_id, field, revision, proof)
         {
@@ -4112,7 +3937,7 @@ impl DesktopApp {
             mut platform,
             ..
         } = dialog;
-        let fence = proof.delivery_fence(self.owner_ui.session.shared_vault());
+        let fence = proof.delivery_fence(self.host.session.shared_vault());
         if let Some(ticket) = &mut browser {
             ticket.delivery_fence = Some(fence.clone());
         }
@@ -4203,7 +4028,7 @@ impl DesktopApp {
             .is_some_and(|d| d.identity == identity && d.running.is_none())
         {
             self.owner.native = state;
-            if self.owner.touch_id_ready() {
+            if self.touch_id_ready() {
                 self.start_owner_check(OwnerCheck::TouchId, Some(ctx.clone()));
             }
         }
@@ -4226,11 +4051,8 @@ impl DesktopApp {
                 self.finish_biometry_probe(identity, state, ctx);
             }
         }
-        if let Some(probe) = &self.owner.native_probe
-            && let TaskPoll::Done(state) = probe.poll()
-        {
+        if let Some(state) = self.host.poll_native_probe() {
             self.owner.native = state;
-            self.owner.native_probe = None;
         }
         self.poll_owner_frequency(ctx);
         self.poll_owner_check(ctx);
@@ -4241,12 +4063,12 @@ impl DesktopApp {
         self.questions_poll(ctx);
         self.poll_remote_feeds();
         self.poll_remote_answers(ctx);
-        self.owner_ui.session.expire_reveals();
-        if let Some(left) = self.owner_ui.session.next_reveal_expiry() {
+        self.host.session.expire_reveals();
+        if let Some(left) = self.host.session.next_reveal_expiry() {
             ctx.request_repaint_after(left);
         }
         // A copied code clears at its time, or at once in another vault session.
-        let epoch = self.owner_ui.session.epoch();
+        let epoch = self.host.session.epoch();
         if let Some(left) = self.owner.clipboard.tick(std::time::Instant::now(), epoch) {
             ctx.request_repaint_after(left);
         }
@@ -4381,7 +4203,7 @@ impl DesktopApp {
 
     /// Read the unlock setting of the open vault file again, without a prompt.
     pub(crate) fn refresh_unlock_setting(&mut self, ctx: Option<&egui::Context>) {
-        let path = self.owner_ui.session.vault_path();
+        let path = self.host.session.vault_path();
         let unlock = &mut self.owner.unlock;
         if unlock.path != path {
             unlock.auto_started = false;
@@ -4390,7 +4212,7 @@ impl DesktopApp {
         }
         unlock.path.clone_from(&path);
         unlock.setting = None;
-        unlock.reading = match (self.owner.helper.clone(), path) {
+        unlock.reading = match (self.host.helper.clone(), path) {
             (Some(helper), Some(path)) => Some(Task::spawn(ctx.cloned(), move || {
                 unlock::read_setting(&helper, &path)
             })),
@@ -4408,14 +4230,12 @@ impl DesktopApp {
 
     /// Start Touch ID unlock. The key comes back to the UI thread, which unlocks.
     pub(crate) fn start_touch_id_unlock(&mut self, ctx: &egui::Context) {
-        let (Some(helper), Some(path)) = (
-            self.owner.helper.clone(),
-            self.owner_ui.session.vault_path(),
-        ) else {
+        let (Some(helper), Some(path)) = (self.host.helper.clone(), self.host.session.vault_path())
+        else {
             self.set_err(unlock::HELPER_MISSING_NOTE);
             return;
         };
-        self.owner.unlock.check_generation = Some(self.owner_ui.session.owner_window.generation());
+        self.owner.unlock.check_generation = Some(self.host.session.owner_window.generation());
         // The Apassy Connect key of this Mac comes with the same Touch ID: the account
         // session opens with this unlock and asks for nothing more (plan s7 unit M5b).
         let connect = self.connect_session();
@@ -4434,18 +4254,18 @@ impl DesktopApp {
     pub(crate) fn start_touch_id_setup(&mut self, ctx: &egui::Context) {
         let typed = Ephemeral::take(&mut self.owner.unlock.setup_passphrase).into_zeroizing();
         super::ui::forget_secret_field(ctx, super::ui::TOUCH_ID_SETUP_FIELD);
-        let Some(helper) = self.owner.helper.clone() else {
+        let Some(helper) = self.host.helper.clone() else {
             self.set_err(unlock::HELPER_MISSING_NOTE);
             return;
         };
         self.owner.unlock.fresh_setup = self
-            .owner_ui
+            .host
             .session
             .epoch()
-            .map(|epoch| (self.owner_ui.session.owner_window.generation(), epoch));
-        let vault = self.owner_ui.session.shared_vault();
+            .map(|epoch| (self.host.session.owner_window.generation(), epoch));
+        let vault = self.host.session.shared_vault();
         let fresh = self.owner.unlock.fresh_setup;
-        let window = self.owner_ui.session.owner_window.clone();
+        let window = self.host.session.owner_window.clone();
         self.owner.unlock.changing = Some(Task::spawn(Some(ctx.clone()), move || {
             let result = unlock::turn_on_after_verification(&helper, &vault, typed, || {
                 let slot = vault
@@ -4470,10 +4290,8 @@ impl DesktopApp {
 
     /// Turn off Touch ID unlock. The keychain item is deleted (goal item A3).
     pub(crate) fn start_touch_id_off(&mut self, ctx: Option<&egui::Context>, note: &'static str) {
-        let (Some(helper), Some(path)) = (
-            self.owner.helper.clone(),
-            self.owner_ui.session.vault_path(),
-        ) else {
+        let (Some(helper), Some(path)) = (self.host.helper.clone(), self.host.session.vault_path())
+        else {
             return;
         };
         self.owner.unlock.fresh_setup = None;
@@ -4545,7 +4363,7 @@ impl DesktopApp {
         result: Result<Zeroizing<String>, TouchIdUnlockError>,
         ctx: &egui::Context,
     ) {
-        if !self.owner_ui.session.is_locked() {
+        if !self.host.session.is_locked() {
             self.owner.unlock.check_generation = None;
             drop(result); // Zeroizing erases a late key; errors are stale too.
             self.connect_session().drop_offered();
@@ -4555,7 +4373,7 @@ impl DesktopApp {
             Ok(key) => key,
             Err(err) => {
                 self.connect_session().drop_offered();
-                self.owner_ui.session.owner_window.invalidate();
+                self.host.session.owner_window.invalidate();
                 if matches!(
                     err,
                     TouchIdUnlockError::BiometryChanged
@@ -4570,11 +4388,11 @@ impl DesktopApp {
         };
         let Some(generation) = self.owner.unlock.check_generation.take() else {
             self.connect_session().drop_offered();
-            self.owner_ui.session.owner_window.invalidate();
+            self.host.session.owner_window.invalidate();
             self.set_err("The unlock check ended. Confirm again.");
             return;
         };
-        let result = self.owner_ui.session.unlock_checked(
+        let result = self.host.session.unlock_checked(
             &key,
             Some(generation),
             crate::broker::approvals::CheckMethod::TouchId,
@@ -4597,10 +4415,9 @@ impl DesktopApp {
                 None => "The vault is unlocked with Touch ID.".to_owned(),
             }),
             Err(err) if err.code == "wrong_key" => {
-                if let (Some(helper), Some(path)) = (
-                    self.owner.helper.clone(),
-                    self.owner_ui.session.vault_path(),
-                ) {
+                if let (Some(helper), Some(path)) =
+                    (self.host.helper.clone(), self.host.session.vault_path())
+                {
                     let err = unlock::forget_stale_key(&helper, &path);
                     self.set_err(err.message());
                 }
@@ -4625,7 +4442,7 @@ impl DesktopApp {
         self.owner.unlock.auto_started = false;
         self.owner.unlock.unlocking = None;
         self.owner.unlock.check_generation = None;
-        self.browser.bypass = None;
+        self.host.browser.bypass = None;
         super::ui::invalidate_notifications(self);
         self.ui.discard_item_changes = false;
         self.ui.discard_item_kind_change = false;
@@ -4633,11 +4450,7 @@ impl DesktopApp {
         // The node of cloud agents stops first, so its session rows are written while
         // the vault is open: every session ends and the Funnel route goes off.
         self.stop_node();
-        let approvals = self.approvals();
-        let result = self
-            .owner_ui
-            .session
-            .lock_ending_runs(approvals.as_deref(), ENDED_BY_LOCK);
+        let result = self.host.lock_ending_runs(ENDED_BY_LOCK);
         if self
             .apply(result, "The vault is locked. Item details are hidden.")
             .is_some()
@@ -4647,7 +4460,7 @@ impl DesktopApp {
         // A lock stops the iPhone listener at once and drops its key from memory.
         self.stop_companion();
         // The relay token of the questions goes; their open questions expire on the relay.
-        if let Some(questions) = &self.owner.questions {
+        if let Some(questions) = &self.host.questions {
             questions.forget();
         }
         // The feeds of the other Macs go with the session (relay-feed-v1).
@@ -4689,28 +4502,12 @@ impl DesktopApp {
     /// Quit: record and end waiting runs, lock, stop the iPhone listener, and stop the
     /// notification threads.
     pub(crate) fn shut_down(&mut self) {
-        // The command line gets "stopped", and every session ends (ADR 0017).
-        self.cli.stop();
-        // A fill that waits gets "stopped" or "cancelled" (ADR 0021).
-        self.browser.stop();
-        // The macOS passkey sheet gets "cancelled" for each request that waits.
-        self.platform.stop();
-        // The node of cloud agents: sessions end, the Funnel route goes off.
-        self.stop_node();
-        let approvals = self.approvals();
-        let _ = self
-            .owner_ui
-            .session
-            .lock_ending_runs(approvals.as_deref(), ENDED_BY_QUIT);
+        self.host.stop_request_services();
+        let _ = self.host.lock_ending_runs(ENDED_BY_QUIT);
         self.stop_companion();
         self.connect_lock();
         self.erase_typed_secrets(None);
-        if let Some(mut center) = self.owner.notifications.take() {
-            center.stop();
-        }
-        if let Some(mut questions) = self.owner.questions.take() {
-            questions.stop();
-        }
+        self.host.stop_native();
         // A local fine-tune stops with the app (goal item B9).
         self.learning.stop_training();
     }

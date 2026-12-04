@@ -39,7 +39,7 @@ fn hidden(label: &str) -> DetailDraft {
 /// clipboard of the app.
 fn app_with_login(dir: &TempDir) -> (DesktopApp, u64, MemoryBoard) {
     let mut app = DesktopApp::new();
-    let session = &mut app.owner_ui.session;
+    let session = &mut app.host.session;
     session
         .create_file(&dir.path().join("otp-guard.db"), PASS)
         .expect("create");
@@ -88,7 +88,7 @@ fn copy(item_id: u64, field: &str) -> OwnerAction {
 
 /// A proof of this session, issued now, without the cost of a passphrase check.
 fn proof(app: &DesktopApp, action: OwnerAction) -> OwnerProof {
-    let epoch = app.owner_ui.session.epoch().expect("unlocked");
+    let epoch = app.host.session.epoch().expect("unlocked");
     OwnerProof::issue_for_test(action, epoch, Instant::now())
 }
 
@@ -117,7 +117,7 @@ fn codes_near_now() -> Vec<String> {
 }
 
 fn assert_nothing_else_revealed(app: &DesktopApp, item_id: u64) {
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     for field in [
         "password".to_owned(),
         detail_field_name("Recovery code"),
@@ -163,19 +163,19 @@ fn show_code_opens_the_seed_of_one_field_only() {
     let (mut app, item_id, _) = app_with_login(&dir);
     let field = otp_field();
     let proof = checked_proof(&app, show(item_id, &field));
-    app.owner_ui
+    app.host
         .session
         .reveal_one_code_seed(item_id, &field, proof)
         .expect("show code");
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     assert_eq!(session.code_seed(item_id, &field), Some(SEED));
     // The seed is not in the cache of generic reveals.
     assert_eq!(session.revealed_value(item_id, &field), None);
     assert_nothing_else_revealed(&app, item_id);
 
-    app.owner_ui.session.hide_code(item_id, &field);
-    assert_eq!(app.owner_ui.session.code_seed(item_id, &field), None);
-    assert_eq!(app.owner_ui.session.revealed_value(item_id, &field), None);
+    app.host.session.hide_code(item_id, &field);
+    assert_eq!(app.host.session.code_seed(item_id, &field), None);
+    assert_eq!(app.host.session.revealed_value(item_id, &field), None);
 }
 
 #[test]
@@ -190,10 +190,10 @@ fn show_code_through_the_owner_check_dialog() {
         },
         None,
     );
-    assert_eq!(app.owner_ui.session.code_seed(item_id, &field), None);
+    assert_eq!(app.host.session.code_seed(item_id, &field), None);
     app.confirm_owner_now(OwnerCheck::passphrase(PASS))
         .expect("owner check");
-    assert_eq!(app.owner_ui.session.code_seed(item_id, &field), Some(SEED));
+    assert_eq!(app.host.session.code_seed(item_id, &field), Some(SEED));
     assert_nothing_else_revealed(&app, item_id);
     assert!(!app.status_text.contains(SEED), "{}", app.status_text);
     // A show never writes the clipboard.
@@ -214,14 +214,14 @@ fn a_proof_for_another_field_item_or_action_shows_nothing() {
     for action in wrong {
         let proof = proof(&app, action.clone());
         let err = app
-            .owner_ui
+            .host
             .session
             .reveal_one_code_seed(item_id, &field, proof)
             .expect_err("wrong action");
         assert_eq!(err.code, "owner_check_required", "{action:?}");
         assert!(err.message.contains("another action"), "{}", err.message);
     }
-    assert_eq!(app.owner_ui.session.code_seed(item_id, &field), None);
+    assert_eq!(app.host.session.code_seed(item_id, &field), None);
     assert_nothing_else_revealed(&app, item_id);
 }
 
@@ -238,20 +238,20 @@ fn a_code_proof_cannot_open_the_password_or_another_hidden_detail() {
     ] {
         let shown = proof(&app, show(item_id, &field));
         let err = app
-            .owner_ui
+            .host
             .session
             .reveal_one_code_seed(item_id, &field, shown)
             .expect_err("not a one-time password");
         assert_eq!(err.code, "invalid_input", "{field}");
         let copied = proof(&app, copy(item_id, &field));
         let err = app
-            .owner_ui
+            .host
             .session
             .copy_code(item_id, &field, copied)
             .expect_err("not a one-time password");
         assert_eq!(err.code, "invalid_input", "{field}");
         assert!(!err.message.contains(PASSWORD) && !err.message.contains(RECOVERY));
-        assert_eq!(app.owner_ui.session.revealed_value(item_id, &field), None);
+        assert_eq!(app.host.session.revealed_value(item_id, &field), None);
     }
     assert_nothing_else_revealed(&app, item_id);
     assert_eq!(board.with(|b| b.writes), 0);
@@ -262,20 +262,20 @@ fn a_stale_proof_or_a_proof_of_an_earlier_session_is_refused() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, item_id, _) = app_with_login(&dir);
     let field = otp_field();
-    let epoch = app.owner_ui.session.epoch().expect("unlocked");
+    let epoch = app.host.session.epoch().expect("unlocked");
     let old = Instant::now()
         .checked_sub(PROOF_LIFETIME + Duration::from_secs(1))
         .expect("old instant");
     let stale = OwnerProof::issue_for_test(show(item_id, &field), epoch, old);
     let err = app
-        .owner_ui
+        .host
         .session
         .reveal_one_code_seed(item_id, &field, stale)
         .expect_err("stale");
     assert!(err.message.contains("too old"), "{}", err.message);
     let stale = OwnerProof::issue_for_test(copy(item_id, &field), epoch, old);
     let err = app
-        .owner_ui
+        .host
         .session
         .copy_code(item_id, &field, stale)
         .expect_err("stale");
@@ -283,15 +283,15 @@ fn a_stale_proof_or_a_proof_of_an_earlier_session_is_refused() {
 
     // A proof from before a lock and an unlock belongs to another session.
     let before = proof(&app, copy(item_id, &field));
-    app.owner_ui.session.lock().expect("lock");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.lock().expect("lock");
+    app.host.session.unlock(PASS).expect("unlock");
     let err = app
-        .owner_ui
+        .host
         .session
         .copy_code(item_id, &field, before)
         .expect_err("other session");
     assert!(err.message.contains("locked after"), "{}", err.message);
-    assert_eq!(app.owner_ui.session.code_seed(item_id, &field), None);
+    assert_eq!(app.host.session.code_seed(item_id, &field), None);
 }
 
 #[test]
@@ -301,34 +301,34 @@ fn a_shown_seed_expires_and_goes_at_hide_lock_and_change() {
     let field = otp_field();
     let open = |app: &mut DesktopApp| {
         let proof = proof(app, show(item_id, &field));
-        app.owner_ui
+        app.host
             .session
             .reveal_one_code_seed(item_id, &field, proof)
             .expect("show code");
-        assert!(app.owner_ui.session.code_seed(item_id, &field).is_some());
+        assert!(app.host.session.code_seed(item_id, &field).is_some());
     };
 
     open(&mut app);
-    let left = app.owner_ui.session.next_reveal_expiry().expect("expiry");
+    let left = app.host.session.next_reveal_expiry().expect("expiry");
     assert!(left <= REVEAL_TIME);
-    app.owner_ui
+    app.host
         .session
         .expire_reveals_at(Instant::now() + REVEAL_TIME);
-    assert_eq!(app.owner_ui.session.code_seed(item_id, &field), None);
-    assert_eq!(app.owner_ui.session.next_reveal_expiry(), None);
+    assert_eq!(app.host.session.code_seed(item_id, &field), None);
+    assert_eq!(app.host.session.next_reveal_expiry(), None);
 
     open(&mut app);
-    app.owner_ui.session.hide(item_id).expect("hide");
-    assert_eq!(app.owner_ui.session.code_seed(item_id, &field), None);
+    app.host.session.hide(item_id).expect("hide");
+    assert_eq!(app.host.session.code_seed(item_id, &field), None);
 
     open(&mut app);
     app.lock_vault(None);
-    app.owner_ui.session.unlock(PASS).expect("unlock");
-    assert_eq!(app.owner_ui.session.code_seed(item_id, &field), None);
+    app.host.session.unlock(PASS).expect("unlock");
+    assert_eq!(app.host.session.code_seed(item_id, &field), None);
 
     open(&mut app);
-    app.owner_ui.session.archive(item_id).expect("archive");
-    assert_eq!(app.owner_ui.session.code_seed(item_id, &field), None);
+    app.host.session.archive(item_id).expect("archive");
+    assert_eq!(app.host.session.code_seed(item_id, &field), None);
 }
 
 // ---- Copy code. ----
@@ -340,7 +340,7 @@ fn the_copied_code_follows_rfc_6238_and_the_seed_stays_inside() {
     let field = otp_field();
     let proof = proof(&app, copy(item_id, &field));
     let code = app
-        .owner_ui
+        .host
         .session
         .copy_code_at(item_id, &field, proof, 59)
         .expect("copy");
@@ -357,15 +357,15 @@ fn the_copied_code_follows_rfc_6238_and_the_seed_stays_inside() {
     let eight = detail_field_name(OTP_EIGHT);
     let proof = self::proof(&app, copy(item_id, &eight));
     let code = app
-        .owner_ui
+        .host
         .session
         .copy_code_at(item_id, &eight, proof, 1_111_111_109)
         .expect("copy");
     assert_eq!(code.digits.as_str(), "07081804");
 
     // A copy opens no seed for the view and reveals nothing else.
-    assert_eq!(app.owner_ui.session.code_seed(item_id, &field), None);
-    assert_eq!(app.owner_ui.session.revealed_value(item_id, &field), None);
+    assert_eq!(app.host.session.code_seed(item_id, &field), None);
+    assert_eq!(app.host.session.revealed_value(item_id, &field), None);
     assert_nothing_else_revealed(&app, item_id);
 }
 
@@ -463,12 +463,12 @@ fn the_frame_poll_clears_at_the_time_and_keeps_a_newer_copy() {
     let (mut app, item_id, board) = app_with_login(&dir);
     let field = otp_field();
     let ctx = egui::Context::default();
-    let epoch = app.owner_ui.session.epoch().expect("unlocked");
+    let epoch = app.host.session.epoch().expect("unlocked");
 
     // A copy whose time has come is cleared by the next frame.
     let proof = proof(&app, copy(item_id, &field));
     let code = app
-        .owner_ui
+        .host
         .session
         .copy_code(item_id, &field, proof)
         .expect("copy");
@@ -486,7 +486,7 @@ fn the_frame_poll_clears_at_the_time_and_keeps_a_newer_copy() {
     // The owner copied something else: the frame keeps it.
     let proof = self::proof(&app, copy(item_id, &field));
     let code = app
-        .owner_ui
+        .host
         .session
         .copy_code(item_id, &field, proof)
         .expect("copy");
@@ -520,7 +520,7 @@ fn a_lock_outside_the_app_flow_clears_at_the_next_frame() {
     app.poll_owner_flows(&ctx);
     assert!(board.text().is_some());
     // The session ends without `lock_vault` (a switch or a sync reopen does this).
-    app.owner_ui.session.lock().expect("lock");
+    app.host.session.lock().expect("lock");
     app.poll_owner_flows(&ctx);
     assert_eq!(board.text(), None);
     assert!(!app.owner.clipboard.is_pending());
@@ -540,12 +540,7 @@ fn field_request(app: &DesktopApp, item_id: u64, field: &str) -> OwnerRequest {
     OwnerRequest::CopyField {
         item_id,
         field: field.to_owned(),
-        revision: app
-            .owner_ui
-            .session
-            .details(item_id)
-            .expect("details")
-            .revision,
+        revision: app.host.session.details(item_id).expect("details").revision,
     }
 }
 
@@ -606,7 +601,7 @@ fn ordinary_copy_checks_now_without_revealing_and_each_copy_checks_again() {
         board.with(|b| (b.concealed, b.transient, b.local_only)),
         (true, true, true)
     );
-    assert_eq!(app.owner_ui.session.revealed_value(id, "password"), None);
+    assert_eq!(app.host.session.revealed_value(id, "password"), None);
     assert!(!app.status_text.contains(PASSWORD));
     assert!(app.status_text.contains("Copied"));
     app.ask_owner(request, None);
@@ -621,7 +616,7 @@ fn ordinary_copy_checks_now_without_revealing_and_each_copy_checks_again() {
 fn ordinary_copy_revalidates_changes_deletion_lock_and_vault_switch() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, id, board) = app_with_login(&dir);
-    let revision = app.owner_ui.session.details(id).expect("details").revision;
+    let revision = app.host.session.details(id).expect("details").revision;
     let recovery = detail_field_name("Recovery code");
 
     // A proof for Reveal, CopyCode, another field, revision or item, or an expired
@@ -636,7 +631,7 @@ fn ordinary_copy_revalidates_changes_deletion_lock_and_vault_switch() {
     for action in actions {
         let proof = proof(&app, action.clone());
         let err = app
-            .owner_ui
+            .host
             .session
             .copy_field(id, "password", revision, proof)
             .expect_err("wrong proof");
@@ -646,11 +641,11 @@ fn ordinary_copy_revalidates_changes_deletion_lock_and_vault_switch() {
     let old = Instant::now() - PROOF_LIFETIME - Duration::from_secs(1);
     let expired = OwnerProof::issue_for_test(
         copy_field_action(id, "password", revision),
-        app.owner_ui.session.epoch().expect("epoch"),
+        app.host.session.epoch().expect("epoch"),
         old,
     );
     assert!(
-        app.owner_ui
+        app.host
             .session
             .copy_field(id, "password", revision, expired)
             .is_err(),
@@ -660,12 +655,8 @@ fn ordinary_copy_revalidates_changes_deletion_lock_and_vault_switch() {
 
     // The password and a custom secret can be copied; setup keys, the passkey key
     // and the username cannot. (Read only.)
-    assert!(
-        app.owner_ui
-            .session
-            .can_copy_field(id, "password", revision)
-    );
-    assert!(app.owner_ui.session.can_copy_field(id, &recovery, revision));
+    assert!(app.host.session.can_copy_field(id, "password", revision));
+    assert!(app.host.session.can_copy_field(id, &recovery, revision));
     for field in [
         otp_field(),
         detail_field_name(OTP_EIGHT),
@@ -673,12 +664,12 @@ fn ordinary_copy_revalidates_changes_deletion_lock_and_vault_switch() {
         "username".into(),
     ] {
         assert!(
-            !app.owner_ui.session.can_copy_field(id, &field, revision),
+            !app.host.session.can_copy_field(id, &field, revision),
             "{field}"
         );
         let proof = proof(&app, copy_field_action(id, &field, revision));
         assert!(
-            app.owner_ui
+            app.host
                 .session
                 .copy_field(id, &field, revision, proof)
                 .is_err(),
@@ -687,12 +678,12 @@ fn ordinary_copy_revalidates_changes_deletion_lock_and_vault_switch() {
     }
     let proof_of_owner = checked_proof(&app, copy_field_action(id, &recovery, revision));
     let value = app
-        .owner_ui
+        .host
         .session
         .copy_field(id, &recovery, revision, proof_of_owner)
         .expect("custom secret");
     assert_eq!(value.as_str(), RECOVERY);
-    assert_eq!(app.owner_ui.session.revealed_value(id, &recovery), None);
+    assert_eq!(app.host.session.revealed_value(id, &recovery), None);
 
     // An otpauth URI in a password, a token or a custom detail is not an ordinary
     // copy; ordinary values copy. (Adds items only; the login stays unchanged.)
@@ -713,7 +704,7 @@ fn ordinary_copy_revalidates_changes_deletion_lock_and_vault_switch() {
                 _ => unreachable!(),
             }
             let item = app
-                .owner_ui
+                .host
                 .session
                 .add(
                     &ItemDraft {
@@ -727,7 +718,7 @@ fn ordinary_copy_revalidates_changes_deletion_lock_and_vault_switch() {
                 )
                 .expect("add synthetic item");
             assert_eq!(
-                app.owner_ui
+                app.host
                     .session
                     .can_copy_field(item.id, field, item.revision),
                 !is_setup,
@@ -735,7 +726,7 @@ fn ordinary_copy_revalidates_changes_deletion_lock_and_vault_switch() {
             );
             let approved = proof(&app, copy_field_action(item.id, field, item.revision));
             let result = app
-                .owner_ui
+                .host
                 .session
                 .copy_field(item.id, field, item.revision, approved);
             if is_setup {
@@ -745,7 +736,7 @@ fn ordinary_copy_revalidates_changes_deletion_lock_and_vault_switch() {
             }
             let custom = detail_field_name("Arbitrary detail");
             assert_eq!(
-                app.owner_ui
+                app.host
                     .session
                     .can_copy_field(item.id, &custom, item.revision),
                 !is_setup,
@@ -753,7 +744,7 @@ fn ordinary_copy_revalidates_changes_deletion_lock_and_vault_switch() {
             );
             let approved = proof(&app, copy_field_action(item.id, &custom, item.revision));
             let result = app
-                .owner_ui
+                .host
                 .session
                 .copy_field(item.id, &custom, item.revision, approved);
             if is_setup {
@@ -766,17 +757,17 @@ fn ordinary_copy_revalidates_changes_deletion_lock_and_vault_switch() {
             }
         }
     }
-    let login_revision = app.owner_ui.session.details(id).expect("details").revision;
+    let login_revision = app.host.session.details(id).expect("details").revision;
     assert_eq!(login_revision, revision, "adding items keeps the login");
     let custom_uri = detail_field_name(OTP_EIGHT);
     assert!(
-        !app.owner_ui
+        !app.host
             .session
             .can_copy_field(id, &custom_uri, login_revision)
     );
     let approved = proof(&app, copy_field_action(id, &custom_uri, login_revision));
     assert_eq!(
-        app.owner_ui
+        app.host
             .session
             .copy_field(id, &custom_uri, login_revision, approved)
             .expect_err("custom URI")
@@ -787,56 +778,47 @@ fn ordinary_copy_revalidates_changes_deletion_lock_and_vault_switch() {
 
     // A copy is checked again after a change, a deletion, a lock and a vault switch.
     let approved = proof(&app, copy_field_action(id, "password", revision));
-    let draft = app
-        .owner_ui
-        .session
-        .details(id)
-        .expect("details")
-        .to_draft();
+    let draft = app.host.session.details(id).expect("details").to_draft();
     let mut secrets = SecretForm::default();
     secrets.password = "changed-synthetic-password".into();
-    app.owner_ui
+    app.host
         .session
         .update(id, revision, &draft, &secrets)
         .expect("update");
-    assert!(
-        !app.owner_ui
-            .session
-            .can_copy_field(id, "password", revision)
-    );
+    assert!(!app.host.session.can_copy_field(id, "password", revision));
     assert_eq!(
-        app.owner_ui
+        app.host
             .session
             .copy_field(id, "password", revision, approved)
             .expect_err("stale")
             .code,
         "stale_item"
     );
-    let revision = app.owner_ui.session.details(id).expect("details").revision;
+    let revision = app.host.session.details(id).expect("details").revision;
     let approved = proof(&app, copy_field_action(id, "password", revision));
-    app.owner_ui.session.lock().expect("lock");
+    app.host.session.lock().expect("lock");
     assert!(
-        app.owner_ui
+        app.host
             .session
             .copy_field(id, "password", revision, approved)
             .is_err()
     );
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     let approved = proof(&app, copy_field_action(id, "password", revision));
-    app.owner_ui.session.delete(id, revision).expect("delete");
+    app.host.session.delete(id, revision).expect("delete");
     assert!(
-        app.owner_ui
+        app.host
             .session
             .copy_field(id, "password", revision, approved)
             .is_err()
     );
     let approved = proof(&app, copy_field_action(id, "password", revision));
-    app.owner_ui
+    app.host
         .session
         .create_file(&dir.path().join("other-synthetic.db"), PASS)
         .expect("new vault");
     assert!(
-        app.owner_ui
+        app.host
             .session
             .copy_field(id, "password", revision, approved)
             .is_err()
@@ -850,29 +832,29 @@ fn auto_lock_uses_normal_lock_path_and_ends_touch_id_window() {
     use crate::desktop::auto_lock::LockPolicy;
     let dir = TempDir::new().unwrap();
     let (mut app, _, _) = app_with_login(&dir);
-    let window = app.owner_ui.session.owner_window.clone();
+    let window = app.host.session.owner_window.clone();
     window.configure(OwnerFrequency::UntilLock);
     window.observe(true);
-    let epoch = app.owner_ui.session.epoch().unwrap();
+    let epoch = app.host.session.epoch().unwrap();
     window.seed(epoch, CheckMethod::TouchId, window.generation());
     let (proof, _) = window.ticket(epoch).unwrap();
     app.owner_ui.passphrase = "synthetic draft".into();
-    app.auto_lock.policy = LockPolicy::Session;
-    app.auto_lock.source.record(Some(0.0), true);
+    app.host.auto_lock.policy = LockPolicy::Session;
+    app.host.auto_lock.source.record(Some(0.0), true);
     app.poll_auto_lock(&egui::Context::default());
-    assert!(app.owner_ui.session.is_locked());
+    assert!(app.host.session.is_locked());
     assert!(app.owner_ui.passphrase.is_empty());
     assert!(!proof.valid());
     assert!(window.ticket(epoch).is_none());
 
     // Never: the vault gets no access expiry, so a vault reader in another thread
     // does not wait for the idle sample that a heartbeat holds.
-    app.owner_ui.session.unlock(PASS).expect("unlock");
-    app.auto_lock.policy = LockPolicy::Never;
+    app.host.session.unlock(PASS).expect("unlock");
+    app.host.auto_lock.policy = LockPolicy::Never;
     app.poll_auto_lock(&egui::Context::default());
-    let source = app.auto_lock.source.clone();
+    let source = app.host.auto_lock.source.clone();
     let sample = source.hold_for_test();
-    let vault = app.owner_ui.session.shared_vault();
+    let vault = app.host.session.shared_vault();
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         let guard = vault.lock().unwrap();

@@ -1,0 +1,69 @@
+//! Runtime services shared by Apassy's native owner shells.
+
+use std::sync::Arc;
+
+/// A service calls this after a change that the owner shell can display.
+pub type Waker = Arc<dyn Fn(Topic) + Send + Sync>;
+
+/// The part of the host that changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Topic {
+    Session,
+    Items,
+    Questions,
+    History,
+    Agents,
+    Devices,
+    Sync,
+    Updates,
+    Settings,
+}
+
+#[cfg(feature = "vault")]
+pub(crate) mod auto_lock;
+#[cfg(feature = "vault")]
+mod brain_host;
+#[cfg(feature = "vault")]
+pub(crate) mod browser;
+#[cfg(feature = "vault")]
+pub(crate) mod companion;
+#[cfg(feature = "vault")]
+mod engine;
+#[cfg(all(test, feature = "vault"))]
+use crate::sync as relay_api;
+#[cfg(all(test, feature = "vault"))]
+#[path = "../../tests/common/fake_relay.rs"]
+pub(crate) mod fake_relay;
+#[cfg(feature = "vault")]
+pub mod inbox;
+#[cfg(feature = "vault")]
+pub(crate) mod node;
+#[cfg(feature = "vault")]
+pub mod notify;
+#[cfg(feature = "vault")]
+pub(crate) mod owner_cli;
+#[cfg(feature = "vault")]
+pub(crate) mod passkey_socket;
+#[cfg(feature = "vault")]
+pub mod question_alerts;
+#[cfg(feature = "vault")]
+pub(crate) mod session_watch;
+#[cfg(feature = "vault")]
+mod sync;
+#[cfg(feature = "vault")]
+pub(crate) mod sync_health;
+#[cfg(feature = "vault")]
+pub(crate) mod sync_worker;
+#[cfg(feature = "vault")]
+pub(crate) mod task;
+#[cfg(feature = "vault")]
+pub mod unlock;
+#[cfg(feature = "vault")]
+pub(crate) mod update;
+#[cfg(feature = "vault")]
+mod vault_list;
+
+#[cfg(feature = "vault")]
+pub(crate) use engine::BrokerState;
+#[cfg(feature = "vault")]
+pub use engine::{Host, HostOptions, NativeState};

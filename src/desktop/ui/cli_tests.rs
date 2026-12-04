@@ -69,11 +69,11 @@ fn next_steps_show_choices_without_registration_and_exclude_archived_items() {
         "the initial panel stays compact"
     );
     assert!(!text.contains(SECRET));
-    assert!(app.owner_ui.session.agents().unwrap().is_empty());
+    assert!(app.host.session.agents().unwrap().is_empty());
     assert!(app.owner_ui.fresh_token.is_none());
     assert!(app.ui.sheet.is_none());
 
-    app.owner_ui.session.archive(item).unwrap();
+    app.host.session.archive(item).unwrap();
     let text = next_steps_text(&mut app, &ctx);
     assert!(
         text.contains(concat!(
@@ -82,7 +82,7 @@ fn next_steps_show_choices_without_registration_and_exclude_archived_items() {
         )),
         "{text}"
     );
-    app.owner_ui.session.lock().unwrap();
+    app.host.session.lock().unwrap();
     let text = next_steps_text(&mut app, &ctx);
     assert!(
         text.is_empty(),
@@ -110,7 +110,7 @@ fn next_steps_distinguish_a_cli_session_from_a_successful_agent_request() {
     assert!(text.contains("apassy status"), "{text}");
     assert!(!text.contains("Host connected"));
     assert!(!text.contains(&token));
-    assert!(app.owner_ui.session.agents().unwrap().is_empty());
+    assert!(app.host.session.agents().unwrap().is_empty());
 }
 
 fn ask(
@@ -292,7 +292,7 @@ fn login_asks_the_owner_and_a_lock_ends_the_session() {
     // Lock needs no session, and it ends every session.
     let locked = now(&ask(&mut app, &ctx, None, Command::Lock));
     assert!(locked.ok);
-    assert!(app.owner_ui.session.is_locked());
+    assert!(app.host.session.is_locked());
     let after = run(&mut app, &ctx, &token, Command::AgentList);
     assert_eq!(after.code, "session_required");
 
@@ -310,14 +310,14 @@ fn login_needs_a_fresh_check_inside_the_owner_window() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, item) = unlocked_app_with_item(&dir);
     let ctx = egui::Context::default();
-    let window = app.owner_ui.session.owner_window.clone();
+    let window = app.host.session.owner_window.clone();
     window.configure(OwnerFrequency::FiveMinutes);
     window.observe(true);
     // An unlock is a fresh check, and it seeds the configured window.
-    app.owner_ui.session.lock().unwrap();
-    app.owner_ui.session.unlock(PASS).unwrap();
+    app.host.session.lock().unwrap();
+    app.host.session.unlock(PASS).unwrap();
     window.observe(true);
-    let epoch = app.owner_ui.session.epoch().unwrap();
+    let epoch = app.host.session.epoch().unwrap();
     assert!(window.ticket(epoch).is_some(), "the window is open");
     assert!(
         app.owner_gate()
@@ -344,10 +344,10 @@ fn login_needs_a_fresh_check_inside_the_owner_window() {
         "the login opens its own owner check"
     );
     assert!(answer.try_recv().is_err(), "no token without the check");
-    assert_eq!(app.cli.session_count(), 0);
+    assert_eq!(app.host.cli.session_count(), 0);
     app.close_owner_check(Some(&ctx));
     assert_eq!(now(&answer).code, "cancelled");
-    assert_eq!(app.cli.session_count(), 0);
+    assert_eq!(app.host.cli.session_count(), 0);
 
     // The normal flow: a fresh passphrase check gives a session, which still ends
     // after 30 idle minutes.
@@ -375,7 +375,7 @@ fn a_cancel_or_a_second_request_answers_the_command_line() {
     let cancelled = first.try_recv().expect("an answer after the cancel");
     assert_eq!(cancelled.code, "cancelled");
     assert!(app.owner.check.is_none());
-    assert_eq!(app.cli.session_count(), 0);
+    assert_eq!(app.host.cli.session_count(), 0);
 
     // A check from the window that replaces a command-line check also answers it.
     let third = ask(&mut app, &ctx, None, Command::Login);
@@ -509,7 +509,7 @@ fn items_round_trip_and_no_answer_holds_a_value() {
     );
     assert!(edited.ok, "{edited:?}");
     let vault_value = app
-        .owner_ui
+        .host
         .session
         .shared_vault()
         .lock()
@@ -614,7 +614,7 @@ fn items_round_trip_and_no_answer_holds_a_value() {
     app.confirm_owner_now(OwnerCheck::passphrase(PASS))
         .expect("owner check");
     assert!(answer.try_recv().expect("answer").ok);
-    assert!(!app.owner_ui.session.is_archived(id).unwrap());
+    assert!(!app.host.session.is_archived(id).unwrap());
 
     let ambiguous_add = run(
         &mut app,
@@ -716,17 +716,11 @@ fn agents_variables_and_grants_ask_the_owner_for_each_change() {
         early.try_recv().is_err(),
         "the grant waits for the owner check"
     );
-    assert!(
-        app.owner_ui
-            .session
-            .exec_grants(agent_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(app.host.session.exec_grants(agent_id).unwrap().is_empty());
     app.confirm_owner_now(OwnerCheck::passphrase(PASS))
         .expect("owner check");
     assert!(early.try_recv().expect("grant answer").ok);
-    assert!(app.owner_ui.session.env_binding(item_id).unwrap().is_none());
+    assert!(app.host.session.env_binding(item_id).unwrap().is_none());
 
     let bad_name = run(
         &mut app,
@@ -926,10 +920,10 @@ fn backup_locks_and_restore_opens_the_sheet() {
     );
     assert!(done.ok, "{done:?}");
     assert!(backup.is_file());
-    assert!(app.owner_ui.session.is_locked(), "a backup locks the vault");
-    assert_eq!(app.cli.session_count(), 0);
+    assert!(app.host.session.is_locked(), "a backup locks the vault");
+    assert_eq!(app.host.cli.session_count(), 0);
 
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     let token = login(&mut app, &ctx);
     let restore = run(
         &mut app,
@@ -975,7 +969,7 @@ fn passphrase_change_from_the_command_line() {
     );
     assert!(changed.ok, "{changed:?}");
     assert_eq!(
-        app.cli.session_count(),
+        app.host.cli.session_count(),
         0,
         "a passphrase change ends the sessions"
     );
@@ -992,7 +986,7 @@ fn the_owner_socket_answers_through_the_ui_thread() {
     let ctx = egui::Context::default();
     let socket = socket_dir(&dir).with_file_name("owner.sock");
     app.start_cli(&socket, &ctx);
-    assert!(app.cli.problem.is_none(), "{:?}", app.cli.problem);
+    assert!(app.host.cli.problem.is_none(), "{:?}", app.host.cli.problem);
     let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 
@@ -1013,9 +1007,9 @@ fn the_owner_socket_answers_through_the_ui_thread() {
     // A second app cannot take the socket of a running one.
     let mut other = DesktopApp::new();
     other.start_cli(&socket, &ctx);
-    assert!(other.cli.problem.is_some());
+    assert!(other.host.cli.problem.is_some());
 
-    app.cli.stop();
+    app.host.cli.stop();
     assert!(!socket.exists(), "stop removes the socket file");
     let refused = crate::owner::client::send(&socket, None, Command::Status);
     assert!(matches!(
@@ -1115,11 +1109,11 @@ fn the_command_line_program_drives_the_app() {
         "--dry-run",
     ]);
     assert_eq!(program(&mut app, &ctx, &import, Some(&token)), 0);
-    let before = app.owner_ui.session.search("").unwrap().len();
+    let before = app.host.session.search("").unwrap().len();
     assert_eq!(before, 1, "a dry run adds nothing");
     let import = with(&["import", env_path.as_str(), "--project", "billing"]);
     assert_eq!(program(&mut app, &ctx, &import, Some(&token)), 0);
-    let items = app.owner_ui.session.search("").unwrap();
+    let items = app.host.session.search("").unwrap();
     assert_eq!(items.len(), 3);
     assert!(
         items
@@ -1128,7 +1122,7 @@ fn the_command_line_program_drives_the_app() {
     );
     // A second import leaves out the names that exist.
     assert_eq!(program(&mut app, &ctx, &import, Some(&token)), 0);
-    assert_eq!(app.owner_ui.session.search("").unwrap().len(), 3);
+    assert_eq!(app.host.session.search("").unwrap().len(), 3);
 
     assert_eq!(
         program(
@@ -1148,7 +1142,7 @@ fn the_command_line_program_drives_the_app() {
         ),
         0
     );
-    assert_eq!(app.owner_ui.session.search("").unwrap().len(), 2);
+    assert_eq!(app.host.session.search("").unwrap().len(), 2);
     assert_eq!(
         program(
             &mut app,
@@ -1158,7 +1152,7 @@ fn the_command_line_program_drives_the_app() {
         ),
         0
     );
-    assert_eq!(app.owner_ui.session.agents().unwrap()[0].name, "Test agent");
+    assert_eq!(app.host.session.agents().unwrap()[0].name, "Test agent");
     for words in [
         &["agent", "list"][..],
         &["agent", "show", "Test agent"],
@@ -1192,7 +1186,7 @@ fn the_command_line_program_drives_the_app() {
         0o600
     );
     assert_eq!(program(&mut app, &ctx, &with(&["lock"]), None), 0);
-    assert!(app.owner_ui.session.is_locked());
+    assert!(app.host.session.is_locked());
 }
 
 /// Add an API key from the command line. Returns its ID.
@@ -1225,7 +1219,7 @@ fn bind(item_id: u64, name: &str) -> crate::owner::wire::VariableInput {
 
 /// The variables of the vault: (item ID, variable).
 fn bound_variables(app: &DesktopApp) -> Vec<(u64, String)> {
-    app.owner_ui
+    app.host
         .session
         .env_bound_items()
         .unwrap()
@@ -1413,7 +1407,7 @@ mod batch_setup_keys {
     const SEED: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 
     fn replace_token(app: &DesktopApp, item_id: u64) {
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let mut slot = shared.lock().unwrap();
         let vault = slot.as_mut().unwrap();
         let details = vault.details(item_id).unwrap();
@@ -1548,7 +1542,7 @@ fn import_bind_binds_the_keys_of_a_env_file_with_one_check() {
         program_with_checks(&mut app, &ctx, &words(&plain, false), &token, true),
         (0, 0)
     );
-    assert_eq!(app.owner_ui.session.search("PLAIN_KEY").unwrap().len(), 1);
+    assert_eq!(app.host.session.search("PLAIN_KEY").unwrap().len(), 1);
     assert!(bound_variables(&app).is_empty());
 
     // A cancel adds the items and binds nothing.
@@ -1560,10 +1554,7 @@ fn import_bind_binds_the_keys_of_a_env_file_with_one_check() {
         program_with_checks(&mut app, &ctx, &json, &token, false),
         (1, 1)
     );
-    assert_eq!(
-        app.owner_ui.session.search("CANCELLED_KEY").unwrap().len(),
-        1
-    );
+    assert_eq!(app.host.session.search("CANCELLED_KEY").unwrap().len(), 1);
     assert!(bound_variables(&app).is_empty());
 
     // A name of another item, a system name, and a lowercase name are refused. The
@@ -1611,7 +1602,7 @@ fn import_bind_binds_the_keys_of_a_env_file_with_one_check() {
     );
     for name in ["TAKEN_KEY", "PATH", "lower_key"] {
         assert_eq!(
-            app.owner_ui.session.search(name).unwrap().len(),
+            app.host.session.search(name).unwrap().len(),
             1,
             "{name} is added"
         );
@@ -1639,7 +1630,7 @@ fn add_detects_and_adds_each_credential_of_a_paste() {
     let refused = now(&ask(&mut app, &ctx, None, paste(&env, None, false)));
     assert_eq!(refused.code, "session_required");
     let token = login(&mut app, &ctx);
-    assert_eq!(app.owner_ui.session.search("").unwrap().len(), 1);
+    assert_eq!(app.host.session.search("").unwrap().len(), 1);
 
     let response = run(&mut app, &ctx, &token, paste(&env, None, false));
     assert!(response.ok, "{response:?}");
@@ -1662,7 +1653,7 @@ fn add_detects_and_adds_each_credential_of_a_paste() {
         ]
     );
     assert_eq!(items[1].kind, CredentialKind::Database);
-    assert_eq!(app.owner_ui.session.search("").unwrap().len(), 4);
+    assert_eq!(app.host.session.search("").unwrap().len(), 4);
 
     // The same key again: a numbered title, and the variable of the first one stays.
     let again = run(&mut app, &ctx, &token, paste(anthropic, None, false));
@@ -1688,7 +1679,7 @@ fn add_detects_and_adds_each_credential_of_a_paste() {
     assert_eq!(missing.code, "not_found");
     assert!(missing.message.contains("Work"), "{}", missing.message);
     assert!(missing.message.contains("--create-folder"));
-    assert_eq!(app.owner_ui.session.search("").unwrap().len(), 5);
+    assert_eq!(app.host.session.search("").unwrap().len(), 5);
     let placed = run(
         &mut app,
         &ctx,
@@ -1713,7 +1704,7 @@ fn add_detects_and_adds_each_credential_of_a_paste() {
     };
     assert_eq!(items[0].folder, "Work / Acme");
     let folders = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.folders().unwrap())
         .unwrap();
@@ -1722,7 +1713,7 @@ fn add_detects_and_adds_each_credential_of_a_paste() {
     // A text without a credential.
     let nothing = run(&mut app, &ctx, &token, paste("   ", None, false));
     assert_eq!(nothing.code, "invalid_input");
-    assert_eq!(app.owner_ui.session.search("").unwrap().len(), 7);
+    assert_eq!(app.host.session.search("").unwrap().len(), 7);
 }
 
 #[test]
@@ -1732,7 +1723,7 @@ fn owner_window_backup_export_and_token_issue_reuse() {
     let (mut app, _) = unlocked_app_with_item(&dir);
     let ctx = egui::Context::default();
     let token = login(&mut app, &ctx);
-    let window = app.owner_ui.session.owner_window.clone();
+    let window = app.host.session.owner_window.clone();
     window.configure(OwnerFrequency::OneHour);
     for command in [
         Command::DecisionExport,
@@ -1745,7 +1736,7 @@ fn owner_window_backup_export_and_token_issue_reuse() {
     ] {
         window.observe(true);
         window.seed(
-            app.owner_ui.session.epoch().unwrap(),
+            app.host.session.epoch().unwrap(),
             CheckMethod::TouchId,
             window.generation(),
         );
@@ -1770,7 +1761,7 @@ fn terminal_setup_checks_catalog_consent_without_widening_existing_agents() {
             Command::AgentConnect { name: name.into() },
         );
         assert!(
-            app.owner_ui
+            app.host
                 .session
                 .agents()
                 .unwrap()
@@ -1790,7 +1781,7 @@ fn terminal_setup_checks_catalog_consent_without_widening_existing_agents() {
             panic!("no connected agent")
         };
         let visible = app
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| vault.visible_items_for_agent(agent.id))
             .unwrap()
@@ -1829,13 +1820,13 @@ fn terminal_setup_checks_catalog_consent_without_widening_existing_agents() {
         .ok
     );
     let visible = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.visible_items_for_agent(agent.id))
         .unwrap()
         .unwrap();
     assert!(visible.unwrap().is_empty());
-    assert_eq!(app.owner_ui.session.agents().unwrap().len(), 3);
+    assert_eq!(app.host.session.agents().unwrap().len(), 3);
 }
 
 #[test]
@@ -1853,12 +1844,12 @@ fn raw_registration_proof_cannot_connect_the_full_catalog() {
         )
         .unwrap();
     assert!(
-        app.owner_ui
+        app.host
             .session
             .register_setup_agent_checked("Synthetic", true, proof)
             .is_err()
     );
-    assert!(app.owner_ui.session.agents().unwrap().is_empty());
+    assert!(app.host.session.agents().unwrap().is_empty());
 }
 
 #[test]
@@ -1928,11 +1919,11 @@ fn cli_code_uses_global_window_after_owner_confirmation() {
         !app.status_text
             .contains(json["data"]["code"].as_str().unwrap())
     );
-    let window = app.owner_ui.session.owner_window.clone();
+    let window = app.host.session.owner_window.clone();
     window.configure(OwnerFrequency::OneMinute);
     window.observe(true);
     window.seed(
-        app.owner_ui.session.epoch().unwrap(),
+        app.host.session.epoch().unwrap(),
         CheckMethod::Passphrase,
         window.generation(),
     );

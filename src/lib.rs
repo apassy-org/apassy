@@ -56,6 +56,9 @@ pub mod relay {
 #[cfg(feature = "desktop")]
 pub mod desktop;
 
+#[cfg(feature = "host")]
+pub mod host;
+
 /// Process isolation outside Seatbelt: the bubblewrap sandbox of Linux (ADR 0011
 /// stage 2, ADR 0037 stage 8). It needs no feature, so `apassy-sandbox` uses it.
 pub mod isolation;

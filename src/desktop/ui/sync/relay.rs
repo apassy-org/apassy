@@ -723,10 +723,6 @@ impl Departed {
 /// The relay part of the sync state of the app.
 #[derive(Default)]
 pub(crate) struct RelayUi {
-    /// The relay sync of each listed vault, by list ID. A clone shares the key and the
-    /// access token in memory, so the window, the worker, and the step before a lock
-    /// sign in once.
-    cache: Mutex<BTreeMap<String, RelaySync>>,
     /// The source of "Use a vault from another Mac".
     pub(crate) source: OpenSource,
     /// The way of the "Apassy relay" sheet.
@@ -1464,7 +1460,8 @@ fn same_file(relay: &RelaySync) -> impl Fn(&Vault) -> bool + Send + 'static {
 impl DesktopApp {
     /// Whether the listed vault `id` syncs through the relay.
     pub(crate) fn is_relay(&self, id: &str) -> bool {
-        self.vault_list
+        self.host
+            .vault_list
             .registry
             .get(id)
             .is_some_and(|entry| entry.sync_relay().is_some())
@@ -1475,7 +1472,7 @@ impl DesktopApp {
     /// call of the vault fails at once, so the window offers only turning relay sync
     /// off: no "Sync Now", "Add a Device…", "Devices…", "Check again", or "Refresh".
     pub(crate) fn relay_removed(&self, id: &str) -> bool {
-        lock(&self.sync.relay.cache)
+        lock(&self.host.sync.relay_cache)
             .get(id)
             .is_some_and(RelaySync::is_removed)
     }
@@ -1484,7 +1481,7 @@ impl DesktopApp {
     /// recovery ([`RelaySync::store_deleted`], [`Self::relay_note_deleted_stores`]). Its row
     /// then offers only [`SYNC_AGAIN`].
     pub(crate) fn relay_store_deleted(&self, id: &str) -> Option<StoreDeleted> {
-        lock(&self.sync.relay.cache)
+        lock(&self.host.sync.relay_cache)
             .get(id)
             .and_then(RelaySync::store_deleted)
     }
@@ -1497,6 +1494,7 @@ impl DesktopApp {
     pub(crate) fn relay_note_deleted_stores(&mut self) {
         let file = self.ui.connect.live.session().account_state();
         let ids: Vec<String> = self
+            .host
             .vault_list
             .registry
             .entries()
@@ -1546,6 +1544,7 @@ impl DesktopApp {
     /// lists its team among the stores of the account.
     pub(crate) fn syncs_on_connect(&self, id: &str) -> bool {
         let Some(link) = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -1558,7 +1557,7 @@ impl DesktopApp {
 
     /// What the relay sync of `id` and Shared Vaults show now, without the vault list.
     fn relay_shows_connect(&self, id: &str, team_id: &str) -> bool {
-        lock(&self.sync.relay.cache)
+        lock(&self.host.sync.relay_cache)
             .get(id)
             .is_some_and(RelaySync::uses_account_key)
             || self.ui.connect.share.lists_store(team_id)
@@ -1569,6 +1568,7 @@ impl DesktopApp {
     /// that is not open, and before the first sync.
     pub(crate) fn relay_note_connect(&mut self, id: &str) {
         let Some(team) = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -1582,6 +1582,7 @@ impl DesktopApp {
             return;
         }
         if let Some(link) = self
+            .host
             .vault_list
             .registry
             .entry_mut(id)
@@ -1594,23 +1595,12 @@ impl DesktopApp {
     }
 
     pub(crate) fn relay_of(&self, id: &str) -> Option<RelaySync> {
-        let entry = self.vault_list.registry.get(id)?;
-        let link = entry.sync_relay()?;
-        let state = entry.sync_state()?;
-        let config =
-            RelayConfig::for_link(&self.vault_list.data_dir, &entry.path, link, state).ok()?;
-        let mut cache = lock(&self.sync.relay.cache);
-        if let Some(sync) = cache.get(id).filter(|sync| *sync.config() == config) {
-            return Some(sync.clone());
-        }
-        let sync = RelaySync::new(config);
-        cache.insert(id.to_owned(), sync.clone());
-        Some(sync)
+        self.host.relay_of(id)
     }
 
     /// Whether the open vault `id` is unlocked.
     fn relay_open(&self, id: &str) -> bool {
-        self.vault_list.current.as_deref() == Some(id) && !self.owner_ui.session.is_locked()
+        self.host.vault_list.current.as_deref() == Some(id) && !self.host.session.is_locked()
     }
 
     /// The relay sync of the open, unlocked vault `id` with its device key in memory,
@@ -1621,7 +1611,7 @@ impl DesktopApp {
             return Err(SyncError::Vault(VaultErrorKind::Locked));
         }
         let relay = self.relay_of(id).ok_or(SyncError::NotEnabled)?;
-        self.owner_ui
+        self.host
             .session
             .with_vault(|vault| relay.session(vault).map(|_| ()))
             .unwrap_or(Err(SyncError::Vault(VaultErrorKind::NotFound)))?;
@@ -1630,7 +1620,7 @@ impl DesktopApp {
 
     /// The shared vault slot for a `*_shared` call of the engine.
     fn relay_slot(&self) -> SharedVault {
-        self.owner_ui.session.shared_vault()
+        self.host.session.shared_vault()
     }
 
     /// Whether the relay call `job` of the vault `id` runs.
@@ -1677,11 +1667,12 @@ impl DesktopApp {
     /// transfer.
     pub(crate) fn relay_forget_keys(&mut self) {
         let open = self
+            .host
             .vault_list
             .current
             .clone()
-            .filter(|_| !self.owner_ui.session.is_locked());
-        for (id, relay) in lock(&self.sync.relay.cache).iter() {
+            .filter(|_| !self.host.session.is_locked());
+        for (id, relay) in lock(&self.host.sync.relay_cache).iter() {
             if open.as_ref() != Some(id) {
                 relay.forget();
             }
@@ -1764,7 +1755,7 @@ impl DesktopApp {
         }
         let account = self.ui.connect.live.sync_account();
         if let Some(account) = &account {
-            for relay in lock(&self.sync.relay.cache).values() {
+            for relay in lock(&self.host.sync.relay_cache).values() {
                 if let Some(signer) = &account.signer {
                     relay.set_account_signers(Some(account.signers.clone()));
                     relay.set_account_signer(Some(Arc::clone(signer)));
@@ -1775,7 +1766,8 @@ impl DesktopApp {
             }
             self.relay_take_list(account);
         }
-        self.sync
+        self.host
+            .sync
             .worker
             .set_account(account.map(|account| Arc::clone(&account.account)));
     }
@@ -2044,6 +2036,7 @@ impl DesktopApp {
                         matches!(sheet, SyncSheet::NewPassphrase { .. })
                     });
                     let name = self
+                        .host
                         .vault_list
                         .registry
                         .get(id)
@@ -2069,7 +2062,7 @@ impl DesktopApp {
                         }
                         Err(error) => {
                             // The worker syncs again after its wait.
-                            self.sync.worker.reset();
+                            self.host.sync.worker.reset();
                             self.sync_set_status(id, UiStatus::from_error(error));
                             self.set_note(format!(
                                 "{done} The sync after it did not finish: {error}. Apassy tries again."
@@ -2178,6 +2171,7 @@ impl DesktopApp {
             Reply::Registered(names) => {
                 if !names.is_empty() {
                     let vault = self
+                        .host
                         .vault_list
                         .registry
                         .get(id)
@@ -2352,7 +2346,7 @@ impl DesktopApp {
 
     /// The vault `id` matches the relay now: the worker starts its schedule again.
     fn relay_synced_status(&mut self, id: &str) {
-        self.sync.worker.reset();
+        self.host.sync.worker.reset();
         self.sync.shown_failure = None;
         self.sync.relay.forget_receipt(id);
         let last = self
@@ -2382,7 +2376,7 @@ impl DesktopApp {
                     self.sync.relay.url_input.clear();
                 }
                 if let Some(Some(pending)) = self
-                    .owner_ui
+                    .host
                     .session
                     .with_vault(|vault| vault.pending_connect().ok().flatten())
                 {
@@ -2490,11 +2484,11 @@ impl DesktopApp {
         let open = self.relay_open(id);
         {
             let _runs = relay.stop_runs();
-            let op = self.sync.worker.op_lock();
+            let op = self.host.sync.worker.op_lock();
             let _op = lock(&op);
             let removed = open
                 && self
-                    .owner_ui
+                    .host
                     .session
                     .with_vault(|vault| relay.disable(Some(vault)))
                     .is_some_and(|result| result.is_ok());
@@ -2503,7 +2497,7 @@ impl DesktopApp {
             }
         }
         relay.forget();
-        lock(&self.sync.relay.cache).remove(id);
+        lock(&self.host.sync.relay_cache).remove(id);
         self.sync.relay.received.remove(id);
         self.sync.relay.receipts_read.remove(id);
     }
@@ -2775,9 +2769,9 @@ impl DesktopApp {
     /// The relay sync of the vault `id` under its own state name, also when the vault
     /// list no longer names a relay (a move after its old copy went).
     fn relay_old_of(&self, id: &str) -> Option<RelaySync> {
-        let entry = self.vault_list.registry.get(id)?;
+        let entry = self.host.vault_list.registry.get(id)?;
         Some(RelaySync::new(RelayConfig::in_data_dir(
-            &self.vault_list.data_dir,
+            &self.host.vault_list.data_dir,
             &entry.path,
             DEFAULT_RELAY_URL,
             &entry.id,
@@ -2842,6 +2836,7 @@ impl DesktopApp {
         result: Result<crate::sync::ConnectEnableReport, crate::sync::MoveFailure>,
     ) {
         let name = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -2867,10 +2862,10 @@ impl DesktopApp {
             Err(failure) => {
                 if failure.step == Some(crate::sync::MoveStep::OldDeleted) {
                     // The old sync is off: the vault list no longer names the old relay.
-                    if let Some(listed) = self.vault_list.registry.entry_mut(id) {
+                    if let Some(listed) = self.host.vault_list.registry.entry_mut(id) {
                         listed.sync = None;
                     }
-                    lock(&self.sync.relay.cache).remove(id);
+                    lock(&self.host.sync.relay_cache).remove(id);
                     self.save_vault_list();
                     self.sync_track_open_vault();
                     self.sync_refresh();
@@ -2898,6 +2893,7 @@ impl DesktopApp {
             return;
         };
         let vault_name = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -2929,7 +2925,7 @@ impl DesktopApp {
         };
         self.sync.relay.undo = None;
         let (Some(epoch), Some(old), Some(account)) = (
-            self.owner_ui.session.epoch(),
+            self.host.session.epoch(),
             self.relay_of(&id).or_else(|| self.relay_old_of(&id)),
             self.ui.connect.live.sync_account(),
         ) else {
@@ -2956,7 +2952,7 @@ impl DesktopApp {
         &mut self,
     ) -> Option<crate::desktop::ui::connect::live::SyncAccount> {
         let account = self.ui.connect.live.sync_account()?;
-        for relay in lock(&self.sync.relay.cache).values() {
+        for relay in lock(&self.host.sync.relay_cache).values() {
             if let Some(signer) = &account.signer {
                 relay.set_account_signers(Some(account.signers.clone()));
                 relay.set_account_signer(Some(Arc::clone(signer)));
@@ -3017,7 +3013,7 @@ impl DesktopApp {
     fn relay_staged(&self, entry: &VaultEntry, url: &RelayUrl) -> RelaySync {
         let relay = RelaySync::new(
             RelayConfig::in_data_dir(
-                &self.vault_list.data_dir,
+                &self.host.vault_list.data_dir,
                 &entry.path,
                 url.as_str(),
                 &format!("{}{STAGED}", entry.id),
@@ -3039,6 +3035,7 @@ impl DesktopApp {
         before: Option<SyncLink>,
     ) -> Result<RelaySync, String> {
         let entry = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -3048,7 +3045,7 @@ impl DesktopApp {
         if entry.sync != before {
             let removed = self.relay_open(id)
                 && self
-                    .owner_ui
+                    .host
                     .session
                     .with_vault(|vault| staged.disable(Some(vault)))
                     .is_some_and(|result| result.is_ok());
@@ -3072,7 +3069,7 @@ impl DesktopApp {
         // The trust of the staged relay (a pinned node) goes with it.
         let relay = RelaySync::new(
             RelayConfig::in_data_dir(
-                &self.vault_list.data_dir,
+                &self.host.vault_list.data_dir,
                 &entry.path,
                 &staged.config().url,
                 &entry.id,
@@ -3080,7 +3077,7 @@ impl DesktopApp {
             .with_trust(staged.config().trust, &staged.config().alt),
         );
         let moved = {
-            let op = self.sync.worker.op_lock();
+            let op = self.host.sync.worker.op_lock();
             let _op = lock(&op);
             std::fs::rename(&staged.config().state_path, &relay.config().state_path)
         };
@@ -3096,6 +3093,7 @@ impl DesktopApp {
     /// The open, unlocked vault `id`, for turning on relay sync.
     fn relay_target(&self, id: &str) -> Result<VaultEntry, String> {
         let entry = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -3118,10 +3116,10 @@ impl DesktopApp {
     ) {
         let mut link = link;
         link.connect = relay.uses_account_key();
-        if let Some(listed) = self.vault_list.registry.entry_mut(id) {
+        if let Some(listed) = self.host.vault_list.registry.entry_mut(id) {
             listed.sync = Some(SyncLink::relay(id, link));
         }
-        lock(&self.sync.relay.cache).insert(id.to_owned(), relay);
+        lock(&self.host.sync.relay_cache).insert(id.to_owned(), relay);
         self.save_vault_list();
         self.relay_share_connect();
         self.sync_track_open_vault();
@@ -3255,6 +3253,7 @@ impl DesktopApp {
         switch_to: Option<PathBuf>,
     ) -> Result<(), String> {
         let entry = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -3328,6 +3327,7 @@ impl DesktopApp {
     /// and the message says what stays on the relay.
     fn relay_turned_off(&mut self, id: &str, left: Left, switch_to: Option<PathBuf>) {
         let name = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -3479,6 +3479,7 @@ impl DesktopApp {
     /// none.
     fn relay_keep_receipts(&mut self, id: &str, receipts: Vec<Receipt>) {
         let own = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -3536,7 +3537,7 @@ impl DesktopApp {
         let Some(asked) = account.verified_at else {
             return;
         };
-        let ids: Vec<String> = lock(&self.sync.relay.cache).keys().cloned().collect();
+        let ids: Vec<String> = lock(&self.host.sync.relay_cache).keys().cloned().collect();
         for id in ids {
             // A store shared between accounts: Shared Vaults reads the lists of the other
             // accounts too, and notes them after the quiet time of the head
@@ -3628,6 +3629,7 @@ impl DesktopApp {
             return;
         };
         let vault_name = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -3663,7 +3665,7 @@ impl DesktopApp {
             return;
         };
         self.sync.relay.departed_check = None;
-        let Some(epoch) = self.owner_ui.session.epoch() else {
+        let Some(epoch) = self.host.session.epoch() else {
             self.set_err("Unlock the vault first. Nothing changed.");
             return;
         };
@@ -3802,6 +3804,7 @@ impl DesktopApp {
             return;
         };
         let vault_name = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -3841,7 +3844,7 @@ impl DesktopApp {
             return;
         };
         self.sync.relay.use_copy_check = None;
-        let Some(epoch) = self.owner_ui.session.epoch() else {
+        let Some(epoch) = self.host.session.epoch() else {
             self.set_err("Unlock the vault first. Nothing changed.");
             return;
         };
@@ -3993,7 +3996,7 @@ impl DesktopApp {
         if !self.relay_open(id) {
             return Err(call_error(SyncError::Vault(VaultErrorKind::Locked)));
         }
-        self.owner_ui
+        self.host
             .session
             .with_vault(|vault| crate::relay::membership::questions_membership(vault))
             .and_then(|found| found.ok().flatten())
@@ -4115,7 +4118,7 @@ impl DesktopApp {
             },
         };
         let checked = self
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| proof.check(&expected, &vault.epoch()));
         match checked {
@@ -4205,7 +4208,7 @@ impl DesktopApp {
                             .map(|client| client.team_id().to_owned());
                         if let Some(team) = team {
                             let sealed = self
-                                .owner_ui
+                                .host
                                 .session
                                 .with_vault(|vault| channel.seal(vault, &team, &link.public_key));
                             match sealed {
@@ -4301,7 +4304,7 @@ impl DesktopApp {
             return Some(Err(SyncError::Vault(VaultErrorKind::Locked)));
         }
         let mut older = Vec::new();
-        let written = self.owner_ui.session.with_vault(|vault| {
+        let written = self.host.session.with_vault(|vault| {
             let team = match via_team {
                 Some(team) => team,
                 None => vault.relay_device()?.ok_or(SyncError::NotEnabled)?.team_id,
@@ -4467,7 +4470,7 @@ impl DesktopApp {
                 Some(account) => Some(account),
                 // The start screen: the session opens for this step there, and the link
                 // goes on when it is open.
-                None if self.owner_ui.session.epoch().is_none() => {
+                None if self.host.session.epoch().is_none() => {
                     self.sync.relay.join_error = Some(CONNECT_OPEN_SIGNING_IN.to_owned());
                     self.connect_open_for_link(target, ctx);
                     return;
@@ -4720,7 +4723,7 @@ impl DesktopApp {
                     joined.team().clone_into(&mut team);
                     match &target {
                         None => {
-                            let work = self.vault_list.data_dir.join("sync");
+                            let work = self.host.vault_list.data_dir.join("sync");
                             let device = Arc::clone(&joined);
                             let slot = self.ui.connect.live.session().slot();
                             let task = Task::spawn(ctx.cloned(), move || {
@@ -4761,7 +4764,7 @@ impl DesktopApp {
                 TaskPoll::Done(Ok(joined)) => {
                     self.relay_take_join_names();
                     let joined = Arc::new(joined);
-                    let work = self.vault_list.data_dir.join("sync");
+                    let work = self.host.vault_list.data_dir.join("sync");
                     let device = Arc::clone(&joined);
                     let slot = self.ui.connect.live.session().slot();
                     let task = Task::spawn(ctx.cloned(), move || {
@@ -4821,7 +4824,7 @@ impl DesktopApp {
                 TaskPoll::Done(Ok(Some(joined))) => match &target {
                     None => {
                         let joined = Arc::new(joined);
-                        let work = self.vault_list.data_dir.join("sync");
+                        let work = self.host.vault_list.data_dir.join("sync");
                         let device = Arc::clone(&joined);
                         let task = Task::spawn(ctx.cloned(), move || device.download(&work));
                         Some(Phase::Downloading { joined, task })
@@ -4871,7 +4874,7 @@ impl DesktopApp {
             Phase::Downloading { joined, task } => match task.poll() {
                 TaskPoll::Waiting => Some(Phase::Downloading { joined, task }),
                 TaskPoll::Done(Ok(download)) => {
-                    self.vault_list.name_input = self.vault_list.registry.free_name(&team);
+                    self.vault_name_input = self.host.vault_list.registry.free_name(&team);
                     self.owner_ui.passphrase.zeroize();
                     if let Some(ctx) = ctx {
                         forget_secret_field(ctx, VAULT_PASSPHRASE_FIELD);
@@ -4942,7 +4945,7 @@ impl DesktopApp {
                     self.relay_ask_without_history(&joined, &head, &device, ctx);
                 }
                 if self.relay_without_history_approved(&head) {
-                    let work = self.vault_list.data_dir.join("sync");
+                    let work = self.host.vault_list.data_dir.join("sync");
                     let device = Arc::clone(&joined);
                     let task = Task::spawn(ctx.cloned(), move || {
                         device.download_without_history(&work, &head)
@@ -5021,7 +5024,7 @@ impl DesktopApp {
             let account = self.ui.connect.live.sync_account()?;
             // The vault ids of the list are in their sync states; a vault without sync
             // shows its store, and the adoption refuses a second copy of the same vault.
-            let known: Vec<String> = lock(&self.sync.relay.cache)
+            let known: Vec<String> = lock(&self.host.sync.relay_cache)
                 .values()
                 .filter_map(|relay| relay.state().ok().flatten().map(|state| state.vault_id))
                 .collect();
@@ -5124,7 +5127,7 @@ impl DesktopApp {
             self.set_err("Type the passphrase of the vault.");
             return;
         }
-        let mut registry = self.vault_list.registry.clone();
+        let mut registry = self.host.vault_list.registry.clone();
         let id = match registry.add(&name, &path, vaults::now()) {
             Ok(id) => id,
             Err(error) => {
@@ -5146,7 +5149,7 @@ impl DesktopApp {
         // The address of the confirmed device: a pinned link keeps its pin and
         // alternatives with the sync of the new vault (node-pairing-v1 section 9).
         let relay = RelaySync::new(
-            RelayConfig::in_data_dir(&self.vault_list.data_dir, &path, &url, &id)
+            RelayConfig::in_data_dir(&self.host.vault_list.data_dir, &path, &url, &id)
                 .with_url_trust(joined.member().url()),
         );
         let passphrase = passphrase.into_zeroizing();
@@ -5217,20 +5220,20 @@ impl DesktopApp {
             link.connect = store_join || relay.uses_account_key();
             entry.sync = Some(SyncLink::relay(&id, link));
         }
-        lock(&self.sync.relay.cache).insert(id.clone(), relay);
-        self.vault_list.registry = registry;
+        lock(&self.host.sync.relay_cache).insert(id.clone(), relay);
+        self.host.vault_list.registry = registry;
         // A copy from a vault store: the account key and the plan go to its relay sync.
         if store_join {
             self.relay_share_connect();
         }
         self.save_vault_list();
         self.leave_unlocked_vault(ctx);
-        let opened = self.owner_ui.session.open_file(&path);
+        let opened = self.host.session.open_file(&path);
         self.apply(opened, "The vault is open.")?;
         self.reset_vault_state(ctx);
         self.end_waiting_runs();
         self.list_open_vault(&name, ctx);
-        let unlocked = self.owner_ui.session.unlock(&passphrase);
+        let unlocked = self.host.session.unlock(&passphrase);
         drop(passphrase);
         self.ui.start = super::Step::Home;
         self.place = Place::CREDENTIALS;
@@ -5302,7 +5305,7 @@ impl DesktopApp {
         };
         self.sync.relay.join_departed_check = None;
         let Some(epoch) = self
-            .owner_ui
+            .host
             .session
             .epoch()
             .or_else(|| self.connect_session().start_epoch())
@@ -5395,7 +5398,7 @@ impl DesktopApp {
         };
         self.sync.relay.join_departed_check = None;
         let Some(epoch) = self
-            .owner_ui
+            .host
             .session
             .epoch()
             .or_else(|| self.connect_session().start_epoch())
@@ -5421,7 +5424,7 @@ impl DesktopApp {
         head: DepartedHead,
         ctx: Option<&egui::Context>,
     ) -> Phase {
-        let work = self.vault_list.data_dir.join("sync");
+        let work = self.host.vault_list.data_dir.join("sync");
         let device = Arc::clone(&joined);
         let task = Task::spawn(ctx.cloned(), move || device.download_departed(&work, &head));
         Phase::Downloading { joined, task }
@@ -5672,7 +5675,7 @@ impl DesktopApp {
         ctx: Option<&egui::Context>,
     ) {
         self.relay_connect_use(store, ctx);
-        if let Some(id) = self.vault_list.current.clone() {
+        if let Some(id) = self.host.vault_list.current.clone() {
             self.ui.focus_start_field = true;
             self.ui.sheet = Some(Sheet::Vault(VaultSheet::Sync(SyncSheet::OpenStore { id })));
         }
@@ -6819,8 +6822,8 @@ pub(super) fn turn_off_sheet(
     ctx: &egui::Context,
     entry: &VaultEntry,
 ) -> bool {
-    let open = app.vault_list.current.as_deref() == Some(entry.id.as_str())
-        && !app.owner_ui.session.is_locked();
+    let open = app.host.vault_list.current.as_deref() == Some(entry.id.as_str())
+        && !app.host.session.is_locked();
     if open
         && app
             .sync
@@ -7036,12 +7039,7 @@ fn ready_fields(app: &mut DesktopApp, ui: &mut egui::Ui) -> bool {
                 field.lost_focus() && field.ctx.input(|input| input.key_pressed(egui::Key::Enter));
             // The name of the vault here (frame 10c: "Name on this Mac").
             s.field(concat!("Name on this ", crate::computer!()), |ui| {
-                kit::text_input(
-                    ui,
-                    &mut app.vault_list.name_input,
-                    "vault-relay-name",
-                    "Name",
-                )
+                kit::text_input(ui, &mut app.vault_name_input, "vault-relay-name", "Name")
             });
         },
     );

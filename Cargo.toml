@@ -20,9 +20,10 @@ default-members = ["."]
 # Apple Watch core (ADR 0039 section 4), because openssl-src cannot configure OpenSSL for watchOS.
 default = ["openssl"]
 openssl = ["rusqlite?/bundled-sqlcipher-vendored-openssl"]
-desktop = ["dep:eframe", "dep:rfd", "dep:qrcode", "dep:arboard", "dep:toml_edit", "dep:muda", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "time?/local-offset", "session-bus"]
+host = ["session-bus"]
+desktop = ["host", "dep:eframe", "dep:rfd", "dep:qrcode", "dep:arboard", "dep:toml_edit", "dep:muda", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "time?/local-offset"]
 # Linux: screen lock, sleep and session observation over D-Bus (src/native/linux/session_bus.rs).
-# The desktop turns it on; a headless owner service may name it. No effect on macOS.
+# The host turns it on; a headless owner service may name it. No effect on macOS.
 session-bus = ["dep:zbus"]
 storage-probe = ["dep:rusqlite", "dep:tempfile"]
 vault = ["dep:rusqlite", "dep:tempfile", "dep:getrandom", "dep:rustls", "dep:rustls-platform-verifier", "dep:rcgen", "dep:time", "dep:ring", "dep:p256", "dep:flate2", "dep:ciborium", "dep:base64"]

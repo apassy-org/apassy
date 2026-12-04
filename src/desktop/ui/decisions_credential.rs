@@ -118,7 +118,7 @@ pub(super) fn forget_fields(ctx: &egui::Context) {
 
 /// The open credential requests of the other Macs of the vault, the soonest end first.
 pub(super) fn remote_requests(app: &DesktopApp) -> Vec<RemoteCredential> {
-    let Some(questions) = &app.owner.questions else {
+    let Some(questions) = &app.host.questions else {
         return Vec::new();
     };
     let now = unix_now();
@@ -253,7 +253,7 @@ pub(super) fn local_detail(
 
 /// Where else a request of this Mac waits, or why it waits here only.
 fn local_note(app: &DesktopApp, id: u64) -> Option<String> {
-    let view = app.owner.questions.as_ref()?.view();
+    let view = app.host.questions.as_ref()?.view();
     if let Some(why) = view.credential_local_only.get(&id) {
         return Some(why.clone());
     }
@@ -294,7 +294,7 @@ pub(super) fn apply_local(
         RequestAnswer::NotNow => {
             app.ui.decisions.fields.erase();
             forget_fields(ctx);
-            let result = app.owner_ui.session.dismiss_credential_request(request.id);
+            let result = app.host.session.dismiss_credential_request(request.id);
             let _ = app.apply(
                 result,
                 &format!("Not now. {} gets no {}.", request.agent_name, request.name),
@@ -319,7 +319,7 @@ pub(super) fn apply_local(
                 .map(|value| SecretValue::new(value.clone()))
                 .collect();
             let result = app
-                .owner_ui
+                .host
                 .session
                 .save_credential_request_fields(request.id, fields, &values, folder);
             drop(values);
@@ -429,7 +429,7 @@ pub(super) fn apply_remote(
                 app.set_err(TOO_SHORT);
                 return;
             }
-            let Some(questions) = &app.owner.questions else {
+            let Some(questions) = &app.host.questions else {
                 app.set_err("Questions through the relay are not running. Nothing was sent.");
                 return;
             };
@@ -457,7 +457,7 @@ impl DesktopApp {
         choice: Choice,
         proof: Option<crate::broker::approvals::OwnerProof>,
     ) {
-        let Some(questions) = &self.owner.questions else {
+        let Some(questions) = &self.host.questions else {
             self.set_err("Questions through the relay are not running. Nothing was sent.");
             return;
         };

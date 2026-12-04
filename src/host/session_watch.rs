@@ -18,7 +18,7 @@
 #[cfg(any(target_os = "linux", test))]
 use crate::broker::approvals::owner_window::OwnerWindow;
 #[cfg(any(target_os = "linux", test))]
-use crate::desktop::auto_lock::IdleSource;
+use crate::host::auto_lock::IdleSource;
 use crate::native::session_lock::{Coverage, Observation};
 #[cfg(any(target_os = "linux", test))]
 use crate::native::session_lock::{SessionEvent, SessionIdle};
@@ -146,7 +146,7 @@ impl SessionWatch {
     pub(crate) fn start(
         window: OwnerWindow,
         source: IdleSource,
-        ctx: eframe::egui::Context,
+        waker: crate::host::Waker,
     ) -> Self {
         use crate::broker::approvals::owner_window::LifecycleProbe;
         use crate::native::linux::session_bus::SessionObserver;
@@ -155,7 +155,7 @@ impl SessionWatch {
         let applier = Arc::new(Applier::new(window.clone(), source, observer.observation()));
         observer.start(Arc::new(move |event| {
             if applier.apply(event) {
-                ctx.request_repaint();
+                waker(crate::host::Topic::Session);
             }
         }));
         let observer = Arc::new(observer);
@@ -211,7 +211,7 @@ pub(crate) fn lock_note(obs: &Observation) -> String {
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod store {
     use crate::broker::approvals::OwnerFrequency;
-    use crate::desktop::auto_lock::LockPolicy;
+    use crate::host::auto_lock::LockPolicy;
     use crate::native::device_policy;
     use std::path::Path;
 
@@ -257,7 +257,7 @@ pub(crate) mod store {
 mod tests {
     use super::*;
     use crate::broker::approvals::{CheckMethod, OwnerFrequency};
-    use crate::desktop::auto_lock::LockPolicy;
+    use crate::host::auto_lock::LockPolicy;
 
     pub(crate) const FULL: Observation = Observation {
         session_bus: true,

@@ -25,16 +25,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use eframe::egui;
-
 use self::pipeline::{Check, Outcome, Urls};
 use self::store::UpdateFile;
 use self::system::{Commands, Location, UpdateSystem};
-use super::owner_store::ENDED_BY_QUIT;
-use super::{BrokerState, DesktopApp};
 
-pub(crate) use self::manifest::{BuildIdentity, image_file};
-pub(crate) use self::pipeline::{CHANGELOG_URL, DOWNLOAD_PAGE_URL, Phase};
+pub(crate) use self::manifest::BuildIdentity;
+#[cfg(feature = "desktop")]
+pub(crate) use self::manifest::image_file;
+pub(crate) use self::pipeline::Phase;
+#[cfg(feature = "desktop")]
+pub(crate) use self::pipeline::{CHANGELOG_URL, DOWNLOAD_PAGE_URL};
 pub(crate) use self::store::{InstallReport, Staged, StagedKind};
 
 /// Why `install_job` cannot start yet: `codesign` gave no team of the running app,
@@ -65,7 +65,7 @@ impl NoJob {
 /// Updates exist only for the published macOS app.
 pub(crate) const SUPPORTED: bool = cfg!(target_os = "macos");
 
-fn should_restart(
+pub(crate) fn should_restart(
     staged: bool,
     auto_install: bool,
     locked: bool,
@@ -155,7 +155,7 @@ type Repaint = Arc<dyn Fn() + Send + Sync>;
 
 /// The updater of the desktop app.
 pub(crate) struct Updater {
-    attempted_while_locked: bool,
+    pub(crate) attempted_while_locked: bool,
     shared: Arc<Shared>,
     /// `None` until [`Updater::start`]: tests and the smoke test keep it so.
     paths: Option<Paths>,
@@ -242,8 +242,22 @@ fn attempt_message(staged: &Staged) -> String {
 }
 
 impl Updater {
-    /// An updater without files and without a thread. Tests and the smoke test use
-    /// it, so they never check for updates.
+    pub(super) fn notify_ready(
+        &self,
+        center: Option<&super::notify::NotificationCenter>,
+        staged: Option<&Staged>,
+    ) {
+        let notified = self.shared.lock().file.notified_version.clone();
+        if let Some(staged) = staged
+            && staged.kind == StagedKind::App
+            && notified.as_ref() != Some(&staged.version)
+            && let Some(center) = center
+        {
+            center.update_ready(&staged.version);
+            self.change(|file| file.notified_version = Some(staged.version.clone()));
+        }
+    }
+
     pub(crate) fn idle() -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -396,7 +410,7 @@ impl Updater {
     }
 
     /// Fail closed: never quit automatically unless the retry guard is on disk.
-    fn record_automatic_restart(&self, staged: &Staged) -> Result<(), String> {
+    pub(crate) fn record_automatic_restart(&self, staged: &Staged) -> Result<(), String> {
         let mut state = self.shared.lock();
         if state.file.staged.as_ref() != Some(staged)
             || !restart_allowed(false, staged, state.file.auto_restart_attempt.as_ref())
@@ -470,7 +484,7 @@ impl Updater {
     }
 
     /// The install job for the staged app, or why there is none.
-    fn install_job(&self, relaunch: bool) -> Result<install::Job, String> {
+    pub(crate) fn install_job(&self, relaunch: bool) -> Result<install::Job, String> {
         self.prepare_install(relaunch).map_err(NoJob::into_message)
     }
 
@@ -568,13 +582,13 @@ impl Updater {
     /// An install can start from `staged` without the owner: it passed the full check
     /// in this process, no later check failed, and the running app's team is known.
     /// A manual restart does not wait for it: its install job checks the stage in full.
-    fn automatic_install_ready(&self, staged: &Staged) -> bool {
+    pub(crate) fn automatic_install_ready(&self, staged: &Staged) -> bool {
         self.checked(staged) && self.running_team_known()
     }
 
     /// Stop the thread, and start the installer. The app must quit next. A check
     /// that runs now stops before it cleans the update folder.
-    fn start_install(&mut self, job: &install::Job) -> Result<(), String> {
+    pub(crate) fn start_install(&mut self, job: &install::Job) -> Result<(), String> {
         if self.installer_started {
             return Ok(());
         }
@@ -588,7 +602,7 @@ impl Updater {
     /// on and a version is ready. A failure goes to the log for the next start. It
     /// gives the reason it logged when a staged app did not install and nothing is
     /// proven wrong.
-    fn install_at_quit(&mut self) -> Option<String> {
+    pub(crate) fn install_at_quit(&mut self) -> Option<String> {
         let paths = self.paths.as_ref()?;
         let (auto_install, staged) = {
             let state = self.shared.lock();
@@ -922,125 +936,6 @@ fn run_once(
     let _ = state.file.save(&paths.file);
     drop(state);
     repaint();
-}
-
-impl DesktopApp {
-    pub(crate) fn poll_update_restart(&mut self, ctx: &egui::Context) {
-        let view = self.updates.view();
-        let staged = match &view.phase {
-            Phase::Ready(staged) if staged.kind == StagedKind::App => Some(staged),
-            _ => None,
-        };
-        let notified = self.updates.shared.lock().file.notified_version.clone();
-        if let Some(super::notify::NotificationDestination::Update(version)) =
-            &self.ui.notification_destination
-        {
-            let current = staged.is_some_and(|staged| &staged.version == version);
-            self.ui.notification_destination = None;
-            if current {
-                self.restart_to_update(ctx);
-                return;
-            }
-        }
-        if let Some(staged) = staged
-            && notified.as_ref() != Some(&staged.version)
-            && let Some(center) = &self.owner.notifications
-        {
-            center.update_ready(&staged.version);
-            self.updates
-                .change(|file| file.notified_version = Some(staged.version.clone()));
-        }
-        let locked = self.owner_ui.session.is_locked();
-        if !locked {
-            self.updates.attempted_while_locked = false;
-        }
-        let agent_busy = match &self.broker {
-            BrokerState::Running(handle) => handle.update_busy(),
-            _ => false,
-        };
-        let owner_busy = self.owner.check.is_some()
-            || self.owner_ui.fresh_token.is_some()
-            || self.learning.inspected.is_some()
-            || self.ui.sheet.is_some()
-            || self.pending_delete
-            || self.owner.unlock.unlocking.is_some()
-            || !self.owner_ui.passphrase.is_empty()
-            || ctx.memory(|m| m.top_modal_layer()).is_some()
-            || egui::Popup::is_any_open(ctx);
-        // An automatic restart waits for the full check of the stage in this process,
-        // which runs off this thread; a manual restart checks the stage in its job.
-        let checked = staged.is_some_and(|staged| self.updates.automatic_install_ready(staged));
-        if !self.updates.attempted_while_locked
-            && should_restart(
-                checked,
-                view.auto_install,
-                locked,
-                agent_busy,
-                owner_busy,
-                self.cli.update_busy() || self.browser.update_busy() || self.platform.update_busy(),
-            )
-        {
-            self.updates.attempted_while_locked = true;
-            if let Some(staged) = staged {
-                if self.updates.automatic_retry_message(staged).is_some() {
-                    return;
-                }
-                match self.updates.record_automatic_restart(staged) {
-                    Ok(()) => self.restart_to_update(ctx),
-                    Err(err) => self.set_err(err),
-                }
-            }
-        }
-    }
-    /// Start the updater of the window. Tests and the smoke test do not call this.
-    pub(crate) fn start_updates(&mut self, ctx: &egui::Context) {
-        let repaint = ctx.clone();
-        let (updater, note) = Updater::start(&crate::paths::data_dir(), move || {
-            repaint.request_repaint();
-        });
-        self.updates = updater;
-        match note {
-            Some(Ok(message)) => self.set_ok(message),
-            Some(Err(message)) => self.set_err(message),
-            None => {}
-        }
-    }
-
-    /// "Restart now": lock the vault and end waiting runs as a quit does, start the
-    /// installer, and close the window. The installer opens the new version.
-    pub(crate) fn restart_to_update(&mut self, ctx: &egui::Context) {
-        let job = match self.updates.install_job(true) {
-            Ok(job) => job,
-            Err(err) => {
-                self.set_err(err);
-                return;
-            }
-        };
-        let approvals = match &self.broker {
-            BrokerState::Running(handle) => Some(Arc::clone(handle.approvals())),
-            _ => None,
-        };
-        // As a quit: the node stops, so the close below is not kept for cloud agents.
-        self.stop_node();
-        let _ = self
-            .owner_ui
-            .session
-            .lock_ending_runs(approvals.as_deref(), ENDED_BY_QUIT);
-        self.erase_typed_secrets(Some(ctx));
-        match self.updates.start_install(&job) {
-            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Err(err) => self.set_err(format!(
-                "{err}. The vault is locked. Unlock it to go on, or quit Apassy and install the new version from the site."
-            )),
-        }
-    }
-
-    /// At quit, after the vault is locked: install a ready version when automatic
-    /// install is on, and stop the updater.
-    pub(crate) fn finish_updates(&mut self) {
-        self.updates.stop();
-        let _ = self.updates.install_at_quit();
-    }
 }
 
 #[cfg(test)]

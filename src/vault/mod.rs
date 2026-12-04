@@ -262,7 +262,7 @@ pub struct Vault {
     /// The field lists of the open credential requests (ADR 0049), in memory.
     request_memory: request_fields::RequestMemory,
     session_cleanup: Vec<Box<dyn FnOnce() + Send + Sync>>,
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     access_expiry: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
@@ -271,7 +271,7 @@ pub struct Vault {
 /// the vault mutex, so vault -> delivery cannot form a lock cycle.
 pub(crate) struct DeliveryFence {
     live: std::sync::Arc<std::sync::RwLock<bool>>,
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     expiry: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 impl DeliveryFence {
@@ -283,7 +283,7 @@ impl DeliveryFence {
         if !*live {
             return None;
         }
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "host")]
         if self.expiry.as_ref().is_some_and(|expired| expired()) {
             return None;
         }
@@ -349,7 +349,7 @@ impl Vault {
             access_once: Default::default(),
             request_memory: Default::default(),
             session_cleanup: Vec::new(),
-            #[cfg(feature = "desktop")]
+            #[cfg(feature = "host")]
             access_expiry: None,
         })
     }
@@ -366,7 +366,7 @@ impl Vault {
             access_once: Default::default(),
             request_memory: Default::default(),
             session_cleanup: Vec::new(),
-            #[cfg(feature = "desktop")]
+            #[cfg(feature = "host")]
             access_expiry: None,
         })
     }
@@ -392,7 +392,7 @@ impl Vault {
     pub fn lock(&mut self) -> VaultResult<()> {
         self.end_delivery();
         self.access_once = Default::default();
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "host")]
         {
             self.access_expiry = None;
         }
@@ -412,17 +412,17 @@ impl Vault {
     /// Read-only access fence, checked under the same mutex as broker secret reads.
     /// The desktop subsequently performs its normal lock and UI cleanup.
     pub(crate) fn access_expired(&self) -> bool {
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "host")]
         {
             self.access_expiry.as_ref().is_some_and(|expired| expired())
         }
-        #[cfg(not(feature = "desktop"))]
+        #[cfg(not(feature = "host"))]
         {
             false
         }
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn set_access_expiry(
         &mut self,
         expiry: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -448,7 +448,7 @@ impl Vault {
     pub(crate) fn delivery_fence(&self) -> DeliveryFence {
         DeliveryFence {
             live: self.delivery.clone(),
-            #[cfg(feature = "desktop")]
+            #[cfg(feature = "host")]
             expiry: self.access_expiry.clone(),
         }
     }
@@ -666,7 +666,7 @@ impl Vault {
             access_once: Default::default(),
             request_memory: Default::default(),
             session_cleanup: Vec::new(),
-            #[cfg(feature = "desktop")]
+            #[cfg(feature = "host")]
             access_expiry: None,
         })
     }
@@ -2213,7 +2213,7 @@ mod tests {
             .unwrap();
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn delivery_rechecks_expiry_after_preparation() {
         use std::sync::atomic::{AtomicBool, Ordering};

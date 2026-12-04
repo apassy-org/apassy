@@ -43,7 +43,7 @@ impl Drop for Demand {
 }
 
 /// Wake the window with `wake` each time an agent asks for a fill. `None` stops it.
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
 pub(crate) fn set_demand_wake(wake: Option<DemandWake>) {
     *lock(&DEMAND_WAKE) = wake;
 }

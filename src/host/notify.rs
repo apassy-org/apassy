@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 
 use crate::broker::SharedVault;
 use crate::broker::approvals::ApprovalQueue;
-use crate::desktop::inbox::{EventKey, needs_notification};
-use crate::desktop::question_alerts::{Alert, OpenQuestion, QuestionAlerts};
+use crate::host::inbox::{EventKey, needs_notification};
+use crate::host::question_alerts::{Alert, OpenQuestion, QuestionAlerts};
 use crate::native::{
     HelperErrorCode, MAX_AGENT_NAME_CHARS, NativeError, NativeHelper, Notification,
     NotificationAuthorization, NotificationEvent, NotificationSetting, NotificationStatus,

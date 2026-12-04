@@ -95,7 +95,7 @@ struct Verification {
     epoch: [u8; 32],
     at: Duration,
     lifecycle: Option<(u64, u64)>,
-    #[cfg(any(feature = "desktop", test))]
+    #[cfg(any(feature = "host", test))]
     method: super::CheckMethod,
 }
 #[derive(Debug, Default)]
@@ -125,12 +125,12 @@ impl Default for OwnerWindow {
     }
 }
 impl OwnerWindow {
-    #[cfg(any(feature = "desktop", test))]
+    #[cfg(any(feature = "host", test))]
     pub(crate) fn set_probe(&self, probe: LifecycleProbe) {
         self.invalidate_for("helper_started");
         *self.probe.lock().unwrap() = Some(probe);
     }
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn clear_probe(&self) {
         self.invalidate_for("helper_stopped");
         *self.probe.lock().unwrap() = None;
@@ -144,7 +144,7 @@ impl OwnerWindow {
         }
         true
     }
-    #[cfg(any(feature = "desktop", test))]
+    #[cfg(any(feature = "host", test))]
     pub(crate) fn snapshot(&self, identity: u64, counter: u64, active: bool) {
         {
             let mut s = self.state.lock().unwrap();
@@ -163,11 +163,11 @@ impl OwnerWindow {
             probe: Default::default(),
         }
     }
-    #[cfg(any(feature = "desktop", test))]
+    #[cfg(any(feature = "host", test))]
     pub(crate) fn policy(&self) -> OwnerFrequency {
         self.state.lock().unwrap().policy
     }
-    #[cfg(any(feature = "desktop", test))]
+    #[cfg(any(feature = "host", test))]
     pub(crate) fn configure(&self, policy: OwnerFrequency) {
         let mut s = self.state.lock().unwrap();
         // A later setting write must not resurrect an already expired window.
@@ -277,13 +277,13 @@ impl OwnerWindow {
                 epoch,
                 at,
                 lifecycle: s.lifecycle,
-                #[cfg(any(feature = "desktop", test))]
+                #[cfg(any(feature = "host", test))]
                 method,
             });
         }
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn heartbeat_age_ms(&self) -> Option<u64> {
         let s = self.state.lock().unwrap();
         s.healthy_at
@@ -294,7 +294,7 @@ impl OwnerWindow {
     /// [`Self::ticket`] without the lifecycle probe, the log line, or a proof. The
     /// question window asks it each frame (ADR 0030, amendment 2026-12-02); only
     /// [`Self::ticket`] can let an action skip the owner check.
-    #[cfg(any(feature = "desktop", test))]
+    #[cfg(any(feature = "host", test))]
     pub(crate) fn covers(&self, epoch: [u8; 32]) -> bool {
         let s = self.state.lock().unwrap();
         let now = self.clock.now();
@@ -308,7 +308,7 @@ impl OwnerWindow {
         })
     }
 
-    #[cfg(any(feature = "desktop", test))]
+    #[cfg(any(feature = "host", test))]
     pub(crate) fn ticket(&self, epoch: [u8; 32]) -> Option<(WindowProof, super::CheckMethod)> {
         if !self.refresh() {
             return None;
@@ -358,7 +358,7 @@ impl OwnerWindow {
 /// the check took effect ([`super::OwnerGate::authorize_deferred`]; ADR 0030, amendment
 /// 2026-12-02). Dropped, it seeds nothing. Only the desktop applies one.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+#[cfg_attr(not(feature = "host"), allow(dead_code))]
 pub(crate) struct WindowSeed {
     window: OwnerWindow,
     epoch: [u8; 32],
@@ -387,7 +387,7 @@ impl WindowSeed {
     /// Seed the window as the check would have when it passed, from the time it passed:
     /// nothing after a lock, a sleep or another revocation since the check began, and
     /// nothing over a newer verification.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn apply(self) {
         self.window
             .seed_at(self.epoch, self.method, self.generation, Some(self.at));
@@ -463,7 +463,7 @@ mod tests {
     }
     /// A seed kept back from a check counts from the time of the check: applied later,
     /// it does not lengthen the window, and it never replaces a newer verification.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn a_kept_seed_counts_from_its_check_and_never_replaces_a_newer_one() {
         let (w, c) = fixture();
@@ -738,7 +738,7 @@ mod tests {
         let boottime = OwnerWindow::default().clock.now();
         assert!(boottime >= monotonic);
     }
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn cli_code_never_reuses_a_window_and_fresh_proofs_are_exact() {
         use super::super::{LocalWindowSource, OwnerAction, OwnerCheck, OwnerGate, ProofRefusal};
@@ -819,7 +819,7 @@ mod tests {
         assert!(!proof.is_fresh());
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn the_owner_window_never_covers_a_hosting_change() {
         use super::super::{LocalWindowSource, OwnerAction, OwnerCheck, OwnerGate};
@@ -895,7 +895,7 @@ mod tests {
 
     /// Review 0.5.16: an open window covers a token rotation of the local owner, but
     /// never a new remote agent, whose bearer token works from the internet.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn an_open_window_never_covers_a_new_remote_agent() {
         use super::super::{LocalWindowSource, OwnerAction, OwnerCheck, OwnerGate};

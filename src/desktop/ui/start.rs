@@ -112,7 +112,7 @@ fn centered(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn screen(app: &mut DesktopApp, ui: &mut egui::Ui) {
-    let has_file = app.owner_ui.session.has_file();
+    let has_file = app.host.session.has_file();
     match app.ui.start {
         Step::Home if has_file => unlock(app, ui),
         Step::Home => welcome(app, ui),
@@ -211,7 +211,7 @@ fn welcome(app: &mut DesktopApp, ui: &mut egui::Ui) {
 /// Go to a start step with an empty name field.
 /// Go to a step. Its first field takes the focus (for a keyboard user).
 fn go(app: &mut DesktopApp, step: Step) {
-    app.vault_list.name_input.clear();
+    app.vault_name_input.clear();
     app.ui.start = step;
     app.ui.focus_start_field = step != Step::Home;
     if step == Step::Home {
@@ -228,7 +228,7 @@ fn prefill(path: &mut String, default: &Path) {
 
 fn create(app: &mut DesktopApp, ui: &mut egui::Ui) {
     back(app, ui);
-    let first = app.vault_list.registry.is_empty();
+    let first = app.host.vault_list.registry.is_empty();
     let heading = if first {
         "Create your vault"
     } else {
@@ -300,14 +300,15 @@ fn create(app: &mut DesktopApp, ui: &mut egui::Ui) {
     }
     if open {
         ui.add_space(4.0);
-        let name = match app.vault_list.name_input.trim() {
+        let name = match app.vault_name_input.trim() {
             "" => app.create_fallback_name().unwrap_or("vault").to_owned(),
             typed => typed.to_owned(),
         };
         let default = app
+            .host
             .vault_list
             .registry
-            .new_vault_path(&app.vault_list.data_dir, &name)
+            .new_vault_path(&app.host.vault_list.data_dir, &name)
             .display()
             .to_string();
         kit::section(
@@ -345,7 +346,7 @@ pub(super) fn create_vault(app: &mut DesktopApp, ctx: &egui::Context) {
     let (name, path) = match app.new_vault_target(&app.owner_ui.create_path, fallback) {
         Ok(target) => target,
         Err(message) => {
-            if app.vault_list.name_input.trim().is_empty() && fallback.is_none() {
+            if app.vault_name_input.trim().is_empty() && fallback.is_none() {
                 // Keep the typed passphrases and return to the missing field.
                 app.ui.focus_start_field = true;
                 ctx.request_repaint();
@@ -382,7 +383,7 @@ pub(super) fn create_vault(app: &mut DesktopApp, ctx: &egui::Context) {
     let mut created = None;
     app.in_form(CREATE_FORM, |app| {
         let result = app
-            .owner_ui
+            .host
             .session
             .create_file(&path, &app.owner_ui.passphrase);
         created = app.apply(result, "The vault is created.");
@@ -394,7 +395,7 @@ pub(super) fn create_vault(app: &mut DesktopApp, ctx: &egui::Context) {
     }
     let passphrase = Ephemeral::take(&mut app.owner_ui.passphrase);
     erase_passphrases(app, ctx);
-    let unlocked = app.owner_ui.session.unlock(passphrase.expose());
+    let unlocked = app.host.session.unlock(passphrase.expose());
     app.reset_vault_state(Some(ctx));
     app.end_waiting_runs();
     app.list_open_vault(&name, Some(ctx));
@@ -466,7 +467,7 @@ fn open(app: &mut DesktopApp, ui: &mut egui::Ui) {
         kit::palette().secondary,
     );
     ui.add_space(14.0);
-    if app.vault_list.registry.is_empty() {
+    if app.host.vault_list.registry.is_empty() {
         prefill(&mut app.owner_ui.open_path, &default_vault_path());
     }
     let name_hint = match app.owner_ui.open_path.trim() {
@@ -604,7 +605,7 @@ pub(super) fn restore_now(app: &mut DesktopApp, ctx: &egui::Context) {
     let passphrase = Ephemeral::take(&mut app.owner_ui.passphrase);
     forget_secret_field(ctx, VAULT_PASSPHRASE_FIELD);
     let result = app
-        .owner_ui
+        .host
         .session
         .restore(&source, &dest, passphrase.expose());
     drop(passphrase);
@@ -635,7 +636,7 @@ fn unlock(app: &mut DesktopApp, ui: &mut egui::Ui) {
     });
     ui.add_space(14.0);
     let file = app
-        .owner_ui
+        .host
         .session
         .location()
         .map(|path| path.display().to_string())
@@ -744,7 +745,7 @@ pub(super) fn draw_unlock_card(app: &mut DesktopApp, ui: &mut egui::Ui) {
 pub(crate) fn unlock_with_passphrase(app: &mut DesktopApp, ctx: &egui::Context) {
     let passphrase = Ephemeral::take(&mut app.owner_ui.passphrase);
     forget_secret_field(ctx, VAULT_PASSPHRASE_FIELD);
-    let result = app.owner_ui.session.unlock(passphrase.expose());
+    let result = app.host.session.unlock(passphrase.expose());
     drop(passphrase);
     // Sync before the owner sees the list (ADR 0014). A sync problem does not stop the
     // unlock.
@@ -818,7 +819,7 @@ fn enter_pressed(field: &egui::Response) -> bool {
 
 fn touch_id_ready(app: &DesktopApp) -> bool {
     app.owner.unlock.reading.is_none()
-        && app.owner.unlock.path == app.owner_ui.session.vault_path()
+        && app.owner.unlock.path == app.host.session.vault_path()
         && app
             .owner
             .unlock

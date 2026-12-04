@@ -134,7 +134,7 @@ pub(super) fn connect(
         "" => host.agent_name(),
         name => name,
     };
-    let existing = app.owner_ui.session.agents().ok().and_then(|agents| {
+    let existing = app.host.session.agents().ok().and_then(|agents| {
         agents
             .into_iter()
             .find(|agent| !agent.revoked && agent.name == name)
@@ -144,7 +144,7 @@ pub(super) fn connect(
         Some(agent) => agent,
         // The token of the registration is dropped: the check gives the token that the
         // host gets. Until then the new agent sees nothing.
-        None => match app.owner_ui.session.register_agent(name) {
+        None => match app.host.session.register_agent(name) {
             Ok((agent, _unused)) => agent,
             Err(err) => return app.set_err(err.message),
         },
@@ -152,7 +152,7 @@ pub(super) fn connect(
     // An agent that sees no credential (a new one) gets the catalog of the names. An
     // agent restricted to its listed items ("only these items") keeps its list.
     let sees_nothing = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.visible_items_for_agent(agent.id))
         .and_then(Result::ok)
@@ -439,7 +439,7 @@ mod tests {
         assert_eq!(app.ui.sheet, Some(Sheet::RegisterAgent));
         assert_eq!(app.ui.agent_onboarding.host, ConnectHost::Codex);
         assert!(app.owner.check.is_none(), "no check before Connect");
-        assert!(app.owner_ui.session.agents().unwrap().is_empty());
+        assert!(app.host.session.agents().unwrap().is_empty());
 
         connect(&mut app, None, ConnectHost::Codex, "");
         assert!(app.owner.check.is_some());
@@ -482,11 +482,11 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let (mut app, _) = unlocked_app_with_item(&dir);
         connect(&mut app, None, ConnectHost::Codex, "");
-        let agents = app.owner_ui.session.agents().unwrap();
+        let agents = app.host.session.agents().unwrap();
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].name, "Codex");
         let agent = agents[0].clone();
-        assert!(!app.owner_ui.session.agent_sees_all(agent.id).unwrap());
+        assert!(!app.host.session.agent_sees_all(agent.id).unwrap());
         assert!(
             app.owner_ui.fresh_token.is_none(),
             "no token before the check"
@@ -497,16 +497,16 @@ mod tests {
             app.confirm_owner_now(OwnerCheck::passphrase(WRONG))
                 .is_err()
         );
-        assert!(!app.owner_ui.session.agent_sees_all(agent.id).unwrap());
+        assert!(!app.host.session.agent_sees_all(agent.id).unwrap());
         assert!(app.owner_ui.fresh_token.is_none());
 
         // The same host again takes the agent of that name: no second agent.
         connect(&mut app, None, ConnectHost::Codex, "Codex");
-        assert_eq!(app.owner_ui.session.agents().unwrap().len(), 1);
+        assert_eq!(app.host.session.agents().unwrap().len(), 1);
         app.confirm_owner_now(OwnerCheck::passphrase(PASS)).unwrap();
         assert!(app.owner_ui.fresh_token.is_some());
         assert!(
-            !app.owner_ui.session.agent_sees_all(agent.id).unwrap(),
+            !app.host.session.agent_sees_all(agent.id).unwrap(),
             "retry preserves an existing empty catalog restriction"
         );
         let (host, fresh) = token_shown(&mut app);
@@ -519,14 +519,14 @@ mod tests {
         connect(&mut app, None, ConnectHost::Other, "CI on GitHub");
         app.confirm_owner_now(OwnerCheck::passphrase(PASS)).unwrap();
         let ci = app
-            .owner_ui
+            .host
             .session
             .agents()
             .unwrap()
             .into_iter()
             .find(|agent| agent.name == "CI on GitHub")
             .expect("registered");
-        assert!(app.owner_ui.session.agent_sees_all(ci.id).unwrap());
+        assert!(app.host.session.agent_sees_all(ci.id).unwrap());
         assert_eq!(token_shown(&mut app).0, ConnectHost::Other);
     }
 
@@ -682,7 +682,7 @@ pub(super) fn repair_host(app: &mut DesktopApp, ctx: &egui::Context, host: Host)
         })
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|v| v["agent_id"].as_str().and_then(|s| s.parse::<u64>().ok()));
-    let agent = app.owner_ui.session.agents().ok().and_then(|agents| {
+    let agent = app.host.session.agents().ok().and_then(|agents| {
         let agent = agents.iter().find(|a| Some(a.id) == id && !a.revoked)?;
         // connect currently resolves by name. Refuse ambiguous names rather
         // than rotating a different identity with the same display name.

@@ -1725,7 +1725,7 @@ fn switch_in(ctx: &egui::Context, app: &mut DesktopApp, label: &str) -> Option<(
 
 /// Gives the open vault a relay sync team on the fake relay (a server of the owner).
 fn sync_team(app: &DesktopApp, relay: &fake_relay::FakeRelay) {
-    let vault = app.owner_ui.session.shared_vault();
+    let vault = app.host.session.shared_vault();
     let key = crate::sync::DeviceKey::generate().expect("key");
     vault
         .lock()
@@ -1758,9 +1758,9 @@ fn the_requests_switch_needs_the_owner_check_and_off_needs_none() {
     super::super::open_settings(&mut app, SettingsSection::Devices);
     app.ui.devices.advanced = true;
     sync_team(&app, &relay);
-    let vault = app.owner_ui.session.shared_vault();
+    let vault = app.host.session.shared_vault();
     let availability = |app: &DesktopApp| {
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let guard = shared.lock().unwrap();
         questions_availability(guard.as_ref().expect("open vault")).unwrap()
     };
@@ -1909,7 +1909,7 @@ fn the_direct_connection_and_removal_name_their_owner_check() {
         app.status_text
     );
     let setting = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.cloud_node_setting().map(|s| s.tailnet_on).ok())
         .flatten();
@@ -1966,7 +1966,7 @@ fn devices_of_a_vault_without_a_team_show_this_mac_and_the_add_button() {
     assert!(!disabled, "the owner can turn it on");
 
     // A lock leaves Settings.
-    app.owner_ui.session.lock().expect("lock");
+    app.host.session.lock().expect("lock");
     frames(&mut app, TALL);
     assert!(app.place.is_credentials(), "a lock leaves Settings");
 }
@@ -2052,9 +2052,9 @@ fn devices_list_the_team_and_removal_needs_the_owner_check() {
     let (mut app, _) = unlocked_app_with_item(&dir);
     super::super::open_settings(&mut app, SettingsSection::Devices);
     sync_team(&app, &relay);
-    let vault = app.owner_ui.session.shared_vault();
+    let vault = app.host.session.shared_vault();
     let unchanged = |app: &DesktopApp| {
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let guard = shared.lock().unwrap();
         let open = guard.as_ref().expect("open vault");
         assert_eq!(
@@ -2158,7 +2158,7 @@ fn devices_list_the_team_and_removal_needs_the_owner_check() {
         "{request:?}"
     );
     let present = |app: &DesktopApp| {
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let guard = shared.lock().unwrap();
         guard
             .as_ref()
@@ -2526,7 +2526,7 @@ fn a_refused_key_is_one_short_sentence() {
 fn the_bouncer_state_shows_once() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, _) = unlocked_app_with_item(&dir);
-    assert!(app.model_server.is_none());
+    assert!(app.host.model_server.is_none());
     super::super::open_settings(&mut app, SettingsSection::Bouncer);
     let (text, _) = frames(&mut app, TALL);
     assert_eq!(text.matches("Brain not ready").count(), 1, "{text}");
@@ -2895,7 +2895,7 @@ fn security_lock_texts_follow_the_observed_sources() {
         let (mut app, _) = unlocked_app_with_item(&dir);
         app.place = Place::Settings;
         app.ui.settings_section = SettingsSection::Security;
-        app.owner.session.fixed = Some(obs);
+        app.host.session_watch.fixed = Some(obs);
         let (text, _) = frames(&mut app, TALL);
         for expected in expected {
             assert!(text.contains(expected), "missing {expected}: {text}");
@@ -2925,23 +2925,23 @@ fn security_observed_lock_and_sleep_lock_the_vault_and_end_reuse() {
     for event in [SessionEvent::ScreenLocked, SessionEvent::Sleep] {
         let dir = TempDir::new().unwrap();
         let (mut app, _) = unlocked_app_with_item(&dir);
-        let window = app.owner_ui.session.owner_window.clone();
+        let window = app.host.session.owner_window.clone();
         window.configure(OwnerFrequency::UntilLock);
-        let applier = Applier::new(window.clone(), app.auto_lock.source.clone(), full);
+        let applier = Applier::new(window.clone(), app.host.auto_lock.source.clone(), full);
         applier.apply(SessionEvent::ScreenUnlocked);
         applier.apply(SessionEvent::SessionActive);
-        let epoch = app.owner_ui.session.epoch().unwrap();
+        let epoch = app.host.session.epoch().unwrap();
         window.seed(epoch, CheckMethod::Passphrase, window.generation());
         let (proof, _) = window.ticket(epoch).expect("reuse while observed");
-        app.auto_lock.policy = LockPolicy::Session;
+        app.host.auto_lock.policy = LockPolicy::Session;
         let ctx = egui::Context::default();
         app.poll_auto_lock(&ctx);
-        assert!(!app.owner_ui.session.is_locked());
+        assert!(!app.host.session.is_locked());
         applier.apply(event);
         assert!(!proof.valid(), "{event:?}");
         assert!(window.ticket(epoch).is_none(), "{event:?}");
         app.poll_auto_lock(&ctx);
-        assert!(app.owner_ui.session.is_locked(), "{event:?}");
+        assert!(app.host.session.is_locked(), "{event:?}");
     }
 }
 
@@ -2949,7 +2949,7 @@ fn security_observed_lock_and_sleep_lock_the_vault_and_end_reuse() {
 
 /// The stored hosting choice of the open vault (plan 0035 J1).
 fn stored_hosting(app: &DesktopApp) -> Option<crate::vault::BouncerHost> {
-    let shared = app.owner_ui.session.shared_vault();
+    let shared = app.host.session.shared_vault();
     let guard = shared.lock().unwrap();
     guard
         .as_ref()
@@ -2960,8 +2960,7 @@ fn stored_hosting(app: &DesktopApp) -> Option<crate::vault::BouncerHost> {
 
 /// The generated token of the open "Use My Server" sheet.
 fn draft_token(app: &DesktopApp) -> String {
-    app.bouncer_host
-        .draft
+    app.hosting_draft
         .as_ref()
         .expect("draft")
         .token_copy()
@@ -3015,7 +3014,7 @@ fn the_hosting_picker_needs_the_owner_check_and_shows_the_trust_warning() {
 
     // A wrong address keeps step 1 and says why.
     {
-        let draft = app.bouncer_host.draft.as_mut().expect("draft");
+        let draft = app.hosting_draft.as_mut().expect("draft");
         draft.address = "http://brain.synthetic.ts.net".to_owned();
         assert!(draft.change().is_none());
     }
@@ -3025,7 +3024,7 @@ fn the_hosting_picker_needs_the_owner_check_and_shows_the_trust_warning() {
     assert!(app.owner.check.is_none(), "no check without a valid change");
 
     {
-        let draft = app.bouncer_host.draft.as_mut().expect("draft");
+        let draft = app.hosting_draft.as_mut().expect("draft");
         draft.address = "https://brain.synthetic.ts.net/".to_owned();
         draft.step = HostingStep::Consent;
     }
@@ -3071,7 +3070,7 @@ fn the_hosting_picker_needs_the_owner_check_and_shows_the_trust_warning() {
     assert_eq!(host.url, "https://brain.synthetic.ts.net");
     assert_eq!(host.consent_version, HOSTING_CONSENT_VERSION);
     {
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let guard = shared.lock().unwrap();
         let bearer = guard
             .as_ref()
@@ -3081,7 +3080,7 @@ fn the_hosting_picker_needs_the_owner_check_and_shows_the_trust_warning() {
             .expect("a bearer");
         assert_eq!(bearer.expose(), token, "the generated token is stored");
     }
-    assert!(app.bouncer_host.draft.is_none(), "the draft ends");
+    assert!(app.hosting_draft.is_none(), "the draft ends");
     assert!(!app.status_text.contains(&token), "{}", app.status_text);
     let (text, _) = frames(&mut app, TALL);
     assert_eq!(app.ui.sheet, None, "the sheet closes after the check");
@@ -3104,7 +3103,7 @@ fn the_consent_sheet_lists_what_leaves_the_mac() {
     hosting::apply(&mut app, RunsOnAction::MyServer, None);
     let token = draft_token(&app);
     {
-        let draft = app.bouncer_host.draft.as_mut().expect("draft");
+        let draft = app.hosting_draft.as_mut().expect("draft");
         draft.address = "https://brain.synthetic.ts.net".to_owned();
         draft.step = HostingStep::Consent;
     }
@@ -3121,12 +3120,12 @@ fn the_consent_sheet_lists_what_leaves_the_mac() {
     assert!(text.contains(&hosting::consent_note()), "{text}");
     assert!(text.contains(hosting::USE_SERVER), "{text}");
     assert!(!text.contains(&token), "{text}");
-    app.bouncer_host.draft.as_mut().expect("draft").step = HostingStep::Server;
+    app.hosting_draft.as_mut().expect("draft").step = HostingStep::Server;
     assert_eq!(draft_token(&app), token, "Back keeps the token");
     // Cancel erases the draft.
     let ctx = egui::Context::default();
     super::super::close_sheet(&mut app, &ctx);
-    assert!(app.bouncer_host.draft.is_none());
+    assert!(app.hosting_draft.is_none());
 }
 
 /// A stored host that cannot be used shows the fallback: the brain runs on this Mac and
@@ -3139,7 +3138,7 @@ fn a_host_that_cannot_be_used_shows_the_fallback_and_the_return_needs_the_check(
     let (mut app, _) = unlocked_app_with_item(&dir);
     super::super::open_settings(&mut app, SettingsSection::Bouncer);
     {
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let mut guard = shared.lock().unwrap();
         guard
             .as_mut()
@@ -3156,7 +3155,7 @@ fn a_host_that_cannot_be_used_shows_the_fallback_and_the_return_needs_the_check(
             )
             .expect("connect row");
     }
-    app.bouncer_host.problem = Some(crate::broker::brain_host::CONNECT_UNAVAILABLE.to_owned());
+    app.host.bouncer_host.problem = Some(crate::broker::brain_host::CONNECT_UNAVAILABLE.to_owned());
     let (text, _) = frames(&mut app, TALL);
     assert!(text.contains("Apassy Connect"), "{text}");
     assert!(text.contains(FALLBACK_HEADLINE), "{text}");

@@ -865,7 +865,7 @@ impl PasskeyExtras {
 
     /// The sentences of the owner dialog, each with a leading space. Empty without
     /// extensions.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn sentences(&self) -> String {
         let mut text = String::new();
         if let Some(gets) = self.gets() {
@@ -2134,7 +2134,7 @@ pub struct OwnerProof {
     window: Option<super::owner_window::WindowProof>,
     local_generation: Option<(super::owner_window::OwnerWindow, u64)>,
     /// The window seed of a check that keeps it back ([`OwnerGate::authorize_deferred`]).
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     seed: Option<super::owner_window::WindowSeed>,
 }
 
@@ -2200,7 +2200,7 @@ impl OwnerProof {
     /// Read-only delivery fence, never an authorization proof. It cannot mint or
     /// consume an action; it only prevents sending an already computed result after
     /// expiry, lock, cancellation or a vault/session change.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn delivery_fence(&self, vault: SharedVault) -> OwnerDeliveryFence {
         OwnerDeliveryFence {
             vault,
@@ -2218,7 +2218,7 @@ impl OwnerProof {
     /// The window seed that the check of this proof kept back
     /// ([`OwnerGate::authorize_deferred`]): the caller applies it once the action took
     /// effect, and drops it otherwise. `None` for any other proof.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn take_window_seed(&mut self) -> Option<super::owner_window::WindowSeed> {
         self.seed.take()
     }
@@ -2327,7 +2327,7 @@ impl OwnerGate {
     /// window can ask it each frame before it starts a check by itself (ADR 0030,
     /// amendment 2026-12-02). A wrong guess grants nothing: a false `true` leaves a click
     /// that still checks, a false `false` starts a fresh check.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn window_covers(&self, action: &OwnerAction, source: LocalWindowSource) -> bool {
         source.permits(action)
             && !action.needs_fresh_local_check()
@@ -2338,7 +2338,7 @@ impl OwnerGate {
 
     /// Called only by the local controller after checking a live, signed browser or
     /// AutoFill ticket, or an explicit Allow once click. Never by remote/agent APIs.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn reuse_local(
         &self,
         action: OwnerAction,
@@ -2414,7 +2414,7 @@ impl OwnerGate {
     /// applies it only after the action took effect. The question window uses it, so a
     /// check whose answer it drops or the queue refuses never opens the window (ADR 0030,
     /// amendment 2026-12-02).
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn authorize_deferred(
         &self,
         action: OwnerAction,
@@ -3049,7 +3049,7 @@ mod evaluation_tests {
             scope_digest: "a".repeat(64),
         };
         assert!(action.needs_fresh_local_check());
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "host")]
         assert!(!LocalWindowSource::LocalOwner.permits(&action));
         assert!(matches!(
             remote_choice(&action, None),
@@ -3078,7 +3078,7 @@ mod evaluation_tests {
         }
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn global_owner_source_removes_sensitive_action_exclusions() {
         for action in [
@@ -3382,7 +3382,7 @@ mod evaluation_tests {
             },
         ] {
             assert!(action.needs_fresh_local_check(), "{action:?}");
-            #[cfg(feature = "desktop")]
+            #[cfg(feature = "host")]
             assert!(
                 !LocalWindowSource::LocalOwner.permits(&action),
                 "{action:?}"
@@ -3462,7 +3462,7 @@ mod evaluation_tests {
         let remember = |codes: bool| answer(3, key, ActionKind::Change, codes);
         for action in [remember(false), remember(true)] {
             assert!(action.needs_fresh_local_check(), "{action:?}");
-            #[cfg(feature = "desktop")]
+            #[cfg(feature = "host")]
             assert!(
                 !LocalWindowSource::LocalOwner.permits(&action),
                 "{action:?}"
@@ -3498,7 +3498,7 @@ mod evaluation_tests {
         }
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn browser_debugging_approval_and_trust_use_the_global_owner_source() {
         let identity = crate::browser::trust::InstanceIdentity {
@@ -3531,7 +3531,7 @@ mod evaluation_tests {
         );
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn question_development_source_and_proof_are_exact() {
         let action = OwnerAction::QuestionDevelopment {
@@ -3637,7 +3637,7 @@ mod evaluation_tests {
         // Off gives runs the long-lived key again: only a fresh check on this Mac makes
         // it, never the global window (A-L1). On gives runs less.
         assert!(action.needs_fresh_local_check());
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "host")]
         assert!(!LocalWindowSource::LocalOwner.permits(&action));
         assert!(!on.needs_fresh_local_check());
     }
@@ -3816,7 +3816,7 @@ mod evaluation_tests {
             gate.check_companion(&action, "synthetic-device", 0, &[], [0; 32]),
             Err(OwnerAuthError::CompanionUnsupported)
         );
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "host")]
         for sensitive in [
             action.clone(),
             OwnerAction::ApproveInProject {
@@ -3869,7 +3869,7 @@ mod evaluation_tests {
 
 /// Internal provenance, never deserialized from a socket request.
 #[derive(Clone, Copy)]
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
 pub(crate) enum LocalWindowSource {
     /// An exact action selected in the local owner controller.
     LocalOwner,
@@ -3883,7 +3883,7 @@ pub(crate) enum LocalWindowSource {
     /// only a fresh Touch ID or passphrase check answers the question.
     QuestionShown,
 }
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
 impl LocalWindowSource {
     fn permits(self, action: &OwnerAction) -> bool {
         match self {
@@ -3921,7 +3921,7 @@ impl LocalWindowSource {
 }
 
 #[derive(Clone)]
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
 pub(crate) struct OwnerDeliveryFence {
     vault: SharedVault,
     epoch: [u8; 32],
@@ -3929,7 +3929,7 @@ pub(crate) struct OwnerDeliveryFence {
     window: Option<super::owner_window::WindowProof>,
     local_generation: Option<(super::owner_window::OwnerWindow, u64)>,
 }
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
 impl OwnerDeliveryFence {
     pub(crate) fn valid(&self) -> bool {
         let vault = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
@@ -4222,7 +4222,7 @@ mod touch_id_title_tests {
 
     /// The automatic start of the question window has its own source, and the window
     /// covers nothing for it: a reused proof never answers a question by itself.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn the_automatic_question_check_never_reuses_the_window() {
         use super::super::owner_window::{OwnerFrequency, OwnerWindow};
@@ -4315,7 +4315,7 @@ mod touch_id_title_tests {
         assert_eq!(action.touch_id_title(), "Save a password");
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn browser_debugging_titles_name_trust_and_bypass() {
         let identity = crate::browser::trust::InstanceIdentity {

@@ -202,7 +202,7 @@ fn code_rows_at(
         // The seed of this one field, opened by its own owner check. The page borrows it
         // from the session for this frame only.
         let code = app
-            .owner_ui
+            .host
             .session
             .code_seed(details.id, &line.name)
             .map(|seed| Code::at(seed, unix));
@@ -240,7 +240,7 @@ impl CodeRows {
                 app.ask_owner(OwnerRequest::ShowCode { item_id, field }, Some(ctx));
             }
             Some(CodeAction::Hide(field)) => {
-                app.owner_ui.session.hide_code(item_id, &field);
+                app.host.session.hide_code(item_id, &field);
                 app.set_ok("The code is hidden.");
             }
             Some(CodeAction::Copy(field)) => {

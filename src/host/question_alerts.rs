@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::desktop::inbox::EventKey;
+use crate::host::inbox::EventKey;
 
 /// The reminder comes this long before the wait of a question ends.
 pub const REMINDER_BEFORE: u64 = 60;

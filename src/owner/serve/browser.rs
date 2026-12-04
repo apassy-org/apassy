@@ -1263,10 +1263,10 @@ mod tests {
                 !matches!(name, "status" | "show"),
                 "{name}"
             );
-            #[cfg(feature = "desktop")]
+            #[cfg(feature = "host")]
             assert_eq!(
                 needs_peer(&command),
-                crate::desktop::browser::needs_peer(&command),
+                crate::host::browser::needs_peer(&command),
                 "{name}: the window and the service differ"
             );
         }

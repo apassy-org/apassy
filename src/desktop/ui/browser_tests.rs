@@ -44,7 +44,7 @@ pub(super) fn add_login(
             stored: None,
         })
         .collect();
-    app.owner_ui
+    app.host
         .session
         .add(
             &ItemDraft {
@@ -64,7 +64,7 @@ pub(super) fn add_login(
 fn add_api_key_with_website(app: &mut DesktopApp) -> u64 {
     let mut secrets = SecretForm::default();
     secrets.token = OTHER_PASSWORD.to_owned();
-    app.owner_ui
+    app.host
         .session
         .add(
             &ItemDraft {
@@ -144,7 +144,7 @@ fn logins_list_only_the_logins_of_the_page_and_no_value() {
     add_login(&mut app, "GitLab", "rafal", &["gitlab.com"]);
     add_login(&mut app, "No website", "rafal", &[]);
     let archived = add_login(&mut app, "Old GitHub", "old", &["github.com"]);
-    app.owner_ui.session.archive(archived).unwrap();
+    app.host.session.archive(archived).unwrap();
     add_api_key_with_website(&mut app);
 
     let response = logins(&mut app, &ctx, "https://gist.github.com/rafal");
@@ -321,7 +321,7 @@ fn each_fill_waits_for_its_own_owner_check() {
     assert!(!response.message.contains(PASSWORD));
     assert!(app.browser_filled_is_empty(), "the app keeps no copy");
 
-    let events = app.owner_ui.session.item_events(github, 10).unwrap();
+    let events = app.host.session.item_events(github, 10).unwrap();
     assert!(
         events
             .iter()
@@ -473,7 +473,7 @@ fn a_login_archived_during_the_check_is_refused() {
     let ctx = egui::Context::default();
     let github = add_login(&mut app, "GitHub", "rafal", &["github.com"]);
     let answer = fill(&mut app, &ctx, "https://github.com/", github);
-    app.owner_ui.session.archive(github).unwrap();
+    app.host.session.archive(github).unwrap();
     app.confirm_owner_now(OwnerCheck::passphrase(PASS))
         .expect("owner check");
     let response = answer.try_recv().expect("an answer");
@@ -499,7 +499,7 @@ fn a_proof_for_one_site_does_not_fill_another() {
         .expect("proof");
     let other = Page::parse("https://gist.github.com/").unwrap();
     let err = app
-        .owner_ui
+        .host
         .session
         .fill_login(github, &other, proof)
         .expect_err("the proof names another site");
@@ -522,7 +522,7 @@ fn the_host_reaches_the_app_through_the_socket() {
     let github = add_login(&mut app, "GitHub", "rafal", &["github.com"]);
     let socket = dir.path().join("s").join("browser.sock");
     app.start_browser(&socket, &ctx);
-    assert_eq!(app.browser.socket_path(), Some(socket.as_path()));
+    assert_eq!(app.host.browser.socket_path(), Some(socket.as_path()));
 
     let mut input = Vec::new();
     write_frame(&mut input, br#"{"v":1,"cmd":"status"}"#).unwrap();
@@ -565,7 +565,7 @@ fn the_host_reaches_the_app_through_the_socket() {
         !second.to_string().contains(&github.to_string()),
         "{second}"
     );
-    app.browser.stop();
+    app.host.browser.stop();
     assert!(!socket.exists(), "the socket file goes when the app stops");
 }
 
@@ -626,7 +626,7 @@ fn a_direct_socket_client_gets_no_login_list_fill_or_write() {
     // Nothing reached the UI thread: no dialog, no request seen, no login added.
     app.poll_browser(&ctx);
     assert!(app.owner.check.is_none());
-    assert!(app.browser.last_seen.is_none());
+    assert!(app.host.browser.last_seen.is_none());
     assert!(app.browser_pending_is_empty());
     let Data::Logins { logins: rows, .. } = logins(&mut app, &ctx, url).data else {
         panic!("no logins");
@@ -645,7 +645,7 @@ fn a_direct_socket_client_gets_no_login_list_fill_or_write() {
     }
     let status = status.join().unwrap();
     assert_eq!(status["ok"], true, "{status}");
-    app.browser.stop();
+    app.host.browser.stop();
 }
 
 /// A user without a home in the user database gets the path where no socket can be.
@@ -655,8 +655,8 @@ fn a_user_without_a_home_sees_why_the_browser_socket_did_not_start() {
     use crate::browser::wire::{NO_HOME_MESSAGE, NO_SOCKET};
     let mut app = DesktopApp::new();
     app.start_browser(std::path::Path::new(NO_SOCKET), &egui::Context::default());
-    assert_eq!(app.browser.problem.as_deref(), Some(NO_HOME_MESSAGE));
-    assert!(app.browser.socket_path().is_none());
+    assert_eq!(app.host.browser.problem.as_deref(), Some(NO_HOME_MESSAGE));
+    assert!(app.host.browser.socket_path().is_none());
 }
 
 /// One request line in the inbox of the window, as the socket thread passes it on, with
@@ -717,7 +717,10 @@ fn the_window_refuses_a_request_without_a_checked_peer() {
         );
     }
     assert!(app.owner.check.is_none(), "no dialog opened");
-    assert!(app.browser.last_seen.is_none(), "no request was handled");
+    assert!(
+        app.host.browser.last_seen.is_none(),
+        "no request was handled"
+    );
     assert!(app.browser_pending_is_empty());
 
     // `status` and `show` carry no vault data and need no mark.
@@ -754,11 +757,11 @@ fn an_unsafe_browser_password_command_needs_a_fresh_exact_check() {
     let (mut app, _) = unlocked_app_with_item(&dir);
     let ctx = egui::Context::default();
     let github = add_login(&mut app, "GitHub", "rafal", &["github.com"]);
-    let window = app.owner_ui.session.owner_window.clone();
+    let window = app.host.session.owner_window.clone();
     window.configure(OwnerFrequency::FiveMinutes);
     window.observe(true);
-    app.owner_ui.session.lock().unwrap();
-    app.owner_ui.session.unlock(PASS).unwrap();
+    app.host.session.lock().unwrap();
+    app.host.session.unlock(PASS).unwrap();
     window.observe(true);
     let unsafe_identity = crate::browser::trust::InstanceIdentity {
         bundle_id: "net.imput.helium".into(),
@@ -940,7 +943,7 @@ fn a_check_after_the_browser_stopped_waiting_fills_nothing() {
         "{}",
         app.status_text
     );
-    let events = app.owner_ui.session.item_events(github, 10).unwrap();
+    let events = app.host.session.item_events(github, 10).unwrap();
     assert!(
         !events
             .iter()
@@ -977,7 +980,7 @@ fn a_proof_for_a_renamed_login_is_refused() {
         .expect("proof");
     let page = Page::parse("https://github.com/").unwrap();
     let err = app
-        .owner_ui
+        .host
         .session
         .fill_login(github, &page, proof)
         .expect_err("the proof names another title");
@@ -1059,7 +1062,7 @@ fn save_adds_the_typed_login_after_the_owner_check() {
     assert!(!json(&response).contains(typed));
 
     // The new login has the website of the page and the typed password.
-    let details = app.owner_ui.session.details(item).unwrap();
+    let details = app.host.session.details(item).unwrap();
     assert_eq!(details.kind, CredentialKind::Login);
     assert_eq!(details.username, "rafal");
     assert_eq!(details.website, "https://example.com");
@@ -1087,7 +1090,7 @@ fn a_cancelled_save_adds_nothing() {
     let dir = TempDir::new().unwrap();
     let (mut app, _) = unlocked_app_with_item(&dir);
     let ctx = egui::Context::default();
-    let before = app.owner_ui.session.search("").unwrap().len();
+    let before = app.host.session.search("").unwrap().len();
     let answer = save(
         &mut app,
         &ctx,
@@ -1098,7 +1101,7 @@ fn a_cancelled_save_adds_nothing() {
     );
     app.close_owner_check(Some(&ctx));
     assert_eq!(answer.try_recv().expect("an answer").code, "cancelled");
-    assert_eq!(app.owner_ui.session.search("").unwrap().len(), before);
+    assert_eq!(app.host.session.search("").unwrap().len(), before);
     assert!(app.browser_pending_is_empty());
 }
 
@@ -1157,7 +1160,7 @@ fn create_makes_a_password_and_fills_it() {
         fill_now(&mut app, &ctx, "https://example.com/", item),
         created
     );
-    let events = app.owner_ui.session.item_events(item, 10).unwrap();
+    let events = app.host.session.item_events(item, 10).unwrap();
     assert!(events.iter().any(|e| e.kind == ItemEventKind::Created));
     assert!(
         events
@@ -1195,13 +1198,13 @@ fn the_website_field_of_a_login_matches_and_a_bad_one_is_refused() {
         ..ItemDraft::default()
     };
     let item = app
-        .owner_ui
+        .host
         .session
         .add(&draft("https://github.com/login"), &secrets)
         .unwrap()
         .id;
     assert_eq!(
-        app.owner_ui.session.details(item).unwrap().website,
+        app.host.session.details(item).unwrap().website,
         "https://github.com/login"
     );
     let response = logins(&mut app, &ctx, "https://github.com/");
@@ -1211,7 +1214,7 @@ fn the_website_field_of_a_login_matches_and_a_bad_one_is_refused() {
     assert_eq!(rows.iter().map(|r| r.item).collect::<Vec<_>>(), vec![item]);
 
     let err = app
-        .owner_ui
+        .host
         .session
         .add(&draft("not a web address"), &secrets)
         .expect_err("a bad website");
@@ -1234,9 +1237,12 @@ fn settings_show_the_browser_extension_and_the_last_request() {
     // The Settings list has a "Connect" row of its own: look at the extension group only.
     let extension = &text[text.find("Browser extension").expect("the extension group")..];
     assert!(!extension.contains("Connect\n"), "{text}");
-    assert!(app.browser.last_seen.is_none());
+    assert!(app.host.browser.last_seen.is_none());
     let _ = now(&ask(&mut app, &ctx, Command::Status));
-    assert!(app.browser.last_seen.is_some(), "a request counts as seen");
+    assert!(
+        app.host.browser.last_seen.is_some(),
+        "a request counts as seen"
+    );
 }
 
 /// One frame of the window: the painted texts (joined, and each with its centre) and
@@ -1300,8 +1306,8 @@ fn the_debugging_group_is_drawn_only_with_a_row() {
     let (mut app, _) = unlocked_app_with_item(&dir);
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
-    app.browser.unsafe_instance = None;
-    app.browser.trusted_instances = Some(Ok(Vec::new()));
+    app.host.browser.unsafe_instance = None;
+    app.host.browser.trusted_instances = Some(Ok(Vec::new()));
     let (text, _, _) = tools_settled(&ctx, &mut app);
     assert!(text.contains("Browser extension"), "{text}");
     for gone in ["Browser Debugging", "Trust…", "remote debugging"] {
@@ -1318,7 +1324,7 @@ fn the_debugging_group_is_drawn_only_with_a_row() {
     assert!(identity.valid());
 
     // A trusted instance: "Remove", spoken with the instance.
-    app.browser.trusted_instances = Some(Ok(vec![identity.clone()]));
+    app.host.browser.trusted_instances = Some(Ok(vec![identity.clone()]));
     let (text, _, names) = tools_settled(&ctx, &mut app);
     assert!(text.contains("Browser Debugging"), "{text}");
     assert!(text.contains("Remove\n"), "{text}");
@@ -1327,7 +1333,7 @@ fn the_debugging_group_is_drawn_only_with_a_row() {
     assert!(!text.contains("Trust…"), "{text}");
 
     // The protected setting cannot be read: the warning, and no instance row.
-    app.browser.trusted_instances = Some(Err("synthetic read error".to_owned()));
+    app.host.browser.trusted_instances = Some(Err("synthetic read error".to_owned()));
     let (text, _, _) = tools_settled(&ctx, &mut app);
     assert!(text.contains("Browser Debugging"), "{text}");
     assert!(
@@ -1337,8 +1343,8 @@ fn the_debugging_group_is_drawn_only_with_a_row() {
     assert!(!text.contains("synthetic read error"), "{text}");
 
     // An instance to trust: its row with "Trust…", above the extension group.
-    app.browser.trusted_instances = Some(Ok(Vec::new()));
-    app.browser.unsafe_instance = Some(identity.clone());
+    app.host.browser.trusted_instances = Some(Ok(Vec::new()));
+    app.host.browser.unsafe_instance = Some(identity.clone());
     let (text, texts, names) = tools_settled(&ctx, &mut app);
     let debugging = text.find("Browser Debugging").expect("the group label");
     let extension = text.find("Browser extension").expect("the extension group");
@@ -1483,7 +1489,7 @@ fn update_requires_exact_account_and_preserves_unrelated_fields_and_passkey() {
     let (mut app, _) = unlocked_app_with_item(&dir);
     let ctx = egui::Context::default();
     let item = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             let item = vault
@@ -1544,7 +1550,7 @@ fn update_requires_exact_account_and_preserves_unrelated_fields_and_passkey() {
         })
         .unwrap();
     let (before, passkey, fields) = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             let details = vault.details(item).unwrap();
@@ -1575,7 +1581,7 @@ fn update_requires_exact_account_and_preserves_unrelated_fields_and_passkey() {
     assert!(response.ok, "{response:?}");
     assert!(matches!(response.data, Data::Updated { item: updated, .. } if updated == item));
     assert!(!json(&response).contains(OTHER_PASSWORD));
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             let after = vault.details(item).unwrap();
@@ -1664,7 +1670,7 @@ fn update_refuses_wrong_site_account_stale_item_and_cancelled_requests() {
 
     let answer = update_login(&mut app, &ctx, item, "https://example.test", "alice");
     // A separate edit during the owner check invalidates the approved revision.
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             let current = vault.details(item).unwrap();
@@ -1707,7 +1713,7 @@ fn update_proof_names_the_exact_item_site_account_and_revision() {
     let ctx = egui::Context::default();
     let item = add_login(&mut app, "Example", "alice", &["example.test"]);
     let page = Page::parse("https://example.test").unwrap();
-    let revision = app.owner_ui.session.details(item).unwrap().revision;
+    let revision = app.host.session.details(item).unwrap().revision;
     let expected = OwnerAction::UpdateLogin {
         item_id: item,
         login: "Example".to_owned(),
@@ -1747,7 +1753,7 @@ fn update_proof_names_the_exact_item_site_account_and_revision() {
             .authorize(action, OwnerCheck::passphrase(PASS))
             .unwrap();
         let error = app
-            .owner_ui
+            .host
             .session
             .update_page_login(
                 item,

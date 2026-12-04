@@ -1385,7 +1385,8 @@ impl ShareUi {
 
 /// The vault stores that this computer's vaults sync, with the name of each vault.
 fn local_stores(app: &DesktopApp) -> BTreeMap<String, String> {
-    app.vault_list
+    app.host
+        .vault_list
         .registry
         .entries()
         .iter()
@@ -1399,7 +1400,8 @@ fn account_stores(app: &DesktopApp) -> Vec<String> {
     let Some(origin) = app.ui.connect.live.account_origin() else {
         return Vec::new();
     };
-    app.vault_list
+    app.host
+        .vault_list
         .registry
         .entries()
         .iter()
@@ -1530,6 +1532,7 @@ fn check(app: &mut DesktopApp, ctx: &egui::Context) {
 /// this account left): the vault stays. Returns whether one was turned off.
 fn stop_syncing(app: &mut DesktopApp, team: &str) -> bool {
     let ids: Vec<String> = app
+        .host
         .vault_list
         .registry
         .entries()
@@ -1582,6 +1585,7 @@ fn take_status(app: &mut DesktopApp, status: ShareStatus) {
 fn lists_read(app: &mut DesktopApp, now: Instant) {
     super::live::hand_over_signers(app);
     let ids: Vec<String> = app
+        .host
         .vault_list
         .registry
         .entries()
@@ -1741,6 +1745,7 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, outcome: Outcome) {
                 Ok(Joined::Download(store)) => app.open_store_in_sheet(store, Some(ctx)),
                 Ok(Joined::Again(team)) => {
                     let ids: Vec<String> = app
+                        .host
                         .vault_list
                         .registry
                         .entries()
@@ -1798,7 +1803,7 @@ fn guarded(app: &mut DesktopApp, ctx: &egui::Context) {
         return;
     };
     app.ui.connect.share.guarded = None;
-    let Some(epoch) = app.owner_ui.session.epoch() else {
+    let Some(epoch) = app.host.session.epoch() else {
         app.ui.connect.share.error = Some(super::LOCKED.to_owned());
         return;
     };

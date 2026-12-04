@@ -13,14 +13,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::PoisonError;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use zeroize::Zeroizing;
 
 use super::owner_check::{OwnerRequest, VariableBinding};
-use super::owner_socket::{self, Envelope, OwnerSocket};
+use super::owner_socket::Envelope;
 use super::owner_store::{
     DETAIL_PREFIX, MAX_DETAILS, OwnerDetails, OwnerSummary, RuleForm, SecretForm, detail_field_name,
 };
@@ -28,6 +28,7 @@ use super::{BrokerState, DesktopApp};
 use crate::broker::approvals::{OwnerAction, OwnerProof};
 use crate::contracts::CredentialKind;
 use crate::desktop::model::{DetailDraft, ItemDraft, ModelError, ModelResult};
+use crate::host::owner_cli::CliSession;
 use crate::owner::wire::{
     ActivityRow, AddedRow, AgentRow, AgentView, BindingRow, Command, Data, DeclarationInput,
     DeclarationView, DetailView, EventRow, GrantMode, GrantRow, ItemInput, ItemRow, ItemView,
@@ -57,72 +58,6 @@ const EXPLICIT_SETUP_KEY: &str = "Bind this setup key separately with apassy ite
 
 /// The note in the owner check dialog for a request from the command line.
 pub(crate) const CLI_ORIGIN_NOTE: &str = "The command line asked for this (apassy). If you did not run an apassy command just now, click Cancel.";
-
-/// The owner socket, the requests that wait, and the open sessions.
-#[derive(Default)]
-pub(crate) struct CliHost {
-    socket: Option<OwnerSocket>,
-    inbox: Option<Receiver<Envelope>>,
-    /// Why the owner socket did not start.
-    pub(crate) problem: Option<String>,
-    sessions: Vec<CliSession>,
-    /// The token of the session that the last owner check opened, for its ticket.
-    issued: Option<SecretText>,
-    /// The rows of the last batch binding, for its ticket.
-    bound: Option<Vec<BindingRow>>,
-    fresh_export: Option<String>,
-    fresh_code: Option<(
-        SecretText,
-        u64,
-        bool,
-        crate::broker::approvals::OwnerDeliveryFence,
-    )>,
-    fresh_agent: Option<(AgentRow, SecretText)>,
-    /// A new remote agent, its token, and the MCP address, for its ticket.
-    fresh_remote: Option<(AgentRow, SecretText, String)>,
-}
-
-impl CliHost {
-    pub(crate) fn update_busy(&self) -> bool {
-        self.socket.as_ref().is_some_and(OwnerSocket::update_busy)
-    }
-    pub(crate) fn socket_path(&self) -> Option<&std::path::Path> {
-        self.socket.as_ref().map(OwnerSocket::socket_path)
-    }
-
-    /// Stop the socket and end every session. Waiting requests get "stopped".
-    pub(crate) fn stop(&mut self) {
-        if let Some(mut socket) = self.socket.take() {
-            socket.stop();
-        }
-        self.inbox = None;
-        self.sessions.clear();
-        self.issued = None;
-        self.bound = None;
-        self.fresh_export = None;
-        self.fresh_code = None;
-        self.fresh_agent = None;
-        self.fresh_remote = None;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn session_count(&self) -> usize {
-        self.sessions.len()
-    }
-
-    /// The token of a new remote agent went to its ticket: none waits in the window.
-    #[cfg(test)]
-    pub(crate) fn fresh_remote_is_empty(&self) -> bool {
-        self.fresh_remote.is_none()
-    }
-}
-
-struct CliSession {
-    digest: [u8; 32],
-    epoch: [u8; 32],
-    opened: Instant,
-    used: Instant,
-}
 
 /// The way back to one command-line request. A ticket that drops without an answer
 /// tells the client that nothing happened: for example when the owner closes the owner
@@ -269,13 +204,13 @@ impl DesktopApp {
         copy: bool,
         proof: OwnerProof,
     ) {
-        let fence = proof.delivery_fence(self.owner_ui.session.shared_vault());
-        let Some(epoch) = self.owner_ui.session.epoch() else {
+        let fence = proof.delivery_fence(self.host.session.shared_vault());
+        let Some(epoch) = self.host.session.epoch() else {
             self.set_err("The vault is locked.");
             return;
         };
         let code = match self
-            .owner_ui
+            .host
             .session
             .cli_code_at(item, field, copy, proof, now_unix())
         {
@@ -299,37 +234,26 @@ impl DesktopApp {
                 self.set_err(err.message());
                 return;
             }
-            self.cli.fresh_code = Some((SecretText::new(String::new()), left, true, fence));
+            self.host.cli.fresh_code = Some((SecretText::new(String::new()), left, true, fence));
             self.set_ok("The code is copied with its expiry.");
         } else {
-            self.cli.fresh_code =
+            self.host.cli.fresh_code =
                 Some((SecretText::new(code.digits.to_string()), left, false, fence));
             self.set_ok("The current one-time code is ready for the command line.");
         }
     }
 
     /// Start the owner socket. A failure shows in Settings, and the app keeps working.
+    /// Start the owner socket for the window.
+    #[cfg(test)]
     pub(crate) fn start_cli(&mut self, socket: &std::path::Path, ctx: &egui::Context) {
-        let repaint = ctx.clone();
-        match owner_socket::start(socket, move || repaint.request_repaint()) {
-            Ok((handle, inbox)) => {
-                self.cli.socket = Some(handle);
-                self.cli.inbox = Some(inbox);
-                self.cli.problem = None;
-            }
-            Err(err) => {
-                self.cli.problem = Some(format!(
-                    "The command line socket did not start at {}: {err}",
-                    socket.display()
-                ));
-            }
-        }
+        self.host.cli.start(socket, &super::repaint_waker(ctx));
     }
 
     /// Answer the requests that wait. The app calls this each frame, also while the
     /// window is hidden ([`eframe::App::logic`]).
     pub(crate) fn poll_cli(&mut self, ctx: &egui::Context) {
-        let Some(inbox) = &self.cli.inbox else {
+        let Some(inbox) = &self.host.cli.inbox else {
             return;
         };
         let envelopes: Vec<Envelope> = inbox.try_iter().collect();
@@ -393,7 +317,7 @@ impl DesktopApp {
         }
         match &request {
             OwnerRequest::CliCode { .. } => {
-                self.cli.fresh_code = None;
+                self.host.cli.fresh_code = None;
                 ticket.after = After::Code;
             }
             OwnerRequest::OpenCliSession => ticket.after = After::Session,
@@ -402,7 +326,7 @@ impl DesktopApp {
                 ticket.after = After::RegisterAgent
             }
             OwnerRequest::AddRemoteAgent { .. } => {
-                self.cli.fresh_remote = None;
+                self.host.cli.fresh_remote = None;
                 ticket.after = After::RemoteToken;
             }
             OwnerRequest::RotateToken { agent_id, .. }
@@ -452,7 +376,7 @@ impl DesktopApp {
         // A batch binding answers with a row for each variable, also when no variable
         // could be bound after the check.
         if let After::Bindings { mut refused } = after {
-            let response = match self.cli.bound.take() {
+            let response = match self.host.cli.bound.take() {
                 Some(rows) => {
                     refused.extend(rows);
                     Response::ok(message, Data::Bindings { results: refused })
@@ -463,13 +387,13 @@ impl DesktopApp {
             return;
         }
         if failed {
-            self.cli.fresh_code = None;
+            self.host.cli.fresh_code = None;
             ticket.send(Response::error("refused", message));
             return;
         }
         let response = match after {
             After::Message => Response::ok(message, Data::None),
-            After::Code => match self.cli.fresh_code.take() {
+            After::Code => match self.host.cli.fresh_code.take() {
                 Some((code, seconds_left, copied, fence)) if fence.valid() => Response::ok(
                     message,
                     Data::Code {
@@ -483,15 +407,15 @@ impl DesktopApp {
                     "The owner code check expired or the vault was locked.",
                 ),
             },
-            After::Export => match self.cli.fresh_export.take() {
+            After::Export => match self.host.cli.fresh_export.take() {
                 Some(jsonl) => Response::ok(message, Data::Export { jsonl }),
                 None => Response::error("refused", message),
             },
-            After::RegisterAgent => match self.cli.fresh_agent.take() {
+            After::RegisterAgent => match self.host.cli.fresh_agent.take() {
                 Some((agent, token)) => Response::ok(message, Data::Token { agent, token }),
                 None => Response::error("refused", message),
             },
-            After::RemoteToken => match self.cli.fresh_remote.take() {
+            After::RemoteToken => match self.host.cli.fresh_remote.take() {
                 Some((agent, token, mcp_url)) => Response::ok(
                     message,
                     Data::RemoteToken {
@@ -502,7 +426,7 @@ impl DesktopApp {
                 ),
                 None => Response::error("refused", message),
             },
-            After::Session => match self.cli.issued.take() {
+            After::Session => match self.host.cli.issued.take() {
                 Some(token) => Response::ok(
                     message,
                     Data::Session {
@@ -514,7 +438,7 @@ impl DesktopApp {
             },
             After::Token { agent_id } => {
                 let fresh = self.owner_ui.fresh_token.take();
-                let agent = self.owner_ui.session.agents().ok().and_then(|agents| {
+                let agent = self.host.session.agents().ok().and_then(|agents| {
                     agents
                         .into_iter()
                         .find(|agent| agent.id == agent_id)
@@ -542,7 +466,7 @@ impl DesktopApp {
         drop(proof);
         match result {
             Ok(token) => {
-                self.cli.issued = Some(token);
+                self.host.cli.issued = Some(token);
                 self.set_ok(
                     "A command-line session is open. It ends after 30 idle minutes, after 12 hours, or when the vault locks.",
                 );
@@ -552,7 +476,7 @@ impl DesktopApp {
     }
 
     fn new_cli_session(&mut self, proof: &OwnerProof) -> ModelResult<SecretText> {
-        let epoch = self.owner_ui.session.epoch().ok_or(ModelError {
+        let epoch = self.host.session.epoch().ok_or(ModelError {
             code: "vault_locked",
             message: "The vault is locked. Unlock it first.".to_owned(),
         })?;
@@ -570,10 +494,10 @@ impl DesktopApp {
         let token = SecretText::new(format!("{SESSION_PREFIX}{}", hex(&*bytes)));
         let now = Instant::now();
         self.prune_cli_sessions(now);
-        if self.cli.sessions.len() >= MAX_SESSIONS {
-            self.cli.sessions.remove(0);
+        if self.host.cli.sessions.len() >= MAX_SESSIONS {
+            self.host.cli.sessions.remove(0);
         }
-        self.cli.sessions.push(CliSession {
+        self.host.cli.sessions.push(CliSession {
             digest: sha256(token.expose()),
             epoch,
             opened: now,
@@ -585,26 +509,26 @@ impl DesktopApp {
     /// The number of open sessions. Settings shows it.
     pub(crate) fn cli_sessions_open(&mut self) -> usize {
         self.prune_cli_sessions(Instant::now());
-        self.cli.sessions.len()
+        self.host.cli.sessions.len()
     }
 
     /// End every command-line session.
     pub(crate) fn end_cli_sessions(&mut self) {
-        self.cli.sessions.clear();
+        self.host.cli.sessions.clear();
     }
 
     /// Move the times of every session back by `by`, as if the time passed.
     #[cfg(test)]
     pub(crate) fn age_cli_sessions(&mut self, by: Duration) {
-        for session in &mut self.cli.sessions {
+        for session in &mut self.host.cli.sessions {
             session.used = session.used.checked_sub(by).unwrap_or(session.used);
             session.opened = session.opened.checked_sub(by).unwrap_or(session.opened);
         }
     }
 
     fn prune_cli_sessions(&mut self, now: Instant) {
-        let epoch = self.owner_ui.session.epoch();
-        self.cli.sessions.retain(|session| {
+        let epoch = self.host.session.epoch();
+        self.host.cli.sessions.retain(|session| {
             Some(session.epoch) == epoch
                 && now.saturating_duration_since(session.used) < SESSION_IDLE
                 && now.saturating_duration_since(session.opened) < SESSION_MAX
@@ -621,6 +545,7 @@ impl DesktopApp {
         self.prune_cli_sessions(now);
         let digest = sha256(token.expose());
         match self
+            .host
             .cli
             .sessions
             .iter_mut()
@@ -635,11 +560,7 @@ impl DesktopApp {
     }
 
     fn agent_row(&self, agent: AgentSummary) -> AgentRow {
-        let sees_all = self
-            .owner_ui
-            .session
-            .agent_sees_all(agent.id)
-            .unwrap_or(false);
+        let sees_all = self.host.session.agent_sees_all(agent.id).unwrap_or(false);
         AgentRow {
             id: agent.id,
             token_expired: agent.token_expired_at(now_unix()),
@@ -654,7 +575,7 @@ impl DesktopApp {
     // ---- Lookups ----
 
     fn find_item(&self, reference: &str) -> Result<OwnerSummary, Refusal> {
-        let items = self.owner_ui.session.search("")?;
+        let items = self.host.session.search("")?;
         let reference = reference.trim();
         if let Ok(id) = reference.parse::<u64>()
             && let Some(item) = items.iter().find(|item| item.id == id)
@@ -687,7 +608,7 @@ impl DesktopApp {
     }
 
     fn find_agent(&self, reference: &str) -> Result<AgentSummary, Refusal> {
-        let agents = self.owner_ui.session.agents()?;
+        let agents = self.host.session.agents()?;
         let reference = reference.trim();
         if let Ok(id) = reference.parse::<u64>()
             && let Some(agent) = agents.iter().find(|agent| agent.id == id)
@@ -723,7 +644,7 @@ impl DesktopApp {
     }
 
     fn approval_queue(&self) -> Option<std::sync::Arc<crate::broker::approvals::ApprovalQueue>> {
-        match &self.broker {
+        match &self.host.broker {
             BrokerState::Running(handle) => Some(std::sync::Arc::clone(handle.approvals())),
             _ => None,
         }
@@ -746,7 +667,7 @@ impl DesktopApp {
         match command {
             Command::Status => self.cli_status(session),
             Command::Login => {
-                if self.owner_ui.session.is_locked() {
+                if self.host.session.is_locked() {
                     return Err(refuse(
                         "vault_locked",
                         "The vault is locked. Run apassy unlock, unlock it in the window, then run apassy login again.",
@@ -757,23 +678,24 @@ impl DesktopApp {
             Command::Logout => {
                 if let Some(token) = session {
                     let digest = sha256(token.expose());
-                    self.cli
+                    self.host
+                        .cli
                         .sessions
                         .retain(|session| !digest_eq(&session.digest, &digest));
                 }
                 done("The session is closed.")
             }
             Command::Lock => {
-                if !self.owner_ui.session.has_file() || self.owner_ui.session.is_locked() {
+                if !self.host.session.has_file() || self.host.session.is_locked() {
                     return done("The vault is already locked.");
                 }
                 self.lock_vault(Some(ctx));
-                self.cli.sessions.clear();
+                self.host.cli.sessions.clear();
                 done("The vault is locked. Every command-line session ended.")
             }
             Command::Show => {
                 bring_to_front(ctx);
-                if self.owner_ui.session.is_locked() {
+                if self.host.session.is_locked() {
                     done("Apassy is in front. Unlock the vault there.")
                 } else {
                     done("Apassy is in front.")
@@ -787,7 +709,7 @@ impl DesktopApp {
             Command::ItemList { query, archived } => self.cli_item_list(&query, archived),
             Command::Code { item, copy } => {
                 let id = self.find_item(&item)?.id;
-                let field = self.owner_ui.session.cli_code_field(id)?;
+                let field = self.host.session.cli_code_field(id)?;
                 Ok(Step::Check(OwnerRequest::CliCode {
                     item_id: id,
                     field,
@@ -808,7 +730,7 @@ impl DesktopApp {
             Command::ItemDelete { item, revision } => {
                 let found = self.find_item(&item)?;
                 let revision = revision.unwrap_or(found.revision);
-                self.owner_ui.session.delete(found.id, revision)?;
+                self.host.session.delete(found.id, revision)?;
                 if self.selected_item_id.as_deref() == Some(found.id.to_string().as_str()) {
                     // A sheet of the item closes. Its typed secrets and their undo
                     // history are erased (key-memory review F1, F3).
@@ -821,7 +743,7 @@ impl DesktopApp {
             }
             Command::ItemArchive { item } => {
                 let found = self.find_item(&item)?;
-                self.owner_ui.session.archive(found.id)?;
+                self.host.session.archive(found.id)?;
                 self.cli_wrote(&format!(
                     "{} is archived. Agents cannot use it.",
                     found.name
@@ -829,7 +751,7 @@ impl DesktopApp {
             }
             Command::ItemUnarchive { item } => {
                 let found = self.find_item(&item)?;
-                if !self.owner_ui.session.is_archived(found.id)? {
+                if !self.host.session.is_archived(found.id)? {
                     return done(format!("{} is not archived.", found.name));
                 }
                 Ok(Step::Check(OwnerRequest::Unarchive {
@@ -841,7 +763,7 @@ impl DesktopApp {
                 let id = self.find_item(&item)?.id;
                 let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
                 let events = self
-                    .owner_ui
+                    .host
                     .session
                     .item_events(id, limit)?
                     .into_iter()
@@ -863,7 +785,7 @@ impl DesktopApp {
             Command::ItemBindVariables { variables } => self.cli_bind_variables(variables),
             Command::ItemClearVariable { item } => {
                 let found = self.find_item(&item)?;
-                self.owner_ui.session.clear_env_binding(found.id)?;
+                self.host.session.clear_env_binding(found.id)?;
                 self.cli_wrote(&format!(
                     "{} has no variable now. Its process grants are removed.",
                     found.name
@@ -885,7 +807,7 @@ impl DesktopApp {
             }
             Command::ItemClearConnector { item } => {
                 let found = self.find_item(&item)?;
-                self.owner_ui.session.clear_connector(found.id)?;
+                self.host.session.clear_connector(found.id)?;
                 self.cli_wrote(&format!(
                     "{} has no connector now. Its operation grants are removed.",
                     found.name
@@ -893,7 +815,7 @@ impl DesktopApp {
             }
             Command::ItemConfirmReview { item } => {
                 let found = self.find_item(&item)?;
-                if !self.owner_ui.session.needs_review(found.id)? {
+                if !self.host.session.needs_review(found.id)? {
                     return done(format!("{} does not wait for a review.", found.name));
                 }
                 Ok(Step::Check(OwnerRequest::ConfirmReview {
@@ -902,7 +824,7 @@ impl DesktopApp {
             }
             Command::AgentList => {
                 let agents = self
-                    .owner_ui
+                    .host
                     .session
                     .agents()?
                     .into_iter()
@@ -920,7 +842,7 @@ impl DesktopApp {
             Command::AgentConnect { name } => {
                 let name = name.trim().to_owned();
                 let existing = self
-                    .owner_ui
+                    .host
                     .session
                     .agents()?
                     .into_iter()
@@ -938,7 +860,7 @@ impl DesktopApp {
                 if agent.revoked {
                     return done(format!("{} is already revoked.", agent.name));
                 }
-                self.owner_ui.session.revoke_agent(agent.id)?;
+                self.host.session.revoke_agent(agent.id)?;
                 self.cli_wrote(&format!(
                     "{} is revoked. Its token does not work.",
                     agent.name
@@ -964,7 +886,7 @@ impl DesktopApp {
                         agent_name: agent.name,
                     }));
                 }
-                self.owner_ui
+                self.host
                     .session
                     .set_agent_sees_all(agent.id, false, None)?;
                 self.cli_wrote(&format!(
@@ -974,7 +896,7 @@ impl DesktopApp {
             }
             Command::TokenLifetime { days } => match days {
                 None => {
-                    let days = self.owner_ui.session.token_lifetime_days()?;
+                    let days = self.host.session.token_lifetime_days()?;
                     data(
                         format!("A token works for {days} days after Apassy issues it."),
                         Data::Lifetime { days },
@@ -995,9 +917,7 @@ impl DesktopApp {
             Command::GrantRemove { agent, item } => {
                 let agent = self.find_agent(&agent)?;
                 let found = self.find_item(&item)?;
-                self.owner_ui
-                    .session
-                    .remove_exec_grant(agent.id, found.id)?;
+                self.host.session.remove_exec_grant(agent.id, found.id)?;
                 self.cli_wrote(&format!(
                     "{} has no process grant for {} now.",
                     agent.name, found.name
@@ -1012,7 +932,7 @@ impl DesktopApp {
                 let agent = self.find_agent(&agent)?;
                 let found = self.find_item(&item)?;
                 let known = self
-                    .owner_ui
+                    .host
                     .session
                     .connectors()?
                     .into_iter()
@@ -1048,7 +968,7 @@ impl DesktopApp {
             } => {
                 let agent = self.find_agent(&agent)?;
                 let found = self.find_item(&item)?;
-                self.owner_ui
+                self.host
                     .session
                     .remove_operation(agent.id, found.id, &operation)?;
                 self.cli_wrote(&format!(
@@ -1058,7 +978,7 @@ impl DesktopApp {
             }
             Command::RequestList { all } => {
                 let requests = self
-                    .owner_ui
+                    .host
                     .session
                     .access_requests(!all)?
                     .into_iter()
@@ -1075,18 +995,13 @@ impl DesktopApp {
                 mode,
             } => {
                 let open = self
-                    .owner_ui
+                    .host
                     .session
                     .access_requests(true)?
                     .into_iter()
                     .find(|row| row.id == request)
                     .ok_or_else(|| refuse("not_found", "The request is not open any more."))?;
-                if self
-                    .owner_ui
-                    .session
-                    .process_binding(open.item_id)?
-                    .is_none()
-                {
+                if self.host.session.process_binding(open.item_id)?.is_none() {
                     return Err(invalid(format!(
                         "Select a secret field for {} in Command settings.",
                         open.item_name
@@ -1103,7 +1018,7 @@ impl DesktopApp {
                 }))
             }
             Command::RequestDeny { request } => {
-                self.owner_ui.session.deny_access_request(request)?;
+                self.host.session.deny_access_request(request)?;
                 self.cli_wrote("The request is denied.")
             }
             Command::RunList => {
@@ -1155,7 +1070,7 @@ impl DesktopApp {
             Command::PatternList => {
                 let now = now_unix();
                 let patterns = self
-                    .owner_ui
+                    .host
                     .session
                     .patterns()?
                     .into_iter()
@@ -1181,7 +1096,7 @@ impl DesktopApp {
                 )
             }
             Command::PatternRemove { pattern } => {
-                self.owner_ui.session.remove_pattern(pattern)?;
+                self.host.session.remove_pattern(pattern)?;
                 self.cli_wrote("The pattern is removed. Matching runs ask you again.")
             }
             Command::Activity { limit, agent, item } => {
@@ -1190,7 +1105,7 @@ impl DesktopApp {
                 let rows = match (agent, &item) {
                     (Some(agent), item) => {
                         let agent = self.find_agent(&agent)?;
-                        let rows = self.owner_ui.session.agent_activity(agent.id, limit)?;
+                        let rows = self.host.session.agent_activity(agent.id, limit)?;
                         match item {
                             Some(item) => rows
                                 .into_iter()
@@ -1199,8 +1114,8 @@ impl DesktopApp {
                             None => rows,
                         }
                     }
-                    (None, Some(item)) => self.owner_ui.session.item_activity(item.id, limit)?,
-                    (None, None) => self.owner_ui.session.activity(limit)?,
+                    (None, Some(item)) => self.host.session.item_activity(item.id, limit)?,
+                    (None, None) => self.host.session.activity(limit)?,
                 };
                 let entries = rows
                     .into_iter()
@@ -1228,7 +1143,7 @@ impl DesktopApp {
                 Ok(Step::Check(OwnerRequest::BackupVault { path }))
             }
             Command::ChangePassphrase { current, new } => {
-                let result = self.owner_ui.session.change_passphrase(
+                let result = self.host.session.change_passphrase(
                     current.expose(),
                     new.expose(),
                     new.expose(),
@@ -1238,7 +1153,7 @@ impl DesktopApp {
                 result?;
                 // The Touch ID unlock key holds the old passphrase (goal item A3).
                 self.after_passphrase_change(ctx);
-                self.cli.sessions.clear();
+                self.host.cli.sessions.clear();
                 self.set_ok("Command line: the passphrase is changed.");
                 done(
                     "The passphrase is changed. Old backups still need the old passphrase. Start a new session with apassy login.",
@@ -1266,7 +1181,7 @@ impl DesktopApp {
 
     fn cli_status(&mut self, session: Option<&SecretText>) -> Run {
         let valid = self.cli_session_valid(session);
-        let vault_session = &self.owner_ui.session;
+        let vault_session = &self.host.session;
         let vault = if !vault_session.has_file() {
             VaultState::None
         } else if vault_session.is_locked() {
@@ -1274,7 +1189,7 @@ impl DesktopApp {
         } else {
             VaultState::Unlocked
         };
-        let (broker, broker_socket) = match &self.broker {
+        let (broker, broker_socket) = match &self.host.broker {
             BrokerState::Running(handle) => (
                 "running".to_owned(),
                 Some(handle.socket_path().display().to_string()),
@@ -1291,7 +1206,7 @@ impl DesktopApp {
                 .map(|path| path.display().to_string()),
             broker,
             broker_socket,
-            touch_id: self.owner.touch_id_ready(),
+            touch_id: self.touch_id_ready(),
             session: valid,
             waiting_runs: counts.then(|| {
                 self.approval_queue()
@@ -1312,7 +1227,7 @@ impl DesktopApp {
     }
 
     fn cli_item_list(&self, query: &str, with_archived: bool) -> Run {
-        let session = &self.owner_ui.session;
+        let session = &self.host.session;
         let archived = session.archived()?;
         let variables: BTreeMap<u64, String> = session
             .env_bound_items()?
@@ -1347,7 +1262,7 @@ impl DesktopApp {
     }
 
     fn item_view(&self, id: u64) -> Result<ItemView, Refusal> {
-        let session = &self.owner_ui.session;
+        let session = &self.host.session;
         let details: OwnerDetails = session.details(id)?;
         if details.hidden {
             return Err(refuse("vault_locked", details.message));
@@ -1421,7 +1336,7 @@ impl DesktopApp {
         };
         let mut secrets = SecretForm::default();
         apply_input(&mut draft, &mut secrets, input)?;
-        let summary = self.owner_ui.session.add(&draft, &secrets)?;
+        let summary = self.host.session.add(&draft, &secrets)?;
         drop(secrets);
         let row = ItemRow {
             id: summary.id,
@@ -1445,16 +1360,16 @@ impl DesktopApp {
     /// new credential moves no authority (ADR 0025 §4).
     fn cli_add(&mut self, text: SecretText, folder: Option<&str>, create_folder: bool) -> Run {
         let folder = match folder.map(str::trim).filter(|path| !path.is_empty()) {
-            Some(path) => self.owner_ui.session.folder_by_path(path, create_folder)?,
+            Some(path) => self.host.session.folder_by_path(path, create_folder)?,
             None => None,
         };
         let added = self
-            .owner_ui
+            .host
             .session
             .add_detected(text.expose(), folder.as_deref())?;
         drop(text);
         let items: Vec<AddedRow> = self
-            .owner_ui
+            .host
             .session
             .added_credentials(&added)?
             .into_iter()
@@ -1478,7 +1393,7 @@ impl DesktopApp {
 
     fn cli_item_edit(&mut self, item: &str, revision: Option<u64>, changes: ItemInput) -> Run {
         let found = self.find_item(item)?;
-        let details = self.owner_ui.session.details(found.id)?;
+        let details = self.host.session.details(found.id)?;
         if details.hidden {
             return Err(refuse("vault_locked", details.message));
         }
@@ -1486,15 +1401,11 @@ impl DesktopApp {
         let mut draft = details.to_draft();
         let mut secrets = SecretForm::default();
         apply_input(&mut draft, &mut secrets, changes)?;
-        if self
-            .owner_ui
-            .session
-            .is_unchanged(found.id, &draft, &secrets)?
-        {
+        if self.host.session.is_unchanged(found.id, &draft, &secrets)? {
             return done(format!("{} is unchanged.", found.name));
         }
         let summary = self
-            .owner_ui
+            .host
             .session
             .update(found.id, revision, &draft, &secrets)?;
         drop(secrets);
@@ -1526,7 +1437,7 @@ impl DesktopApp {
                 "Use A-Z, 0-9, and _ for the variable, and start with a letter or _. System names such as PATH or DYLD_* are not permitted.",
             )
         })?;
-        let fields = self.owner_ui.session.secret_fields(found.id)?;
+        let fields = self.host.session.secret_fields(found.id)?;
         let field = match field.map(str::trim).filter(|field| !field.is_empty()) {
             None => fields
                 .iter()
@@ -1583,7 +1494,7 @@ impl DesktopApp {
                 "Bind at most {MAX_BIND_VARIABLES} variables at one time."
             )));
         }
-        let session = &self.owner_ui.session;
+        let session = &self.host.session;
         let names: BTreeMap<u64, String> = session
             .search("")?
             .into_iter()
@@ -1680,8 +1591,8 @@ impl DesktopApp {
                 .map(|binding| (binding.item_id, binding.env_name.clone()))
                 .collect(),
         };
-        self.cli.bound = None;
-        let shared = self.owner_ui.session.shared_vault();
+        self.host.cli.bound = None;
+        let shared = self.host.session.shared_vault();
         let result = {
             let mut slot = shared.lock().unwrap_or_else(PoisonError::into_inner);
             match slot.as_mut() {
@@ -1753,7 +1664,7 @@ impl DesktopApp {
                 } else {
                     self.set_ok(message);
                 }
-                self.cli.bound = Some(rows);
+                self.host.cli.bound = Some(rows);
             }
             Err(message) => self.set_err(message),
         }
@@ -1761,7 +1672,7 @@ impl DesktopApp {
 
     fn cli_set_declaration(&mut self, item: &str, input: DeclarationInput) -> Run {
         let found = self.find_item(item)?;
-        let mut form = self.owner_ui.session.declaration_form(found.id)?;
+        let mut form = self.host.session.declaration_form(found.id)?;
         if let Some(project) = input.project {
             form.project = project;
         }
@@ -1822,7 +1733,7 @@ impl DesktopApp {
         let mut seen = BTreeSet::new();
         for item in items {
             let found = self.find_item(item)?;
-            if self.owner_ui.session.process_binding(found.id)?.is_none() {
+            if self.host.session.process_binding(found.id)?.is_none() {
                 return Err(invalid(format!(
                     "Select a secret field for {} in Command settings.",
                     found.name
@@ -1854,7 +1765,7 @@ impl DesktopApp {
         let agent = self.find_agent(agent)?;
         let found = self.find_item(item)?;
         let has_grant = self
-            .owner_ui
+            .host
             .session
             .exec_grants(agent.id)?
             .iter()
@@ -1887,7 +1798,7 @@ impl DesktopApp {
     }
 
     fn agent_view(&self, agent: AgentSummary) -> Result<AgentView, Refusal> {
-        let session = &self.owner_ui.session;
+        let session = &self.host.session;
         let names: BTreeMap<u64, String> = session
             .search("")?
             .into_iter()
@@ -2111,28 +2022,28 @@ fn apply_input(
 
 impl DesktopApp {
     pub(crate) fn complete_fresh_backup(&mut self, path: &std::path::Path, proof: OwnerProof) {
-        let result = self.owner_ui.session.backup_checked(path, proof);
+        let result = self.host.session.backup_checked(path, proof);
         self.end_waiting_runs();
         self.erase_typed_secrets(None);
         self.pending_delete = false;
-        self.cli.sessions.clear();
+        self.host.cli.sessions.clear();
         let _ = self.apply(
             result,
             "The backup is written. The vault is locked, and the command-line session ended.",
         );
     }
     pub(crate) fn complete_fresh_export(&mut self, proof: OwnerProof) {
-        match self.owner_ui.session.export_decisions_checked(proof) {
+        match self.host.session.export_decisions_checked(proof) {
             Ok(jsonl) => {
                 self.set_ok(format!("Exported {} decisions.", jsonl.lines().count()));
-                self.cli.fresh_export = Some(jsonl);
+                self.host.cli.fresh_export = Some(jsonl);
             }
             Err(e) => self.set_err(e.message),
         }
     }
     pub(crate) fn complete_fresh_agent(&mut self, name: &str, show_all: bool, proof: OwnerProof) {
         match self
-            .owner_ui
+            .host
             .session
             .register_setup_agent_checked(name, show_all, proof)
         {
@@ -2142,7 +2053,7 @@ impl DesktopApp {
                     "{} is registered. The command line got its token.",
                     row.name
                 ));
-                self.cli.fresh_agent = Some((row, SecretText::new(token.expose().to_owned())));
+                self.host.cli.fresh_agent = Some((row, SecretText::new(token.expose().to_owned())));
             }
             Err(e) => self.set_err(e.message),
         }
@@ -2175,7 +2086,7 @@ impl DesktopApp {
             name: name.to_owned(),
             days,
         };
-        let Some(epoch) = self.owner_ui.session.epoch() else {
+        let Some(epoch) = self.host.session.epoch() else {
             self.set_err("The vault is locked. No agent was made.");
             return;
         };
@@ -2184,7 +2095,7 @@ impl DesktopApp {
             return;
         }
         drop(proof);
-        let context = match &self.broker {
+        let context = match &self.host.broker {
             BrokerState::Running(broker) => Some(broker.context()),
             _ => None,
         };
@@ -2194,7 +2105,7 @@ impl DesktopApp {
             self.set_err("Remote access is not running. No agent was made.");
             return;
         };
-        match node.add_remote_agent(&self.owner_ui.session.shared_vault(), context, name, days) {
+        match node.add_remote_agent(&self.host.session.shared_vault(), context, name, days) {
             Ok(added) => {
                 let row = AgentRow {
                     id: added.agent_id,
@@ -2209,7 +2120,7 @@ impl DesktopApp {
                     "{} is added as a remote agent. The command line got its token.",
                     added.name
                 ));
-                self.cli.fresh_remote = Some((
+                self.host.cli.fresh_remote = Some((
                     row,
                     SecretText::new(added.token.expose().to_owned()),
                     added.url,

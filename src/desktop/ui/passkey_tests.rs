@@ -117,7 +117,7 @@ fn positions(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
 
 fn unlocked_app(dir: &TempDir, name: &str) -> DesktopApp {
     let mut app = locked_app(dir, name);
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     app
 }
 
@@ -131,7 +131,7 @@ fn login_with_password(app: &mut DesktopApp, title: &str) -> (u64, u64) {
     let mut secrets = SecretForm::default();
     secrets.password = PASSWORD.to_owned();
     let summary = app
-        .owner_ui
+        .host
         .session
         .add(
             &ItemDraft {
@@ -153,7 +153,7 @@ fn make_passkey(
     user_name: &str,
     display_name: &str,
 ) -> u64 {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             vault
@@ -201,7 +201,7 @@ fn password_and_passkey(app: &mut DesktopApp, title: &str) -> u64 {
 
 /// The private key of the passkey, as the text that must never be on the screen.
 fn key_text(app: &DesktopApp, item_id: u64) -> String {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             let export = vault.export_passkey(item_id).expect("export");
@@ -211,7 +211,7 @@ fn key_text(app: &DesktopApp, item_id: u64) -> String {
 }
 
 fn credential_id(app: &DesktopApp, item_id: u64) -> Vec<u8> {
-    app.owner_ui
+    app.host
         .session
         .passkey_item(item_id)
         .expect("passkey item")
@@ -221,15 +221,11 @@ fn credential_id(app: &DesktopApp, item_id: u64) -> Vec<u8> {
 }
 
 fn has_passkey(app: &DesktopApp, item_id: u64) -> bool {
-    matches!(app.owner_ui.session.passkey_item(item_id), Ok(Some(_)))
+    matches!(app.host.session.passkey_item(item_id), Ok(Some(_)))
 }
 
 fn revision(app: &DesktopApp, item_id: u64) -> u64 {
-    app.owner_ui
-        .session
-        .details(item_id)
-        .expect("details")
-        .revision
+    app.host.session.details(item_id).expect("details").revision
 }
 
 /// Pass the open owner check with the passphrase, as the owner does.
@@ -279,7 +275,7 @@ fn the_page_shows_the_passkey_metadata_and_no_key_control() {
     assert!(!window.has("Remove passkey…"), "{}", window.text);
     // No control reaches the key: the page has no secret section, no Show, no Copy, no
     // export, and no setup of the passkey.
-    let details = app.owner_ui.session.details(id).expect("details");
+    let details = app.host.session.details(id).expect("details");
     assert!(
         details.secret_lines.is_empty(),
         "{:?}",
@@ -362,7 +358,7 @@ fn a_login_with_a_password_offers_to_remove_only_the_passkey() {
     assert!(!window.has("Delete login…"), "{}", window.text);
     assert!(window.has("Passkey"), "{}", window.text);
     // The generic Show of the password is as before, and it does not name the key.
-    let details = app.owner_ui.session.details(id).expect("details");
+    let details = app.host.session.details(id).expect("details");
     let names: Vec<_> = details
         .secret_lines
         .iter()
@@ -432,7 +428,7 @@ fn removing_a_passkey_asks_the_owner_with_the_shown_revision_and_name() {
     pass_owner_check(&mut app);
     window.idle(&mut app);
     assert!(!has_passkey(&app, id));
-    let details = app.owner_ui.session.details(id).expect("the login stays");
+    let details = app.host.session.details(id).expect("the login stays");
     assert_eq!(details.name, "Both");
     assert!(details.secret_lines.iter().any(|l| l.name == "password"));
     assert!(window.has("Show"), "{}", window.text);
@@ -511,7 +507,7 @@ fn deleting_a_login_with_only_a_passkey_warns_about_the_whole_login() {
     assert!(has_passkey(&app, id), "the UI deleted before the check");
     pass_owner_check(&mut app);
     window.idle(&mut app);
-    assert!(app.owner_ui.session.details(id).is_err(), "still there");
+    assert!(app.host.session.details(id).is_err(), "still there");
     assert!(app.place.is_credentials());
 }
 
@@ -548,10 +544,10 @@ fn a_change_while_the_sheet_is_open_closes_it_and_sends_nothing() {
     window.click(&mut app, "Remove passkey…");
     assert!(window.has("Remove this passkey?"), "{}", window.text);
     // Another device changes the login: the revision moves.
-    let details = app.owner_ui.session.details(id).expect("details");
+    let details = app.host.session.details(id).expect("details");
     let mut draft = details.to_draft();
     draft.notes = "changed elsewhere".to_owned();
-    app.owner_ui
+    app.host
         .session
         .update(id, details.revision, &draft, &SecretForm::default())
         .expect("update");
@@ -587,7 +583,7 @@ fn the_sheet_does_not_come_back_after_the_owner_leaves_the_page() {
 // ---- The edit. ----
 
 fn open_edit(app: &mut DesktopApp, item_id: u64) {
-    let details = app.owner_ui.session.details(item_id).expect("details");
+    let details = app.host.session.details(item_id).expect("details");
     app.edit_form = details.to_draft();
     app.owner_ui.edit_revision = details.revision;
     app.ui.sheet = Some(Sheet::EditItem);
@@ -600,7 +596,7 @@ fn editing_a_login_with_only_a_passkey_keeps_the_passkey() {
     let id = passkey_only(&mut app, "Only passkey");
     let key = key_text(&app, id);
     let before = app
-        .owner_ui
+        .host
         .session
         .passkey_item(id)
         .expect("item")
@@ -624,13 +620,13 @@ fn editing_a_login_with_only_a_passkey_keeps_the_passkey() {
     app.edit_form.notes = "a note".to_owned();
     window.key(&mut app, Key::S, Modifiers::COMMAND);
     assert!(app.ui.sheet.is_none(), "{}", app.status_text);
-    let details = app.owner_ui.session.details(id).expect("details");
+    let details = app.host.session.details(id).expect("details");
     assert_eq!(details.name, "Renamed passkey");
     assert_eq!(details.notes, "a note");
     // The key and the metadata are as they were. The title of the metadata follows the
     // login.
     let after = app
-        .owner_ui
+        .host
         .session
         .passkey_item(id)
         .expect("item")
@@ -665,7 +661,7 @@ fn a_new_login_without_a_password_stays_invalid() {
         "{}",
         app.status_text
     );
-    assert!(app.owner_ui.session.search("").expect("search").is_empty());
+    assert!(app.host.session.search("").expect("search").is_empty());
 }
 
 #[test]
@@ -692,7 +688,7 @@ fn a_passkey_without_an_account_name_can_still_be_edited() {
     assert!(app.ui.sheet.is_none(), "{}", app.status_text);
     assert_eq!(credential_id(&app, id), before);
     assert_eq!(
-        app.owner_ui.session.details(id).expect("details").notes,
+        app.host.session.details(id).expect("details").notes,
         "a note"
     );
 }

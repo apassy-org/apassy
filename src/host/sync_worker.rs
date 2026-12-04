@@ -64,7 +64,7 @@
 //! vault at a time) and then the vault mutex, only for each local step. "Turn off"
 //! takes that guard with [`crate::sync::RelaySync::stop_runs`], which ends the relay
 //! calls of the sync that runs, then the op lock, then the vault mutex. The step before
-//! a lock ([`crate::desktop::owner_store::BeforeLock`]) runs with the vault mutex held:
+//! a lock ([`crate::owner::owner_store::BeforeLock`]) runs with the vault mutex held:
 //! it never takes the op lock, it does not wait for a relay sync that runs (it skips its
 //! push, and the change goes up after the next unlock), and its relay calls end within
 //! [`BEFORE_LOCK_LIMIT`]. The worker holds its schedule mutex for a whole step, outside
@@ -114,10 +114,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
+use crate::host::{Topic, Waker};
 
 use crate::broker::SharedVault;
-use crate::desktop::sync_health::{LogDetails, StuckNotice, SyncHealth, SyncKind};
+use crate::host::sync_health::{LogDetails, StuckNotice, SyncHealth, SyncKind};
 use crate::native::SyncStuckReason;
 use crate::relay::membership::PathEnded;
 use crate::sync::{
@@ -396,7 +396,7 @@ struct Shared {
     wake: Mutex<bool>,
     woken: Condvar,
     stop: AtomicBool,
-    repaint: Mutex<Option<egui::Context>>,
+    repaint: Mutex<Option<Waker>>,
     /// Set by the waiter: the relay has a new version of the open vault.
     pull: AtomicBool,
     /// The last relay sync of the open vault failed, and the next waits
@@ -532,8 +532,9 @@ impl Shared {
     }
 
     fn repaint(&self) {
-        if let Some(ctx) = lock(&self.repaint).as_ref() {
-            ctx.request_repaint();
+        let wake = lock(&self.repaint).clone();
+        if let Some(wake) = wake {
+            wake(Topic::Sync);
         }
     }
 
@@ -1319,13 +1320,13 @@ pub(crate) struct SyncWorker {
 }
 
 impl SyncWorker {
-    /// Start the thread. It asks `ctx` for a repaint when what the window shows
+    /// Start the thread. It calls the waker when what the window shows
     /// changes. A second call does nothing.
-    pub(crate) fn start(&mut self, ctx: &egui::Context) {
+    pub(crate) fn start(&mut self, wake: Waker) {
         if self.thread.is_some() {
             return;
         }
-        *lock(&self.shared.repaint) = Some(ctx.clone());
+        *lock(&self.shared.repaint) = Some(wake);
         self.shared.stop.store(false, Ordering::SeqCst);
         let shared = Arc::clone(&self.shared);
         self.thread = std::thread::Builder::new()
@@ -1474,7 +1475,7 @@ impl SyncWorker {
         self.shared.refresh(Instant::now());
     }
 
-    /// Write the sync log at `log` ([`crate::desktop::sync_health::sync_log_path`]), or
+    /// Write the sync log at `log` ([`crate::host::sync_health::sync_log_path`]), or
     /// no log.
     pub(crate) fn set_log(&self, log: Option<PathBuf>) {
         lock(&self.shared.health).set_log(log);
@@ -1877,7 +1878,7 @@ mod tests {
 
         use super::*;
         use crate::contracts::CredentialKind;
-        use crate::desktop::fake_relay::FakeRelay;
+        use crate::host::fake_relay::FakeRelay;
         use crate::sync::PendingJoin;
         use crate::vault::{Field, ItemDraft, SecretValue};
 
@@ -1931,7 +1932,7 @@ mod tests {
                 Some((id.to_owned(), VaultSync::Relay(relay.clone()))),
                 Arc::clone(vault),
             );
-            worker.start(&egui::Context::default());
+            worker.start(Arc::new(|_| {}));
             worker
         }
 
@@ -1965,7 +1966,7 @@ mod tests {
         /// as it was.
         #[test]
         fn a_relay_copy_that_the_hosted_relay_ended_stops_at_the_first_410() {
-            use crate::desktop::fake_relay::HOSTED_RETIRED;
+            use crate::host::fake_relay::HOSTED_RETIRED;
             let root = tempfile::TempDir::new().expect("dir");
             let relay = FakeRelay::start();
             let (_a, _vault_a, b, mut vault_b) = pair(root.path(), &relay);
@@ -1984,7 +1985,7 @@ mod tests {
                 Some(("b".to_owned(), VaultSync::Relay(b.clone()))),
                 Arc::clone(&vault),
             );
-            worker.start(&egui::Context::default());
+            worker.start(Arc::new(|_| {}));
             std::thread::sleep(Duration::from_secs(4));
             let asked = relay.count("GET /v1/sync") + relay.count("PUT /v1/sync") - before;
             let status = worker.statuses().get("b").cloned();
@@ -2043,7 +2044,7 @@ mod tests {
                 Some(("b".to_owned(), VaultSync::Relay(b.clone()))),
                 Arc::clone(&vault),
             );
-            worker.start(&egui::Context::default());
+            worker.start(Arc::new(|_| {}));
             // Past the settle time of the change of B.
             std::thread::sleep(SETTLE + Duration::from_secs(2));
             worker.refresh();
