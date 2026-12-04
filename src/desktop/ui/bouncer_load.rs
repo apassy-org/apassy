@@ -43,8 +43,15 @@ pub(crate) fn pending_connects(app: &DesktopApp) -> Vec<ConnectLine> {
 
 /// Compute the Bouncer data when the cache says so. Call it once per frame of a Bouncer
 /// page; it reads nothing in a frame that needs no refresh.
-pub(crate) fn refresh(app: &mut DesktopApp, ctx: &egui::Context, pending: &[PendingRun]) {
-    let time = ctx.input(|input| input.time);
+pub(super) fn refresh(app: &mut DesktopApp, ctx: &egui::Context, pending: &[PendingRun]) {
+    refresh_at(app, ctx.input(|input| input.time), pending);
+    // A run that the bouncer allowed by itself shows within the idle refresh.
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(bouncer::REFRESH_IDLE));
+}
+
+/// [`refresh`] at `time`, in seconds of a clock of the caller (the native window has no
+/// egui frames, ADR 0050).
+pub(crate) fn refresh_at(app: &mut DesktopApp, time: f64, pending: &[PendingRun]) {
     let stamp = change_stamp(app, pending);
     let project = app.ui.activity_scope.project.clone();
     if app
@@ -56,8 +63,6 @@ pub(crate) fn refresh(app: &mut DesktopApp, ctx: &egui::Context, pending: &[Pend
         let data = load(app, pending, project.as_deref(), pages);
         app.ui.bouncer.store(time, stamp, project.as_deref(), data);
     }
-    // A run that the bouncer allowed by itself shows within the idle refresh.
-    ctx.request_repaint_after(std::time::Duration::from_secs_f64(bouncer::REFRESH_IDLE));
 }
 
 /// What the window can see change without reading the vault: the vault session, the
@@ -669,7 +674,7 @@ impl LocalRead {
 /// The proxied requests of one cloud run of this Mac, from the relay audit of that run
 /// (`Node::run_audit`): method, host, and status only. Read when the owner opens the row,
 /// never per frame. Empty while the node does not run.
-pub(super) fn proxied_requests(app: &DesktopApp, relay_run: u64) -> Vec<ProxyRow> {
+pub(crate) fn proxied_requests(app: &DesktopApp, relay_run: u64) -> Vec<ProxyRow> {
     let Some(node) = app.cloud_node() else {
         return Vec::new();
     };

@@ -170,6 +170,14 @@ fn answer(app: &mut DesktopApp, request: &str) -> String {
     }
 }
 
+/// The clock of the Bouncer cache (`ui::bouncer_load::refresh_at`), shared by every area:
+/// one clock, so one area's refresh never looks stale or new to another.
+pub(super) fn clock() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
 /// The answer of one call: a result, or an error code and a message for the owner.
 pub(super) type Answer = Result<Value, (&'static str, String)>;
 

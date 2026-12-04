@@ -30,6 +30,7 @@ struct MainView: View {
         .sheet(isPresented: $vault.showingNew) {
             NewCredentialView()
         }
+        .agentsSheets()
     }
 }
 
@@ -37,6 +38,7 @@ private struct SidebarView: View {
     @Environment(AppModel.self) private var model
     @Environment(VaultModel.self) private var vault
     @Environment(DecisionsModel.self) private var decisions
+    @Environment(AgentsModel.self) private var agents
 
     var body: some View {
         @Bindable var model = model
@@ -56,6 +58,7 @@ private struct SidebarView: View {
                     .badge(decisions.badge)
                     .tag(AppModel.Place.decisions)
                 Label("Agents", systemImage: "cpu")
+                    .badge(agents.summary?.active ?? 0)
                     .tag(AppModel.Place.agents)
             }
         }

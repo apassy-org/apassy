@@ -199,7 +199,8 @@ fn list(app: &mut DesktopApp, request: &Request) -> Answer {
         center.decisions_seen();
     }
     let pending = pending(app);
-    bouncer_load::refresh(app, &ctx(), &pending);
+    // The one clock of the Bouncer cache for every area of the window.
+    bouncer_load::refresh_at(app, super::clock(), &pending);
     let open = ui::open(app, &pending);
     let now = unix_now();
     let this_mac = this_mac_name(app);

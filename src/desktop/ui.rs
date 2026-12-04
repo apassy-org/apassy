@@ -6,13 +6,13 @@
 //! first and folds the rest away.
 
 #[cfg(feature = "vault")]
-mod agent_onboarding;
+pub(crate) mod agent_onboarding;
 #[cfg(feature = "vault")]
-mod agent_setup;
+pub(crate) mod agent_setup;
 #[cfg(feature = "vault")]
-mod agents;
+pub(crate) mod agents;
 /// Bouncer > Agents as one wide page, and the page of one agent (both builds).
-mod agents_page;
+pub(crate) mod agents_page;
 #[cfg(all(test, feature = "vault"))]
 mod agents_remote_tests;
 /// Settings > Tools > Passkeys (macOS): the state of the AutoFill provider.
@@ -437,10 +437,10 @@ pub(crate) struct UiState {
     #[cfg(feature = "vault")]
     pub(crate) setup_host: usize,
     #[cfg(feature = "vault")]
-    agent_setup: agent_setup::SetupState,
+    pub(crate) agent_setup: agent_setup::SetupState,
     /// "Connect an Agent": the host and the connection that waits for the owner check.
     #[cfg(feature = "vault")]
-    agent_onboarding: agent_onboarding::State,
+    pub(crate) agent_onboarding: agent_onboarding::State,
     /// The newly adopted vault whose local agent setup is still offered.
     #[cfg(feature = "vault")]
     pub(crate) setup_vault: Option<String>,

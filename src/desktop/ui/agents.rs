@@ -39,6 +39,11 @@ mod remote;
 
 pub(super) use remote::connected as remote_connected;
 
+/// The connected agents of the other Macs of the vault, for a count.
+pub(crate) fn other_macs_connected(app: &DesktopApp) -> usize {
+    remote::connected(&app.remote_macs)
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -60,10 +65,10 @@ pub(crate) struct State {
 /// The choice of the "Choose Credentials…" sheet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Choosing {
-    pub(super) agent_id: u64,
-    pub(super) before: std::collections::BTreeSet<u64>,
-    pub(super) chosen: std::collections::BTreeSet<u64>,
-    pub(super) search: String,
+    pub(crate) agent_id: u64,
+    pub(crate) before: std::collections::BTreeSet<u64>,
+    pub(crate) chosen: std::collections::BTreeSet<u64>,
+    pub(crate) search: String,
 }
 
 /// The facts of the open agent page of this Mac, read again only when the window
@@ -245,7 +250,7 @@ fn token_words(token_end: Option<u64>, now: u64) -> Option<String> {
 }
 
 /// The note of an agent of another Mac, from its feed (read-only).
-fn other_note(app: &DesktopApp, agent: &AgentRef) -> String {
+pub(crate) fn other_note(app: &DesktopApp, agent: &AgentRef) -> String {
     let AgentRef::Other { device, id } = agent else {
         return String::new();
     };
@@ -269,7 +274,7 @@ fn local_facts(app: &mut DesktopApp, agent_id: u64) -> Option<LocalFacts> {
     facts
 }
 
-fn read_facts(app: &DesktopApp, agent_id: u64) -> Option<LocalFacts> {
+pub(crate) fn read_facts(app: &DesktopApp, agent_id: u64) -> Option<LocalFacts> {
     let agent = app
         .owner_ui
         .session
@@ -367,7 +372,7 @@ fn read_facts(app: &DesktopApp, agent_id: u64) -> Option<LocalFacts> {
 
 /// The remote access block of this Mac from the copy of the last read. `None`: this
 /// build has no node.
-fn access_view(app: &DesktopApp) -> Option<AccessView> {
+pub(crate) fn access_view(app: &DesktopApp) -> Option<AccessView> {
     app.cloud_node()?;
     let Some(status) = app.remote_access_cached() else {
         return Some(AccessView {
@@ -488,7 +493,7 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, action: Action) {
         Action::ShowAllEnvironments => app.ui.activity_scope.device = DeviceScope::All,
         Action::ShowAllProjects => app.ui.activity_scope.project = None,
         Action::ChooseCredentials(agent_id) => open_choose(app, agent_id),
-        Action::RemoveSee { agent, item, kind } => remove_see(app, ctx, agent, item, kind),
+        Action::RemoveSee { agent, item, kind } => remove_see(app, Some(ctx), agent, item, kind),
         Action::Disconnect(agent_id) => {
             let name = agent_name(app, agent_id);
             app.ui.sheet = Some(Sheet::RevokeAgent { agent_id, name });
@@ -516,7 +521,7 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, action: Action) {
     }
 }
 
-fn agent_name(app: &DesktopApp, agent_id: u64) -> String {
+pub(crate) fn agent_name(app: &DesktopApp, agent_id: u64) -> String {
     app.owner_ui
         .session
         .agents()
@@ -564,7 +569,13 @@ thread_local! {
 
 /// Remove a row of "Can see". A listed item goes at once: the agent sees less. "Never"
 /// and "Always ask" give authority back: the owner check first.
-fn remove_see(app: &mut DesktopApp, ctx: &egui::Context, agent_id: u64, item: u64, kind: SeeKind) {
+pub(crate) fn remove_see(
+    app: &mut DesktopApp,
+    ctx: Option<&egui::Context>,
+    agent_id: u64,
+    item: u64,
+    kind: SeeKind,
+) {
     let kind = match kind {
         SeeKind::Only => ExceptionKind::Only,
         SeeKind::Never => ExceptionKind::Never,
@@ -585,7 +596,7 @@ fn remove_see(app: &mut DesktopApp, ctx: &egui::Context, agent_id: u64, item: u6
         kind,
         created_at: 0,
     };
-    remove_exception(app, ctx, &agent, &exception);
+    remove_exception_with(app, ctx, &agent, &exception);
     if kind == ExceptionKind::Only {
         app.sync_remote_catalog();
     }
@@ -614,7 +625,7 @@ fn open_choose(app: &mut DesktopApp, agent_id: u64) {
 
 /// What a save of the sheet changes: the credentials to add (the owner check) and to
 /// remove (none).
-pub(super) fn choose_changes(choosing: &Choosing) -> (Vec<u64>, Vec<u64>) {
+pub(crate) fn choose_changes(choosing: &Choosing) -> (Vec<u64>, Vec<u64>) {
     let add = choosing
         .chosen
         .difference(&choosing.before)
@@ -835,9 +846,20 @@ pub(super) fn save_note(app: &mut DesktopApp, agent_id: u64) {
 
 /// Remove an exception. "Never" and "Always ask" give authority back: the owner check
 /// first. A listed item ("Only") goes at once: the agent then sees less.
+#[cfg(test)]
 pub(super) fn remove_exception(
     app: &mut DesktopApp,
     ctx: &egui::Context,
+    agent: &AgentSummary,
+    exception: &crate::vault::exceptions::AgentException,
+) {
+    remove_exception_with(app, Some(ctx), agent, exception);
+}
+
+/// [`remove_exception`] without a window context (the native window, ADR 0050).
+pub(crate) fn remove_exception_with(
+    app: &mut DesktopApp,
+    ctx: Option<&egui::Context>,
     agent: &AgentSummary,
     exception: &crate::vault::exceptions::AgentException,
 ) {
@@ -859,7 +881,7 @@ pub(super) fn remove_exception(
             item_id: exception.item_id,
             kind: exception.kind,
         },
-        Some(ctx),
+        ctx,
     );
 }
 
@@ -1128,19 +1150,24 @@ fn setup_guidance(state: &mut super::UiState, ui: &mut egui::Ui) {
     );
 }
 
-/// The manual MCP configuration for another host, with the token.
-fn manual_config(ui: &mut egui::Ui, token: &str) {
+/// The manual MCP configuration for another host, with the token: a secret.
+pub(crate) fn mcp_config(token: &str) -> zeroize::Zeroizing<String> {
     let adapter = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.join("apassy-mcp")))
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "apassy-mcp".to_owned());
-    let config = zeroize::Zeroizing::new(
+    zeroize::Zeroizing::new(
         serde_json::to_string_pretty(&serde_json::json!({
             "mcpServers": { "apassy": { "command": adapter, "env": { "APASSY_AGENT_TOKEN": token } } }
         }))
         .unwrap_or_default(),
-    );
+    )
+}
+
+/// The manual MCP configuration for another host, with the token.
+fn manual_config(ui: &mut egui::Ui, token: &str) {
+    let config = mcp_config(token);
     kit::code_block(ui, &config, 7);
     kit::note(
         ui,
@@ -1152,31 +1179,15 @@ fn manual_config(ui: &mut egui::Ui, token: &str) {
 /// (ADR 0025 §2). For Other, the sheet shows the token and the MCP configuration one
 /// time. Escape does not discard the one-time token.
 pub(super) fn draw_fresh_token(app: &mut DesktopApp, ctx: &egui::Context) {
-    let Some(fresh) = &app.owner_ui.fresh_token else {
+    let Some(host) = prepare_fresh_token(app, ctx) else {
         return;
     };
-    app.ui.agent_setup.prepare(
-        fresh.token.expose(),
-        if fresh.rotated { "" } else { &fresh.agent_name },
-        &mut app.ui.setup_host,
-    );
-    let (host, start_now) = agent_onboarding::token_shown(app);
     let Some(fresh) = &app.owner_ui.fresh_token else {
         return;
     };
     let token = zeroize::Zeroizing::new(fresh.token.expose().to_owned());
     let rotated = fresh.rotated;
     let title = format!("Connect {}", fresh.agent_name);
-    // The settings are saved at once after the check, in the app only: a test never
-    // writes host settings.
-    if start_now
-        && !cfg!(test)
-        && let Some(setup) = host.setup()
-    {
-        app.ui.setup_host = setup.index();
-        app.ui.agent_setup.start(setup, &token, ctx);
-    }
-    app.ui.agent_setup.poll(ctx);
     let mut dismiss = false;
     let mut connect = false;
     let busy = app.ui.agent_setup.busy();
@@ -1291,22 +1302,57 @@ pub(super) fn draw_fresh_token(app: &mut DesktopApp, ctx: &egui::Context) {
         );
     }
     if dismiss {
-        app.owner_ui.fresh_token = None;
-        app.ui.agent_setup = Default::default();
-        app.ui.agent_onboarding.shown = None;
         app.place = Place::Agents;
-        app.set_ok(if saved.is_some() || other {
-            "Done. The bouncer decides each use; a question shows in Decisions."
-        } else {
-            "The token is hidden. Apassy cannot show it again."
-        });
+        dismiss_fresh_token(app, saved.is_some() || other);
     }
+}
+
+/// The token sheet of a new token: the host of the connection. The first call after the
+/// owner check saves the settings of the host at once (ADR 0025 §2); each call takes the
+/// result of the save. `None`: no new token.
+pub(crate) fn prepare_fresh_token(
+    app: &mut DesktopApp,
+    ctx: &egui::Context,
+) -> Option<ConnectHost> {
+    let fresh = app.owner_ui.fresh_token.as_ref()?;
+    app.ui.agent_setup.prepare(
+        fresh.token.expose(),
+        if fresh.rotated { "" } else { &fresh.agent_name },
+        &mut app.ui.setup_host,
+    );
+    let (host, start_now) = agent_onboarding::token_shown(app);
+    // The settings are saved at once after the check, in the app only: a test never
+    // writes host settings.
+    if start_now
+        && !cfg!(test)
+        && let Some(setup) = host.setup()
+        && let Some(fresh) = &app.owner_ui.fresh_token
+    {
+        let token = zeroize::Zeroizing::new(fresh.token.expose().to_owned());
+        app.ui.setup_host = setup.index();
+        app.ui.agent_setup.start(setup, &token, ctx);
+    }
+    app.ui.agent_setup.poll(ctx);
+    Some(host)
+}
+
+/// The owner closed the token sheet: the token is gone from the app. `done`: the host
+/// has it (its settings are saved, or the owner took it for Other).
+pub(crate) fn dismiss_fresh_token(app: &mut DesktopApp, done: bool) {
+    app.owner_ui.fresh_token = None;
+    app.ui.agent_setup = Default::default();
+    app.ui.agent_onboarding.shown = None;
+    app.set_ok(if done {
+        "Done. The bouncer decides each use; a question shows in Decisions."
+    } else {
+        "The token is hidden. Apassy cannot show it again."
+    });
 }
 
 /// Disconnect an agent after its sheet: a remote agent on the node too
 /// (`Node::revoke_agent`: the vault, the relay agent, its refresh family, its open
 /// requests), a local one in the vault. Returns true when it is disconnected.
-pub(super) fn disconnect_agent(
+pub(crate) fn disconnect_agent(
     app: &mut DesktopApp,
     agent_id: u64,
     name: &str,

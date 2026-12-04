@@ -235,7 +235,7 @@ impl AccessView {
 }
 
 /// The ⓘ of the Apassy Connect route.
-const CONNECT_HELP: [&str; 4] = [
+pub(crate) const CONNECT_HELP: [&str; 4] = [
     concat!(
         "Apassy Connect relays encrypted bytes between this ",
         crate::computer!(),
@@ -253,7 +253,7 @@ const CONNECT_HELP: [&str; 4] = [
 ];
 
 /// The ⓘ of remote access (frame 2).
-const ACCESS_HELP: [&str; 4] = [
+pub(crate) const ACCESS_HELP: [&str; 4] = [
     "Tailscale Funnel opens only the MCP endpoint and the proxy.",
     concat!("Credential values stay on this ", crate::computer!(), "."),
     "Give a cloud agent the address. It asks to connect; you approve it in Decisions.",
