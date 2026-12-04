@@ -55,6 +55,8 @@ enum NoJob {
 }
 
 impl NoJob {
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     fn into_message(self) -> String {
         match self {
             Self::Later(text) | Self::Refused(text) => text,
@@ -65,6 +67,8 @@ impl NoJob {
 /// Updates exist only for the published macOS app.
 pub(crate) const SUPPORTED: bool = cfg!(target_os = "macos");
 
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn should_restart(
     staged: bool,
     auto_install: bool,
@@ -155,6 +159,7 @@ type Repaint = Arc<dyn Fn() + Send + Sync>;
 
 /// The updater of the desktop app.
 pub(crate) struct Updater {
+    #[cfg(feature = "desktop")]
     pub(crate) attempted_while_locked: bool,
     shared: Arc<Shared>,
     /// `None` until [`Updater::start`]: tests and the smoke test keep it so.
@@ -166,6 +171,7 @@ pub(crate) struct Updater {
     installer_started: bool,
     /// The commit of the version whose banner the owner hid ("Later"). A newer
     /// version shows the banner again.
+    #[cfg(feature = "desktop")]
     pub(crate) banner_hidden: Option<String>,
 }
 
@@ -182,6 +188,7 @@ fn unix_now() -> u64 {
 }
 
 /// Open a URL or a file with `/usr/bin/open` (`xdg-open` on Linux).
+#[cfg(feature = "desktop")]
 pub(crate) fn open(target: &std::ffi::OsStr) -> Result<(), String> {
     let program = if cfg!(target_os = "macos") {
         "/usr/bin/open"
@@ -224,6 +231,8 @@ fn keep_attempt(
             .is_none_or(|s| s.commit == attempt.staged.commit && s.build == attempt.staged.build)
 }
 
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn restart_allowed(
     manual: bool,
     staged: &Staged,
@@ -276,7 +285,9 @@ impl Updater {
             build: BuildIdentity::current(),
             running: false,
             installer_started: false,
+            #[cfg(feature = "desktop")]
             attempted_while_locked: false,
+            #[cfg(feature = "desktop")]
             banner_hidden: None,
         }
     }
@@ -399,10 +410,14 @@ impl Updater {
         }
     }
 
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn build(&self) -> &BuildIdentity {
         &self.build
     }
 
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn automatic_retry_message(&self, staged: &Staged) -> Option<String> {
         let state = self.shared.lock();
         (!restart_allowed(false, staged, state.file.auto_restart_attempt.as_ref()))
@@ -410,6 +425,8 @@ impl Updater {
     }
 
     /// Fail closed: never quit automatically unless the retry guard is on disk.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn record_automatic_restart(&self, staged: &Staged) -> Result<(), String> {
         let mut state = self.shared.lock();
         if state.file.staged.as_ref() != Some(staged)
@@ -438,14 +455,20 @@ impl Updater {
         self.shared.wake.notify_all();
     }
 
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn set_auto_check(&self, on: bool) {
         self.change(|file| file.auto_check = on);
     }
 
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn set_auto_install(&self, on: bool) {
         self.change(|file| file.auto_install = on);
     }
 
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     fn request(&self, request: Request) {
         if !self.running {
             return;
@@ -455,11 +478,15 @@ impl Updater {
     }
 
     /// "Check now".
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn check_now(&self) {
         self.request(Request::Check);
     }
 
     /// Download and check an available version, also with automatic install off.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn download_now(&self) {
         self.request(Request::Download);
     }
@@ -471,6 +498,7 @@ impl Updater {
     }
 
     /// Open the checked disk image in Finder, when Apassy cannot replace itself.
+    #[cfg(feature = "desktop")]
     pub(crate) fn open_image(&self) -> Result<(), String> {
         let paths = self.paths.as_ref().ok_or("Updates are not running.")?;
         let staged = self
@@ -484,6 +512,8 @@ impl Updater {
     }
 
     /// The install job for the staged app, or why there is none.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn install_job(&self, relaunch: bool) -> Result<install::Job, String> {
         self.prepare_install(relaunch).map_err(NoJob::into_message)
     }

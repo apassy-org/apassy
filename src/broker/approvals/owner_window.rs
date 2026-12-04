@@ -96,6 +96,8 @@ struct Verification {
     at: Duration,
     lifecycle: Option<(u64, u64)>,
     #[cfg(any(feature = "host", test))]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     method: super::CheckMethod,
 }
 #[derive(Debug, Default)]
@@ -164,6 +166,8 @@ impl OwnerWindow {
         }
     }
     #[cfg(any(feature = "host", test))]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn policy(&self) -> OwnerFrequency {
         self.state.lock().unwrap().policy
     }
@@ -284,6 +288,8 @@ impl OwnerWindow {
     }
 
     #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn heartbeat_age_ms(&self) -> Option<u64> {
         let s = self.state.lock().unwrap();
         s.healthy_at
@@ -295,6 +301,8 @@ impl OwnerWindow {
     /// question window asks it each frame (ADR 0030, amendment 2026-12-02); only
     /// [`Self::ticket`] can let an action skip the owner check.
     #[cfg(any(feature = "host", test))]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn covers(&self, epoch: [u8; 32]) -> bool {
         let s = self.state.lock().unwrap();
         let now = self.clock.now();
@@ -309,6 +317,8 @@ impl OwnerWindow {
     }
 
     #[cfg(any(feature = "host", test))]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn ticket(&self, epoch: [u8; 32]) -> Option<(WindowProof, super::CheckMethod)> {
         if !self.refresh() {
             return None;
@@ -359,6 +369,8 @@ impl OwnerWindow {
 /// 2026-12-02). Dropped, it seeds nothing. Only the desktop applies one.
 #[derive(Debug)]
 #[cfg_attr(not(feature = "host"), allow(dead_code))]
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct WindowSeed {
     window: OwnerWindow,
     epoch: [u8; 32],
@@ -388,6 +400,8 @@ impl WindowSeed {
     /// nothing after a lock, a sleep or another revocation since the check began, and
     /// nothing over a newer verification.
     #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn apply(self) {
         self.window
             .seed_at(self.epoch, self.method, self.generation, Some(self.at));

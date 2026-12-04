@@ -9,6 +9,8 @@ pub(crate) struct VaultListState {
     pub(crate) data_dir: PathBuf,
     /// Write each change to `<data dir>/vaults.json`. The window turns it on. Tests
     /// and `DesktopApp::new` keep the list in memory.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) persist: bool,
     pub(crate) registry: Registry,
     /// The entry of the open vault file.

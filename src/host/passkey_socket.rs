@@ -66,6 +66,8 @@ const EXTENSION_FROM_BUNDLE: &str = "Contents/PlugIns/ApassyAutoFill.appex";
 /// 64 KiB in base64) and its envelope.
 pub(crate) const MAX_LINE_BYTES: usize = 136 * 1024;
 /// The bridge gives up on a request after 180 s. The dialog closes a little before.
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 const REQUEST_TIME: Duration = Duration::from_secs(175);
 /// After a bridge fails, the app waits this long before it starts one again.
 const RESTART_PAUSE: Duration = Duration::from_secs(10);
@@ -81,6 +83,8 @@ pub(crate) enum Out {
 }
 
 /// What the bridge sent.
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) enum PlatformEvent {
     /// The bridge listens on `socket`.
     Ready { socket: String },
@@ -95,6 +99,8 @@ pub(crate) enum PlatformEvent {
 }
 
 /// A bridge event with the reply ticket for a request.
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) enum PlatformMessage {
     Ready(String),
     Request {
@@ -190,6 +196,8 @@ impl PeerRule {
 
 /// A password or a code for macOS AutoFill after the owner check, on its way to the
 /// ticket. The buffers are erased on drop.
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) enum SystemFilled {
     Login {
         item: u64,
@@ -216,6 +224,8 @@ pub(crate) struct PlatformHost {
     /// Why the bridge does not run. Settings can show it.
     pub(crate) problem: Option<String>,
     /// The socket of the bridge after its `ready` line.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) socket: Option<String>,
     /// The password or code of the AutoFill check that passed.
     pub(crate) filled: Option<Result<SystemFilled, ModelError>>,
@@ -225,6 +235,8 @@ pub(crate) struct PlatformHost {
 struct Bridge {
     child: Child,
     out: Sender<Out>,
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     events: Receiver<PlatformEvent>,
     waiting: Waiting,
     /// The vault session that the bridge serves.
@@ -259,6 +271,8 @@ impl PlatformHost {
         }
     }
 
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn events(&self) -> impl Iterator<Item = PlatformMessage> + use<> {
         let batch = self.running.as_ref().map(|bridge| {
             let events = bridge.events.try_iter().collect::<Vec<_>>();
@@ -287,12 +301,16 @@ impl PlatformHost {
         })
     }
 
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn closed(&mut self, why: String) {
         self.stop();
         self.problem = Some(why);
         self.retry_after = Some(Instant::now() + RESTART_PAUSE);
     }
 
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn update_busy(&self) -> bool {
         self.filled.is_some()
             || self.running.as_ref().is_some_and(|bridge| {
@@ -366,6 +384,8 @@ fn json_line(value: &Value) -> Zeroizing<Vec<u8>> {
 
 /// The way back to one request of the bridge. A ticket that drops without an answer
 /// answers `cancelled`: for example when the owner closes the dialog.
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct PlatformTicket {
     pub(crate) delivery_fence: Option<crate::broker::approvals::OwnerDeliveryFence>,
     pub(crate) rid: String,
@@ -375,6 +395,8 @@ pub(crate) struct PlatformTicket {
     waiting: Option<Waiting>,
 }
 
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 impl PlatformTicket {
     pub(crate) fn new(
         rid: String,
@@ -466,6 +488,8 @@ impl PlatformTicket {
     }
 }
 
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 impl Drop for PlatformTicket {
     fn drop(&mut self) {
         if self.out.is_some() {
@@ -478,6 +502,8 @@ impl Drop for PlatformTicket {
 }
 
 /// The error code of the app as the extension reads it (`ProviderWire.swift`).
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn native_code(code: &str) -> &str {
     match code {
         "vault_locked" => "locked",
@@ -494,6 +520,8 @@ fn error_body(code: &str, message: &str) -> Value {
 /// The answer of `passkey_assert`, in the shape of the iPhone core (standard base64).
 /// The PRF outputs and a read blob are in erasing buffers until the line is written.
 #[derive(Serialize)]
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct PlatformAssertion {
     credential_id: String,
     user_handle: String,
@@ -507,6 +535,8 @@ pub(crate) struct PlatformAssertion {
 }
 
 #[derive(Serialize)]
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 struct PlatformPrf {
     #[serde(serialize_with = "secret_text")]
     first: Zeroizing<String>,
@@ -520,6 +550,8 @@ struct PlatformPrf {
 /// `{"data": …}` for a read of a stored blob, `{"written": bool}` for a write.
 #[derive(Serialize)]
 #[serde(untagged)]
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 enum PlatformLargeBlob {
     Data {
         #[serde(serialize_with = "secret_text")]
@@ -530,6 +562,8 @@ enum PlatformLargeBlob {
     },
 }
 
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn secret_text<S: serde::Serializer>(
     value: &Zeroizing<String>,
     serializer: S,
@@ -537,6 +571,8 @@ fn secret_text<S: serde::Serializer>(
     serializer.serialize_str(value)
 }
 
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn optional_secret_text<S: serde::Serializer>(
     value: &Option<Zeroizing<String>>,
     serializer: S,
@@ -547,6 +583,8 @@ fn optional_secret_text<S: serde::Serializer>(
     }
 }
 
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 impl From<&crate::vault::PasskeyAssertion> for PlatformAssertion {
     fn from(assertion: &crate::vault::PasskeyAssertion) -> Self {
         use crate::vault::LargeBlobResult;

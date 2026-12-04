@@ -48,9 +48,12 @@ impl CliHost {
         }
     }
 
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn update_busy(&self) -> bool {
         self.socket.as_ref().is_some_and(OwnerSocket::update_busy)
     }
+    #[cfg(feature = "desktop")]
     pub(crate) fn socket_path(&self) -> Option<&std::path::Path> {
         self.socket.as_ref().map(OwnerSocket::socket_path)
     }
@@ -82,6 +85,8 @@ impl CliHost {
     }
 }
 
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct CliSession {
     pub(crate) digest: [u8; 32],
     pub(crate) epoch: [u8; 32],

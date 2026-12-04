@@ -16,8 +16,10 @@ use super::system::{BUNDLE_ID, Location, ToolError, UpdateSystem};
 /// The site of Apassy.
 pub(crate) const SITE: &str = "https://apassy.wyderka.cc";
 /// The changes of each version.
+#[cfg(feature = "desktop")]
 pub(crate) const CHANGELOG_URL: &str = "https://apassy.wyderka.cc/changelog";
 /// The download buttons of the site.
+#[cfg(feature = "desktop")]
 pub(crate) const DOWNLOAD_PAGE_URL: &str = "https://apassy.wyderka.cc/#download";
 
 /// The staged app in the update folder.

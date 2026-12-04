@@ -353,7 +353,10 @@ fn reveal_waits_for_the_owner_check_and_falls_back_to_the_passphrase() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, item_id) = unlocked_app_with_item(&dir);
     app.host.helper = Some(not_available_helper(dir.path()));
-    app.owner.native.biometry = Some(Biometry::Unavailable(HelperErrorCode::NotAvailable));
+    app.host.set_native_state(crate::host::NativeState {
+        biometry: Some(Biometry::Unavailable(HelperErrorCode::NotAvailable)),
+        problem: None,
+    });
     app.select_item(item_id.to_string());
     app.show_credentials();
     let ctx = egui::Context::default();

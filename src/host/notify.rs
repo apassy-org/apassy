@@ -340,6 +340,7 @@ enum Job {
 }
 
 struct Shared {
+    approval_changed: AtomicBool,
     view: Mutex<CenterView>,
     stop: AtomicBool,
     /// Set by the approval queue. The watcher resets it.
@@ -520,6 +521,7 @@ impl NotificationCenter {
         let expired_route = fixed_route(NotificationDestination::Missed);
         let locked_route = fixed_route(NotificationDestination::Unlock);
         let shared = Arc::new(Shared {
+            approval_changed: AtomicBool::new(false),
             view: Mutex::new(CenterView {
                 channel: ChannelState::Unknown,
                 deliveries: BTreeMap::new(),
@@ -551,6 +553,7 @@ impl NotificationCenter {
         {
             let shared = Arc::clone(&shared);
             approvals.set_notifier(move || {
+                shared.approval_changed.store(true, Ordering::SeqCst);
                 shared.wake();
                 if let Some(hook) = shared
                     .question_hook
@@ -560,7 +563,6 @@ impl NotificationCenter {
                 {
                     hook();
                 }
-                (shared.on_change)();
             });
         }
         let (sender, receiver) = mpsc::channel();
@@ -1004,6 +1006,10 @@ fn watch_loop(shared: &Shared, approvals: &ApprovalQueue, vault: &SharedVault, j
     // The same for the credential requests and the corrections.
     let mut owner_marks: Option<OwnerMarks> = None;
     loop {
+        // The broker can signal under a lock. Call the shell from this thread.
+        if shared.approval_changed.swap(false, Ordering::SeqCst) {
+            (shared.on_change)();
+        }
         let now = unix_now();
         let pending = approvals.pending_with_age();
         // Before the vault state: a refusal after this read counts in the next pass, never

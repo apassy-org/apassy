@@ -131,6 +131,8 @@ pub(crate) type WireEnvelope<W> = Envelope<<W as LineWire>::Request, <W as LineW
 pub(crate) struct OwnerSocket {
     /// Open connections, for the window's busy state.
     #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     active: Arc<AtomicUsize>,
     socket: PathBuf,
     stop: Arc<AtomicBool>,
@@ -147,10 +149,12 @@ impl std::fmt::Debug for OwnerSocket {
 
 impl OwnerSocket {
     #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn update_busy(&self) -> bool {
         self.active.load(Ordering::SeqCst) != 0
     }
-    #[cfg(feature = "host")]
+    #[cfg(feature = "desktop")]
     pub(crate) fn socket_path(&self) -> &Path {
         &self.socket
     }

@@ -28,6 +28,7 @@ impl LockPolicy {
         Self::FourHours,
         Self::Session,
     ];
+    #[cfg(feature = "desktop")]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Never => "Never",

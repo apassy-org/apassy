@@ -865,7 +865,7 @@ impl PasskeyExtras {
 
     /// The sentences of the owner dialog, each with a leading space. Empty without
     /// extensions.
-    #[cfg(feature = "host")]
+    #[cfg(feature = "desktop")]
     pub(crate) fn sentences(&self) -> String {
         let mut text = String::new();
         if let Some(gets) = self.gets() {
@@ -2201,6 +2201,8 @@ impl OwnerProof {
     /// consume an action; it only prevents sending an already computed result after
     /// expiry, lock, cancellation or a vault/session change.
     #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn delivery_fence(&self, vault: SharedVault) -> OwnerDeliveryFence {
         OwnerDeliveryFence {
             vault,
@@ -2219,6 +2221,8 @@ impl OwnerProof {
     /// ([`OwnerGate::authorize_deferred`]): the caller applies it once the action took
     /// effect, and drops it otherwise. `None` for any other proof.
     #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn take_window_seed(&mut self) -> Option<super::owner_window::WindowSeed> {
         self.seed.take()
     }
@@ -2266,6 +2270,7 @@ const NO_VAULT_TO_CONFIRM: &str = "No vault is unlocked on this computer, so its
 
 /// Performs a local owner check. The gate issues a proof after it verifies the session.
 pub trait LocalAuthenticator: Send + Sync {
+    /// Return `Err` if the check fails or the user cancels it.
     fn authenticate(
         &self,
         reason: &str,
@@ -2328,6 +2333,8 @@ impl OwnerGate {
     /// amendment 2026-12-02). A wrong guess grants nothing: a false `true` leaves a click
     /// that still checks, a false `false` starts a fresh check.
     #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn window_covers(&self, action: &OwnerAction, source: LocalWindowSource) -> bool {
         source.permits(action)
             && !action.needs_fresh_local_check()
@@ -2339,6 +2346,8 @@ impl OwnerGate {
     /// Called only by the local controller after checking a live, signed browser or
     /// AutoFill ticket, or an explicit Allow once click. Never by remote/agent APIs.
     #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn reuse_local(
         &self,
         action: OwnerAction,
@@ -2415,6 +2424,8 @@ impl OwnerGate {
     /// check whose answer it drops or the queue refuses never opens the window (ADR 0030,
     /// amendment 2026-12-02).
     #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn authorize_deferred(
         &self,
         action: OwnerAction,
@@ -3870,6 +3881,8 @@ mod evaluation_tests {
 /// Internal provenance, never deserialized from a socket request.
 #[derive(Clone, Copy)]
 #[cfg(feature = "host")]
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) enum LocalWindowSource {
     /// An exact action selected in the local owner controller.
     LocalOwner,
@@ -3884,6 +3897,8 @@ pub(crate) enum LocalWindowSource {
     QuestionShown,
 }
 #[cfg(feature = "host")]
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 impl LocalWindowSource {
     fn permits(self, action: &OwnerAction) -> bool {
         match self {
@@ -3922,6 +3937,8 @@ impl LocalWindowSource {
 
 #[derive(Clone)]
 #[cfg(feature = "host")]
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct OwnerDeliveryFence {
     vault: SharedVault,
     epoch: [u8; 32],
@@ -3930,6 +3947,8 @@ pub(crate) struct OwnerDeliveryFence {
     local_generation: Option<(super::owner_window::OwnerWindow, u64)>,
 }
 #[cfg(feature = "host")]
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 impl OwnerDeliveryFence {
     pub(crate) fn valid(&self) -> bool {
         let vault = self.vault.lock().unwrap_or_else(PoisonError::into_inner);

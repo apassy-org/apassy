@@ -22,7 +22,7 @@ use super::{
 };
 use crate::broker::{
     BrokerHandle,
-    approvals::{ApprovalQueue, OwnerFrequency, OwnerGate},
+    approvals::{ApprovalQueue, LocalAuthenticator, OwnerFrequency, OwnerGate},
     model_server::ModelServer,
 };
 use crate::connect::{AccountSession, DeviceKeyStore, Follow};
@@ -38,16 +38,20 @@ pub(crate) enum BrokerState {
     #[default]
     NotStarted,
     Running(BrokerHandle),
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     Failed(String),
 }
 
-/// The locations and optional node backend of an owner host.
+/// The configuration of an owner host.
 pub struct HostOptions {
     pub data_dir: PathBuf,
     pub broker_socket: PathBuf,
     pub owner_socket: PathBuf,
     pub browser_socket: PathBuf,
     pub node: Option<Arc<dyn NodeBackend>>,
+    /// The local owner check. If absent, the host uses the native helper when available.
+    pub authenticator: Option<Arc<dyn LocalAuthenticator>>,
     pub question_feed: bool,
 }
 
@@ -59,6 +63,7 @@ impl Default for HostOptions {
             owner_socket: crate::owner::client::default_socket_path(),
             browser_socket: crate::browser::wire::default_socket_path(),
             node: None,
+            authenticator: None,
             question_feed: true,
         }
     }
@@ -75,7 +80,9 @@ pub struct Host {
     pub(crate) lifecycle: Option<OwnerLifecycle>,
     pub(crate) session_watch: SessionWatch,
     pub(crate) frequency_read: Option<Task<Result<OwnerFrequency, String>>>,
-    pub(crate) native_probe: Option<Task<NativeState>>,
+    native_probe: Option<Task<NativeState>>,
+    native_state: Option<NativeState>,
+    authenticator: Option<Arc<dyn LocalAuthenticator>>,
     pub(crate) notifications: Option<NotificationCenter>,
     pub(crate) questions: Option<QuestionsWorker>,
     pub(crate) auto_lock: AutoLock,
@@ -94,6 +101,12 @@ pub struct Host {
     #[cfg(target_os = "linux")]
     _instance: Option<crate::owner::serve::instance::OwnerInstance>,
 }
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<Host>();
+};
+
 /// Touch ID and keychain state from `ping`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NativeState {
@@ -234,8 +247,10 @@ impl Host {
     pub fn owner_gate(&self) -> OwnerGate {
         let gate = OwnerGate::new(
             self.session.shared_vault(),
-            self.helper.clone().map(|helper| {
-                Arc::new(helper) as Arc<dyn crate::broker::approvals::LocalAuthenticator>
+            self.authenticator.clone().or_else(|| {
+                self.helper
+                    .clone()
+                    .map(|helper| Arc::new(helper) as Arc<dyn LocalAuthenticator>)
             }),
         )
         .with_window(self.session.owner_window.clone());
@@ -261,6 +276,8 @@ impl Host {
             session_watch: SessionWatch::default(),
             frequency_read: None,
             native_probe: None,
+            native_state: None,
+            authenticator: None,
             notifications: None,
             questions: None,
             auto_lock: AutoLock::default(),
@@ -313,6 +330,7 @@ impl Host {
 
     /// Start the services that must be ready before a vault opens.
     pub(crate) fn begin(&mut self, options: &HostOptions, waker: Waker) {
+        self.authenticator = options.authenticator.clone();
         self.set_waker(waker);
         self.configure_connect(
             crate::connect::platform_store(&options.data_dir),
@@ -369,6 +387,18 @@ impl Host {
         &self.vault_list.registry
     }
 
+    /// The last native probe result, if the helper has returned one.
+    pub fn native_state(&self) -> Option<&NativeState> {
+        self.native_state.as_ref()
+    }
+
+    pub(crate) fn set_native_state(&mut self, state: NativeState) {
+        if self.native_state.as_ref() != Some(&state) {
+            self.native_state = Some(state);
+            (self.waker)(Topic::Settings);
+        }
+    }
+
     /// The account session used by the node and sync worker.
     pub fn connect_session(&self) -> Arc<AccountSession> {
         Arc::clone(&self.connect)
@@ -397,6 +427,7 @@ impl Host {
             let _ = self.lock();
         }
         self.finish_auto_lock(lock);
+        self.invalidate_browser_bypass();
         self.poll_native_probe();
         if let Some(task) = &self.frequency_read {
             match task.poll() {
@@ -440,29 +471,37 @@ impl Host {
         next
     }
 
-    /// Lock the vault and end waiting runs.
+    /// Clear a browser bypass from a prior vault session or owner window.
+    pub(crate) fn invalidate_browser_bypass(&mut self) {
+        if self.browser.bypass_epoch != self.session.epoch()
+            || self.browser.bypass_generation != self.session.owner_window.generation()
+        {
+            self.browser.clear_bypass();
+        }
+    }
+
+    /// Lock the vault, end waiting runs, and clear the services of this session.
     pub fn lock(&mut self) -> ModelResult<()> {
+        // The node records the end of its sessions while the vault is still open.
         self.stop_node();
-        let result = self.lock_ending_runs(ENDED_BY_LOCK);
-        self.end_locked_session();
-        result
+        self.lock_ending_runs(ENDED_BY_LOCK)
     }
 
     pub(crate) fn lock_ending_runs(&mut self, reason: &str) -> ModelResult<()> {
         let approvals = self.approvals();
         let result = self.session.lock_ending_runs(approvals.as_deref(), reason);
-        (self.waker)(Topic::Session);
-        result
-    }
-
-    pub(crate) fn end_locked_session(&mut self) {
+        self.browser.forget_session();
         self.stop_companion();
         if let Some(questions) = &self.questions {
             questions.forget();
         }
         self.connect.close();
+        (self.waker)(Topic::Session);
+        result
     }
 
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn end_waiting_runs(&self) {
         if let Some(approvals) = self.approvals() {
             approvals.invalidate_all();
@@ -490,7 +529,6 @@ impl Host {
         self.stop_sync_worker();
         self.stop_request_services();
         let _ = self.lock_ending_runs(ENDED_BY_QUIT);
-        self.end_locked_session();
         self.stop_native();
         self.finish_shutdown();
     }
@@ -513,26 +551,149 @@ impl Host {
         }
     }
 
-    pub(crate) fn poll_native_probe(&mut self) -> Option<NativeState> {
-        let TaskPoll::Done(state) = self.native_probe.as_ref()?.poll() else {
-            return None;
+    pub(crate) fn poll_native_probe(&mut self) {
+        let Some(probe) = &self.native_probe else {
+            return;
         };
-        self.native_probe = None;
-        Some(state)
+        match probe.poll() {
+            TaskPoll::Waiting => {}
+            TaskPoll::Done(state) => {
+                self.native_probe = None;
+                self.set_native_state(state);
+            }
+            TaskPoll::Lost => self.native_probe = None,
+        }
     }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
         // The normal shutdown already stopped the model server and handled an update.
         if let Some(server) = self.model_server.take() {
             self.stop_sync_worker();
             self.stop_request_services();
             let _ = self.lock_ending_runs(ENDED_BY_QUIT);
-            self.end_locked_session();
             self.stop_native();
             server.shutdown();
             self.updates.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broker::approvals::{OwnerAction, OwnerAuthError, OwnerCheck};
+    use crate::browser::{
+        bypass::{BypassScope, OwnerPasskeyCodeBypass},
+        trust::InstanceIdentity,
+    };
+    use crate::native::{AuthCancel, NativeError};
+    use std::time::Instant;
+
+    fn unlocked_host(dir: &Path) -> Host {
+        let mut host = Host::idle();
+        host.session
+            .create_file(&dir.join("vault.db"), "synthetic-passphrase")
+            .unwrap();
+        host.session.unlock("synthetic-passphrase").unwrap();
+        host
+    }
+
+    fn grant_bypass(host: &mut Host) {
+        host.browser.bypass = Some(OwnerPasskeyCodeBypass::approved(
+            InstanceIdentity {
+                bundle_id: "com.example.browser".into(),
+                team_id: "test".into(),
+                user_data_root: "/synthetic/browser".into(),
+                debugging: "9222".into(),
+                unsafe_switches: vec!["remote-debugging-port".into()],
+            },
+            BypassScope::FiveMinutes,
+            Instant::now(),
+        ));
+        host.browser.bypass_epoch = host.session.epoch();
+        host.browser.bypass_generation = host.session.owner_window.generation();
+    }
+
+    #[test]
+    fn auto_lock_and_manual_lock_clear_the_browser_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = unlocked_host(dir.path());
+        grant_bypass(&mut host);
+        host.lock().unwrap();
+        assert!(host.session.is_locked());
+        assert!(host.browser.bypass.is_none());
+        assert!(host.browser.bypass_epoch.is_none());
+
+        host.session.unlock("synthetic-passphrase").unwrap();
+        grant_bypass(&mut host);
+        host.auto_lock.policy = super::super::auto_lock::LockPolicy::Session;
+        host.auto_lock.source.record(None, true);
+        host.poll();
+        assert!(host.session.is_locked());
+        assert!(host.browser.bypass.is_none());
+        assert!(host.browser.bypass_epoch.is_none());
+    }
+
+    #[test]
+    fn browser_bypass_expires_on_a_vault_epoch_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = unlocked_host(dir.path());
+        grant_bypass(&mut host);
+        host.poll();
+        assert!(host.browser.bypass.is_some());
+        host.session.lock().unwrap();
+        host.session.unlock("synthetic-passphrase").unwrap();
+        assert_ne!(host.browser.bypass_epoch, host.session.epoch());
+        host.poll();
+        assert!(host.browser.bypass.is_none());
+        assert!(host.browser.bypass_epoch.is_none());
+    }
+
+    #[test]
+    fn settings_waker_reports_a_changed_native_probe_result() {
+        let mut host = Host::idle();
+        let (send, topics) = std::sync::mpsc::channel();
+        host.set_waker(Arc::new(move |topic| send.send(topic).unwrap()));
+        assert_eq!(host.native_state(), None);
+        let state = NativeState {
+            biometry: Some(Biometry::Available),
+            problem: None,
+        };
+        for _ in 0..2 {
+            host.native_probe = Some(Task::ready(state.clone()));
+            host.poll();
+            assert_eq!(host.native_state(), Some(&state));
+        }
+        assert_eq!(topics.try_iter().collect::<Vec<_>>(), [Topic::Settings]);
+    }
+
+    #[test]
+    fn owner_auth_refuses_a_proof_when_the_local_authenticator_returns_an_error() {
+        struct Refused;
+        impl LocalAuthenticator for Refused {
+            fn authenticate(
+                &self,
+                _reason: &str,
+                _title: &str,
+                cancel: &AuthCancel,
+            ) -> Result<(), NativeError> {
+                assert!(!cancel.is_cancelled());
+                Err(NativeError::Cancelled)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = unlocked_host(dir.path());
+        host.authenticator = Some(Arc::new(Refused));
+        assert!(matches!(
+            host.owner_gate()
+                .authorize(OwnerAction::Reveal { item_id: 1 }, OwnerCheck::TouchId),
+            Err(OwnerAuthError::Cancelled)
+        ));
     }
 }

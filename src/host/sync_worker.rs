@@ -332,6 +332,8 @@ struct Plan {
 /// The schedule. Only a step holds it.
 #[derive(Default)]
 struct Schedule {
+    wake_sync: bool,
+    wake_items: bool,
     generation: u64,
     next_check: Option<Instant>,
     next_local_check: Option<Instant>,
@@ -531,10 +533,10 @@ impl Shared {
         !self.stop.load(Ordering::SeqCst)
     }
 
-    fn repaint(&self) {
+    fn repaint(&self, topic: Topic) {
         let wake = lock(&self.repaint).clone();
         if let Some(wake) = wake {
-            wake(Topic::Sync);
+            wake(topic);
         }
     }
 
@@ -576,14 +578,14 @@ impl Shared {
         if removed_until.is_some()
             && let Some((id, _)) = &open
         {
-            self.show_removed(id);
+            schedule.wake_sync |= self.show_removed(id);
         }
         // A relay copy whose free path ended asks nothing more (plan s7 unit M5), nor does
         // a vault store that Connect deleted at a recovery.
         let ended = relay.and_then(|relay| ended_of(self, relay));
         let deleted = relay.and_then(RelaySync::store_deleted);
         if let (Some(why), Some((id, _))) = (deleted, &open) {
-            self.show_deleted(id, why);
+            schedule.wake_sync |= self.show_deleted(id, why);
         }
         let removed = removed || ended.is_some() || deleted.is_some();
         if removed {
@@ -623,9 +625,7 @@ impl Shared {
             }
             let waits = schedule.changed_since.is_some();
             let before = std::mem::replace(&mut lock(&self.out).change_waits, waits);
-            if before != waits {
-                self.repaint();
-            }
+            schedule.wake_sync |= before != waits;
         }
         let settled = schedule
             .changed_since
@@ -659,7 +659,7 @@ impl Shared {
         let lock_check = relay
             .filter(|relay| relay.has_session())
             .map(|_| now + LOCK_CHECK_EVERY);
-        [
+        let next = [
             schedule.next_check,
             local,
             relay_pull,
@@ -669,7 +669,17 @@ impl Shared {
         ]
         .into_iter()
         .flatten()
-        .min()
+        .min();
+        let wake_sync = std::mem::take(&mut schedule.wake_sync);
+        let wake_items = std::mem::take(&mut schedule.wake_items);
+        drop(schedule);
+        if wake_sync {
+            self.repaint(Topic::Sync);
+        }
+        if wake_items {
+            self.repaint(Topic::Items);
+        }
+        next
     }
 
     /// One look at the synced files: the statuses, a download request, and a sync of
@@ -683,7 +693,7 @@ impl Shared {
     ) {
         self.refresh(now);
         // "Synced 2 minutes ago" changes with the time.
-        self.repaint();
+        schedule.wake_sync = true;
         let status = open.and_then(|(id, _)| lock(&self.out).statuses.get(id).cloned());
         schedule.next_check = Some(
             now + if status == Some(UiStatus::Waiting) {
@@ -786,9 +796,7 @@ impl Shared {
                 .statuses
                 .insert(id.to_owned(), status.clone())
                 != Some(status);
-            if changed {
-                self.repaint();
-            }
+            schedule.wake_sync |= changed;
             return;
         }
         if result == Err(SyncError::Vault(VaultErrorKind::Locked)) {
@@ -806,7 +814,7 @@ impl Shared {
             schedule.next_relay_pull = None;
             schedule.changed_since = None;
             lock(&self.out).change_waits = false;
-            self.show_deleted(id, why);
+            schedule.wake_sync |= self.show_deleted(id, why);
             return;
         }
         if let (Err(err), Some(relay)) = (&result, sync.as_relay())
@@ -820,7 +828,7 @@ impl Shared {
             schedule.next_relay_pull = None;
             schedule.changed_since = None;
             lock(&self.out).change_waits = false;
-            self.show_ended(id, relay, why);
+            schedule.wake_sync |= self.show_ended(id, relay, why);
             return;
         }
         let relay = sync.as_relay().is_some();
@@ -883,6 +891,10 @@ impl Shared {
             out.change_waits = false;
             match result {
                 Ok(outcome) => {
+                    schedule.wake_items |= outcome
+                        .merge
+                        .as_ref()
+                        .is_some_and(|merge| merge.changed_local());
                     let status = match store.and_then(RelaySync::store_plan) {
                         Some(StorePlan::PastDue { grace_until }) => {
                             UiStatus::Connect(ConnectState::PastDue {
@@ -933,7 +945,7 @@ impl Shared {
                 }
             }
         }
-        self.repaint();
+        schedule.wake_sync = true;
     }
 
     /// Every [`REGISTER_EVERY`] while the app has a Connect account session: the newer
@@ -988,34 +1000,26 @@ impl Shared {
     /// The hosted relay ended the free path of `relay`, the relay sync of the vault `id`
     /// (`410`): it gets no call any more, its row shows [`ConnectState::HostedEnded`], and
     /// the window says it once ([`ended_copy_words`]).
-    fn show_ended(&self, id: &str, relay: &RelaySync, why: PathEnded) {
+    fn show_ended(&self, id: &str, relay: &RelaySync, why: PathEnded) -> bool {
         lock(&self.ended).insert(relay.config().state_path.clone(), why);
         let status = UiStatus::Connect(ConnectState::HostedEnded(why));
-        let changed = {
-            let mut out = lock(&self.out);
-            let before = out.statuses.insert(id.to_owned(), status.clone());
-            let changed = before.as_ref() != Some(&status);
-            if changed {
-                out.push(SyncEvent::Failure {
-                    id: id.to_owned(),
-                    text: ended_copy_words(why),
-                });
-            }
-            changed
-        };
+        let mut out = lock(&self.out);
+        let before = out.statuses.insert(id.to_owned(), status.clone());
+        let changed = before.as_ref() != Some(&status);
         if changed {
-            self.repaint();
+            out.push(SyncEvent::Failure {
+                id: id.to_owned(),
+                text: ended_copy_words(why),
+            });
         }
+        changed
     }
 
     /// The vault store of the vault `id` was deleted at a recovery
     /// ([`RelaySync::store_deleted`]): its row shows [`ConnectState::StoreDeleted`], and the
     /// window says it once ([`deleted_copy_words`]).
-    fn show_deleted(&self, id: &str, why: StoreDeleted) {
-        let changed = lock(&self.out).show_deleted(id, why);
-        if changed {
-            self.repaint();
-        }
+    fn show_deleted(&self, id: &str, why: StoreDeleted) -> bool {
+        lock(&self.out).show_deleted(id, why)
     }
 
     /// Tell [`SyncHealth`] the result of a sync of the vault `id`, and post its notice.
@@ -1058,30 +1062,25 @@ impl Shared {
 
     /// The relay refused the device of the vault `id`: show "Removed from the relay" for
     /// it, once, with a note. The step before a lock does not push to it.
-    fn show_removed(&self, id: &str) {
+    fn show_removed(&self, id: &str) -> bool {
         self.relay_backoff.store(true, Ordering::SeqCst);
         let status = UiStatus::from_error(SyncError::RemovedFromRelay);
-        let shown = {
-            let mut out = lock(&self.out);
-            let before = out.statuses.insert(id.to_owned(), status.clone());
-            let shown = before.as_ref() != Some(&status);
-            if shown {
-                out.push(SyncEvent::Failure {
-                    id: id.to_owned(),
-                    text: format!("Sync: {}.", SyncError::RemovedFromRelay),
-                });
-            }
-            shown
-        };
+        let mut out = lock(&self.out);
+        let before = out.statuses.insert(id.to_owned(), status.clone());
+        let shown = before.as_ref() != Some(&status);
         if shown {
-            self.repaint();
+            out.push(SyncEvent::Failure {
+                id: id.to_owned(),
+                text: format!("Sync: {}.", SyncError::RemovedFromRelay),
+            });
         }
+        shown
     }
 
     /// See [`SyncWorker::refresh`]. The status of the open folder vault goes to
     /// [`SyncHealth`]: up to date ends a streak; waiting for iCloud, a folder that is
     /// away, and a failed read count as failures.
-    fn refresh(&self, now: Instant) {
+    fn refresh(&self, now: Instant) -> bool {
         let (synced, open) = {
             let plan = lock(&self.plan);
             (
@@ -1182,9 +1181,6 @@ impl Shared {
             }
             changed
         };
-        if changed {
-            self.repaint();
-        }
         if let Some((id, observed)) = observed {
             let notice = {
                 let mut health = lock(&self.health);
@@ -1200,6 +1196,7 @@ impl Shared {
             };
             self.announce(notice);
         }
+        changed
     }
 }
 
@@ -1262,15 +1259,19 @@ fn wait_for_relay(shared: &Shared) {
             Err(error) if PathEnded::of_sync(error).is_some() => {
                 // The hosted relay ended this free relay copy: the worker shows it at its
                 // next step, and the waiter asks no more.
-                if let Some(why) = PathEnded::of_sync(error) {
-                    shared.show_ended(&id, &relay, why);
+                if let Some(why) = PathEnded::of_sync(error)
+                    && shared.show_ended(&id, &relay, why)
+                {
+                    shared.repaint(Topic::Sync);
                 }
                 false
             }
             Err(SyncError::RemovedFromRelay) if relay.is_removed() => {
                 // The relay refused this device: the window shows it now, and the next
                 // round finds the vault removed and asks no more.
-                shared.show_removed(&id);
+                if shared.show_removed(&id) {
+                    shared.repaint(Topic::Sync);
+                }
                 shared.wake();
                 false
             }
@@ -1378,6 +1379,8 @@ impl SyncWorker {
 
     /// The lock around each sync operation that changes files. Take it before the
     /// vault mutex, and never with the vault mutex held.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn op_lock(&self) -> SyncOpLock {
         Arc::clone(&self.shared.op)
     }
@@ -1389,6 +1392,8 @@ impl SyncWorker {
     }
 
     /// Sync `open` from now on: the open vault, or `None`. The schedule starts again.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn track(&self, open: Option<(String, FolderSync)>, vault: SharedVault) {
         self.track_sync(open.map(|(id, sync)| (id, sync.into())), vault);
     }
@@ -1442,6 +1447,8 @@ impl SyncWorker {
     /// The Connect account of this Mac while the app has an account session (plan s7
     /// unit M5): the worker adds the newer verified devices of the account to the vault
     /// stores every [`REGISTER_EVERY`]. `None` after a sign-out.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn set_account(&self, account: Option<AccountSlot>) {
         let mut plan = lock(&self.shared.plan);
         let same = match (&plan.account, &account) {
@@ -1456,6 +1463,8 @@ impl SyncWorker {
 
     /// The window synced, or the step before a lock did: the schedule starts again, and
     /// no change waits.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn reset(&self) {
         lock(&self.shared.plan).generation += 1;
         lock(&self.shared.out).change_waits = false;
@@ -1471,8 +1480,12 @@ impl SyncWorker {
 
     /// Read the file status of each synced vault of the list. The open vault also
     /// counts a change of a credential that waits to sync.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn refresh(&self) {
-        self.shared.refresh(Instant::now());
+        if self.shared.refresh(Instant::now()) {
+            self.shared.repaint(Topic::Sync);
+        }
     }
 
     /// Write the sync log at `log` ([`crate::host::sync_health::sync_log_path`]), or
@@ -1504,6 +1517,8 @@ impl SyncWorker {
 
     /// A sync of the vault `id` that the window ran (the owner, or the unlock): its
     /// result goes to the sync log and the streak of the vault, as a sync of the worker.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn record(
         &self,
         id: &str,
@@ -1514,21 +1529,29 @@ impl SyncWorker {
     }
 
     /// A copy of the statuses.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn statuses(&self) -> BTreeMap<String, UiStatus> {
         lock(&self.shared.out).statuses.clone()
     }
 
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn set_status(&self, id: &str, status: UiStatus) {
         lock(&self.shared.out)
             .statuses
             .insert(id.to_owned(), status);
     }
 
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn remove_status(&self, id: &str) {
         lock(&self.shared.out).statuses.remove(id);
     }
 
     /// Take the events since the last call.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn take_events(&self) -> Vec<SyncEvent> {
         std::mem::take(&mut lock(&self.shared.out).events)
     }

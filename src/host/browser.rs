@@ -49,11 +49,15 @@ use crate::vault::{PasskeyAssertion, PasskeyCreated};
 /// A fill dialog closes this long before the socket stops waiting, so the extension
 /// gets `cancelled`, and a late check fills nothing. The deadline starts when the UI
 /// thread takes the request, a little after the socket starts to wait.
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 const TICKET_MARGIN: Duration = Duration::from_secs(15);
 
 /// The longest agent wait of the extension: then it gets `pending: false` and asks
 /// again. The window looks at a wait only at its end, when an agent asks for a fill
 /// (the broker wakes it), and when the browser hangs up (the socket thread wakes it).
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 const AGENT_WAIT: Duration = Duration::from_secs(50);
 
 /// The note in the owner check dialog for a password `fill`, `save`, `create` or
@@ -66,6 +70,8 @@ pub(crate) struct BrowserWire;
 
 /// One request of the browser socket, with the hang-up state of its connection.
 pub(crate) struct BrowserRequest {
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) binding: Option<crate::browser::bypass::RequestBinding>,
     pub(crate) identity: std::sync::Mutex<Option<crate::browser::trust::InstanceIdentity>>,
     pub(crate) command: Command,
@@ -185,6 +191,8 @@ impl LineWire for BrowserWire {
 
 /// The browser socket, and the values of a fill on their way to its ticket.
 #[derive(Default)]
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct BrowserHost {
     pub(crate) agent_epochs: std::collections::BTreeMap<String, u64>,
     pub(crate) agent_waits: std::collections::BTreeMap<String, (Instant, BrowserTicket)>,
@@ -221,10 +229,26 @@ pub(crate) struct BrowserHost {
     /// macOS: the Chromium manifest of an older Apassy that Settings found and deleted,
     /// checked once per run of the app; `Some(None)` when there was none.
     #[cfg(not(target_os = "linux"))]
+    #[cfg(feature = "desktop")]
     pub(crate) old_chromium: Option<Option<crate::browser::install::OldChromium>>,
 }
 
 impl BrowserHost {
+    pub(crate) fn clear_bypass(&mut self) {
+        self.bypass = None;
+        self.bypass_epoch = None;
+        self.bypass_generation = 0;
+        self.next_debugging_deadline = None;
+    }
+
+    pub(crate) fn forget_session(&mut self) {
+        self.clear_bypass();
+        self.filled = None;
+        self.pending = None;
+        self.code = None;
+        self.passkey = None;
+    }
+
     pub(crate) fn start(&mut self, socket: &Path, waker: &Waker) {
         let repaint = waker.clone();
         match owner_socket::start_line::<BrowserWire>(socket, move || repaint(Topic::Questions)) {
@@ -252,6 +276,8 @@ impl BrowserHost {
         }
     }
 
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn update_busy(&self) -> bool {
         self.socket.as_ref().is_some_and(OwnerSocket::update_busy)
             || self.filled.is_some()
@@ -261,14 +287,14 @@ impl BrowserHost {
             || self.code.is_some()
             || self.passkey.is_some()
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "desktop"))]
     pub(crate) fn socket_path(&self) -> Option<&Path> {
         self.socket.as_ref().map(OwnerSocket::socket_path)
     }
 
     /// Stop the socket. Waiting requests get "stopped".
     pub(crate) fn stop(&mut self) {
-        self.bypass = None;
+        self.forget_session();
         self.refused.clear();
         self.next_binding = None;
         self.unsafe_instance = None;
@@ -276,24 +302,24 @@ impl BrowserHost {
             socket.stop();
         }
         self.inbox = None;
-        self.filled = None;
-        self.pending = None;
         self.saved = None;
         self.updated = None;
         self.failure = None;
-        self.code = None;
-        self.passkey = None;
     }
 }
 
 /// A passkey that the vault signed or made after the owner check, on its way to the
 /// ticket.
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) enum PasskeyDone {
     Signed(PasskeyAssertion),
     Created(PasskeyCreated),
 }
 
 /// One code for the browser. The digits are erased on drop.
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct FilledCode {
     pub(crate) item: u64,
     pub(crate) origin: String,
@@ -303,6 +329,8 @@ pub(crate) struct FilledCode {
 
 /// The values of a passkey request that its answer repeats: the request ID and the
 /// client data, as the app checked them.
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct PasskeyEcho {
     pub(crate) rid: String,
     pub(crate) client_data_json: String,
@@ -311,6 +339,8 @@ pub(crate) struct PasskeyEcho {
 impl BrowserHost {
     /// Answer the agent waits that end now. The window looks again when the first
     /// other one ends ([`AGENT_WAIT`]); a demand and a hang-up wake it earlier.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn poll_agent_waits(&mut self, epoch: Option<u64>) -> Option<Duration> {
         let waits = std::mem::take(&mut self.agent_waits);
         let mut next: Option<Duration> = None;
@@ -336,6 +366,8 @@ impl BrowserHost {
 }
 
 /// The values of one fill. The password is erased on drop.
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct Filled {
     pub(crate) item: u64,
     pub(crate) origin: String,
@@ -347,6 +379,8 @@ pub(crate) struct Filled {
 
 /// The way back to one fill request. A ticket that drops without an answer tells the
 /// extension that nothing was filled: for example when the owner closes the dialog.
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct BrowserTicket {
     pub(crate) reply: Option<Sender<Response>>,
     /// True only for a new extension gesture on a peer-checked connection.
@@ -365,6 +399,8 @@ pub(crate) struct BrowserTicket {
     pub(crate) remote_control: bool,
 }
 
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 impl BrowserTicket {
     pub(crate) fn new(reply: Sender<Response>, gone: Option<PeerGone>) -> Self {
         Self {

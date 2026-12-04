@@ -69,6 +69,8 @@ const MAINTAIN_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const RETRY_INTERVAL: Duration = Duration::from_secs(60);
 /// While Bouncer > Agents shows, the remote access block is read again this often (on a
 /// worker thread: it runs the Tailscale command line).
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) const ACCESS_READ_INTERVAL: Duration = Duration::from_secs(10);
 /// A start of the node on a worker thread.
 struct Starting {
@@ -81,6 +83,8 @@ struct Starting {
 /// The remote access block and the remote agents as the last read on a worker thread saw
 /// them. The pages draw this copy; a frame never runs the Tailscale command line.
 #[derive(Default)]
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct AccessCache {
     /// `None` until the first read ends.
     pub(crate) status: Option<NodeStatus>,
@@ -170,6 +174,8 @@ impl Host {
     }
 
     /// True while the node runs.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn node_running(&self) -> bool {
         self.node
             .node

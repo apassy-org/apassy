@@ -113,11 +113,7 @@ impl DesktopApp {
     /// Answer the requests that wait. The app calls this each frame, also while the
     /// window is hidden.
     pub(crate) fn poll_browser(&mut self, ctx: &egui::Context) {
-        if self.host.browser.bypass_epoch != self.host.session.epoch()
-            || self.host.browser.bypass_generation != self.host.session.owner_window.generation()
-        {
-            self.host.browser.bypass = None;
-        }
+        self.host.invalidate_browser_bypass();
         if let Some(next) = self
             .host
             .browser

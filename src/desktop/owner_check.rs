@@ -37,7 +37,7 @@ impl<T: Send + 'static> Task<T> {
 use super::DesktopApp;
 use super::clipboard::CodeClipboard;
 use super::inbox::EventKey;
-use super::owner_store::{DeclarationForm, ENDED_BY_LOCK, ENDED_BY_QUIT, Ephemeral, FreshToken};
+use super::owner_store::{DeclarationForm, ENDED_BY_QUIT, Ephemeral, FreshToken};
 use super::unlock::{
     self, PASSPHRASE_CHANGED_NOTE, TouchIdUnlockError, UnlockMethod, UnlockSetting,
 };
@@ -2832,7 +2832,6 @@ pub struct OwnerFlows {
     pub(crate) frequency_write:
         Option<Task<Result<crate::broker::approvals::OwnerFrequency, String>>>,
     pub(crate) frequency_note: Option<String>,
-    pub(crate) native: NativeState,
     pub(crate) check_probe: Option<(u64, Task<NativeState>)>,
     pub(crate) check: Option<CheckDialog>,
     pub(crate) unlock: UnlockState,
@@ -2871,11 +2870,15 @@ impl DesktopApp {
                 "Touch ID is not available: this build has no Touch ID helper. Touch ID works only in Apassy.app. Type the passphrase to confirm.".to_owned(),
             );
         }
-        match (&self.owner.native.biometry, &self.owner.native.problem) {
+        let native = self.host.native_state();
+        match (
+            native.and_then(|state| state.biometry),
+            native.and_then(|state| state.problem.as_deref()),
+        ) {
             (Some(Biometry::Available), _) => None,
             (Some(Biometry::Unavailable(code)), _) => Some(format!(
                 "Touch ID is not available: {} Type the passphrase to confirm.",
-                touch_id_detail(*code)
+                touch_id_detail(code)
             )),
             (None, Some(problem)) => Some(format!(
                 "Touch ID is not available: the helper did not answer ({problem}). Type the passphrase to confirm."
@@ -2885,7 +2888,9 @@ impl DesktopApp {
     }
 
     pub(crate) fn touch_id_ready(&self) -> bool {
-        self.host.helper.is_some() && self.owner.native.biometry == Some(Biometry::Available)
+        self.host.helper.is_some()
+            && self.host.native_state().and_then(|state| state.biometry)
+                == Some(Biometry::Available)
     }
 
     pub(crate) fn approvals(&self) -> Option<Arc<ApprovalQueue>> {
@@ -4027,7 +4032,7 @@ impl DesktopApp {
             .as_ref()
             .is_some_and(|d| d.identity == identity && d.running.is_none())
         {
-            self.owner.native = state;
+            self.host.set_native_state(state);
             if self.touch_id_ready() {
                 self.start_owner_check(OwnerCheck::TouchId, Some(ctx.clone()));
             }
@@ -4051,9 +4056,7 @@ impl DesktopApp {
                 self.finish_biometry_probe(identity, state, ctx);
             }
         }
-        if let Some(state) = self.host.poll_native_probe() {
-            self.owner.native = state;
-        }
+        self.host.poll_native_probe();
         self.poll_owner_frequency(ctx);
         self.poll_owner_check(ctx);
         self.expire_browser_check(ctx);
@@ -4442,33 +4445,23 @@ impl DesktopApp {
         self.owner.unlock.auto_started = false;
         self.owner.unlock.unlocking = None;
         self.owner.unlock.check_generation = None;
-        self.host.browser.bypass = None;
         super::ui::invalidate_notifications(self);
         self.ui.discard_item_changes = false;
         self.ui.discard_item_kind_change = false;
         self.files.forget();
-        // The node of cloud agents stops first, so its session rows are written while
-        // the vault is open: every session ends and the Funnel route goes off.
-        self.stop_node();
-        let result = self.host.lock_ending_runs(ENDED_BY_LOCK);
+        let result = self.host.lock();
         if self
             .apply(result, "The vault is locked. Item details are hidden.")
             .is_some()
         {
             self.pending_delete = false;
         }
-        // A lock stops the iPhone listener at once and drops its key from memory.
-        self.stop_companion();
-        // The relay token of the questions goes; their open questions expire on the relay.
-        if let Some(questions) = &self.host.questions {
-            questions.forget();
-        }
+        self.clear_pairing();
         // The feeds of the other Macs go with the session (relay-feed-v1).
         self.forget_remote_feeds();
         // A Connect proof of this session is worthless after the lock.
         self.owner.connect_proof = None;
-        // The Connect account session closes with the vault: its key and token go.
-        self.connect_lock();
+        self.forget_connect_view();
         self.erase_typed_secrets(ctx);
     }
 
@@ -4504,8 +4497,8 @@ impl DesktopApp {
     pub(crate) fn shut_down(&mut self) {
         self.host.stop_request_services();
         let _ = self.host.lock_ending_runs(ENDED_BY_QUIT);
-        self.stop_companion();
-        self.connect_lock();
+        self.clear_pairing();
+        self.forget_connect_view();
         self.erase_typed_secrets(None);
         self.host.stop_native();
         // A local fine-tune stops with the app (goal item B9).

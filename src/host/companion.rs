@@ -31,6 +31,8 @@ pub(crate) enum Listener {
     /// The listener did not start. The app tries again only after the owner asks, or
     /// after the vault session changes.
     Failed {
+        // moves into Host in S1
+        #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
         message: String,
         epoch: [u8; 32],
         port: u16,
@@ -71,6 +73,8 @@ fn start_failure(error: &std::io::Error, port: u16) -> String {
 
 impl Host {
     /// The pairing calls of the running listener.
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn companion_controller(&self) -> Option<PairingController> {
         match &self.companion {
             Listener::Running { handle, .. } => Some(handle.pairing().clone()),

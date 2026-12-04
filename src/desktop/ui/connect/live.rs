@@ -651,11 +651,9 @@ impl DesktopApp {
         step(self, ctx);
     }
 
-    /// A lock or a quit: the account session closes at once, and the section forgets
-    /// what it showed.
-    pub(crate) fn connect_lock(&mut self) {
+    /// Clear the Connect view after the account session closes.
+    pub(crate) fn forget_connect_view(&mut self) {
         let live = &mut self.ui.connect.live;
-        live.session.close();
         live.opening = None;
         live.link_after_open = None;
         live.reset();

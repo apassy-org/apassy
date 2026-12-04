@@ -3,6 +3,8 @@
 use std::sync::Arc;
 
 /// A service calls this after a change that the owner shell can display.
+/// Calls can come from worker threads. The caller holds no service lock.
+/// The callback must return without blocking and must not call into `Host` synchronously.
 pub type Waker = Arc<dyn Fn(Topic) + Send + Sync>;
 
 /// The part of the host that changed.
@@ -11,9 +13,7 @@ pub enum Topic {
     Session,
     Items,
     Questions,
-    History,
     Agents,
-    Devices,
     Sync,
     Updates,
     Settings,

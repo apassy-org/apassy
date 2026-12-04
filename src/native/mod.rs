@@ -1429,6 +1429,8 @@ impl NativeHelper {
     }
     // The macOS helper only: Linux keeps it in native::device_policy.
     #[cfg(all(feature = "vault", feature = "host", any(target_os = "macos", test)))]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn owner_policy_write(
         &self,
         policy: crate::broker::approvals::OwnerFrequency,
@@ -1453,6 +1455,8 @@ impl NativeHelper {
     }
     // The macOS helper only: Linux keeps it in native::device_policy.
     #[cfg(all(feature = "vault", feature = "host", any(target_os = "macos", test)))]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn auto_lock_write(
         &self,
         policy: crate::host::auto_lock::LockPolicy,
