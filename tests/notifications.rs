@@ -438,9 +438,8 @@ fn a_question_of_another_computer_notifies_once_and_opens_that_question() {
     no_canary(&fake.raw_requests());
 }
 
-/// FLOW-07: a request that finds the vault locked is refused at once, as before, and
-/// the owner gets one "Apassy is locked" that names no agent and no request. More
-/// refusals within five minutes add none; the unlock removes it.
+/// FLOW-07: a run waits and the owner gets "Apassy is locked" with no request
+/// details. More arrivals within five minutes add no notice. Unlock removes it.
 #[test]
 fn a_request_while_the_vault_is_locked_notifies_the_owner() {
     let mut fx = fixture(Duration::from_secs(10));
@@ -458,10 +457,10 @@ fn a_request_while_the_vault_is_locked_notifies_the_owner() {
         .lock_ending_runs(None, ENDED_BY_QUIT)
         .expect("lock");
     let since = Instant::now();
-    let response = send_run(&fx, fx.project.clone()).join().expect("request");
-    assert_eq!(code(&response), "vault_locked");
+    let response = send_run(&fx, fx.project.clone());
     let (request, took) = notify_request(&fake, "vault-locked", since);
     assert!(took < LIMIT, "the notification took {took:?}");
+    assert!(!response.is_finished());
     let mut fields: Vec<&String> = request.as_object().expect("object").keys().collect();
     fields.sort();
     assert_eq!(
@@ -480,9 +479,7 @@ fn a_request_while_the_vault_is_locked_notifies_the_owner() {
     assert_eq!(preview.title(), "Apassy is locked");
     assert_eq!(preview.body(), "An agent needs the vault. Unlock Apassy.");
 
-    // A second refusal soon after: no second notification.
-    let again = send_run(&fx, fx.project.clone()).join().expect("request");
-    assert_eq!(code(&again), "vault_locked");
+    let again = send_run(&fx, fx.project.clone());
     std::thread::sleep(Duration::from_millis(1500));
     let locked: Vec<_> = fake
         .requests_for("notify")
@@ -511,6 +508,9 @@ fn a_request_while_the_vault_is_locked_notifies_the_owner() {
         &format!(r#"{{"ok":true,"routes":["{route}"]}}"#),
     );
     assert_eq!(activation(&center), NotificationDestination::Unlock);
+    fx.broker.stop();
+    assert!(!response.join().expect("request").ok);
+    assert!(!again.join().expect("request").ok);
     no_canary(&fake.raw_requests());
 }
 

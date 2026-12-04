@@ -59,6 +59,7 @@ pub use owner_window::OwnerFrequency;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -490,10 +491,19 @@ pub struct EndNote {
     pub at: SystemTime,
     /// The vault session ended, as opposed to a caller withdrawing a run.
     pub vault_locked: bool,
+    /// An expired unlock wait, with no identity from the vault.
+    pub unlock_wait: bool,
 }
 
 /// The most ends that wait for [`ApprovalQueue::take_ended`]. Older ones go.
 const MAX_ENDED: usize = 256;
+pub(crate) const UNVERIFIED_AGENT: &str = "Unverified agent";
+
+#[cfg(feature = "host")]
+pub(crate) struct LockedQuestions {
+    pub waiting: Vec<(u64, Duration)>,
+    pub closed: Vec<EndNote>,
+}
 
 /// [`ApprovalQueue::wait_for_first_use`] refused the wait: a question of the same
 /// agent already waits (ADR 0024, ADR 0025).
@@ -699,12 +709,16 @@ struct QueueState {
     /// The broker stopped. A new run does not wait.
     closed: bool,
     pending: Vec<PendingRun>,
+    /// Socket runs that arrived before authentication, with no raw request or vault data.
+    unlock_waits: BTreeMap<u64, UnlockWaitEntry>,
     /// The first-use offer of a waiting run (ADR 0024).
     offers: BTreeMap<u64, FirstUseOffer>,
     /// Local evaluation offers; excluded from PendingRun and remote signed digests.
     evaluation_offers: BTreeMap<u64, EvaluationOffer>,
     /// The question of each waiting run of a known agent (ADR 0025).
     questions: BTreeMap<u64, Question>,
+    /// A caller checked before revocation can still arrive at the queue.
+    revoked_agents: BTreeSet<([u8; 32], u64)>,
     /// Questions that a call with another baseline replaced. The call that waits on one
     /// ends with [`QuestionRefusal::Superseded`].
     replaced: BTreeSet<u64>,
@@ -739,6 +753,89 @@ pub struct ApprovalQueue {
     /// Called when a run starts to wait. The desktop app uses it to repaint at once.
     notifier: Mutex<Option<Notifier>>,
     watchers: Mutex<Vec<Notifier>>,
+}
+
+/// One slot in the pre-authentication queue. Dropping it withdraws the panel entry.
+pub(super) struct UnlockWait<'a> {
+    queue: &'a ApprovalQueue,
+    id: u64,
+    pub deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+    removed: bool,
+}
+
+pub(super) enum UnlockRefusal {
+    Full,
+    TokenLimit,
+    Closed,
+}
+
+#[derive(Debug)]
+struct UnlockWaitEntry {
+    deadline: Instant,
+    status_key: [u8; 32],
+    token_key: [u8; 32],
+    vault: Arc<()>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl UnlockWaitEntry {
+    fn matches(&self, now: Instant, status_key: [u8; 32], vault: &Arc<()>) -> bool {
+        self.deadline > now && self.status_key == status_key && Arc::ptr_eq(&self.vault, vault)
+    }
+}
+
+impl UnlockWait<'_> {
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn pending(&self) -> bool {
+        self.queue.state().unlock_waits.contains_key(&self.id)
+    }
+
+    pub fn pause(&self) {
+        let state = self.queue.state();
+        if state.unlock_waits.contains_key(&self.id) {
+            let delay = self.deadline.saturating_duration_since(Instant::now());
+            drop(
+                self.queue
+                    .changed
+                    .wait_timeout(state, delay.min(WATCH_INTERVAL)),
+            );
+        }
+    }
+
+    /// Remove the wait under the vault lock. Notify observers when the guard
+    /// drops outside that lock.
+    pub fn finish(&mut self, expired: bool) {
+        let mut state = self.queue.state();
+        self.removed = state.unlock_waits.remove(&self.id).is_some();
+        if expired && self.removed {
+            ApprovalQueue::push_end_note(
+                &mut state,
+                EndNote {
+                    id: self.id,
+                    agent: UNVERIFIED_AGENT.to_owned(),
+                    outcome: ApprovalOutcome::TimedOut,
+                    method: None,
+                    answered_on: None,
+                    at: SystemTime::now(),
+                    vault_locked: false,
+                    unlock_wait: true,
+                },
+            );
+        }
+    }
+}
+
+impl Drop for UnlockWait<'_> {
+    fn drop(&mut self) {
+        let removed = self.queue.state().unlock_waits.remove(&self.id);
+        if removed.is_some() || self.removed {
+            self.queue.notify_watchers();
+        }
+    }
 }
 
 impl std::fmt::Debug for ApprovalQueue {
@@ -796,7 +893,7 @@ impl ApprovalQueue {
             .push(Arc::new(observer));
     }
 
-    fn notify_watchers(&self) {
+    pub(super) fn notify_watchers(&self) {
         let watchers = self
             .watchers
             .lock()
@@ -873,7 +970,7 @@ impl ApprovalQueue {
         self.state().timed_out
     }
 
-    /// The broker refused a request of an agent because the vault is locked (FLOW-07).
+    /// A request found the vault locked (FLOW-07).
     /// The notification center tells the owner. The broker cannot name the agent without
     /// the vault, so this counts only.
     pub fn note_locked_request(&self) {
@@ -882,6 +979,106 @@ impl ApprovalQueue {
             state.locked_requests = state.locked_requests.saturating_add(1);
         }
         self.notify_owner();
+    }
+
+    /// Reserve a slot while the caller still holds the vault mutex. The caller
+    /// signals the owner after releasing that mutex.
+    pub(super) fn admit_unlock_wait(
+        &self,
+        timeout: Duration,
+        status_key: [u8; 32],
+        token_key: [u8; 32],
+        vault: Arc<()>,
+    ) -> Result<UnlockWait<'_>, UnlockRefusal> {
+        let mut state = self.state();
+        if state.closed {
+            return Err(UnlockRefusal::Closed);
+        }
+        if state
+            .unlock_waits
+            .values()
+            .filter(|entry| entry.token_key == token_key)
+            .count()
+            >= super::operations::MAX_AGENT_ACTIVE
+        {
+            return Err(UnlockRefusal::TokenLimit);
+        }
+        // Keep half the socket slots free, including for operation status.
+        if state.unlock_waits.len() >= super::operations::MAX_ACTIVE {
+            return Err(UnlockRefusal::Full);
+        }
+        let deadline = Instant::now() + timeout;
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state.unlock_waits.insert(
+            id,
+            UnlockWaitEntry {
+                deadline,
+                status_key,
+                token_key,
+                vault,
+                cancelled: Arc::clone(&cancelled),
+            },
+        );
+        Ok(UnlockWait {
+            queue: self,
+            id,
+            deadline,
+            cancelled,
+            removed: false,
+        })
+    }
+
+    pub(super) fn announce_unlock_wait(&self) {
+        self.note_locked_request();
+        self.notify_watchers();
+    }
+
+    pub(super) fn has_unlock_wait(&self, status_key: [u8; 32], vault: &Arc<()>) -> bool {
+        let now = Instant::now();
+        self.state()
+            .unlock_waits
+            .values()
+            .any(|entry| entry.matches(now, status_key, vault))
+    }
+
+    /// The caller can hold the vault lock. Notify observers after it releases that lock.
+    pub(super) fn cancel_unlock_wait(&self, status_key: [u8; 32], vault: &Arc<()>) -> bool {
+        let now = Instant::now();
+        let mut state = self.state();
+        let before = state.unlock_waits.len();
+        state.unlock_waits.retain(|_, entry| {
+            if entry.matches(now, status_key, vault) {
+                entry.cancelled.store(true, Ordering::Relaxed);
+                false
+            } else {
+                true
+            }
+        });
+        let removed = before != state.unlock_waits.len();
+        if removed {
+            self.changed.notify_all();
+        }
+        removed
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn locked_questions(&self) -> LockedQuestions {
+        let state = self.state();
+        let now = Instant::now();
+        let waiting = state
+            .unlock_waits
+            .iter()
+            .map(|(id, entry)| (*id, entry.deadline.saturating_duration_since(now)))
+            .collect();
+        let closed = state
+            .end_notes
+            .iter()
+            .filter(|note| note.unlock_wait)
+            .cloned()
+            .collect();
+        LockedQuestions { waiting, closed }
     }
 
     /// How many requests found the vault locked since the queue started.
@@ -1213,6 +1410,28 @@ impl ApprovalQueue {
         true
     }
 
+    /// Deny this agent's questions in the revoked vault session.
+    #[cfg(feature = "host")]
+    pub(crate) fn deny_agent(&self, agent_id: u64, session: [u8; 32]) -> usize {
+        let mut state = self.state();
+        state.revoked_agents.insert((session, agent_id));
+        let ids: Vec<_> = state
+            .questions
+            .iter()
+            .filter(|(_, question)| question.agent_id == agent_id && question.session == session)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in &ids {
+            Self::settle(&mut state, *id, Answer::Deny, None, None, None, None);
+        }
+        if !ids.is_empty() {
+            self.changed.notify_all();
+            drop(state);
+            self.notify_watchers();
+        }
+        ids.len()
+    }
+
     /// Deny the exact run shown by the native request panel.
     #[cfg(feature = "host")]
     pub(crate) fn deny_shown(&self, run: &PendingRun) -> Result<(), ApprovalRefusal> {
@@ -1409,11 +1628,7 @@ impl ApprovalQueue {
             if state.ended.len() >= MAX_ENDED {
                 state.ended.pop_front();
             }
-            if state.end_notes.len() >= MAX_ENDED {
-                state.end_notes.pop_front();
-            }
-            state.end_seq += 1;
-            state.end_notes.push_back(EndNote {
+            let note = EndNote {
                 id,
                 agent: run.agent.clone(),
                 outcome,
@@ -1421,13 +1636,23 @@ impl ApprovalQueue {
                 answered_on: state.answer_devices.get(&id).cloned(),
                 at: SystemTime::now(),
                 vault_locked,
-            });
+                unlock_wait: false,
+            };
+            Self::push_end_note(state, note);
             state.ended.push_back(RunEnd {
                 id,
                 outcome,
                 method,
             });
         }
+    }
+
+    fn push_end_note(state: &mut QueueState, note: EndNote) {
+        if state.end_notes.len() >= MAX_ENDED {
+            state.end_notes.pop_front();
+        }
+        state.end_seq += 1;
+        state.end_notes.push_back(note);
     }
 
     fn settle(
@@ -1512,11 +1737,13 @@ impl ApprovalQueue {
             );
         }
         state.pending.clear();
+        state.unlock_waits.clear();
         state.waiting_since.clear();
         state.deadlines.clear();
         state.offers.clear();
         state.evaluation_offers.clear();
         state.questions.clear();
+        state.revoked_agents.clear();
         state.decisions.clear();
         state.answer_devices.clear();
         if vault_locked {
@@ -1655,6 +1882,13 @@ impl ApprovalQueue {
         if state.closed || super::operations::cancelled() {
             return Ok(Settled::ended(ApprovalOutcome::Invalidated));
         }
+        if agent.is_some_and(|asker| {
+            state
+                .revoked_agents
+                .contains(&(asker.session, asker.agent_id))
+        }) {
+            return Ok(Settled::ended(ApprovalOutcome::Denied));
+        }
         let generation = state.generation;
         let template = template_of(&run);
         let mut replaced = None;
@@ -1676,7 +1910,13 @@ impl ApprovalQueue {
                             let id = *id;
                             let question = state.questions.get_mut(&id).expect("waiting question");
                             question.turn = question.turn.wrapping_add(1);
-                            Some((id, question.turn, question.deadline))
+                            if let Some(deadline) = super::operations::unlock_deadline() {
+                                question.deadline = question.deadline.min(deadline);
+                            }
+                            let turn = question.turn;
+                            let deadline = question.deadline;
+                            state.deadlines.insert(id, deadline);
+                            Some((id, turn, deadline))
                         } else {
                             replaced = Some(*id);
                             None
@@ -1699,6 +1939,8 @@ impl ApprovalQueue {
             Some(joined) => joined,
             None => {
                 let deadline = Instant::now() + timeout;
+                let deadline = super::operations::unlock_deadline()
+                    .map_or(deadline, |unlock_deadline| deadline.min(unlock_deadline));
                 state.next_id = state.next_id.wrapping_add(1);
                 let id = state.next_id;
                 run.id = id;
@@ -1820,6 +2062,29 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn expired_unlock_wait_is_replaced_by_a_generic_close() {
+        let queue = ApprovalQueue::new();
+        let mut wait = queue
+            .admit_unlock_wait(Duration::ZERO, [1; 32], [2; 32], Arc::new(()))
+            .ok()
+            .unwrap();
+        let waiting = queue.locked_questions();
+        assert_eq!(waiting.waiting, [(wait.id, Duration::ZERO)]);
+        assert!(waiting.closed.is_empty());
+        wait.finish(true);
+        drop(wait);
+        let closed = queue.locked_questions();
+        assert!(closed.waiting.is_empty());
+        assert_eq!(closed.closed.len(), 1);
+        assert_eq!(closed.closed[0].id, waiting.waiting[0].0);
+        assert_eq!(closed.closed[0].agent, UNVERIFIED_AGENT);
+        assert_eq!(closed.closed[0].outcome, ApprovalOutcome::TimedOut);
+        queue.invalidate_for_vault_lock();
+        assert!(queue.locked_questions().closed.is_empty());
+    }
 
     #[test]
     fn classification_requires_the_exact_live_pending_question() {

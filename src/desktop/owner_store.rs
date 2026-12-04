@@ -701,6 +701,8 @@ impl OwnerSession {
         let vault = slot
             .as_mut()
             .ok_or_else(|| fail("vault_locked", "No vault file is open."))?;
+        // The passphrase and Touch ID paths both keep the selected vault. Its
+        // broker waits continue after unlock and go through the normal checks.
         vault
             .unlock(passphrase)
             .map_err(|error| unlock_err(error, vault.path()))?;
@@ -1334,15 +1336,34 @@ impl OwnerSession {
         if !show_all {
             return self.register_agent_checked(name, proof);
         }
+        let mut vault = self.unlocked()?;
+        Self::register_setup_agent_in(&mut vault, name, true, proof)
+    }
+
+    /// The native setup worker holds the same vault slot without the host mutex.
+    #[cfg(any(feature = "desktop", feature = "host"))]
+    pub(crate) fn register_setup_agent_in(
+        vault: &mut Vault,
+        name: &str,
+        show_all: bool,
+        proof: OwnerProof,
+    ) -> ModelResult<(AgentSummary, AgentToken)> {
         if name.trim().is_empty() {
             return Err(fail("invalid_input", "Type a name for the agent."));
         }
-        let mut vault = self.unlocked_for(
-            proof,
-            &OwnerAction::RegisterSetupAgent { name: name.into() },
-        )?;
+        let action = if show_all {
+            OwnerAction::RegisterSetupAgent { name: name.into() }
+        } else {
+            OwnerAction::RegisterAgent { name: name.into() }
+        };
+        proof
+            .check(&action, &vault.epoch())
+            .map_err(|refusal| fail("owner_check_required", refusal.message()))?;
         let (agent, token) = vault.register_agent(name).map_err(map_err)?;
-        vault.set_agent_sees_all(agent.id, true).map_err(map_err)?;
+        if show_all && let Err(error) = vault.set_agent_sees_all(agent.id, true) {
+            let _ = vault.revoke_agent(agent.id);
+            return Err(map_err(error));
+        }
         Ok((agent, token))
     }
 
@@ -2114,7 +2135,7 @@ impl OwnerSession {
 }
 
 /// Activity rows with item names. A deleted item keeps its number.
-fn activity_rows(vault: &Vault, records: Vec<ActivityRecord>) -> Vec<AgentActivityRow> {
+pub(crate) fn activity_rows(vault: &Vault, records: Vec<ActivityRecord>) -> Vec<AgentActivityRow> {
     records
         .into_iter()
         .map(|record| {

@@ -1012,7 +1012,7 @@ fn watch_loop(shared: &Shared, approvals: &ApprovalQueue, vault: &SharedVault, j
         }
         let now = unix_now();
         let pending = approvals.pending_with_age();
-        // Before the vault state: a refusal after this read counts in the next pass, never
+        // Before the vault state: an arrival after this read counts in the next pass, never
         // as history of an open vault.
         let locked_total = approvals.locked_requests_total();
         // Before the vault mutex: the source takes the lock of the questions waiter.

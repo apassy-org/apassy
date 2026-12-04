@@ -80,7 +80,7 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
 
 @Test func readsSharedS2ContractFixtures() async throws {
     let cases = try loadS2Fixtures()
-    #expect(cases.count == 16)
+    #expect(cases.count == 17)
     func snapshotData(for name: String) throws -> Data {
         let snapshot = try #require(cases[name]?["response"] as? [String: Any])
         let result = try #require(snapshot["result"])
@@ -129,6 +129,18 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
         switch name {
         case "questions":
             #expect(try await core.questions().questions == [question])
+        case "questions_waiting_for_unlock":
+            let locked = try await core.questions()
+            let waiting = try #require(locked.questions.first)
+            #expect(locked.vault == .locked)
+            #expect(locked.questions.count == 1)
+            #expect(waiting.waitingForUnlock)
+            #expect(waiting.action.isEmpty)
+            #expect(waiting.reason == "Other")
+            #expect(waiting.credentials.isEmpty)
+            #expect(waiting.answers.once == false)
+            let encoded = try JSONEncoder().encode(locked)
+            #expect(try JSONDecoder().decode(QuestionSnapshot.self, from: encoded) == locked)
         case "questions_in_project":
             #expect(try await core.questions().questions == [projectQuestion])
             #expect(projectQuestion.answers.inProject?.scopes == [.untilLock, .day, .always])
@@ -172,6 +184,31 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
             await #expect(throws: CoreError.notFound) { try await core.ownerCheckFinish(id, outcome: .passed) }
         default:
             Issue.record("Unknown S2 fixture: \(name)")
+        }
+    }
+}
+
+@Test func readsSharedAgentsFixtureEnvelopes() throws {
+    let fixtureFile = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in
+        url.deletingLastPathComponent()
+    }.appending(path: "docs/contracts/mac-core-v1/fixtures/agents.json")
+    let cases = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: fixtureFile)) as? [String: [String: Any]])
+    #expect(Set(cases.keys) == [
+        "agents_empty", "agents_two", "agent_setting_up", "agent_ready",
+        "agent_hook_untrusted", "agent_add", "agent_setup_done_codex",
+        "agent_setup_done_other_token", "agent_setup_done_other_again",
+        "agent_setup_failed_conflict", "agent_remove", "agent_add_busy",
+    ])
+    for (name, fixture) in cases {
+        let request = try #require(fixture["request"] as? [String: Any])
+        let response = try #require(fixture["response"] as? [String: Any])
+        #expect(request["op"] is String)
+        #expect(response["ok"] as? Bool == (name != "agent_add_busy"))
+        if name != "agent_add_busy" {
+            #expect(response["result"] is [String: Any])
+        } else {
+            let error = try #require(response["error"] as? [String: Any])
+            #expect(error["code"] as? String == "busy")
         }
     }
 }

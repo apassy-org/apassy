@@ -103,6 +103,8 @@ pub struct Line {
     /// `mail_task_access`, `mail_task_review`, or `mail_send`.
     pub request: String,
     pub agent: String,
+    /// ID in the local vault. Zero means that the agent is unknown.
+    pub agent_id: u64,
     pub items: Vec<Item>,
     /// The project label. Empty: no project.
     pub project: String,
@@ -307,6 +309,12 @@ pub fn enabled() -> bool {
     TARGET.get().is_some()
 }
 
+/// The file enabled for decisions in this process.
+#[cfg(feature = "host")]
+pub(crate) fn enabled_path() -> Option<&'static Path> {
+    TARGET.get().map(PathBuf::as_path)
+}
+
 /// Append `line` to the file of [`enable`]. A failure to write is ignored: the log
 /// never stops a decision.
 pub fn append(line: &Line) {
@@ -457,6 +465,19 @@ fn cut(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn agent_id_round_trips_and_old_lines_use_zero() {
+        let old: Line = serde_json::from_str(r#"{"at":7,"agent":"Agent"}"#).unwrap();
+        assert_eq!(old.agent_id, 0);
+        let line = Line {
+            agent_id: 14,
+            ..old
+        };
+        let encoded = serde_json::to_string(&line).unwrap();
+        let read: Line = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(read, line);
+    }
+
     use super::*;
 
     #[test]

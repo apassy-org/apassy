@@ -22,37 +22,9 @@ use crate::desktop::{DesktopApp, Place};
 pub(super) const CLAUDE_TOOL_TIMEOUT: &str = "MCP_TOOL_TIMEOUT=660000";
 
 /// The hosts of "Connect an Agent".
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum ConnectHost {
-    #[default]
-    Claude,
-    Codex,
-    /// T3 Code runs its agents through Claude Code or Codex.
-    T3,
-    /// Any other host: the token and the command line, also on another computer.
-    Other,
-}
+pub(super) use crate::agent_hosts::AgentHost as ConnectHost;
 
 impl ConnectHost {
-    pub(super) const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::T3, Self::Other];
-
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Codex => "Codex",
-            Self::T3 => "T3 Code",
-            Self::Other => "Other",
-        }
-    }
-
-    /// The name of a new agent for this host.
-    pub(super) fn agent_name(self) -> &'static str {
-        match self {
-            Self::Other => "Other agent",
-            other => other.name(),
-        }
-    }
-
     fn detail(self) -> &'static str {
         match self {
             Self::Claude | Self::Codex => "MCP server and prompt hook",
@@ -67,29 +39,6 @@ impl ConnectHost {
             Self::Codex => kit::fixed::CODEX,
             Self::T3 => kit::fixed::T3_CODE,
             Self::Other => kit::fixed::GRAY,
-        }
-    }
-
-    /// The host whose settings `apassy setup` writes. Other has none.
-    pub(super) fn setup(self) -> Option<Host> {
-        match self {
-            Self::Claude | Self::T3 => Some(Host::Claude),
-            Self::Codex => Some(Host::Codex),
-            Self::Other => None,
-        }
-    }
-
-    /// The host of an agent from its name, for a reconnect.
-    pub(super) fn guess(name: &str) -> Self {
-        let name = name.to_ascii_lowercase();
-        if name.contains("codex") {
-            Self::Codex
-        } else if name.contains("t3") {
-            Self::T3
-        } else if name.contains("claude") {
-            Self::Claude
-        } else {
-            Self::Other
         }
     }
 }
@@ -706,138 +655,29 @@ pub(super) struct HostHealth {
     pub action: Option<&'static str>,
 }
 
-/// Where the host health looks: the home folder and the config folders of the hosts
-/// (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`). Settings › Tools reads them from the
-/// environment; a test gives its own folders.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct HostDirs {
-    pub(crate) home: std::path::PathBuf,
-    pub(crate) claude_config: Option<std::path::PathBuf>,
-    pub(crate) codex_home: Option<std::path::PathBuf>,
-}
-
-impl HostDirs {
-    /// The folders of this process: `HOME`, `CLAUDE_CONFIG_DIR`, and `CODEX_HOME`.
-    pub(crate) fn from_env() -> Self {
-        Self {
-            home: std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_default(),
-            claude_config: std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from),
-            codex_home: std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from),
-        }
-    }
-}
+pub(crate) use crate::agent_hosts::HostDirs;
 
 pub(super) fn host_health(dirs: &HostDirs, host: Host) -> HostHealth {
-    use std::os::unix::fs::PermissionsExt;
-    let home = dirs.home.as_path();
-    let dir = home.join(".config/apassy");
-    let executable = |name: &str| {
-        std::fs::metadata(dir.join(format!("apassy-{name}-{}.sh", host.id())))
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
-    let (config, hooks) = if host == Host::Claude {
-        let custom = dirs.claude_config.clone();
-        (
-            custom
-                .as_ref()
-                .map_or_else(|| home.join(".claude.json"), |p| p.join(".claude.json")),
-            custom
-                .unwrap_or_else(|| home.join(".claude"))
-                .join("settings.json"),
-        )
-    } else {
-        let base = dirs
-            .codex_home
-            .clone()
-            .unwrap_or_else(|| home.join(".codex"));
-        (base.join("config.toml"), base.join("hooks.json"))
-    };
-    let mcp = std::fs::read_to_string(&config).ok().is_some_and(|s| {
-        if host == Host::Claude {
-            serde_json::from_str::<serde_json::Value>(&s)
-                .ok()
-                .is_some_and(|v| {
-                    v.pointer("/mcpServers/apassy/enabled") != Some(&serde_json::json!(false))
-                        && v.pointer("/mcpServers/apassy/disabled")
-                            != Some(&serde_json::json!(true))
-                        && v.pointer("/mcpServers/apassy/command")
-                            .and_then(|v| v.as_str())
-                            == dir.join(format!("apassy-mcp-{}.sh", host.id())).to_str()
-                })
-        } else {
-            s.parse::<toml_edit::DocumentMut>().ok().is_some_and(|v| {
-                v.get("mcp_servers")
-                    .and_then(|v| v.get("apassy"))
-                    .and_then(|v| v.get("enabled"))
-                    .and_then(|v| v.as_bool())
-                    != Some(false)
-                    && v.get("mcp_servers")
-                        .and_then(|v| v.get("apassy"))
-                        .and_then(|v| v.get("command"))
-                        .and_then(|v| v.as_str())
-                        == dir.join("apassy-mcp-codex.sh").to_str()
-            })
-        }
-    });
-    let hook = std::fs::read(&hooks)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .is_some_and(|v| {
-            v["disableAllHooks"] != true
-                && v.pointer("/hooks/UserPromptSubmit")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|a| {
-                        a.iter().any(|entry| {
-                            entry["hooks"].as_array().is_some_and(|hooks| {
-                                hooks.iter().any(|h| {
-                                    h["command"].as_str().is_some_and(|s| {
-                                        s == format!(
-                                            "'{}'",
-                                            dir.join(format!("apassy-hook-{}.sh", host.id()))
-                                                .display()
-                                        )
-                                    })
-                                })
-                            })
-                        })
-                    })
-        });
-    let version = std::fs::read(dir.join(format!("connection-{}.json", host.id())))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| {
-            v["version"]
-                .as_str()
-                .filter(|s| s.len() <= 24 && s.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "unknown".into());
-    let receipt = dir.join(format!(
-        "hook-health-{}.json",
-        if host == Host::Claude {
-            "claude-code"
-        } else {
-            "codex"
-        }
-    ));
-    let seen = std::fs::read(receipt)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v["broker_ack_at"].as_u64())
+    let crate::agent_hosts::HostHealth {
+        mcp,
+        hook,
+        mcp_executable,
+        hook_executable,
+        configured,
+        broker_ack_at,
+        version,
+        ..
+    } = crate::agent_hosts::host_health(dirs, host);
+    let version = version.as_deref().unwrap_or("unknown");
+    let seen = broker_ack_at
         .map(|seen| format!("hook acknowledged at Unix {seen}; MCP unknown"))
         .unwrap_or_else(|| "no hook acknowledgement recorded; MCP unknown".into());
-    let configured = std::fs::read_to_string(&config).is_ok_and(|s| s.contains("apassy"))
-        || std::fs::read_to_string(&hooks).is_ok_and(|s| s.contains("apassy"))
-        || dir.join(format!("connection-{}.json", host.id())).exists()
-        || dir.join(format!("apassy-mcp-{}.sh", host.id())).exists();
-    let ready = mcp && hook && executable("mcp") && executable("hook");
+    let ready = mcp && hook && mcp_executable && hook_executable;
     let status = if !configured {
         "Not connected"
-    } else if !mcp || !executable("mcp") {
+    } else if !mcp || !mcp_executable {
         "Needs repair: connection missing"
-    } else if !hook || !executable("hook") {
+    } else if !hook || !hook_executable {
         "Needs repair: hook missing"
     } else {
         "Set up · connection unverified"
@@ -859,16 +699,8 @@ pub(super) fn host_health(dirs: &HostDirs, host: Host) -> HostHealth {
             } else {
                 "missing/disabled"
             },
-            if executable("mcp") {
-                "exists"
-            } else {
-                "missing"
-            },
-            if executable("hook") {
-                "exists"
-            } else {
-                "missing"
-            }
+            if mcp_executable { "exists" } else { "missing" },
+            if hook_executable { "exists" } else { "missing" }
         ),
     }
 }

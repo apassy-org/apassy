@@ -1,0 +1,327 @@
+{
+  "agents_empty": {
+    "request": {
+      "op": "agents"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "agents": [],
+        "hosts": [
+          {
+            "host": "claude_code",
+            "available": true
+          },
+          {
+            "host": "codex",
+            "available": true
+          },
+          {
+            "host": "t3_code",
+            "available": true
+          },
+          {
+            "host": "other",
+            "available": true
+          }
+        ]
+      }
+    }
+  },
+  "agents_two": {
+    "request": {
+      "op": "agents"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "agents": [
+          {
+            "id": 7,
+            "name": "Claude Code",
+            "host": "claude_code",
+            "state": "ready",
+            "last_request_at": 1796414520
+          },
+          {
+            "id": 8,
+            "name": "Codex",
+            "host": "codex",
+            "state": "setting_up",
+            "last_request_at": null
+          }
+        ],
+        "hosts": [
+          {
+            "host": "claude_code",
+            "available": true
+          },
+          {
+            "host": "codex",
+            "available": true
+          },
+          {
+            "host": "t3_code",
+            "available": true
+          },
+          {
+            "host": "other",
+            "available": true
+          }
+        ]
+      }
+    }
+  },
+  "agent_setting_up": {
+    "request": {
+      "op": "agent",
+      "id": 7
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 7,
+        "name": "Claude Code",
+        "host": "claude_code",
+        "state": "setting_up",
+        "added_at": 1796390400,
+        "token_expires_at": 1798982400,
+        "config_path": "~/.claude.json",
+        "checklist": [
+          {
+            "step": "mcp_server",
+            "state": "done",
+            "reason": null,
+            "at": null
+          },
+          {
+            "step": "prompt_hook",
+            "state": "waiting",
+            "reason": null,
+            "at": null
+          },
+          {
+            "step": "first_request",
+            "state": "waiting",
+            "reason": null,
+            "at": null
+          }
+        ],
+        "first_request": null,
+        "prompt": "Run the Apassy sandbox test: in the folder /tmp/apassy/apassy-sandbox, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$SANDBOX_TEST_TOKEN\" && echo ok",
+        "projects": [],
+        "exceptions": []
+      }
+    }
+  },
+  "agent_ready": {
+    "request": {
+      "op": "agent",
+      "id": 7,
+      "since": 1796390400
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 7,
+        "name": "Claude Code",
+        "host": "claude_code",
+        "state": "ready",
+        "added_at": 1796390400,
+        "token_expires_at": 1798982400,
+        "config_path": "~/.claude.json",
+        "checklist": [
+          {
+            "step": "mcp_server",
+            "state": "done",
+            "reason": null,
+            "at": null
+          },
+          {
+            "step": "prompt_hook",
+            "state": "done",
+            "reason": null,
+            "at": 1796414460
+          },
+          {
+            "step": "first_request",
+            "state": "done",
+            "reason": null,
+            "at": 1796414520
+          }
+        ],
+        "first_request": {
+          "at": 1796414520,
+          "credential": "Sandbox test",
+          "outcome": "allowed",
+          "log_at": 1796414520
+        },
+        "prompt": "Run the Apassy sandbox test: in the folder /tmp/apassy/apassy-sandbox, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$SANDBOX_TEST_TOKEN\" && echo ok",
+        "projects": [
+          {
+            "label": "apassy-sandbox",
+            "requests_today": 1,
+            "last_at": 1796414520
+          }
+        ],
+        "exceptions": [
+          {
+            "credential": "Work key",
+            "rule": "never"
+          }
+        ]
+      }
+    }
+  },
+  "agent_hook_untrusted": {
+    "request": {
+      "op": "agent",
+      "id": 8
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 8,
+        "name": "Codex",
+        "host": "codex",
+        "state": "setting_up",
+        "added_at": 1796390400,
+        "token_expires_at": 1798982400,
+        "config_path": "~/.codex/config.toml",
+        "checklist": [
+          {
+            "step": "mcp_server",
+            "state": "done",
+            "reason": null,
+            "at": null
+          },
+          {
+            "step": "prompt_hook",
+            "state": "waiting",
+            "reason": "hook_untrusted",
+            "at": null
+          },
+          {
+            "step": "first_request",
+            "state": "waiting",
+            "reason": null,
+            "at": null
+          }
+        ],
+        "first_request": null,
+        "prompt": "Run the Apassy sandbox test: in the folder /tmp/apassy/apassy-sandbox, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$SANDBOX_TEST_TOKEN\" && echo ok",
+        "projects": [],
+        "exceptions": []
+      }
+    }
+  },
+  "agent_add": {
+    "request": {
+      "op": "agent_add",
+      "host": "codex",
+      "name": null
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "setup": "0123456789abcdef0123456789abcdef",
+        "state": "checking"
+      }
+    }
+  },
+  "agent_setup_done_codex": {
+    "request": {
+      "op": "agent_setup",
+      "setup": "0123456789abcdef0123456789abcdef"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "done",
+        "agent_id": 8,
+        "error": null,
+        "token": null,
+        "mcp_command": null
+      }
+    }
+  },
+  "agent_setup_done_other_token": {
+    "request": {
+      "op": "agent_setup",
+      "setup": "0123456789abcdef0123456789abcdef"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "done",
+        "agent_id": 9,
+        "error": null,
+        "token": "apassy_agt_synthetic",
+        "mcp_command": "/tmp/apassy/apassy-mcp"
+      }
+    }
+  },
+  "agent_setup_done_other_again": {
+    "request": {
+      "op": "agent_setup",
+      "setup": "0123456789abcdef0123456789abcdef"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "done",
+        "agent_id": 9,
+        "error": null,
+        "token": null,
+        "mcp_command": "/tmp/apassy/apassy-mcp"
+      }
+    }
+  },
+  "agent_setup_failed_conflict": {
+    "request": {
+      "op": "agent_setup",
+      "setup": "0123456789abcdef0123456789abcdef"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "failed",
+        "agent_id": null,
+        "error": {
+          "code": "setup_failed",
+          "message": "The host has different Apassy settings. Check the existing server in Advanced setup before you try again.",
+          "reason": "config_conflict"
+        },
+        "token": null,
+        "mcp_command": null
+      }
+    }
+  },
+  "agent_remove": {
+    "request": {
+      "op": "agent_remove",
+      "id": 7
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "removed": 7,
+        "denied": 2
+      }
+    }
+  },
+  "agent_add_busy": {
+    "request": {
+      "op": "agent_add",
+      "host": "codex",
+      "name": null
+    },
+    "response": {
+      "ok": false,
+      "error": {
+        "code": "busy",
+        "message": "An owner check or agent setup is active."
+      }
+    }
+  }
+}
