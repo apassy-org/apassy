@@ -14,15 +14,14 @@
 		52B459739F748E7ED73ABF8C /* ApassyMacKit in Frameworks */ = {isa = PBXBuildFile; productRef = 71CB1861BEBD1E8F252179CD /* ApassyMacKit */; };
 		984733879C1662E96109F41C /* UnlockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48A77997B55202F27DE28171 /* UnlockView.swift */; };
 		A1DBCF22B80C93F78D7FBD81 /* DetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8EB8BA66747689E3D4D9329 /* DetailView.swift */; };
-		AC753C4E19DA4158BCF7D17B /* EmptyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00A3B81BA29A1BFB571AC01F /* EmptyView.swift */; };
 		AFD390E7431BF6A305FB0D3C /* ApassyApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47E0968C8596503570B75317 /* ApassyApp.swift */; };
 		CA746CB4C41A5990BB912F13 /* LockedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07CB6C141CA0C5F77489007A /* LockedView.swift */; };
+		E9C15668C7E39E440AEEEF07 /* EmptyVaultView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2FEC4D2FA3554CA25ECCEC5 /* EmptyVaultView.swift */; };
 		F1EBD038C5BA2BC8A0052E96 /* FixturePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = E769EF6598DD9EEE25E3F44E /* FixturePreview.swift */; };
 		F9317D04CD00CB7B17C46F10 /* CredentialList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11CFF0929EECEE4885A55D3B /* CredentialList.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		00A3B81BA29A1BFB571AC01F /* EmptyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmptyView.swift; sourceTree = "<group>"; };
 		0277736310985ACC398AED7C /* CreateVaultSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreateVaultSheet.swift; sourceTree = "<group>"; };
 		07CB6C141CA0C5F77489007A /* LockedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LockedView.swift; sourceTree = "<group>"; };
 		0A15F7FFC026E78716104927 /* VaultSwitcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSwitcher.swift; sourceTree = "<group>"; };
@@ -32,6 +31,7 @@
 		95E65CF43A8648C2FF3AFD78 /* MainWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindow.swift; sourceTree = "<group>"; };
 		B8C028F2768A4E96B0FBB439 /* Sidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sidebar.swift; sourceTree = "<group>"; };
 		B8EB8BA66747689E3D4D9329 /* DetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailView.swift; sourceTree = "<group>"; };
+		C2FEC4D2FA3554CA25ECCEC5 /* EmptyVaultView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmptyVaultView.swift; sourceTree = "<group>"; };
 		D04A0199C3965BC9AB73E0EF /* Apassy Next.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Apassy Next.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		E769EF6598DD9EEE25E3F44E /* FixturePreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FixturePreview.swift; sourceTree = "<group>"; };
 		F9C7FA3A8B114BF478CF9582 /* ApassyMacKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ApassyMacKit; path = ApassyMacKit; sourceTree = SOURCE_ROOT; };
@@ -73,7 +73,7 @@
 				0277736310985ACC398AED7C /* CreateVaultSheet.swift */,
 				11CFF0929EECEE4885A55D3B /* CredentialList.swift */,
 				B8EB8BA66747689E3D4D9329 /* DetailView.swift */,
-				00A3B81BA29A1BFB571AC01F /* EmptyView.swift */,
+				C2FEC4D2FA3554CA25ECCEC5 /* EmptyVaultView.swift */,
 				E769EF6598DD9EEE25E3F44E /* FixturePreview.swift */,
 				07CB6C141CA0C5F77489007A /* LockedView.swift */,
 				95E65CF43A8648C2FF3AFD78 /* MainWindow.swift */,
@@ -156,7 +156,7 @@
 				091814F08892FB46166166C1 /* CreateVaultSheet.swift in Sources */,
 				F9317D04CD00CB7B17C46F10 /* CredentialList.swift in Sources */,
 				A1DBCF22B80C93F78D7FBD81 /* DetailView.swift in Sources */,
-				AC753C4E19DA4158BCF7D17B /* EmptyView.swift in Sources */,
+				E9C15668C7E39E440AEEEF07 /* EmptyVaultView.swift in Sources */,
 				F1EBD038C5BA2BC8A0052E96 /* FixturePreview.swift in Sources */,
 				CA746CB4C41A5990BB912F13 /* LockedView.swift in Sources */,
 				1CF35548E61B5050B321557F /* MainWindow.swift in Sources */,

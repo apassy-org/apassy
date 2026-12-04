@@ -1,12 +1,17 @@
 import Foundation
 
 public protocol CoreTransport: Sendable {
+    /// One consumer reads this stream. The C callback must copy the string,
+    /// yield the copy to the continuation, and return immediately.
+    /// The callback must never call `apassy_mac_call`.
+    var events: AsyncStream<String> { get }
+
     func call(_ json: String) async throws -> String
 }
 
 public enum CoreError: Error, Equatable, Sendable {
     case invalidInput, noVault, locked, wrongPassphrase, notFound, exists
-    case cancelled, unavailable, needsPassphrase, `internal`(String)
+    case cancelled, unavailable, needsPassphrase, transportFailed(String), `internal`(String)
 }
 
 struct CoreRequest: Codable {
@@ -71,6 +76,8 @@ struct ItemList: Codable {
 public actor MacCore {
     private let transport: any CoreTransport
 
+    public nonisolated var events: AsyncStream<String> { transport.events }
+
     public init(transport: any CoreTransport) {
         self.transport = transport
     }
@@ -121,17 +128,22 @@ public actor MacCore {
     }
 
     private func call<Result: Codable>(_ request: CoreRequest) async throws -> Result {
-        let data = try JSONEncoder().encode(request)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let data = try encoder.encode(request)
         let reply: String
         do {
             try Task.checkCancellation()
             reply = try await transport.call(String(decoding: data, as: UTF8.self))
-        } catch let error as CoreError {
-            throw error
+            try Task.checkCancellation()
         } catch is CancellationError {
             throw CoreError.cancelled
+        } catch CoreError.cancelled {
+            throw CoreError.cancelled
+        } catch CoreError.transportFailed(let message) {
+            throw CoreError.transportFailed(message)
         } catch {
-            throw CoreError.unavailable
+            throw CoreError.transportFailed(error.localizedDescription)
         }
 
         let envelope: CoreEnvelope<Result>

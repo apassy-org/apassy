@@ -31,11 +31,11 @@ struct Sidebar: View {
         List(selection: category) {
             if let session = model.session, let vault = session.vault {
                 Button { showVaults.toggle() } label: {
-                    VaultHeader(name: vault.name, locked: session.state == .locked)
+                    VaultHeader(name: vault.name, state: session.state)
                 }
                 .buttonStyle(.plain)
                 .help("Switch vault")
-                .disabled(model.isWorking)
+                .disabled(model.isWorking || session.state == .unknown)
                 .popover(isPresented: $showVaults) {
                     VaultSwitcher(vaults: model.vaults, session: session) { path in
                         showVaults = false
@@ -65,14 +65,22 @@ struct Sidebar: View {
 
 struct VaultHeader: View {
     let name: String
-    let locked: Bool
+    let state: Session.State
+
+    private var status: String {
+        switch state {
+        case .locked: "Locked"
+        case .unlocked: "Unlocked"
+        case .unknown, .noVault: "Status unavailable"
+        }
+    }
 
     var body: some View {
         HStack(spacing: DS.s2) {
             Tile(icon: "shield-check", size: DS.s6)
             VStack(alignment: .leading, spacing: 0) {
                 Text(name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                Text(locked ? "Locked" : "Unlocked").font(.callout).foregroundStyle(.secondary)
+                Text(status).font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
             Icon(name: "chevrons-up-down", size: DS.signifier).foregroundStyle(.secondary)
@@ -98,7 +106,7 @@ struct VaultHeader: View {
 
 #Preview("Vault header · Light") {
     FixturePreview { model in
-        if let vault = model.session?.vault { VaultHeader(name: vault.name, locked: false) }
+        if let vault = model.session?.vault { VaultHeader(name: vault.name, state: .unlocked) }
     }
     .frame(width: DS.sidebar)
     .padding()
@@ -107,7 +115,7 @@ struct VaultHeader: View {
 
 #Preview("Vault header · Dark") {
     FixturePreview(state: .locked) { model in
-        if let vault = model.session?.vault { VaultHeader(name: vault.name, locked: true) }
+        if let vault = model.session?.vault { VaultHeader(name: vault.name, state: .locked) }
     }
     .frame(width: DS.sidebar)
     .padding()

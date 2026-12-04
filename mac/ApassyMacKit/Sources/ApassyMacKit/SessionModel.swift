@@ -21,6 +21,7 @@ public final class SessionModel {
     @ObservationIgnored private var itemsRead = 0
     @ObservationIgnored private var detailRead = 0
     @ObservationIgnored private var pendingSessionEvent = false
+    @ObservationIgnored private var lastActivity: TimeInterval?
 
     public init(core: MacCore) {
         self.core = core
@@ -35,7 +36,7 @@ public final class SessionModel {
             guard read == sessionRead, !Task.isCancelled else { return }
             apply(session)
             await loadVaults(read: read)
-            await search()
+            if read == sessionRead, !Task.isCancelled { await search() }
         } catch {
             if read == sessionRead, !Task.isCancelled { record(error) }
         }
@@ -61,6 +62,14 @@ public final class SessionModel {
         await changeSession { try await core.lock() }
     }
 
+    public func noteActivity() async {
+        guard session?.state == .unlocked, !isWorking else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let lastActivity, now - lastActivity < 30 { return }
+        lastActivity = now
+        try? await core.activity()
+    }
+
     public func search() async {
         guard session?.state == .unlocked, !isWorking else { return }
         itemsRead += 1
@@ -78,7 +87,7 @@ public final class SessionModel {
             let current = results.first { $0.id == selection }
             await select(current?.id ?? results.first?.id)
         } catch {
-            guard read == itemsRead, !Task.isCancelled else { return }
+            guard read == itemsRead, self.query == query, self.kind == kind, !Task.isCancelled else { return }
             await handleReadError(error)
         }
     }
@@ -101,7 +110,13 @@ public final class SessionModel {
         }
     }
 
-    /// The transport can deliver callback JSON here after it hops to the main actor.
+    public func observeEvents() async {
+        for await event in core.events {
+            guard !Task.isCancelled else { return }
+            await receiveEvent(event)
+        }
+    }
+
     public func receiveEvent(_ json: String) async {
         struct Event: Decodable { let topics: [String] }
         guard let event = try? JSONDecoder().decode(Event.self, from: Data(json.utf8)) else { return }
@@ -126,7 +141,7 @@ public final class SessionModel {
         error = nil
         sessionRead += 1
         let read = sessionRead
-        resetCredentials()
+        invalidateCredentialReads()
         do {
             apply(try await operation())
         } catch {
@@ -139,7 +154,7 @@ public final class SessionModel {
             await load()
         } else {
             await loadVaults(read: read)
-            await search()
+            if read == sessionRead, !Task.isCancelled { await search() }
         }
     }
 
@@ -155,6 +170,12 @@ public final class SessionModel {
     }
 
     private func apply(_ value: Session) {
+        if value.state == .unknown {
+            // Keep the last metadata visible. Discard replies that are still in flight.
+            invalidateCredentialReads()
+            session = Session(state: .unknown, vault: session?.vault, touchIDUnlock: false)
+            return
+        }
         if value.vault != session?.vault {
             query = ""
             kind = nil
@@ -166,11 +187,15 @@ public final class SessionModel {
     }
 
     private func resetCredentials() {
-        itemsRead += 1
-        detailRead += 1
+        invalidateCredentialReads()
         items = []
         selection = nil
         selectedItem = nil
+    }
+
+    private func invalidateCredentialReads() {
+        itemsRead += 1
+        detailRead += 1
         isLoadingItems = false
     }
 

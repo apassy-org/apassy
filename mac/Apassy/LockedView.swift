@@ -12,7 +12,7 @@ struct LockedView: View {
                 Icon(name: "lock", size: 28)
             }
         } description: {
-            Text("Agent requests wait until you unlock the vault.")
+            Text("Agents’ requests wait until you unlock.")
         } actions: {
             UnlockView(model: model)
         }

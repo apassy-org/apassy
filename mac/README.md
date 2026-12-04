@@ -3,12 +3,13 @@
 This SwiftUI development app implements slice S1b of [ADR 0050](../docs/adr/0050-native-mac-app.md).
 It shows the vault, credential list, and read-only credential details. This app is not released.
 
-`ApassyMacKit` uses JSON requests over `CoreTransport`. Slice S1c will link `apassy-mac-core` and add a CI build.
+`ApassyMacKit` uses JSON requests over `CoreTransport`. Slice S1c will link `apassy-mac-core`.
 Until then, a normal launch reports that the core is unavailable.
 
 ## Build and test
 
 Use Xcode with the macOS 26 SDK or later. Set `DEVELOPER_DIR` to your Xcode developer directory.
+The Mac owner must accept the full Xcode license once with `sudo xcodebuild -license accept`.
 Run the commands below from the repository root.
 
 ```sh
@@ -29,7 +30,7 @@ Commit the generated project and the change to its source.
 
 ## Use the fake core
 
-Start the app with `-ApassyFakeCore YES`. The fake core keeps its data in memory.
+Start a debug build with `-ApassyFakeCore YES`. The fake core keeps its data in memory.
 On first launch, the app shows the Create Vault sheet. Use a sample passphrase.
 
 ```sh

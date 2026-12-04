@@ -4,6 +4,7 @@ import Testing
 
 private struct ReplyTransport: CoreTransport {
     let reply: String
+    let events = AsyncStream<String> { $0.finish() }
 
     func call(_ json: String) async throws -> String { reply }
 }
@@ -45,6 +46,8 @@ func decodesErrorEnvelope(_ code: String, _ expected: CoreError) async {
 
 @Test func sendsExplicitNullKind() async throws {
     struct RequestCheck: CoreTransport {
+        let events = AsyncStream<String> { $0.finish() }
+
         func call(_ json: String) async throws -> String {
             let request = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
             #expect(request["op"] as? String == "items")
@@ -56,6 +59,53 @@ func decodesErrorEnvelope(_ code: String, _ expected: CoreError) async {
 
     let core = MacCore(transport: RequestCheck())
     #expect(try await core.items(query: "Stripe") == [])
+}
+
+@Test func sendsVaultCreateAndUnlockRequests() async throws {
+    actor RequestCapture: CoreTransport {
+        nonisolated let events = AsyncStream<String> { $0.finish() }
+        private(set) var requests: [String] = []
+
+        func call(_ json: String) async throws -> String {
+            requests.append(json)
+            return #"{"ok":true,"result":{"state":"unlocked","vault":null,"touch_id_unlock":false}}"#
+        }
+    }
+
+    let transport = RequestCapture()
+    let core = MacCore(transport: transport)
+    _ = try await core.vaultCreate(name: "Personal", passphrase: "fixture passphrase", touchID: true)
+    _ = try await core.unlock(passphrase: "fixture passphrase")
+    #expect(await transport.requests == [
+        #"{"name":"Personal","op":"vault_create","passphrase":"fixture passphrase","touch_id":true}"#,
+        #"{"op":"unlock","passphrase":"fixture passphrase"}"#
+    ])
+}
+
+@Test func mapsTransportErrorsAndCancellation() async {
+    struct FailingTransport: CoreTransport {
+        let error: any Error
+        let events = AsyncStream<String> { $0.finish() }
+
+        func call(_ json: String) async throws -> String { throw error }
+    }
+
+    let failure = NSError(domain: "ApassyTests", code: 1, userInfo: [
+        NSLocalizedDescriptionKey: "Test transport failed."
+    ])
+    let failed = MacCore(transport: FailingTransport(error: failure))
+    await #expect(throws: CoreError.transportFailed("Test transport failed.")) { try await failed.session() }
+
+    let cancelled = MacCore(transport: FailingTransport(error: CancellationError()))
+    await #expect(throws: CoreError.cancelled) { try await cancelled.unlockTouchID() }
+}
+
+@Test func decodesUnknownCredentialKindAsCustom() async throws {
+    let core = MacCore(transport: ReplyTransport(
+        reply: #"{"ok":true,"result":{"items":[{"id":12,"name":"Fixture","kind":"future_kind","service":"","project":"","revision":3}]}}"#
+    ))
+    let item = try #require(try await core.items().first)
+    #expect(item.kind == .custom)
 }
 
 @Test func itemDiscardsSecretValues() async throws {

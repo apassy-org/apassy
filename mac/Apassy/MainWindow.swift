@@ -65,9 +65,18 @@ struct MainWindow: View {
             if model.items.isEmpty && model.isLoadingItems {
                 ProgressView()
             } else if model.items.isEmpty {
-                EmptyView(filtered: !model.query.isEmpty || model.kind != nil)
+                EmptyVaultView(filtered: !model.query.isEmpty || model.kind != nil)
             } else {
                 CredentialList(model: model)
+            }
+        case .unknown:
+            VStack(spacing: DS.s2) {
+                Label("Apassy could not read the vault status.", systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .padding(DS.s3)
+                if !model.items.isEmpty {
+                    CredentialList(model: model)
+                }
             }
         case nil:
             if let error = model.error {

@@ -7,6 +7,13 @@ struct UnlockView: View {
 
     var body: some View {
         VStack(spacing: DS.s2) {
+            if model.session?.touchIDUnlock == true {
+                if passphrase.isEmpty && !model.isWorking {
+                    touchIDButton.buttonStyle(.borderedProminent)
+                } else {
+                    touchIDButton.buttonStyle(.bordered)
+                }
+            }
             SecureField("Passphrase", text: $passphrase)
                 .textFieldStyle(.roundedBorder)
                 .frame(maxWidth: 200)
@@ -16,13 +23,6 @@ struct UnlockView: View {
                 let input = passphrase
                 passphrase = ""
                 Task { await model.unlock(passphrase: input) }
-            }
-            if model.session?.touchIDUnlock == true {
-                if passphrase.isEmpty && !model.isWorking {
-                    touchIDButton.buttonStyle(.borderedProminent)
-                } else {
-                    touchIDButton.buttonStyle(.bordered)
-                }
             }
             if let error = model.error {
                 Text(error.userMessage)

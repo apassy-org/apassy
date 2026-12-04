@@ -7,7 +7,7 @@ struct CreateVaultSheet: View {
     @State private var name = "Personal"
     @State private var passphrase = ""
     @State private var repeatedPassphrase = ""
-    @State private var touchID = false
+    @State private var touchID = true
     @State private var showImporter = false
     @State private var fileError = false
 
@@ -26,6 +26,12 @@ struct CreateVaultSheet: View {
             return "The passphrases do not match."
         }
         return nil
+    }
+
+    private var touchIDSelection: Binding<Bool> {
+        Binding {
+            model.touchIDAvailable && touchID
+        } set: { touchID = $0 }
     }
 
     var body: some View {
@@ -50,13 +56,14 @@ struct CreateVaultSheet: View {
                         .font(.callout)
                         .foregroundStyle(Color.productionText)
                 }
-                if model.touchIDAvailable {
-                    Section {
-                        Toggle(isOn: $touchID) {
-                            Text("Unlock with Touch ID")
-                            Text("Touch ID unlocks the vault. The passphrase still works.")
-                        }
+                Section {
+                    Toggle(isOn: touchIDSelection) {
+                        Text("Unlock with Touch ID")
+                        Text(model.touchIDAvailable
+                             ? "Touch ID unlocks the vault. The passphrase still works."
+                             : "Touch ID is not available on this Mac.")
                     }
+                    .disabled(!model.touchIDAvailable)
                 }
                 if let errorText {
                     Text(errorText).font(.callout).foregroundStyle(Color.productionText)
@@ -75,7 +82,7 @@ struct CreateVaultSheet: View {
                 PrimaryButton(title: "Create Vault", enabled: canCreate) {
                     let input = passphrase
                     let name = vaultName
-                    let enableTouchID = touchID && model.touchIDAvailable
+                    let enableTouchID = touchIDSelection.wrappedValue
                     passphrase = ""
                     repeatedPassphrase = ""
                     fileError = false

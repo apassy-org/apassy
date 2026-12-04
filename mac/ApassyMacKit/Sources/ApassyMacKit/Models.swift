@@ -28,6 +28,12 @@ public struct Session: Codable, Equatable, Sendable {
         case noVault = "no_vault"
         case locked
         case unlocked
+        case unknown
+
+        public init(from decoder: any Decoder) throws {
+            let value = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: value) ?? .unknown
+        }
     }
 
     public struct Vault: Codable, Equatable, Sendable {
@@ -51,6 +57,11 @@ public enum CredentialKind: String, Codable, CaseIterable, Sendable {
     case sshKey = "ssh_key"
     case database
     case custom
+
+    public init(from decoder: any Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: value) ?? .custom
+    }
 
     public var title: String {
         switch self {

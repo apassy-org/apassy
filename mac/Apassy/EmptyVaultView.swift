@@ -1,7 +1,7 @@
 import ApassyMacKit
 import SwiftUI
 
-struct EmptyView: View {
+struct EmptyVaultView: View {
     let filtered: Bool
 
     var body: some View {
@@ -11,14 +11,19 @@ struct EmptyView: View {
             } icon: {
                 Icon(name: filtered ? "search" : "key-round", size: 28)
             }
+        } description: {
+            if !filtered {
+                Text("Agents ask for what they need, or add one yourself.")
+            }
         }
+        // TODO(S6): Add the New Credential button.
     }
 }
 
 #if DEBUG
 #Preview("Empty vault · Light") {
     FixturePreview { model in
-        EmptyView(filtered: !model.query.isEmpty)
+        EmptyVaultView(filtered: !model.query.isEmpty)
     }
     .frame(width: DS.list, height: 350)
     .preferredColorScheme(.light)
@@ -26,7 +31,7 @@ struct EmptyView: View {
 
 #Preview("Empty vault · Dark") {
     FixturePreview { model in
-        EmptyView(filtered: !model.query.isEmpty)
+        EmptyVaultView(filtered: !model.query.isEmpty)
     }
     .frame(width: DS.list, height: 350)
     .preferredColorScheme(.dark)

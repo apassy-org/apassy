@@ -1,3 +1,4 @@
+import AppKit
 import ApassyMacKit
 import SwiftUI
 
@@ -9,6 +10,16 @@ struct ApassyApp: App {
         Window("Apassy", id: "main") {
             MainWindow(model: model)
                 .task { await model.load() }
+                .task {
+                    let monitor = NSEvent.addLocalMonitorForEvents(
+                        matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+                    ) { event in
+                        Task { await model.noteActivity() }
+                        return event
+                    }
+                    defer { if let monitor { NSEvent.removeMonitor(monitor) } }
+                    await model.observeEvents()
+                }
         }
         .defaultSize(width: 840, height: 560)
         .commands {
@@ -23,24 +34,23 @@ struct ApassyApp: App {
     }
 
     private static func makeTransport() -> any CoreTransport {
-        let arguments = ProcessInfo.processInfo.arguments
-        guard let flag = arguments.firstIndex(of: "-ApassyFakeCore"),
-              arguments.dropFirst(flag + 1).first == "YES" else {
-            return UnavailableTransport()
-        }
         #if DEBUG
-        let fixture = ProcessInfo.processInfo.environment["APASSY_FAKE_STATE"]
-        if let fixture, let state = Session.State(rawValue: fixture) {
-            return FakeTransport(state: state)
+        let arguments = ProcessInfo.processInfo.arguments
+        if let flag = arguments.firstIndex(of: "-ApassyFakeCore"),
+           arguments.dropFirst(flag + 1).first == "YES" {
+            let fixture = ProcessInfo.processInfo.environment["APASSY_FAKE_STATE"]
+            return FakeTransport(state: fixture.flatMap(Session.State.init(rawValue:)) ?? .noVault)
         }
         #endif
-        return FakeTransport()
+        return UnavailableTransport()
     }
 }
 
 private struct UnavailableTransport: CoreTransport {
+    let events = AsyncStream<String> { $0.finish() }
+
     func call(_ json: String) async throws -> String {
-        #"{"ok":false,"error":{"code":"unavailable","message":"The Mac core is unavailable."}}"#
+        throw CoreError.transportFailed("The Apassy core is unavailable.")
     }
 }
 
@@ -54,7 +64,8 @@ extension CoreError {
         case .notFound: "The vault or credential does not exist."
         case .exists: "A vault with that name already exists."
         case .cancelled: "The operation stopped."
-        case .unavailable: "The Apassy core is unavailable."
+        case .unavailable: "Touch ID is not available. Enter your passphrase."
+        case .transportFailed: "The Apassy core is unavailable."
         case .needsPassphrase: "Enter your passphrase to unlock the vault."
         case .internal: "Apassy could not complete the operation."
         }

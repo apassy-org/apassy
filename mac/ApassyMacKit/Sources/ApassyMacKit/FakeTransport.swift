@@ -4,6 +4,14 @@ import Foundation
 public actor FakeTransport: CoreTransport {
     public static let fixturePassphrase = "correct horse battery"
 
+    public enum TouchIDOutcome: Sendable {
+        case success, cancelled, unavailable
+    }
+
+    public nonisolated let events: AsyncStream<String>
+    private let eventContinuation: AsyncStream<String>.Continuation
+    private let touchIDOutcome: TouchIDOutcome
+
     private struct Vault {
         let ref: Session.Vault
         let passphrase: String
@@ -15,7 +23,9 @@ public actor FakeTransport: CoreTransport {
     private var active: Vault?
     private var state: Session.State
 
-    public init(state: Session.State = .noVault) {
+    public init(state: Session.State = .noVault, touchIDOutcome: TouchIDOutcome = .success) {
+        (events, eventContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.touchIDOutcome = touchIDOutcome
         self.state = state
         if state == .noVault {
             vaults = []
@@ -34,6 +44,14 @@ public actor FakeTransport: CoreTransport {
         }
     }
 
+    deinit {
+        eventContinuation.finish()
+    }
+
+    public func simulateAutoLock() {
+        if state == .unlocked { setState(.locked) }
+    }
+
     public func call(_ json: String) async throws -> String {
         guard let request = try? JSONDecoder().decode(CoreRequest.self, from: Data(json.utf8)) else {
             return try failure("invalid_input", "Invalid request.")
@@ -44,7 +62,7 @@ public actor FakeTransport: CoreTransport {
         case "vaults":
             return try success(VaultList(vaults: vaults.map { vault in
                 VaultRef(name: vault.ref.name, path: vault.ref.path, current: vault.ref.path == active?.ref.path)
-            }, touchID: true))
+            }, touchID: touchIDOutcome != .unavailable))
         case "session":
             return try success(session)
         case "vault_open":
@@ -53,7 +71,7 @@ public actor FakeTransport: CoreTransport {
             }
             if active?.ref.path != vault.ref.path {
                 active = vault
-                state = .locked
+                setState(.locked)
             }
             return try success(session)
         case "vault_create":
@@ -66,26 +84,31 @@ public actor FakeTransport: CoreTransport {
             }
             let vault = Vault(
                 ref: Session.Vault(name: name, path: path),
-                passphrase: passphrase, touchID: request.touchID ?? false, items: []
+                passphrase: passphrase,
+                touchID: request.touchID == true && touchIDOutcome != .unavailable, items: []
             )
             vaults.append(vault)
             active = vault
-            state = .unlocked
+            setState(.unlocked)
             return try success(session)
         case "unlock":
             guard let active else { return try failure("no_vault", "Open a vault first.") }
             guard request.passphrase == active.passphrase else {
                 return try failure("wrong_passphrase", "The passphrase is incorrect.")
             }
-            state = .unlocked
+            setState(.unlocked)
             return try success(session)
         case "unlock_touch_id":
             guard let active else { return try failure("no_vault", "Open a vault first.") }
             guard active.touchID else { return try failure("needs_passphrase", "Enter your passphrase.") }
-            state = .unlocked
+            switch touchIDOutcome {
+            case .success: setState(.unlocked)
+            case .cancelled: return try failure("cancelled", "The operation stopped.")
+            case .unavailable: return try failure("unavailable", "Touch ID is not available.")
+            }
             return try success(session)
         case "lock":
-            if active != nil { state = .locked }
+            if active != nil { setState(.locked) }
             return try success(session)
         case "activity":
             return try success(EmptyResult())
@@ -114,6 +137,11 @@ public actor FakeTransport: CoreTransport {
 
     private var session: Session {
         Session(state: state, vault: active?.ref, touchIDUnlock: active?.touchID ?? false)
+    }
+
+    private func setState(_ state: Session.State) {
+        self.state = state
+        eventContinuation.yield(#"{"topics":["session"]}"#)
     }
 
     private func success<Result: Codable>(_ result: Result) throws -> String {
