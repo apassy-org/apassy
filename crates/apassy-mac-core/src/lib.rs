@@ -1,0 +1,168 @@
+#![cfg(target_os = "macos")]
+#![deny(unsafe_code)]
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use apassy::host::{Host, HostOptions, Topic};
+use serde::Deserialize;
+
+#[allow(unsafe_code)]
+mod ffi;
+mod ops;
+
+pub use ffi::{
+    ApassyMac, ApassyMacEvent, ApassyMacOwnerCheck, apassy_mac_call, apassy_mac_free,
+    apassy_mac_free_string, apassy_mac_new,
+};
+
+#[derive(Deserialize)]
+struct Config {
+    data_dir: Option<String>,
+    start_broker: bool,
+    #[serde(default)]
+    updates: bool,
+}
+
+impl Config {
+    fn options(self) -> Option<HostOptions> {
+        let mut options = HostOptions {
+            start_broker: self.start_broker,
+            updates: self.updates,
+            ..HostOptions::default()
+        };
+        if let Some(dir) = self.data_dir {
+            if dir.contains('\0') {
+                return None;
+            }
+            let dir = PathBuf::from(dir);
+            if !dir.is_absolute() {
+                return None;
+            }
+            options.broker_socket = dir.join("broker.sock");
+            options.owner_socket = dir.join("owner.sock");
+            options.browser_socket = dir.join("browser.sock");
+            options.data_dir = dir;
+        }
+        Some(options)
+    }
+}
+
+struct MacCore {
+    host: Arc<Mutex<Host>>,
+    messages: mpsc::Sender<Msg>,
+    poller: Option<JoinHandle<()>>,
+}
+
+enum Msg {
+    Stop,
+    Topic(Topic),
+}
+
+impl MacCore {
+    fn new(config: &str, emit: impl FnMut(&[&str]) + Send + 'static) -> Option<Self> {
+        let options = serde_json::from_str::<Config>(config).ok()?.options()?;
+        let (messages, receiver) = mpsc::channel();
+        let wake = messages.clone();
+        let host = Host::start(
+            Arc::new(move |topic| {
+                let _ = wake.send(Msg::Topic(topic));
+            }),
+            options,
+        )
+        .ok()?;
+        let host = Arc::new(Mutex::new(host));
+        let poll_host = Arc::clone(&host);
+        let poller = thread::Builder::new()
+            .name("apassy-mac-poll".to_owned())
+            .spawn(move || poll_host_until_stop(poll_host, receiver, emit))
+            .ok()?;
+        Some(Self {
+            host,
+            messages,
+            poller: Some(poller),
+        })
+    }
+
+    fn wake_after_panic(&self) {
+        let _ = self.messages.send(Msg::Topic(Topic::Session));
+    }
+}
+
+impl Drop for MacCore {
+    fn drop(&mut self) {
+        let _ = self.messages.send(Msg::Stop);
+        if let Some(poller) = self.poller.take() {
+            let _ = poller.join();
+        }
+        self.host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shutdown();
+    }
+}
+
+fn lock_host(host: &Mutex<Host>) -> Result<MutexGuard<'_, Host>, ops::Error> {
+    let guard = host.lock();
+    let poisoned = guard.is_err();
+    let mut guard = guard.unwrap_or_else(std::sync::PoisonError::into_inner);
+    if poisoned {
+        // A panic may have interrupted an operation on an unlocked vault.
+        // Lock it and send a Session topic before allowing further operations.
+        guard.lock()?;
+        host.clear_poison();
+    }
+    Ok(guard)
+}
+
+fn poll_host_until_stop(
+    host: Arc<Mutex<Host>>,
+    messages: mpsc::Receiver<Msg>,
+    mut emit: impl FnMut(&[&str]),
+) {
+    let mut delay = Duration::from_millis(50);
+    let mut changed = Vec::new();
+    loop {
+        let first = match messages.recv_timeout(delay) {
+            Ok(msg) => Some(msg),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        for msg in first.into_iter().chain(messages.try_iter()) {
+            let Msg::Topic(topic) = msg else { return };
+            let name = topic_name(topic);
+            if !changed.contains(&name) {
+                changed.push(name);
+            }
+        }
+        let polled = catch_unwind(AssertUnwindSafe(|| {
+            let mut host = lock_host(&host)?;
+            Ok::<_, ops::Error>(host.poll())
+        }));
+        delay = match polled {
+            Ok(Ok(next)) => next
+                .unwrap_or(Duration::from_millis(250))
+                .clamp(Duration::from_millis(50), Duration::from_secs(1)),
+            _ => Duration::from_millis(50),
+        };
+        if matches!(polled, Ok(Ok(_))) && !changed.is_empty() {
+            emit(&changed);
+            changed.clear();
+        }
+    }
+}
+
+fn topic_name(topic: Topic) -> &'static str {
+    match topic {
+        Topic::Session => "session",
+        Topic::Items => "items",
+        Topic::Questions => "questions",
+        Topic::Agents => "agents",
+        Topic::Sync => "sync",
+        Topic::Updates => "updates",
+        Topic::Settings => "settings",
+    }
+}

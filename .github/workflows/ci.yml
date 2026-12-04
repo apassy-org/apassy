@@ -183,6 +183,14 @@ jobs:
           cargo +1.97.0 clippy --offline --locked -p apassy-spawn --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
           cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-spawn --test-threads 1
 
+      - name: Lint and test the Mac app C interface
+        run: |
+          cargo +1.97.0 clippy --offline --locked -p apassy-mac-core --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
+          cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-mac-core
+
+      - name: Build the Mac app static library
+        run: scripts/build-mac-core.sh debug
+
   # This focused Swift check also runs on draft PRs with changes to the Mac app.
   mac-app:
     needs: reuse-pr

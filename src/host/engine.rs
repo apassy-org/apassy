@@ -49,6 +49,9 @@ pub struct HostOptions {
     pub broker_socket: PathBuf,
     pub owner_socket: PathBuf,
     pub browser_socket: PathBuf,
+    pub start_broker: bool,
+    /// Start the updater and permit automatic installation at quit.
+    pub updates: bool,
     pub node: Option<Arc<dyn NodeBackend>>,
     /// The local owner check. If absent, the host uses the native helper when available.
     pub authenticator: Option<Arc<dyn LocalAuthenticator>>,
@@ -62,6 +65,8 @@ impl Default for HostOptions {
             broker_socket: crate::agent::client::default_socket_path(),
             owner_socket: crate::owner::client::default_socket_path(),
             browser_socket: crate::browser::wire::default_socket_path(),
+            start_broker: true,
+            updates: true,
             node: None,
             authenticator: None,
             question_feed: true,
@@ -88,6 +93,9 @@ pub struct Host {
     pub(crate) auto_lock: AutoLock,
     pub(crate) sync: SyncFlows,
     pub(crate) updates: Updater,
+    updates_enabled: bool,
+    #[cfg(target_os = "macos")]
+    pub(super) touch_id: super::session::TouchIdState,
     pub(crate) cli: CliHost,
     pub(crate) browser: BrowserHost,
     pub(crate) platform: PlatformHost,
@@ -283,6 +291,9 @@ impl Host {
             auto_lock: AutoLock::default(),
             sync: SyncFlows::default(),
             updates: Updater::idle(),
+            updates_enabled: true,
+            #[cfg(target_os = "macos")]
+            touch_id: Default::default(),
             cli: CliHost::default(),
             browser: BrowserHost::default(),
             platform: PlatformHost::default(),
@@ -322,6 +333,11 @@ impl Host {
             Ok(None) => {}
             Err(error) => host.vault_list.note = Some(error),
         }
+        #[cfg(target_os = "macos")]
+        {
+            host.probe_touch_id_keychain();
+            host.refresh_touch_id_setting();
+        }
         host.start_sync_worker();
         host.start_updates(&options.data_dir);
         host.start_sockets(&options);
@@ -331,6 +347,7 @@ impl Host {
     /// Start the services that must be ready before a vault opens.
     pub(crate) fn begin(&mut self, options: &HostOptions, waker: Waker) {
         self.authenticator = options.authenticator.clone();
+        self.updates_enabled = options.updates;
         self.set_waker(waker);
         self.configure_connect(
             crate::connect::platform_store(&options.data_dir),
@@ -349,7 +366,9 @@ impl Host {
             ),
             crate::broker::model_server::Layout::discover(),
         ));
-        self.start_broker(&options.broker_socket);
+        if options.start_broker {
+            self.start_broker(&options.broker_socket);
+        }
         self.start_native();
     }
 
@@ -358,6 +377,9 @@ impl Host {
     }
 
     pub(crate) fn start_updates(&mut self, data_dir: &Path) -> Option<Result<String, String>> {
+        if !self.updates_enabled {
+            return None;
+        }
         let wake = self.waker.clone();
         let (updater, note) = Updater::start(data_dir, move || wake(Topic::Updates));
         self.updates = updater;
@@ -429,6 +451,8 @@ impl Host {
         self.finish_auto_lock(lock);
         self.invalidate_browser_bypass();
         self.poll_native_probe();
+        #[cfg(target_os = "macos")]
+        self.poll_touch_id();
         if let Some(task) = &self.frequency_read {
             match task.poll() {
                 TaskPoll::Waiting => {}
@@ -538,7 +562,9 @@ impl Host {
             server.shutdown();
         }
         self.updates.stop();
-        let _ = self.updates.install_at_quit();
+        if self.updates_enabled {
+            let _ = self.updates.install_at_quit();
+        }
         self.broker = BrokerState::NotStarted;
         self.lifecycle = None;
         self.session_watch = SessionWatch::default();
@@ -617,6 +643,34 @@ mod tests {
         ));
         host.browser.bypass_epoch = host.session.epoch();
         host.browser.bypass_generation = host.session.owner_window.generation();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn creating_another_vault_clears_the_browser_session_and_owner_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = Host::idle();
+        host.load_vault_list(dir.path().to_path_buf(), false);
+        host.session
+            .owner_window
+            .configure(OwnerFrequency::UntilLock);
+        host.session.owner_window.observe(true);
+        host.create_vault("A", "synthetic-passphrase".to_owned().into(), false)
+            .unwrap();
+        grant_bypass(&mut host);
+        host.browser.pending = Some(crate::owner::wire::SecretText::new("synthetic".into()));
+        let old_epoch = host.session.epoch().unwrap();
+        let (ticket, _) = host.session.owner_window.ticket(old_epoch).unwrap();
+        assert!(ticket.valid());
+
+        host.create_vault("B", "synthetic-passphrase".to_owned().into(), false)
+            .unwrap();
+        assert!(!host.session.is_locked());
+        assert_ne!(host.session.epoch(), Some(old_epoch));
+        assert!(!ticket.valid());
+        assert!(host.browser.bypass.is_none());
+        assert!(host.browser.bypass_epoch.is_none());
+        assert!(host.browser.pending.is_none());
     }
 
     #[test]

@@ -241,6 +241,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "apassy-mac-core"
+version = "0.5.23"
+dependencies = [
+ "apassy",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "apassy-relay"
 version = "0.5.23"
 dependencies = [
