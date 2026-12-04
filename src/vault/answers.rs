@@ -1214,3 +1214,6 @@ mod code_scope_tests {
         assert_eq!(answer.hosts, vec!["new-password.example"]);
     }
 }
+
+#[path = "remember.rs"]
+pub(crate) mod remember;
