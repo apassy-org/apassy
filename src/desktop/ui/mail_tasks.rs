@@ -126,7 +126,7 @@ pub(super) fn details(ui: &mut egui::Ui, task: &MailTaskSnapshot) {
     }
 }
 
-fn detail_lines(task: &MailTaskSnapshot) -> Vec<(&'static str, String)> {
+pub(crate) fn detail_lines(task: &MailTaskSnapshot) -> Vec<(&'static str, String)> {
     vec![
         ("Task", task.id.clone()),
         ("Agent", format!("Agent #{}", task.binding.agent_id)),
@@ -167,7 +167,7 @@ fn detail_lines(task: &MailTaskSnapshot) -> Vec<(&'static str, String)> {
     ]
 }
 
-fn visible(value: &str) -> String {
+pub(crate) fn visible(value: &str) -> String {
     value
         .chars()
         .map(|ch| {
@@ -224,7 +224,7 @@ impl DesktopApp {
         }
     }
 
-    fn end_mail_task(&mut self, id: &str, revoke: bool, ctx: &egui::Context) {
+    pub(crate) fn end_mail_task(&mut self, id: &str, revoke: bool, ctx: &egui::Context) {
         // Denying/revoking narrows authority immediately and cancels an open
         // authentication dialog for the same proposal before it can complete.
         if self.owner.check.as_ref().is_some_and(|dialog| {

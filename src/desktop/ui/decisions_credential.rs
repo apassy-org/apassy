@@ -37,7 +37,7 @@ const TOO_SHORT: &str = "A secret needs at least 4 characters. Nothing was saved
 
 /// Whose fields the form holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Owner {
+pub(crate) enum Owner {
     /// A credential request of this Mac, by request ID.
     Local(u64),
     /// A credential request of another Mac, by its number in the questions waiter.
@@ -53,7 +53,7 @@ pub(crate) struct Form {
 
 impl Form {
     /// Erase every value.
-    pub(super) fn erase(&mut self) {
+    pub(crate) fn erase(&mut self) {
         for value in &mut self.values {
             value.zeroize();
         }
@@ -62,10 +62,17 @@ impl Form {
     }
 
     /// Keep the values only for the selected request.
-    pub(super) fn keep_only(&mut self, owner: Option<Owner>) {
+    pub(crate) fn keep_only(&mut self, owner: Option<Owner>) {
         if self.owner.is_some() && self.owner != owner {
             self.erase();
         }
+    }
+
+    /// The values that the owner typed for `owner` in the native window (ADR 0050).
+    pub(crate) fn fill(&mut self, owner: Owner, values: Vec<String>) {
+        self.erase();
+        self.owner = Some(owner);
+        self.values = values;
     }
 
     /// The `count` values of `owner`; another request starts empty.
@@ -117,7 +124,7 @@ pub(super) fn forget_fields(ctx: &egui::Context) {
 }
 
 /// The open credential requests of the other Macs of the vault, the soonest end first.
-pub(super) fn remote_requests(app: &DesktopApp) -> Vec<RemoteCredential> {
+pub(crate) fn remote_requests(app: &DesktopApp) -> Vec<RemoteCredential> {
     let Some(questions) = &app.owner.questions else {
         return Vec::new();
     };
@@ -131,7 +138,7 @@ pub(super) fn remote_requests(app: &DesktopApp) -> Vec<RemoteCredential> {
 }
 
 /// The request of another Mac whose notification key is `key`.
-pub(super) fn remote_by_key(app: &DesktopApp, key: u64) -> Option<u64> {
+pub(crate) fn remote_by_key(app: &DesktopApp, key: u64) -> Option<u64> {
     remote_requests(app)
         .into_iter()
         .find(|request| crate::desktop::question_alerts::remote_key(request.qid()) == key)
@@ -139,7 +146,7 @@ pub(super) fn remote_by_key(app: &DesktopApp, key: u64) -> Option<u64> {
 }
 
 /// "Claude Code · shop · from Mac mini".
-pub(super) fn remote_subtitle(request: &RemoteCredential) -> String {
+pub(crate) fn remote_subtitle(request: &RemoteCredential) -> String {
     let card = &request.card.card;
     format!(
         "{} · {} · from {}",
@@ -281,7 +288,7 @@ fn footnote(ui: &mut egui::Ui, agent: &str, note: Option<String>) {
 /// Save the fields of a request of this Mac, or dismiss it. Neither needs the owner
 /// check. The values are erased after a save or a dismissal; a failed save keeps them, so
 /// the owner can choose another folder.
-pub(super) fn apply_local(
+pub(crate) fn apply_local(
     app: &mut DesktopApp,
     ctx: &egui::Context,
     request: &CredentialRequest,
@@ -398,7 +405,7 @@ pub(super) fn remote_detail(
 
 /// The answer of the owner to a request of another Mac: Save opens the owner check of
 /// this Mac first; Not Now goes at once.
-pub(super) fn apply_remote(
+pub(crate) fn apply_remote(
     app: &mut DesktopApp,
     ctx: &egui::Context,
     remote: &RemoteCredential,

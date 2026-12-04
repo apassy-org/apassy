@@ -95,13 +95,18 @@ static CHANGES: AtomicU64 = AtomicU64::new(0);
 
 fn run(options: RunOptions, wake: Option<Wake>, inbox: &mpsc::Receiver<Job>) {
     let ctx = egui::Context::default();
-    ctx.set_request_repaint_callback(move |_| {
+    ctx.set_request_repaint_callback(move |info| {
+        // A delayed request is a timer of a view: the steps of `run` cover it.
+        if !info.delay.is_zero() {
+            return;
+        }
         CHANGES.fetch_add(1, Ordering::Relaxed);
         if let Some(wake) = &wake {
             wake();
         }
     });
     let mut app = DesktopApp::with_context(&ctx, options);
+    let started = std::time::Instant::now();
     loop {
         match inbox.recv_timeout(TICK) {
             Ok(Job::Call(request, reply)) => {
@@ -111,8 +116,20 @@ fn run(options: RunOptions, wake: Option<Wake>, inbox: &mpsc::Receiver<Job>) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         tick(&mut app, &ctx);
+        settle(&ctx, started);
     }
     app.shut_down_window();
+}
+
+/// egui calls the repaint callback again only after a pass, and moves the time of its
+/// input (the Bouncer cache reads it) only with a pass: an empty one after each step.
+pub(super) fn settle(ctx: &egui::Context, started: std::time::Instant) {
+    let input = egui::RawInput {
+        time: Some(started.elapsed().as_secs_f64()),
+        ..Default::default()
+    };
+    // No textures to apply: nothing draws.
+    ctx.run_ui(input, |_| {}).drop_without_applying_deltas();
 }
 
 /// The backend step and the polls of the egui views (`ui::draw`).

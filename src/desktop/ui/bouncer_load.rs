@@ -43,7 +43,7 @@ pub(crate) fn pending_connects(app: &DesktopApp) -> Vec<ConnectLine> {
 
 /// Compute the Bouncer data when the cache says so. Call it once per frame of a Bouncer
 /// page; it reads nothing in a frame that needs no refresh.
-pub(super) fn refresh(app: &mut DesktopApp, ctx: &egui::Context, pending: &[PendingRun]) {
+pub(crate) fn refresh(app: &mut DesktopApp, ctx: &egui::Context, pending: &[PendingRun]) {
     let time = ctx.input(|input| input.time);
     let stamp = change_stamp(app, pending);
     let project = app.ui.activity_scope.project.clone();
