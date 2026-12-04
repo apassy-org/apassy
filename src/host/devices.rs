@@ -874,12 +874,19 @@ pub fn sync_passphrase(host: &mut Host, id: &str, passphrase: &str) -> Result<()
     let sync = sync_target(host, &session, id)?;
     let op = host.sync.worker.op_lock();
     let _guard = sync_lock(&op)?;
-    if !matches!(
+    // A folder check can replace NeedsPassphrase with Syncing while the changed
+    // file still waits. The sync engine checks the key and ID of the actual copy.
+    let needs_passphrase = matches!(
         host.sync.worker.statuses().get(id),
         Some(UiStatus::NeedsPassphrase)
-    ) {
+    );
+    let folder_changed = matches!(&sync, VaultSync::Folder(folder)
+        if folder.status().is_ok_and(|report| report.status == FileStatus::Changed));
+    if !needs_passphrase && !folder_changed {
         return Err(Error::changed());
     }
+    #[cfg(target_os = "macos")]
+    let rekeys = !matches!(&sync, VaultSync::Relay(relay) if relay.keeps_passphrase());
     let outcome = session.with(|vault| {
         Ok(match &sync {
             VaultSync::Folder(folder) => folder.take_new_passphrase(vault, passphrase).map(Ok),
@@ -887,7 +894,8 @@ pub fn sync_passphrase(host: &mut Host, id: &str, passphrase: &str) -> Result<()
         })
     })??;
     #[cfg(target_os = "macos")]
-    if let Some(entry) = host.registry().get(id)
+    if rekeys
+        && let Some(entry) = host.registry().get(id)
         && let Some(helper) = &host.helper
     {
         let _ = super::unlock::turn_off(helper, &entry.path);

@@ -112,11 +112,15 @@ impl Client {
         std::thread::scope(|scope| {
             let op = scope.spawn(move || call(address as *mut ApassyMac, request, |_| {}));
             let deadline = Instant::now() + WAIT;
-            loop {
-                let event = self
-                    .events
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .expect("Expected a Devices owner check.");
+            while !op.is_finished() {
+                let event = match self.events.recv_timeout(Duration::from_millis(100)) {
+                    Ok(event) => event,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        assert!(Instant::now() < deadline, "Expected a Devices owner check.");
+                        continue;
+                    }
+                    Err(error) => panic!("The owner-check channel closed: {error}"),
+                };
                 self.check_bytes(event.as_bytes());
                 let check: Value = serde_json::from_str(&event).unwrap();
                 if check["type"] != "check" {
@@ -348,7 +352,10 @@ fn pairs_phone_and_watch_and_revokes_them_after_the_owner_selects_remove() {
     assert_eq!(watch["parent"], phone_id);
     assert_eq!(rows[0]["state"], "this_mac");
 
-    let remove = relay.hold(&format!("/v1/devices/{}", phone.device_id().unwrap()), WAIT);
+    let remove = relay.hold(
+        &format!("DELETE /v1/devices/{}", phone.device_id().unwrap()),
+        WAIT,
+    );
     assert_eq!(
         client.ok(json!({"op":"device_remove","id":phone_id,"watches":[watch_id]})),
         json!({})
@@ -431,9 +438,13 @@ fn reports_folder_sync_and_accepts_a_new_sync_passphrase() {
     assert_eq!(snapshot["vaults"][0]["can_sync_now"], true);
 
     let synced_path = folder.join("Personal.apassy");
-    let mut remote = Vault::open(&synced_path).unwrap();
+    let (mut remote, _) =
+        Vault::adopt_sync_copy(&synced_path, &dir.path().join("remote.db"), PASS).unwrap();
     remote.unlock(PASS).unwrap();
     remote.change_passphrase(PASS, NEW_PASS).unwrap();
+    let push = dir.path().join("remote-push.apassy");
+    remote.write_sync_copy(&push, "Test Mac B").unwrap();
+    std::fs::rename(push, synced_path).unwrap();
     drop(remote);
     assert_eq!(
         client.call(json!({"op":"sync_now","vault":id}))["ok"],
