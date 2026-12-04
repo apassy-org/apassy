@@ -14,8 +14,8 @@ public struct TrayMachine: Equatable, Sendable {
     public private(set) var state: State = .answers
     public private(set) var check: OwnerCheck?
     public private(set) var answer: QuestionAnswer?
-    public private(set) var attempt: Int64?
-    private var question: Int64?
+    public private(set) var attempt: UInt64?
+    private var question: UInt64?
     private var automatic = false
 
     public init() {}
@@ -33,24 +33,18 @@ public struct TrayMachine: Equatable, Sendable {
         if !automatic { state = .waitingCore }
     }
 
-    mutating func bind(_ attempt: Int64) { self.attempt = attempt }
-
-    mutating func presentAutomaticCheck() -> Bool {
-        guard automatic, state == .answers else { return false }
-        automatic = false
-        state = check.map(State.touch) ?? .waitingCore
-        return true
-    }
+    mutating func bind(_ attempt: UInt64) { self.attempt = attempt }
 
     @discardableResult
     public mutating func handle(_ event: OwnerCheckEvent) -> Bool {
         switch event {
         case .check(let check):
-            guard check.question == question, check.attempt == attempt, attempt != nil,
+            guard let question, check.question == question, check.attempt == attempt,
                   self.check == nil else { return false }
             self.check = check
             switch check.method {
             case .passphrase: state = .passphrase(check)
+            case .unknown: state = .waitingCore
             case .touchID:
                 state = automatic && check.error == nil ? .answers : .touch(check)
             }

@@ -27,6 +27,42 @@ public enum CoreError: Error, Equatable, Sendable {
 }
 
 struct CoreRequest: Codable, Sendable {
+    enum ID: Codable, Sendable {
+        case item(Int64)
+        case question(UInt64)
+
+        var item: Int64? {
+            switch self {
+            case .item(let value): value
+            case .question(let value): Int64(exactly: value)
+            }
+        }
+
+        var question: UInt64? {
+            switch self {
+            case .item(let value): UInt64(exactly: value)
+            case .question(let value): value
+            }
+        }
+
+        init(from decoder: any Decoder) throws {
+            let field = try decoder.singleValueContainer()
+            if let value = try? field.decode(UInt64.self) {
+                self = .question(value)
+            } else {
+                self = .item(try field.decode(Int64.self))
+            }
+        }
+
+        func encode(to encoder: any Encoder) throws {
+            var field = encoder.singleValueContainer()
+            switch self {
+            case .item(let value): try field.encode(value)
+            case .question(let value): try field.encode(value)
+            }
+        }
+    }
+
     let op: String
     var path: String? = nil
     var name: String? = nil
@@ -34,7 +70,7 @@ struct CoreRequest: Codable, Sendable {
     var touchID: Bool? = nil
     var query: String? = nil
     var kind: CredentialKind? = nil
-    var id: Int64? = nil
+    var id: ID? = nil
     var view: String? = nil
     var answer: QuestionAnswer? = nil
     var scope: AnswerScope? = nil
@@ -153,7 +189,7 @@ public actor MacCore {
     }
 
     public func item(id: Int64) async throws -> ItemDetails {
-        try await call(CoreRequest(op: "item", id: id))
+        try await call(CoreRequest(op: "item", id: .item(id)))
     }
 
     public func questions() async throws -> QuestionSnapshot {
@@ -164,7 +200,7 @@ public actor MacCore {
         _ question: Question, answer: QuestionAnswer, scope: AnswerScope? = nil, auto: Bool? = nil
     ) async throws -> QuestionAnswerReply {
         try await call(CoreRequest(
-            op: "question_answer", id: question.id, view: question.view,
+            op: "question_answer", id: .question(question.id), view: question.view,
             answer: answer, scope: scope, auto: auto
         ))
     }

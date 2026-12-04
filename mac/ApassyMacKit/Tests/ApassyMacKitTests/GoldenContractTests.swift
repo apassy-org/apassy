@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import ApassyMacKit
 
-private struct FixtureTransport: CoreTransport {
+struct FixtureTransport: CoreTransport {
     let events = AsyncStream<String> { $0.finish() }
     let request: Data
     let response: String
@@ -71,16 +71,16 @@ private struct FixtureTransport: CoreTransport {
     }
 }
 
-@Test func readsSharedS2ContractFixtures() async throws {
+func loadS2Fixtures() throws -> [String: [String: Any]] {
     let path = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in
         url.deletingLastPathComponent()
     }.appending(path: "docs/contracts/mac-core-v1/fixtures/s2.json")
-    guard FileManager.default.fileExists(atPath: path.path) else {
-        // QuestionsTests covers the S2 wire shape until the S2a1 fixture lands on main.
-        return
-    }
+    return try #require(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: [String: Any]])
+}
 
-    let cases = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: [String: Any]])
+@Test func readsSharedS2ContractFixtures() async throws {
+    let cases = try loadS2Fixtures()
+    #expect(cases.count == 13)
     let snapshot = try #require(cases["questions"]?["response"] as? [String: Any])
     let result = try #require(snapshot["result"])
     let data = try JSONSerialization.data(withJSONObject: result)
@@ -90,9 +90,22 @@ private struct FixtureTransport: CoreTransport {
         if let callback = fixture["callback"] {
             let data = try JSONSerialization.data(withJSONObject: callback)
             let event = try JSONDecoder().decode(OwnerCheckEvent.self, from: data)
-            switch event {
-            case .check(let check): #expect(check.question == question.id)
-            case .cancel(let id): #expect(!id.isEmpty)
+            switch (name, event) {
+            case ("check", .check(let check)):
+                #expect(check.question == question.id)
+                #expect(check.attempt == 1)
+                #expect(check.method == .touchID)
+                #expect(check.error == nil)
+            case ("check_passphrase", .check(let check)):
+                #expect(check.question == question.id)
+                #expect(check.attempt == 1)
+                #expect(check.method == .passphrase)
+                #expect(check.error == .touchIDFailed)
+            case ("cancel", .cancel(let id)):
+                let check = try #require(cases["check"]?["callback"] as? [String: Any])
+                #expect(id == check["check_id"] as? String)
+            default:
+                Issue.record("Unexpected S2 callback: \(name)")
             }
             continue
         }

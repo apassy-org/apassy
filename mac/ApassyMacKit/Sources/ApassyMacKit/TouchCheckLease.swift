@@ -29,7 +29,7 @@ public final class TouchCheckLease {
 
     isolated deinit { invalidate() }
 
-    public func start(reason: String, reply: @escaping @MainActor (String, OwnerCheckOutcome) -> Void) {
+    public func start(reason: String, reply: @escaping @MainActor @Sendable (String, OwnerCheckOutcome) -> Void) {
         guard valid, !started else { return }
         started = true
         let policy = LAPolicy.deviceOwnerAuthenticationWithBiometrics

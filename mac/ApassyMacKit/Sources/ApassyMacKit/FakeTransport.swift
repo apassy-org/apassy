@@ -26,7 +26,8 @@ public actor FakeTransport: CoreTransport {
     private var closed: [ClosedQuestion] = []
     private var attempt: QuestionAttempt?
     private var check: OwnerCheck?
-    private var nextAttempt: Int64 = 0
+    private var nextAttempt: UInt64 = 0
+    private var automatic = false
     private var touchFailures = 0
     private let eventContinuation: AsyncStream<String>.Continuation
     private let touchIDOutcome: TouchIDOutcome
@@ -157,7 +158,7 @@ public actor FakeTransport: CoreTransport {
             guard let active else { return try failure("no_vault", "Open a vault first.") }
             guard state == .unlocked else { return try failure("locked", "Unlock the vault.") }
             if request.op == "item" {
-                guard let item = active.items.first(where: { $0.id == request.id }) else {
+                guard let item = active.items.first(where: { $0.id == request.id?.item }) else {
                     return try failure("not_found", "Credential not found.")
                 }
                 return try success(item)
@@ -187,6 +188,7 @@ public actor FakeTransport: CoreTransport {
     private func setState(_ state: Session.State) {
         if state == .locked, self.state == .unlocked {
             for question in waiting { end(question, kind: .vaultLocked) }
+            closed.removeAll()
         } else if state == .unlocked {
             for index in waiting.indices { waiting[index].waitingForUnlock = false }
         }
@@ -206,13 +208,13 @@ public actor FakeTransport: CoreTransport {
         return String(decoding: try JSONEncoder().encode(envelope), as: UTF8.self)
     }
 
-    public func simulateClose(_ id: Int64, kind: ClosedQuestion.Kind = .answeredElsewhere) {
+    public func simulateClose(_ id: UInt64, kind: ClosedQuestion.Kind = .answeredElsewhere) {
         guard let question = waiting.first(where: { $0.id == id }) else { return }
         end(question, kind: kind)
     }
 
     private func answerQuestion(_ request: CoreRequest) throws -> String {
-        guard let question = waiting.first(where: { $0.id == request.id }) else {
+        guard let question = waiting.first(where: { $0.id == request.id?.question }) else {
             return try failure("not_waiting", "The request ended.")
         }
         guard request.view == question.view else { return try failure("changed", "The request changed.") }
@@ -235,6 +237,7 @@ public actor FakeTransport: CoreTransport {
         nextAttempt += 1
         let attempt = QuestionAttempt(id: nextAttempt, question: question.id, answer: answer, state: .checking, message: nil)
         self.attempt = attempt
+        automatic = request.auto == true
         touchFailures = 0
         if questionScript != .waitingCore {
             prompt(
@@ -269,14 +272,15 @@ public actor FakeTransport: CoreTransport {
             } else {
                 prompt(attempt, method: .passphrase, error: .wrongPassphrase)
             }
-        case .failed:
+        case .failed where !automatic:
             touchFailures += 1
             if touchFailures < 3 {
                 prompt(attempt, method: .touchID, error: .touchIDFailed)
             } else {
-                prompt(attempt, method: .passphrase)
+                prompt(attempt, method: .passphrase, error: .touchIDFailed)
             }
         case .usePassphrase, .unavailable, .notEnrolled, .lockedOut:
+            automatic = false
             prompt(attempt, method: .passphrase)
         default:
             resolve(attempt, state: .failed)
@@ -289,7 +293,7 @@ public actor FakeTransport: CoreTransport {
             checkID: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
             attempt: attempt.id, question: attempt.question, method: method,
             title: attempt.answer == .inProject ? "Touch ID to allow in apassy" : "Touch ID to allow once",
-            reason: "Confirm the request from Codex.", fresh: attempt.answer == .inProject,
+            reason: "Confirm the request from Codex.", fresh: true,
             allowPassphrase: true, error: error
         )
         self.check = check
@@ -336,16 +340,16 @@ public actor FakeTransport: CoreTransport {
         return (1...count).map { position in
             let credentials = [production ? "Stripe live" : "Stripe test"]
             return Question(
-                id: Int64(position), view: String(repeating: String(position), count: 64),
+                id: UInt64(position), view: String(repeating: String(position), count: 64),
                 position: position, count: count, agent: "Codex", credentials: credentials,
                 title: "First time in this project.", project: .init(label: "apassy"),
-                projectText: "apassy", action: production ? "Change" : "Read", hosts: ["api.stripe.com"],
-                reason: "Other", why: nil, command: "npm test -- stripe",
+                projectText: "apassy", action: production ? "change" : "read", hosts: ["api.stripe.com"],
+                reason: "Other", why: "", command: "npm test -- stripe",
                 production: production, cloud: false, flags: [],
                 answers: .init(once: true, inProject: .init(
-                    action: production ? "Change" : "Read", production: production, scopes: AnswerScope.allCases
+                    action: production ? "change" : "read", production: production, scopes: AnswerScope.allCases
                 )),
-                defaultOnce: !production, fresh: false, secondsLeft: 290,
+                defaultOnce: !production, fresh: true, secondsLeft: 290,
                 waitingForUnlock: script.startsLocked
             )
         }

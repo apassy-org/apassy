@@ -7,7 +7,7 @@ struct RequestPanelView: View {
     let simulatedTouchID: Bool
     var resize: ((CGSize) -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var displayedID: Int64?
+    @State private var displayedID: UInt64?
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -118,8 +118,8 @@ private struct RequestCard: View {
             if !question.title.isEmpty, question.title != question.panelTitle {
                 Text(question.title).fixedSize(horizontal: false, vertical: true)
             }
-            if let why = question.why, !why.isEmpty, why != question.title {
-                Text(why).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !question.why.isEmpty, question.why != question.title {
+                Text(question.why).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if question.production {
                 HStack(alignment: .top, spacing: DS.s2) {
@@ -162,7 +162,7 @@ private struct RequestCard: View {
         case .passphrase(let check):
             passphrase(
                 action: model.tray.answer == .inProject ? "Allow in Project" : "Allow Once",
-                error: check.error == .wrongPassphrase ? "The passphrase is incorrect." : nil,
+                error: check.error?.message,
                 checkID: check.checkID
             )
             .id(check.checkID)
@@ -189,7 +189,6 @@ private struct RequestCard: View {
             ? "Touch ID to allow in \(question.project?.label ?? "Project")"
             : "Touch ID to allow once"
         return HStack(spacing: DS.s2) {
-            // The glyph stays in place when Allow Once expands the current check.
             if let check = model.tray.check, check.method == .touchID {
                 TouchIDGlyph(
                     check: check, model: model,
@@ -234,9 +233,14 @@ private struct RequestCard: View {
             Button("Allow Once") { submitAnswer(.once) }
                 .buttonStyle(.borderedProminent)
                 .fixedSize()
-                .help(question.allowsReturn ? "Allow Once (↩)" : "Allow Once")
+                .help(allowOnceHint)
                 .disabled(!question.answers.once || model.isSending)
         }
+    }
+
+    private var allowOnceHint: String {
+        let action = question.allowsReturn ? "Allow Once (↩)" : "Allow Once"
+        return question.fresh ? "\(action) · Apassy can ask for Touch ID." : action
     }
 
     private func submitAnswer(_ answer: QuestionAnswer) {

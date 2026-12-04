@@ -71,7 +71,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func summon(_ id: Int64?) {
+    func summon(_ id: UInt64?) {
         Task { await panel.summon(id: id) }
     }
 

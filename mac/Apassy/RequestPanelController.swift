@@ -15,7 +15,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
     }
 
     private struct Presentation: Equatable {
-        let id: Int64
+        let id: UInt64
         let view: String
         let locked: Bool
 
@@ -79,7 +79,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
         panel.orderOut(nil)
     }
 
-    func summon(id: Int64?) async {
+    func summon(id: UInt64?) async {
         await model.summon(id: id)
         if let question = model.question {
             update(question)

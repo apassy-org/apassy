@@ -3,67 +3,46 @@ import LocalAuthentication
 import Testing
 @testable import ApassyMacKit
 
-// The shared contract does not yet include s2.json. These fixtures follow the S2 wire spec.
-private let snapshotJSON = """
-{
-  "broker":true,"vault":"unlocked",
-  "questions":[{
-    "id":12,"view":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "position":1,"count":3,"agent":"Codex","credentials":["Stripe test"],
-    "title":"Codex requests Stripe test","project":{"label":"apassy"},"project_text":"apassy",
-    "action":"Read","hosts":["api.stripe.com"],"reason":"First time in this project.",
-    "why":null,"command":"npm test -- stripe","production":false,"cloud":false,"flags":[],
-    "answers":{"once":true,"in_project":{"action":"Read","production":false,"scopes":["until_lock","24h","always"]}},
-    "default_once":true,"fresh":false,"seconds_left":60,"waiting_for_unlock":false
-  }],
-  "closed":[{"id":11,"agent":"Codex","kind":"answered_elsewhere","device":"iPhone","outcome":"allowed","at":1796370400}],
-  "attempt":{"id":3,"question":12,"answer":"once","state":"checking","message":null}
-}
-"""
-
-private let checkJSON = """
-{
-  "type":"check","check_id":"11111111111111111111111111111111","attempt":3,"question":12,
-  "method":"touch_id","title":"Touch ID to allow once","reason":"Confirm the request from Codex.",
-  "fresh":false,"allow_passphrase":true,"error":null
-}
-"""
-
-private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
-    try JSONDecoder().decode(type, from: Data(json.utf8))
+private func fixture(
+    id: UInt64? = nil, view: String? = nil, production: Bool = false, action: String? = nil
+) throws -> Question {
+    let response = try #require(loadS2Fixtures()["questions"]?["response"] as? [String: Any])
+    let result = try #require(response["result"] as? [String: Any])
+    let questions = try #require(result["questions"] as? [[String: Any]])
+    var question = try #require(questions.first)
+    if let id { question["id"] = id }
+    if let view { question["view"] = view }
+    if let action { question["action"] = action }
+    question["production"] = production
+    question["count"] = 3
+    question["answers"] = [
+        "once": true,
+        "in_project": ["action": "change", "production": production, "scopes": ["always"]]
+    ]
+    return try JSONDecoder().decode(Question.self, from: JSONSerialization.data(withJSONObject: question))
 }
 
-private func fixture() throws -> Question {
-    try #require(decode(QuestionSnapshot.self, snapshotJSON).questions.first)
-}
-
-private func check() throws -> OwnerCheck {
-    guard case .check(let check) = try decode(OwnerCheckEvent.self, checkJSON) else {
+private func check(
+    _ overrides: [String: Any] = [:]
+) throws -> OwnerCheck {
+    let callback = try #require(loadS2Fixtures()["check"]?["callback"] as? [String: Any])
+    let data = try JSONSerialization.data(withJSONObject: callback.merging(overrides) { _, value in value })
+    guard case .check(let check) = try JSONDecoder().decode(OwnerCheckEvent.self, from: data) else {
         throw CoreError.invalidInput
     }
     return check
 }
 
 @Test func readsS2FixtureAndKeepsReturnOffForProductionAndDelete() throws {
-    let snapshot = try decode(QuestionSnapshot.self, snapshotJSON)
-    let question = try #require(snapshot.questions.first)
+    let question = try fixture()
     #expect(question.queueLabel == "1 of 3")
     #expect(question.allowsReturn)
-    #expect(question.answers.inProject?.scopes == [.untilLock, .day, .always])
-    #expect(question.secondsLeft == 60)
-    #expect(snapshot.closed.first?.kind == .answeredElsewhere)
-    #expect(snapshot.attempt?.state == .checking)
-    let production = try decode(QuestionSnapshot.self, snapshotJSON.replacingOccurrences(
-        of: #""production":false"#, with: #""production":true"#
-    ))
-    let deletion = try decode(QuestionSnapshot.self, snapshotJSON.replacingOccurrences(
-        of: #""action":"Read""#, with: #""action":"Delete""#
-    ))
-    #expect(production.questions.first?.allowsReturn == false)
-    #expect(deletion.questions.first?.allowsReturn == false)
-    #expect(try decode(OwnerCheckEvent.self, """
-    {"type":"cancel","check_id":"11111111111111111111111111111111"}
-    """) == .cancel(try check().checkID))
+    #expect(question.action == "change")
+    #expect(question.reason == "Other")
+    #expect(question.why.isEmpty)
+    #expect(question.answers.inProject?.scopes == [.always])
+    #expect(try !fixture(production: true).allowsReturn)
+    #expect(try !fixture(action: "delete").allowsReturn)
 }
 
 @Test func trayWaitsForCoreAfterTheCurrentTouchCheckPasses() throws {
@@ -94,6 +73,7 @@ private func check() throws -> OwnerCheck {
 
 @Test func trayShowsTouchErrorThenPassphraseAndCancel() throws {
     let question = try fixture()
+    let retry = try check(["check_id": "22222222222222222222222222222222", "error": "touch_id_failed"])
     let check = try check()
     var tray = TrayMachine()
     tray.show(question)
@@ -105,12 +85,6 @@ private func check() throws -> OwnerCheck {
     let failureAccepted = tray.finish(check.checkID, outcome: .failed)
     #expect(failureAccepted)
 
-    guard case .check(let retry) = try decode(OwnerCheckEvent.self, checkJSON.replacingOccurrences(
-        of: #""error":null"#, with: #""error":"touch_id_failed""#
-    ).replacingOccurrences(of: check.checkID, with: "22222222222222222222222222222222")) else {
-        Issue.record("The fixture must contain a Touch ID retry.")
-        return
-    }
     let retryAccepted = tray.handle(.check(retry))
     #expect(retryAccepted)
     #expect(tray.state == .touch(retry))
@@ -174,7 +148,7 @@ private final class FakeLAContext: LAContextProtocol {
 }
 
 @MainActor
-private func until(_ condition: () async -> Bool) async throws {
+private func until(_ condition: @MainActor () async -> Bool) async throws {
     let deadline = ContinuousClock.now.advanced(by: .seconds(2))
     while await !condition(), ContinuousClock.now < deadline {
         try await Task.sleep(for: .milliseconds(5))
@@ -211,7 +185,7 @@ private func model(_ transport: FakeTransport, inlineUnlock: Bool = false) async
     model.handle(.cancel(check.checkID))
     #expect(auth.invalidations == 1)
     #expect(model.tray.state == .waitingCore)
-    await transport.simulateClose(check.question ?? -1)
+    await transport.simulateClose(try #require(check.question))
     try await until { auth.invalidations == 1 }
     auth.reply?(true, nil)
     await Task.yield()
@@ -298,10 +272,139 @@ private func model(_ transport: FakeTransport, inlineUnlock: Bool = false) async
     #expect(model.tray.state == .success(.deny))
 }
 
+@Test(arguments: [OwnerCheckOutcome.failed, .cancelled])
+@MainActor func automaticTouchFailureRestoresAnswers(outcome: OwnerCheckOutcome) async throws {
+    let transport = FakeTransport(questions: .answers)
+    let model = await model(transport)
+    defer { model.stop() }
+    let question = try #require(model.question)
+    await model.panelDidShow()
+    try await until { model.tray.check != nil }
+    let check = try #require(model.tray.check)
+
+    await model.finishTouch(check.checkID, outcome: outcome)
+
+    #expect(model.question?.id == question.id)
+    #expect(model.waiting.map(\.id) == [question.id])
+    #expect(model.tray.state == .answers)
+    #expect(model.tray.attempt == nil)
+    #expect(model.tray.check == nil)
+}
+
+@Test @MainActor func lockShowsTheLockResultWhenTheCoreClearsClosedRecords() async throws {
+    let transport = FakeTransport(questions: .answers)
+    let model = await model(transport)
+    defer { model.stop() }
+    let question = try #require(model.question)
+    await model.panelDidShow()
+    try await until { model.tray.check != nil }
+
+    await transport.simulateAutoLock()
+    await model.load()
+
+    #expect(model.waiting.isEmpty)
+    #expect(model.tray.state == .closed(ClosedQuestion(id: question.id, agent: question.agent, kind: .vaultLocked)))
+    #expect(model.tray.check == nil)
+}
+
+@Test @MainActor func automaticCheckAcceptsAnExplicitPassphraseRequest() async throws {
+    let transport = FakeTransport(questions: .answers)
+    let model = await model(transport)
+    defer { model.stop() }
+    await model.panelDidShow()
+    try await until { model.tray.check != nil }
+    let automatic = try #require(model.tray.check)
+
+    await model.usePassphrase(checkID: automatic.checkID)
+    try await until { model.tray.check?.method == .passphrase }
+    let passphrase = try #require(model.tray.check)
+
+    #expect(passphrase.attempt == automatic.attempt)
+    #expect(model.tray.state == .passphrase(passphrase))
+    let questionID = try #require(passphrase.question)
+    await model.submit(
+        passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), questionID: questionID, checkID: passphrase.checkID
+    )
+    #expect(model.tray.state == .success(.once))
+}
+
+@Test @MainActor func explicitProjectCheckOffersPassphraseAfterThreeFailures() async throws {
+    let transport = FakeTransport(questions: .answers)
+    let model = await model(transport)
+    defer { model.stop() }
+    await model.panelDidShow()
+    try await until { model.tray.check != nil }
+    let automatic = try #require(model.tray.check)
+    await model.answer(.inProject, scope: .always)
+    try await until {
+        guard let check = model.tray.check else { return false }
+        return check.checkID != automatic.checkID
+    }
+    var check = try #require(model.tray.check)
+    let attempt = check.attempt
+    #expect(attempt != automatic.attempt)
+    var seenIDs = Set([automatic.checkID, check.checkID])
+
+    for failure in 1...3 {
+        #expect(model.tray.state == .touch(check))
+        #expect(check.error == (failure == 1 ? nil : .touchIDFailed))
+        await model.finishTouch(check.checkID, outcome: .failed)
+        try await until { model.tray.check != nil }
+        check = try #require(model.tray.check)
+        let inserted = seenIDs.insert(check.checkID).inserted
+        #expect(inserted)
+        #expect(check.attempt == attempt)
+    }
+
+    #expect(model.tray.state == .passphrase(check))
+    #expect(model.tray.answer == .inProject)
+    #expect(check.error == .touchIDFailed)
+    let questionID = try #require(check.question)
+    await model.submit(
+        passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), questionID: questionID, checkID: check.checkID
+    )
+    #expect(model.tray.state == .success(.inProject))
+}
+
+@Test func unsignedQuestionAndAttemptIDsDecodeAndEncode() async throws {
+    let question = try fixture(id: UInt64.max)
+    let check = try check(["question": UInt64.max, "attempt": UInt64.max])
+    let largeID = String(UInt64.max)
+    let request = """
+        {"op":"question_answer","id":\(largeID),"view":"\(question.view)","answer":"once"}
+        """
+    let transport = FixtureTransport(
+        request: Data(request.utf8),
+        response: """
+            {"ok":true,"result":{"state":"checking","attempt":\(largeID)}}
+            """
+    )
+    let reply = try await MacCore(transport: transport).questionAnswer(question, answer: .once)
+
+    #expect(question.id == UInt64.max)
+    #expect(reply.attempt == UInt64.max)
+    #expect(check.question == UInt64.max)
+    #expect(check.attempt == UInt64.max)
+}
+
+@Test func unknownOwnerCheckErrorKeepsTheCheck() throws {
+    let question = try fixture()
+    let check = try check(["error": "future_error"])
+    var tray = TrayMachine()
+    tray.show(question)
+    tray.begin(.once, automatic: false)
+    tray.bind(check.attempt)
+    let accepted = tray.handle(.check(check))
+    #expect(accepted)
+    #expect(check.error == .unknown)
+    #expect(tray.state == .touch(check))
+}
+
 private actor SettlementTransport: CoreTransport {
     nonisolated let events = AsyncStream<String> { $0.finish() }
     private var closed = false
     private var succeeded = false
+    private(set) var outcomes: [OwnerCheckOutcome] = []
 
     func settle() { succeeded = true }
 
@@ -309,17 +412,21 @@ private actor SettlementTransport: CoreTransport {
         let request = try request.consume { try JSONDecoder().decode(CoreRequest.self, from: Data($0.dropLast())) }
         switch request.op {
         case "questions":
-            if !closed { return #"{"ok":true,"result":\#(snapshotJSON)}"# }
+            if !closed {
+                let response = try #require(loadS2Fixtures()["questions"]?["response"])
+                return String(decoding: try JSONSerialization.data(withJSONObject: response), as: UTF8.self)
+            }
             let state = succeeded ? "success" : "checking"
             return """
             {"ok":true,"result":{"broker":true,"vault":"unlocked","questions":[],
-            "closed":[{"id":12,"agent":"Codex","kind":"answered_here","outcome":"allowed","at":1796370400}],
-            "attempt":{"id":3,"question":12,"answer":"once","state":"\(state)","message":null}}}
+            "closed":[{"id":42,"agent":"Test agent","kind":"answered_here","outcome":"allowed","at":1796370400}],
+            "attempt":{"id":1,"question":42,"answer":"once","state":"\(state)","message":null}}}
             """
         case "question_answer":
-            return #"{"ok":true,"result":{"state":"checking","attempt":3}}"#
+            return #"{"ok":true,"result":{"state":"checking","attempt":1}}"#
         case "owner_check_finish":
-            closed = true
+            if let outcome = request.outcome { outcomes.append(outcome) }
+            closed = request.outcome == .passed
             return #"{"ok":true,"result":{}}"#
         default:
             throw CoreError.invalidInput
@@ -335,13 +442,30 @@ private actor SettlementTransport: CoreTransport {
     let check = try check()
     model.handle(.check(check))
     await model.finishTouch(check.checkID, outcome: .passed)
-    #expect(model.question?.id == 12)
+    #expect(model.question?.id == check.question)
     #expect(model.waiting.isEmpty)
     #expect(model.tray.state == .waitingCore)
     await transport.settle()
     await model.load()
     #expect(model.tray.state == .success(.once))
     model.stop()
+}
+
+@Test(arguments: [false, true])
+@MainActor func unsupportedCheckSendsCoreReply(nullQuestion: Bool) async throws {
+    let transport = SettlementTransport()
+    let model = QuestionsModel(core: MacCore(transport: transport))
+    defer { model.stop() }
+    await model.load()
+    await model.panelDidShow()
+    let check = try check(nullQuestion ? ["question": NSNull()] : ["method": "future_method"])
+
+    #expect(nullQuestion ? check.question == nil : check.method == .unknown)
+    model.handle(.check(check))
+
+    let expected: OwnerCheckOutcome = nullQuestion ? .cancelled : .unavailable
+    try await until { await transport.outcomes == [expected] }
+    #expect(model.tray.check == nil)
 }
 
 /// Holds the callback until the test delivers it, even after the checking reply.
@@ -353,37 +477,34 @@ private actor DelayedCheckTransport: CoreTransport {
     private var closed: [ClosedQuestion] = []
     private var attempt: QuestionAttempt?
     private var check: OwnerCheck?
-    private var nextAttempt: Int64 = 0
+    private var nextAttempt: UInt64 = 0
     private var isCancelling = false
     private var busyAfterCancel = 0
-    private let automaticReplyDelay: Duration
+    private let automaticReplyGate: AsyncStream<Void>?
     private(set) var busyAnswers = 0
     private(set) var prematureAnswers = 0
     private(set) var answers: [CoreRequest] = []
     private(set) var cancellations: [String] = []
+    private(set) var cancellationRequests: [String] = []
     private(set) var laterCalls = 0
 
-    init(automaticReplyDelay: Duration = .zero) throws {
+    init(automaticReplyGate: AsyncStream<Void>? = nil) throws {
         (ownerChecks, checks) = AsyncStream<String>.makeStream()
-        self.automaticReplyDelay = automaticReplyDelay
-        let first = try fixture()
-        let second = try #require(decode(QuestionSnapshot.self, snapshotJSON.replacingOccurrences(
-            of: #""id":12"#, with: #""id":13"#
-        )).questions.first)
-        questions = [first, second]
+        self.automaticReplyGate = automaticReplyGate
+        questions = try [fixture(id: 12), fixture(id: 13)]
     }
 
+    func currentCheck() throws -> OwnerCheck { try #require(check) }
+
     func deliverCheck() throws -> OwnerCheck {
-        let check = try #require(check)
+        let check = try currentCheck()
         let event = try JSONEncoder().encode(OwnerCheckEvent.check(check))
         checks.yield(String(decoding: event, as: UTF8.self))
         return check
     }
 
     func changeView() throws {
-        questions[0] = try #require(decode(QuestionSnapshot.self, snapshotJSON.replacingOccurrences(
-            of: questions[0].view, with: "updated-view"
-        )).questions.first)
+        questions[0] = try fixture(id: questions[0].id, view: "updated-view")
     }
 
     func closeFirstQuestion() {
@@ -405,7 +526,7 @@ private actor DelayedCheckTransport: CoreTransport {
             ))
         case "question_answer":
             answers.append(request)
-            guard let question = questions.first(where: { $0.id == request.id }) else {
+            guard let question = questions.first(where: { $0.id == request.id?.question }) else {
                 return failure("not_waiting")
             }
             guard request.view == question.view else { return failure("changed") }
@@ -427,11 +548,13 @@ private actor DelayedCheckTransport: CoreTransport {
                 method: .touchID, title: "Touch ID", reason: "Confirm the request.", fresh: answer == .inProject,
                 allowPassphrase: true, error: nil
             )
-            if request.auto == true, automaticReplyDelay > .zero {
-                try await Task.sleep(for: automaticReplyDelay)
+            if request.auto == true, let automaticReplyGate {
+                var iterator = automaticReplyGate.makeAsyncIterator()
+                _ = await iterator.next()
             }
             return try success(QuestionAnswerReply(state: .checking, attempt: nextAttempt))
         case "owner_check_finish":
+            if let id = request.checkID { cancellationRequests.append(id) }
             guard let check, request.checkID == check.checkID else { return failure("not_found") }
             #expect(request.outcome == .cancelled)
             cancellations.append(check.checkID)
@@ -468,7 +591,7 @@ private func delayedModel(_ transport: DelayedCheckTransport, resultHold: Durati
     return model
 }
 
-@Test(arguments: [QuestionAnswer.deny, .inProject])
+@Test(arguments: [QuestionAnswer.deny, .once, .inProject])
 @MainActor func replacingAnAutomaticAttemptCancelsItsDelayedCallback(answer: QuestionAnswer) async throws {
     let transport = try DelayedCheckTransport()
     let model = await delayedModel(transport)
@@ -476,7 +599,7 @@ private func delayedModel(_ transport: DelayedCheckTransport, resultHold: Durati
     await model.panelDidShow()
     #expect(model.tray.attempt != nil)
     #expect(model.tray.check == nil)
-    let manual = Task { await model.answer(answer, scope: answer == .inProject ? .day : nil) }
+    let manual = Task { await model.answer(answer, scope: answer == .inProject ? .always : nil) }
     try await until { await transport.busyAnswers > 0 }
     let old = try await transport.deliverCheck()
     await manual.value
@@ -487,7 +610,8 @@ private func delayedModel(_ transport: DelayedCheckTransport, resultHold: Durati
         let new = try await transport.deliverCheck()
         try await until { model.tray.state == .touch(new) }
         #expect(new.checkID != old.checkID)
-        #expect(await transport.answers.last?.scope == .day)
+        #expect(await transport.answers.last?.scope == (answer == .inProject ? .always : nil))
+        #expect(await transport.answers.last?.auto == false)
     }
 }
 
@@ -561,7 +685,7 @@ private enum QuestionChange: CaseIterable {
     let transport = try DelayedCheckTransport()
     let model = await delayedModel(transport)
     defer { model.stop() }
-    await model.answer(.inProject, scope: .day)
+    await model.answer(.inProject, scope: .always)
     #expect(model.tray.state == .waitingCore)
     await model.panelDidShow()
     let manual = try #require(model.tray.attempt)
@@ -570,8 +694,8 @@ private enum QuestionChange: CaseIterable {
     await model.load()
 
     #expect(model.tray.state == .answers)
+    try await until { await transport.answers.map(\.auto) == [false, true] }
     #expect(model.tray.attempt != manual)
-    #expect(await transport.answers.map(\.auto) == [false, true])
     let check = try await transport.deliverCheck()
     try await until { model.tray.check == check }
 }
@@ -597,53 +721,93 @@ private enum QuestionChange: CaseIterable {
     #expect(await transport.cancellations == [old.checkID])
 }
 
-@Test(arguments: [false, true])
-@MainActor func allowOnceShowsTheSameAutomaticCheck(delayed: Bool) async throws {
+@Test @MainActor func allowOnceReplacesTheActiveAutomaticCheck() async throws {
     let transport = try DelayedCheckTransport()
     let model = await delayedModel(transport)
     defer { model.stop() }
     await model.panelDidShow()
-    let attempt = try #require(model.tray.attempt)
+    let old = try await transport.deliverCheck()
+    try await until { model.tray.check == old }
     let context = FakeLAContext()
-    if !delayed {
-        let old = try await transport.deliverCheck()
-        try await until { model.tray.check == old }
-        #expect(model.attachTouch(TouchCheckLease(checkID: old.checkID, context: context), checkID: old.checkID))
-    }
+    #expect(model.attachTouch(TouchCheckLease(checkID: old.checkID, context: context), checkID: old.checkID))
 
     await model.answer(.once)
 
-    if delayed {
-        #expect(model.tray.state == .waitingCore)
-        let check = try await transport.deliverCheck()
-        try await until { model.tray.state == .touch(check) }
-    } else {
-        let check = try #require(model.tray.check)
-        #expect(model.tray.state == .touch(check))
-        #expect(context.invalidations == 0)
-    }
-    #expect(model.tray.attempt == attempt)
-    #expect(await transport.answers.count == 1)
-    #expect(await transport.cancellations.isEmpty)
+    let explicit = try await transport.deliverCheck()
+    try await until { model.tray.state == .touch(explicit) }
+    #expect(context.invalidations == 1)
+    #expect(explicit.attempt != old.attempt)
+    #expect(await transport.answers.last?.auto == false)
+    #expect(await transport.cancellations == [old.checkID])
 }
 
 @Test @MainActor func answersStayAvailableWhileTheAutomaticRequestReturns() async throws {
-    let transport = try DelayedCheckTransport(automaticReplyDelay: .milliseconds(150))
+    let (gate, resume) = AsyncStream<Void>.makeStream()
+    let transport = try DelayedCheckTransport(automaticReplyGate: gate)
     let model = await delayedModel(transport)
-    defer { model.stop() }
+    defer { resume.finish(); model.stop() }
     let automatic = Task { await model.panelDidShow() }
     try await until { await transport.answers.count == 1 }
 
     #expect(!model.isSending)
     #expect(model.tray.state == .answers)
     #expect(model.tray.attempt == nil)
-    await model.answer(.once)
-    #expect(model.tray.state == .waitingCore)
+    let manual = Task { await model.answer(.once) }
+    try await until { model.isSending }
+    resume.finish()
 
     await automatic.value
-    let check = try await transport.deliverCheck()
-    try await until { model.tray.state == .touch(check) }
-    #expect(await transport.answers.count == 1)
+    let old = try await transport.deliverCheck()
+    await manual.value
+    let explicit = try await transport.deliverCheck()
+    try await until { model.tray.state == .touch(explicit) }
+    #expect(await transport.cancellations == [old.checkID])
+    #expect(await transport.answers.last?.auto == false)
+}
+
+@Test @MainActor func loadReturnsWhileAutomaticAnswerIsPending() async throws {
+    let (gate, resume) = AsyncStream<Void>.makeStream()
+    let transport = try DelayedCheckTransport(automaticReplyGate: gate)
+    let model = await delayedModel(transport)
+    defer { resume.finish(); model.stop() }
+    await model.answer(.inProject, scope: .always)
+    await model.panelDidShow()
+    await transport.forgetAttempt()
+
+    var loaded = false
+    let load = Task {
+        await model.load()
+        loaded = true
+    }
+    try await until { loaded && model.tray.state == .answers }
+    try await until { await transport.answers.last?.auto == true }
+    #expect(model.tray.attempt == nil)
+    resume.finish()
+    await load.value
+    try await until { model.tray.attempt != nil }
+}
+
+@Test @MainActor func replacingAnEarlyCheckCancelsItBeforeTheAnswerReply() async throws {
+    let (gate, resume) = AsyncStream<Void>.makeStream()
+    let transport = try DelayedCheckTransport(automaticReplyGate: gate)
+    let model = await delayedModel(transport)
+    defer { resume.finish(); model.stop() }
+    let automatic = Task { await model.panelDidShow() }
+    try await until { await transport.answers.count == 1 }
+
+    let current = try await transport.currentCheck()
+    let early = OwnerCheck(
+        checkID: "superseded", attempt: current.attempt, question: current.question,
+        method: current.method, title: current.title, reason: current.reason, fresh: current.fresh,
+        allowPassphrase: current.allowPassphrase, error: nil
+    )
+    model.handle(.check(early))
+    model.handle(.check(current))
+    try await until { await transport.cancellationRequests == [early.checkID] }
+
+    resume.finish()
+    await automatic.value
+    #expect(model.tray.check == current)
 }
 
 @Test(arguments: [false, true])
@@ -652,16 +816,22 @@ private enum QuestionChange: CaseIterable {
     let model = await delayedModel(transport)
     defer { model.stop() }
     await model.panelDidShow()
-    let check = try await transport.deliverCheck()
-    try await until { model.tray.check == check }
-    if touch { await model.answer(.once) }
+    let automatic = try await transport.deliverCheck()
+    try await until { model.tray.check == automatic }
+    var expectedCancellations = [automatic.checkID]
+    if touch {
+        await model.answer(.once)
+        let explicit = try await transport.deliverCheck()
+        try await until { model.tray.state == .touch(explicit) }
+        expectedCancellations.append(explicit.checkID)
+    }
 
     await model.escape()
 
-    #expect(await transport.cancellations == [check.checkID])
+    #expect(await transport.cancellations == expectedCancellations)
     #expect(model.tray.state == .answers)
     if touch {
-        #expect(model.question?.id == check.question)
+        #expect(model.question?.id == automatic.question)
         #expect(await transport.laterCalls == 0)
     } else {
         #expect(model.question == nil)

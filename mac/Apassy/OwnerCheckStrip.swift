@@ -16,8 +16,8 @@ struct OwnerCheckStrip: View {
                     .font(.system(size: 13, weight: .semibold))
                     .lineLimit(1)
                 HStack(spacing: DS.s1) {
-                    if check.error == .touchIDFailed {
-                        Text("Try again.").foregroundStyle(Color.productionText)
+                    if let message = check.error?.message {
+                        Text(message).foregroundStyle(Color.productionText)
                     }
                     if check.allowPassphrase {
                         Button("Use Passphrase") { Task { await model.usePassphrase(checkID: check.checkID) } }
@@ -28,6 +28,16 @@ struct OwnerCheckStrip: View {
             }
             Spacer(minLength: DS.s2)
             Button("Cancel") { Task { await model.cancel(checkID: check.checkID) } }.fixedSize()
+        }
+    }
+}
+
+extension OwnerCheck.Failure {
+    var message: String {
+        switch self {
+        case .touchIDFailed: "Try again."
+        case .wrongPassphrase: "The passphrase is incorrect."
+        case .unknown: "The owner check failed. Try again."
         }
     }
 }

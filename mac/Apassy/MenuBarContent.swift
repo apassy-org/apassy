@@ -17,7 +17,7 @@ struct MenuBarLabel: View {
 struct MenuBarContent: View {
     let session: SessionModel
     let questions: QuestionsModel
-    let summon: (Int64?) -> Void
+    let summon: (UInt64?) -> Void
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismiss) private var dismiss
 

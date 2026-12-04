@@ -29,7 +29,7 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    public let id: Int64
+    public let id: UInt64
     public let view: String
     public var position: Int
     public var count: Int
@@ -41,7 +41,7 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
     public let action: String
     public let hosts: [String]
     public let reason: String
-    public let why: String?
+    public let why: String
     public let command: String?
     public let production: Bool
     public let cloud: Bool
@@ -90,13 +90,13 @@ public struct QuestionAnswerReply: Codable, Equatable, Sendable {
     public enum State: String, Codable, Sendable { case done, checking }
     public let state: State
     public var outcome: String?
-    public var attempt: Int64?
+    public var attempt: UInt64?
 }
 
 public struct QuestionAttempt: Codable, Equatable, Sendable {
     public enum State: String, Codable, Sendable { case checking, success, failed }
-    public let id: Int64
-    public let question: Int64
+    public let id: UInt64
+    public let question: UInt64
     public let answer: QuestionAnswer
     public let state: State
     public let message: String?
@@ -111,7 +111,7 @@ public struct ClosedQuestion: Codable, Equatable, Sendable {
         case withdrawn
     }
 
-    public let id: Int64
+    public let id: UInt64
     public let agent: String
     public let kind: Kind
     public var device: String?
@@ -123,16 +123,29 @@ public struct OwnerCheck: Codable, Equatable, Sendable {
     public enum Method: String, Codable, Sendable {
         case touchID = "touch_id"
         case passphrase
+        case unknown
+
+        public init(from decoder: any Decoder) throws {
+            let value = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: value) ?? .unknown
+        }
     }
 
     public enum Failure: String, Codable, Sendable {
         case touchIDFailed = "touch_id_failed"
         case wrongPassphrase = "wrong_passphrase"
+        case unknown
+
+        public init(from decoder: any Decoder) throws {
+            let value = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: value) ?? .unknown
+        }
     }
 
     public let checkID: String
-    public let attempt: Int64
-    public let question: Int64?
+    public let attempt: UInt64
+    // Keep null decodable so the model can cancel a malformed callback.
+    public let question: UInt64?
     public let method: Method
     public let title: String
     public let reason: String

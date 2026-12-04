@@ -10,12 +10,12 @@ public final class QuestionsModel {
     public private(set) var isSending = false
     public let hasInlineTouchIDUnlock: Bool
 
-    private var deadlines: [Int64: Date] = [:]
+    private var deadlines: [UInt64: Date] = [:]
     @ObservationIgnored private let core: MacCore
     @ObservationIgnored private let resultHold: Duration
     @ObservationIgnored private var read = 0
     @ObservationIgnored private var supportsQuestions = true
-    @ObservationIgnored private var hidden: Set<Int64> = []
+    @ObservationIgnored private var hidden: Set<UInt64> = []
     @ObservationIgnored private var panelShown = false
     @ObservationIgnored private var autoStarted = false
     @ObservationIgnored private var automaticSend: Task<Void, Never>?
@@ -27,7 +27,7 @@ public final class QuestionsModel {
     @ObservationIgnored private var checkReader: Task<Void, Never>?
     @ObservationIgnored private var hold: Task<Void, Never>?
     @ObservationIgnored private var pendingCancellation: Task<Void, Never>?
-    @ObservationIgnored private var replacedAttempt: Int64?
+    @ObservationIgnored private var replacedAttempt: UInt64?
 
     public init(
         core: MacCore, hasInlineTouchIDUnlock: Bool = false, resultHold: Duration = .milliseconds(900)
@@ -42,7 +42,7 @@ public final class QuestionsModel {
         return onlyAlways ? offered.filter { $0 == .always } : offered
     }
 
-    public func deadline(for id: Int64) -> Date? { deadlines[id] }
+    public func deadline(for id: UInt64) -> Date? { deadlines[id] }
 
     public func start() {
         guard checkReader == nil else { return }
@@ -79,7 +79,7 @@ public final class QuestionsModel {
             let value = try await core.questions()
             guard thisRead == read, !Task.isCancelled else { return }
             apply(value)
-            await startAutomaticCheck()
+            startAutomaticCheck()
         } catch CoreError.invalidInput {
             // The S1 core has no questions operation.
             if thisRead == read { supportsQuestions = false }
@@ -92,25 +92,26 @@ public final class QuestionsModel {
     public func panelDidShow(for target: Question? = nil) async {
         if let target, !current(target) { return }
         panelShown = true
-        await startAutomaticCheck()
+        await startAutomaticCheck()?.value
     }
 
-    private func startAutomaticCheck() async {
+    @discardableResult
+    private func startAutomaticCheck() -> Task<Void, Never>? {
         guard panelShown, !autoStarted, automaticSend == nil, !projectMenuOpen,
               !isSending, tray.state == .answers, tray.attempt == nil,
-              let question, question.answers.once else { return }
+              let question, question.answers.once else { return nil }
         autoStarted = true
         let task = Task {
             await send(.once, question: question, scope: nil, automatic: true)
+            automaticSend = nil
+            // The panel or menu can change while the automatic call returns.
+            startAutomaticCheck()
         }
         automaticSend = task
-        await task.value
-        automaticSend = nil
-        // The panel or menu can change while the automatic call returns.
-        await startAutomaticCheck()
+        return task
     }
 
-    public func summon(id: Int64? = nil) async {
+    public func summon(id: UInt64? = nil) async {
         await load()
         guard let target = waiting.first(where: { $0.id == id })
             ?? (id == nil ? question.flatMap { displayed in waiting.first { $0.id == displayed.id } }
@@ -127,7 +128,6 @@ public final class QuestionsModel {
         guard !isSending, tray.state == .answers, let question else { return }
         guard answer != .once || question.answers.once else { return }
         guard answer != .inProject || scope.map(scopes.contains) == true else { return }
-        if answer == .once, tray.presentAutomaticCheck() { return }
 
         isSending = true
         projectMenuOpen = false
@@ -140,7 +140,7 @@ public final class QuestionsModel {
             await send(answer, question: question, scope: scope, automatic: false)
         }
         isSending = false
-        await startAutomaticCheck()
+        await startAutomaticCheck()?.value
     }
 
     public func projectMenuDidOpen(for target: Question) {
@@ -154,7 +154,7 @@ public final class QuestionsModel {
         guard current(target), projectMenuOpen else { return }
         projectMenuOpen = false
         autoStarted = false
-        await startAutomaticCheck()
+        await startAutomaticCheck()?.value
     }
 
     public func later(for target: Question? = nil) async {
@@ -171,18 +171,21 @@ public final class QuestionsModel {
     public func handle(_ event: OwnerCheckEvent) {
         switch event {
         case .check(let check):
-            if check.attempt == replacedAttempt {
+            guard let questionID = check.question, check.attempt != replacedAttempt else {
                 queueCancellation(check)
                 return
             }
-            if startingAnswer, tray.attempt == nil, check.question == question?.id {
+            if startingAnswer, tray.attempt == nil, questionID == question?.id {
+                if let old = earlyCheck, old.checkID != check.checkID { queueCancellation(old) }
                 earlyCheck = check
                 return
             }
-            if !tray.handle(event) {
-                if tray.check?.checkID != check.checkID {
-                    queueCancellation(check)
+            if tray.handle(event) {
+                if check.method == .unknown {
+                    Task { await finish(check.checkID, outcome: .unavailable) }
                 }
+            } else if tray.check?.checkID != check.checkID {
+                queueCancellation(check)
             }
         case .cancel(let id):
             if earlyCheck?.checkID == id { earlyCheck = nil }
@@ -214,7 +217,7 @@ public final class QuestionsModel {
         }
     }
 
-    public func submit(passphrase: VaultPassphrase, questionID: Int64, checkID: String?) async {
+    public func submit(passphrase: VaultPassphrase, questionID: UInt64, checkID: String?) async {
         guard question?.id == questionID else { return }
         if tray.state == .unlockPassphrase, checkID == nil {
             await unlock(passphrase: passphrase)
@@ -281,12 +284,8 @@ public final class QuestionsModel {
             if current(question), tray.answer == answer {
                 switch reply.state {
                 case .done:
-                    if !automatic || reply.outcome == "allowed" {
-                        tray.done(answer)
-                        holdResult()
-                    } else {
-                        tray.reset()
-                    }
+                    tray.done(answer)
+                    holdResult()
                 case .checking:
                     if let attempt = reply.attempt { tray.bind(attempt) } else { tray.reset() }
                 }
@@ -416,7 +415,9 @@ public final class QuestionsModel {
             return
         }
         cancelCurrentCheck()
-        tray.close(closed ?? ClosedQuestion(id: shown.id, agent: shown.agent, kind: .withdrawn))
+        // The core clears closed records when the vault locks.
+        let kind: ClosedQuestion.Kind = value.vault == .locked ? .vaultLocked : .withdrawn
+        tray.close(closed ?? ClosedQuestion(id: shown.id, agent: shown.agent, kind: kind))
         holdResult()
     }
 
