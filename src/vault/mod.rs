@@ -377,11 +377,9 @@ impl Vault {
         // or incorrect passphrase. No old connection survives an error.
         self.lock()?;
         validate_unlock_passphrase(passphrase)?;
-        self.conn = Some(open_working_conn_with(
-            &self.path,
-            passphrase,
-            verify_vault_schema,
-        )?);
+        let mut conn = open_working_conn_with(&self.path, passphrase, verify_vault_schema)?;
+        answers::delete_answers_on_unlock(&mut conn)?;
+        self.conn = Some(conn);
         self.delivery = std::sync::Arc::new(std::sync::RwLock::new(true));
         // Goal item N3: a run that waited when the process ended or the vault was
         // locked has no final entry. It gets one now. A broker thread that still holds

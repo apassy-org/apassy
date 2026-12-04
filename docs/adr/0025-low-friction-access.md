@@ -194,8 +194,8 @@ Decisions after the security review (Gate 2, 2026-10-12):
 
 The native Mac request panel offers **Until Apassy Locks**, **For 24 Hours**, and **Always**. The project, credential, and action still apply to every agent in the project. An exception for one agent takes precedence.
 
-- **Until Apassy Locks.** The encrypted answer stores a SHA-256 fingerprint of the random vault session ID. The session ID stays in memory. A lock, vault switch, quit, or crash ends that session. The fingerprint cannot match a new session.
-- **For 24 Hours.** The vault stores a Unix expiry time. Apassy ignores the answer at or after that time.
+- **Until Apassy Locks.** The encrypted answer stores a SHA-256 fingerprint of the random vault epoch. A lock, unlock, rekey, vault switch, or process start changes the epoch. The fingerprint cannot match a new epoch. An unlock removes these answers.
+- **For 24 Hours.** The vault stores a Unix expiry time. On unlock and when Apassy reads or saves answers, it deletes expired answers and answers with a creation time in the future.
 - **Always.** The answer has no expiry. Schema 37 gives this duration to existing answers. Answers from the iPhone and the egui app still use Always.
 
 The broker and the lists of current answers ignore inactive answers. History keeps the reason for each past decision. Sync keeps each device's answers and expiry on that device. A new duration replaces the previous answer for the same credential, project, action, and production scope. It cannot extend authority for destinations from an answer with a different expiry.

@@ -21,7 +21,7 @@
 //! replaces destination history; a password-only answer clears code authority.
 
 use ring::digest;
-use rusqlite::{OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use super::agents::{from_sql_time, now_unix, require_item, to_sql_time};
 use super::types::{VaultErrorKind, VaultResult, err};
@@ -88,7 +88,7 @@ pub enum AnswerExpiry {
     Always,
 }
 
-const DAY_SECONDS: u64 = 24 * 60 * 60;
+pub(super) const DAY_SECONDS: u64 = 24 * 60 * 60;
 
 /// One remembered answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +156,28 @@ pub(super) fn forget_all(tx: &rusqlite::Transaction<'_>) -> VaultResult<()> {
     tx.execute("DELETE FROM owner_answer", [])
         .map_err(|_| err(VaultErrorKind::Storage))?;
     Ok(())
+}
+
+// Delete timed answers as soon as the vault observes them outside their
+// lifetime, so a later clock change cannot make them active again.
+fn delete_inactive_timed_answers(conn: &Connection, now: u64) -> VaultResult<()> {
+    conn.execute(
+        "DELETE FROM owner_answer
+         WHERE expires_at IS NOT NULL AND (expires_at <= ?1 OR created_at > ?1)",
+        [i64::try_from(now).unwrap_or(i64::MAX)],
+    )
+    .map_err(|_| err(VaultErrorKind::Storage))?;
+    Ok(())
+}
+
+pub(super) fn delete_answers_on_unlock(conn: &mut Connection) -> VaultResult<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| err(VaultErrorKind::Storage))?;
+    delete_inactive_timed_answers(&tx, now_unix())?;
+    tx.execute("DELETE FROM owner_answer WHERE unlock_id IS NOT NULL", [])
+        .map_err(|_| err(VaultErrorKind::Storage))?;
+    tx.commit().map_err(|_| err(VaultErrorKind::Storage))
 }
 
 impl Vault {
@@ -268,6 +290,7 @@ impl Vault {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| err(VaultErrorKind::Storage))?;
         require_item(&tx, item)?;
+        delete_inactive_timed_answers(&tx, now)?;
         // A new expiry must not extend authorization for hosts seen only in an older
         // answer. Only Always or the same unlock session can keep prior hosts.
         let same_term = expires_at.is_none();
@@ -360,8 +383,11 @@ impl Vault {
         now: u64,
     ) -> VaultResult<Option<OwnerAnswer>> {
         let item = to_sql_id(item_id)?;
-        let row = self
-            .conn_ref()?
+        // The unlocked connection is writable. Commit the cleanup before reading
+        // the answer so a later lookup cannot see an inactive row again.
+        let conn = self.conn_ref()?;
+        delete_inactive_timed_answers(conn, now)?;
+        let row = conn
             .query_row(
                 &format!(
                     "{ANSWER_SELECT}
@@ -382,6 +408,8 @@ impl Vault {
     pub fn answers_for_item(&self, item_id: u64) -> VaultResult<Vec<OwnerAnswer>> {
         let item = to_sql_id(item_id)?;
         let conn = self.conn_ref()?;
+        let now = now_unix();
+        delete_inactive_timed_answers(conn, now)?;
         let mut stmt = conn
             .prepare(&format!(
                 "{ANSWER_SELECT} WHERE item_id = ?1 ORDER BY id DESC"
@@ -390,7 +418,6 @@ impl Vault {
         let rows = stmt
             .query_map([item], answer_row)
             .map_err(|_| err(VaultErrorKind::Storage))?;
-        let now = now_unix();
         let unlock_id = self.answer_unlock_id();
         let mut answers = Vec::new();
         for row in rows {
@@ -405,8 +432,7 @@ impl Vault {
         Ok(answers)
     }
 
-    /// Store a fingerprint of the random vault epoch. The epoch itself stays in
-    /// memory. Lock and rekey end the epoch, and a new process starts with a new one.
+    /// Fingerprint the random vault epoch for an until-lock answer.
     fn answer_unlock_id(&self) -> [u8; 32] {
         let mut hash = digest::Context::new(&digest::SHA256);
         hash.update(b"Apassy owner answer unlock ID");
@@ -723,6 +749,16 @@ mod tests {
         drop(vault);
         let mut vault = Vault::open(&path).unwrap();
         vault.unlock(PASS).unwrap();
+        let count = |vault: &Vault| {
+            vault
+                .conn_ref()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM owner_answer", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(&vault), 2);
         let active = vault.answers_for_item(item).unwrap();
         assert_eq!(
             active.iter().map(|a| a.expiry).collect::<Vec<_>>(),
@@ -737,6 +773,86 @@ mod tests {
         let active = vault.answers_for_item(item).unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].expiry, AnswerExpiry::Always);
+        assert_eq!(count(&vault), 1);
+    }
+
+    #[test]
+    fn observed_inactive_answers_do_not_revive_after_clock_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vault, item, project) = seeded(&dir.path().join("answers.db"));
+        let created_at = 3600;
+        let action = ActionKind::Read;
+        let scope = AnswerScope::Project;
+        for inactive_at in [created_at + 25 * 3600, created_at - 1] {
+            let id = vault
+                .store_answer_at(
+                    item,
+                    &project,
+                    action,
+                    scope,
+                    "test",
+                    &[],
+                    false,
+                    true,
+                    AnswerDuration::For24Hours,
+                    created_at,
+                )
+                .unwrap();
+            let find = |now| vault.answer_for_at(item, &project.key, action, scope, now);
+            assert_eq!(find(created_at).unwrap().unwrap().id, id);
+            assert!(find(inactive_at).unwrap().is_none());
+            assert!(find(created_at + 3600).unwrap().is_none());
+            assert!(!vault.remove_answer(id).unwrap());
+        }
+    }
+
+    #[test]
+    fn unlock_removes_timed_answers_outside_their_lifetime() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vault, item, project) = seeded(&dir.path().join("answers.db"));
+        let now = now_unix();
+        let actions = [ActionKind::Read, ActionKind::Change];
+        for action in actions {
+            vault
+                .store_answer_at(
+                    item,
+                    &project,
+                    action,
+                    AnswerScope::Project,
+                    "test",
+                    &[],
+                    false,
+                    true,
+                    AnswerDuration::For24Hours,
+                    now,
+                )
+                .unwrap();
+        }
+        for (action, at) in actions
+            .into_iter()
+            .zip([now - 2 * DAY_SECONDS, now + 2 * DAY_SECONDS])
+        {
+            vault
+                .conn_ref()
+                .unwrap()
+                .execute(
+                    "UPDATE owner_answer SET created_at = ?1, expires_at = ?2
+                     WHERE action_kind = ?3",
+                    (
+                        to_sql_time(at).unwrap(),
+                        to_sql_time(at + DAY_SECONDS).unwrap(),
+                        action.as_str(),
+                    ),
+                )
+                .unwrap();
+        }
+        vault.unlock(PASS).unwrap();
+        let count: i64 = vault
+            .conn_ref()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM owner_answer", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]
@@ -770,6 +886,21 @@ mod tests {
         assert_eq!(restored.expiry, AnswerExpiry::Always);
         assert_eq!(restored.hosts, ["old.example.test"]);
         assert_eq!(restored.answered_on, "iPhone");
+        let error = vault
+            .conn_ref()
+            .unwrap()
+            .execute(
+                "UPDATE owner_answer SET expires_at = created_at + ?1 WHERE id = ?2",
+                (
+                    to_sql_time(DAY_SECONDS + 1).unwrap(),
+                    to_sql_id(id).unwrap(),
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
     }
 
     #[test]

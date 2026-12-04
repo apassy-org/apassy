@@ -3,6 +3,7 @@
 
 use rusqlite::Transaction;
 
+use super::answers::DAY_SECONDS;
 use super::types::{VaultErrorKind, VaultResult, err};
 use super::verify_expected_columns_in;
 
@@ -14,7 +15,9 @@ pub(super) const COLUMNS: [&str; 1] = ["SELECT expires_at, unlock_id FROM owner_
 pub(super) fn add_schema_v37(tx: &Transaction<'_>) -> VaultResult<()> {
     tx.execute_batch(&format!(
         "ALTER TABLE owner_answer ADD COLUMN expires_at INTEGER
-             CHECK (expires_at IS NULL OR (typeof(expires_at) = 'integer' AND expires_at > created_at));
+             CHECK (expires_at IS NULL OR
+                    (typeof(expires_at) = 'integer' AND expires_at > created_at AND
+                     expires_at - created_at <= {DAY_SECONDS}));
          ALTER TABLE owner_answer ADD COLUMN unlock_id BLOB
              CHECK (unlock_id IS NULL OR
                     (typeof(unlock_id) = 'blob' AND length(unlock_id) = 32 AND expires_at IS NULL));

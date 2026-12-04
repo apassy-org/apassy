@@ -1560,8 +1560,6 @@ fn a_production_write_asks_once_then_meets_the_production_bar() {
     ));
 }
 
-/// ADR 0048 leaves development as it was: a remembered answer or a pattern starts a
-/// run, and the model step keeps the development levels.
 #[test]
 fn remembered_answers_stop_matching_at_expiry_or_lock() {
     use crate::vault::answers::{AnswerDuration, AnswerExpiry};
@@ -1616,6 +1614,7 @@ fn remembered_answers_stop_matching_at_expiry_or_lock() {
     };
     assert_eq!(known_at(&vault, expiry - 1), [true]);
     assert_eq!(known_at(&vault, expiry), [false]);
+    assert_eq!(known_at(&vault, expiry - 1), [false]);
 
     choice.duration = AnswerDuration::UntilLock;
     assert_eq!(
@@ -1652,6 +1651,8 @@ fn remembered_answers_stop_matching_at_expiry_or_lock() {
     assert_eq!(known_at(&vault, expiry), [true]);
 }
 
+/// ADR 0048 leaves development as it was: a remembered answer or a pattern starts a
+/// run, and the model step keeps the development levels.
 #[test]
 fn development_keeps_its_route_and_levels() {
     let (_dir, cwd, mut vault, agent, item) =
