@@ -159,8 +159,9 @@ public struct OwnerCheck: Codable, Equatable, Sendable {
 
     public let checkID: String
     public let attempt: UInt64
-    // Keep null decodable so the model can cancel a malformed callback.
+    public let subject: String
     public let question: UInt64?
+    public let item: UInt64?
     public let method: Method
     public let title: String
     public let reason: String
@@ -169,9 +170,42 @@ public struct OwnerCheck: Codable, Equatable, Sendable {
     public let error: Failure?
 
     enum CodingKeys: String, CodingKey {
-        case attempt, question, method, title, reason, fresh, error
+        case attempt, subject, question, item, method, title, reason, fresh, error
         case checkID = "check_id"
         case allowPassphrase = "allow_passphrase"
+    }
+
+    init(
+        checkID: String, attempt: UInt64, question: UInt64?, method: Method, title: String,
+        reason: String, fresh: Bool, allowPassphrase: Bool, error: Failure?,
+        subject: String = "question", item: UInt64? = nil
+    ) {
+        self.checkID = checkID
+        self.attempt = attempt
+        self.subject = subject
+        self.question = question
+        self.item = item
+        self.method = method
+        self.title = title
+        self.reason = reason
+        self.fresh = fresh
+        self.allowPassphrase = allowPassphrase
+        self.error = error
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        checkID = try fields.decode(String.self, forKey: .checkID)
+        attempt = try fields.decode(UInt64.self, forKey: .attempt)
+        subject = try fields.decodeIfPresent(String.self, forKey: .subject) ?? "question"
+        question = try fields.decodeIfPresent(UInt64.self, forKey: .question)
+        item = try fields.decodeIfPresent(UInt64.self, forKey: .item)
+        method = try fields.decode(Method.self, forKey: .method)
+        title = try fields.decode(String.self, forKey: .title)
+        reason = try fields.decode(String.self, forKey: .reason)
+        fresh = try fields.decode(Bool.self, forKey: .fresh)
+        allowPassphrase = try fields.decode(Bool.self, forKey: .allowPassphrase)
+        error = try fields.decodeIfPresent(Failure.self, forKey: .error)
     }
 }
 

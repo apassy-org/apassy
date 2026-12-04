@@ -44,6 +44,117 @@ func decodesErrorEnvelope(_ code: String, _ expected: CoreError) async {
     await #expect(throws: CoreError.internal("Invalid core response.")) { try await core.session() }
 }
 
+@Test func sendsDomainRequestToRegisteredFakeHandler() async throws {
+    struct Request: Encodable, Sendable {
+        let op = "history"
+        let filter = ["sample"]
+    }
+
+    struct Reply: Decodable, Sendable {
+        let count: Int
+    }
+
+    let transport = FakeTransport()
+    await transport.register(op: "history") { _, data in
+        let request = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        #expect(request?["filter"] as? [String] == ["sample"])
+        return #"{"ok":true,"result":{"count":1}}"#
+    }
+    let reply: Reply = try await MacCore(transport: transport).send(Request())
+    #expect(reply.count == 1)
+}
+
+@Test func givesEveryOwnerCheckSubscriberTheSameEvents() async {
+    let (source, producer) = AsyncStream<String>.makeStream()
+    let broadcast = OwnerCheckBroadcast(source: source)
+    var first = broadcast.subscribe().makeAsyncIterator()
+    var second = broadcast.subscribe().makeAsyncIterator()
+
+    producer.yield("check")
+    producer.yield("cancel")
+    producer.finish()
+
+    #expect(await first.next() == "check")
+    #expect(await second.next() == "check")
+    #expect(await first.next() == "cancel")
+    #expect(await second.next() == "cancel")
+    #expect(await first.next() == nil)
+    #expect(await second.next() == nil)
+}
+
+@Test func sendsRawAndSecretCallsToRegisteredFakeHandlers() async throws {
+    let transport = FakeTransport(state: .unlocked)
+    await transport.register(op: "test_action") { fake, data in
+        let request = try JSONSerialization.jsonObject(with: data) as? [String: String]
+        #expect(request?["value"] == "sample")
+        #expect(fake.session.state == .unlocked)
+        #expect(!fake.activeItems.isEmpty)
+        return #"{"ok":true,"result":{}}"#
+    }
+    let core = MacCore(transport: transport)
+    let bytes = Array(#"{"op":"test_action","value":"sample"}"#.utf8) + [0]
+    let reply = try await core.call(raw: CoreRequestBytes(bytes))
+    let secret = try await core.callSecret(CoreRequestBytes(bytes))
+
+    #expect(reply == #"{"ok":true,"result":{}}"#)
+    #expect(try secret.consume { Array($0) } == Array(reply.utf8))
+}
+
+@Test func usesFakeSecretHandlerOnlyForSecretCalls() async throws {
+    let fake = FakeTransport()
+    let core = MacCore(transport: fake)
+    let request = Array(#"{"op":"test_reveal"}"#.utf8) + [0]
+    let secretBytes: [UInt8] = [0x7B, 0x7D]
+    await fake.registerSecret(op: "test_reveal") { _, _ in SecretReply(secretBytes) }
+
+    let unknown = try await core.call(raw: CoreRequestBytes(request))
+    let envelope = try JSONDecoder().decode(CoreEnvelope<EmptyResult>.self, from: Data(unknown.utf8))
+    #expect(envelope.error?.error == .invalidInput)
+
+    let ordinaryReply = #"{"ok":true,"result":{}}"#
+    await fake.register(op: "test_reveal") { _, _ in ordinaryReply }
+
+    let secret = try await core.callSecret(CoreRequestBytes(request))
+    #expect(try secret.consume { Array($0) } == secretBytes)
+    #expect(try await core.call(raw: CoreRequestBytes(request)) == ordinaryReply)
+}
+
+@Test func routesFakeOwnerCheckFinishBySubject() async throws {
+    let transport = FakeTransport(questions: .touch)
+    let core = MacCore(transport: transport)
+    var events = core.ownerChecks.makeAsyncIterator()
+    let itemCheck = OwnerCheck(
+        checkID: "item-check", attempt: 9, question: nil, method: .touchID, title: "Test",
+        reason: "Test item", fresh: true, allowPassphrase: true, error: nil, subject: "item", item: 12
+    )
+    await transport.registerOwnerCheckFinish(subject: "item") { _, data in
+        let request = try JSONDecoder().decode(CoreRequest.self, from: data)
+        #expect(request.checkID == itemCheck.checkID)
+        #expect(request.outcome == .passed)
+        return #"{"ok":true,"result":{}}"#
+    }
+
+    await transport.emitOwnerCheck(.check(itemCheck))
+    let itemEvent = try #require(await events.next())
+    #expect(try JSONDecoder().decode(OwnerCheckEvent.self, from: Data(itemEvent.utf8)) == .check(itemCheck))
+    try await core.ownerCheckFinish(itemCheck.checkID, outcome: .passed)
+    await #expect(throws: CoreError.notFound) {
+        try await core.ownerCheckFinish(itemCheck.checkID, outcome: .passed)
+    }
+
+    let question = try #require(try await core.questions().questions.first)
+    let reply = try await core.questionAnswer(question, answer: .once)
+    let event = try #require(await events.next())
+    guard case .check(let check) = try JSONDecoder().decode(OwnerCheckEvent.self, from: Data(event.utf8)) else {
+        Issue.record("Expected a question check")
+        return
+    }
+    #expect(check.subject == "question")
+    #expect(check.attempt == reply.attempt)
+    try await core.ownerCheckFinish(check.checkID, outcome: .passed)
+    #expect(try await core.questions().questions.isEmpty)
+}
+
 @Test func sendsExplicitNullKind() async throws {
     struct RequestCheck: CoreTransport {
         let events = AsyncStream<String> { $0.finish() }

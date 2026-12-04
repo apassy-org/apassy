@@ -3,6 +3,7 @@ import SwiftUI
 
 struct DetailView: View {
     let item: ItemDetails
+    let session: SessionModel
 
     private var hiddenDetails: [Detail] { item.details.filter { $0.hidden || $0.totp } }
     private var visibleDetails: [Detail] { item.details.filter { !$0.hidden && !$0.totp } }
@@ -36,6 +37,7 @@ struct DetailView: View {
                 visibleRow("Notes", item.notes)
                 if item.archived { LabeledContent("Status", value: "Archived") }
             }
+            ItemActions(session: session, item: item)
         }
         .formStyle(.grouped)
     }
@@ -65,7 +67,7 @@ struct DetailView: View {
 #if DEBUG
 #Preview("Credential detail · Light") {
     FixturePreview { model in
-        if let item = model.selectedItem { DetailView(item: item) }
+        if let item = model.selectedItem { DetailView(item: item, session: model) }
     }
     .frame(width: 386, height: 360)
     .preferredColorScheme(.light)
@@ -73,7 +75,7 @@ struct DetailView: View {
 
 #Preview("Credential detail · Dark") {
     FixturePreview { model in
-        if let item = model.selectedItem { DetailView(item: item) }
+        if let item = model.selectedItem { DetailView(item: item, session: model) }
     }
     .frame(width: 386, height: 360)
     .preferredColorScheme(.dark)

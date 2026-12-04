@@ -1,5 +1,6 @@
 import AppKit
 import ApassyMacKit
+import Carbon
 import SwiftUI
 
 @main
@@ -11,6 +12,7 @@ struct ApassyApp: App {
     var body: some Scene {
         Window("Apassy", id: "main") {
             MainWindow(model: model, usesTemporaryData: delegate.usesTemporaryData)
+                .modifier(DomainEnvironment(context: delegate.domainContext))
         }
         .defaultSize(width: 840, height: 560)
         .commands {
@@ -24,17 +26,37 @@ struct ApassyApp: App {
         }
 
         MenuBarExtra {
-            MenuBarContent(session: model, questions: delegate.questions, summon: delegate.summon)
+            MenuBarRoot(session: model, questions: delegate.questions, summon: delegate.summon)
+                .modifier(DomainEnvironment(context: delegate.domainContext))
         } label: {
             MenuBarLabel(count: delegate.questions.waiting.count)
         }
         .menuBarExtraStyle(.window)
+
+        Settings {
+            SettingsRoot(session: model)
+                .modifier(DomainEnvironment(context: delegate.domainContext))
+        }
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                if SettingsRoot.isAvailable { SettingsLink() }
+            }
+        }
     }
 }
 
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     let model: SessionModel
+    let router = AppRouter()
+    private let panelPresence: PanelPresenceEvents
+    var domainContext: DomainContext {
+        DomainContext(core: model.core, session: model, router: router, panelPresence: panelPresence)
+    }
+
+    private static let domains: [any AppDomain.Type] = [
+        HistoryRoot.self, AgentsRoot.self, ItemActions.self, SettingsRoot.self, MenuBarRoot.self, SharingRoot.self,
+    ]
     let questions: QuestionsModel
     let usesTemporaryData: Bool
     private let panel: RequestPanelController
@@ -46,22 +68,30 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let core = MacCore(transport: transport)
         let isFake = transport is FakeTransport
         let model = SessionModel(core: core)
-        let questions = QuestionsModel(core: core, hasInlineTouchIDUnlock: isFake)
+        let presence = PanelPresenceEvents()
+        let questions = QuestionsModel(core: core, hasInlineTouchIDUnlock: isFake, presence: presence)
+        panelPresence = presence
         self.model = model
         self.questions = questions
         usesTemporaryData = temporary
-        panel = RequestPanelController(model: questions, session: model, simulatedTouchID: isFake)
+        panel = RequestPanelController(model: questions, session: model, simulatedTouchID: isFake, presence: presence)
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        model.startEventReader { [weak questions] event in
-            Task { await questions?.receiveEvent(event) }
+        model.startEventReader { [weak questions] json in
+            Task { await questions?.receiveEvent(json) }
+            if let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(json.utf8)) {
+                Task {
+                    for domain in Self.domains { await domain.receive(event) }
+                }
+            }
         }
+        for domain in Self.domains { domain.start(domainContext) }
         panel.start()
         questions.start()
         Task { [questions] in await questions.load() }
-        hotKey = GlobalHotKey { [weak self] in self?.summon(nil) }
+        hotKey = GlobalHotKey(keyCode: UInt32(kVK_ANSI_A), modifiers: UInt32(cmdKey | shiftKey), id: 1) { [weak self] in self?.summon(nil) }
         Task { [model] in await model.load() }
         monitor = NSEvent.addLocalMonitorForEvents(
             matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
@@ -76,6 +106,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        for domain in Self.domains.reversed() { domain.stop() }
+        router.present = nil
         hotKey?.stop()
         hotKey = nil
         questions.stop()

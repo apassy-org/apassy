@@ -50,8 +50,10 @@ struct Client {
 
 impl Client {
     fn new(dir: &Path) -> Self {
-        let config =
-            CString::new(json!({"data_dir": dir, "start_broker": true}).to_string()).unwrap();
+        let config = CString::new(
+            json!({"data_dir": dir, "start_broker": true, "log_decisions": false}).to_string(),
+        )
+        .unwrap();
         let (send, events) = mpsc::channel();
         let mut sender = Box::new(send);
         // SAFETY: config lives through new. The sender lives through free.

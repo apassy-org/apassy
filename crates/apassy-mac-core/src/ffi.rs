@@ -127,9 +127,7 @@ pub unsafe extern "C" fn apassy_mac_call(
             ops::reply(Err(ops::Error::internal()))
         })
     };
-    CString::new(response)
-        .expect("JSON has no NUL bytes")
-        .into_raw()
+    response.into_raw()
 }
 
 /// Erase and free a reply. NULL is permitted.
@@ -142,8 +140,14 @@ pub unsafe extern "C" fn apassy_mac_free_string(s: *mut c_char) {
     if !s.is_null() {
         // SAFETY: the pointer came from `CString::into_raw` and is still live.
         let answer = unsafe { CString::from_raw(s) };
-        answer.into_bytes_with_nul().zeroize();
+        drop(wipe_reply(answer));
     }
+}
+
+fn wipe_reply(answer: CString) -> Vec<u8> {
+    let mut bytes = answer.into_bytes_with_nul();
+    bytes.as_mut_slice().zeroize();
+    bytes
 }
 
 /// Stop the Mac host and free the handle. NULL is permitted.
@@ -165,6 +169,22 @@ pub unsafe extern "C" fn apassy_mac_free(mac: *mut ApassyMac) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn secret_reply_keeps_its_allocation_and_is_wiped_before_free() {
+        let json = br#"{"ok":true,"result":{"value":"sample secret"}}"#;
+        let mut reply = ops::SecretReply::new(json.len());
+        reply.json_mut().copy_from_slice(json);
+        let allocation = reply.json_mut().as_ptr();
+        let pointer = ops::reply(Ok(ops::Reply::Secret(reply))).into_raw();
+        assert_eq!(pointer.cast_const().cast::<u8>(), allocation);
+        // SAFETY: the test owns this live pointer from CString::into_raw.
+        let answer = unsafe { CString::from_raw(pointer) };
+        let wiped = wipe_reply(answer);
+        assert_eq!(wiped.as_ptr(), allocation);
+        assert_eq!(wiped.len(), json.len() + 1);
+        assert!(wiped.iter().all(|byte| *byte == 0));
+    }
 
     #[test]
     fn an_operation_panic_locks_the_vault_and_the_poller_keeps_running() {

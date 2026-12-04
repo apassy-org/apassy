@@ -78,14 +78,31 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
     }
 
     func call(_ request: CoreRequestBytes) async throws -> String {
-        try await call(request, on: queue)
+        try await call(request, on: queue, copy: Self.copyString)
     }
 
     func finishOwnerCheck(_ request: CoreRequestBytes) async throws -> String {
-        try await call(request, on: checkQueue)
+        try await call(request, on: checkQueue, copy: Self.copyString)
     }
 
-    private func call(_ request: CoreRequestBytes, on queue: DispatchQueue) async throws -> String {
+    func callSecret(_ request: CoreRequestBytes) async throws -> SecretReply {
+        try await call(request, on: queue) { response in
+            let bytes = UnsafeRawPointer(response).assumingMemoryBound(to: UInt8.self)
+            return SecretReply(Array(UnsafeBufferPointer(start: bytes, count: strlen(response))))
+        }
+    }
+
+    private static func copyString(_ response: UnsafePointer<CChar>) throws -> String {
+        guard let reply = String(validatingCString: response) else {
+            throw CoreError.transportFailed("The core returned an invalid response.")
+        }
+        return reply
+    }
+
+    private func call<Result: Sendable>(
+        _ request: CoreRequestBytes, on queue: DispatchQueue,
+        copy: @escaping @Sendable (UnsafePointer<CChar>) throws -> Result
+    ) async throws -> Result {
         try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
                 do {
@@ -100,10 +117,7 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
                             throw CoreError.transportFailed("The core did not return a response.")
                         }
                         defer { apassy_mac_free_string(response) }
-                        guard let reply = String(validatingCString: response) else {
-                            throw CoreError.transportFailed("The core returned an invalid response.")
-                        }
-                        return reply
+                        return try copy(response)
                     }
                     continuation.resume(returning: reply)
                 } catch {

@@ -8,7 +8,6 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use apassy::host::owner_prompt::{OwnerPrompt, OwnerPromptEvent};
-use apassy::host::questions::QuestionDesk;
 use apassy::host::{Host, HostOptions, Topic};
 use serde::Deserialize;
 
@@ -24,19 +23,21 @@ pub use ffi::{
 #[derive(Deserialize)]
 struct Config {
     data_dir: Option<String>,
+    host_home: Option<PathBuf>,
+    log_decisions: Option<bool>,
     start_broker: bool,
     #[serde(default)]
     updates: bool,
 }
 
 impl Config {
-    fn options(self) -> Option<HostOptions> {
+    fn options(&self) -> Option<HostOptions> {
         let mut options = HostOptions {
             start_broker: self.start_broker,
             updates: self.updates,
             ..HostOptions::default()
         };
-        if let Some(dir) = self.data_dir {
+        if let Some(dir) = &self.data_dir {
             if dir.contains('\0') {
                 return None;
             }
@@ -55,8 +56,7 @@ impl Config {
 
 struct MacCore {
     host: Arc<Mutex<Host>>,
-    desk: QuestionDesk,
-    owner_prompt: Arc<OwnerPrompt>,
+    domains: Arc<ops::State>,
     messages: mpsc::Sender<Msg>,
     poller: Option<JoinHandle<()>>,
 }
@@ -72,7 +72,21 @@ impl MacCore {
         emit: impl FnMut(&[&str]) + Send + 'static,
         owner_check: Option<impl Fn(OwnerPromptEvent<'_>) + Send + Sync + 'static>,
     ) -> Option<Self> {
-        let options = serde_json::from_str::<Config>(config).ok()?.options()?;
+        let config = serde_json::from_str::<Config>(config).ok()?;
+        let options = config.options()?;
+        if config.host_home.as_ref().is_some_and(|path| {
+            !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0)
+        }) {
+            return None;
+        }
+        if config.log_decisions.unwrap_or(true) {
+            let path = if config.data_dir.is_some() {
+                apassy::decision_log::path_in(&options.data_dir)
+            } else {
+                apassy::decision_log::default_path()
+            };
+            apassy::decision_log::enable(path);
+        }
         let owner_prompt = Arc::new(OwnerPrompt::new(owner_check));
         let (messages, receiver) = mpsc::channel();
         let wake = messages.clone();
@@ -83,17 +97,21 @@ impl MacCore {
             options,
         )
         .ok()?;
-        let desk = QuestionDesk::new(&host, Arc::clone(&owner_prompt));
+        let domains = Arc::new(ops::State::new(&ops::Context {
+            host: &host,
+            owner_prompt: &owner_prompt,
+            host_home: config.host_home.as_deref(),
+        }));
+        let poll_domains = Arc::clone(&domains);
         let host = Arc::new(Mutex::new(host));
         let poll_host = Arc::clone(&host);
         let poller = thread::Builder::new()
             .name("apassy-mac-poll".to_owned())
-            .spawn(move || poll_host_until_stop(poll_host, receiver, emit))
+            .spawn(move || poll_host_until_stop(poll_host, poll_domains, receiver, emit))
             .ok()?;
         Some(Self {
             host,
-            desk,
-            owner_prompt,
+            domains,
             messages,
             poller: Some(poller),
         })
@@ -106,7 +124,7 @@ impl MacCore {
 
 impl Drop for MacCore {
     fn drop(&mut self) {
-        self.desk.shutdown();
+        self.domains.shutdown();
         let _ = self.messages.send(Msg::Stop);
         if let Some(poller) = self.poller.take() {
             let _ = poller.join();
@@ -133,6 +151,7 @@ fn lock_host(host: &Mutex<Host>) -> Result<MutexGuard<'_, Host>, ops::Error> {
 
 fn poll_host_until_stop(
     host: Arc<Mutex<Host>>,
+    domains: Arc<ops::State>,
     messages: mpsc::Receiver<Msg>,
     mut emit: impl FnMut(&[&str]),
 ) {
@@ -153,7 +172,9 @@ fn poll_host_until_stop(
         }
         let polled = catch_unwind(AssertUnwindSafe(|| {
             let mut host = lock_host(&host)?;
-            Ok::<_, ops::Error>(host.poll())
+            let next = host.poll();
+            domains.tick(&host);
+            Ok::<_, ops::Error>(next)
         }));
         delay = match polled {
             Ok(Ok(next)) => next
@@ -173,7 +194,9 @@ fn topic_name(topic: Topic) -> &'static str {
         Topic::Session => "session",
         Topic::Items => "items",
         Topic::Questions => "questions",
+        Topic::History => "history",
         Topic::Agents => "agents",
+        Topic::Devices => "devices",
         Topic::Sync => "sync",
         Topic::Updates => "updates",
         Topic::Settings => "settings",

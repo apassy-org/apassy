@@ -5,6 +5,25 @@ import Foundation
 public actor FakeTransport: CoreTransport {
     public static let fixturePassphrase = "correct horse battery"
 
+    public typealias Handler = @Sendable (isolated FakeTransport, Data) throws -> String
+    public typealias SecretHandler = @Sendable (isolated FakeTransport, Data) throws -> SecretReply
+
+    private struct OperationName: Decodable {
+        let op: String
+    }
+
+    private var handlers: [String: Handler] = [
+        FakeTransport.historyHandlers, FakeTransport.agentsHandlers, FakeTransport.itemsHandlers,
+        FakeTransport.settingsHandlers, FakeTransport.devicesHandlers,
+        FakeTransport.menuBarHandlers, FakeTransport.sharingHandlers,
+    ].reduce(into: [:]) { handlers, domain in
+        for (op, handler) in domain {
+            precondition(handlers[op] == nil, "Duplicate fake operation: \(op)")
+            handlers[op] = handler
+        }
+    }
+    private var secretHandlers: [String: SecretHandler] = [:]
+
     public enum TouchIDOutcome: Sendable {
         case success, cancelled, unavailable
     }
@@ -19,6 +38,8 @@ public actor FakeTransport: CoreTransport {
 
     public nonisolated let events: AsyncStream<String>
     public nonisolated let ownerChecks: AsyncStream<String>
+    private var finishHandlers: [String: Handler] = [:]
+    private var checkSubjects: [String: String] = [:]
     private let ownerContinuation: AsyncStream<String>.Continuation
     private let questionScript: QuestionScript?
     private let answerScopes: [AnswerScope]
@@ -36,7 +57,7 @@ public actor FakeTransport: CoreTransport {
         let ref: Session.Vault
         let passphraseHash: SHA256.Digest
         let touchID: Bool
-        let items: [ItemDetails]
+        var items: [ItemDetails]
     }
 
     private var vaults: [Vault]
@@ -81,11 +102,55 @@ public actor FakeTransport: CoreTransport {
         if state == .unlocked { setState(.locked) }
     }
 
-    public func call(_ bytes: CoreRequestBytes) async throws -> String {
-        let request = try bytes.consume { buffer in
-            try? JSONDecoder().decode(CoreRequest.self, from: Data(buffer.dropLast()))
+    public func register(op: String, handler: @escaping Handler) {
+        handlers[op] = handler
+    }
+
+    /// Only secret calls use this handler.
+    public func registerSecret(op: String, handler: @escaping SecretHandler) {
+        secretHandlers[op] = handler
+    }
+
+    public func registerOwnerCheckFinish(subject: String, handler: @escaping Handler) {
+        finishHandlers[subject] = handler
+    }
+
+    public func emit(topics: [String]) {
+        if let data = try? JSONEncoder().encode(CoreEvent(topics: topics)) {
+            eventContinuation.yield(String(decoding: data, as: UTF8.self))
         }
-        guard let request else {
+    }
+
+    public func call(_ bytes: CoreRequestBytes) async throws -> String {
+        try bytes.consume { buffer in
+            try respond(to: Data(buffer.dropLast()))
+        }
+    }
+
+    public func callSecret(_ bytes: CoreRequestBytes) async throws -> SecretReply {
+        try bytes.consume { buffer in
+            let data = Data(buffer.dropLast())
+            guard let name = try? JSONDecoder().decode(OperationName.self, from: data) else {
+                throw CoreError.invalidInput
+            }
+            if let handler = secretHandlers[name.op] {
+                return try handler(self, data)
+            }
+            guard let handler = handlers[name.op] else { throw CoreError.unavailable }
+            let reply = try handler(self, data)
+            return SecretReply(Array(reply.utf8))
+        }
+    }
+
+    private func respond(to data: Data) throws -> String {
+        let decoder = JSONDecoder()
+        guard let name = try? decoder.decode(OperationName.self, from: data) else {
+            return try failure("invalid_input", "Invalid request.")
+        }
+        if name.op != "owner_check_finish", let handler = handlers[name.op] {
+            return try handler(self, data)
+        }
+        guard let request = try? decoder.decode(CoreRequest.self, from: data) else {
             return try failure("invalid_input", "Invalid request.")
         }
         switch request.op {
@@ -151,6 +216,16 @@ public actor FakeTransport: CoreTransport {
         case "question_later":
             return try success(EmptyResult())
         case "owner_check_finish":
+            if let id = request.checkID, let subject = checkSubjects[id] {
+                guard let handler = finishHandlers[subject] else {
+                    return try failure("unavailable", "No handler can finish this owner check.")
+                }
+                let reply = try handler(self, data)
+                if (try? decoder.decode(CoreEnvelope<EmptyResult>.self, from: Data(reply.utf8)))?.ok == true {
+                    checkSubjects.removeValue(forKey: id)
+                }
+                return reply
+            }
             return try finishCheck(request)
         case "activity":
             return try success(EmptyResult())
@@ -181,8 +256,18 @@ public actor FakeTransport: CoreTransport {
         SHA256.hash(data: Data(text.utf8))
     }
 
-    private var session: Session {
+    var session: Session {
         Session(state: state, vault: active?.ref, touchIDUnlock: active?.touchID ?? false)
+    }
+
+    var activeItems: [ItemDetails] {
+        get { active?.items ?? [] }
+        set {
+            guard let path = active?.ref.path,
+                  let index = vaults.firstIndex(where: { $0.ref.path == path }) else { return }
+            vaults[index].items = newValue
+            active = vaults[index]
+        }
     }
 
     private func setState(_ state: Session.State) {
@@ -196,12 +281,12 @@ public actor FakeTransport: CoreTransport {
         eventContinuation.yield(#"{"topics":["session"]}"#)
     }
 
-    private func success<Result: Codable>(_ result: Result) throws -> String {
+    func success<Result: Codable>(_ result: Result) throws -> String {
         let envelope = CoreEnvelope(ok: true, result: result, error: nil)
         return String(decoding: try JSONEncoder().encode(envelope), as: UTF8.self)
     }
 
-    private func failure(_ code: String, _ message: String) throws -> String {
+    func failure(_ code: String, _ message: String) throws -> String {
         let envelope = CoreEnvelope<EmptyResult>(
             ok: false, result: nil, error: CoreFailure(code: code, message: message)
         )
@@ -297,7 +382,7 @@ public actor FakeTransport: CoreTransport {
             allowPassphrase: true, error: error
         )
         self.check = check
-        emit(.check(check))
+        emitOwnerCheck(.check(check))
         eventContinuation.yield(#"{"topics":["questions"]}"#)
     }
 
@@ -316,7 +401,7 @@ public actor FakeTransport: CoreTransport {
         }
         if let check, check.question == question.id {
             self.check = nil
-            emit(.cancel(check.checkID))
+            emitOwnerCheck(.cancel(check.checkID))
         }
         closed.insert(ClosedQuestion(
             id: question.id, agent: question.agent, kind: kind,
@@ -327,7 +412,15 @@ public actor FakeTransport: CoreTransport {
         eventContinuation.yield(#"{"topics":["questions"]}"#)
     }
 
-    private func emit(_ event: OwnerCheckEvent) {
+    public func emitOwnerCheck(_ event: OwnerCheckEvent) {
+        switch event {
+        case .check(let check) where check.subject != "question":
+            checkSubjects[check.checkID] = check.subject
+        case .cancel(let checkID):
+            checkSubjects.removeValue(forKey: checkID)
+        default:
+            break
+        }
         if let data = try? JSONEncoder().encode(event) {
             ownerContinuation.yield(String(decoding: data, as: UTF8.self))
         }

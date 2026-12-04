@@ -13,12 +13,16 @@ pub enum Topic {
     Session,
     Items,
     Questions,
+    History,
     Agents,
+    Devices,
     Sync,
     Updates,
     Settings,
 }
 
+#[cfg(feature = "vault")]
+pub mod agents;
 #[cfg(feature = "vault")]
 pub(crate) mod auto_lock;
 #[cfg(feature = "vault")]
@@ -35,7 +39,13 @@ use crate::sync as relay_api;
 #[path = "../../tests/common/fake_relay.rs"]
 pub(crate) mod fake_relay;
 #[cfg(feature = "vault")]
+pub mod history;
+#[cfg(feature = "vault")]
 pub mod inbox;
+#[cfg(feature = "vault")]
+pub mod item_edit;
+#[cfg(feature = "vault")]
+pub mod menu;
 #[cfg(feature = "vault")]
 pub(crate) mod node;
 #[cfg(feature = "vault")]

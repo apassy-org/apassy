@@ -1,14 +1,18 @@
 import Carbon
 
-private let hotKeyID = EventHotKeyID(signature: 0x41505359, id: 1) // APSY
+private let hotKeySignature: OSType = 0x41505359 // APSY
 
 // Main-actor isolation makes the box Sendable, so the Carbon handler can pass
 // it into `MainActor.assumeIsolated` without sending the raw pointer.
 @MainActor
 private final class HotKeyCallback {
+    nonisolated let id: UInt32
     let action: @MainActor () -> Void
 
-    init(_ action: @escaping @MainActor () -> Void) { self.action = action }
+    init(id: UInt32, action: @escaping @MainActor () -> Void) {
+        self.id = id
+        self.action = action
+    }
 }
 
 private func hotKeyHandler(
@@ -21,10 +25,10 @@ private func hotKeyHandler(
         nil, MemoryLayout<EventHotKeyID>.size, nil, &identity
     )
     guard status == noErr else { return status }
-    guard identity.signature == hotKeyID.signature, identity.id == hotKeyID.id else {
+    let callback = Unmanaged<HotKeyCallback>.fromOpaque(userData).takeUnretainedValue()
+    guard identity.signature == hotKeySignature, identity.id == callback.id else {
         return OSStatus(eventNotHandledErr)
     }
-    let callback = Unmanaged<HotKeyCallback>.fromOpaque(userData).takeUnretainedValue()
     MainActor.assumeIsolated { callback.action() }
     return noErr
 }
@@ -35,8 +39,9 @@ final class GlobalHotKey {
     private var handler: EventHandlerRef?
     private var key: EventHotKeyRef?
 
-    init?(action: @escaping @MainActor () -> Void) {
-        callback = HotKeyCallback(action)
+    init?(keyCode: UInt32, modifiers: UInt32, id: UInt32, action: @escaping @MainActor () -> Void) {
+        callback = HotKeyCallback(id: id, action: action)
+        let hotKeyID = EventHotKeyID(signature: hotKeySignature, id: id)
         var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         // The stored callback outlives the Carbon handler. Main-actor teardown
         // removes the handler before Swift releases the callback.
@@ -47,7 +52,7 @@ final class GlobalHotKey {
         guard status == noErr else { return nil }
 
         guard RegisterEventHotKey(
-            UInt32(kVK_ANSI_A), UInt32(cmdKey | shiftKey), hotKeyID, GetApplicationEventTarget(), 0, &key
+            keyCode, modifiers, hotKeyID, GetApplicationEventTarget(), 0, &key
         ) == noErr else {
             stop()
             return nil

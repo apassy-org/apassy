@@ -99,11 +99,15 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
             switch (name, event) {
             case ("check", .check(let check)):
                 #expect(check.question == question.id)
+                #expect(check.subject == "question")
+                #expect(check.item == nil)
                 #expect(check.attempt == 1)
                 #expect(check.method == .touchID)
                 #expect(check.error == nil)
             case ("check_passphrase", .check(let check)):
                 #expect(check.question == question.id)
+                #expect(check.subject == "question")
+                #expect(check.item == nil)
                 #expect(check.attempt == 1)
                 #expect(check.method == .passphrase)
                 #expect(check.error == .touchIDFailed)
