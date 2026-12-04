@@ -308,6 +308,7 @@ struct PollChanges {
 
 /// Uses its own vault reference, so checks and file writes never lock the host.
 pub struct AgentDesk {
+    log_cache: Mutex<DecisionLogCache>,
     _temporary_home: Option<tempfile::TempDir>,
     vault: SharedVault,
     prompt: Arc<OwnerPrompt>,
@@ -334,7 +335,7 @@ impl AgentDesk {
             .flatten();
         let home = host_home.or_else(|| temporary_home.as_ref().map(tempfile::TempDir::path));
         let paths = home.and_then(temporary_path).and_then(|home| {
-            let program = program_directory(&home)?;
+            let program = program_directory()?;
             Some(SetupPaths::in_home(home, program))
         });
         let waker = Arc::clone(&host.waker);
@@ -349,6 +350,7 @@ impl AgentDesk {
         };
         Self {
             _temporary_home: temporary_home,
+            log_cache: Mutex::default(),
             vault: host.session.shared_vault(),
             prompt,
             gate: host.owner_gate(),
@@ -425,11 +427,8 @@ impl AgentDesk {
         let mut activity = activity.remove(&id).unwrap_or_default();
         let checklist = self.checklist(&agent, host, activity.first.as_ref());
         if let Some(first) = &mut activity.first {
-            first.log_at = decision_log::enabled_path()
-                .map(decision_log::read)
-                .unwrap_or_default()
-                .iter()
-                .any(|line| line.agent_id == id && line.at == first.at && line.request == "run")
+            first.log_at = lock(&self.log_cache)
+                .contains_run(id, first.at)
                 .then_some(first.at);
         }
 
@@ -457,7 +456,8 @@ impl AgentDesk {
         });
         let config_path = host.setup().zip(self.paths.as_ref()).map(|(host, paths)| {
             let (path, _) = paths.config_files(host);
-            path.display().to_string()
+            let relative = path.strip_prefix(&paths.home).unwrap_or(&path);
+            Path::new("~").join(relative).display().to_string()
         });
         Ok(AgentDetail {
             id,
@@ -521,6 +521,9 @@ impl AgentDesk {
             return Err(AgentError::new("invalid_input", "Type a valid agent name."));
         }
         let mut setups = lock(&self.setups);
+        if let Some(slot) = &mut setups.slot {
+            slot.expire_token(&self.vault, Instant::now());
+        }
         if setups.stopping
             || setups
                 .worker
@@ -598,7 +601,7 @@ impl AgentDesk {
             .ok_or_else(|| {
                 AgentError::new("not_found", "This agent setup is no longer available.")
             })?;
-        slot.expire_token();
+        slot.expire_token(&self.vault, Instant::now());
         if slot.token.is_some()
             && !lock(&self.vault)
                 .as_ref()
@@ -619,7 +622,7 @@ impl AgentDesk {
         let mut setups = lock(&self.setups);
         if let Some(slot) = setups.slot.as_mut().filter(|slot| slot.id == id) {
             slot.finished = true;
-            slot.token = None;
+            slot.discard_unread(&self.vault);
             if slot.phase == SetupPhase::Checking {
                 slot.cancel.cancel();
                 slot.phase = SetupPhase::Cancelled;
@@ -636,7 +639,7 @@ impl AgentDesk {
             if let Some(slot) = &mut setups.slot {
                 slot.cancel.cancel();
                 slot.finished = true;
-                slot.token = None;
+                slot.discard_unread(&self.vault);
             }
             setups.worker.take()
         };
@@ -646,10 +649,14 @@ impl AgentDesk {
     }
 
     pub fn tick(&self) {
-        if let Some(slot) = &mut lock(&self.setups).slot {
-            slot.expire_token();
-        }
         let now = Instant::now();
+        let expired = lock(&self.setups)
+            .slot
+            .as_mut()
+            .is_some_and(|slot| slot.expire_token(&self.vault, now));
+        if expired {
+            (self.waker)(Topic::Agents);
+        }
         {
             let mut poll = lock(&self.poll);
             if !poll.incomplete
@@ -809,13 +816,80 @@ impl AgentDesk {
 }
 
 impl SetupSlot {
-    fn expire_token(&mut self) {
-        if self
-            .token_until
-            .is_some_and(|until| Instant::now() >= until)
-        {
-            self.token = None;
+    fn complete(&mut self, vault: &SharedVault, id: u64, token: Option<Zeroizing<String>>) {
+        if token.is_some() && self.finished {
+            self.revoke_unclaimed(vault, id);
+            return;
         }
+        self.phase = SetupPhase::Done;
+        self.agent_id = Some(id);
+        self.token_until = token.as_ref().map(|_| Instant::now() + TOKEN_LIMIT);
+        self.token = token;
+    }
+
+    fn expire_token(&mut self, vault: &SharedVault, now: Instant) -> bool {
+        if self.token.is_some() && self.token_until.is_some_and(|until| now >= until) {
+            self.discard_unread(vault);
+            return true;
+        }
+        false
+    }
+
+    fn discard_unread(&mut self, vault: &SharedVault) {
+        if self.token.take().is_some()
+            && let Some(id) = self.agent_id
+        {
+            self.revoke_unclaimed(vault, id);
+        }
+    }
+
+    fn revoke_unclaimed(&mut self, vault: &SharedVault, id: u64) {
+        self.token_until = None;
+        self.agent_id = None;
+        self.phase = SetupPhase::Cancelled;
+        if let Err(error) = revoke_in_epoch(vault, self.epoch, id) {
+            self.phase = SetupPhase::Failed;
+            self.error = Some(error);
+        }
+    }
+}
+
+fn revoke_in_epoch(vault: &SharedVault, epoch: [u8; 32], id: u64) -> Result<()> {
+    with_vault(vault, |vault| {
+        if vault.epoch() != epoch {
+            return Err(cancelled());
+        }
+        Ok(vault.revoke_agent(id)?)
+    })
+}
+
+#[derive(Default)]
+struct DecisionLogCache {
+    path: Option<PathBuf>,
+    stamps: [Option<(u64, SystemTime)>; 2],
+    runs: BTreeSet<(u64, u64)>,
+}
+
+impl DecisionLogCache {
+    fn contains_run(&mut self, id: u64, at: u64) -> bool {
+        let Some(path) = decision_log::enabled_path().map(Path::to_path_buf) else {
+            *self = Self::default();
+            return false;
+        };
+        let stamps = [path.clone(), decision_log::rotated(&path)].map(|file| {
+            let metadata = fs::symlink_metadata(file).ok()?;
+            Some((metadata.len(), metadata.modified().ok()?))
+        });
+        if self.path.as_ref() != Some(&path) || self.stamps != stamps {
+            self.runs = decision_log::read(&path)
+                .into_iter()
+                .filter(|line| line.request == "run")
+                .map(|line| (line.agent_id, line.at))
+                .collect();
+            self.path = Some(path);
+            self.stamps = stamps;
+        }
+        self.runs.contains(&(id, at))
     }
 }
 
@@ -943,13 +1017,8 @@ impl SetupWork {
         if let Some(slot) = setups.slot.as_mut().filter(|slot| slot.id == self.id) {
             match result {
                 Ok((id, token)) => {
-                    slot.phase = SetupPhase::Done;
-                    slot.agent_id = Some(id);
-                    if !slot.finished {
-                        slot.token = token;
-                        slot.token_until = Some(Instant::now() + TOKEN_LIMIT);
-                    }
-                    if self.host == AgentHost::Other {
+                    slot.complete(&self.vault, id, token);
+                    if self.host == AgentHost::Other && slot.phase == SetupPhase::Done {
                         slot.mcp_command = self
                             .paths
                             .as_ref()
@@ -971,6 +1040,10 @@ impl SetupWork {
     }
 
     fn perform(&self) -> Result<(u64, Option<Zeroizing<String>>)> {
+        let managed = self.host.setup().zip(self.paths.as_ref());
+        if let Some((host, paths)) = managed {
+            with_vault(&self.vault, |vault| self.check_conflict(vault, host, paths))?;
+        }
         let action = OwnerAction::RegisterSetupAgent {
             name: self.name.clone(),
         };
@@ -1022,24 +1095,12 @@ impl SetupWork {
 
         // Keeping this vault session open through commit makes rollback independent of
         // a lock or vault switch. The host mutex is not needed for this work.
-        let managed = self.host.setup().zip(self.paths.as_ref());
         with_vault(&self.vault, |vault| {
             if vault.epoch() != self.epoch {
                 return Err(cancelled());
             }
-            let connections = Connections::read(self.paths.as_ref());
-            if let Some((host, _)) = managed {
-                let current = match host {
-                    SetupHost::Claude => connections.claude,
-                    SetupHost::Codex => connections.codex,
-                };
-                if current.is_some_and(|id| {
-                    vault.list_agents().is_ok_and(|agents| {
-                        agents.iter().any(|agent| agent.id == id && !agent.revoked)
-                    })
-                }) {
-                    return Err(config_failure("config_conflict"));
-                }
+            if let Some((host, paths)) = managed {
+                self.check_conflict(vault, host, paths)?;
             }
             let (agent, token) =
                 OwnerSession::register_setup_agent_in(vault, &self.name, true, proof)
@@ -1082,6 +1143,35 @@ impl SetupWork {
                 }
             }
         })
+    }
+
+    fn check_conflict(&self, vault: &Vault, host: SetupHost, paths: &SetupPaths) -> Result<()> {
+        if vault.epoch() != self.epoch {
+            return Err(cancelled());
+        }
+        let connections = Connections::read(Some(paths));
+        let current = match host {
+            SetupHost::Claude => connections.claude,
+            SetupHost::Codex => connections.codex,
+        };
+        if let Some(id) = current
+            && vault
+                .list_agents()?
+                .iter()
+                .any(|agent| agent.id == id && !agent.revoked)
+        {
+            return Err(config_failure("config_conflict"));
+        }
+        let (config, _) = paths.config_files(host);
+        let wrapper = paths.wrapper(host, "mcp");
+        let existing = match host {
+            SetupHost::Claude => write::claude_server_present(&config, &wrapper),
+            SetupHost::Codex => write::read_optional_config(&config).and_then(|current| {
+                write::codex_section_present(&current, &write::codex_section(&wrapper))
+            }),
+        };
+        existing.map_err(|error| config_failure(error.code.unwrap_or("failed")))?;
+        Ok(())
     }
 }
 
@@ -1188,14 +1278,74 @@ fn temporary_path(home: &Path) -> Option<PathBuf> {
         .then_some(home)
 }
 
-fn program_directory(home: &Path) -> Option<PathBuf> {
+fn program_directory() -> Option<PathBuf> {
     // The FFI integration tests provide synthetic helpers in their own temporary
     // home. This is absent from release builds.
     #[cfg(all(debug_assertions, feature = "insecure-test-kdf"))]
     if let Some(path) = std::env::var_os("APASSY_TEST_AGENT_PROGRAM_DIR") {
-        let path = fs::canonicalize(path).ok()?;
-        return path.starts_with(home).then_some(path);
+        return temporary_path(Path::new(&path));
     }
-    let _ = home;
     crate::agent_hosts::program_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_write_and_expired_other_token_revoke_the_agent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut vault = Vault::create(
+            &directory.path().join("test.apassy"),
+            "synthetic passphrase",
+        )
+        .unwrap();
+        let (cancelled, cancelled_token) = vault.register_agent("cancelled setup").unwrap();
+        let (expired, expired_token) = vault.register_agent("expired setup").unwrap();
+        let epoch = vault.epoch();
+        let vault = Arc::new(Mutex::new(Some(vault)));
+        let mut slot = SetupSlot {
+            id: String::new(),
+            epoch,
+            cancel: AuthCancel::new(),
+            phase: SetupPhase::Writing,
+            agent_id: None,
+            error: None,
+            token: None,
+            token_until: None,
+            mcp_command: None,
+            finished: true,
+        };
+        slot.complete(
+            &vault,
+            cancelled.id,
+            Some(Zeroizing::new(cancelled_token.expose().to_owned())),
+        );
+        assert!(slot.phase == SetupPhase::Cancelled && slot.token.is_none());
+        assert!(
+            with_vault(&vault, |vault| Ok(vault
+                .list_agents()?
+                .iter()
+                .any(|agent| agent.id == cancelled.id && agent.revoked)))
+            .unwrap()
+        );
+
+        slot.finished = false;
+        slot.phase = SetupPhase::Writing;
+        slot.complete(
+            &vault,
+            expired.id,
+            Some(Zeroizing::new(expired_token.expose().to_owned())),
+        );
+        assert!(slot.phase == SetupPhase::Done && slot.token.is_some());
+        assert!(slot.expire_token(&vault, slot.token_until.unwrap()));
+        assert!(slot.phase == SetupPhase::Cancelled && slot.token.is_none());
+        assert!(
+            with_vault(&vault, |vault| Ok(vault
+                .list_agents()?
+                .iter()
+                .all(|agent| agent.revoked)))
+            .unwrap()
+        );
+    }
 }
