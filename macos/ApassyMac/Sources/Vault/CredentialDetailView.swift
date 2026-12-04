@@ -346,14 +346,7 @@ private struct CredentialDetailForm: View {
                     Text("Environment")
                     if let note = access.environmentNote { Text(note) }
                 }
-                .disabled(!access.canChooseEnvironment)
-                LabeledContent {
-                    Text(access.hosts.count == 1 ? access.hosts[0] : access.hosts.isEmpty ? "Not set" : "\(access.hosts.count) hosts")
-                        .help(access.hosts.joined(separator: ", "))
-                } label: {
-                    Text("Hosts and Risk")
-                    if let note = access.hostsNote { Text(note) }
-                }
+                HostsAndRiskRow(detail: detail, access: access)
                 if let declaration = access.declaration {
                     LabeledContent("Declaration", value: declaration)
                 }

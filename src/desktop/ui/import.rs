@@ -27,26 +27,26 @@ pub(crate) struct ImportState {
     /// The path as the owner typed it.
     pub(crate) path: String,
     /// The export file that the preview came from.
-    file: Option<PathBuf>,
-    preview: Option<ImportPreview>,
+    pub(crate) file: Option<PathBuf>,
+    pub(crate) preview: Option<ImportPreview>,
     /// One flag for each item of the preview.
-    selected: Vec<bool>,
+    pub(crate) selected: Vec<bool>,
     /// Why the last read failed.
-    error: Option<String>,
-    report: Option<Report>,
+    pub(crate) error: Option<String>,
+    pub(crate) report: Option<Report>,
 }
 
 /// The result of one import.
 #[derive(Debug)]
-struct Report {
-    imported: usize,
+pub(crate) struct Report {
+    pub(crate) imported: usize,
     /// Title and reason of each item that did not go into the vault.
-    failed: Vec<(String, String)>,
-    file: Option<PathBuf>,
+    pub(crate) failed: Vec<(String, String)>,
+    pub(crate) file: Option<PathBuf>,
     /// The result of "Delete the export file".
-    deleted: Option<Result<(), String>>,
+    pub(crate) deleted: Option<Result<(), String>>,
     /// The vault has duplicates after the import: the result offers "Find Duplicates…".
-    duplicates: bool,
+    pub(crate) duplicates: bool,
 }
 
 impl ImportState {
@@ -144,7 +144,7 @@ impl ImportState {
     }
 
     /// Delete the export file of the last import.
-    fn delete_file(&mut self) {
+    pub(crate) fn delete_file(&mut self) {
         let Some(report) = &mut self.report else {
             return;
         };

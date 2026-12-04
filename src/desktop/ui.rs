@@ -73,7 +73,7 @@ mod detail_rows;
 pub(crate) mod devices;
 /// Find duplicates and merge them (`src/vault/dedup.rs`).
 #[cfg(feature = "vault")]
-mod duplicates;
+pub(crate) mod duplicates;
 #[cfg(feature = "vault")]
 pub(crate) mod files;
 /// First credential actions, with optional agent setup.
@@ -96,7 +96,7 @@ mod logs;
 pub(crate) mod mail_tasks;
 /// New credential entry points and local paste detection.
 #[cfg(feature = "vault")]
-mod new_credential;
+pub(crate) mod new_credential;
 /// The lifecycle of the Mac's own node in the window (ADR 0037).
 #[cfg(all(test, feature = "vault"))]
 mod node_tests;

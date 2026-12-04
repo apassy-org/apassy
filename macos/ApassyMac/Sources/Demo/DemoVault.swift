@@ -72,6 +72,9 @@ actor DemoVault: DemoArea {
     private var order = "newest"
     private var changes: UInt64 = 0
     private var undo: (label: String, folders: [UInt64: [String]])?
+    /// The import of `organize.rs`: the step and the switches of the preview.
+    private var importStep: (read: Bool, report: ImportAnswer.Report?) = (false, nil)
+    private var declarations: Set<UInt64> = []
 
     init() {
         let uses: [ItemDetail.Use] = [
@@ -118,6 +121,10 @@ actor DemoVault: DemoArea {
             Item(id: 14, name: "AWS root", kind: "login", username: "root@example.com", website: "https://console.aws.amazon.com",
                  folders: ["infra"], daysAgo: 90, environment: "production", otp: true, alwaysAsk: true),
         ]
+        // A pair that "Find Duplicates" names: the same login twice.
+        items.append(Item(id: 15, name: "GitHub (old laptop)", kind: "login", username: "octo@example.com",
+                          website: "github.com", daysAgo: 200))
+        if CommandLine.arguments.contains("-ApassyDemoEmpty") { items = [] }
         if CommandLine.arguments.contains("-ApassyDemoRevealed") {
             for index in items.indices { items[index].revealed = true }
         }
@@ -200,7 +207,7 @@ actor DemoVault: DemoArea {
             changes += 1
             return .ok([:])
         default:
-            return nil
+            return organize(method, request)
         }
     }
 
@@ -368,15 +375,23 @@ actor DemoVault: DemoArea {
     }
 
     private func add(_ request: JSONValue) -> DemoReply {
+        guard let name = request["name"].string, !name.trimmingCharacters(in: .whitespaces).isEmpty else {
+            return .fail("invalid_input", "Type a name.")
+        }
         let id = (items.map(\.id).max() ?? 0) + 1
-        let login = request["kind"].string == "login"
-        var item = Item(id: id, name: request["name"].string ?? "", kind: login ? "login" : "api_key", daysAgo: 0)
+        var item = Item(id: id, name: name, kind: request["kind"].string ?? "api_key", daysAgo: 0)
         item.username = request["username"].string ?? ""
         item.website = request["website"].string ?? ""
+        item.host = request["host"].string ?? ""
+        item.databaseName = request["database_name"].string ?? ""
+        item.service = request["service"].string ?? ""
+        item.project = request["project"].string ?? ""
+        item.notes = request["notes"].string ?? ""
+        item.otp = !(request["otp"].string ?? "").isEmpty
         item.folders = request["folder"].string.map { [$0] } ?? []
         items.append(item)
         changes += 1
-        return .encode(Added(id: id))
+        return .encode(AddedItem(id: id, folder: request["folder"].string))
     }
 
     private func update(_ request: JSONValue) -> DemoReply {
@@ -457,3 +472,275 @@ actor DemoVault: DemoArea {
         return found
     }
 }
+
+// MARK: Organizing (`src/desktop/headless/organize.rs`)
+
+extension DemoVault {
+    fileprivate func organize(_ method: String, _ request: JSONValue) -> DemoReply? {
+        let id = request["id"].uint64
+        switch method {
+        case "new_form":
+            return newForm(request["kind"].string ?? "api_key")
+        case "detect_paste":
+            return .encode(detectPaste(request["text"].string ?? "").detection)
+        case "add_pasted":
+            return addPasted(request)
+        case "create_folder":
+            guard let name = request["name"].string?.trimmingCharacters(in: .whitespaces), !name.isEmpty else {
+                return .fail("invalid_input", "Type a name.")
+            }
+            let parent = request["parent"].string
+            guard !folders.contains(where: { $0.parent == parent && $0.name.lowercased() == name.lowercased() }) else {
+                return .fail("invalid_input", "A folder with this name is already there.")
+            }
+            let uuid = "folder-\(folders.count + 1)"
+            folders.append(Folder(uuid: uuid, parent: parent, name: name, position: Int64(folders.count)))
+            changes += 1
+            return .encode(FolderCreated(uuid: uuid))
+        case "rename_folder":
+            guard let index = folders.firstIndex(where: { $0.uuid == request["uuid"].string }) else { return folderGone }
+            folders[index].name = request["name"].string ?? folders[index].name
+            changes += 1
+            return .ok([:])
+        case "move_folder":
+            guard let uuid = request["uuid"].string, let index = folders.firstIndex(where: { $0.uuid == uuid }) else { return folderGone }
+            let parent = request["parent"].string
+            if let parent, subtree(uuid).contains(parent) { return .fail("invalid_input", "A folder cannot move into itself.") }
+            folders[index].parent = parent
+            changes += 1
+            return .ok([:])
+        case "delete_folder":
+            guard let uuid = request["uuid"].string, let folder = folders.first(where: { $0.uuid == uuid }) else { return folderGone }
+            for index in folders.indices where folders[index].parent == uuid { folders[index].parent = folder.parent }
+            for index in items.indices where items[index].folders.contains(uuid) {
+                items[index].folders.removeAll { $0 == uuid }
+                if let parent = folder.parent, !items[index].folders.contains(parent) { items[index].folders.append(parent) }
+            }
+            folders.removeAll { $0.uuid == uuid }
+            changes += 1
+            return .encode(FolderDeleted(parent: folder.parent))
+        case "import_read":
+            importStep = (true, nil)
+            return .encode(importAnswer())
+        case "import_run":
+            let chosen: [UInt64] = if case .array(let ids) = request["selected"] { ids.compactMap(\.uint64) } else { [] }
+            for index in chosen where index < 3 {
+                let title = ["Stripe test key", "Stripe copy", "Deploy key"][Int(index)]
+                items.append(Item(id: (items.map(\.id).max() ?? 0) + 1, name: title, kind: index == 2 ? "ssh_key" : "api_key",
+                                  service: index == 2 ? "" : "Stripe", daysAgo: 0))
+            }
+            importStep = (false, .init(imported: chosen.filter { $0 < 3 }.count,
+                                       failed: chosen.contains(3) ? [.init(title: "Visa", reason: "A credit card has no field that Apassy keeps.")] : [],
+                                       file: "/Users/demo/Downloads/1PasswordExport.1pux", deleted: nil, deleteError: nil, duplicates: true))
+            changes += 1
+            return .encode(importAnswer())
+        case "import_delete_file":
+            importStep.report?.deleted = true
+            return .encode(importAnswer())
+        case "import_close":
+            importStep = (false, nil)
+            return .ok([:])
+        case "duplicates":
+            return .encode(DuplicateGroups(groups: duplicateGroups()))
+        case "merge_duplicates", "merge_identical":
+            for group in duplicateGroups() where method == "merge_identical" ? group.identical : group.group == request["group"].uint64 {
+                let keep = request["keep"].uint64 ?? group.keep ?? group.ids[0]
+                for other in group.ids where other != keep { set(other) { $0.archived = true } }
+            }
+            return .encode(DuplicateGroups(groups: duplicateGroups()))
+        case "hosts_and_risk":
+            guard let item = find(id) else { return gone }
+            let declared = item.environment != nil || declarations.contains(item.id)
+            return .encode(HostsAndRisk(
+                note: "Agents never receive a secret value. They ask Apassy to run a command or to call an API, and Apassy decides.",
+                declaration: declared
+                    ? .init(set: true, subtitle: "\(item.service.isEmpty ? "Project" : "\(item.service) · project") \(item.project.isEmpty ? "personal" : item.project)",
+                            value: "\((item.environment ?? "production").capitalized) · \(item.environment == "production" ? "high" : "medium") risk")
+                    : .init(set: false, subtitle: "Every agent run with this credential waits for you.", value: "Not set"),
+                variable: .init(value: item.variable ?? "Automatic"),
+                connector: item.kind == "api_key" ? .init(value: "None") : nil
+            ))
+        case "declaration_form":
+            guard let item = find(id) else { return gone }
+            let environment = request["environment"].string ?? item.environment ?? "production"
+            let stripe = DeclarationForm.Provider(id: "stripe", label: "Stripe", knownHosts: ["api.stripe.com", "files.stripe.com"])
+            return .encode(DeclarationForm(
+                id: item.id, stored: item.environment != nil, hasSuggestion: !item.service.isEmpty, project: item.project,
+                provider: item.service == "Stripe" ? "stripe" : nil, environment: environment,
+                risk: environment == "production" ? "high" : "medium", scope: "read-write", reversibility: "partial",
+                suggestedProvider: item.service == "Stripe" ? "stripe" : nil,
+                suggested: .init(environment: .init(value: "production", conflict: false, reason: "The key starts with sk_live_."),
+                                 risk: nil, scope: nil, reversibility: nil),
+                options: .init(environment: ["local", "development", "staging", "production"], risk: ["low", "medium", "high"],
+                               scope: ["read-only", "read-write", "admin"], reversibility: ["reversible", "partial", "irreversible"]),
+                providers: [
+                    .init(id: "anthropic", label: "Anthropic", knownHosts: ["api.anthropic.com"]),
+                    .init(id: "github", label: "GitHub", knownHosts: ["api.github.com"]),
+                    stripe,
+                ],
+                reasons: ["The key starts with sk_live_: a live Stripe key."],
+                acceptance: "Suggested declarations saved without a change: 7 of 9 (78%). Changed fields: environment 1, risk 1."
+            ))
+        case "save_declaration":
+            guard let item = find(id) else { return gone }
+            guard !(request["project"].string ?? "").trimmingCharacters(in: .whitespaces).isEmpty else {
+                return .fail("invalid_input", "Type the project name.")
+            }
+            let environment = request["environment"].string
+            return .ownerCheck(action: "Save the declaration of “\(item.name)”. The bouncer uses it for each agent request.") {
+                await self.set(item.id) { $0.environment = environment; $0.confirmed = true; $0.project = request["project"].string ?? "" }
+            }
+        case "variable_form":
+            guard let item = find(id) else { return gone }
+            return .encode(VariableForm(
+                id: item.id, envName: item.variable ?? "", field: item.secretField.name,
+                fields: [.init(name: item.secretField.name, label: item.secretField.label)],
+                placeholder: !item.hosts.isEmpty, hosts: item.hosts.joined(separator: ", "), hasBinding: item.variable != nil,
+                placeholderHint: "The program gets a placeholder with the form of the key. Apassy puts the real value into HTTPS requests to these hosts and their subdomains, and nowhere else.",
+                realValueHint: "The program gets the real value. It can print it, save it, or send it to any host. The output shows [apassy:NAME] in place of the value."
+            ))
+        case "save_variable":
+            guard let item = find(id) else { return gone }
+            let name = request["env_name"].string ?? ""
+            if name == "PATH" || name.hasPrefix("DYLD_") {
+                return .fail("invalid_input", "Use A-Z, 0-9, and _ and start with a letter or _. System names such as PATH or DYLD_* are not permitted.")
+            }
+            return .ownerCheck(action: "Save the command settings of “\(item.name)”. They decide which secret a process gets.") {
+                await self.set(item.id) { $0.variable = name.isEmpty ? nil : name }
+            }
+        case "remove_variable":
+            guard let id else { return gone }
+            return mutate(id) { $0.variable = nil }
+        case "connector_form":
+            guard let item = find(id) else { return gone }
+            return .encode(ConnectorForm(id: item.id, profile: "Reporting API v0", baseUrl: "", hasConnector: false))
+        case "save_connector":
+            guard let item = find(id) else { return gone }
+            guard let url = request["base_url"].string, url.hasPrefix("https://") || url.hasPrefix("http://127.0.0.1") || url.hasPrefix("http://localhost") else {
+                return .fail("invalid_input", "Use https://, or http:// on this computer only.")
+            }
+            return .ownerCheck(action: "Save the connector of “\(item.name)”. It decides where the token goes.") {}
+        case "remove_connector":
+            return .ok([:])
+        default:
+            return nil
+        }
+    }
+
+    private var folderGone: DemoReply { .fail("not_found", "The folder is gone. Another Mac may have deleted it.") }
+
+    private func newForm(_ kind: String) -> DemoReply {
+        typealias Input = NewForm.Input
+        let fields: [Input] = switch kind {
+        case "login": [Input(key: "username", label: "Username", optional: false), Input(key: "website", label: "Website", optional: true)]
+        case "database": [Input(key: "username", label: "Username", optional: false), Input(key: "host", label: "Host", optional: false),
+                          Input(key: "database_name", label: "Database", optional: false)]
+        case "ssh_key": [Input(key: "public_label", label: "Public key", optional: true)]
+        case "custom": [Input(key: "field_name", label: "Field name", optional: false)]
+        default: []
+        }
+        let secrets: [Input] = switch kind {
+        case "login", "database": [Input(key: "password", label: "Password", optional: false)]
+        case "ssh_key": [Input(key: "private_key", label: "Private key", optional: false), Input(key: "key_passphrase", label: "Key passphrase", optional: true)]
+        case "custom": [Input(key: "custom_value", label: "Secret value", optional: false)]
+        default: [Input(key: "token", label: "Token", optional: false)]
+        }
+        let placeholder = ["login": "GitHub", "api_key": "Stripe live key", "ssh_key": "Deploy key", "database": "Production Postgres"][kind] ?? "Webhook secret"
+        return .encode(NewForm(kind: kind, kindLabel: kind, namePlaceholder: placeholder, fields: fields, secrets: secrets,
+                               otp: kind == "login", otpLabel: "One-time password"))
+    }
+
+    /// A small detection: `KEY=value` lines, a database URL, or one key. The rows have
+    /// no value; the mask keeps only a known prefix.
+    private func detectPaste(_ text: String) -> (detection: PasteDetection, rows: [PastedRow]) {
+        let providers: [(prefix: String, label: String, host: String)] = [
+            ("sk-ant-", "Anthropic", "api.anthropic.com"), ("sk_test_", "Stripe", "api.stripe.com"),
+            ("sk_live_", "Stripe", "api.stripe.com"), ("re_", "Resend", "api.resend.com"), ("sntrys_", "Sentry", "sentry.io"),
+        ]
+        func row(_ line: Int, _ variable: String?, _ value: String) -> (PastedRow, String) {
+            let provider = providers.first { value.hasPrefix($0.prefix) }
+            let isURL = value.contains("://")
+            let title = provider.map { "\($0.label) \(variable?.contains("SECRET") == true ? "secret key" : "API key")" }
+                ?? (isURL ? "Billing database" : variable.map { $0.replacingOccurrences(of: "_", with: " ").capitalized } ?? "Credential")
+            let mask = provider.map { "\($0.prefix)••••••••" } ?? (isURL ? "postgres://••••••••" : "••••••••")
+            let pasted = PastedRow(
+                key: "\(line)|\(variable ?? "")|\(title)", title: title, kind: isURL ? "database" : provider == nil ? "custom" : "api_key",
+                provider: provider?.label ?? (isURL ? "Database" : "Secret"), service: provider?.label ?? "", variable: variable,
+                host: provider?.host ?? (isURL ? "db.example.com" : nil),
+                cap: value.contains("test") ? .init(label: "Development", production: false) : value.contains("live") ? .init(label: "Production", production: true) : nil
+            )
+            return (pasted, variable.map { "\($0)=\(mask)" } ?? mask)
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var found: [(PastedRow, String)] = []
+        if trimmed.contains("=") && !trimmed.contains("://") {
+            for (index, line) in trimmed.split(separator: "\n").enumerated() where !line.hasPrefix("#") {
+                let parts = line.split(separator: "=", maxSplits: 1).map(String.init)
+                if parts.count == 2 { found.append(row(index + 1, parts[0], parts[1])) }
+            }
+        } else if !trimmed.isEmpty {
+            found.append(row(0, nil, trimmed))
+        }
+        return (PasteDetection(rows: found.map(\.0), masked: trimmed.isEmpty ? "" : found.map(\.1).joined(separator: "\n"),
+                               nothingFound: !trimmed.isEmpty && found.isEmpty ? "Apassy found no credential in the text." : nil),
+                found.map(\.0))
+    }
+
+    private func addPasted(_ request: JSONValue) -> DemoReply {
+        let rows: [JSONValue] = if case .array(let rows) = request["rows"] { rows } else { [] }
+        let folder = request["folder"].string
+        var ids: [UInt64] = []
+        for found in detectPaste(request["text"].string ?? "").rows {
+            guard let chosen = rows.first(where: { $0["key"].string == found.key }), chosen["keep"].bool != false else { continue }
+            let id = (items.map(\.id).max() ?? 0) + 1
+            var item = Item(id: id, name: chosen["title"].string ?? found.title, kind: found.kind, service: found.service, daysAgo: 0)
+            item.variable = found.variable
+            item.folders = folder.map { [$0] } ?? []
+            item.environment = found.cap?.production == true ? "production" : "development"
+            item.hosts = found.host.map { [$0] } ?? []
+            items.append(item)
+            ids.append(id)
+        }
+        guard !ids.isEmpty else { return .fail("invalid_input", "Choose a credential to add.") }
+        changes += 1
+        return .encode(AddedItems(ids: ids, folder: folder))
+    }
+
+    private func importAnswer() -> ImportAnswer {
+        typealias Item = ImportAnswer.Preview.Item
+        let preview = importStep.read ? ImportAnswer.Preview(
+            subtitle: "4 items in the 1PUX export. Apassy can import 4. Agents get no access to imported items.",
+            items: [
+                Item(index: 0, title: "Stripe test key", line: "Engineering · API Credential → API key", kind: "api_key",
+                     duplicate: false, skipReason: nil, warnings: [], canImport: true, selected: true),
+                Item(index: 1, title: "Stripe copy", line: "Engineering · API Credential → API key", kind: "api_key",
+                     duplicate: false, skipReason: nil, warnings: [], canImport: true, selected: true),
+                Item(index: 2, title: "Deploy key", line: "Engineering · SSH Key → SSH key", kind: "ssh_key",
+                     duplicate: false, skipReason: nil, warnings: ["The key has a passphrase in a note: check it after the import."],
+                     canImport: true, selected: true),
+                Item(index: 3, title: "Netflix", line: "Personal · Login → Login", kind: "login",
+                     duplicate: true, skipReason: nil, warnings: [], canImport: true, selected: false),
+            ]) : nil
+        return ImportAnswer(preview: preview, report: importStep.report)
+    }
+
+    private func duplicateGroups() -> [DuplicateGroup] {
+        let active = items.filter { !$0.archived && $0.kind == "login" }
+        var groups: [DuplicateGroup] = []
+        for item in active {
+            let host = item.website.replacingOccurrences(of: "https://", with: "").split(separator: "/").first.map(String.init) ?? ""
+            let same = active.filter { other in
+                other.username == item.username && !host.isEmpty
+                    && other.website.replacingOccurrences(of: "https://", with: "").hasPrefix(host)
+            }
+            guard same.count > 1, same.first?.id == item.id else { continue }
+            groups.append(DuplicateGroup(
+                group: item.id, ids: same.map(\.id), titles: same.map(\.name).joined(separator: ", "),
+                summary: "Login · Differs: Notes, One-time password", identical: false, keep: item.id,
+                choices: same.map { .init(id: $0.id, label: $0.name) }, reason: nil
+            ))
+        }
+        return groups
+    }
+}
+

@@ -33,6 +33,7 @@ mod bouncer;
 mod connect;
 mod decisions;
 mod devices;
+mod organize;
 mod owner;
 mod settings;
 mod start;
@@ -166,6 +167,7 @@ fn answer(app: &mut DesktopApp, request: &str) -> String {
         owner::call(app, method, &request)
             .or_else(|| start::call(app, method, &request))
             .or_else(|| vault::call(app, method, &request))
+            .or_else(|| organize::call(app, method, &request))
             .or_else(|| decisions::call(app, method, &request))
             .or_else(|| agents::call(app, method, &request))
             .or_else(|| settings::call(app, method, &request))

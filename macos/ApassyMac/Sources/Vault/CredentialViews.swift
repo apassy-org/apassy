@@ -19,7 +19,7 @@ struct ItemListView: View {
                             .draggable(model.dragPayload(for: item.id))
                     }
                 } header: {
-                    if groups.count > 1 || model.filter == .conflicts { Text(group.title) }
+                    if groups.count > 1 || model.filter == .conflicts || model.filter == .duplicates { Text(group.title) }
                 }
             }
             if model.hiddenArchived > 0 {
@@ -72,6 +72,9 @@ struct ItemListView: View {
                         if model.conflictCount > 0 {
                             Text("Conflicting Changes (\(model.conflictCount))").tag(VaultModel.Filter.conflicts)
                         }
+                        if model.duplicateCount > 0 || model.filter == .duplicates {
+                            Text("Possible Duplicates (\(model.duplicateCount))").tag(VaultModel.Filter.duplicates)
+                        }
                     }
                     .pickerStyle(.inline)
                     Picker("Sort By", selection: Binding(get: { model.listing.order }, set: { order in
@@ -85,7 +88,19 @@ struct ItemListView: View {
                     Label("View Options", systemImage: "line.3.horizontal.decrease.circle")
                 }
                 .help("Filter and sort the credentials")
-                Button { model.showingNew = true } label: {
+                Menu {
+                    FolderMenuItems(uuid: nil)
+                    if let folder = model.placeFolderID {
+                        FolderMenuItems(uuid: folder, long: true)
+                    }
+                    Divider()
+                    Button("Import from 1Password…") { model.importFromOnePassword() }
+                    Button("Find Duplicates…") { model.findDuplicates() }
+                } label: {
+                    Label("Folder and Import", systemImage: "folder.badge.gearshape")
+                }
+                .help("New folder, folder actions, import, and duplicates")
+                Button { model.newCredential() } label: {
                     Label("New Credential", systemImage: "plus")
                 }
                 .help("New credential (⌘N)")
@@ -118,11 +133,16 @@ struct ItemListView: View {
     @ViewBuilder private var filterBar: some View {
         if model.filter != .all {
             HStack {
-                Label(model.filter == .archived ? "Archived" : "Conflicting Changes",
-                      systemImage: model.filter == .archived ? "archivebox" : "exclamationmark.triangle")
+                Label(model.filter == .archived ? "Archived" : model.filter == .duplicates ? "Possible Duplicates" : "Conflicting Changes",
+                      systemImage: model.filter == .archived ? "archivebox" : model.filter == .duplicates ? "square.on.square" : "exclamationmark.triangle")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Spacer()
+                if model.filter == .duplicates, !model.duplicateGroups.isEmpty {
+                    Button("Merge…") { model.findDuplicates() }
+                        .buttonStyle(.link)
+                        .font(.callout)
+                }
                 Button("Show All") { model.filter = .all }
                     .buttonStyle(.link)
                     .font(.callout)
@@ -139,6 +159,8 @@ struct ItemListView: View {
                 ContentUnavailableView.search(text: model.search)
             } else if model.filter == .archived {
                 ContentUnavailableView("No Archived Credentials", systemImage: "archivebox")
+            } else if model.filter == .duplicates {
+                ContentUnavailableView("No Possible Duplicates", systemImage: "checkmark.circle")
             } else if model.filter == .conflicts {
                 ContentUnavailableView("No Conflicting Changes", systemImage: "checkmark.circle",
                                        description: Text("No archived conflict copy needs review."))
@@ -148,16 +170,10 @@ struct ItemListView: View {
                 } description: {
                     Text("Drag credentials here, or add a new one.")
                 } actions: {
-                    Button("New Credential") { model.showingNew = true }
+                    Button("New Credential") { model.newCredential() }
                 }
             } else {
-                ContentUnavailableView {
-                    Label("No Credentials", systemImage: "key")
-                } description: {
-                    Text("Add a login or an API key. Agents use it without seeing the value.")
-                } actions: {
-                    Button("New Credential") { model.showingNew = true }
-                }
+                FirstStepsView()
             }
         }
     }

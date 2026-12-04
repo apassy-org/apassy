@@ -21,7 +21,7 @@ use crate::desktop::ui::folders::{self, FolderTree};
 use crate::desktop::ui::items::{self, AccessFacts, EnvState, Looks, Rule};
 use crate::desktop::ui::{kit, otp, timeline};
 use crate::desktop::ui_prefs::ListOrder;
-use crate::desktop::{DesktopApp, DesktopModel, DetailDraft, ExtraField, ItemDraft, Place};
+use crate::desktop::{DesktopApp, DesktopModel, DetailDraft, ExtraField, Place};
 use crate::vault::Environment;
 use crate::vault::usage::{UseDecidedBy, UseOutcome};
 
@@ -36,7 +36,6 @@ pub(super) fn call(app: &mut DesktopApp, method: &str, request: &Request) -> Opt
         "set_order" => set_order(app, request.str("order")),
         "item" => id().and_then(|id| item(app, id, request.bool("history"))),
         "edit_form" => id().and_then(|id| edit_form(app, id)),
-        "add" => add(app, request),
         "update" => update(app, request),
         "reveal" => id().and_then(|item_id| {
             open(app, item_id)?;
@@ -858,37 +857,6 @@ fn change_folders(app: &mut DesktopApp, method: &str, request: &Request) -> Answ
 
 // ---- Adding and editing. ----
 
-/// A login or an API key with one secret value, in an optional folder.
-fn add(app: &mut DesktopApp, request: &Request) -> Answer {
-    let field = |name: &str| request.str(name).trim().to_owned();
-    let secret = request.secret("secret");
-    let kind = match request.str("kind") {
-        "login" => CredentialKind::Login,
-        "api_key" => CredentialKind::ApiKey,
-        _ => return Err(fail("invalid_input", "Choose Login or API key.")),
-    };
-    let draft = ItemDraft {
-        name: field("name"),
-        kind,
-        username: field("username"),
-        website: field("website"),
-        ..ItemDraft::default()
-    };
-    let mut secrets = SecretForm::default();
-    match kind {
-        CredentialKind::Login => secrets.password = secret.to_string(),
-        _ => secrets.token = secret.to_string(),
-    }
-    let folder = request.opt_str("folder");
-    let summary = app
-        .owner_ui
-        .session
-        .add_in_folder(&draft, &secrets, folder)
-        .map_err(model_error)?;
-    app.set_ok("The credential is saved.");
-    Ok(json!({"id": summary.id}))
-}
-
 /// The stored values for the edit sheet (`open_edit`): the plain fields and the custom
 /// details. A hidden detail and every secret field come blank: blank keeps the value.
 fn edit_form(app: &DesktopApp, id: u64) -> Answer {
@@ -913,18 +881,7 @@ fn edit_form(app: &DesktopApp, id: u64) -> Answer {
             json!({"key": key, "label": label, "value": value})
         })
         .collect();
-    // The secret inputs of the kind (`secret_rows`).
-    let secrets: Vec<Value> = match details.kind {
-        CredentialKind::ApiKey => vec![json!({"key": "token", "label": "Token"})],
-        CredentialKind::Login | CredentialKind::Database => {
-            vec![json!({"key": "password", "label": "Password"})]
-        }
-        CredentialKind::SshKey => vec![
-            json!({"key": "private_key", "label": "Private key"}),
-            json!({"key": "key_passphrase", "label": "Key passphrase"}),
-        ],
-        CredentialKind::Custom => vec![json!({"key": "custom_value", "label": "Secret value"})],
-    };
+    let secrets = secret_inputs(details.kind);
     let custom: Vec<Value> = draft
         .details
         .iter()
@@ -1042,6 +999,21 @@ fn update(app: &mut DesktopApp, request: &Request) -> Answer {
         .unwrap_or_default();
     app.set_ok("The credential is updated.");
     Ok(json!({"changed": true}))
+}
+
+/// The secret inputs of a kind (`secret_rows`), for the edit and the new forms.
+pub(super) fn secret_inputs(kind: CredentialKind) -> Vec<Value> {
+    match kind {
+        CredentialKind::ApiKey => vec![json!({"key": "token", "label": "Token"})],
+        CredentialKind::Login | CredentialKind::Database => {
+            vec![json!({"key": "password", "label": "Password"})]
+        }
+        CredentialKind::SshKey => vec![
+            json!({"key": "private_key", "label": "Private key"}),
+            json!({"key": "key_passphrase", "label": "Key passphrase"}),
+        ],
+        CredentialKind::Custom => vec![json!({"key": "custom_value", "label": "Secret value"})],
+    }
 }
 
 pub(super) fn kind_name(kind: CredentialKind) -> &'static str {
