@@ -5,6 +5,7 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,24 +26,42 @@ use common::assert_shape;
 const PASS: &str = "synthetic vault passphrase";
 const WAIT: Duration = Duration::from_secs(12);
 
+struct EventState {
+    sender: Sender<Value>,
+    leaked: AtomicBool,
+}
+
+fn contains_token(bytes: &[u8]) -> bool {
+    bytes
+        .windows(b"apassy_agt_".len())
+        .any(|part| part == b"apassy_agt_")
+}
+
 unsafe extern "C" fn event(context: *mut c_void, event: *const c_char) {
     // SAFETY: Client keeps the sender alive through MacCore shutdown.
-    let send = unsafe { &*context.cast::<Sender<Value>>() };
+    let state = unsafe { &*context.cast::<EventState>() };
     let bytes = unsafe { CStr::from_ptr(event) }.to_bytes();
-    if let Ok(value) = serde_json::from_slice(bytes) {
-        let _ = send.send(value);
+    if contains_token(bytes) {
+        state.leaked.store(true, Ordering::Relaxed);
+    } else if let Ok(value) = serde_json::from_slice(bytes) {
+        let _ = state.sender.send(value);
     }
 }
 
 struct Client {
     mac: *mut ApassyMac,
-    _sender: Box<Sender<Value>>,
+    event_state: Box<EventState>,
     events: Receiver<Value>,
 }
 
 impl Client {
-    fn new(data: &Path, home: &Path, temp: &Path) -> Self {
-        assert!(home.starts_with(temp) && data.starts_with(temp) && home.is_dir());
+    fn new(data: &Path, home: Option<&Path>, temp: &Path) -> Self {
+        assert!(data.starts_with(temp));
+        assert!(
+            home.is_none_or(
+                |home| home == Path::new("/") || (home.starts_with(temp) && home.is_dir())
+            )
+        );
         let config = CString::new(
             json!({
                 "data_dir":data, "host_home":home, "start_broker":true
@@ -51,20 +70,23 @@ impl Client {
         )
         .unwrap();
         let (sender, events) = mpsc::channel();
-        let mut sender = Box::new(sender);
+        let mut event_state = Box::new(EventState {
+            sender,
+            leaked: AtomicBool::new(false),
+        });
         // SAFETY: Config is NUL terminated. The sender lives through free.
         let mac = unsafe {
             apassy_mac_new(
                 config.as_ptr(),
                 Some(event),
                 Some(event),
-                std::ptr::from_mut(&mut *sender).cast(),
+                std::ptr::from_mut(&mut *event_state).cast(),
             )
         };
         assert!(!mac.is_null());
         Self {
             mac,
-            _sender: sender,
+            event_state,
             events,
         }
     }
@@ -145,6 +167,10 @@ impl Drop for Client {
     fn drop(&mut self) {
         // SAFETY: The client owns the handle and all calls have returned.
         unsafe { apassy_mac_free(self.mac) };
+        assert!(
+            !self.event_state.leaked.load(Ordering::Relaxed),
+            "An event contained a token."
+        );
     }
 }
 
@@ -240,13 +266,36 @@ fn setup_list_checklist_and_remove() {
     let home = dir.path().join("home");
     fs::create_dir_all(home.join("bin")).unwrap();
     helper(&home, "apassy-mcp");
+    for folder in [
+        "sentinel-home",
+        "sentinel-claude",
+        "sentinel-codex",
+        "temporary",
+    ] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir.path().join(folder))
+            .unwrap();
+    }
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "setup_list_checklist_and_remove", "--nocapture"])
         .env("APASSY_S4_FFI_ROOT", dir.path())
+        .env("HOME", dir.path().join("sentinel-home"))
+        .env("CLAUDE_CONFIG_DIR", dir.path().join("sentinel-claude"))
+        .env("CODEX_HOME", dir.path().join("sentinel-codex"))
+        .env("TMPDIR", dir.path().join("temporary"))
         .env("APASSY_TEST_AGENT_PROGRAM_DIR", home.join("bin"))
         .status()
         .unwrap();
     assert!(status.success());
+    for folder in ["sentinel-home", "sentinel-claude", "sentinel-codex"] {
+        assert!(
+            fs::read_dir(dir.path().join(folder))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
 }
 
 fn run_cases(root: &Path) {
@@ -261,7 +310,7 @@ fn run_cases(root: &Path) {
     .unwrap();
     let vault = data.join("test.apassy");
     drop(Vault::create(&vault, PASS).unwrap());
-    let client = Client::new(&data, &home, root);
+    let client = Client::new(&data, Some(&home), root);
     client.ok(json!({"op":"vault_open","path":vault}));
     let add = json!({"op":"agent_add","host":"claude_code","name":null});
     assert_eq!(client.call(add.clone())["error"]["code"], "locked");
@@ -289,12 +338,28 @@ fn run_cases(root: &Path) {
     )
     .unwrap();
     let original = fs::read(&config).unwrap();
-    let conflict = client.add("claude_code", "passed");
-    let status = client.setup(&conflict, "failed");
+    let conflict = client.ok(add.clone());
+    let status = client.setup(&conflict["setup"], "failed");
+    assert!(
+        !client
+            .events
+            .try_iter()
+            .any(|event| event["type"] == "check")
+    );
     fixture_shape("agent_setup_failed_conflict", &status);
     assert_eq!(status["error"]["reason"], "config_conflict");
     assert_eq!(fs::read(&config).unwrap(), original);
     assert!(!data.join("apassy-sandbox").exists());
+    assert_eq!(client.ok(json!({"op":"agents"}))["agents"], json!([]));
+    fs::remove_file(&config).unwrap();
+
+    let conflict = client.ok(add.clone());
+    let check = client.check("agent_setup");
+    fs::write(&config, &original).unwrap();
+    client.finish(&check, "passed");
+    let status = client.setup(&conflict["setup"], "failed");
+    assert_eq!(status["error"]["reason"], "config_conflict");
+    assert_eq!(fs::read(&config).unwrap(), original);
     assert_eq!(client.ok(json!({"op":"agents"}))["agents"], json!([]));
     fs::remove_file(&config).unwrap();
 
@@ -315,6 +380,7 @@ fn run_cases(root: &Path) {
     let detail = || client.ok(json!({"op":"agent","id":agent_id}));
     fixture_shape("agent_setting_up", &detail());
     assert_eq!(detail()["state"], "setting_up");
+    assert_eq!(detail()["config_path"], "~/.claude.json");
     assert!(fs::read_to_string(&config).unwrap().contains("mcpServers"));
     assert!(
         fs::read_to_string(home.join(".claude/settings.json"))
@@ -404,6 +470,7 @@ fn run_cases(root: &Path) {
     assert!(*wrapper_token(&mcp_wrapper) != *token);
     let setup = client.add("other", "passed");
     let mut first = client.setup(&setup, "done");
+    fixture_shape("agent_setup_done_other_token", &first);
     let token = Zeroizing::new(
         first["token"]
             .take()
@@ -416,4 +483,86 @@ fn run_cases(root: &Path) {
     fixture_shape("agent_setup_done_other_again", &second);
     client.ok(json!({"op":"agent_setup_finish","setup":setup}));
     assert!(client.setup(&setup, "done")["token"].is_null());
+
+    let codex = client.add("codex", "passed");
+    let codex = client.setup(&codex, "done");
+    let id = codex["agent_id"].as_u64().unwrap();
+    let detail = client.ok(json!({"op":"agent","id":id}));
+    fixture_shape("agent_hook_untrusted", &detail);
+    assert_eq!(detail["config_path"], "~/.codex/config.toml");
+    assert_eq!(detail["checklist"][1]["reason"], "hook_untrusted");
+    assert!(home.join(".codex/config.toml").is_file());
+    assert!(home.join(".codex/hooks.json").is_file());
+
+    let count = client.ok(json!({"op":"agents"}))["agents"]
+        .as_array()
+        .unwrap()
+        .len();
+    let unread = client.add("other", "passed");
+    eventually(|| {
+        let list = client.ok(json!({"op":"agents"}));
+        (list["agents"].as_array().unwrap().len() == count + 1).then_some(())
+    });
+    client.ok(json!({"op":"agent_setup_finish","setup":unread}));
+    assert!(client.setup(&unread, "cancelled")["token"].is_null());
+    assert_eq!(
+        client.ok(json!({"op":"agents"}))["agents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        count
+    );
+    drop(client);
+
+    let log_path = apassy::decision_log::path_in(&data);
+    for path in [&log_path, &apassy::decision_log::rotated(&log_path)] {
+        assert!(!fs::read(path).is_ok_and(|bytes| contains_token(&bytes)));
+    }
+    check_host_home(root, &data, &vault);
+}
+
+fn check_host_home(root: &Path, data: &Path, vault: &Path) {
+    let invalid = Client::new(data, Some(Path::new("/")), root);
+    invalid.ok(json!({"op":"vault_open","path":vault}));
+    invalid.ok(json!({"op":"unlock","passphrase":PASS}));
+    let list = invalid.ok(json!({"op":"agents"}));
+    for host in ["claude_code", "codex"] {
+        assert!(
+            list["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["host"] == host && row["available"] == false)
+        );
+    }
+    drop(invalid);
+
+    let client = Client::new(data, None, root);
+    client.ok(json!({"op":"vault_open","path":vault}));
+    client.ok(json!({"op":"unlock","passphrase":PASS}));
+    let setup = client.add("claude_code", "passed");
+    let status = client.setup(&setup, "done");
+    assert!(status["token"].is_null());
+
+    let temp_root = root.join("temporary");
+    let mut homes = fs::read_dir(&temp_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("apassy-host-")
+        });
+    let home = homes.next().unwrap();
+    assert!(homes.next().is_none());
+    assert_eq!(
+        fs::metadata(&home).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(home.join(".claude.json").is_file());
+    assert!(home.join(".claude/settings.json").is_file());
+    assert!(home.join(".config/apassy/apassy-mcp-claude.sh").is_file());
+    drop(client);
+    assert!(!home.exists());
 }

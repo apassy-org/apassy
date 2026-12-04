@@ -13,12 +13,15 @@ pub struct HostDirs {
 impl HostDirs {
     /// The folders of this process: `HOME`, `CLAUDE_CONFIG_DIR`, and `CODEX_HOME`.
     pub fn from_env() -> Self {
-        Self {
-            home: std::env::var_os("HOME")
+        let directory = |name| {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
                 .map(std::path::PathBuf::from)
-                .unwrap_or_default(),
-            claude_config: std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from),
-            codex_home: std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from),
+        };
+        Self {
+            home: directory("HOME").unwrap_or_default(),
+            claude_config: directory("CLAUDE_CONFIG_DIR"),
+            codex_home: directory("CODEX_HOME"),
         }
     }
 }
