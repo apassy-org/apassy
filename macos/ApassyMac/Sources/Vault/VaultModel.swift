@@ -15,7 +15,7 @@ final class VaultModel {
 
     /// Which credentials the list shows. Archived ones hide unless the owner searches.
     enum Filter: String, CaseIterable, Identifiable {
-        case all, archived, conflicts
+        case all, archived, conflicts, duplicates
         var id: String { rawValue }
     }
 
@@ -51,6 +51,14 @@ final class VaultModel {
     var confirmingPasskey: ItemDetail?
     /// "Show History" of the ⋯ menu, for the selected credential.
     var showingHistory = false
+    // Organizing (NewCredential*, Folder*, Import*, Duplicates*, HostsAndRisk* files).
+    var newRoute = NewCredentialRoute.paste
+    var folderSheet: FolderSheet?
+    var deletingFolder: String?
+    var showingImport = false
+    var showingDuplicates = false
+    var hostsSheet: HostsSheet?
+    var duplicateGroups: [DuplicateGroup] = []
     @ObservationIgnored private var summary: JSONValue?
     @ObservationIgnored private var demoStarted = false
 
@@ -72,6 +80,12 @@ final class VaultModel {
         confirmingArchive = nil
         confirmingPasskey = nil
         showingHistory = false
+        folderSheet = nil
+        deletingFolder = nil
+        showingImport = false
+        showingDuplicates = false
+        hostsSheet = nil
+        duplicateGroups = []
         summary = nil
     }
 
@@ -85,6 +99,7 @@ final class VaultModel {
 
     func reload() async {
         if let listing: Listing = await app.run("items") { self.listing = listing }
+        await loadDuplicates()
         if !search.isEmpty { await runSearch() }
         selection = selection.filter { id in listing.items.contains { $0.id == id } }
         if app.isDemo, !demoStarted { await startDemo() }
@@ -110,22 +125,6 @@ final class VaultModel {
         if let found: SearchResult = await app.run("search", ["query": .string(query)]) {
             hits = Set(found.ids)
         }
-    }
-
-    // MARK: Adding (New Credential)
-
-    func add(kind: String, name: String, username: String, website: String, secret: String) async -> Bool {
-        var fields: [String: JSONValue] = [
-            "kind": .string(kind), "name": .string(name), "username": .string(username),
-            "website": .string(website), "secret": .string(secret),
-        ]
-        if case .folder(let uuid) = app.place { fields["folder"] = .string(uuid) }
-        guard let added: Added = await app.run("add", fields) else { return false }
-        filter = .all
-        search = ""
-        await reload()
-        selection = [added.id]
-        return true
     }
 
     // MARK: Actions on one credential
@@ -196,6 +195,11 @@ final class VaultModel {
     }
 
     func setEnvironment(_ detail: ItemDetail, _ environment: String) async {
+        // Without a declaration the owner sees and saves each value in its sheet.
+        if detail.access?.canChooseEnvironment == false {
+            hostsSheet = .declaration(detail.id, environment: environment)
+            return
+        }
         await act("set_environment", ["id": JSONValue(detail.id), "environment": .string(environment)])
     }
 
@@ -369,6 +373,7 @@ final class VaultModel {
             switch filter {
             case .conflicts: item.archived && item.conflict
             case .archived: item.archived && !item.conflict
+            case .duplicates: duplicateIDs.contains(item.id)
             case .all: !item.archived || searching
             }
         }
@@ -391,6 +396,7 @@ final class VaultModel {
         if filter == .conflicts {
             return rows.isEmpty ? [] : [Group(id: "conflicts", title: "Conflicting Changes (\(rows.count))", items: rows)]
         }
+        if filter == .duplicates { return duplicateSections(rows) }
         // The top level first, then each folder by its path.
         var order: [String] = []
         var byFolder: [String: [ItemRow]] = [:]
@@ -454,12 +460,13 @@ final class VaultModel {
             selection = [2, 3, 10]
         } else if let id = value("-ApassyDemoSelect").flatMap(UInt64.init) {
             selection = [id]
-        } else if arguments.contains("-ApassyDemoUnlocked"), value("-ApassyDemoFolder") == nil {
+        } else if arguments.contains("-ApassyDemoUnlocked"), value("-ApassyDemoFolder") == nil, !listing.items.isEmpty {
             selection = [1]
         }
         await loadDetail()
-        guard let id = selection.first else { return }
+        guard let id = selection.first else { return await startOrganizeDemo() }
         if arguments.contains("-ApassyDemoEdit") { await openEdit(id) }
         if arguments.contains("-ApassyDemoReveal"), let detail { await toggleReveal(detail) }
+        await startOrganizeDemo()
     }
 }

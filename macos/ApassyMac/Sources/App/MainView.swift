@@ -31,6 +31,7 @@ struct MainView: View {
             NewCredentialView()
         }
         .agentsSheets()
+        .organizeSheets()
     }
 }
 
@@ -48,10 +49,12 @@ private struct SidebarView: View {
                 Label("All Credentials", systemImage: "key")
                     .badge(vault.count(in: .allCredentials))
                     .tag(AppModel.Place.allCredentials)
+                    .contextMenu { FolderMenuItems(uuid: nil) }
                 OutlineGroup(vault.folderTree, children: \.children) { node in
                     Label(node.name, systemImage: "folder")
                         .badge(vault.count(in: .folder(node.id)))
                         .tag(AppModel.Place.folder(node.id))
+                        .contextMenu { FolderMenuItems(uuid: node.id) }
                         .dropDestination(for: String.self) { ids, _ in
                             Task { await vault.drop(ids, on: node.id, undoManager: undoManager) }
                             return true
@@ -102,9 +105,7 @@ struct VaultCommands: Commands {
     var body: some Commands {
         CommandGroup(after: .newItem) {
             Button("New Credential…") {
-                if case .decisions = model.place { model.place = .allCredentials }
-                if case .agents = model.place { model.place = .allCredentials }
-                model.vault.showingNew = true
+                model.vault.newCredential()
             }
             .keyboardShortcut("n")
             .disabled(!model.isOpen)
