@@ -11,9 +11,11 @@
 		091814F08892FB46166166C1 /* CreateVaultSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0277736310985ACC398AED7C /* CreateVaultSheet.swift */; };
 		1CF35548E61B5050B321557F /* MainWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95E65CF43A8648C2FF3AFD78 /* MainWindow.swift */; };
 		2AFA3E7E8B89BD4284D261D3 /* FFITransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B99DC8B085A86547EC03ED0 /* FFITransport.swift */; };
+		2C1E2A9A87D6969A04C61E62 /* libapassy_mac_core.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 3938163BBBEF73C453C0D3D5 /* libapassy_mac_core.a */; };
 		4A79BE21F6D455C235C3E155 /* VaultSwitcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A15F7FFC026E78716104927 /* VaultSwitcher.swift */; };
 		52B459739F748E7ED73ABF8C /* ApassyMacKit in Frameworks */ = {isa = PBXBuildFile; productRef = 71CB1861BEBD1E8F252179CD /* ApassyMacKit */; };
 		56A1888EBF8FAD6B887E17D8 /* RequestPanelPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E4059B6F93CD58D396E2645 /* RequestPanelPreviews.swift */; };
+		6C16EDFDA91DFDA1860F22D4 /* libapassy_mac_core.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 3938163BBBEF73C453C0D3D5 /* libapassy_mac_core.a */; };
 		7BF33612FAFFAC11A56740B8 /* PullDown.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84BB02FDD8F5F98A83AB77F9 /* PullDown.swift */; };
 		85C6D0D3FE3BD35D0C12EE74 /* MenuBarContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C5E2F322AEEC2B1585A1485 /* MenuBarContent.swift */; };
 		984733879C1662E96109F41C /* UnlockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48A77997B55202F27DE28171 /* UnlockView.swift */; };
@@ -49,6 +51,7 @@
 		0B99DC8B085A86547EC03ED0 /* FFITransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FFITransport.swift; sourceTree = "<group>"; };
 		11CFF0929EECEE4885A55D3B /* CredentialList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialList.swift; sourceTree = "<group>"; };
 		35BAF08DF3CD57BE4A9199AF /* Smoke.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Smoke.swift; sourceTree = "<group>"; };
+		3938163BBBEF73C453C0D3D5 /* libapassy_mac_core.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; name = libapassy_mac_core.a; path = ./libapassy_mac_core.a; sourceTree = APASSY_MAC_CORE_BUILD_DIR; };
 		47E0968C8596503570B75317 /* ApassyApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApassyApp.swift; sourceTree = "<group>"; };
 		48A77997B55202F27DE28171 /* UnlockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnlockView.swift; sourceTree = "<group>"; };
 		502F955B4FF284CBEA0D4903 /* RequestPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RequestPanelView.swift; sourceTree = "<group>"; };
@@ -74,6 +77,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				52B459739F748E7ED73ABF8C /* ApassyMacKit in Frameworks */,
+				2C1E2A9A87D6969A04C61E62 /* libapassy_mac_core.a in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -82,6 +86,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AEBCEE400B2B552332EF62C3 /* ApassyMacKit in Frameworks */,
+				6C16EDFDA91DFDA1860F22D4 /* libapassy_mac_core.a in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -94,6 +99,7 @@
 				73045DDF8DB7C734933CFE54 /* Apassy */,
 				2D8570FEBDF6BE5910F7BB68 /* ApassyCoreSmoke */,
 				6AB6A1F964EBCADC6440B0F9 /* Packages */,
+				37BB3EE551CF33734453A0E3 /* Frameworks */,
 				D0BAECD944B672EAFDEDC83C /* Products */,
 			);
 			sourceTree = "<group>";
@@ -104,6 +110,14 @@
 				35BAF08DF3CD57BE4A9199AF /* Smoke.swift */,
 			);
 			path = ApassyCoreSmoke;
+			sourceTree = "<group>";
+		};
+		37BB3EE551CF33734453A0E3 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				3938163BBBEF73C453C0D3D5 /* libapassy_mac_core.a */,
+			);
+			name = Frameworks;
 			sourceTree = "<group>";
 		};
 		6AB6A1F964EBCADC6440B0F9 /* Packages */ = {
@@ -241,6 +255,8 @@
 			outputFileListPaths = (
 			);
 			outputPaths = (
+				"$(APASSY_MAC_CORE_BUILD_DIR)/libapassy_mac_core.a",
+				"$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
@@ -310,10 +326,13 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(APASSY_MAC_CORE_BUILD_DIR)",
+				);
 				LM_SKIP_METADATA_EXTRACTION = YES;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
-					"$(APASSY_MAC_CORE_BUILD_DIR)/libapassy_mac_core.a",
 					"-Wl,@$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.wydrox.apassy;
@@ -336,9 +355,12 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(APASSY_MAC_CORE_BUILD_DIR)",
+				);
 				OTHER_LDFLAGS = (
 					"$(inherited)",
-					"$(APASSY_MAC_CORE_BUILD_DIR)/libapassy_mac_core.a",
 					"-Wl,@$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt",
 				);
 				SDKROOT = macosx;
@@ -363,10 +385,13 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(APASSY_MAC_CORE_BUILD_DIR)",
+				);
 				LM_SKIP_METADATA_EXTRACTION = YES;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
-					"$(APASSY_MAC_CORE_BUILD_DIR)/libapassy_mac_core.a",
 					"-Wl,@$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.wydrox.apassy;
@@ -445,9 +470,12 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(APASSY_MAC_CORE_BUILD_DIR)",
+				);
 				OTHER_LDFLAGS = (
 					"$(inherited)",
-					"$(APASSY_MAC_CORE_BUILD_DIR)/libapassy_mac_core.a",
 					"-Wl,@$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt",
 				);
 				SDKROOT = macosx;

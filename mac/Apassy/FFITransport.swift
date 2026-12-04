@@ -30,24 +30,12 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.wydrox.apassy.mac-core")
     private let checkQueue = DispatchQueue(label: "com.wydrox.apassy.mac-core.owner-check")
-    private let handle: OpaquePointer
+    private var handle: OpaquePointer?
     private let context: Unmanaged<EventBox>
 
     /// Transport failures throw CoreError.transportFailed. Operation errors come in JSON replies.
-    init(dataDirectory: URL? = nil) throws(CoreError) {
-        struct Config: Encodable {
-            let dataDirectory: URL?
-            enum CodingKeys: String, CodingKey { case dataDir = "data_dir", startBroker = "start_broker", updates }
-
-            func encode(to encoder: any Encoder) throws {
-                var fields = encoder.container(keyedBy: CodingKeys.self)
-                try fields.encode(dataDirectory?.path, forKey: .dataDir)
-                try fields.encode(true, forKey: .startBroker)
-                try fields.encode(false, forKey: .updates)
-            }
-        }
-
-        guard let data = try? JSONEncoder().encode(Config(dataDirectory: dataDirectory)) else {
+    init(configuration: CoreConfiguration) throws(CoreError) {
+        guard let data = try? JSONEncoder().encode(configuration) else {
             throw .transportFailed("Apassy could not prepare the core configuration.")
         }
         let (events, continuation) = AsyncStream<String>.makeStream()
@@ -69,6 +57,19 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
     }
 
     deinit {
+        freeHandle()
+    }
+
+    func close() {
+        // Keep the check queue available until calls on the main queue finish.
+        queue.sync {
+            checkQueue.sync { freeHandle() }
+        }
+    }
+
+    private func freeHandle() {
+        guard let handle else { return }
+        self.handle = nil
         apassy_mac_free(handle)
         let box = context.takeUnretainedValue()
         box.events.finish()
@@ -88,6 +89,9 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
         try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
                 do {
+                    guard let handle else {
+                        throw CoreError.transportFailed("The Apassy core is unavailable.")
+                    }
                     let reply = try request.consume { buffer in
                         let response = buffer.withMemoryRebound(to: CChar.self) {
                             apassy_mac_call(handle, $0.baseAddress)

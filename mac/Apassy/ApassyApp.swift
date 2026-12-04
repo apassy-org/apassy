@@ -10,7 +10,7 @@ struct ApassyApp: App {
 
     var body: some Scene {
         Window("Apassy", id: "main") {
-            MainWindow(model: model)
+            MainWindow(model: model, usesTemporaryData: delegate.usesTemporaryData)
         }
         .defaultSize(width: 840, height: 560)
         .commands {
@@ -36,18 +36,20 @@ struct ApassyApp: App {
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     let model: SessionModel
     let questions: QuestionsModel
+    let usesTemporaryData: Bool
     private let panel: RequestPanelController
     private var hotKey: GlobalHotKey?
     private var monitor: Any?
 
     override init() {
-        let transport = Self.makeTransport()
+        let (transport, temporary) = Self.makeTransport()
         let core = MacCore(transport: transport)
         let isFake = transport is FakeTransport
         let model = SessionModel(core: core)
         let questions = QuestionsModel(core: core, hasInlineTouchIDUnlock: isFake)
         self.model = model
         self.questions = questions
+        usesTemporaryData = temporary
         panel = RequestPanelController(model: questions, session: model, simulatedTouchID: isFake)
         super.init()
     }
@@ -82,20 +84,28 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor = nil
     }
 
-    private static func makeTransport() -> any CoreTransport {
+    private static func makeTransport() -> (any CoreTransport, Bool) {
+        let process = ProcessInfo.processInfo
         #if DEBUG
-        let arguments = ProcessInfo.processInfo.arguments
+        let arguments = process.arguments
         if let flag = arguments.firstIndex(of: "-ApassyFakeCore"),
            arguments.dropFirst(flag + 1).first == "YES" {
-            let environment = ProcessInfo.processInfo.environment
-            return FakeTransport(
+            let environment = process.environment
+            return (FakeTransport(
                 state: environment["APASSY_FAKE_STATE"].flatMap(Session.State.init(rawValue:)) ?? .noVault,
                 questions: environment["APASSY_FAKE_QUESTION"].flatMap(FakeTransport.QuestionScript.init(rawValue:))
-            )
+            ), false)
         }
+        let debug = true
+        #else
+        let debug = false
         #endif
-        if let transport = try? FFITransport() { return transport }
-        return UnavailableTransport()
+        do {
+            let configuration = try CoreConfiguration.forApp(debug: debug, environment: process.environment)
+            return (try FFITransport(configuration: configuration), configuration.usesTemporaryData)
+        } catch {
+            return (UnavailableTransport(), false)
+        }
     }
 }
 

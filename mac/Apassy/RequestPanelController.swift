@@ -140,10 +140,10 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
                 panel.animator().alphaValue = 1
             } completionHandler: { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self, entryAnimation == animation else { return }
-                    entryAnimation = nil
-                    resize(preferredSize)
-                    startVisibleQuestion()
+                    guard let self, self.entryAnimation == animation else { return }
+                    self.entryAnimation = nil
+                    self.resize(self.preferredSize)
+                    self.startVisibleQuestion()
                 }
             }
         } else if entryAnimation == nil {

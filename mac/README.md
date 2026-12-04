@@ -38,7 +38,8 @@ Commit the generated project and the change to its source.
 
 ## Use a temporary vault
 
-Set `APASSY_DEBUG_DATA_DIR` to an absolute path for a debug app. Use a short path for its Unix sockets.
+The Debug app creates a new temporary directory for each launch and shows the subtitle "Temporary data".
+To use the same test vault across launches, set `APASSY_DEBUG_DATA_DIR` to a short absolute path for the Unix sockets.
 Release builds use the standard data directory.
 
 ```sh
