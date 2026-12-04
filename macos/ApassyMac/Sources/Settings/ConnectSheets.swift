@@ -125,15 +125,20 @@ private struct ConnectSheetView: View {
 
     @State private var failure: String?
 
+    /// The steps with fields: their `SheetButtons` show the error under the fields.
+    private var form: Bool {
+        ["create", "recover", "join_account", "seats", "join_group"].contains(sheet.kind)
+            || (sheet.kind == "invite" && sheet.link == nil)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             content
-            if let message = failure ?? error {
-                Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
+            if !form, let message = failure ?? error {
+                SheetError(text: message)
             }
         }
+        .environment(\.sheetFailure, form ? failure ?? error : nil)
         .padding(20)
         .frame(width: sheet.kind == "picker" ? 480 : 440)
     }
@@ -183,7 +188,8 @@ private struct ConnectSheetView: View {
 
 // MARK: Pieces
 
-/// The title and the lead of a sheet.
+/// The title and the lead of a sheet: every sheet of Settings and the start screens
+/// opens with it, then its content, an error under the fields, and `SheetButtons`.
 struct SheetHead: View {
     let title: String
     var lead: String?
@@ -195,26 +201,84 @@ struct SheetHead: View {
                 Text(lead).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-/// Cancel and the main button; a spinner while the step runs.
+extension EnvironmentValues {
+    /// The refusal of the sheet's last step: `SheetButtons` shows it above the buttons,
+    /// under the fields.
+    @Entry var sheetFailure: String?
+}
+
+/// Cancel and the main button (Return and Escape); a spinner while the step runs, and the
+/// sheet's error above them.
 struct SheetButtons: View {
+    @Environment(\.sheetFailure) private var failure
     let label: String
     var enabled = true
     var busy = false
+    var cancelLabel = "Cancel"
     let go: () -> Void
     let cancel: () -> Void
 
     var body: some View {
-        HStack {
-            if busy { ProgressView().controlSize(.small) }
-            Spacer()
-            Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
-            Button(label, action: go)
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .disabled(!enabled || busy)
+        VStack(alignment: .leading, spacing: 14) {
+            if let failure {
+                SheetError(text: failure)
+            }
+            HStack {
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button(cancelLabel, action: cancel).keyboardShortcut(.cancelAction)
+                Button(label, action: go)
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!enabled || busy)
+            }
+        }
+    }
+}
+
+/// The error of a sheet, in red with a symbol: never by color only.
+struct SheetError: View {
+    let text: String
+
+    var body: some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .foregroundStyle(.red)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+extension View {
+    /// A grouped form inside a sheet: as tall as its rows, its groups in line with the
+    /// sheet's title.
+    func sheetForm() -> some View {
+        formStyle(.grouped)
+            .scrollDisabled(true)
+            .fixedSize(horizontal: false, vertical: true)
+            // A grouped form insets its groups by 20 points: the sheet has its own margin.
+            .padding(.horizontal, -20)
+            .padding(.vertical, -12)
+    }
+}
+
+/// "Expires in 9:41" by the second, then "The code expired.": the code sheets of Settings.
+struct ExpiryRow: View {
+    let expires: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            if context.date >= expires {
+                Label("The code expired.", systemImage: "clock.badge.exclamationmark")
+                    .foregroundStyle(.orange)
+            } else {
+                LabeledContent("Expires in") {
+                    Text(timerInterval: context.date...expires, countsDown: true)
+                        .monospacedDigit()
+                }
+            }
         }
     }
 }
@@ -298,18 +362,22 @@ private struct CreateAccountForm: View {
 
     @State private var name = ""
     @State private var device = ""
+    @FocusState private var focused: Bool
 
     var body: some View {
-        SheetHead(title: "Create a Connect Account", lead: "No password or email needed. You choose a plan later.")
+        SheetHead(title: "Create an Apassy Connect Account", lead: "No password or email needed. You choose a plan later.")
         Form {
-            TextField("Your Name", text: $name, prompt: Text("Your name"))
-                .textContentType(.name)
-            TextField("This Mac", text: $device)
+            Section {
+                TextField("Your name", text: $name, prompt: Text("Your name"))
+                    .textContentType(.name)
+                    .focused($focused)
+                TextField("This Mac", text: $device)
+            } footer: {
+                Text("Members of your family or team see this name.")
+            }
         }
-        .formStyle(.grouped)
-        .scrollDisabled(true)
-        .frame(height: 110)
-        Text("Members of your family or team see this name.").font(.callout).foregroundStyle(.secondary)
+        .sheetForm()
+        .onAppear { focused = true }
         SheetButtons(label: "Create Account", enabled: !name.trimmed.isEmpty && !device.trimmed.isEmpty, busy: busy,
                      go: { go(["name": .string(name), "device_name": .string(device)]) }, cancel: cancel)
             .onAppear {
@@ -386,29 +454,31 @@ private struct RecoverForm: View {
     @State private var accountID = ""
     @State private var code = ""
     @State private var device = ""
+    @FocusState private var focused: Bool
 
     var body: some View {
         SheetHead(title: "Recover an Account", lead: "Use this only if no device of the account is left. The plan stays.")
-        Text("The vault copies at Connect are deleted; the vaults on your devices stay.")
-            .font(.callout).foregroundStyle(.secondary)
         Form {
-            LabeledContent("Account ID") {
-                TextField("Account ID", text: $accountID, prompt: Text("acc_…"))
-                    .font(.body.monospaced())
-                    .labelsHidden()
-                    .multilineTextAlignment(.trailing)
+            Section {
+                LabeledContent("Account ID") {
+                    TextField("Account ID", text: $accountID, prompt: Text("acc_…"))
+                        .font(.body.monospaced())
+                        .labelsHidden()
+                        .multilineTextAlignment(.trailing)
+                        .focused($focused)
+                }
+                LabeledContent("Recovery code") {
+                    TextEditor(text: $code)
+                        .font(.body.monospaced())
+                        .frame(height: 60)
+                        .accessibilityLabel("Recovery code, the 16 words")
+                }
+                TextField("This Mac", text: $device)
+            } footer: {
+                Text("The vault copies at Apassy Connect are deleted; the vaults on your devices stay.")
             }
-            LabeledContent("Recovery Code") {
-                TextEditor(text: $code)
-                    .font(.body.monospaced())
-                    .frame(height: 60)
-                    .accessibilityLabel("Recovery code, the 16 words")
-            }
-            TextField("This Mac", text: $device)
         }
-        .formStyle(.grouped)
-        .scrollDisabled(true)
-        .frame(height: 200)
+        .sheetForm()
         SheetButtons(label: "Recover…", enabled: !code.trimmed.isEmpty && !device.trimmed.isEmpty, busy: busy, go: {
             go(["account_id": .string(accountID), "code": .string(code), "device_name": .string(device)])
         }, cancel: {
@@ -418,6 +488,7 @@ private struct RecoverForm: View {
         .onAppear {
             accountID = sheet.accountId ?? ""
             device = sheet.deviceName ?? ""
+            focused = true
         }
         .onDisappear { code = "" }
     }
@@ -482,9 +553,7 @@ private struct PlanPicker: View {
                     }
                 }
             }
-            .formStyle(.grouped)
-            .scrollDisabled(true)
-            .frame(height: offer?.counted == true ? 262 : 222)
+            .sheetForm()
             .onChange(of: plan) { _, _ in
                 count = offer.map { $0.counted ? Swift.max($0.included, 1) : 1 } ?? 1
             }
@@ -590,7 +659,7 @@ private struct AddDeviceView: View {
 
     var body: some View {
         SheetHead(title: "Add a Device",
-                  lead: "On the other device, open Apassy and choose Add This Mac… in Settings › Connect, or scan the code with the iPhone app. Paste this code there.")
+                  lead: "On the other device, open Apassy and choose Add This Mac… in Settings › Connect, then paste this code, or scan it with the iPhone app.")
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let expired = context.date >= expires
             VStack(spacing: 12) {
@@ -608,7 +677,7 @@ private struct AddDeviceView: View {
                 if expired {
                     Label("The code expired.", systemImage: "clock.badge.exclamationmark").foregroundStyle(.orange)
                 } else {
-                    LabeledContent("Expires In") {
+                    LabeledContent("Expires in") {
                         Text(timerInterval: context.date...max(context.date, expires), countsDown: true)
                             .monospacedDigit()
                     }
@@ -698,7 +767,7 @@ struct JoinAccountForm: View {
 
     var body: some View {
         SheetHead(title: "Add This Mac to an Account",
-                  lead: "On another device of the account, choose Add a Device… in Settings › Connect. Paste its code here.")
+                  lead: "On another device of the account, choose Add a Device… in Settings › Devices, then paste its code here.")
         TextField("Code", text: $code, prompt: Text("apassy_alk_…"))
             .textFieldStyle(.roundedBorder)
             .font(.body.monospaced())
@@ -768,9 +837,7 @@ private struct InviteView: View {
                 }
                 LabeledContent("Expires", value: sheet.expires ?? "")
             }
-            .formStyle(.grouped)
-            .scrollDisabled(true)
-            .frame(height: 132)
+            .sheetForm()
             HStack {
                 Spacer()
                 Button("Done") { choose("done", [:]) }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
@@ -807,15 +874,15 @@ private struct SeatsForm: View {
         let team = sheet.group == "team"
         SheetHead(title: team ? "Seats in Your Team" : "People in Your Family", lead: sheet.lead)
         Form {
-            Stepper(value: $quantity, in: 1...(sheet.max ?? 1000)) {
-                LabeledContent(team ? "Seats" : "People", value: "\(quantity)")
+            Section {
+                Stepper(value: $quantity, in: 1...(sheet.max ?? 1000)) {
+                    LabeledContent(team ? "Seats" : "People", value: "\(quantity)")
+                }
+            } footer: {
+                Text("Stripe charges or credits the difference for the rest of the period.")
             }
         }
-        .formStyle(.grouped)
-        .scrollDisabled(true)
-        .frame(height: 60)
-        Text("Stripe charges or credits the difference for the rest of the period.")
-            .font(.callout).foregroundStyle(.secondary)
+        .sheetForm()
         SheetButtons(label: "Change…", busy: busy, go: {
             go(["quantity": .number(Double(quantity)), "group": .string(sheet.group ?? "")])
         }, cancel: cancel)
@@ -830,12 +897,15 @@ private struct JoinGroupForm: View {
     let cancel: () -> Void
 
     @State private var link = ""
+    @FocusState private var focused: Bool
 
     var body: some View {
         SheetHead(title: "Join a Family or Team", lead: "Paste the invite link that the organizer sent you.")
-        TextField("Invite Link", text: $link, prompt: Text("https://apassy.wyderka.cc/connect/join#…"))
+        TextField("Invite link", text: $link, prompt: Text("https://apassy.wyderka.cc/connect/join#…"))
             .textFieldStyle(.roundedBorder)
             .font(.body.monospaced())
+            .focused($focused)
+            .onAppear { focused = true }
         if sheet.refused == true {
             Text("This account has a plan or another family or team. Cancel or leave it first.")
                 .foregroundStyle(.red)
@@ -905,18 +975,23 @@ private struct ShareSheetView: View {
     @State private var code = ""
     @State private var shown = ""
     @State private var failure: String?
+    @FocusState private var focused: Bool
 
     private struct Code: Decodable, Sendable {
         var code: String
     }
 
+    /// The steps with `SheetButtons`: the error shows above them.
+    private var form: Bool { ["pick", "paste"].contains(sheet.kind) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             content
-            if let message = failure ?? error {
-                Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+            if !form, let message = failure ?? error {
+                SheetError(text: message)
             }
         }
+        .environment(\.sheetFailure, form ? failure ?? error : nil)
         .padding(20)
         .frame(width: 440)
     }
@@ -956,21 +1031,34 @@ private struct ShareSheetView: View {
                 if let index = sheet.chosen, index < people.count { chosen = people[index].account }
             }
         case "code":
+            let expires = sheet.expiresAt.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? .distantFuture
             SheetHead(title: "Share Code", lead: sheet.lead)
-            if !shown.isEmpty {
-                QRCode(text: shown).frame(maxWidth: .infinity)
-            }
-            LabeledContent("Code") {
-                HStack {
-                    Text(shown.isEmpty ? "" : String(shown.prefix(26)) + "…").font(.body.monospaced()).lineLimit(1)
-                    Button("Copy") { Task { await connect.copy("share_code") } }
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let expired = context.date >= expires
+                VStack(alignment: .leading, spacing: 12) {
+                    if !shown.isEmpty, !expired {
+                        QRCode(text: shown).frame(maxWidth: .infinity)
+                    }
+                    LabeledContent("Code") {
+                        HStack {
+                            Text(shown.isEmpty ? "" : String(shown.prefix(26)) + "…").font(.body.monospaced()).lineLimit(1)
+                            Button("Copy") { Task { await connect.copy("share_code") } }
+                                .disabled(expired)
+                                .help("Copy the code. The clipboard clears in 2 minutes.")
+                        }
+                    }
+                    if sheet.expiresAt != nil {
+                        ExpiryRow(expires: expires)
+                    }
+                    HStack(spacing: 8) {
+                        if !expired {
+                            ProgressView().controlSize(.small)
+                            Text("Waiting for the other person…").foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Cancel") { choose("cancel") }.keyboardShortcut(.cancelAction)
+                    }
                 }
-            }
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("Waiting for the other person…").foregroundStyle(.secondary)
-                Spacer()
-                Button("Cancel") { choose("cancel") }.keyboardShortcut(.cancelAction)
             }
             .task {
                 shown = (try? await app.call("connect_code", as: Code.self))?.code ?? ""
@@ -994,6 +1082,8 @@ private struct ShareSheetView: View {
                 .textFieldStyle(.roundedBorder)
                 .font(.body.monospaced())
                 .textContentType(.oneTimeCode)
+                .focused($focused)
+                .onAppear { focused = true }
             SheetButtons(label: "Continue", enabled: !code.trimmed.isEmpty, busy: busy, go: {
                 choose("go", ["code": .string(code)])
             }, cancel: {

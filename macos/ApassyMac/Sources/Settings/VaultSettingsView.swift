@@ -68,6 +68,13 @@ struct VaultSettingsView: View {
         .sheet(isPresented: $restoring) {
             RestoreSheet()
         }
+        .onAppear {
+            // Demo snapshots of the sheets: `-ApassyDemoVaultSheet restore|passphrase`.
+            let arguments = CommandLine.arguments
+            guard let index = arguments.firstIndex(of: "-ApassyDemoVaultSheet"), index + 1 < arguments.count else { return }
+            restoring = arguments[index + 1] == "restore"
+            typingPassphrase = arguments[index + 1] == "passphrase"
+        }
     }
 
     // MARK: Vaults
@@ -116,18 +123,27 @@ struct VaultSettingsView: View {
             }
             if let vault = current {
                 FolderSyncRow(vault: vault, folders: data.sync.folders) { stopping = vault }
-                if vault.sync.needsPassphrase || vault.sync.damaged || vault.sync.folder != nil {
-                    HStack {
-                        Spacer()
-                        if vault.sync.damaged {
-                            Button("Replace with This Mac’s Vault…") { replacing = true }
+                if !vault.sync.relay, vault.sync.needsPassphrase || vault.sync.damaged || vault.sync.folder != nil {
+                    // The state of the sync, its words, and its actions on the trailing side.
+                    LabeledContent {
+                        HStack {
+                            if vault.sync.damaged {
+                                Button("Replace with This Mac’s Vault…") { replacing = true }
+                            }
+                            if vault.sync.needsPassphrase {
+                                Button("Type the New Passphrase…") { typingPassphrase = true }
+                                    .buttonStyle(.borderedProminent)
+                            }
+                            if vault.sync.folder != nil {
+                                Button("Sync Now") { Task { await settings.act("sync_now") } }
+                            }
                         }
-                        if vault.sync.needsPassphrase {
-                            Button("Type the New Passphrase…") { typingPassphrase = true }
-                                .buttonStyle(.borderedProminent)
+                    } label: {
+                        if let tag = vault.sync.tag {
+                            StatusLabel(text: tag.text, tone: tag.tone)
                         }
-                        if vault.sync.folder != nil {
-                            Button("Sync Now") { Task { await settings.act("sync_now") } }
+                        if let line = vault.sync.line {
+                            Text(line)
                         }
                     }
                 }
@@ -146,7 +162,7 @@ struct VaultSettingsView: View {
         } header: {
             Text("Sync")
         } footer: {
-            Text("An encrypted copy syncs through a folder that your other Macs keep in step, such as iCloud Drive. Agents and your answers stay on each Mac.")
+            Text("An encrypted copy syncs through a folder that your other Macs share, such as iCloud Drive. Agents and your answers stay on each Mac.")
         }
     }
 
@@ -190,10 +206,7 @@ private struct VaultRow: View {
                 HStack(spacing: 6) {
                     Text(vault.name)
                     if vault.current && several {
-                        Text("Open")
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 6).padding(.vertical, 1)
-                            .background(.green.opacity(0.18), in: Capsule())
+                        NameBadge("Open")
                     } else if vault.missing {
                         Text("File Missing")
                             .font(.caption.weight(.medium))
@@ -257,28 +270,21 @@ private struct FolderSyncRow: View {
 
     var body: some View {
         if vault.sync.relay {
-            LabeledContent("Sync", value: vault.sync.method)
-            Text("Change sync through the relay in Devices.")
-                .font(.callout).foregroundStyle(.secondary)
+            // Relay and Apassy Connect sync have their home in Devices.
+            LabeledContent {
+                SectionLink(title: "Change in Devices…", section: .devices)
+            } label: {
+                Text("Sync “\(vault.name)”")
+                Text(vault.sync.method)
+            }
         } else {
-            Picker(selection: selection) {
+            Picker("Sync “\(vault.name)”", selection: selection) {
                 Text("Off").tag("")
                 ForEach(choices, id: \.path) { folder in
                     Text(folder.label).tag(folder.path)
                 }
                 Divider()
                 Text("Choose Folder…").tag(Self.choose)
-            } label: {
-                Text("Sync “\(vault.name)”")
-                if let tag = vault.sync.tag {
-                    Label(tag.text, systemImage: "circle.fill")
-                        .foregroundStyle(SettingsData.color(tag.tone))
-                }
-            }
-            if let line = vault.sync.line {
-                Text(line).font(.callout).foregroundStyle(.secondary)
-            } else if vault.sync.folder == nil {
-                Text("Sync is off.").font(.callout).foregroundStyle(.secondary)
             }
         }
     }
@@ -319,30 +325,29 @@ private struct SyncPassphraseSheet: View {
     @State private var passphrase = ""
     @State private var failure: String?
     @State private var working = false
+    @FocusState private var focused: Bool
 
     var body: some View {
-        Form {
-            Section {
-                SecureField("New Passphrase", text: $passphrase)
-                    .onSubmit(submit)
-            } header: {
-                Text("The passphrase of “\(vault)” changed on another Mac")
-            } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Apassy checks it with the synced copy, uses it for the vault on this Mac too, and syncs. Turn on Touch ID unlock again afterwards.")
-                    if let failure { Text(failure).foregroundStyle(.red) }
+        VStack(alignment: .leading, spacing: 14) {
+            SheetHead(title: "Type the New Passphrase",
+                      lead: "The passphrase of “\(vault)” changed on another Mac. Apassy checks it with the synced copy, uses it on this Mac too, and syncs.")
+            Form {
+                Section {
+                    SecureField("New passphrase", text: $passphrase)
+                        .focused($focused)
+                        .onSubmit(submit)
+                } footer: {
+                    Text("Turn on Touch ID unlock again afterwards.")
                 }
             }
+            .sheetForm()
+            SheetButtons(label: "Use This Passphrase", enabled: !passphrase.isEmpty, busy: working,
+                         cancelLabel: "Later", go: submit, cancel: { dismiss() })
+                .environment(\.sheetFailure, failure)
         }
-        .formStyle(.grouped)
-        .frame(width: 460)
-        .fixedSize(horizontal: false, vertical: true)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("Later") { dismiss() } }
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Use This Passphrase", action: submit).disabled(passphrase.isEmpty || working)
-            }
-        }
+        .padding(20)
+        .frame(width: 440)
+        .onAppear { focused = true }
     }
 
     private func submit() {
@@ -367,8 +372,7 @@ private struct RestoreSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        RestoreForm { dismiss() }
-            .frame(width: 480)
-            .fixedSize(horizontal: false, vertical: true)
+        RestoreForm(sheet: true) { dismiss() }
+            .frame(width: 440)
     }
 }

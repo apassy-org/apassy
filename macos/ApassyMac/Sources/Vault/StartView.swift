@@ -141,6 +141,8 @@ private struct AppMark: View {
 private struct StartLinks: View {
     @Environment(AppModel.self) private var model
     var create = true
+    /// "Use a Vault from Apassy Connect…": only while this Mac has no vault to unlock.
+    var connect = true
 
     var body: some View {
         HStack(spacing: 16) {
@@ -153,9 +155,11 @@ private struct StartLinks: View {
         .buttonStyle(.link)
         .font(.callout)
         // The vault of an Apassy Connect account, on a Mac that has none of its own yet.
-        Button("Use a Vault from Apassy Connect…") { Task { await model.runState("connect_start_open", ["on": true]) } }
-            .buttonStyle(.link)
-            .font(.callout)
+        if connect {
+            Button("Use a Vault from Apassy Connect…") { Task { await model.runState("connect_start_open", ["on": true]) } }
+                .buttonStyle(.link)
+                .font(.callout)
+        }
     }
 }
 
@@ -243,7 +247,7 @@ private struct UnlockView: View {
                 Text("Demo: the passphrase is “demo-passphrase”.")
                     .font(.footnote).foregroundStyle(.tertiary)
             }
-            StartLinks()
+            StartLinks(connect: false)
                 .padding(.top, 8)
         }
         .onAppear {
@@ -307,7 +311,7 @@ private struct WelcomeView: View {
             AppMark()
             VStack(spacing: 6) {
                 Text("Welcome to Apassy").font(.title2.weight(.semibold))
-                Text("Each vault is one encrypted file on this Mac. Agents use the secrets through Apassy and never see the values.")
+                Text("Each vault is one encrypted file on this Mac. Agents use its credentials through Apassy and never see the values.")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
@@ -377,7 +381,7 @@ struct CreateVaultForm: View {
             AppMark()
             VStack(spacing: 6) {
                 Text(first ? "Create Your Vault" : "Create a New Vault").font(.title2.weight(.semibold))
-                Text("Apassy cannot recover a lost passphrase. The data is then gone.")
+                Text("A vault is one encrypted file on this Mac. Choose a passphrase you will remember: Apassy cannot recover it.")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
@@ -488,6 +492,8 @@ struct CreateVaultForm: View {
 /// screen shows it, and Settings in a sheet.
 struct RestoreForm: View {
     @Environment(AppModel.self) private var model
+    /// In a sheet of Settings: the sheet's head and buttons instead of the start screen's.
+    var sheet = false
     let cancel: () -> Void
 
     @State private var source: URL?
@@ -498,65 +504,81 @@ struct RestoreForm: View {
 
     private var ready: Bool { source != nil && !passphrase.isEmpty && !working }
 
+    private static let lead = "Apassy copies the backup to a new vault file and opens it locked. Agents are revoked, and each credential waits for your review before agents can use it."
+
     var body: some View {
-        VStack(spacing: 16) {
-            VStack(spacing: 6) {
-                Text("Restore from a Backup").font(.title2.weight(.semibold))
-                Text("Apassy copies the backup to a new vault file and opens it locked. Agents are revoked, and each credential waits for your review before agents can use it.")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+        if sheet {
+            VStack(alignment: .leading, spacing: 14) {
+                SheetHead(title: "Restore from a Backup", lead: Self.lead)
+                form.sheetForm()
+                SheetButtons(label: "Restore", enabled: ready, busy: working, go: submit, cancel: cancel)
+                    .environment(\.sheetFailure, failure)
             }
-            Form {
-                Section {
-                    LabeledContent("Backup file") {
-                        HStack {
-                            Text(source?.lastPathComponent ?? "None").foregroundStyle(.secondary)
-                                .lineLimit(1).truncationMode(.middle)
-                            Button(source == nil ? "Choose…" : "Change…") {
-                                Task {
-                                    if let url = await FilePanels.open(title: "Choose a Backup", prompt: "Choose") {
-                                        source = url
-                                        if name.isEmpty { name = url.deletingPathExtension().lastPathComponent }
-                                    }
+            .padding(20)
+        } else {
+            VStack(spacing: 16) {
+                VStack(spacing: 6) {
+                    Text("Restore from a Backup").font(.title2.weight(.semibold))
+                    Text(Self.lead)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                form
+                    .formStyle(.grouped)
+                    .scrollDisabled(true)
+                    .frame(height: 190)
+                if let failure {
+                    SheetError(text: failure)
+                }
+                HStack {
+                    Button("Cancel", action: cancel)
+                        .keyboardShortcut(.cancelAction)
+                        .controlSize(.large)
+                    Button(action: submit) {
+                        if working {
+                            ProgressView().controlSize(.small).frame(minWidth: 100)
+                        } else {
+                            Text("Restore").frame(minWidth: 100)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!ready)
+                }
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 4)
+            .padding(20)
+        }
+    }
+
+    private var form: some View {
+        Form {
+            Section {
+                LabeledContent("Backup file") {
+                    HStack {
+                        Text(source?.lastPathComponent ?? "None").foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                        Button(source == nil ? "Choose…" : "Change…") {
+                            Task {
+                                if let url = await FilePanels.open(title: "Choose a Backup", prompt: "Choose") {
+                                    source = url
+                                    if name.isEmpty { name = url.deletingPathExtension().lastPathComponent }
                                 }
                             }
                         }
                     }
-                    .help(source?.path ?? "")
-                    TextField("Name", text: $name, prompt: Text("Restored"))
-                    SecureField("Passphrase", text: $passphrase)
-                        .onSubmit(submit)
-                } footer: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("The passphrase of the backup. Touch ID unlock stays off for the restored file.")
-                        if let failure { Text(failure).foregroundStyle(.red) }
-                    }
                 }
-            }
-            .formStyle(.grouped)
-            .scrollDisabled(true)
-            .frame(height: 190)
-            HStack {
-                Button("Cancel", action: cancel)
-                    .keyboardShortcut(.cancelAction)
-                    .controlSize(.large)
-                Button(action: submit) {
-                    if working {
-                        ProgressView().controlSize(.small).frame(minWidth: 100)
-                    } else {
-                        Text("Restore").frame(minWidth: 100)
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .keyboardShortcut(.defaultAction)
-                .disabled(!ready)
+                .help(source?.path ?? "")
+                TextField("Name", text: $name, prompt: Text("Restored"))
+                SecureField("Passphrase", text: $passphrase)
+                    .onSubmit(submit)
+            } footer: {
+                Text("The passphrase of the backup. Touch ID unlock stays off for the restored file.")
             }
         }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 4)
-        .padding(20)
     }
 
     private func submit() {

@@ -33,22 +33,6 @@ struct DevicesSheetView: View {
 
 // MARK: Shared parts
 
-/// The title and the lead of a sheet.
-private struct DeviceSheetHead: View {
-    let title: String
-    var text: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.title3.weight(.semibold))
-            if let text {
-                Text(text).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
 /// The progress lines and the error of a sheet.
 private struct SheetStatus: View {
     var progress: [String] = []
@@ -129,11 +113,11 @@ private struct ChooseStep: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            DeviceSheetHead(title: sheet.title ?? "Add a Device", text: sheet.text)
+            SheetHead(title: sheet.title ?? "Add a Device", lead: sheet.text)
             VStack(spacing: 0) {
                 ForEach(sheet.kinds ?? [], id: \.self) { kind in
                     Button {
-                        Task { await model.act("devices_add", ["kind": .string(kind.code)]) }
+                        Task { await model.add(kind.code) }
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: symbol(kind.code)).font(.title2).frame(width: 28)
@@ -175,11 +159,11 @@ private struct GuideNote: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if sheet.kind == "setup" {
-                DeviceSheetHead(title: sheet.title ?? "", text: sheet.text)
-                Text("Set up Apassy Connect in Settings › Connect, or use a server that you run.")
+                SheetHead(title: sheet.title ?? "", lead: sheet.text)
+                Text("Set up Apassy Connect, or use a server that you run.")
                     .foregroundStyle(.secondary)
             } else {
-                DeviceSheetHead(title: sheet.title ?? "Add a Device")
+                SheetHead(title: sheet.title ?? "Add a Device")
                 if sheet.failed == true {
                     Label(sheet.text ?? "", systemImage: "exclamationmark.octagon.fill").foregroundStyle(.red)
                 } else {
@@ -197,7 +181,14 @@ private struct GuideNote: View {
                             await model.action("own_server")
                         }
                     }
+                    Button("Set Up Apassy Connect…") {
+                        Task {
+                            await model.closeSheet()
+                            model.settings.section = .connect
+                        }
+                    }
                     .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
                 } else if sheet.failed == true {
                     Button("Try Again") { Task { await model.link("retry_guide") } }
                         .keyboardShortcut(.defaultAction)
@@ -217,7 +208,7 @@ private struct RemoveSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            DeviceSheetHead(title: sheet.title ?? "Remove Device?", text: sheet.text)
+            SheetHead(title: sheet.title ?? "Remove Device?", lead: sheet.text)
             if !watches.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach($watches, id: \.name) { $watch in
@@ -230,6 +221,7 @@ private struct RemoveSheet: View {
                 Button("Remove Device", role: .destructive) {
                     Task { await model.act("devices_remove", ["watches": .array(watches.map { .bool($0.remove) })]) }
                 }
+                .foregroundStyle(.red)
                 Button("Cancel", role: .cancel) { Task { await model.closeSheet() } }
                     .keyboardShortcut(.defaultAction)
             }
@@ -277,7 +269,7 @@ private struct AddDeviceSheet: View {
             case "moved": moved
             case "old_entry": oldEntry
             case "finishing":
-                DeviceSheetHead(title: sheet.title ?? "Add a Device")
+                SheetHead(title: sheet.title ?? "Add a Device")
                 Label { Text(sheet.text ?? "Finishing…") } icon: { ProgressView().controlSize(.small) }
                 SheetStatus(progress: sheet.progress ?? [], error: sheet.error)
             default: making
@@ -288,7 +280,7 @@ private struct AddDeviceSheet: View {
 
     private var making: some View {
         Group {
-            DeviceSheetHead(title: sheet.title ?? "Add a Device", text: sheet.text)
+            SheetHead(title: sheet.title ?? "Add a Device", lead: sheet.text)
             if sheet.making ?? true, sheet.error == nil {
                 Label { Text("Making the code…") } icon: { ProgressView().controlSize(.small) }
             }
@@ -301,7 +293,7 @@ private struct AddDeviceSheet: View {
         Countdown(expiresAt: sheet.expiresAt) { left in
             let expired = left == 0
             VStack(alignment: .leading, spacing: 16) {
-                DeviceSheetHead(title: sheet.title ?? "", text: expired ? sheet.expiredText : sheet.text)
+                SheetHead(title: sheet.title ?? "", lead: expired ? sheet.expiredText : sheet.text)
                 if !expired {
                     if let qr = sheet.qr {
                         QRCodeView(text: qr).frame(maxWidth: .infinity)
@@ -321,11 +313,10 @@ private struct AddDeviceSheet: View {
                         }
                         if let left {
                             HStack {
-                                Text("Expires In")
+                                Text("Expires in")
                                 Spacer()
                                 Text(String(format: "%d:%02d", left / 60, left % 60))
                                     .monospacedDigit()
-                                    .foregroundStyle(.orange)
                             }
                         }
                     }
@@ -345,7 +336,7 @@ private struct AddDeviceSheet: View {
 
     private var words: some View {
         Group {
-            DeviceSheetHead(title: sheet.title ?? "", text: sheet.text)
+            SheetHead(title: sheet.title ?? "", lead: sheet.text)
             if let words = sheet.asking?.words { DeviceSafetyWords(words: words) }
             if let line = sheet.asking?.watchLine {
                 Label(line, systemImage: "applewatch").foregroundStyle(.secondary)
@@ -401,7 +392,7 @@ private struct AddDeviceSheet: View {
         Countdown(expiresAt: sheet.expiresAt) { left in
             let expired = left == 0
             VStack(alignment: .leading, spacing: 16) {
-                DeviceSheetHead(title: sheet.title ?? "", text: sheet.text)
+                SheetHead(title: sheet.title ?? "", lead: sheet.text)
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(Array((sheet.steps ?? []).enumerated()), id: \.offset) { number, step in
                         HStack(alignment: .top, spacing: 10) {
@@ -522,7 +513,7 @@ private struct TeamSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            DeviceSheetHead(title: sheet.title ?? "", text: sheet.text)
+            SheetHead(title: sheet.title ?? "", lead: sheet.text)
             Form {
                 if joining {
                     if sheet.joining != true {
@@ -530,13 +521,11 @@ private struct TeamSheet: View {
                             .font(.body.monospaced())
                     }
                 } else {
-                    TextField("Server Address", text: $url, prompt: Text(verbatim: "https://relay.example.com"))
+                    TextField("Server address", text: $url, prompt: Text(verbatim: "https://relay.example.com"))
                 }
-                TextField("Name of This Mac", text: $name, prompt: Text("MacBook Pro"))
+                TextField("Name of this Mac", text: $name, prompt: Text("MacBook Pro"))
             }
-            .formStyle(.grouped)
-            .scrollDisabled(true)
-            .frame(height: 110)
+            .sheetForm()
             if let footer = sheet.footer { Text(footer).font(.callout).foregroundStyle(.secondary) }
             if let notice = sheet.notice { Text(notice).font(.callout).foregroundStyle(.secondary) }
             if let words = sheet.words {
@@ -585,9 +574,9 @@ private struct RelaySetupSheet: View {
         var title: String {
             switch self {
             case .connect: "Apassy Connect"
-            case .new: "New Relay Copy"
-            case .join: "Join from Another Mac"
-            case .node: "Your Own Node"
+            case .new: "A new relay copy"
+            case .join: "A copy on another Mac"
+            case .node: "Your own node"
             }
         }
     }
@@ -611,19 +600,24 @@ private struct RelaySetupSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            DeviceSheetHead(
+            SheetHead(
                 title: "Sync “\(sheet.vault ?? "")” Through \(mode == .connect && sheet.join == nil ? "Apassy Connect" : "the Apassy Relay")",
-                text: sheet.texts?.lead
+                lead: sheet.texts?.lead
             )
             if let join = sheet.join {
                 joinProgress(join)
             } else {
-                Picker("Way", selection: $mode) {
-                    ForEach(modes) { Text($0.title).tag($0) }
+                Form {
+                    Section {
+                        Picker("Sync through", selection: $mode) {
+                            ForEach(modes) { Text($0.title).tag($0) }
+                        }
+                        fields
+                    } footer: {
+                        Text(footer)
+                    }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                fields
+                .sheetForm()
             }
             SheetStatus(progress: sheet.progress ?? [], error: sheet.error)
             HStack {
@@ -646,52 +640,41 @@ private struct RelaySetupSheet: View {
         }
     }
 
+    /// The rows of the chosen way, under its picker.
     @ViewBuilder
     private var fields: some View {
-        let texts = sheet.texts
         switch mode {
         case .connect:
-            Text(texts?.connect ?? "").font(.callout).foregroundStyle(.secondary)
+            EmptyView()
         case .new:
-            Form { Section {
-                TextField("Relay Address", text: $url, prompt: Text(sheet.hostedUrl ?? ""))
-                if hosted {
-                    Toggle(isOn: $withCode) {
-                        Text("Relay with a Team Code")
-                        Text("For a team code from the operator of the relay.")
-                    }
+            TextField("Relay address", text: $url, prompt: Text(sheet.hostedUrl ?? ""))
+            if hosted {
+                Toggle(isOn: $withCode) {
+                    Text("Relay with a team code")
+                    Text("For a team code from the operator of the relay.")
                 }
-                if needsCode {
-                    SecureField("Team Code", text: $code, prompt: Text(verbatim: "apassy_tcd_…"))
-                }
-                TextField("Name of This Mac", text: $name, prompt: Text("MacBook Pro"))
-            } footer: {
-                Text(needsCode ? texts?.code ?? "" : texts?.codeless ?? "")
-            } }
-            .formStyle(.grouped)
-            .scrollDisabled(true)
-            .frame(height: needsCode ? 250 : 210)
+            }
+            if needsCode {
+                SecureField("Team code", text: $code, prompt: Text(verbatim: "apassy_tcd_…"))
+            }
+            TextField("Name of this Mac", text: $name, prompt: Text("MacBook Pro"))
         case .node:
-            Form { Section {
-                TextField("Pairing Link", text: $pair, prompt: Text(verbatim: "https://…/pair#apassy_tcd_…")).font(.body.monospaced())
-                TextField("Name of This Mac", text: $name, prompt: Text("MacBook Pro"))
-            } footer: {
-                Text(texts?.node ?? "")
-            } }
-            .formStyle(.grouped)
-            .scrollDisabled(true)
-            .frame(height: 200)
+            TextField("Pairing link", text: $pair, prompt: Text(verbatim: "https://…/pair#apassy_tcd_…")).font(.body.monospaced())
+            TextField("Name of this Mac", text: $name, prompt: Text("MacBook Pro"))
         case .join:
-            Form { Section {
-                TextField("Relay Address", text: $url, prompt: Text(sheet.hostedUrl ?? ""))
-                TextField("Link", text: $link, prompt: Text(verbatim: "https://…/link#apassy_lnk_…")).font(.body.monospaced())
-                TextField("Name of This Mac", text: $name, prompt: Text("MacBook Pro"))
-            } footer: {
-                Text(texts?.join ?? "")
-            } }
-            .formStyle(.grouped)
-            .scrollDisabled(true)
-            .frame(height: 200)
+            TextField("Relay address", text: $url, prompt: Text(sheet.hostedUrl ?? ""))
+            TextField("Link", text: $link, prompt: Text(verbatim: "https://…/link#apassy_lnk_…")).font(.body.monospaced())
+            TextField("Name of this Mac", text: $name, prompt: Text("MacBook Pro"))
+        }
+    }
+
+    private var footer: String {
+        let texts = sheet.texts
+        return switch mode {
+        case .connect: texts?.connect ?? ""
+        case .new: (needsCode ? texts?.code : texts?.codeless) ?? ""
+        case .node: texts?.node ?? ""
+        case .join: texts?.join ?? ""
         }
     }
 
@@ -765,7 +748,7 @@ private struct RelayDevicesSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            DeviceSheetHead(title: sheet.title ?? "", text: sheet.text)
+            SheetHead(title: sheet.title ?? "", lead: sheet.text)
             if sheet.loading == true {
                 Label { Text("Apassy asks the relay for the Macs…") } icon: { ProgressView().controlSize(.small) }
             }
@@ -782,8 +765,7 @@ private struct RelayDevicesSheet: View {
                             HStack(spacing: 6) {
                                 Text(device.name)
                                 if device.current {
-                                    Text("This Mac").font(.caption).padding(.horizontal, 5).padding(.vertical, 1)
-                                        .background(.quaternary, in: Capsule())
+                                    NameBadge("This Mac")
                                 }
                             }
                             Text(device.seen)
@@ -826,10 +808,10 @@ private struct RelayTurnOffSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            DeviceSheetHead(title: sheet.title ?? "", text: sheet.text)
+            SheetHead(title: sheet.title ?? "", lead: sheet.text)
             if sheet.last == true {
                 Toggle(isOn: $delete) {
-                    Text("Delete the Copy on the Relay")
+                    Text("Delete the copy on the relay")
                     Text(sheet.deleteText ?? "")
                 }
             }
@@ -841,6 +823,7 @@ private struct RelayTurnOffSheet: View {
                 Button(sheet.button ?? "Turn Off", role: .destructive) {
                     Task { await model.relay("turn_off", ["delete": .bool(delete)]) }
                 }
+                .foregroundStyle(.red)
                 .disabled(sheet.enabled != true)
             }
         }

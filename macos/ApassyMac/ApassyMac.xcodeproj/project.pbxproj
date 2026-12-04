@@ -46,7 +46,6 @@
 		546857D09F6CA419C9740BE9 /* BouncerModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9ED3CCD3A7678C0BE959DF9B /* BouncerModels.swift */; };
 		54A2BD81DAA800FCDEB3EBE8 /* DevicesSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04ED3DB2C8AE1FE0C032FE3C /* DevicesSettingsView.swift */; };
 		5635B4CA843C56D59C79D0C0 /* DemoVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = 401DA5F895CC15560953FACF /* DemoVault.swift */; };
-		56933B5A6B05A5C2F6F0F398 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = 25C9ACC24F5B2664AB364374 /* AppIcon.icns */; };
 		56DFC76CA07C01070DE3C102 /* ShareSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7390CC1E505AB870B1E85EB2 /* ShareSheet.swift */; };
 		5BE6A23E37090259DF36CA0A /* VaultModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFDC61BD7018A94B582D2203 /* VaultModels.swift */; };
 		5F3612283C45149315BF57FE /* BouncerHostingSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F8B2584DC573C0377146563 /* BouncerHostingSheet.swift */; };
@@ -83,6 +82,7 @@
 		99012A4282790AFA95FABDE2 /* HostsAndRiskViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB4B73943710A2E584C9F979 /* HostsAndRiskViews.swift */; };
 		9907364B94D496B0E613660A /* VaultSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A48E0258E49B7F7822AA6214 /* VaultSettingsView.swift */; };
 		9A10C21592E4F6A1EBF2C91A /* DevicesSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04ED3DB2C8AE1FE0C032FE3C /* DevicesSettingsView.swift */; };
+		9A61E088ABF781AA69E2AF1A /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = BC0A14D075C0CCEFA74C28F4 /* AppIcon.icns */; };
 		9C8C04346A6A734BC711C7A9 /* DevicesSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4171ADF76A5AD5408EC3F5BB /* DevicesSheets.swift */; };
 		9C9925C62F0B17EAC6CE3022 /* DevicesModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59404913CF87D40C647D6192 /* DevicesModel.swift */; };
 		9CBF5260B1B1A6EA548B3A98 /* ConnectSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56A38CBA30488DCA1EDFB8EB /* ConnectSettingsView.swift */; };
@@ -155,7 +155,6 @@
 		1F4FE539B9A06F5AB4F4FE96 /* CredentialEditView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialEditView.swift; sourceTree = "<group>"; };
 		204BFAE82823F1BC8B4FAF82 /* CredentialViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialViews.swift; sourceTree = "<group>"; };
 		245409FE9D63F1CBAD8F1AAD /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
-		25C9ACC24F5B2664AB364374 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
 		2D6A944EE7FD93B1DE61D84D /* ConnectSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectSheets.swift; sourceTree = "<group>"; };
 		2DF7BD33F62571AEF840F579 /* StartConnectView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StartConnectView.swift; sourceTree = "<group>"; };
 		30DC3A40971E1907C04D3230 /* DemoSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DemoSettings.swift; sourceTree = "<group>"; };
@@ -193,6 +192,7 @@
 		AE1E0273FB067D70B079F91A /* BouncerSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BouncerSettingsView.swift; sourceTree = "<group>"; };
 		B1F104BC30596798FE4F7EF6 /* UpdatesSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdatesSettingsView.swift; sourceTree = "<group>"; };
 		BA9D7819D36B5ED80932559E /* ApassyMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ApassyMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BC0A14D075C0CCEFA74C28F4 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
 		BD9801B985E0C18F93FA6BFF /* NewCredentialView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewCredentialView.swift; sourceTree = "<group>"; };
 		C01FD6AE0A953881202C06B4 /* DecisionsModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DecisionsModels.swift; sourceTree = "<group>"; };
 		CD94BF4A2DAB04BD85009534 /* ActivityViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityViews.swift; sourceTree = "<group>"; };
@@ -212,10 +212,18 @@
 		FA7EBD3D655E183772D4309F /* DecisionDetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DecisionDetailViews.swift; sourceTree = "<group>"; };
 		FAC7CFD07328E9681E80C66E /* SelfTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SelfTest.swift; sourceTree = "<group>"; };
 		FD4F77C6CC73CF48B556AA7A /* AgentsModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentsModels.swift; sourceTree = "<group>"; };
-		"TEMP_8D6385FB-3034-4D5D-9CE0-23CED8CB4CC2" /* Native.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Native.xcconfig; sourceTree = "<group>"; };
+		"TEMP_3C782B0A-B968-4B9A-9507-13C618AAB9BC" /* Native.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Native.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
+		3061B4452EF344E1D4B919D7 /* packaging */ = {
+			isa = PBXGroup;
+			children = (
+				BC0A14D075C0CCEFA74C28F4 /* AppIcon.icns */,
+			);
+			path = packaging;
+			sourceTree = "<group>";
+		};
 		487F359C68425C87FE242711 /* Demo */ = {
 			isa = PBXGroup;
 			children = (
@@ -281,14 +289,6 @@
 			path = Settings;
 			sourceTree = "<group>";
 		};
-		7AF11B59E9F437439F75D1BB /* packaging */ = {
-			isa = PBXGroup;
-			children = (
-				25C9ACC24F5B2664AB364374 /* AppIcon.icns */,
-			);
-			path = packaging;
-			sourceTree = "<group>";
-		};
 		A32CCDC9A066D4EB448F60B3 /* Decisions */ = {
 			isa = PBXGroup;
 			children = (
@@ -323,22 +323,22 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
+		B946650021675DDFDFE0C0B8 /* apassy-org */ = {
+			isa = PBXGroup;
+			children = (
+				3061B4452EF344E1D4B919D7 /* packaging */,
+			);
+			name = "apassy-org";
+			path = ../..;
+			sourceTree = "<group>";
+		};
 		D77F205E7C8447F08AC998F7 = {
 			isa = PBXGroup;
 			children = (
-				DC18BCAB47E8A56AC6B3721B /* review-main */,
+				B946650021675DDFDFE0C0B8 /* apassy-org */,
 				AB682EB725F1D9A8158E0B75 /* Sources */,
 				AF49E3BA579424644128C0F5 /* Products */,
 			);
-			sourceTree = "<group>";
-		};
-		DC18BCAB47E8A56AC6B3721B /* review-main */ = {
-			isa = PBXGroup;
-			children = (
-				7AF11B59E9F437439F75D1BB /* packaging */,
-			);
-			name = "review-main";
-			path = ../..;
 			sourceTree = "<group>";
 		};
 		E8C7C4B3C6C3440E3A2B5056 /* App */ = {
@@ -372,10 +372,10 @@
 			path = Agents;
 			sourceTree = "<group>";
 		};
-		"TEMP_85575CBB-904A-4BC0-AA4C-88A29BECE7F9" /* ApassyMac */ = {
+		"TEMP_3E16C57F-85DE-41AD-A5F9-22C39294BAFB" /* ApassyMac */ = {
 			isa = PBXGroup;
 			children = (
-				"TEMP_8D6385FB-3034-4D5D-9CE0-23CED8CB4CC2" /* Native.xcconfig */,
+				"TEMP_3C782B0A-B968-4B9A-9507-13C618AAB9BC" /* Native.xcconfig */,
 			);
 			path = ApassyMac;
 			sourceTree = "<group>";
@@ -460,7 +460,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				56933B5A6B05A5C2F6F0F398 /* AppIcon.icns in Resources */,
+				9A61E088ABF781AA69E2AF1A /* AppIcon.icns in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -635,7 +635,7 @@
 		};
 		12BABAAF65C9B30CA6CF4A14 /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_8D6385FB-3034-4D5D-9CE0-23CED8CB4CC2" /* Native.xcconfig */;
+			baseConfigurationReference = "TEMP_3C782B0A-B968-4B9A-9507-13C618AAB9BC" /* Native.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ARCHS = arm64;
@@ -708,7 +708,7 @@
 		};
 		2DD90EF216E0CD347D958DB6 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_8D6385FB-3034-4D5D-9CE0-23CED8CB4CC2" /* Native.xcconfig */;
+			baseConfigurationReference = "TEMP_3C782B0A-B968-4B9A-9507-13C618AAB9BC" /* Native.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ARCHS = arm64;

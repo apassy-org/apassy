@@ -8,34 +8,7 @@ struct BouncerLearningSections: View {
     let learning: BouncerData.Learning
 
     var body: some View {
-        Section {
-            if let error = learning.error {
-                BouncerWarning(text: error, tone: "critical")
-            } else if learning.empty != false {
-                Text("Nothing to learn from yet. Learning starts with the runs of your agents.")
-                    .foregroundStyle(.secondary)
-            } else {
-                if let week = learning.week {
-                    LabeledContent {
-                        Text("\(week.total) this week")
-                    } label: {
-                        Text("Ran without you")
-                        Text("Bouncer \(week.bouncer) · pattern \(week.pattern) · remembered answers \(week.answer)")
-                    }
-                }
-                LabeledContent("Remembered patterns") {
-                    Text("\(learning.activePatterns ?? 0) active · \(learning.learningPatterns ?? 0) still learning")
-                }
-            }
-        } header: {
-            Text("Calibration & Learning")
-        } footer: {
-            Text("Learning never changes the hard rules or the production rule.")
-        }
-        .id("learning")
-        if let patterns = learning.patterns, !patterns.isEmpty {
-            patternsSection(patterns)
-        }
+        patternsSection(learning.patterns ?? [])
         if let calibration = learning.calibration {
             calibrationSection(calibration)
         }
@@ -46,8 +19,16 @@ struct BouncerLearningSections: View {
 
     // MARK: Patterns
 
+    /// The remembered patterns, the learning that the owner sees and undoes. The weekly
+    /// counts stay in Decisions.
     private func patternsSection(_ patterns: [BouncerData.Learning.Pattern]) -> some View {
         Section {
+            if let error = learning.error {
+                BouncerWarning(text: error, tone: "critical")
+            } else if patterns.isEmpty {
+                Text("No remembered pattern yet. “Approve and remember” in a decision teaches one.")
+                    .foregroundStyle(.secondary)
+            }
             ForEach(patterns) { pattern in
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -78,9 +59,9 @@ struct BouncerLearningSections: View {
         } header: {
             Text("Remembered Patterns")
         } footer: {
-            Text("“Approve and remember” teaches a pattern for one agent, one project, and one set of credentials. It runs without a prompt after 3 approvals. One denial blocks it. It expires after 30 days without use.")
+            Text("A pattern covers one agent, one project, and one set of credentials. It runs without a prompt after 3 approvals; one denial blocks it; 30 days without use end it. Learning never changes the hard rules or the production rule.")
         }
-        .id("patterns")
+        .id("learning")
     }
 
     // MARK: Calibration
@@ -91,12 +72,12 @@ struct BouncerLearningSections: View {
                 HStack {
                     if calibration.custom {
                         Button("Reset to 75%") { act("bouncer_reset") }
-                            .help("Back to the default task_match level")
+                            .help("Back to the default threshold")
                     }
                     Button("Compute Proposal") { act("bouncer_compute") }
                 }
             } label: {
-                Text("Active task_match level: \(calibration.level)")
+                Text("Match threshold: \(calibration.level)")
                 Text(calibration.since)
             }
             if let proposal = calibration.proposal {
@@ -121,7 +102,7 @@ struct BouncerLearningSections: View {
         } header: {
             Text("Threshold Calibration")
         } footer: {
-            Text("Apassy can propose a lower task_match level from your decisions. A proposal is valid only if a replay of all your past decisions allows no request that you denied. Nothing changes until you apply it. Production and the hard rules are never calibrated.")
+            Text("Apassy can propose a lower threshold from your decisions. A proposal is valid only if a replay of your past decisions allows nothing that you denied. Nothing changes until you apply it.")
         }
         .id("calibration")
     }

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import SwiftUI
 
 /// The settings of the window: its data, loaded from the backend
 /// (`src/desktop/headless/settings.rs`) while the Settings window shows, and reloaded
@@ -8,8 +9,10 @@ import Observation
 @MainActor
 @Observable
 final class SettingsModel {
+    /// The sections in the order an owner looks for them: the vault and its protection,
+    /// the devices and the account that reach it, then the bouncer, the tools, and updates.
     enum Section: String, CaseIterable, Identifiable, Hashable {
-        case vault, security, tools, updates, devices, connect, bouncer
+        case vault, security, devices, connect, bouncer, tools, updates
 
         var id: Self { self }
 
@@ -17,23 +20,35 @@ final class SettingsModel {
             switch self {
             case .vault: "Vault"
             case .security: "Security"
-            case .tools: "Tools"
-            case .updates: "Updates"
             case .devices: "Devices"
             case .connect: "Connect"
             case .bouncer: "Bouncer"
+            case .tools: "Tools"
+            case .updates: "Updates"
             }
         }
 
         var icon: String {
             switch self {
-            case .vault: "lock.rectangle.stack"
+            case .vault: "lock.fill"
             case .security: "touchid"
-            case .tools: "terminal"
-            case .updates: "arrow.down.circle"
             case .devices: "laptopcomputer.and.iphone"
             case .connect: "network"
-            case .bouncer: "checkmark.shield"
+            case .bouncer: "checkmark.shield.fill"
+            case .tools: "terminal.fill"
+            case .updates: "arrow.down.circle.fill"
+            }
+        }
+
+        var color: Color {
+            switch self {
+            case .vault: .blue
+            case .security: .red
+            case .devices: .gray
+            case .connect: .indigo
+            case .bouncer: .green
+            case .tools: .gray
+            case .updates: .gray
             }
         }
     }
@@ -53,6 +68,15 @@ final class SettingsModel {
         if let index = arguments.firstIndex(of: "-ApassySettingsSection"), index + 1 < arguments.count {
             section = Section(rawValue: arguments[index + 1]) ?? .vault
         }
+    }
+
+    /// The height that Settings opens with; the owner can make it taller.
+    /// `-ApassySettingsTall` (Debug): a whole long section in one snapshot.
+    static var minHeight: CGFloat {
+        #if DEBUG
+        if CommandLine.arguments.contains("-ApassySettingsTall") { return 1500 }
+        #endif
+        return 560
     }
 
     /// The vault locked: forget everything.

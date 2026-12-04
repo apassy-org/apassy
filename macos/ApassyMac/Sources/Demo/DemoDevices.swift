@@ -77,6 +77,11 @@ actor DemoDevices: DemoArea {
         case "devices_action":
             return act(action, request)
         case "devices_add":
+            // A Mac joins the Apassy Connect account of the demo: Settings › Connect.
+            guard request["kind"].string != "mac" else {
+                sheet = nil
+                return .fail("connect_account", "This Mac is on Apassy Connect: add the other Mac in Settings › Connect.")
+            }
             sheet = .add(kind: request["kind"].string ?? "iphone", started: .now, confirmed: false)
         case "devices_remove":
             guard case .remove(let index) = sheet, index > 0, index <= devices.count else {

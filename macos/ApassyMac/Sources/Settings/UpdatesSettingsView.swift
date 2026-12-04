@@ -32,12 +32,17 @@ struct UpdatesSettingsView: View {
                         .help("A new version installs when the vault locks or you quit Apassy.")
                 } footer: {
                     if let install = updates.lastInstall {
-                        Text(install.text).foregroundStyle(install.ok ? Color.secondary : .red)
+                        if install.ok {
+                            Text(install.text)
+                        } else {
+                            Label(install.text, systemImage: "xmark.octagon.fill").foregroundStyle(.red)
+                        }
                     }
                 }
                 Section {
-                    Button("What’s New in Apassy") { action("open_changelog") }
-                        .buttonStyle(.link)
+                    LabeledContent("Release notes") {
+                        Button("What’s New in Apassy") { action("open_changelog") }
+                    }
                 }
             }
         }
@@ -58,8 +63,11 @@ struct UpdatesSettingsView: View {
             } label: {
                 HStack(spacing: 6) {
                     if updates.busy == true, updates.progress == nil { ProgressView().controlSize(.small) }
-                    Text(updates.line ?? "")
-                        .foregroundStyle(updates.tone == "critical" ? .red : .primary)
+                    if updates.tone == "critical" {
+                        Label(updates.line ?? "", systemImage: "xmark.octagon.fill").foregroundStyle(.red)
+                    } else {
+                        Text(updates.line ?? "")
+                    }
                 }
                 if let checked = updates.lastCheck { Text(checked) }
             }

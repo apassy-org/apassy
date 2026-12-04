@@ -105,7 +105,7 @@ private struct StartConnectBody: View {
         if let list = data.stores?.list {
             if list.isEmpty {
                 VStack(spacing: 10) {
-                    Text("No vault waits for this Mac. On the other Mac, choose Apassy Connect in Settings › Vault › Sync.")
+                    Text("No vault waits for this Mac. On the other Mac, turn on sync through Apassy Connect in Settings › Devices.")
                         .foregroundStyle(.secondary).multilineTextAlignment(.center)
                     Button("Check Again") { Task { await connect.run("connect_stores_again") } }
                 }

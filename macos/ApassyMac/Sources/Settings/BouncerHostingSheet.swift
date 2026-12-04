@@ -13,6 +13,7 @@ struct BouncerHostingSheet: View {
     @State private var token = ""
     @State private var failure: String?
     @State private var working = false
+    @FocusState private var focused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -23,7 +24,7 @@ struct BouncerHostingSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 520)
+        .frame(width: 480)
         .onDisappear { token = "" }
     }
 
@@ -31,14 +32,11 @@ struct BouncerHostingSheet: View {
 
     private var serverStep: some View {
         VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Use My Server").font(.title2.weight(.semibold))
-                Text("Your server runs the bouncer brain. The bouncer gate still decides on this Mac.")
-                    .foregroundStyle(.secondary)
-            }
+            SheetHead(title: "Use My Server", lead: "Your server runs the bouncer brain. The bouncer gate still decides on this Mac.")
             Form {
                 Section {
                     TextField("Address", text: $address, prompt: Text("https://brain.your-tailnet.ts.net"))
+                        .focused($focused)
                         .onSubmit { next() }
                 } footer: {
                     Text("Use a public certificate, for example Tailscale Serve: tailscale serve --bg 8770. A private certificate does not work.")
@@ -82,23 +80,13 @@ struct BouncerHostingSheet: View {
                     }
                 }
             }
-            .formStyle(.grouped)
-            .scrollDisabled(true)
-            .fixedSize(horizontal: false, vertical: true)
-            if let failure {
-                Label(failure, systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-            }
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("Continue") { next() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(working || address.trimmingCharacters(in: .whitespaces).isEmpty
-                              || (ownToken && token.isEmpty))
-            }
+            .sheetForm()
+            SheetButtons(label: "Continue",
+                         enabled: !address.trimmingCharacters(in: .whitespaces).isEmpty && !(ownToken && token.isEmpty),
+                         busy: working, go: next, cancel: { dismiss() })
+                .environment(\.sheetFailure, failure)
         }
+        .onAppear { focused = true }
     }
 
     private func next() {
@@ -121,10 +109,7 @@ struct BouncerHostingSheet: View {
 
     private func consentStep(_ consent: BouncerConsent) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(consent.title).font(.title2.weight(.semibold))
-                Text(consent.lead).foregroundStyle(.secondary)
-            }
+            SheetHead(title: consent.title, lead: consent.lead)
             Form {
                 Section("Sent") {
                     ForEach(consent.sent, id: \.self) { line in
@@ -137,9 +122,7 @@ struct BouncerHostingSheet: View {
                     }
                 }
             }
-            .formStyle(.grouped)
-            .scrollDisabled(true)
-            .fixedSize(horizontal: false, vertical: true)
+            .sheetForm()
             Label(consent.warning, systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
@@ -154,6 +137,7 @@ struct BouncerHostingSheet: View {
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
             }
         }
     }
