@@ -1,0 +1,72 @@
+import XCTest
+
+/// Settings (⌘,) on screen: its sections, a sheet's focus and keys, and adding a device.
+final class SettingsUITests: UITestCase {
+    private func openSettings(file: StaticString = #filePath, line: UInt = #line) {
+        app.typeKey(",", modifierFlags: .command)
+        XCTAssertTrue(settingsWindow.waitForExistence(timeout: 5), "⌘, opens Settings", file: file, line: line)
+    }
+
+    private func section(_ title: String) {
+        text(in: settingsWindow.outlines.firstMatch, title).click()
+    }
+
+    func testEachSectionOpens() {
+        launch()
+        openSettings()
+        let checks: [(String, String)] = [
+            ("Vault", "Back Up Now…"), ("Security", "Change Passphrase…"), ("Devices", "Add a Device…"),
+            ("Connect", ""), ("Bouncer", ""), ("Tools", ""), ("Updates", ""),
+        ]
+        for (title, button) in checks {
+            section(title)
+            until("\(title) opens") { settingsWindow.title == title }
+            if !button.isEmpty {
+                XCTAssertTrue(settingsWindow.buttons[button].firstMatch.waitForExistence(timeout: 3), "\(title) shows \(button)")
+            }
+            XCTAssertFalse(text(in: settingsWindow, "Apassy Is Locked").exists)
+            shot("settings: \(title)")
+        }
+    }
+
+    func testChangePassphraseSheetFocusTabEscape() {
+        launch()
+        openSettings()
+        section("Security")
+        settingsWindow.buttons["Change Passphrase…"].click()
+        let sheet = settingsWindow.sheets.firstMatch
+        XCTAssertTrue(sheet.waitForExistence(timeout: 3))
+        // A Form's field has its label beside it, not as its own: the fields in order.
+        let fields = sheet.secureTextFields
+        XCTAssertEqual(fields.count, 3, "current, new, and repeat")
+        until("the first field has the focus") { hasFocus(fields.element(boundBy: 0)) }
+        shot("settings: change passphrase")
+        app.typeKey(.tab, modifierFlags: [])
+        XCTAssertTrue(hasFocus(fields.element(boundBy: 1)), "Tab moves to the next field")
+        app.typeKey(.tab, modifierFlags: [])
+        XCTAssertTrue(hasFocus(fields.element(boundBy: 2)), "and the next")
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 3), "Escape closes the sheet")
+    }
+
+    func testAddADeviceInTheDemo() {
+        launch()
+        openSettings()
+        section("Devices")
+        settingsWindow.buttons["Add a Device…"].click()
+        let sheet = settingsWindow.sheets.firstMatch
+        XCTAssertTrue(text(in: sheet, "Add a Device").waitForExistence(timeout: 3))
+        shot("settings: add a device")
+        sheet.buttons.matching(NSPredicate(format: "label CONTAINS 'iPhone'")).firstMatch.click()
+        let confirm = sheet.buttons["Confirm…"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 15), "the synthetic device answers")
+        shot("settings: safety words")
+        confirm.click()
+        passOwnerCheck(in: settingsWindow)
+        XCTAssertTrue(text(in: settingsWindow.sheets.firstMatch, "ENDSWITH", "Is Added").waitForExistence(timeout: 5),
+                      "the device is added")
+        shot("settings: device added")
+        settingsWindow.sheets.buttons["Done"].click()
+        XCTAssertTrue(settingsWindow.sheets.firstMatch.waitForNonExistence(timeout: 3))
+    }
+}

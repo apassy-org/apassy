@@ -197,6 +197,10 @@ private struct WindowCheck: View {
             }
         }
         .onAppear { focused = check.running == nil }
+        // Off while the backend checks: the field takes the focus back for the next try.
+        .onChange(of: check.running != nil || !check.ready) { _, busy in
+            if !busy { focused = true }
+        }
     }
 
     private func confirm() {

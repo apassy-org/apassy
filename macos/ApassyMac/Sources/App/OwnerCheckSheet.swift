@@ -32,9 +32,13 @@ private struct OwnerCheckPresenter: ViewModifier {
             }
             .sheet(isPresented: Binding(
                 get: { check != nil && model.ownerCheckWindow == id },
-                // Escape is the sheet's Cancel button. A sheet that closes with its host
+                // Escape dismisses the sheet through this binding, before the Cancel
+                // button sees it: it cancels the check. A sheet that closes with its host
                 // cancels nothing: the check moves to the next host (`onDisappear`).
-                set: { _ in }
+                set: { shown in
+                    guard !shown, check != nil, model.ownerCheckWindow == id else { return }
+                    Task { await model.runState("owner_check_cancel") }
+                }
             )) {
                 if let check {
                     OwnerCheckView(check: check)
@@ -155,11 +159,13 @@ struct OwnerCheckView: View {
                     .focused($focused)
                     .disabled(running || !check.ready)
                     .onSubmit(submitPassphrase)
+                    .accessibilityIdentifier("ownerCheck.passphrase")
                 if let note = check.touchIdNote, !check.touchId {
                     Text(note).font(.caption).foregroundStyle(.secondary)
                 }
                 if let message = check.message {
                     Text(message).font(.callout).foregroundStyle(.red)
+                        .accessibilityIdentifier("ownerCheck.message")
                 }
                 if let running = check.running {
                     HStack(spacing: 6) {
@@ -192,6 +198,11 @@ struct OwnerCheckView: View {
         }
         .padding(20)
         .frame(width: 440)
+        // The field is off while the backend checks (Touch ID, a passphrase): it loses the
+        // focus then, and takes it back for the next try.
+        .onChange(of: running || !check.ready) { _, busy in
+            if !busy { focused = true }
+        }
         .onAppear {
             focused = true
             // Touch ID starts at once when it is available, as in the egui window.

@@ -43,6 +43,13 @@ final class SelfTest {
             FileHandle.standardError.write(Data("self-test: set APASSY_DEBUG_DATA_DIR and HOME to a temporary folder\n".utf8))
             exit(2)
         }
+        // The isolated folders, 0700, when the caller cannot make them: the sandboxed runner
+        // of the UI tests reads /tmp but cannot write there (RealBackendUITests).
+        for key in ["HOME", "APASSY_DEBUG_DATA_DIR"] {
+            guard let path = ProcessInfo.processInfo.environment[key] else { continue }
+            try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
+        }
         let test = SelfTest(app: app)
         Task {
             if let report {

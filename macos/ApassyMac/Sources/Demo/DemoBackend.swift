@@ -99,6 +99,7 @@ actor DemoBackend: Backend {
             checkMessage = nil
             await pending.then()
             changes += 1
+            done()
             return .ok(await state())
         case "owner_check_cancel":
             check = nil
@@ -138,9 +139,17 @@ actor DemoBackend: Backend {
             guard case .ok(let result) = reply else { return reply }
             changes += 1
             // An area answers null for an action whose backend call answers `state`.
-            return result == .null ? .ok(await state()) : reply
+            guard result == .null else { return reply }
+            done()
+            return .ok(await state())
         }
         return .fail("invalid_input", "Apassy does not know this call.")
+    }
+
+    /// The result line of an action, as the backend's (`state.status`): the window's toast.
+    private func done() {
+        seq += 1
+        statusText = "Done."
     }
 
     private func state() async -> JSONValue {

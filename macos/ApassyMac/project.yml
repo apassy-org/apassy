@@ -12,6 +12,10 @@
 #   backend (and on the dev Rust backend when it is linked). It compiles the same sources
 #   into a test bundle that xctest loads: no app starts and no window opens.
 #     xcodebuild test -project ApassyMac.xcodeproj -scheme ApassyMac
+# - ApassyMacUITests: the running window of ApassyMac driven on screen with XCUITest (the
+#   mouse and the keyboard of this Mac; the test runner needs the Accessibility permission).
+#   Not in CI: docs/design/native-mac-window-brief.md, "UI tests on screen".
+#     xcodebuild test -project ApassyMac.xcodeproj -scheme ApassyMacUITests -destination 'platform=macOS'
 #
 # Without the backend (build/Native.generated.xcconfig is missing) the app builds with the
 # synthetic demo only. The project is committed, as ios/ApassyCompanion's is.
@@ -91,3 +95,24 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.wydrox.apassy.native-tests
         GENERATE_INFOPLIST_FILE: YES
+  ApassyMacUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources: [UITests]
+    dependencies:
+      - target: ApassyMac
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wydrox.apassy.native-uitests
+        GENERATE_INFOPLIST_FILE: YES
+        # The runner of an ad hoc signed test bundle: library validation would refuse it.
+        ENABLE_HARDENED_RUNTIME: NO
+schemes:
+  ApassyMacUITests:
+    build:
+      targets:
+        ApassyMac: all
+        ApassyMacUITests: [test]
+    test:
+      config: Debug
+      targets: [ApassyMacUITests]

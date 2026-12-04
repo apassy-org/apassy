@@ -125,6 +125,7 @@ private struct AgentRowView: View {
         }
         .frame(minHeight: 40)
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("agent.\(row.name)")
         .opacity(row.disconnected ? 0.6 : 1)
         .contextMenu {
             Button("Show All Activity") { model.showActivity(of: row.name) }
