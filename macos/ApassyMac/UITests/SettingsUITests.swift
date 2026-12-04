@@ -76,8 +76,10 @@ final class SettingsUITests: UITestCase {
         launch()
         openSettings()
         section("Devices")
+        let removes = settingsWindow.buttons.matching(NSPredicate(format: "label == %@", "Remove…"))
         let remove = settingsWindow.buttons["Remove…"].firstMatch
         XCTAssertTrue(remove.waitForExistence(timeout: 3))
+        let devices = removes.count
         remove.click()
         let sheet = settingsWindow.sheets.firstMatch
         XCTAssertTrue(sheet.buttons["Remove Device"].waitForExistence(timeout: 3))
@@ -87,6 +89,6 @@ final class SettingsUITests: UITestCase {
         XCTAssertTrue(sheet.buttons["Remove Device"].exists, "Return does not remove")
         app.typeKey(.escape, modifierFlags: [])
         XCTAssertTrue(sheet.waitForNonExistence(timeout: 3), "Escape closes the sheet")
-        XCTAssertTrue(text(in: settingsWindow, "Demo iPhone").exists, "the device stays")
+        XCTAssertEqual(removes.count, devices, "every device stays")
     }
 }
