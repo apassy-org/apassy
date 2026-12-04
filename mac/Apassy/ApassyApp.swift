@@ -22,24 +22,46 @@ struct ApassyApp: App {
                 .disabled(model.session?.state != .unlocked || model.isWorking)
             }
         }
+
+        MenuBarExtra {
+            MenuBarContent(session: model, questions: delegate.questions, summon: delegate.summon)
+        } label: {
+            MenuBarLabel(count: delegate.questions.waiting.count)
+        }
+        .menuBarExtraStyle(.window)
     }
 }
 
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     let model: SessionModel
+    let questions: QuestionsModel
     let usesTemporaryData: Bool
+    private let panel: RequestPanelController
+    private var hotKey: GlobalHotKey?
     private var monitor: Any?
 
     override init() {
         let (transport, temporary) = Self.makeTransport()
-        model = SessionModel(core: MacCore(transport: transport))
+        let core = MacCore(transport: transport)
+        let isFake = transport is FakeTransport
+        let model = SessionModel(core: core)
+        let questions = QuestionsModel(core: core, hasInlineTouchIDUnlock: isFake)
+        self.model = model
+        self.questions = questions
         usesTemporaryData = temporary
+        panel = RequestPanelController(model: questions, session: model, simulatedTouchID: isFake)
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        model.startEventReader()
+        model.startEventReader { [weak questions] event in
+            Task { await questions?.receiveEvent(event) }
+        }
+        panel.start()
+        questions.start()
+        Task { [questions] in await questions.load() }
+        hotKey = GlobalHotKey { [weak self] in self?.summon(nil) }
         Task { [model] in await model.load() }
         monitor = NSEvent.addLocalMonitorForEvents(
             matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
@@ -49,7 +71,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func summon(_ id: UInt64?) {
+        Task { await panel.summon(id: id) }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        hotKey?.stop()
+        hotKey = nil
+        questions.stop()
+        panel.stop()
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
     }
@@ -60,8 +90,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let arguments = process.arguments
         if let flag = arguments.firstIndex(of: "-ApassyFakeCore"),
            arguments.dropFirst(flag + 1).first == "YES" {
-            let fixture = process.environment["APASSY_FAKE_STATE"]
-            return (FakeTransport(state: fixture.flatMap(Session.State.init(rawValue:)) ?? .noVault), false)
+            let environment = process.environment
+            return (FakeTransport(
+                state: environment["APASSY_FAKE_STATE"].flatMap(Session.State.init(rawValue:)) ?? .noVault,
+                questions: environment["APASSY_FAKE_QUESTION"].flatMap(FakeTransport.QuestionScript.init(rawValue:))
+            ), false)
         }
         let debug = true
         #else
@@ -97,6 +130,10 @@ extension CoreError {
         case .unavailable: "This operation is not available."
         case .transportFailed: "The Apassy core is unavailable."
         case .needsPassphrase: "Enter your passphrase to unlock the vault."
+        case .notWaiting: "The request ended."
+        case .changed: "The request changed."
+        case .busy: "An owner check is active."
+        case .notOffered: "This answer is not available."
         case .internal: "Apassy could not complete the operation."
         }
     }

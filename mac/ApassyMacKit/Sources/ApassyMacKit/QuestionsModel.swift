@@ -1,0 +1,475 @@
+import Foundation
+import Observation
+
+@MainActor @Observable
+public final class QuestionsModel {
+    public private(set) var waiting: [Question] = []
+    public private(set) var question: Question?
+    public private(set) var tray = TrayMachine()
+    public private(set) var message: String?
+    public private(set) var isSending = false
+    public let hasInlineTouchIDUnlock: Bool
+
+    private var deadlines: [UInt64: Date] = [:]
+    @ObservationIgnored private let core: MacCore
+    @ObservationIgnored private let resultHold: Duration
+    @ObservationIgnored private var read = 0
+    @ObservationIgnored private var supportsQuestions = true
+    @ObservationIgnored private var hidden: Set<UInt64> = []
+    @ObservationIgnored private var panelShown = false
+    @ObservationIgnored private var autoStarted = false
+    @ObservationIgnored private var automaticSend: Task<Void, Never>?
+    @ObservationIgnored private var projectMenuOpen = false
+    @ObservationIgnored private var onlyAlways = false
+    @ObservationIgnored private var earlyCheck: OwnerCheck?
+    @ObservationIgnored private var startingAnswer = false
+    @ObservationIgnored private var touchLease: TouchCheckLease?
+    @ObservationIgnored private var checkReader: Task<Void, Never>?
+    @ObservationIgnored private var hold: Task<Void, Never>?
+    @ObservationIgnored private var pendingCancellation: Task<Void, Never>?
+    @ObservationIgnored private var replacedAttempt: UInt64?
+
+    public init(
+        core: MacCore, hasInlineTouchIDUnlock: Bool = false, resultHold: Duration = .milliseconds(900)
+    ) {
+        self.core = core
+        self.hasInlineTouchIDUnlock = hasInlineTouchIDUnlock
+        self.resultHold = resultHold
+    }
+
+    public var scopes: [AnswerScope] {
+        let offered = question?.answers.inProject?.scopes ?? []
+        return onlyAlways ? offered.filter { $0 == .always } : offered
+    }
+
+    public func deadline(for id: UInt64) -> Date? { deadlines[id] }
+
+    public func start() {
+        guard checkReader == nil else { return }
+        checkReader = Task { [weak self, checks = core.ownerChecks] in
+            for await json in checks {
+                guard let self else { return }
+                if let event = try? JSONDecoder().decode(OwnerCheckEvent.self, from: Data(json.utf8)) {
+                    handle(event)
+                }
+            }
+        }
+    }
+
+    public func stop() {
+        checkReader?.cancel()
+        checkReader = nil
+        hold?.cancel()
+        touchLease?.invalidate()
+        touchLease = nil
+    }
+
+    public func receiveEvent(_ json: String) async {
+        struct Event: Decodable { let topics: [String] }
+        guard let event = try? JSONDecoder().decode(Event.self, from: Data(json.utf8)),
+              event.topics.contains("questions") || event.topics.contains("session") else { return }
+        await load()
+    }
+
+    public func load() async {
+        guard supportsQuestions else { return }
+        read += 1
+        let thisRead = read
+        do {
+            let value = try await core.questions()
+            guard thisRead == read, !Task.isCancelled else { return }
+            apply(value)
+            startAutomaticCheck()
+        } catch CoreError.invalidInput {
+            // The S1 core has no questions operation.
+            if thisRead == read { supportsQuestions = false }
+        } catch {
+            // Keep the last snapshot for a transient transport error.
+        }
+    }
+
+    /// The window calls this only after the question is visible.
+    public func panelDidShow(for target: Question? = nil) async {
+        if let target, !current(target) { return }
+        panelShown = true
+        await startAutomaticCheck()?.value
+    }
+
+    @discardableResult
+    private func startAutomaticCheck() -> Task<Void, Never>? {
+        guard panelShown, !autoStarted, automaticSend == nil, !projectMenuOpen,
+              !isSending, tray.state == .answers, tray.attempt == nil,
+              let question, question.answers.once else { return nil }
+        autoStarted = true
+        let task = Task {
+            await send(.once, question: question, scope: nil, automatic: true)
+            automaticSend = nil
+            // The panel or menu can change while the automatic call returns.
+            startAutomaticCheck()
+        }
+        automaticSend = task
+        return task
+    }
+
+    public func summon(id: UInt64? = nil) async {
+        await load()
+        guard let target = waiting.first(where: { $0.id == id })
+            ?? (id == nil ? question.flatMap { displayed in waiting.first { $0.id == displayed.id } }
+                ?? waiting.first : nil) else { return }
+        hidden.removeAll()
+        if question?.id != target.id {
+            show(target)
+            await pendingCancellation?.value
+        }
+    }
+
+    public func answer(_ answer: QuestionAnswer, scope: AnswerScope? = nil, for target: Question? = nil) async {
+        if let target, !current(target) { return }
+        guard !isSending, tray.state == .answers, let question else { return }
+        guard answer != .once || question.answers.once else { return }
+        guard answer != .inProject || scope.map(scopes.contains) == true else { return }
+
+        isSending = true
+        projectMenuOpen = false
+        if automaticSend != nil {
+            cancelCurrentCheck()
+            tray.reset()
+            await automaticSend?.value
+        }
+        if current(question), tray.state == .answers {
+            await send(answer, question: question, scope: scope, automatic: false)
+        }
+        isSending = false
+        await startAutomaticCheck()?.value
+    }
+
+    public func projectMenuDidOpen(for target: Question) {
+        guard current(target), tray.state == .answers else { return }
+        projectMenuOpen = true
+        cancelCurrentCheck()
+        tray.reset()
+    }
+
+    public func projectMenuDidClose(for target: Question) async {
+        guard current(target), projectMenuOpen else { return }
+        projectMenuOpen = false
+        autoStarted = false
+        await startAutomaticCheck()?.value
+    }
+
+    public func later(for target: Question? = nil) async {
+        if let target, !current(target) { return }
+        guard let question, tray.state == .answers || tray.state == .locked else { return }
+        hidden.formUnion(waiting.map(\.id))
+        hidden.insert(question.id)
+        show(nil)
+        await pendingCancellation?.value
+        try? await core.questionLater()
+        await load()
+    }
+
+    public func handle(_ event: OwnerCheckEvent) {
+        switch event {
+        case .check(let check):
+            guard let questionID = check.question, check.attempt != replacedAttempt else {
+                queueCancellation(check)
+                return
+            }
+            if startingAnswer, tray.attempt == nil, questionID == question?.id {
+                if let old = earlyCheck, old.checkID != check.checkID { queueCancellation(old) }
+                earlyCheck = check
+                return
+            }
+            if tray.handle(event) {
+                if check.method == .unknown {
+                    Task { await finish(check.checkID, outcome: .unavailable) }
+                }
+            } else if tray.check?.checkID != check.checkID {
+                queueCancellation(check)
+            }
+        case .cancel(let id):
+            if earlyCheck?.checkID == id { earlyCheck = nil }
+            if tray.handle(event) { releaseTouch(id) }
+        }
+    }
+
+    public func attachTouch(_ lease: TouchCheckLease, checkID: String) -> Bool {
+        guard tray.check?.checkID == checkID, tray.check?.method == .touchID else {
+            lease.invalidate()
+            return false
+        }
+        if touchLease !== lease { touchLease?.invalidate() }
+        touchLease = lease
+        return true
+    }
+
+    public func finishTouch(_ id: String, outcome: OwnerCheckOutcome) async {
+        guard tray.check?.method == .touchID, outcome != .passphrase else { return }
+        await finish(id, outcome: outcome)
+    }
+
+    public func usePassphrase(checkID: String? = nil) async {
+        if tray.state == .locked, checkID == nil {
+            message = nil
+            tray.enterUnlockPassphrase()
+        } else if let check = tray.check, check.checkID == checkID, check.method == .touchID, check.allowPassphrase {
+            await finish(check.checkID, outcome: .usePassphrase)
+        }
+    }
+
+    public func submit(passphrase: VaultPassphrase, questionID: UInt64, checkID: String?) async {
+        guard question?.id == questionID else { return }
+        if tray.state == .unlockPassphrase, checkID == nil {
+            await unlock(passphrase: passphrase)
+        } else if case .passphrase(let check) = tray.state, check.checkID == checkID {
+            await finish(check.checkID, outcome: .passphrase, passphrase: passphrase)
+        }
+    }
+
+    public func unlockTouchID() async {
+        guard hasInlineTouchIDUnlock, tray.state == .locked else { return }
+        await unlock(passphrase: nil)
+    }
+
+    public func cancel(checkID: String? = nil) async {
+        if let checkID, tray.check?.checkID != checkID { return }
+        if tray.state == .unlockPassphrase {
+            message = nil
+            tray.endUnlockPassphrase()
+        } else if tray.answer != nil, question != nil {
+            cancelCurrentCheck()
+            tray.reset()
+            message = nil
+            await pendingCancellation?.value
+            await load()
+        }
+    }
+
+    public func escape(for target: Question? = nil) async {
+        if let target, !current(target) { return }
+        switch tray.state {
+        case .answers, .locked: await later(for: target)
+        case .touch, .passphrase, .unlockPassphrase: await cancel()
+        default: break
+        }
+    }
+
+    public func panelClosed() async {
+        guard question != nil else { return }
+        hidden.formUnion(waiting.map(\.id))
+        show(nil)
+        await pendingCancellation?.value
+        try? await core.questionLater()
+    }
+
+    private func send(
+        _ answer: QuestionAnswer, question: Question, scope: AnswerScope?, automatic: Bool
+    ) async {
+        guard current(question), !automatic || (!isSending && !projectMenuOpen) else { return }
+        cancelCurrentCheck()
+        let replacingAttempt = replacedAttempt != nil || pendingCancellation != nil
+        tray.begin(answer, automatic: automatic)
+        message = nil
+        read += 1
+
+        do {
+            startingAnswer = true
+            let reply = try await sendAnswer(
+                answer, question: question, scope: scope, automatic: automatic,
+                replacingAttempt: replacingAttempt
+            )
+            startingAnswer = false
+            let early = earlyCheck
+            earlyCheck = nil
+            if current(question), tray.answer == answer {
+                switch reply.state {
+                case .done:
+                    tray.done(answer)
+                    holdResult()
+                case .checking:
+                    if let attempt = reply.attempt { tray.bind(attempt) } else { tray.reset() }
+                }
+            } else {
+                // The panel or project menu discarded the tray before the reply.
+                replacedAttempt = reply.attempt
+            }
+            if let early { handle(.check(early)) }
+        } catch {
+            startingAnswer = false
+            let early = earlyCheck
+            earlyCheck = nil
+            if current(question), tray.answer == answer {
+                tray.reset()
+                if error as? CoreError == .notOffered, answer == .inProject, scope != .always {
+                    onlyAlways = true
+                    message = "Only Always is available."
+                } else if !automatic {
+                    switch error as? CoreError {
+                    case .notWaiting, .changed, .locked: break
+                    case .busy: message = "An owner check is still active. Try again."
+                    default: message = "Apassy could not complete this answer."
+                    }
+                }
+            }
+            queueCancellation(early)
+        }
+        await load()
+    }
+
+    private func sendAnswer(
+        _ answer: QuestionAnswer, question: Question, scope: AnswerScope?, automatic: Bool,
+        replacingAttempt: Bool
+    ) async throws -> QuestionAnswerReply {
+        defer { replacedAttempt = nil }
+        // Rust clears the previous attempt on its worker after accepting cancellation.
+        for delay in [0, 40, 100, 200, 400] {
+            if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+            while let cancellation = pendingCancellation {
+                pendingCancellation = nil
+                await cancellation.value
+            }
+            guard current(question), tray.answer == answer else { throw CoreError.notWaiting }
+            do {
+                return try await core.questionAnswer(question, answer: answer, scope: scope, auto: automatic)
+            } catch CoreError.busy where (replacingAttempt || automatic) && delay < 400 {
+                continue
+            }
+        }
+        throw CoreError.busy
+    }
+
+    private func finish(_ id: String, outcome: OwnerCheckOutcome, passphrase: VaultPassphrase? = nil) async {
+        guard tray.finish(id, outcome: outcome) else { return }
+        releaseTouch(id)
+        do {
+            try await core.ownerCheckFinish(id, outcome: outcome, passphrase: passphrase)
+        } catch CoreError.notFound {
+            // The core can remove a check before the reply arrives.
+        } catch {
+            message = "Apassy could not complete the owner check."
+        }
+        await load()
+    }
+
+    private func unlock(passphrase: VaultPassphrase?) async {
+        guard !isSending else { return }
+        isSending = true
+        message = nil
+        do {
+            if let passphrase {
+                _ = try await core.unlock(passphrase: passphrase)
+            } else {
+                _ = try await core.unlockTouchID()
+            }
+        } catch CoreError.wrongPassphrase {
+            message = "The passphrase is incorrect."
+        } catch {
+            message = "Apassy could not unlock the vault."
+        }
+        isSending = false
+        await load()
+    }
+
+    private func apply(_ value: QuestionSnapshot) {
+        let previousIDs = Set(waiting.map(\.id))
+        waiting = value.questions
+        let now = Date()
+        deadlines = Dictionary(waiting.map {
+            ($0.id, now.addingTimeInterval(TimeInterval($0.secondsLeft)))
+        }, uniquingKeysWith: { first, _ in first })
+        hidden.formIntersection(waiting.map(\.id))
+        let arrival = waiting.first { !previousIDs.contains($0.id) }
+
+        if let attempt = value.attempt, tray.update(attempt) {
+            releaseTouch(nil)
+            if attempt.state == .success {
+                holdResult()
+            } else if tray.state == .answers {
+                message = attempt.message
+            }
+        }
+        if hold != nil { return }
+
+        guard let shown = question else {
+            if let next = arrival ?? waiting.first(where: { !hidden.contains($0.id) }) {
+                hidden.removeAll()
+                show(next)
+            }
+            return
+        }
+        if let updated = waiting.first(where: { $0.id == shown.id }) {
+            question = updated
+            if updated.view != shown.view || updated.waitingForUnlock != shown.waitingForUnlock {
+                show(updated)
+            } else if !startingAnswer, let attempt = tray.attempt, value.attempt?.id != attempt {
+                cancelCurrentCheck()
+                tray.reset()
+            }
+            return
+        }
+
+        let closed = value.closed.first { $0.id == shown.id }
+        // The queue can close before the answer call returns or the worker records success.
+        if closed?.kind == .answeredHere, tray.answer != nil,
+           startingAnswer || (value.attempt?.id == tray.attempt && value.attempt?.state == .checking) {
+            return
+        }
+        cancelCurrentCheck()
+        // The core clears closed records when the vault locks.
+        let kind: ClosedQuestion.Kind = value.vault == .locked ? .vaultLocked : .withdrawn
+        tray.close(closed ?? ClosedQuestion(id: shown.id, agent: shown.agent, kind: kind))
+        holdResult()
+    }
+
+    private func current(_ target: Question) -> Bool {
+        question?.id == target.id && question?.view == target.view
+            && question?.waitingForUnlock == target.waitingForUnlock && hold == nil
+    }
+
+    private func show(_ question: Question?) {
+        cancelCurrentCheck()
+        hold?.cancel()
+        hold = nil
+        self.question = question
+        message = nil
+        panelShown = false
+        autoStarted = false
+        projectMenuOpen = false
+        tray = TrayMachine()
+        if let question { tray.show(question) }
+    }
+
+    private func holdResult() {
+        guard hold == nil else { return }
+        hold = Task { [weak self, resultHold] in
+            do { try await Task.sleep(for: resultHold) } catch { return }
+            guard let self else { return }
+            let previous = question?.id
+            show(waiting.first { $0.id != previous && !hidden.contains($0.id) })
+            await load()
+        }
+    }
+
+    private func cancelCurrentCheck() {
+        if let attempt = tray.attempt { replacedAttempt = attempt }
+        let check = tray.check ?? earlyCheck
+        earlyCheck = nil
+        releaseTouch(nil)
+        queueCancellation(check)
+    }
+
+    private func releaseTouch(_ id: String?) {
+        guard let touchLease, id == nil || touchLease.checkID == id else { return }
+        touchLease.invalidate()
+        self.touchLease = nil
+    }
+
+    private func queueCancellation(_ check: OwnerCheck?) {
+        guard let check else { return }
+        let previous = pendingCancellation
+        pendingCancellation = Task { [core] in
+            await previous?.value
+            try? await core.ownerCheckFinish(check.checkID, outcome: .cancelled)
+        }
+    }
+}

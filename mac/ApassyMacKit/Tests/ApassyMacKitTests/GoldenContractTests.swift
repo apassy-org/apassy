@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import ApassyMacKit
 
-private struct FixtureTransport: CoreTransport {
+struct FixtureTransport: CoreTransport {
     let events = AsyncStream<String> { $0.finish() }
     let request: Data
     let response: String
@@ -67,6 +67,91 @@ private struct FixtureTransport: CoreTransport {
             #expect(item.details.map(\.value) == ["STRIPE_SECRET_KEY", nil])
         default:
             Issue.record("Unknown fixture: \(name)")
+        }
+    }
+}
+
+func loadS2Fixtures() throws -> [String: [String: Any]] {
+    let path = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in
+        url.deletingLastPathComponent()
+    }.appending(path: "docs/contracts/mac-core-v1/fixtures/s2.json")
+    return try #require(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: [String: Any]])
+}
+
+@Test func readsSharedS2ContractFixtures() async throws {
+    let cases = try loadS2Fixtures()
+    #expect(cases.count == 13)
+    let snapshot = try #require(cases["questions"]?["response"] as? [String: Any])
+    let result = try #require(snapshot["result"])
+    let data = try JSONSerialization.data(withJSONObject: result)
+    let question = try #require(JSONDecoder().decode(QuestionSnapshot.self, from: data).questions.first)
+
+    for (name, fixture) in cases {
+        if let callback = fixture["callback"] {
+            let data = try JSONSerialization.data(withJSONObject: callback)
+            let event = try JSONDecoder().decode(OwnerCheckEvent.self, from: data)
+            switch (name, event) {
+            case ("check", .check(let check)):
+                #expect(check.question == question.id)
+                #expect(check.attempt == 1)
+                #expect(check.method == .touchID)
+                #expect(check.error == nil)
+            case ("check_passphrase", .check(let check)):
+                #expect(check.question == question.id)
+                #expect(check.attempt == 1)
+                #expect(check.method == .passphrase)
+                #expect(check.error == .touchIDFailed)
+            case ("cancel", .cancel(let id)):
+                let check = try #require(cases["check"]?["callback"] as? [String: Any])
+                #expect(id == check["check_id"] as? String)
+            default:
+                Issue.record("Unexpected S2 callback: \(name)")
+            }
+            continue
+        }
+
+        let request = try #require(fixture["request"] as? [String: Any])
+        let response = try #require(fixture["response"])
+        let core = MacCore(transport: FixtureTransport(
+            request: try JSONSerialization.data(withJSONObject: request),
+            response: String(decoding: try JSONSerialization.data(withJSONObject: response), as: UTF8.self)
+        ))
+        switch name {
+        case "questions":
+            #expect(try await core.questions().questions == [question])
+        case "questions_closed":
+            let closed = try await core.questions()
+            #expect(closed.attempt?.state == .success)
+            #expect(closed.closed.first?.kind == .answeredHere)
+        case "question_answer":
+            let reply = try await core.questionAnswer(question, answer: .once, auto: request["auto"] as? Bool)
+            #expect(reply.state == .checking)
+        case "question_deny":
+            #expect(try await core.questionAnswer(question, answer: .deny).outcome == "denied")
+        case "question_in_project":
+            #expect(try await core.questionAnswer(question, answer: .inProject, scope: .always).state == .checking)
+        case "changed":
+            let staleData = try JSONSerialization.data(withJSONObject: result)
+            let staleJSON = String(decoding: staleData, as: UTF8.self).replacingOccurrences(
+                of: question.view, with: try #require(request["view"] as? String)
+            )
+            let stale = try JSONDecoder().decode(QuestionSnapshot.self, from: Data(staleJSON.utf8))
+            let staleQuestion = try #require(stale.questions.first)
+            await #expect(throws: CoreError.changed) { try await core.questionAnswer(staleQuestion, answer: .once) }
+        case "question_later":
+            try await core.questionLater()
+        case "owner_check_finish":
+            let id = try #require(request["check_id"] as? String)
+            try await core.ownerCheckFinish(id, outcome: .passed)
+        case "owner_check_finish_passphrase":
+            let id = try #require(request["check_id"] as? String)
+            let passphrase = VaultPassphrase(try #require(request["passphrase"] as? String))
+            try await core.ownerCheckFinish(id, outcome: .passphrase, passphrase: passphrase)
+        case "stale_check_id":
+            let id = try #require(request["check_id"] as? String)
+            await #expect(throws: CoreError.notFound) { try await core.ownerCheckFinish(id, outcome: .passed) }
+        default:
+            Issue.record("Unknown S2 fixture: \(name)")
         }
     }
 }

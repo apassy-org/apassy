@@ -6,15 +6,63 @@ public protocol CoreTransport: Sendable {
     /// The callback must never call `apassy_mac_call`.
     var events: AsyncStream<String> { get }
 
+    var ownerChecks: AsyncStream<String> { get }
+
     func call(_ request: CoreRequestBytes) async throws -> String
+    func finishOwnerCheck(_ request: CoreRequestBytes) async throws -> String
+}
+
+public extension CoreTransport {
+    var ownerChecks: AsyncStream<String> { AsyncStream { $0.finish() } }
+
+    func finishOwnerCheck(_ request: CoreRequestBytes) async throws -> String {
+        try await call(request)
+    }
 }
 
 public enum CoreError: Error, Equatable, Sendable {
     case invalidInput, noVault, locked, wrongPassphrase, notFound, exists
+    case notWaiting, changed, busy, notOffered
     case cancelled, unavailable, needsPassphrase, transportFailed(String), `internal`(String)
 }
 
 struct CoreRequest: Codable, Sendable {
+    enum ID: Codable, Sendable {
+        case item(Int64)
+        case question(UInt64)
+
+        var item: Int64? {
+            switch self {
+            case .item(let value): value
+            case .question(let value): Int64(exactly: value)
+            }
+        }
+
+        var question: UInt64? {
+            switch self {
+            case .item(let value): UInt64(exactly: value)
+            case .question(let value): value
+            }
+        }
+
+        init(from decoder: any Decoder) throws {
+            let field = try decoder.singleValueContainer()
+            if let value = try? field.decode(UInt64.self) {
+                self = .question(value)
+            } else {
+                self = .item(try field.decode(Int64.self))
+            }
+        }
+
+        func encode(to encoder: any Encoder) throws {
+            var field = encoder.singleValueContainer()
+            switch self {
+            case .item(let value): try field.encode(value)
+            case .question(let value): try field.encode(value)
+            }
+        }
+    }
+
     let op: String
     var path: String? = nil
     var name: String? = nil
@@ -22,10 +70,17 @@ struct CoreRequest: Codable, Sendable {
     var touchID: Bool? = nil
     var query: String? = nil
     var kind: CredentialKind? = nil
-    var id: Int64? = nil
+    var id: ID? = nil
+    var view: String? = nil
+    var answer: QuestionAnswer? = nil
+    var scope: AnswerScope? = nil
+    var auto: Bool? = nil
+    var checkID: String? = nil
+    var outcome: OwnerCheckOutcome? = nil
 
     enum CodingKeys: String, CodingKey {
-        case op, path, name, passphrase, query, kind, id
+        case op, path, name, passphrase, query, kind, id, view, answer, scope, auto, outcome
+        case checkID = "check_id"
         case touchID = "touch_id"
     }
 
@@ -38,6 +93,12 @@ struct CoreRequest: Codable, Sendable {
         try fields.encodeIfPresent(query, forKey: .query)
         if op == "items" { try fields.encode(kind, forKey: .kind) }
         try fields.encodeIfPresent(id, forKey: .id)
+        try fields.encodeIfPresent(view, forKey: .view)
+        try fields.encodeIfPresent(answer, forKey: .answer)
+        try fields.encodeIfPresent(scope, forKey: .scope)
+        try fields.encodeIfPresent(auto, forKey: .auto)
+        try fields.encodeIfPresent(checkID, forKey: .checkID)
+        try fields.encodeIfPresent(outcome, forKey: .outcome)
     }
 }
 
@@ -56,6 +117,10 @@ struct CoreFailure: Codable {
         case "cancelled": .cancelled
         case "unavailable": .unavailable
         case "needs_passphrase": .needsPassphrase
+        case "not_waiting": .notWaiting
+        case "changed": .changed
+        case "busy": .busy
+        case "not_offered": .notOffered
         default: .internal(message)
         }
     }
@@ -76,6 +141,7 @@ public actor MacCore {
     private let transport: any CoreTransport
 
     public nonisolated var events: AsyncStream<String> { transport.events }
+    public nonisolated var ownerChecks: AsyncStream<String> { transport.ownerChecks }
 
     public init(transport: any CoreTransport) {
         self.transport = transport
@@ -123,7 +189,32 @@ public actor MacCore {
     }
 
     public func item(id: Int64) async throws -> ItemDetails {
-        try await call(CoreRequest(op: "item", id: id))
+        try await call(CoreRequest(op: "item", id: .item(id)))
+    }
+
+    public func questions() async throws -> QuestionSnapshot {
+        try await call(CoreRequest(op: "questions"))
+    }
+
+    public func questionAnswer(
+        _ question: Question, answer: QuestionAnswer, scope: AnswerScope? = nil, auto: Bool? = nil
+    ) async throws -> QuestionAnswerReply {
+        try await call(CoreRequest(
+            op: "question_answer", id: .question(question.id), view: question.view,
+            answer: answer, scope: scope, auto: auto
+        ))
+    }
+
+    public func questionLater() async throws {
+        let _: EmptyResult = try await call(CoreRequest(op: "question_later"))
+    }
+
+    public func ownerCheckFinish(
+        _ id: String, outcome: OwnerCheckOutcome, passphrase: VaultPassphrase? = nil
+    ) async throws {
+        let _: EmptyResult = try await call(
+            CoreRequest(op: "owner_check_finish", checkID: id, outcome: outcome), passphrase: passphrase
+        )
     }
 
     private func call<Result: Codable>(
@@ -136,7 +227,11 @@ public actor MacCore {
         do {
             try Task.checkCancellation()
             let bytes = try passphrase?.append(to: data) ?? CoreRequestBytes(Array(data) + [0])
-            reply = try await transport.call(bytes)
+            if request.op == "owner_check_finish" {
+                reply = try await transport.finishOwnerCheck(bytes)
+            } else {
+                reply = try await transport.call(bytes)
+            }
             if !changesSession { try Task.checkCancellation() }
         } catch is CancellationError {
             throw CoreError.cancelled

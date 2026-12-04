@@ -115,11 +115,12 @@ public final class SessionModel {
 
     /// Start one reader for the lifetime of the app. It releases the model between events.
     @discardableResult
-    public func startEventReader() -> Task<Void, Never> {
+    public func startEventReader(onEvent: @escaping @MainActor (String) -> Void = { _ in }) -> Task<Void, Never> {
         if let eventReader { return eventReader }
         let reader = Task { [weak self, events = core.events] in
             for await event in events {
                 guard let self, !Task.isCancelled else { return }
+                onEvent(event)
                 await receiveEvent(event)
             }
         }

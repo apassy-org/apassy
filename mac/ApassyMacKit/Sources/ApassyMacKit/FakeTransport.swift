@@ -9,7 +9,26 @@ public actor FakeTransport: CoreTransport {
         case success, cancelled, unavailable
     }
 
+    public enum QuestionScript: String, Sendable {
+        case answers, touch, passphrase, error, success, closed, locked, production, queue
+        case waitingCore = "waiting"
+        case unlockPassphrase = "unlock-passphrase"
+
+        fileprivate var startsLocked: Bool { self == .locked || self == .unlockPassphrase }
+    }
+
     public nonisolated let events: AsyncStream<String>
+    public nonisolated let ownerChecks: AsyncStream<String>
+    private let ownerContinuation: AsyncStream<String>.Continuation
+    private let questionScript: QuestionScript?
+    private let answerScopes: [AnswerScope]
+    private var waiting: [Question]
+    private var closed: [ClosedQuestion] = []
+    private var attempt: QuestionAttempt?
+    private var check: OwnerCheck?
+    private var nextAttempt: UInt64 = 0
+    private var automatic = false
+    private var touchFailures = 0
     private let eventContinuation: AsyncStream<String>.Continuation
     private let touchIDOutcome: TouchIDOutcome
 
@@ -24,8 +43,16 @@ public actor FakeTransport: CoreTransport {
     private var active: Vault?
     private var state: Session.State
 
-    public init(state: Session.State = .noVault, touchIDOutcome: TouchIDOutcome = .success) {
+    public init(
+        state: Session.State = .noVault, touchIDOutcome: TouchIDOutcome = .success,
+        questions: QuestionScript? = nil, answerScopes: [AnswerScope] = AnswerScope.allCases
+    ) {
+        let state: Session.State = questions?.startsLocked == true ? .locked : (questions == nil ? state : .unlocked)
+        questionScript = questions
+        self.answerScopes = answerScopes
+        waiting = Self.questionFixtures(questions)
         (events, eventContinuation) = AsyncStream.makeStream(bufferingPolicy: .unbounded)
+        (ownerChecks, ownerContinuation) = AsyncStream.makeStream()
         self.touchIDOutcome = touchIDOutcome
         self.state = state
         if state == .noVault {
@@ -47,6 +74,7 @@ public actor FakeTransport: CoreTransport {
 
     deinit {
         eventContinuation.finish()
+        ownerContinuation.finish()
     }
 
     public func simulateAutoLock() {
@@ -114,13 +142,23 @@ public actor FakeTransport: CoreTransport {
         case "lock":
             if active != nil { setState(.locked) }
             return try success(session)
+        case "questions":
+            return try success(QuestionSnapshot(
+                broker: true, vault: state, questions: waiting, closed: closed, attempt: attempt
+            ))
+        case "question_answer":
+            return try answerQuestion(request)
+        case "question_later":
+            return try success(EmptyResult())
+        case "owner_check_finish":
+            return try finishCheck(request)
         case "activity":
             return try success(EmptyResult())
         case "items", "item":
             guard let active else { return try failure("no_vault", "Open a vault first.") }
             guard state == .unlocked else { return try failure("locked", "Unlock the vault.") }
             if request.op == "item" {
-                guard let item = active.items.first(where: { $0.id == request.id }) else {
+                guard let item = active.items.first(where: { $0.id == request.id?.item }) else {
                     return try failure("not_found", "Credential not found.")
                 }
                 return try success(item)
@@ -148,6 +186,12 @@ public actor FakeTransport: CoreTransport {
     }
 
     private func setState(_ state: Session.State) {
+        if state == .locked, self.state == .unlocked {
+            for question in waiting { end(question, kind: .vaultLocked) }
+            closed.removeAll()
+        } else if state == .unlocked {
+            for index in waiting.indices { waiting[index].waitingForUnlock = false }
+        }
         self.state = state
         eventContinuation.yield(#"{"topics":["session"]}"#)
     }
@@ -162,6 +206,153 @@ public actor FakeTransport: CoreTransport {
             ok: false, result: nil, error: CoreFailure(code: code, message: message)
         )
         return String(decoding: try JSONEncoder().encode(envelope), as: UTF8.self)
+    }
+
+    public func simulateClose(_ id: UInt64, kind: ClosedQuestion.Kind = .answeredElsewhere) {
+        guard let question = waiting.first(where: { $0.id == id }) else { return }
+        end(question, kind: kind)
+    }
+
+    private func answerQuestion(_ request: CoreRequest) throws -> String {
+        guard let question = waiting.first(where: { $0.id == request.id?.question }) else {
+            return try failure("not_waiting", "The request ended.")
+        }
+        guard request.view == question.view else { return try failure("changed", "The request changed.") }
+        guard state == .unlocked else { return try failure("locked", "Unlock the vault.") }
+        guard check == nil else { return try failure("busy", "An owner check is active.") }
+        guard let answer = request.answer else { return try failure("invalid_input", "Select an answer.") }
+        if answer == .inProject, request.scope.map(answerScopes.contains) != true
+            || question.answers.inProject == nil {
+            return try failure("not_offered", "This answer is not available.")
+        }
+        if answer == .once, !question.answers.once {
+            return try failure("not_offered", "This answer is not available.")
+        }
+
+        if answer == .deny {
+            end(question, kind: .answeredHere, outcome: "denied")
+            return try success(QuestionAnswerReply(state: .done, outcome: "denied"))
+        }
+
+        nextAttempt += 1
+        let attempt = QuestionAttempt(id: nextAttempt, question: question.id, answer: answer, state: .checking, message: nil)
+        self.attempt = attempt
+        automatic = request.auto == true
+        touchFailures = 0
+        if questionScript != .waitingCore {
+            prompt(
+                attempt, method: questionScript == .passphrase ? .passphrase : .touchID,
+                error: questionScript == .error ? .touchIDFailed : nil
+            )
+        }
+        if questionScript == .closed {
+            Task {
+                try? await Task.sleep(for: .milliseconds(300))
+                simulateClose(question.id)
+            }
+        }
+        return try success(QuestionAnswerReply(state: .checking, attempt: attempt.id))
+    }
+
+    private func finishCheck(_ request: CoreRequest) throws -> String {
+        guard let check, check.checkID == request.checkID, let attempt,
+              let question = waiting.first(where: { $0.id == attempt.question }) else {
+            return try failure("not_found", "The owner check ended.")
+        }
+        guard let outcome = request.outcome else { return try failure("invalid_input", "Select an outcome.") }
+        self.check = nil
+        switch outcome {
+        case .passed where check.method == .touchID:
+            resolve(attempt, state: .success)
+            end(question, kind: .answeredHere, outcome: "allowed")
+        case .passphrase where check.method == .passphrase:
+            if request.passphrase == Self.fixturePassphrase {
+                resolve(attempt, state: .success)
+                end(question, kind: .answeredHere, outcome: "allowed")
+            } else {
+                prompt(attempt, method: .passphrase, error: .wrongPassphrase)
+            }
+        case .failed where !automatic:
+            touchFailures += 1
+            if touchFailures < 3 {
+                prompt(attempt, method: .touchID, error: .touchIDFailed)
+            } else {
+                prompt(attempt, method: .passphrase, error: .touchIDFailed)
+            }
+        case .usePassphrase, .unavailable, .notEnrolled, .lockedOut:
+            automatic = false
+            prompt(attempt, method: .passphrase)
+        default:
+            resolve(attempt, state: .failed)
+        }
+        return try success(EmptyResult())
+    }
+
+    private func prompt(_ attempt: QuestionAttempt, method: OwnerCheck.Method, error: OwnerCheck.Failure? = nil) {
+        let check = OwnerCheck(
+            checkID: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
+            attempt: attempt.id, question: attempt.question, method: method,
+            title: attempt.answer == .inProject ? "Touch ID to allow in apassy" : "Touch ID to allow once",
+            reason: "Confirm the request from Codex.", fresh: true,
+            allowPassphrase: true, error: error
+        )
+        self.check = check
+        emit(.check(check))
+        eventContinuation.yield(#"{"topics":["questions"]}"#)
+    }
+
+    private func resolve(_ attempt: QuestionAttempt, state: QuestionAttempt.State) {
+        self.attempt = QuestionAttempt(
+            id: attempt.id, question: attempt.question, answer: attempt.answer, state: state, message: nil
+        )
+        eventContinuation.yield(#"{"topics":["questions"]}"#)
+    }
+
+    private func end(_ question: Question, kind: ClosedQuestion.Kind, outcome: String? = nil) {
+        waiting.removeAll { $0.id == question.id }
+        for index in waiting.indices {
+            waiting[index].position = index + 1
+            waiting[index].count = waiting.count
+        }
+        if let check, check.question == question.id {
+            self.check = nil
+            emit(.cancel(check.checkID))
+        }
+        closed.insert(ClosedQuestion(
+            id: question.id, agent: question.agent, kind: kind,
+            device: kind == .answeredElsewhere ? "iPhone 17 Pro" : nil,
+            outcome: outcome ?? (kind == .answeredElsewhere ? "allowed" : nil),
+            at: Date().timeIntervalSince1970
+        ), at: 0)
+        eventContinuation.yield(#"{"topics":["questions"]}"#)
+    }
+
+    private func emit(_ event: OwnerCheckEvent) {
+        if let data = try? JSONEncoder().encode(event) {
+            ownerContinuation.yield(String(decoding: data, as: UTF8.self))
+        }
+    }
+
+    private static func questionFixtures(_ script: QuestionScript?) -> [Question] {
+        guard let script else { return [] }
+        let count = script == .queue ? 3 : 1
+        let production = script == .production
+        return (1...count).map { position in
+            let credentials = [production ? "Stripe live" : "Stripe test"]
+            return Question(
+                id: UInt64(position), view: String(repeating: String(position), count: 64),
+                position: position, count: count, agent: "Codex", credentials: credentials,
+                title: "First time in this project.", project: .init(label: "apassy"),
+                projectText: "apassy", action: production ? "change" : "read", hosts: ["api.stripe.com"],
+                reason: "Other", why: "", command: "npm test -- stripe",
+                production: production, cloud: false, flags: [],
+                answers: .init(once: true, inProject: .init(
+                    action: production ? "change" : "read", production: production, scopes: AnswerScope.allCases
+                )),
+                defaultOnce: !production, fresh: true, secondsLeft: 290,
+                waitingForUnlock: script.startsLocked
+            )
+        }
     }
 
     private static let fixtures: [ItemDetails] = [
