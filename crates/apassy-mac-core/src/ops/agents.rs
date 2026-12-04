@@ -46,6 +46,12 @@ struct AgentId {
 }
 
 #[derive(Deserialize)]
+struct AgentDetail {
+    id: u64,
+    since: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct AddAgent {
     host: AgentHost,
     name: Option<String>,
@@ -76,7 +82,10 @@ pub(super) fn call(state: &State, _host: &Mutex<Host>, op: &str, input: &str) ->
     let desk = &state.0;
     let value = match op {
         "agents" => json!(desk.list()?),
-        "agent" => json!(desk.detail(parse::<AgentId>(input)?.id)?),
+        "agent" => {
+            let request: AgentDetail = parse(input)?;
+            json!(desk.detail(request.id, request.since)?)
+        }
         "agent_add" => {
             let add: AddAgent = parse(input)?;
             json!(desk.add(add.host, add.name.as_deref())?)

@@ -5,7 +5,7 @@ These operations use the open local vault. They exclude cloud agents and revoked
 | Operation | Request fields | Result fields |
 | --- | --- | --- |
 | `agents` | None | `agents`, `hosts` |
-| `agent` | `id` | Agent detail |
+| `agent` | `id`, optional `since` | Agent detail |
 | `agent_add` | `host`, optional `name` | `setup`, `state` |
 | `agent_setup` | `setup` | `state`, `agent_id`, `error`, `token`, `mcp_command` |
 | `agent_setup_finish` | `setup` | Empty object |
@@ -17,7 +17,7 @@ Each list entry has `id`, `name`, `host`, `state`, and `last_request_at`. Agent 
 
 Each checklist entry has `step`, `state`, `reason`, and `at`. The available steps are `mcp_server`, `prompt_hook`, `token`, and `first_request`. Their states are `done`, `waiting`, `seen`, and `failed`. Known reasons are `mcp_missing`, `hook_missing`, `hook_untrusted`, and `hooks_disabled`. The earliest allowed run completes `first_request`. A denied or expired run gives `seen` until an allowed run occurs. The `first_request` object has `at`, `credential`, `outcome`, and `log_at`. Its outcome is `allowed`, `denied`, or `expired`. A non-null `log_at` indicates a matching file log record. The Mac app opens History with the `agent=<id>` filter.
 
-Each project has `label`, `requests_today`, and `last_at`. Each exception has `credential` and `rule`. The rule is `never` or `always_ask`.
+Each project has `label`, `requests_today`, and `last_at`. Pass local midnight as Unix seconds in `since` to count requests for the local calendar day. The default is UTC midnight. The count includes requests at `since`. Each exception has `credential` and `rule`. The rule is `never` or `always_ask`.
 
 ## Setup and removal
 
