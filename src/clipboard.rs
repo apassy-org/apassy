@@ -13,6 +13,8 @@
 //! Apassy's own copy with an empty one. A session that cannot give this ownership has
 //! no Copy at all, never an unverifiable write.
 
+#![cfg(feature = "vault")]
+
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
