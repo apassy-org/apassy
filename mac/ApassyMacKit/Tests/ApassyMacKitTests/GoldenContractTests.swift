@@ -80,7 +80,7 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
 
 @Test func readsSharedS2ContractFixtures() async throws {
     let cases = try loadS2Fixtures()
-    #expect(cases.count == 16)
+    #expect(cases.count == 17)
     func snapshotData(for name: String) throws -> Data {
         let snapshot = try #require(cases[name]?["response"] as? [String: Any])
         let result = try #require(snapshot["result"])
@@ -125,6 +125,18 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
         switch name {
         case "questions":
             #expect(try await core.questions().questions == [question])
+        case "questions_waiting_for_unlock":
+            let locked = try await core.questions()
+            let waiting = try #require(locked.questions.first)
+            #expect(locked.vault == .locked)
+            #expect(locked.questions.count == 1)
+            #expect(waiting.waitingForUnlock)
+            #expect(waiting.action.isEmpty)
+            #expect(waiting.reason == "Other")
+            #expect(waiting.credentials.isEmpty)
+            #expect(waiting.answers.once == false)
+            let encoded = try JSONEncoder().encode(locked)
+            #expect(try JSONDecoder().decode(QuestionSnapshot.self, from: encoded) == locked)
         case "questions_in_project":
             #expect(try await core.questions().questions == [projectQuestion])
             #expect(projectQuestion.answers.inProject?.scopes == [.untilLock, .day, .always])
