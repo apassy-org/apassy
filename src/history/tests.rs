@@ -130,7 +130,7 @@ pub(crate) fn record_with_use(
     id
 }
 
-fn fixture() -> (tempfile::TempDir, Vault, u64, u64) {
+pub(crate) fn fixture() -> (tempfile::TempDir, Vault, u64, u64) {
     let dir = tempfile::tempdir().expect("temp directory");
     let mut vault = Vault::create(&dir.path().join("vault.apassy"), "Test History only").unwrap();
     vault.unlock("Test History only").unwrap();

@@ -337,20 +337,34 @@ pub(super) fn prune_activity_links(conn: &Connection) -> VaultResult<()> {
 }
 
 impl Vault {
-    /// The newest IDs of the three sources of the local History list.
+    /// Counts and newest IDs for the History sources, plus the latest access denial time.
     #[cfg(feature = "host")]
-    pub(crate) fn history_max_ids(&self) -> VaultResult<[u64; 3]> {
+    pub(crate) fn history_revision(&self) -> VaultResult<[i64; 7]> {
         let conn = self.conn_ref()?;
-        let max = |sql| {
-            let id = conn
-                .query_row(sql, [], |row| row.get::<_, i64>(0))
-                .map_err(|_| err(VaultErrorKind::Storage))?;
-            u64::try_from(id).map_err(|_| err(VaultErrorKind::Storage))
+        let source = |sql| {
+            conn.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|_| err(VaultErrorKind::Storage))
         };
+        let (decisions, last_decision) =
+            source("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM decision_log")?;
+        let (activity, last_activity) =
+            source("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM activity")?;
+        let (denials, last_request, last_denial) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(decided_at), 0)
+                 FROM access_request WHERE state = 'denied'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|_| err(VaultErrorKind::Storage))?;
         Ok([
-            max("SELECT COALESCE(MAX(id), 0) FROM decision_log")?,
-            max("SELECT COALESCE(MAX(id), 0) FROM access_request WHERE state = 'denied'")?,
-            max("SELECT COALESCE(MAX(id), 0) FROM activity")?,
+            decisions,
+            last_decision,
+            activity,
+            last_activity,
+            denials,
+            last_request,
+            last_denial,
         ])
     }
 

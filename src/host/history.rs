@@ -129,9 +129,6 @@ impl HistoryDesk {
             return Err(HistoryError::new("invalid_input", "Use 1 to 10 pages."));
         }
         self.with_vault(|vault| {
-            let ids = vault
-                .history_max_ids()
-                .map_err(|_| HistoryError::new("internal", "History could not be read."))?;
             let (seq, attempt) = {
                 let state = lock(&self.state);
                 let current = state.attempt.as_ref().filter(|attempt| {
@@ -141,18 +138,8 @@ impl HistoryDesk {
                 });
                 (state.seq, current.map(|attempt| json!(attempt.view)))
             };
-            let stamp = sha256_hex(
-                &[
-                    vault.epoch().as_slice(),
-                    &ids[0].to_le_bytes(),
-                    &ids[1].to_le_bytes(),
-                    &ids[2].to_le_bytes(),
-                    &seq.to_le_bytes(),
-                ]
-                .concat(),
-            );
-            let stamp = &stamp[..16];
-            if req.stamp == Some(stamp) {
+            let stamp = history_stamp(vault, seq)?;
+            if req.stamp == Some(stamp.as_str()) {
                 return Ok(json!({"stamp": stamp, "unchanged": true, "attempt": attempt}));
             }
 
@@ -636,6 +623,47 @@ fn button_wire(button: &NextButton) -> Value {
     })
 }
 
+fn history_stamp(vault: &Vault, seq: u64) -> Result<String, HistoryError> {
+    let revision = vault
+        .history_revision()
+        .map_err(|_| HistoryError::new("internal", "History could not be read."))?;
+    let mut input = Vec::from(vault.epoch());
+    input.extend(revision.into_iter().flat_map(i64::to_le_bytes));
+    input.extend(seq.to_le_bytes());
+    Ok(sha256_hex(&input)[..16].to_owned())
+}
+
 fn view(entry: &Value) -> String {
     sha256_hex(entry.to_string().as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_stamp_changes_for_an_older_denial_and_its_removal() {
+        let (_dir, mut vault, item, first_agent) = crate::history::tests::fixture();
+        let other_agent = vault.register_agent("Codex").unwrap().0.id;
+        vault.set_agent_sees_all(other_agent, true).unwrap();
+        let (older, _) = vault
+            .request_access(first_agent, item, "Access", "")
+            .unwrap();
+        let (newer, _) = vault
+            .request_access(other_agent, item, "Access", "")
+            .unwrap();
+        assert!(older < newer);
+
+        vault.deny_access_request(newer).unwrap();
+        let newer_only = history_stamp(&vault, 0).unwrap();
+        vault.deny_access_request(older).unwrap();
+        let both = history_stamp(&vault, 0).unwrap();
+        assert_ne!(newer_only, both);
+
+        vault.revoke_agent(first_agent).unwrap();
+        assert_ne!(history_stamp(&vault, 0).unwrap(), both);
+        let denials = vault.denied_access_requests(None, 10).unwrap();
+        assert_eq!(denials.len(), 1);
+        assert_eq!(denials[0].id, newer);
+    }
 }

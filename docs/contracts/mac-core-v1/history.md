@@ -18,7 +18,7 @@ Times are Unix seconds. An access denial can supply `text`. A decision can suppl
 `reason` from the reason table. `device` names the device for `allowed_on` and `denied_on`.
 
 A stamp is a 16-character lowercase hexadecimal value. It includes the vault epoch,
-the newest decision, denied access request and activity IDs, and the action sequence.
+the count and newest ID of each source, the latest denial time, and the action sequence.
 The client can reuse it for the same filter, agent, and page count. A match returns
 only `stamp`, `unchanged: true`, and `attempt`.
 
@@ -57,8 +57,13 @@ The client replies with `owner_check_finish`.
 
 The list's `attempt` has `id`, `decision`, `button`, `state` (`checking`, `success`,
 or `failed`), and a nullable `message`. The `history` topic signals an action or attempt
-change. The app also reloads on `session` and `questions`, and polls every 10 seconds
-while History is visible.
+change. Clients also reload History on `session` (lock, unlock, or vault switch) and on
+`questions`. On `items` or `agents`, the app reloads without a stamp because item and
+agent names can change. The app polls every 10 seconds while History is visible.
+
+If another owner check starts after `history_act` replies with `state: "checking"`,
+the attempt can finish with `state: "failed"` and an owner check message. Retry when
+the other owner check ends.
 
 Errors include `changed` for a stale view, `not_offered` for an unavailable or navigation
 button, `busy` for a pending owner check, `not_changed` for a failed write, `not_found`
