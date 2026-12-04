@@ -11,7 +11,7 @@ use crate::desktop::update::{
 
 /// What the owner clicked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Action {
+pub(crate) enum Action {
     CheckNow,
     Download,
     Restart,
@@ -21,10 +21,10 @@ enum Action {
     HideBanner,
 }
 
-const FOOTER: &str =
+pub(crate) const FOOTER: &str =
     "Apassy installs only a newer version that Apple notarized and the Apassy team signed.";
 /// Linux: a package manager owns the files, so Apassy never replaces them (ADR 0041 §7).
-const LINUX_NOTE: &str = "Apassy does not update itself on Linux: your package manager owns its files. To update, run the installer from apassy-relay.wyderka.cc/install.sh again, or download the new package from apassy-relay.wyderka.cc/dl/ and install it with apt.";
+pub(crate) const LINUX_NOTE: &str = "Apassy does not update itself on Linux: your package manager owns its files. To update, run the installer from apassy-relay.wyderka.cc/install.sh again, or download the new package from apassy-relay.wyderka.cc/dl/ and install it with apt.";
 
 /// Settings > Updates: the version with "Check now", the state with its action, the two
 /// switches, and "What's new in Apassy".
@@ -63,17 +63,9 @@ pub(super) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
             &mut auto_install,
         )
         .on_hover_text("A new version installs when the vault locks or you quit Apassy.");
-        if let Some(report) = &view.last_install {
-            let tone = if report.ok {
-                Tone::Good
-            } else {
-                Tone::Critical
-            };
-            let when = timeline::relative_time(report.at, timeline::now());
-            g.tone_row(
-                format!("Last install, {when}: {}", report.message),
-                tone.text(),
-            );
+        if let Some((line, ok)) = last_install_line(&view) {
+            let tone = if ok { Tone::Good } else { Tone::Critical };
+            g.tone_row(line, tone.text());
         }
         let changelog = g.link("What's new in Apassy").on_hover_text(CHANGELOG_URL);
         if changelog.clicked() {
@@ -95,6 +87,43 @@ pub(super) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
 fn status(view: &UpdateView, ui: &mut egui::Ui, action: &mut Option<Action>) {
     use super::settings::rows;
 
+    let (line, tone, checked) = status_words(view);
+    let color = if tone == Tone::Neutral {
+        kit::palette().label
+    } else {
+        tone.text()
+    };
+    rows::one_line(
+        ui,
+        kit::text(line, Font::Body).color(color).into(),
+        Some(rows::value(checked)),
+        |ui| {
+            if let Some((label, style, hover, next)) = phase_button(view)
+                && kit::small_button(ui, label, style)
+                    .on_hover_text(hover)
+                    .clicked()
+            {
+                *action = Some(next);
+            }
+        },
+    );
+    match &view.phase {
+        Phase::Downloading {
+            received, total, ..
+        } if *total > 0 => {
+            ui.add(egui::ProgressBar::new(*received as f32 / *total as f32).desired_height(4.0));
+        }
+        _ => match phase_note(view) {
+            Some((note, Tone::Neutral)) => kit::note(ui, note),
+            Some((note, tone)) => kit::tone_note(ui, note, tone),
+            None => {}
+        },
+    }
+}
+
+/// The state line, its tone, and the time of the last check: the egui window and the
+/// native window (ADR 0050) share it.
+pub(crate) fn status_words(view: &UpdateView) -> (String, Tone, String) {
     let (line, tone) = match &view.phase {
         Phase::Idle => (
             view.last_result
@@ -143,48 +172,43 @@ fn status(view: &UpdateView, ui: &mut egui::Ui, action: &mut Option<Action>) {
             )
         },
     );
-    let color = if tone == Tone::Neutral {
-        kit::palette().label
-    } else {
-        tone.text()
-    };
-    rows::one_line(
-        ui,
-        kit::text(line, Font::Body).color(color).into(),
-        Some(rows::value(checked)),
-        |ui| {
-            if let Some((label, style, hover, next)) = phase_button(view)
-                && kit::small_button(ui, label, style)
-                    .on_hover_text(hover)
-                    .clicked()
-            {
-                *action = Some(next);
-            }
-        },
-    );
+    (line, tone, checked)
+}
+
+/// The note under the state line, with its tone.
+pub(crate) fn phase_note(view: &UpdateView) -> Option<(String, Tone)> {
     match &view.phase {
-        Phase::Downloading {
-            received, total, ..
-        } if *total > 0 => {
-            ui.add(egui::ProgressBar::new(*received as f32 / *total as f32).desired_height(4.0));
-        }
         Phase::Available {
             blocked: Some(reason),
             ..
-        } => kit::tone_note(ui, reason, Tone::Warning),
-        Phase::Ready(staged) if staged.kind == StagedKind::App => {
-            if view.auto_install {
-                kit::note(ui, "It installs when the vault locks or you quit Apassy.");
-            }
-        }
-        Phase::Ready(staged) => kit::note(ui, image_note(&staged.version)),
-        Phase::Error(err) => kit::tone_note(ui, err, Tone::Critical),
-        _ => {}
+        } => Some((reason.clone(), Tone::Warning)),
+        Phase::Ready(staged) if staged.kind == StagedKind::App => view.auto_install.then(|| {
+            (
+                "It installs when the vault locks or you quit Apassy.".to_owned(),
+                Tone::Neutral,
+            )
+        }),
+        Phase::Ready(staged) => Some((image_note(&staged.version), Tone::Neutral)),
+        Phase::Error(err) => Some((err.clone(), Tone::Critical)),
+        _ => None,
     }
 }
 
+/// The result of the last install, and whether it worked.
+pub(crate) fn last_install_line(view: &UpdateView) -> Option<(String, bool)> {
+    view.last_install.as_ref().map(|report| {
+        let when = timeline::relative_time(report.at, timeline::now());
+        (
+            format!("Last install, {when}: {}", report.message),
+            report.ok,
+        )
+    })
+}
+
 /// The action of the state line: its label, its style, its hover text, and the action.
-fn phase_button(view: &UpdateView) -> Option<(&'static str, Style, &'static str, Action)> {
+pub(crate) fn phase_button(
+    view: &UpdateView,
+) -> Option<(&'static str, Style, &'static str, Action)> {
     match &view.phase {
         Phase::Available {
             blocked: Some(_), ..
@@ -281,7 +305,7 @@ pub(super) fn banner(app: &mut DesktopApp, ui: &mut egui::Ui) {
     }
 }
 
-fn act(app: &mut DesktopApp, ctx: &egui::Context, action: Action) {
+pub(crate) fn act(app: &mut DesktopApp, ctx: &egui::Context, action: Action) {
     let result = match action {
         Action::CheckNow => {
             app.updates.check_now();

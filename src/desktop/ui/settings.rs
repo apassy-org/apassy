@@ -1555,7 +1555,7 @@ pub(super) fn restore_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
     });
     restore |= super::save_pressed(app, ctx);
     if restore {
-        start::restore_now(app, ctx);
+        start::restore_now(app, Some(ctx));
     }
     if cancel {
         close_sheet(app, ctx);

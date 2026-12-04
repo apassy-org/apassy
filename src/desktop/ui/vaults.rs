@@ -72,7 +72,7 @@ pub(crate) enum VaultSheet {
 }
 
 /// Text for a listed vault whose file is missing.
-fn missing_text(entry: &VaultEntry) -> String {
+pub(crate) fn missing_text(entry: &VaultEntry) -> String {
     format!(
         "Apassy cannot find the file of “{}” at {}. Move the file back, or remove the vault from the list. Apassy does not delete a file.",
         entry.name,
@@ -718,7 +718,7 @@ pub(super) fn name_field(
 /// folder, "iCloud Drive › Apassy" for a folder in iCloud Drive, "Dropbox › Vaults" for
 /// a cloud folder, "Home › Documents" in the home folder, and the folder path elsewhere.
 /// The folder names under the place are the last two, after "…" for more.
-pub(super) fn short_location(path: &Path, home: Option<&Path>, data_dir: &Path) -> String {
+pub(crate) fn short_location(path: &Path, home: Option<&Path>, data_dir: &Path) -> String {
     let Some(folder) = path.parent() else {
         return shown_path(path);
     };
@@ -774,7 +774,7 @@ pub(super) fn short_location(path: &Path, home: Option<&Path>, data_dir: &Path) 
 }
 
 /// Show a file in the Finder with `/usr/bin/open -R`. A thread waits for `open`.
-fn show_in_finder(path: &Path) -> std::io::Result<()> {
+pub(crate) fn show_in_finder(path: &Path) -> std::io::Result<()> {
     let mut child = std::process::Command::new("/usr/bin/open")
         .arg("-R")
         .arg(path)

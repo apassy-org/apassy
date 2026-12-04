@@ -13,21 +13,21 @@ use crate::browser::install::{self, BROWSERS, Browser, Install, State};
 use crate::desktop::DesktopApp;
 
 /// The note of a source build. Tests read it.
-pub(super) const SOURCE_BUILD_NOTE: &str =
+pub(crate) const SOURCE_BUILD_NOTE: &str =
     "A source build is not protected from agents, so it connects no browser.";
 /// The status of a browser that cannot reach the host (Linux snap, Flatpak, unknown
 /// build). Its row gives the reason and the alternative, and offers no Connect.
 pub(super) const UNSUPPORTED_STATUS: &str = "Not supported";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Action {
+pub(crate) enum Action {
     Connect,
     Disconnect,
     OpenStore,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RowTone {
+pub(crate) enum RowTone {
     Accent,
     Warning,
     Secondary,
@@ -35,18 +35,18 @@ enum RowTone {
 
 /// What the row of one browser shows: its status, a note under it, and its buttons.
 #[derive(Debug, PartialEq, Eq)]
-struct RowView {
-    status: &'static str,
-    tone: RowTone,
-    note: Option<String>,
-    buttons: Vec<Action>,
+pub(crate) struct RowView {
+    pub(crate) status: &'static str,
+    pub(crate) tone: RowTone,
+    pub(crate) note: Option<String>,
+    pub(crate) buttons: Vec<Action>,
 }
 
 /// The row of `browser` in `state`, or `None` when the browser is not here. `stale`
 /// says that a manifest file exists. A browser that cannot reach the host (a Linux
 /// snap, Flatpak or unknown build) is never shown as connected and offers no Connect:
 /// its note gives the reason and the alternative, and a stale manifest can go.
-fn row_view(browser: &Browser, state: &State, stale: bool) -> Option<RowView> {
+pub(crate) fn row_view(browser: &Browser, state: &State, stale: bool) -> Option<RowView> {
     let (status, tone, note, buttons) = match state {
         State::Missing => return None,
         State::Unsupported(kind) => (
@@ -87,7 +87,10 @@ fn row_view(browser: &Browser, state: &State, stale: bool) -> Option<RowView> {
 }
 
 /// The label, style and hover text of one button of a row whose status is `status`.
-fn button_view(button: Action, status: &str) -> (&'static str, Style, Option<&'static str>) {
+pub(crate) fn button_view(
+    button: Action,
+    status: &str,
+) -> (&'static str, Style, Option<&'static str>) {
     match button {
         Action::Connect => (
             "Connect",
@@ -149,12 +152,14 @@ pub(super) fn every_row_text() -> Vec<String> {
 /// The line of the section when Settings found the Chromium manifest of an older
 /// Apassy (macOS), deleted or not: [`install::CHROMIUM_UNSUPPORTED`].
 #[cfg(not(target_os = "linux"))]
-fn chromium_note(checked: &Option<Option<install::OldChromium>>) -> Option<&'static str> {
+pub(crate) fn chromium_note(
+    checked: &Option<Option<install::OldChromium>>,
+) -> Option<&'static str> {
     matches!(checked, Some(Some(_))).then_some(install::CHROMIUM_UNSUPPORTED)
 }
 
 /// When the extension last talked to the app.
-fn last_seen_text(seen: Option<Instant>) -> String {
+pub(crate) fn last_seen_text(seen: Option<Instant>) -> String {
     let Some(seen) = seen else {
         return "No request yet".to_owned();
     };
@@ -355,9 +360,23 @@ pub(super) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
     let (Some(bundle), Some(home)) = (bundle, home) else {
         return;
     };
+    if let Some((action, browser)) = action {
+        act(app, &home, &bundle, action, browser);
+    }
+}
+
+/// Do what the owner chose on the row of `browser`: the egui window and the native
+/// window (ADR 0050) share it.
+pub(crate) fn act(
+    app: &mut DesktopApp,
+    home: &std::path::Path,
+    bundle: &Install,
+    action: Action,
+    browser: &'static Browser,
+) {
     match action {
-        Some((Action::Connect, browser)) => {
-            if let Err(err) = install::connect(&home, browser, &bundle.host()) {
+        Action::Connect => {
+            if let Err(err) = install::connect(home, browser, &bundle.host()) {
                 app.set_err(format!("{} is not connected: {err}", browser.name));
                 return;
             }
@@ -375,21 +394,22 @@ pub(super) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
                 )
             });
         }
-        Some((Action::Disconnect, browser)) => match install::disconnect(&home, browser) {
+        Action::Disconnect => match install::disconnect(home, browser) {
             Ok(_) => app.set_ok(format!(
                 "{} is disconnected. Remove the Apassy extension on its extensions page too.",
                 browser.name
             )),
             Err(err) => app.set_err(format!("{} is still connected: {err}", browser.name)),
         },
-        Some((Action::OpenStore, browser)) if install::open_store_page(browser).is_err() => {
-            app.set_err(format!(
-                "{} did not open. Open {} in it.",
-                browser.name,
-                install::STORE_URL
-            ));
+        Action::OpenStore => {
+            if install::open_store_page(browser).is_err() {
+                app.set_err(format!(
+                    "{} did not open. Open {} in it.",
+                    browser.name,
+                    install::STORE_URL
+                ));
+            }
         }
-        Some((Action::OpenStore, _)) | None => {}
     }
 }
 

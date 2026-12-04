@@ -1192,7 +1192,7 @@ fn open_and_restore_add_the_file_to_the_list() {
     app.owner_ui.restore_source = backup.display().to_string();
     app.vault_list.name_input = "Restored X".to_owned();
     app.owner_ui.passphrase.push_str(PASS_A);
-    start::restore_now(&mut app, &ctx);
+    start::restore_now(&mut app, Some(&ctx));
     assert!(app.owner_ui.passphrase.is_empty());
     assert_eq!(app.current_vault_name().as_deref(), Some("Restored X"));
     let restored = path_of(&app, "Restored X");

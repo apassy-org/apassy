@@ -17,7 +17,7 @@ pub(crate) mod agents_page;
 mod agents_remote_tests;
 /// Settings > Tools > Passkeys (macOS): the state of the AutoFill provider.
 #[cfg(feature = "vault")]
-mod autofill_provider;
+pub(crate) mod autofill_provider;
 /// The Bouncer section: what Overview and Logs show, and their cache
 /// (implementation-plan-bouncer-section).
 pub(crate) mod bouncer;
@@ -27,13 +27,13 @@ pub(crate) mod bouncer_load;
 #[cfg(all(test, feature = "vault"))]
 mod bouncer_page_tests;
 #[cfg(feature = "vault")]
-mod browser_settings;
+pub(crate) mod browser_settings;
 #[cfg(all(test, feature = "vault"))]
 mod browser_tests;
 #[cfg(all(test, feature = "vault"))]
 mod cli_tests;
 #[cfg(feature = "vault")]
-mod cli_tools;
+pub(crate) mod cli_tools;
 /// The list column and the detail column of each place.
 mod columns;
 #[cfg(feature = "vault")]
@@ -137,7 +137,7 @@ mod sync_tests;
 #[cfg(feature = "vault")]
 mod timeline;
 #[cfg(feature = "vault")]
-mod updates;
+pub(crate) mod updates;
 #[cfg(all(test, feature = "vault"))]
 mod vault_tests;
 /// Several vaults, one open at a time (ADR 0013).

@@ -9,7 +9,7 @@ const PACKAGE_COMMAND: &str = "/usr/bin/apassy";
 
 /// Where the `apassy` command comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Place {
+pub(crate) enum Place {
     /// Linux: the package installed [`PACKAGE_COMMAND`].
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Package,
@@ -21,15 +21,15 @@ pub(super) enum Place {
 
 /// What Settings > Tools > Command line shows for a [`Place`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Row {
-    pub(super) value: &'static str,
-    pub(super) footer: &'static str,
+pub(crate) struct Row {
+    pub(crate) value: &'static str,
+    pub(crate) footer: &'static str,
     /// "Install tools…": links can be made (macOS only).
-    pub(super) install: bool,
+    pub(crate) install: bool,
 }
 
 impl Place {
-    pub(super) fn row(self) -> Row {
+    pub(crate) fn row(self) -> Row {
         match self {
             Self::Package => Row {
                 value: "/usr/bin/apassy",
@@ -56,7 +56,7 @@ impl Place {
 }
 
 /// Where the command line comes from on this computer.
-pub(super) fn place() -> Place {
+pub(crate) fn place() -> Place {
     #[cfg(target_os = "linux")]
     {
         package_place(Path::new(PACKAGE_COMMAND))
@@ -119,7 +119,7 @@ fn links_installed(source: &Path, destination: &Path) -> bool {
     })
 }
 
-pub(super) fn install() -> Result<(), String> {
+pub(crate) fn install() -> Result<(), String> {
     let exe = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .map_err(|e| format!("Cannot locate Apassy: {e}"))?;

@@ -69,10 +69,7 @@ private struct SidebarView: View {
                     .font(.title2)
                     .foregroundStyle(.orange)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(model.state?.vaultName ?? "Vault").font(.callout.weight(.medium))
-                    Text("On this Mac").font(.caption).foregroundStyle(.secondary)
-                }
+                VaultSwitcherMenu()
                 Spacer()
                 SettingsLink {
                     Image(systemName: "gearshape")

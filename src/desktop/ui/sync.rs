@@ -387,7 +387,7 @@ fn sidebar_folder_label(folders: &[SyncFolder], path: &Path) -> String {
 }
 
 /// The folder label of `path`: a synced folder of this Mac, or the path.
-fn folder_label(folders: &[SyncFolder], path: &Path) -> String {
+pub(crate) fn folder_label(folders: &[SyncFolder], path: &Path) -> String {
     folders
         .iter()
         .find(|folder| folder.path == path)
@@ -396,7 +396,7 @@ fn folder_label(folders: &[SyncFolder], path: &Path) -> String {
 
 /// Where a vault syncs, in a few words, for Settings > Vault: "Not synced",
 /// "Apassy relay", or the synced folder.
-pub(super) fn method_words(app: &DesktopApp, entry: &VaultEntry) -> String {
+pub(crate) fn method_words(app: &DesktopApp, entry: &VaultEntry) -> String {
     match entry.sync.as_ref().filter(|_| entry.sync_state().is_some()) {
         None => "Not synced".to_owned(),
         Some(link) if link.is_relay() => {
@@ -2638,7 +2638,7 @@ pub(super) fn create_option(app: &mut DesktopApp, ui: &mut egui::Ui) {
 
 /// After a create: turn on sync in the chosen folder. Returns a line for the result
 /// message, or the error text.
-pub(super) fn after_create(app: &mut DesktopApp) -> Result<Option<String>, String> {
+pub(crate) fn after_create(app: &mut DesktopApp) -> Result<Option<String>, String> {
     let folder = if app.sync.create_custom {
         Some(PathBuf::from(app.sync.folder_input.trim()))
             .filter(|path| !path.as_os_str().is_empty())

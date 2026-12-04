@@ -41,7 +41,7 @@ actor DemoBackend: Backend {
     private var statusText = ""
     private var check: (action: String, question: Bool, then: @Sendable () async -> Void)?
     private var checkMessage: String?
-    private let start = DemoStart()
+    private let start = DemoStart.shared
     private let areas: [(name: String, area: any DemoArea)] = [
         ("vault", DemoVault()),
         ("decisions", DemoDecisions()),
@@ -95,7 +95,13 @@ actor DemoBackend: Backend {
         default:
             break
         }
-        if let reply = await start.handle(method, request) { return reply }
+        if let reply = await start.handle(method, request) {
+            // A start call answers `state`; it can lock or unlock the demo vault.
+            if let lock = await start.takeLock() { locked = lock }
+            guard case .ok = reply else { return reply }
+            changes += 1
+            return .ok(await state())
+        }
         guard !locked else { return .fail("locked", "The vault is locked.") }
         for (_, area) in areas {
             guard let reply = await area.handle(method, request) else { continue }
@@ -116,6 +122,7 @@ actor DemoBackend: Backend {
     private func state() async -> JSONValue {
         var summaries: [String: JSONValue] = [:]
         for (name, area) in areas { summaries[name] = await area.summary() }
+        summaries["start"] = await start.summary()
         let ownerCheck: JSONValue = check.map { pending in
             [
                 "action": .string(pending.action), "notes": [], "remote_control": nil, "variables": [],
@@ -126,7 +133,7 @@ actor DemoBackend: Backend {
             ]
         } ?? .null
         return [
-            "has_vault": true, "locked": .bool(locked), "vault_name": "Personal (demo)",
+            "has_vault": .bool(await start.hasVault), "locked": .bool(locked), "vault_name": JSONValue(await start.vaultName),
             "changes": .number(Double(changes)),
             "status": ["seq": .number(Double(seq)), "text": .string(statusText), "kind": "neutral"],
             "owner_check": ownerCheck,
@@ -142,13 +149,4 @@ actor DemoBackend: Backend {
         }
         return (try? JSONEncoder().encode(envelope)) ?? Data()
     }
-}
-
-/// The start screens of the demo: the vault exists; `create` is refused.
-actor DemoStart: DemoArea {
-    func handle(_ method: String, _ request: JSONValue) async -> DemoReply? {
-        method == "create" ? .fail("invalid_input", "The demo already has a vault.") : nil
-    }
-
-    func summary() async -> JSONValue { .null }
 }

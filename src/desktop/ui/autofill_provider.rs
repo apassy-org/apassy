@@ -28,7 +28,7 @@ const APPEX: &str = "Contents/PlugIns/ApassyAutoFill.appex";
 
 /// What macOS does with the provider of this app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Provider {
+pub(crate) enum Provider {
     /// macOS offers Apassy in its sheets.
     On,
     /// Registered, but the owner did not turn it on (or turned it off).
@@ -40,7 +40,7 @@ pub(super) enum Provider {
 }
 
 impl Provider {
-    pub(super) fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::On => "On",
             Self::Off => "Off",
@@ -66,10 +66,19 @@ impl State {
         self.stale = true;
     }
 
+    /// The provider state last read, for the native window.
+    pub(crate) fn shown(&self) -> Option<Provider> {
+        self.shown
+    }
+
     /// The state to show, after a read that finished. Starts a read when there is none
     /// yet, after [`Self::invalidate`], and when the window gets the focus back (the
     /// owner may come back from System Settings).
-    fn poll(&mut self, ctx: &egui::Context, read: impl FnOnce() -> Provider + Send + 'static) {
+    pub(crate) fn poll(
+        &mut self,
+        ctx: &egui::Context,
+        read: impl FnOnce() -> Provider + Send + 'static,
+    ) {
         let focused = ctx.input(|input| input.focused);
         if focused && !self.focused {
             self.stale = true;
@@ -148,7 +157,7 @@ fn bundle() -> Option<PathBuf> {
 
 /// Read the state with `pluginkit`, for at most a few seconds.
 #[cfg(target_os = "macos")]
-fn read() -> Provider {
+pub(crate) fn read() -> Provider {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -191,13 +200,13 @@ fn read() -> Provider {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn read() -> Provider {
+pub(crate) fn read() -> Provider {
     Provider::Absent
 }
 
 /// Open AutoFill & Passwords in System Settings, or System Settings itself when that
 /// pane does not open. A thread waits for `open`. Tests open nothing.
-fn open_pane() {
+pub(crate) fn open_pane() {
     if cfg!(test) {
         return;
     }
@@ -218,7 +227,7 @@ fn open_pane() {
 }
 
 /// The value and the button of the row: "Open System Settings…" while not on.
-pub(super) fn row_view(provider: Provider) -> (&'static str, Tone, Option<&'static str>) {
+pub(crate) fn row_view(provider: Provider) -> (&'static str, Tone, Option<&'static str>) {
     match provider {
         Provider::On => (provider.label(), Tone::Good, None),
         Provider::Off => (
