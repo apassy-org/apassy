@@ -65,9 +65,7 @@ struct BouncerSettingsView: View {
     private func form(_ data: BouncerData) -> some View {
         Form {
             brainSection(data)
-            if let today = data.today {
-                activitySection(today, data.reasons)
-            }
+            // Today's counts and the reasons stay in Decisions (ADR 0026 §3).
             if let learning = data.learning {
                 BouncerLearningSections(model: model, learning: learning)
             }
@@ -112,9 +110,9 @@ struct BouncerSettingsView: View {
                     )) {
                         Text(runsOn.thisMac ?? "This Mac").tag("this_mac")
                         Text(runsOn.kind == "own_server" ? "My Server" : "My Server…").tag("own_server")
-                        Divider()
-                        Text("Apassy Connect (Coming with Connect)").tag("connect")
-                            .selectionDisabled(runsOn.kind != "connect")
+                        if runsOn.kind == "connect" {
+                            Text("Apassy Connect").tag("connect")
+                        }
                     }
                     .labelsHidden()
                     .fixedSize()
@@ -135,30 +133,6 @@ struct BouncerSettingsView: View {
             case "this_mac": await model.act("bouncer_this_mac")
             case "own_server": await model.openHosting()
             default: break
-            }
-        }
-    }
-
-    // MARK: Today
-
-    private func activitySection(_ today: BouncerData.Today, _ reasons: BouncerData.Reasons?) -> some View {
-        Section("Activity") {
-            if let error = today.error {
-                BouncerWarning(text: error, tone: "warning")
-            } else {
-                LabeledContent("Today") {
-                    Text("\(today.allowed ?? 0) allowed · \(today.asked ?? 0) asked you · \(today.failed ?? 0) failed")
-                }
-                .help(today.help ?? "")
-                .accessibilityHint(today.help ?? "")
-            }
-            if let reasons {
-                DisclosureGroup("Why it asked") {
-                    Text(reasons.summary).font(.callout).foregroundStyle(.secondary)
-                    ForEach(reasons.rows, id: \.self) { row in
-                        LabeledContent(row.reason) { Text(row.count, format: .number) }
-                    }
-                }
             }
         }
     }

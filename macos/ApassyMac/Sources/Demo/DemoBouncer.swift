@@ -121,7 +121,7 @@ actor DemoBouncer: DemoArea {
         case "bouncer_proposal_dismiss":
             proposal = false
         case "bouncer_apply":
-            return .ownerCheck(action: "Lower the task_match level of the bouncer to 70%? A replay of your 212 past decisions allows no request that you denied.") { [self] in
+            return .ownerCheck(action: "Lower the match threshold of the bouncer to 70%? A replay of your 212 past decisions allows no request that you denied.") { [self] in
                 await self.calibrate(70)
             }
         case "bouncer_reset":
