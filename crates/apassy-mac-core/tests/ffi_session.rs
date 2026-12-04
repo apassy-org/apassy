@@ -42,9 +42,15 @@ struct Client {
 
 impl Client {
     fn new(dir: &Path, start_broker: bool) -> Self {
-        let config =
-            CString::new(json!({"data_dir": dir, "start_broker": start_broker}).to_string())
-                .unwrap();
+        Self::start(dir, start_broker, false)
+    }
+
+    fn start(dir: &Path, start_broker: bool, log_decisions: bool) -> Self {
+        let config = CString::new(
+            json!({"data_dir": dir, "start_broker": start_broker, "log_decisions": log_decisions})
+                .to_string(),
+        )
+        .unwrap();
         let (send, events) = mpsc::channel();
         let mut sender = Box::new(send);
         // SAFETY: the C string stays alive during new. The sender stays alive
@@ -345,6 +351,37 @@ fn invalid_input_and_null_free() {
         apassy_mac_free(ptr::null_mut());
         apassy_mac_free_string(ptr::null_mut());
     }
+}
+
+#[test]
+fn rejects_relative_home_and_home_with_nul() {
+    let dir = private_temp_dir();
+    for host_home in ["relative", "/unsafe\0path"] {
+        let config = CString::new(
+            json!({"data_dir": dir.path(), "host_home": host_home, "start_broker": false})
+                .to_string(),
+        )
+        .unwrap();
+        // SAFETY: config is a live NUL-terminated C string and no callback is supplied.
+        let handle = unsafe { apassy_mac_new(config.as_ptr(), None, None, ptr::null_mut()) };
+        // SAFETY: a non-NULL handle is live and no calls used it.
+        unsafe { apassy_mac_free(handle) };
+        assert!(handle.is_null());
+    }
+}
+
+#[test]
+fn decision_log_uses_the_configured_data_directory() {
+    let dir = private_temp_dir();
+    let _client = Client::start(dir.path(), false, true);
+    apassy::decision_log::append(&apassy::decision_log::Line::default());
+    let path = dir.path().join("Library/Logs/Apassy/bouncer-decisions.log");
+    let contents = std::fs::read_to_string(path).unwrap();
+    assert!(
+        serde_json::from_str::<Value>(contents.trim())
+            .unwrap()
+            .is_object()
+    );
 }
 
 #[cfg(debug_assertions)]

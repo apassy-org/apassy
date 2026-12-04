@@ -485,6 +485,25 @@ private actor SettlementTransport: CoreTransport {
     }
 }
 
+@Test @MainActor func ignoresHistoryOwnerCheckAndPostsLater() async throws {
+    let transport = try DelayedCheckTransport()
+    let presence = PanelPresenceEvents()
+    var events = presence.subscribe().makeAsyncIterator()
+    let model = QuestionsModel(core: MacCore(transport: transport), presence: presence)
+    await model.load()
+    let history = try check(["subject": "history", "question": NSNull(), "item": 12])
+    #expect(history.subject == "history")
+    #expect(history.item == 12)
+
+    model.handle(.check(history))
+    await model.later()
+
+    #expect(model.ownerCheck == nil)
+    #expect(await transport.cancellationRequests.isEmpty)
+    #expect(await transport.laterCalls == 1)
+    #expect(await events.next() == .later)
+}
+
 /// Holds the callback until the test delivers it, even after the checking reply.
 private actor DelayedCheckTransport: CoreTransport {
     nonisolated let events = AsyncStream<String> { $0.finish() }

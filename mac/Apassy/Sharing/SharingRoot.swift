@@ -1,0 +1,14 @@
+import ApassyMacKit
+import SwiftUI
+
+struct SharingRoot: View, AppDomain {
+    static let isAvailable = false
+
+    let session: SessionModel
+
+    static func inject(_ context: DomainContext) -> some ViewModifier {
+        EmptyDomainModifier()
+    }
+
+    var body: some View { EmptyView() }
+}

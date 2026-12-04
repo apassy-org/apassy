@@ -1,0 +1,1 @@
+//! Host clipboard access.

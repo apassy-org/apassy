@@ -16,7 +16,7 @@ public final class SessionModel {
     public var query = ""
     public var kind: CredentialKind?
 
-    @ObservationIgnored private let core: MacCore
+    @ObservationIgnored public let core: MacCore
     // Each counter invalidates older replies from the same type of read.
     @ObservationIgnored private var sessionRead = 0
     @ObservationIgnored private var vaultsRead = 0
