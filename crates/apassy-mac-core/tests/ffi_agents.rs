@@ -65,7 +65,7 @@ impl Client {
         );
         let config = CString::new(
             json!({
-                "data_dir":data, "host_home":home, "start_broker":true
+                "data_dir":data, "host_home":home, "start_broker":true, "log_decisions":true
             })
             .to_string(),
         )
