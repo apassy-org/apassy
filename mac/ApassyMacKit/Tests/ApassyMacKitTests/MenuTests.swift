@@ -288,7 +288,7 @@ private func nextItemCheck(_ events: inout AsyncStream<String>.Iterator) async t
 func quickAccessDropsAnInFlightSearchReply() async {
     let transport = DelayedQuickSearchTransport()
     var delayed = transport.started.makeAsyncIterator()
-    let model = QuickAccessModel(core: MacCore(transport: transport), sleep: { _ in })
+    let model = QuickAccessModel(core: MacCore(transport: transport), waitForDebounce: {})
     model.open()
     await model.searchTask?.value
 

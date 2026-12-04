@@ -14,19 +14,20 @@ public final class QuickAccessModel {
     public let itemEdit: ItemEditModel
 
     @ObservationIgnored private let core: MacCore
-    @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
+    @ObservationIgnored private let waitForDebounce: @Sendable () async throws -> Void
     @ObservationIgnored private(set) var searchTask: Task<Void, Never>?
     private var baseState: State = .idle
     private var snapshot: QuickSearch?
     private var searchID = UUID()
     private var copyID: UUID?
 
-    public init(
-        core: MacCore,
-        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
-    ) {
+    public convenience init(core: MacCore) {
+        self.init(core: core, waitForDebounce: { try await Task.sleep(nanoseconds: 80_000_000) })
+    }
+
+    init(core: MacCore, waitForDebounce: @escaping @Sendable () async throws -> Void) {
         self.core = core
-        self.sleep = sleep
+        self.waitForDebounce = waitForDebounce
         itemEdit = ItemEditModel(core: core)
     }
 
@@ -162,9 +163,9 @@ public final class QuickAccessModel {
         searchID = id
         let query = query
         baseState = .searching
-        searchTask = Task { [weak self, sleep, core] in
+        searchTask = Task { [weak self, waitForDebounce, core] in
             do {
-                if debounce { try await sleep(.milliseconds(80)) }
+                if debounce { try await waitForDebounce() }
                 try Task.checkCancellation()
                 let result = try await core.quickSearch(query: query)
                 guard let self, searchID == id, !Task.isCancelled else { return }
