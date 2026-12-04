@@ -2051,6 +2051,7 @@ fn run_inner(
             .entry(Outcome::Owner(outcome), &risk_note)
             .with_why(&answer_why);
         entry.at = learning::now();
+        debug_line.at = entry.at;
         let meta = decision_meta(browser_fill.is_some(), Some(millis(asked_at)));
         decision_id = record_decision_locked(ctx, &checked, &entry, &meta, pattern.as_ref());
         approval_text(outcome).clone_into(&mut debug_line.outcome);

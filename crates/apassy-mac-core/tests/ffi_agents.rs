@@ -424,6 +424,8 @@ fn run_cases(root: &Path) {
     client.ok(json!({"op":"question_answer","id":question["id"],"view":question["view"],"answer":"once","auto":false}));
     let check = client.check("question");
     assert_eq!(client.call(add.clone())["error"]["code"], "busy");
+    // The request and answer must fall in different Unix seconds.
+    thread::sleep(Duration::from_secs(1));
     client.finish(&check, "passed");
     assert!(child.join().unwrap().ok, "Sandbox run failed.");
     let ready = eventually(|| {
@@ -439,6 +441,10 @@ fn run_cases(root: &Path) {
     assert_eq!(after_request["projects"][0]["requests_today"], 0);
     assert_eq!(after_request["projects"][0]["last_at"], request_at);
     let at = ready["first_request"]["log_at"].as_u64().unwrap();
+    assert_eq!(
+        at, request_at,
+        "the file log and vault must use the same answer time"
+    );
     let lines = apassy::decision_log::read(&apassy::decision_log::path_in(&data));
     assert!(
         lines
