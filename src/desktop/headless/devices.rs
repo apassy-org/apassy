@@ -1069,14 +1069,14 @@ fn copy(app: &mut DesktopApp, text: &str) -> Result<(), (&'static str, String)> 
 }
 
 /// Step 1 of "Add a Device" chose `kind`: Apassy picks the route and starts its flow
-/// (`ui::devices_live::start`). A Mac of an Apassy Connect account joins in Settings ›
-/// Connect.
+/// (`ui::devices_live::start`). A Mac of an Apassy Connect account joins the account:
+/// `connect_account` tells the window to open "Add a Device…" of Settings › Connect.
 fn add(app: &mut DesktopApp, code: &str) -> Answer {
     let kind = add_kind(code).ok_or_else(|| fail("invalid_input", "Choose a device."))?;
     if devices::add_route(kind, devices::route_facts(app)) == AddRoute::Account {
         app.ui.devices.sheet = None;
         return Err(fail(
-            "unavailable",
+            "connect_account",
             concat!(
                 "This ",
                 crate::computer!(),

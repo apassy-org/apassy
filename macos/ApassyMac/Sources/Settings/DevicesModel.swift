@@ -57,6 +57,23 @@ final class DevicesModel {
         await reload()
     }
 
+    /// Step 1 of "Add a Device" chose a kind. A Mac of an Apassy Connect account joins
+    /// the account: its code comes from "Add a Device…" of Settings › Connect.
+    func add(_ kind: String) async {
+        do {
+            let new: BackendState = try await app.call("devices_add", ["kind": .string(kind)])
+            app.apply(new)
+        } catch let failure as BackendError where failure.code == "connect_account" {
+            settings.section = .connect
+            await settings.act("connect_act", ["action": "add_device"])
+        } catch let failure as BackendError {
+            settings.error = failure
+        } catch {
+            settings.error = BackendError(code: "internal", message: "Apassy gave an answer that this window cannot read.")
+        }
+        await reload()
+    }
+
     func action(_ action: String, _ fields: [String: JSONValue] = [:]) async {
         var fields = fields
         fields["action"] = .string(action)

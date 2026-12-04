@@ -288,14 +288,7 @@ struct DevicesSheet: Codable, Equatable, Sendable {
 
 extension DevicesData {
     /// The color of a tone of the backend: only for meaning.
-    static func color(_ tone: String) -> Color {
-        switch tone {
-        case "good": .green
-        case "warning": .orange
-        case "critical": .red
-        default: .secondary
-        }
-    }
+    static func color(_ tone: String) -> Color { SettingsData.color(tone) }
 
     static func symbol(_ tone: String) -> String {
         tone == "critical" ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill"

@@ -98,7 +98,7 @@ private struct DevicesForm: View {
         VStack(alignment: .leading, spacing: 4) {
             LabeledContent("Notifications") {
                 HStack {
-                    Text(notes.value).foregroundStyle(notes.working ? Color.secondary : Color.orange)
+                    StatusLabel(text: notes.value, tone: notes.working ? "good" : "warning")
                     if notes.allow {
                         Button("Allow…") { Task { await model.act("devices_notifications", ["action": "allow"]) } }
                             .help("macOS asks for “Apassy” at the top right of the screen. Choose Allow.")
@@ -150,8 +150,9 @@ private struct DevicesForm: View {
         } header: {
             Text("Other Macs")
         } footer: {
+            // The one way to add an iPhone, an Apple Watch, or a Mac (Apassy Connect's
+            // devices included): Apassy picks the route.
             HStack {
-                Text(data.statusLine).foregroundStyle(.secondary)
                 Spacer()
                 Button("Add a Device…") { Task { await model.action("add") } }
             }
@@ -166,7 +167,7 @@ private struct DevicesForm: View {
             Toggle(isOn: Binding(get: { wifi.listening }, set: { on in
                 Task { await model.act("devices_wifi", ["action": "listen", "on": .bool(on)]) }
             })) {
-                Text("Listen on This Network")
+                Text("Listen on this network")
                 if wifi.starting { Text("Starting") }
             }
             if let failed = wifi.failed {
@@ -184,12 +185,16 @@ private struct DevicesForm: View {
                     if let contact = device.lastContact {
                         Text(contact).font(.callout).foregroundStyle(.secondary)
                     }
-                    Button("Remove Device…") { removingWifi = device }
+                    Button("Remove…") { removingWifi = device }
                         .help("Remove \(device.name)")
                 }
             }
-            Button("Reset Pairing…", role: .destructive) { resetting = true }
-                .help("Removes every iPhone and makes a new certificate, so an iPhone that pinned the old one cannot connect.")
+            HStack {
+                Spacer()
+                Button("Reset Pairing…", role: .destructive) { resetting = true }
+                    .foregroundStyle(.red)
+                    .help("Removes every iPhone and makes a new certificate, so an iPhone that pinned the old one cannot connect.")
+            }
         } header: {
             Text("Wi-Fi Pairing")
         }
@@ -217,12 +222,12 @@ private struct DevicesForm: View {
         VStack(alignment: .leading, spacing: 6) {
             LabeledContent {
                 HStack {
-                    if let tag = relay.tag {
-                        Text(tag.text).foregroundStyle(DevicesData.color(tag.tone))
-                    } else {
-                        Text(relay.on ? relay.label : "Off").foregroundStyle(.secondary)
-                    }
                     if relay.syncing { ProgressView().controlSize(.small) }
+                    if let tag = relay.tag {
+                        StatusLabel(text: tag.text, tone: tag.tone)
+                    } else {
+                        StatusLabel(text: relay.on ? relay.label : "Off", tone: "neutral")
+                    }
                 }
             } label: {
                 Text("Sync “\(relay.vault)”")
@@ -240,12 +245,23 @@ private struct DevicesForm: View {
                 if relay.on {
                     Button("Sync Now") { Task { await model.relay("sync_now") } }
                         .disabled(relay.syncing || relay.removed)
-                    if !relay.connect && !relay.removed {
-                        Button("Add a Device to Sync…") { Task { await model.relay("add") } }
-                            .help("A link for another Mac, or a code for the iPhone app, to sync this vault.")
-                        Button("Devices…") { Task { await model.relay("devices") } }
+                    // The rare relay actions, as the "⋯" of a vault in Settings › Vault.
+                    Menu {
+                        if !relay.connect && !relay.removed {
+                            Button("Add a Device to Sync…") { Task { await model.relay("add") } }
+                                .help("A link for another Mac, or a code for the iPhone app, to sync this vault.")
+                            Button("Macs That Sync…") { Task { await model.relay("devices") } }
+                            Divider()
+                        }
+                        Button("Turn Off Relay Sync…") { Task { await model.relay("turn_off_sheet") } }
+                    } label: {
+                        Label("More Relay Actions", systemImage: "ellipsis.circle")
                     }
-                    Button("Turn Off…") { Task { await model.relay("turn_off_sheet") } }
+                    .labelStyle(.iconOnly)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("More Relay Actions")
                 } else {
                     Button("Turn On…") { Task { await model.relay("setup") } }
                         .disabled(!relay.progress.isEmpty)
@@ -259,7 +275,7 @@ private struct DevicesForm: View {
         Toggle(isOn: Binding(get: { requests.on }, set: { on in
             Task { await model.action("requests", ["on": .bool(on)]) }
         })) {
-            Text("Send Requests to My Devices")
+            Text("Send requests to my devices")
             Text(requests.note ?? requests.help)
         }
         .disabled(!requests.enabled)
@@ -271,7 +287,7 @@ private struct DevicesForm: View {
             Toggle(isOn: Binding(get: { shown }, set: { on in
                 Task { await model.action("show_agents", ["on": .bool(on)]) }
             })) {
-                Text("Show Agents on My Other Devices")
+                Text("Show agents on my other devices")
                 Text("Only this Mac changes them.")
             }
             .help(requests.showAgentsHelp)
@@ -286,7 +302,7 @@ private struct DevicesForm: View {
         Toggle(isOn: Binding(get: { direct.on }, set: { on in
             Task { await model.action("route", ["on": .bool(on)]) }
         })) {
-            Text("Direct Connection (Tailscale)")
+            Text("Direct connection (Tailscale)")
             Text(direct.note ?? direct.help)
         }
         .disabled(!direct.enabled)
@@ -309,7 +325,7 @@ private struct DevicesForm: View {
             }
         }
         if let words = direct.words {
-            LabeledContent("Safety Words") {
+            LabeledContent("Safety words") {
                 Text(words).font(.body.monospaced()).textSelection(.enabled)
             }
             .help(direct.wordsHelp)
@@ -329,7 +345,7 @@ private struct DevicesForm: View {
 
     private func ownServer(_ server: DevicesData.OwnServer) -> some View {
         Section {
-            LabeledContent("Your Own Server") {
+            LabeledContent("Your own server") {
                 if let host = server.host {
                     Text(host).font(.body.monospaced())
                 } else if server.canSetUp {
@@ -350,7 +366,7 @@ private struct DevicesForm: View {
             Section("Approvals") {
                 if let legacy { legacyRow(legacy) }
                 if approvals.moveHere || approvals.moveConnect {
-                    LabeledContent("Move Approvals") {
+                    LabeledContent("Move approvals") {
                         HStack {
                             if approvals.moveHere {
                                 Button("Move to This Mac…") { Task { await model.action("move_here") } }
@@ -416,10 +432,7 @@ struct DeviceRow: View {
                 HStack(spacing: 6) {
                     Text(device.name).foregroundStyle(device.waiting ? .secondary : .primary)
                     if device.thisMac {
-                        Text("This Mac")
-                            .font(.caption)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(.quaternary, in: Capsule())
+                        NameBadge("This Mac")
                     }
                 }
                 if let line = device.line {
@@ -436,7 +449,8 @@ struct DeviceRow: View {
             if device.waiting {
                 ProgressView().controlSize(.small)
             } else if let button = device.button {
-                Button(button, action: remove)
+                // "Remove…", the same word as the other device lists of Settings.
+                Button(button.hasPrefix("Remove") ? "Remove…" : button, action: remove)
                     .help("Remove \(device.name)")
             }
         }
