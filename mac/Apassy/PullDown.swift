@@ -6,6 +6,7 @@ struct PullDown: NSViewRepresentable {
     let project: String
     let scopes: [AnswerScope]
     let production: Bool
+    let isEnabled: Bool
     let open: () -> Void
     let dismiss: () -> Void
     let select: (AnswerScope) -> Void
@@ -63,6 +64,7 @@ struct PullDown: NSViewRepresentable {
         context.coordinator.open = open
         context.coordinator.dismiss = dismiss
         context.coordinator.select = select
+        button.isEnabled = isEnabled
         guard button.menuProject != project || button.menuScopes != scopes
                 || button.menuProduction != production else { return }
         button.menuProject = project
@@ -82,7 +84,6 @@ struct PullDown: NSViewRepresentable {
             item.representedObject = scope.rawValue
             button.menu?.addItem(item)
         }
-        button.isEnabled = !scopes.isEmpty
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: Control, context: Context) -> CGSize? {

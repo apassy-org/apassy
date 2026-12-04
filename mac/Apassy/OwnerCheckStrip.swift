@@ -156,7 +156,7 @@ struct PassphraseRow: View {
                         .onSubmit(send)
                         .disabled(isWorking)
                     if let error {
-                        Text(error).font(.system(size: 11)).foregroundStyle(Color.productionText).lineLimit(1)
+                        Text(error).font(.system(size: 11)).foregroundStyle(Color.productionText).lineLimit(2)
                     }
                 }
                 .layoutPriority(1)
