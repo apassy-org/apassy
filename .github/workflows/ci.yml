@@ -59,7 +59,7 @@ jobs:
           esac
           paths=$(git diff --name-only --no-renames "$base" HEAD -- \
             mac/ crates/apassy-mac-core/ docs/contracts/mac-core-v1/ scripts/build-mac-core.sh \
-            .github/workflows/ci.yml)
+            scripts/mac-project.sh .github/workflows/ci.yml)
           if [ -n "$paths" ]; then
             echo 'changed=true' >>"$GITHUB_OUTPUT"
           fi
@@ -219,6 +219,10 @@ jobs:
           esac
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
           echo "macOS SDK $sdk, $(xcodebuild -version | tr '\n' ' ')"
+      - name: Generate the Mac app Xcode project
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          scripts/mac-project.sh
       - name: Install Rust 1.97.0
         run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
       - name: Cache Rust dependencies
