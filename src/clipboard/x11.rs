@@ -356,8 +356,8 @@ mod tests {
     use x11rb::{CURRENT_TIME, NONE};
 
     use super::X11Display;
-    use crate::desktop::clipboard::Pasteboard;
-    use crate::desktop::clipboard::linux::{LinuxBoard, Served};
+    use crate::clipboard::Pasteboard;
+    use crate::clipboard::linux::{LinuxBoard, Served};
 
     const VALUE: &str = "synthetic-x11-clipboard-value";
     const HINT: &str = "x-kde-passwordManagerHint";

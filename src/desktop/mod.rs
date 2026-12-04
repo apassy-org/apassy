@@ -19,7 +19,7 @@ mod brain_hosting_ui;
 pub(crate) mod browser;
 /// The copy of a one-time code and its clear.
 #[cfg(feature = "vault")]
-pub(crate) mod clipboard;
+pub(crate) use crate::clipboard;
 #[cfg(feature = "vault")]
 mod companion;
 #[cfg(feature = "vault")]
