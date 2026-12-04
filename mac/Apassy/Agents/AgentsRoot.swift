@@ -102,12 +102,14 @@ struct AgentsContent: View {
                 .onDisappear { Task { await model.dismissAdd() } }
         }
         .sheet(item: $removal) { item in
-            RemoveAgentSheet(name: item.name, cancel: { removal = nil }) {
-                if await model.remove(item.id) { removal = nil }
+            RemoveAgentSheet(name: item.name, message: model.message, cancel: { removal = nil }) {
+                let removed = await model.remove(item.id)
+                if removed { removal = nil }
+                return removed
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let message = model.message, !model.isAdding {
+            if let message = model.message, !model.isAdding, removal == nil {
                 Text(message)
                     .foregroundStyle(Color.productionText)
                     .frame(maxWidth: .infinity, alignment: .leading)

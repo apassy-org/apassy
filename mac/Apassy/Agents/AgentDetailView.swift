@@ -10,33 +10,26 @@ struct AgentDetailView: View {
 
     var body: some View {
         Form {
-            HStack(spacing: DS.s3) {
-                Tile(icon: "square-terminal", size: DS.lead).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: DS.s0_5) {
-                    Text(detail.name).font(.title2.bold())
-                    Text(detail.state.title).foregroundStyle(.secondary)
-                }
-            }
             Section {
                 ForEach(Array(detail.checklist.enumerated()), id: \.offset) { _, step in
                     checkRow(step)
                 }
             } header: {
-                Text("Setup checklist")
+                HStack(spacing: DS.s3) {
+                    Tile(icon: "square-terminal", size: DS.lead)
+                    VStack(alignment: .leading, spacing: DS.s0_5) {
+                        Text(detail.name).font(.system(size: 20, weight: .bold)).foregroundStyle(.primary)
+                        Text(detail.state.title).font(.body).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .textCase(nil)
+                .padding(.bottom, DS.s2)
             } footer: {
                 if detail.checklist.contains(where: {
                     $0.step == .firstRequest && $0.state != .done
                 }) {
                     Text("Setup ends with one real request, so you know \(detail.name) can use Apassy.")
-                }
-            }
-            Section("Projects") {
-                if detail.projects.isEmpty {
-                    Text("No requests in projects yet.").foregroundStyle(.secondary)
-                } else {
-                    ForEach(detail.projects) { project in
-                        LabeledContent(project.label, value: requestCount(project.requestsToday))
-                    }
                 }
             }
             Section {
@@ -52,9 +45,21 @@ struct AgentDetailView: View {
             } footer: {
                 Text("An exception is stronger than an answer in a project.")
             }
+            Section("Projects") {
+                if detail.projects.isEmpty {
+                    Text("No requests in projects yet.").foregroundStyle(.secondary)
+                } else {
+                    ForEach(detail.projects) { project in
+                        LabeledContent(project.label, value: projectActivity(project))
+                    }
+                }
+            }
             Section {
-                LabeledContent("Remove \(detail.name)") {
+                LabeledContent {
                     Button("Remove Agent…", role: .destructive, action: remove)
+                } label: {
+                    Text("Remove \(detail.name)")
+                    Text("Its token stops working at once. Answers in projects stay.")
                 }
             }
         }
@@ -178,7 +183,15 @@ struct AgentDetailView: View {
         }
     }
 
-    private func requestCount(_ count: Int) -> String {
-        count == 1 ? "1 request today" : "\(count) requests today"
+    private func projectActivity(_ project: AgentDetails.Project) -> String {
+        switch project.requestsToday {
+        case 0:
+            let date = Date(timeIntervalSince1970: project.lastAt)
+            return Calendar.current.isDateInYesterday(date)
+                ? "Yesterday"
+                : date.formatted(date: .abbreviated, time: .omitted)
+        case 1: return "1 request today"
+        default: return "\(project.requestsToday) requests today"
+        }
     }
 }

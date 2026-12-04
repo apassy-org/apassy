@@ -5,13 +5,15 @@ import SwiftUI
 struct AgentTokenView: View {
     let token: AgentSetupToken
     let command: String?
+    @State private var displayToken = ""
+    @State private var configuration: String?
     @State private var copied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.s3) {
             Text("Use this token in your MCP client. Apassy shows it one time.")
             HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
-                Text(token.text)
+                Text(displayToken)
                     .font(.system(.body, design: .monospaced))
                     .textSelection(.enabled)
                     .privacySensitive()
@@ -20,8 +22,9 @@ struct AgentTokenView: View {
                     copyToken()
                 }
                 .accessibilityLabel("Copy Token")
+                .disabled(displayToken.isEmpty)
             }
-            if let command, let configuration = configuration(command: command) {
+            if let configuration {
                 Text("MCP configuration").font(.headline)
                 ScrollView {
                     Text(configuration)
@@ -33,11 +36,22 @@ struct AgentTokenView: View {
                 .frame(maxHeight: 140)
             }
         }
+        .onAppear {
+            let text = token.text
+            displayToken = text
+            configuration = command.flatMap { makeConfiguration(command: $0, token: text) }
+        }
+        .onDisappear {
+            displayToken = ""
+            configuration = nil
+            copied = false
+            token.clear()
+        }
     }
 
-    private func configuration(command: String) -> String? {
+    private func makeConfiguration(command: String, token: String) -> String? {
         let value = [
-            "mcpServers": ["apassy": ["command": command, "env": ["APASSY_AGENT_TOKEN": token.text]]]
+            "mcpServers": ["apassy": ["command": command, "env": ["APASSY_AGENT_TOKEN": token]]]
         ]
         guard let json = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])
         else { return nil }
@@ -46,7 +60,7 @@ struct AgentTokenView: View {
 
     private func copyToken() {
         let item = NSPasteboardItem()
-        item.setString(token.text, forType: .string)
+        item.setString(displayToken, forType: .string)
         item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
         let clipboard = NSPasteboard.general
         clipboard.clearContents()
@@ -54,7 +68,7 @@ struct AgentTokenView: View {
         let changeCount = clipboard.changeCount
         copied = true
         Task { @MainActor in
-            try? await Task.sleep(for: .seconds(90))
+            try? await Task.sleep(for: .seconds(30))
             if NSPasteboard.general.changeCount == changeCount {
                 NSPasteboard.general.clearContents()
             }

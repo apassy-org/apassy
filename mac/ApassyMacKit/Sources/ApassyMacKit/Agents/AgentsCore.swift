@@ -3,16 +3,18 @@ import Foundation
 struct AgentRequest: Codable, Sendable {
     let op: String
     var id: UInt64?
+    var since: UInt64?
     var host: AgentHost?
     var name: String?
     var setup: String?
 
-    enum CodingKeys: String, CodingKey { case op, id, host, name, setup }
+    enum CodingKeys: String, CodingKey { case op, id, since, host, name, setup }
 
     func encode(to encoder: any Encoder) throws {
         var fields = encoder.container(keyedBy: CodingKeys.self)
         try fields.encode(op, forKey: .op)
         try fields.encodeIfPresent(id, forKey: .id)
+        try fields.encodeIfPresent(since, forKey: .since)
         try fields.encodeIfPresent(host, forKey: .host)
         if op == "agent_add" { try fields.encode(name, forKey: .name) }
         try fields.encodeIfPresent(setup, forKey: .setup)
@@ -24,8 +26,8 @@ public extension MacCore {
         try await send(AgentRequest(op: "agents"))
     }
 
-    func agent(id: UInt64) async throws -> AgentDetails {
-        try await send(AgentRequest(op: "agent", id: id))
+    func agent(id: UInt64, since: UInt64? = nil) async throws -> AgentDetails {
+        try await send(AgentRequest(op: "agent", id: id, since: since))
     }
 
     func addAgent(_ host: AgentHost, name: String? = nil) async throws -> AgentSetupStarted {

@@ -28,12 +28,11 @@ private struct AgentFixtureTransport: CoreTransport {
     let examples = try #require(
         JSONSerialization.jsonObject(with: Data(FakeAgents.fixtureJSON.utf8)) as? NSDictionary
     )
-    if FileManager.default.fileExists(atPath: fixtureFile.path) {
-        let contract = try #require(
-            JSONSerialization.jsonObject(with: Data(contentsOf: fixtureFile)) as? NSDictionary
-        )
-        #expect(contract == examples)
-    }
+    try #require(FileManager.default.fileExists(atPath: fixtureFile.path))
+    let contract = try #require(
+        JSONSerialization.jsonObject(with: Data(contentsOf: fixtureFile)) as? NSDictionary
+    )
+    #expect(contract == examples)
     let cases = try #require(examples as? [String: [String: Any]])
     #expect(cases.count == 12)
     for (name, fixture) in cases {
@@ -44,13 +43,25 @@ private struct AgentFixtureTransport: CoreTransport {
             response: try JSONSerialization.data(withJSONObject: response)
         ))
         switch name {
-        case "agents_empty": #expect(try await core.agents().agents.isEmpty)
-        case "agents_two": #expect(try await core.agents().agents.count == 2)
+        case "agents_empty", "agents_two":
+            let list = try await core.agents()
+            #expect(list.agents.count == (name == "agents_empty" ? 0 : 2))
+            #expect(list.hosts.allSatisfy { $0.host != .unknown })
+            #expect(list.agents.allSatisfy { $0.host != .unknown && $0.state != .unknown })
         case "agent_setting_up", "agent_ready", "agent_hook_untrusted":
             let id = try #require(request["id"] as? UInt64)
-            let detail = try await core.agent(id: id)
+            let detail = try await core.agent(id: id, since: request["since"] as? UInt64)
             #expect(detail.id == id)
             #expect(detail.checklist.count == 3)
+            #expect(detail.host != .unknown)
+            #expect(detail.state != .unknown)
+            for step in detail.checklist {
+                #expect(step.step != .unknown)
+                #expect(step.state != .unknown)
+                #expect(step.reason != .unknown)
+            }
+            #expect(detail.firstRequest?.outcome != .unknown)
+            #expect(detail.exceptions.allSatisfy { $0.rule != .unknown })
         case "agent_add":
             #expect(try await core.addAgent(.codex).state == .checking)
         case "agent_add_busy":
@@ -59,6 +70,7 @@ private struct AgentFixtureTransport: CoreTransport {
              "agent_setup_done_other_again", "agent_setup_failed_conflict":
             let setup = try #require(request["setup"] as? String)
             let status = try await core.agentSetup(setup)
+            #expect(status.state == (name == "agent_setup_failed_conflict" ? .failed : .done))
             #expect((status.token != nil) == (name == "agent_setup_done_other_token"))
             #expect((status.error?.reason == "config_conflict") == (name == "agent_setup_failed_conflict"))
             status.token?.clear()

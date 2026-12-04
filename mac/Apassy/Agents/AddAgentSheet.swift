@@ -5,64 +5,96 @@ struct AddAgentSheet: View {
     let model: AgentsModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.s4) {
-            Text("Add Agent").font(.title2.bold())
-            switch model.add.phase {
-            case .done(let token?, let command):
-                AgentTokenView(token: token, command: command)
-            case .done:
-                Label {
-                    Text("\(model.add.host.title) is ready for its first request.")
-                } icon: {
-                    Icon(name: "circle-check")
-                }
-            case .failed(_, let message):
-                Label {
-                    Text(message)
-                } icon: {
-                    Icon(name: "circle-alert")
-                }
-                    .foregroundStyle(Color.productionText)
-                    .fixedSize(horizontal: false, vertical: true)
-            case .cancelled:
-                Text("Agent setup was cancelled.")
-            case .choosing, .checking, .writing:
-                choices.disabled(model.add.inProgress)
-            }
-            Divider()
-            footer
-        }
-        .padding(DS.s5)
-        .frame(width: DS.sheet)
-        .onExitCommand { Task { await model.dismissAdd() } }
-    }
-
-    private var choices: some View {
-        VStack(alignment: .leading, spacing: DS.s2) {
-            ForEach(model.hosts) { option in
-                Button {
-                    model.choose(option.host)
-                } label: {
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    content
+                } header: {
                     HStack(spacing: DS.s3) {
-                        Tile(icon: "square-terminal").accessibilityHidden(true)
+                        Tile(icon: "square-terminal", size: DS.lead)
                         VStack(alignment: .leading, spacing: DS.s0_5) {
-                            Text(option.host.title).fontWeight(.medium)
-                            Text(option.reason ?? description(option.host))
+                            Text("Add an agent")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.primary)
+                            Text("Apassy sets it up on this Mac.")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                         }
-                        Spacer(minLength: DS.s2)
-                        Icon(name: model.add.host == option.host ? "check" : "circle")
-                            .foregroundStyle(model.add.host == option.host ? Color.accentColor : .secondary)
-                            .accessibilityHidden(true)
                     }
-                    .padding(DS.s2)
-                    .contentShape(Rectangle())
+                    .textCase(nil)
+                    .padding(.bottom, DS.s2)
+                } footer: {
+                    switch model.add.phase {
+                    case .choosing, .checking, .writing:
+                        Text(hostFooter).font(.callout).foregroundStyle(.secondary)
+                    default:
+                        EmptyView()
+                    }
                 }
-                .buttonStyle(.plain)
-                .disabled(!option.available)
-                .accessibilityAddTraits(model.add.host == option.host ? .isSelected : [])
             }
+            .formStyle(.grouped)
+
+            footer
+                .padding(.horizontal, DS.s5)
+                .frame(maxWidth: .infinity, minHeight: DS.tray)
+                .frame(height: model.ownerCheck?.method == .touchID ? DS.tray : nil)
+                .background {
+                    if model.ownerCheck != nil { Rectangle().fill(.quaternary) }
+                }
+        }
+        .frame(width: DS.sheet, height: 430)
+        .onExitCommand { Task { await model.dismissAdd() } }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch model.add.phase {
+        case .done(let token?, let command):
+            AgentTokenView(token: token, command: command)
+        case .done:
+            Label {
+                Text("\(model.add.host.title) is ready for its first request.")
+            } icon: {
+                Icon(name: "circle-check")
+            }
+        case .failed(_, let message):
+            Label {
+                Text(message)
+            } icon: {
+                Icon(name: "circle-alert")
+            }
+            .foregroundStyle(Color.productionText)
+            .fixedSize(horizontal: false, vertical: true)
+        case .cancelled:
+            Text("Agent setup was cancelled.")
+        case .choosing, .checking, .writing:
+            choices.disabled(model.add.inProgress)
+        }
+    }
+
+    private var choices: some View {
+        ForEach(model.hosts) { option in
+            Button {
+                model.choose(option.host)
+            } label: {
+                HStack(spacing: DS.s3) {
+                    Tile(icon: "square-terminal").accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: DS.s0_5) {
+                        Text(option.host.title).fontWeight(.medium)
+                        Text(option.reason ?? description(option.host))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: DS.s2)
+                    if model.add.host == option.host {
+                        Icon(name: "check").foregroundStyle(Color.accentColor)
+                    }
+                }
+                .padding(DS.s2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!option.available)
+            .accessibilityAddTraits(model.add.host == option.host ? .isSelected : [])
         }
     }
 
@@ -109,6 +141,15 @@ struct AddAgentSheet: View {
 
     private var action: String {
         model.add.host == .other ? "Add Agent" : "Set Up \(model.add.host.title)"
+    }
+
+    private var hostFooter: String {
+        switch model.add.host {
+        case .claudeCode: "Apassy adds its MCP server and prompt hook to Claude Code."
+        case .codex: "Apassy adds its MCP server and prompt hook to Codex. Use /hooks to trust the hook."
+        case .t3Code: "Apassy adds its MCP server and prompt hook through Claude Code."
+        case .other, .unknown: "Add the token and MCP server to your client."
+        }
     }
 
     private func description(_ host: AgentHost) -> String {

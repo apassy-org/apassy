@@ -63,7 +63,7 @@ private struct AgentPreviewScene: View {
     var body: some View {
         Group {
             if state == .remove {
-                RemoveAgentSheet(name: "Codex", cancel: {}, remove: {})
+                RemoveAgentSheet(name: "Codex", message: nil, cancel: {}, remove: { true })
             } else if let model {
                 if state.sheet {
                     AddAgentSheet(model: model)

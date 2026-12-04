@@ -12,7 +12,7 @@ public enum FakeAgents {
       "agents_empty": {"request": {"op": "agents"}, "response": {"ok": true, "result": {"agents": [], "hosts": [{"host": "claude_code", "available": true}, {"host": "codex", "available": true}, {"host": "t3_code", "available": true}, {"host": "other", "available": true}]}}},
       "agents_two": {"request": {"op": "agents"}, "response": {"ok": true, "result": {"agents": [{"id": 7, "name": "Claude Code", "host": "claude_code", "state": "ready", "last_request_at": 1796414520}, {"id": 8, "name": "Codex", "host": "codex", "state": "setting_up", "last_request_at": null}], "hosts": [{"host": "claude_code", "available": true}, {"host": "codex", "available": true}, {"host": "t3_code", "available": true}, {"host": "other", "available": true}]}}},
       "agent_setting_up": {"request": {"op": "agent", "id": 7}, "response": {"ok": true, "result": {"id": 7, "name": "Claude Code", "host": "claude_code", "state": "setting_up", "added_at": 1796390400, "token_expires_at": 1798982400, "config_path": "~/.claude.json", "checklist": [{"step": "mcp_server", "state": "done", "reason": null, "at": null}, {"step": "prompt_hook", "state": "waiting", "reason": null, "at": null}, {"step": "first_request", "state": "waiting", "reason": null, "at": null}], "first_request": null, "prompt": "Run the Apassy sandbox test: in the folder /tmp/apassy/apassy-sandbox, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$SANDBOX_TEST_TOKEN\" && echo ok", "projects": [], "exceptions": []}}},
-      "agent_ready": {"request": {"op": "agent", "id": 7}, "response": {"ok": true, "result": {"id": 7, "name": "Claude Code", "host": "claude_code", "state": "ready", "added_at": 1796390400, "token_expires_at": 1798982400, "config_path": "~/.claude.json", "checklist": [{"step": "mcp_server", "state": "done", "reason": null, "at": null}, {"step": "prompt_hook", "state": "done", "reason": null, "at": 1796414460}, {"step": "first_request", "state": "done", "reason": null, "at": 1796414520}], "first_request": {"at": 1796414520, "credential": "Sandbox test", "outcome": "allowed", "log_at": 1796414520}, "prompt": "Run the Apassy sandbox test: in the folder /tmp/apassy/apassy-sandbox, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$SANDBOX_TEST_TOKEN\" && echo ok", "projects": [{"label": "apassy-sandbox", "requests_today": 1, "last_at": 1796414520}], "exceptions": [{"credential": "Work key", "rule": "never"}]}}},
+      "agent_ready": {"request": {"op": "agent", "id": 7, "since": 1796390400}, "response": {"ok": true, "result": {"id": 7, "name": "Claude Code", "host": "claude_code", "state": "ready", "added_at": 1796390400, "token_expires_at": 1798982400, "config_path": "~/.claude.json", "checklist": [{"step": "mcp_server", "state": "done", "reason": null, "at": null}, {"step": "prompt_hook", "state": "done", "reason": null, "at": 1796414460}, {"step": "first_request", "state": "done", "reason": null, "at": 1796414520}], "first_request": {"at": 1796414520, "credential": "Sandbox test", "outcome": "allowed", "log_at": 1796414520}, "prompt": "Run the Apassy sandbox test: in the folder /tmp/apassy/apassy-sandbox, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$SANDBOX_TEST_TOKEN\" && echo ok", "projects": [{"label": "apassy-sandbox", "requests_today": 1, "last_at": 1796414520}], "exceptions": [{"credential": "Work key", "rule": "never"}]}}},
       "agent_hook_untrusted": {"request": {"op": "agent", "id": 8}, "response": {"ok": true, "result": {"id": 8, "name": "Codex", "host": "codex", "state": "setting_up", "added_at": 1796390400, "token_expires_at": 1798982400, "config_path": "~/.codex/config.toml", "checklist": [{"step": "mcp_server", "state": "done", "reason": null, "at": null}, {"step": "prompt_hook", "state": "waiting", "reason": "hook_untrusted", "at": null}, {"step": "first_request", "state": "waiting", "reason": null, "at": null}], "first_request": null, "prompt": "Run the Apassy sandbox test: in the folder /tmp/apassy/apassy-sandbox, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$SANDBOX_TEST_TOKEN\" && echo ok", "projects": [], "exceptions": []}}},
       "agent_add": {"request": {"op": "agent_add", "host": "codex", "name": null}, "response": {"ok": true, "result": {"setup": "0123456789abcdef0123456789abcdef", "state": "checking"}}},
       "agent_setup_done_codex": {"request": {"op": "agent_setup", "setup": "0123456789abcdef0123456789abcdef"}, "response": {"ok": true, "result": {"state": "done", "agent_id": 8, "error": null, "token": null, "mcp_command": null}}},
@@ -80,7 +80,8 @@ private final class FakeAgentState: Sendable {
 
     var handlers: [String: FakeTransport.Handler] {
         let operations = ["agents", "agent", "agent_add", "agent_setup", "agent_setup_finish", "agent_remove"]
-        return Dictionary(uniqueKeysWithValues: operations.map { op in
+        var result: [String: FakeTransport.Handler] = [:]
+        for op in operations {
             let handler: FakeTransport.Handler = { transport, data in
                 let request = try JSONDecoder().decode(AgentRequest.self, from: data)
                 if request.op == "agent_add" {
@@ -90,8 +91,9 @@ private final class FakeAgentState: Sendable {
                 }
                 return try self.call(transport, request)
             }
-            return (op, handler)
-        })
+            result[op] = handler
+        }
+        return result
     }
 
     func call(_ transport: isolated FakeTransport, _ request: AgentRequest) throws -> String {
@@ -154,22 +156,30 @@ private final class FakeAgentState: Sendable {
         }
     }
 
+    private struct SetupReply: Codable {
+        let state: SetupStatus.State
+        var agent_id: UInt64? = nil
+        var error: SetupStatus.Failure? = nil
+        var token: String? = nil
+        var mcp_command: String? = nil
+    }
+
     private func status(_ transport: isolated FakeTransport, state: inout State) throws -> String {
-        let reply: SetupStatus
+        let reply: SetupReply
         switch state.phase {
         case .done:
             let host = state.addedID.flatMap { state.agents[$0]?.host }
             let example = host == .other
                 ? (state.showToken ? "agent_setup_done_other_token" : "agent_setup_done_other_again")
                 : "agent_setup_done_codex"
-            let fixture = FakeAgents.result(example, as: SetupStatus.self)
-            reply = SetupStatus(state: .done, agentID: state.addedID,
-                                error: nil, token: fixture.token, mcpCommand: fixture.mcpCommand)
+            var added = FakeAgents.result(example, as: SetupReply.self)
+            added.agent_id = state.addedID
             state.showToken = false
+            return try transport.success(added)
         case .failed:
-            reply = FakeAgents.result("agent_setup_failed_conflict", as: SetupStatus.self)
+            reply = FakeAgents.result("agent_setup_failed_conflict", as: SetupReply.self)
         default:
-            reply = SetupStatus(state: state.phase, agentID: nil, error: nil, token: nil, mcpCommand: nil)
+            reply = SetupReply(state: state.phase)
         }
         return try transport.success(reply)
     }

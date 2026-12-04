@@ -179,7 +179,7 @@ public struct AgentSetupStarted: Codable, Sendable {
     public let state: SetupStatus.State
 }
 
-public struct SetupStatus: Codable, Sendable {
+public struct SetupStatus: Decodable, Sendable {
     public enum State: String, Codable, Sendable {
         case checking, writing, done, failed, cancelled, unknown
 
@@ -208,7 +208,7 @@ public struct SetupStatus: Codable, Sendable {
 }
 
 /// The setup sheet owns these bytes. Clear the bytes when the sheet closes.
-public final class AgentSetupToken: Codable, Sendable {
+public final class AgentSetupToken: Decodable, Sendable {
     private let bytes: Mutex<[UInt8]>
 
     public init(_ value: String) {
@@ -230,11 +230,6 @@ public final class AgentSetupToken: Codable, Sendable {
 
     public convenience init(from decoder: any Decoder) throws {
         self.init(try decoder.singleValueContainer().decode(String.self))
-    }
-
-    public func encode(to encoder: any Encoder) throws {
-        var value = encoder.singleValueContainer()
-        try value.encode(text)
     }
 }
 

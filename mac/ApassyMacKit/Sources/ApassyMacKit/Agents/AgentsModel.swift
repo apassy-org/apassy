@@ -100,7 +100,8 @@ public final class AgentsModel: OwnerCheckHandling {
     private func loadDetail(_ id: UInt64) async {
         let version = reloadNumber
         do {
-            let next = try await core.agent(id: id)
+            let midnight = Calendar.current.startOfDay(for: .now).timeIntervalSince1970
+            let next = try await core.agent(id: id, since: UInt64(max(0, midnight)))
             guard selection == id, version == reloadNumber else { return }
             detail = next
         } catch {
