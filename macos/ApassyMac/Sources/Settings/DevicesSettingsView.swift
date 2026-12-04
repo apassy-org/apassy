@@ -189,14 +189,15 @@ private struct DevicesForm: View {
                         .help("Remove \(device.name)")
                 }
             }
+        } header: {
+            Text("Wi-Fi Pairing")
+        } footer: {
             HStack {
                 Spacer()
                 Button("Reset Pairing…", role: .destructive) { resetting = true }
                     .foregroundStyle(.red)
                     .help("Removes every iPhone and makes a new certificate, so an iPhone that pinned the old one cannot connect.")
             }
-        } header: {
-            Text("Wi-Fi Pairing")
         }
     }
 

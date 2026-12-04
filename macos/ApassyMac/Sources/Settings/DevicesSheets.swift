@@ -204,7 +204,7 @@ private struct WifiNotice: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill").font(.largeTitle).foregroundStyle(.orange)
+            Image(systemName: "exclamationmark.triangle.fill").font(.largeTitle).foregroundStyle(.orange).accessibilityHidden(true)
             Text(sheet.title ?? "").font(.title3.weight(.semibold))
             Text(sheet.text ?? "").foregroundStyle(.secondary).multilineTextAlignment(.center)
             Text(sheet.line ?? "").foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -321,7 +321,7 @@ private struct AddDeviceSheet: View {
             VStack(spacing: 8) {
                 Image(systemName: sheet.good == false ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .font(.largeTitle).imageScale(.large)
-                    .foregroundStyle(sheet.good == false ? .orange : .green)
+                    .foregroundStyle(sheet.good == false ? .orange : .green).accessibilityHidden(true)
                 Text(sheet.title ?? "").font(.title3.weight(.semibold)).multilineTextAlignment(.center)
                 ForEach(sheet.lines ?? [], id: \.self) { line in
                     Text(line).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -379,7 +379,7 @@ private struct AddDeviceSheet: View {
     private var moved: some View {
         Group {
             VStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill").font(.largeTitle).imageScale(.large).foregroundStyle(.green)
+                Image(systemName: "checkmark.circle.fill").font(.largeTitle).imageScale(.large).foregroundStyle(.green).accessibilityHidden(true)
                 Text(sheet.title ?? "").font(.title3.weight(.semibold))
                 ForEach(sheet.lines ?? [], id: \.self) { Text($0).foregroundStyle(.secondary) }
             }
@@ -401,7 +401,7 @@ private struct AddDeviceSheet: View {
     private var oldEntry: some View {
         Group {
             VStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill").font(.largeTitle).imageScale(.large).foregroundStyle(.orange)
+                Image(systemName: "exclamationmark.triangle.fill").font(.largeTitle).imageScale(.large).foregroundStyle(.orange).accessibilityHidden(true)
                 Text(sheet.title ?? "").font(.title3.weight(.semibold))
                 ForEach(sheet.lines ?? [], id: \.self) { Text($0).foregroundStyle(.secondary).multilineTextAlignment(.center) }
             }

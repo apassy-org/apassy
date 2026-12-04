@@ -21,9 +21,13 @@ struct VaultSettingsView: View {
         Form {
             if let note = model.state?.start?.listNote {
                 Section {
-                    Label(note, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Button("Close") { Task { await settings.act("vault_list_note_close") } }
+                    // The note and its OK in one row, as the notes of Settings › Connect.
+                    LabeledContent {
+                        Button("OK") { Task { await settings.act("vault_list_note_close") } }
+                    } label: {
+                        Label(note, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
                 }
             }
             vaultsSection
@@ -115,11 +119,12 @@ struct VaultSettingsView: View {
     private var syncSection: some View {
         Section {
             if let notice = data.sync.notice {
-                VStack(alignment: .leading, spacing: 6) {
+                LabeledContent {
+                    Button("OK") { Task { await settings.act("sync_notice_close") } }
+                } label: {
                     Label(notice.title, systemImage: notice.warning ? "exclamationmark.triangle.fill" : "info.circle.fill")
                         .foregroundStyle(notice.warning ? .orange : .primary)
-                    Text(notice.text).font(.callout).foregroundStyle(.secondary)
-                    Button("Close") { Task { await settings.act("sync_notice_close") } }
+                    Text(notice.text)
                 }
             }
             if let vault = current {
