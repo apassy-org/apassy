@@ -76,6 +76,7 @@ public final class HistoryModel: OwnerCheckHandling {
     public func show(route: HistoryRoute? = nil) async {
         start()
         visible = true
+        if route != nil, isSending || isChecking { invalidate() }
         switch route {
         case .agent(let id):
             agent = nil

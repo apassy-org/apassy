@@ -13,7 +13,7 @@ private struct HistoryPreview: View {
     }
 
     var body: some View {
-        HistoryContent(model: model)
+        HistoryContent(model: model, simulatedTouchID: true)
             .frame(width: 710, height: 610)
             .task {
                 await model.show()

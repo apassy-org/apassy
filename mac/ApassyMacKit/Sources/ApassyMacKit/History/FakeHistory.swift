@@ -146,7 +146,8 @@ private struct HistoryFixture {
 
     mutating func finish(_ reply: CoreRequest, unlocked: Bool) -> Result<OwnerCheck?, Failure> {
         guard let check, check.checkID == reply.checkID, let attempt else { return .failure(.notFound) }
-        if unlocked, reply.outcome == .usePassphrase {
+        let fallback: [OwnerCheckOutcome] = [.usePassphrase, .unavailable, .notEnrolled, .lockedOut]
+        if unlocked, let outcome = reply.outcome, fallback.contains(outcome) {
             let next = Self.prompt(attempt: attempt.id, method: .passphrase)
             self.check = next
             return .success(next)

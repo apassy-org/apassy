@@ -62,6 +62,7 @@ private struct HistoryEnvironment: ViewModifier {
 
 struct HistoryContent: View {
     let model: HistoryModel
+    var simulatedTouchID = false
 
     var body: some View {
         HSplitView {
@@ -69,7 +70,7 @@ struct HistoryContent: View {
                 .frame(minWidth: 225, idealWidth: DS.list, maxWidth: 360)
             Group {
                 if let detail = model.detail {
-                    HistoryDetailView(detail: detail, model: model).id(detail.id)
+                    HistoryDetailView(detail: detail, model: model, simulatedTouchID: simulatedTouchID).id(detail.id)
                 } else if let selected = model.selected, !selected.detail {
                     Form {
                         Section {
