@@ -683,12 +683,21 @@ fn hide(app: &mut DesktopApp, id: u64) -> Answer {
     Ok(state(app))
 }
 
-/// Copy one secret field, at the revision that the owner saw, after the owner check.
+/// Copy one secret field after the owner check, at the revision that the owner saw. A
+/// row of the list names neither: its first secret field at the current revision.
 fn copy_field(app: &mut DesktopApp, request: &Request) -> Answer {
     let item_id = request.u64("id")?;
-    let revision = request.u64("revision")?;
-    let field = request.str("field").to_owned();
-    open(app, item_id)?;
+    let details = open(app, item_id)?;
+    let revision = request.u64("revision").unwrap_or(details.revision);
+    let field = match request.opt_str("field") {
+        Some(field) => field.to_owned(),
+        None => details
+            .secret_lines
+            .iter()
+            .find(|line| !line.name.starts_with(DETAIL_PREFIX))
+            .map(|line| line.name.clone())
+            .ok_or_else(|| fail("not_found", "This credential has no secret to copy."))?,
+    };
     if !app
         .owner_ui
         .session

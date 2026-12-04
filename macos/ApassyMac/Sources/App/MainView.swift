@@ -36,6 +36,7 @@ struct MainView: View {
 private struct SidebarView: View {
     @Environment(AppModel.self) private var model
     @Environment(VaultModel.self) private var vault
+    @Environment(\.undoManager) private var undoManager
     @Environment(DecisionsModel.self) private var decisions
 
     var body: some View {
@@ -49,6 +50,10 @@ private struct SidebarView: View {
                     Label(node.name, systemImage: "folder")
                         .badge(vault.count(in: .folder(node.id)))
                         .tag(AppModel.Place.folder(node.id))
+                        .dropDestination(for: String.self) { ids, _ in
+                            Task { await vault.drop(ids, on: node.id, undoManager: undoManager) }
+                            return true
+                        }
                 }
             }
             Section("Agents") {
