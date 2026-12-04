@@ -44,6 +44,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Snapshot.scheduleIfAsked()
         MenuDump.scheduleIfAsked()
         #endif
+        #if DEBUG && APASSY_DEV_CORE
+        SelfTest.scheduleIfAsked(model)
+        #endif
     }
 
     /// The vault locks and the backend stops as when the egui window closes.

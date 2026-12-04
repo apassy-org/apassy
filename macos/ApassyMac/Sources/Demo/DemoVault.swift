@@ -214,14 +214,14 @@ actor DemoVault: DemoArea {
             for (id, previous) in undo.folders { _ = mutateItem(id) { $0.folders = previous } }
             self.undo = nil
             changes += 1
-            return .ok([:])
+            return .ok(.null)
         default:
             return organize(method, request)
         }
     }
 
     func summary() async -> JSONValue {
-        ["changes": .number(Double(changes)), "revealed": .bool(items.contains { $0.revealed || $0.codeShown })]
+        ["changes": .number(Double(changes)), "revealed": .bool(items.contains { $0.revealed || $0.codeShown }), "undo": .bool(undo != nil)]
     }
 
     // MARK: Answers
@@ -247,7 +247,8 @@ actor DemoVault: DemoArea {
     }
 
     private func mutate(_ id: UInt64, _ change: (inout Item) -> Void) -> DemoReply {
-        mutateItem(id, change) ? .ok([:]) : gone
+        // Null: the backend answers `state` (DemoBackend writes it).
+        mutateItem(id, change) ? .ok(.null) : gone
     }
 
     private func listing() -> Listing {

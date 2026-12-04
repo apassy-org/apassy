@@ -48,8 +48,8 @@ final class BouncerModel {
     func act(_ method: String, _ fields: [String: JSONValue] = [:]) async {
         guard let app else { return }
         do {
-            // The demo answers null where the backend answers `state`.
-            if let new: BackendState = try await app.call(method, fields, as: BackendState?.self) { app.apply(new) }
+            let new: BackendState = try await app.call(method, fields)
+            app.apply(new)
         } catch let failure as BackendError {
             error = failure
         } catch {

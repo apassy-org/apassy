@@ -33,6 +33,8 @@ final class AppModel {
     private var polling: Task<Void, Never>?
     private var refreshing = false
     private var refreshAgain = false
+    /// The wakes from the backend, for the self-test (`SelfTest.swift`).
+    @ObservationIgnored private(set) var wakes = 0
 
     // The areas. Each reloads its own data when `state.changes` grows (`stateChanged`).
     @ObservationIgnored private(set) lazy var vault = VaultModel(app: self)
@@ -108,6 +110,7 @@ final class AppModel {
 
     /// A wake from the backend: read `state` once, however many wakes came meanwhile.
     private func wake() {
+        wakes += 1
         Task { await refreshState() }
     }
 

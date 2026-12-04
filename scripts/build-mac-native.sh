@@ -8,6 +8,9 @@
 #                                            # the shipped app, macos/ApassyMac/build/Apassy.app
 #                                            # (com.wydrox.apassy, executable `apassy`), signed
 #                                            # ad hoc: scripts/build-app.sh takes its executable
+#   APASSY_MAC_CONFIGURATION=Debug APASSY_CORE_PROFILE=dev scripts/build-mac-native.sh
+#                                            # a Debug app on the real backend: its snapshot
+#                                            # (-ApassySnapshot) and self-test (-ApassySelfTest)
 #
 # A dev backend honors APASSY_DEBUG_DATA_DIR (src/paths.rs): use it to try the window on a
 # synthetic vault. A release backend opens the owner's real data folder, so the window
@@ -20,6 +23,11 @@ cd "$root"
 
 profile=${APASSY_CORE_PROFILE:-release}
 scheme=${APASSY_MAC_SCHEME:-ApassyMac}
+configuration=${APASSY_MAC_CONFIGURATION:-Release}
+case "$configuration" in
+    Release | Debug) ;;
+    *) echo "build-mac-native: APASSY_MAC_CONFIGURATION must be Release or Debug" >&2; exit 2 ;;
+esac
 case "$scheme" in
     ApassyMac) product="Apassy Preview" ;;
     Apassy) product=Apassy ;;
@@ -46,15 +54,18 @@ libs=$(sed -n 's/.*native-static-libs: //p' "$out/rustc.log" | tail -1)
 [ -n "$libs" ] || { echo "build-mac-native: rustc printed no native-static-libs" >&2; exit 1; }
 cp "$target_dir/$target/$dir/libapassy_desktop.a" "$out/libapassy_desktop.a"
 
+# A dev backend honors APASSY_DEBUG_DATA_DIR: the self-test needs one (SelfTest.swift).
+conditions=APASSY_FFI
+[ "$profile" = dev ] && conditions="$conditions APASSY_DEV_CORE"
 cat >"$out/Native.generated.xcconfig" <<XCCONFIG
 // Written by scripts/build-mac-native.sh. Do not edit.
 OTHER_LDFLAGS = \$(inherited) \$(PROJECT_DIR)/build/libapassy_desktop.a $libs
 SWIFT_INCLUDE_PATHS = \$(inherited) \$(PROJECT_DIR)/../../crates/apassy-desktop-core/include
-SWIFT_ACTIVE_COMPILATION_CONDITIONS = \$(inherited) APASSY_FFI
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = \$(inherited) $conditions
 XCCONFIG
 
-xcodebuild -project "$app/ApassyMac.xcodeproj" -scheme "$scheme" -configuration Release \
+xcodebuild -project "$app/ApassyMac.xcodeproj" -scheme "$scheme" -configuration "$configuration" \
     -derivedDataPath "$out/DerivedData" build | tail -1
 rm -rf "${out:?}/$product.app"
-cp -R "$out/DerivedData/Build/Products/Release/$product.app" "$out/"
-echo "build-mac-native: $out/$product.app ($profile backend)"
+cp -R "$out/DerivedData/Build/Products/$configuration/$product.app" "$out/"
+echo "build-mac-native: $out/$product.app ($configuration, $profile backend)"

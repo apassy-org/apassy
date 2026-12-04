@@ -79,9 +79,22 @@ pub(super) fn call(app: &mut DesktopApp, method: &str, request: &Request) -> Opt
     })
 }
 
-/// What this area adds to `state.areas`: nothing; the pane reads `devices` while it shows.
-pub(super) fn summary(_app: &DesktopApp) -> Value {
-    Value::Null
+/// What this area adds to `state.areas`: a mark of the open sheet, or null. A step of a
+/// sheet (a pairing, a relay join) moves in [`tick`] without a repaint of its own, as the
+/// egui sheet redrew on a timer: the mark changes with it, so the pane reads `devices`
+/// again. The pane reads everything else after each change.
+pub(super) fn summary(app: &DesktopApp) -> Value {
+    use std::hash::{Hash, Hasher};
+    if !app.owner_ui.session.has_file() || app.owner_ui.session.is_locked() {
+        return Value::Null;
+    }
+    let sheet = sheet(app);
+    if sheet.is_null() {
+        return Value::Null;
+    }
+    let mut mark = std::collections::hash_map::DefaultHasher::new();
+    sheet.to_string().hash(&mut mark);
+    json!({"sheet": format!("{:x}", mark.finish())})
 }
 
 /// The polls that the egui views of this area ran while they drew: the wait for Apassy
@@ -1433,8 +1446,14 @@ mod tests {
         let pane = devices(&mut app);
         assert_eq!(pane["sheet"]["kind"], "choose", "{pane}");
         assert_eq!(pane["sheet"]["kinds"].as_array().map(Vec::len), Some(3));
+        // `state.areas.devices` marks the open sheet, so the pane follows its steps.
+        let marked =
+            call(&mut app, json!({"method": "state"}))["result"]["areas"]["devices"].clone();
+        assert!(marked["sheet"].is_string(), "{marked}");
         call(&mut app, json!({"method": "devices_sheet_close"}));
         assert!(devices(&mut app)["sheet"].is_null());
+        let closed = call(&mut app, json!({"method": "state"}));
+        assert!(closed["result"]["areas"]["devices"].is_null(), "{closed}");
 
         // This Mac cannot be removed; an unknown choice is refused.
         let refused = call(
@@ -1493,8 +1512,14 @@ mod tests {
         );
         assert!(tried["result"]["owner_check"].is_null(), "{tried}");
         assert!(devices(&mut app)["sheet"]["error"].is_string());
+        // `state.areas.devices` marks the open sheet, so the pane follows its steps.
+        let marked =
+            call(&mut app, json!({"method": "state"}))["result"]["areas"]["devices"].clone();
+        assert!(marked["sheet"].is_string(), "{marked}");
         call(&mut app, json!({"method": "devices_sheet_close"}));
         assert!(devices(&mut app)["sheet"].is_null());
+        let closed = call(&mut app, json!({"method": "state"}));
+        assert!(closed["result"]["areas"]["devices"].is_null(), "{closed}");
     }
 
     #[test]

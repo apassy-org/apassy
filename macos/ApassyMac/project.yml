@@ -34,6 +34,11 @@ settings:
     ENABLE_HARDENED_RUNTIME: YES
     # The app has no App Intents. This stops the note "Metadata extraction skipped".
     LM_SKIP_METADATA_EXTRACTION: YES
+  configs:
+    # XcodeGen's Debug preset sets DEBUG alone, which hid APASSY_FFI of Native.xcconfig:
+    # a Debug build ran the demo even with the backend.
+    Debug:
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) DEBUG
 targets:
   ApassyMac:
     type: application

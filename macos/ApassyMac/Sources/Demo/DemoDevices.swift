@@ -124,10 +124,11 @@ actor DemoDevices: DemoArea {
         return .ok(.null)
     }
 
-    /// The phase of a pairing: the window reads `devices` again when it changes.
+    /// A mark of the open sheet, as the backend's: the window reads `devices` again when
+    /// it changes (here, the phase of a pairing).
     func summary() async -> JSONValue {
         guard case .add(_, let started, let confirmed) = sheet else { return .null }
-        return ["phase": .string(confirmed ? "added" : Date.now.timeIntervalSince(started) >= Self.answersAfter ? "words" : "code")]
+        return ["sheet": .string(confirmed ? "added" : Date.now.timeIntervalSince(started) >= Self.answersAfter ? "words" : "code")]
     }
 
     private static func name(_ kind: String) -> String {
