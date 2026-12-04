@@ -64,6 +64,11 @@ extension AppModel {
     /// not in front, and waits (`claimUnclaimedOwnerCheck`).
     func claimOwnerCheck(_ id: String, key: Bool) -> Bool {
         guard key else { return false }
+        // A window and its sheet can both read as key: the one opened later is on top.
+        if let owner = ownerCheckWindow, let mine = ownerCheckHosts.firstIndex(of: id),
+           let theirs = ownerCheckHosts.firstIndex(of: owner), theirs > mine {
+            return true
+        }
         ownerCheckWindow = id
         return true
     }

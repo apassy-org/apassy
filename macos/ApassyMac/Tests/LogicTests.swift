@@ -79,6 +79,19 @@ final class LogicTests: ModelTestCase {
 
     // MARK: The owner check's host
 
+    func testAWindowAndItsSheetBothKeyGiveTheCheckToTheSheet() async throws {
+        try await openVault()
+        app.ownerCheckHosts = ["main", "sheet"]
+        try await select(1)
+        await vault.toggleReveal(vault.detail!)
+        XCTAssertNotNil(app.windowOwnerCheck)
+        for order in [["main", "sheet"], ["sheet", "main"]] {
+            app.ownerCheckWindow = nil
+            for host in order { XCTAssertTrue(app.claimOwnerCheck(host, key: true)) }
+            XCTAssertEqual(app.ownerCheckWindow, "sheet", "\(order)")
+        }
+    }
+
     func testTheOwnerCheckShowsInTheKeyWindowElseInTheLastHost() async throws {
         try await openVault()
         app.ownerCheckHosts = ["main", "settings"]

@@ -263,7 +263,8 @@ enum MenuDump {
         let arguments = CommandLine.arguments
         guard arguments.contains("-ApassyMenuDump") else { return }
         // Just before the snapshot (`-ApassySnapshotDelay`, default 3 seconds) would quit.
-        let delay = arguments.firstIndex(of: "-ApassySnapshotDelay").flatMap { Double(arguments[$0 + 1]) } ?? 3
+        let delay = arguments.firstIndex(of: "-ApassySnapshotDelay")
+            .flatMap { $0 + 1 < arguments.count ? Double(arguments[$0 + 1]) : nil } ?? 3
         DispatchQueue.main.asyncAfter(deadline: .now() + delay - 0.5) {
             var out = ""
             func walk(_ menu: NSMenu, _ depth: Int) {
