@@ -80,6 +80,26 @@ import Testing
 }
 
 @MainActor
+@Test func productionAsksForAnOwnerCheckOnlyWhenTurnedOff() async throws {
+    let core = MacCore(transport: FakeTransport(state: .unlocked))
+    let model = ItemEditModel(core: core)
+    model.start()
+    defer { model.stop() }
+
+    await model.select(id: 12, revision: 3)
+    await model.changeEnvironment(id: 12, revision: 3, to: .production)
+    guard case .done(let result) = model.status else { Issue.record("Expected a completed change"); return }
+    #expect(result.outcome == .saved)
+    #expect(model.ownerCheck == nil)
+    #expect(try await core.itemActions(id: 12).production)
+
+    await model.changeEnvironment(id: 12, revision: 3, to: .development)
+    let check = try await waitForCheck(model)
+    await model.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: check.checkID)
+    #expect(try await !core.itemActions(id: 12).production)
+}
+
+@MainActor
 @Test func cancelsItemCheckWithoutDeletingOrHandlingQuestionChecks() async throws {
     let fake = FakeTransport(state: .unlocked)
     let core = MacCore(transport: fake)

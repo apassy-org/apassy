@@ -154,7 +154,12 @@ final class FakeItemEdit: Sendable {
             let action: ItemAttempt.Action
             let offered: Bool
             switch request.op {
-            case "item_environment": (action, offered) = (.environment, request.environment != nil)
+            case "item_environment":
+                guard let target = request.environment,
+                      (target == .production) != (environment == .production) else {
+                    return try fake.failure("invalid_input", "The Production setting is unchanged.")
+                }
+                (action, offered) = (.environment, true)
             case "item_reveal": (action, offered) = (.reveal, !fields.isEmpty)
             case "item_copy":
                 (action, offered) = (.copy, !item.archived && fields.contains { $0.name == request.field })
@@ -172,6 +177,7 @@ final class FakeItemEdit: Sendable {
     private func start(
         _ fake: isolated FakeTransport, _ request: Request, item: ItemDetails, action: ItemAttempt.Action, path: String
     ) throws -> String {
+        let tightening = action == .environment && request.environment == .production
         let check = store.withLock { state -> OwnerCheck? in
             if state.active?.path == path, state.active?.state == .checking { return nil }
             state.nextAttempt += 1
@@ -181,15 +187,21 @@ final class FakeItemEdit: Sendable {
                 reason: "Confirm with your Apassy passphrase.", fresh: true, allowPassphrase: true,
                 error: nil, subject: "item", item: UInt64(item.id)
             )
-            state.active = Attempt(path: path, request: request, check: check, item: item.id, revision: item.revision, action: action)
+            var attempt = Attempt(path: path, request: request, check: check, item: item.id, revision: item.revision, action: action)
+            if tightening {
+                state.environments[path, default: [:]][item.id] = .production
+                attempt.state = .done
+                attempt.outcome = .saved
+            }
+            state.active = attempt
             return check
         }
         guard let check else { return try fake.failure("busy", "An owner check is active.") }
         fake.registerOwnerCheckFinish(subject: "item") { [self] fake, data in try finish(fake, data) }
         fake.registerSecret(op: "item_revealed") { [self] fake, data in try takeReveal(fake, data) }
-        fake.emitOwnerCheck(.check(check))
+        if !tightening { fake.emitOwnerCheck(.check(check)) }
         fake.emit(topics: ["items"])
-        return try fake.success(ItemStarted(state: .checking, attempt: check.attempt))
+        return try fake.success(ItemStarted(state: tightening ? .done : .checking, attempt: check.attempt))
     }
 
     private func finish(_ fake: isolated FakeTransport, _ data: Data) throws -> String {
