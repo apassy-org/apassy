@@ -20,8 +20,8 @@
 //! Schema 23 records code and stored-value coverage separately. A code-bearing answer
 //! replaces destination history; a password-only answer clears code authority.
 
+use ring::digest;
 use rusqlite::{OptionalExtension, TransactionBehavior};
-use sha2::{Digest, Sha256};
 
 use super::agents::{from_sql_time, now_unix, require_item, to_sql_time};
 use super::types::{VaultErrorKind, VaultResult, err};
@@ -408,10 +408,12 @@ impl Vault {
     /// Store a fingerprint of the random vault epoch. The epoch itself stays in
     /// memory. Lock and rekey end the epoch, and a new process starts with a new one.
     fn answer_unlock_id(&self) -> [u8; 32] {
-        let mut hash = Sha256::new();
+        let mut hash = digest::Context::new(&digest::SHA256);
         hash.update(b"Apassy owner answer unlock ID");
-        hash.update(self.epoch());
-        hash.finalize().into()
+        hash.update(&self.epoch());
+        let mut fingerprint = [0; 32];
+        fingerprint.copy_from_slice(hash.finish().as_ref());
+        fingerprint
     }
 
     /// Remove one answer. It takes authority away and needs no owner check (ADR 0025
