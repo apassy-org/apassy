@@ -43,27 +43,16 @@ fn availability() -> Result<(), &'static str> {
     {
         test_session::availability()
     }
-    #[cfg(all(not(test), debug_assertions, feature = "test-clipboard"))]
+    #[cfg(all(not(test), target_os = "macos"))]
     {
         Ok(())
     }
-    #[cfg(all(
-        not(any(test, all(debug_assertions, feature = "test-clipboard"))),
-        target_os = "macos"
-    ))]
-    {
-        Ok(())
-    }
-    #[cfg(all(
-        not(any(test, all(debug_assertions, feature = "test-clipboard"))),
-        target_os = "linux",
-        feature = "desktop"
-    ))]
+    #[cfg(all(not(test), target_os = "linux", feature = "desktop"))]
     {
         linux::system::availability()
     }
     #[cfg(all(
-        not(any(test, all(debug_assertions, feature = "test-clipboard"))),
+        not(test),
         not(any(target_os = "macos", all(target_os = "linux", feature = "desktop")))
     ))]
     {
@@ -294,27 +283,24 @@ pub(crate) fn clear_delay(left: u64) -> Duration {
     Duration::from_secs(left).clamp(MIN_CLEAR, MAX_CLEAR)
 }
 
-#[cfg(all(
-    not(any(test, all(debug_assertions, feature = "test-clipboard"))),
-    target_os = "macos"
-))]
+#[cfg(all(not(test), target_os = "macos"))]
 fn open_board() -> Result<Box<dyn Pasteboard>, PasteboardError> {
+    #[cfg(feature = "test-clipboard")]
+    if cfg!(debug_assertions) {
+        return Ok(Box::new(memory::MemoryBoard::default()));
+    }
     Ok(Box::new(native::SystemPasteboard::open()?))
 }
 
 /// The session clipboard that the background check opened, or no copy at all.
-#[cfg(all(
-    not(any(test, all(debug_assertions, feature = "test-clipboard"))),
-    target_os = "linux",
-    feature = "desktop"
-))]
+#[cfg(all(not(test), target_os = "linux", feature = "desktop"))]
 fn open_board() -> Result<Box<dyn Pasteboard>, PasteboardError> {
     availability().map_err(|_| PasteboardError)?;
     linux::system::open()
 }
 
 #[cfg(all(
-    not(any(test, all(debug_assertions, feature = "test-clipboard"))),
+    not(test),
     not(any(target_os = "macos", all(target_os = "linux", feature = "desktop")))
 ))]
 fn open_board() -> Result<Box<dyn Pasteboard>, PasteboardError> {
@@ -323,7 +309,7 @@ fn open_board() -> Result<Box<dyn Pasteboard>, PasteboardError> {
 
 /// The tests never touch the system pasteboard. A test session without a clipboard
 /// copy opens nothing.
-#[cfg(any(test, all(debug_assertions, feature = "test-clipboard")))]
+#[cfg(test)]
 fn open_board() -> Result<Box<dyn Pasteboard>, PasteboardError> {
     availability().map_err(|_| PasteboardError)?;
     Ok(Box::new(memory::MemoryBoard::default()))
@@ -331,10 +317,7 @@ fn open_board() -> Result<Box<dyn Pasteboard>, PasteboardError> {
 
 /// The signed helper supplies NSPasteboard write identity and privacy markers, which
 /// the existing arboard API cannot expose. It receives the value only through stdin.
-#[cfg(all(
-    not(any(test, all(debug_assertions, feature = "test-clipboard"))),
-    target_os = "macos"
-))]
+#[cfg(all(not(test), target_os = "macos"))]
 mod native {
     use super::{Pasteboard, PasteboardError, WriteIdentity};
     use crate::native::NativeHelper;
@@ -370,7 +353,7 @@ mod native {
 }
 
 /// A pasteboard in memory. A clone shares the content, so a test keeps a handle.
-#[cfg(any(test, all(debug_assertions, feature = "test-clipboard")))]
+#[cfg(any(test, all(target_os = "macos", feature = "test-clipboard")))]
 pub(crate) mod memory {
     use std::sync::{Arc, Mutex, PoisonError};
 
