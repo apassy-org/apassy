@@ -295,10 +295,10 @@ private struct DeclarationSheet: View {
                 Label("Not Saved Yet", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
                     .font(.headline)
-                Text("No declaration. Every agent run with this item waits for you.")
+                Text("No declaration. Every agent run with this credential waits for you.")
                 Text(form.hasSuggestion
-                     ? "Apassy suggests the values below from the item. Confirm or change each value, then save."
-                     : "Apassy found no signal in the item. The form starts with the most sensitive values.")
+                     ? "Apassy suggests the values below from the credential. Confirm or change each value, then save."
+                     : "Apassy found no signal in the credential. The form starts with the most sensitive values.")
                     .foregroundStyle(.secondary)
             }
         }
@@ -327,7 +327,7 @@ private struct DeclarationSheet: View {
                 .pickerStyle(.segmented)
             }
         } footer: {
-            Text("A command that sends the secret of this item to a host outside the known hosts of its provider and the global list waits for you.")
+            Text("A command that sends the secret of this credential to a host outside the known hosts of its provider and the global list waits for you.")
         }
         if !form.reasons.isEmpty {
             Section {

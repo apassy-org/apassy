@@ -124,6 +124,7 @@ private struct AgentRowView: View {
             AgentStatus(text: row.disconnected ? "Disconnected" : row.status, tone: row.disconnected ? "neutral" : row.tone)
         }
         .frame(minHeight: 40)
+        .accessibilityElement(children: .combine)
         .opacity(row.disconnected ? 0.6 : 1)
         .contextMenu {
             Button("Show All Activity") { model.showActivity(of: row.name) }
@@ -232,6 +233,7 @@ private struct RemoteAccessRow: View {
             AgentStatus(text: access.on ? "On" : "Off", tone: access.on ? "good" : "neutral")
         }
         .frame(minHeight: 40)
+        .accessibilityElement(children: .combine)
     }
 
     private var subtitle: String {

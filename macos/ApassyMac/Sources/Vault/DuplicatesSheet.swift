@@ -84,7 +84,7 @@ struct DuplicatesSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Find Duplicates")
                     .font(.headline)
-                Text("Items that look like the same account: the same username with the same website or the same name, or the same secret values. Merge keeps one item, adds what the others have, and archives them.")
+                Text("Credentials that look like the same account: the same username with the same website or the same name, or the same secret values. Merge keeps one credential, adds what the others have, and archives the others.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

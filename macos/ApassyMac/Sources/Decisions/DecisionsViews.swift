@@ -141,6 +141,7 @@ private struct DecisionRowView: View {
             }
         }
         .frame(minHeight: 40)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -191,6 +192,7 @@ private struct HistoryRowView: View {
             }
         }
         .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
     }
 }
 

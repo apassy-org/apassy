@@ -89,6 +89,7 @@ private struct ActivityRow: View {
                 .monospacedDigit()
         }
         .frame(minHeight: 36)
+        .accessibilityElement(children: .combine)
     }
 }
 

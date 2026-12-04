@@ -213,7 +213,7 @@ struct ImportSheet: View {
                     } header: {
                         Text("Duplicates")
                     } footer: {
-                        Text("Merge keeps one item and archives the others.")
+                        Text("Merge keeps one credential and archives the others.")
                     }
                 }
                 if let file = report.file {
