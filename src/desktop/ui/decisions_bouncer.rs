@@ -20,7 +20,9 @@ use eframe::egui::{
     WidgetText, WidgetType,
 };
 
-use super::bouncer::{self, ActivityScope, BouncerData, LogEvent, LogKind, LogOutcome, LogSource};
+#[cfg(test)]
+use super::bouncer::LogOutcome;
+use super::bouncer::{self, ActivityScope, BouncerData, LogEvent, LogKind, LogSource};
 use super::kit::{self, Font, Icon, Style, Tone};
 #[cfg(feature = "vault")]
 use crate::questions::envelope::LOCAL_CONNECT_WARNING;
