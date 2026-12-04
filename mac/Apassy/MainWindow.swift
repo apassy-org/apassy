@@ -4,6 +4,8 @@ import SwiftUI
 struct MainWindow: View {
     @Bindable var model: SessionModel
     @State private var showCreateVault = false
+    @FocusState private var credentialListFocused: Bool
+    @State private var didFocusCredentialList = false
 
     private struct SearchFilter: Hashable {
         let query: String
@@ -18,6 +20,7 @@ struct MainWindow: View {
             credentials
                 .navigationTitle(Sidebar.categoryTitle(model.kind))
                 .navigationSplitViewColumnWidth(DS.list)
+                .toolbarBackgroundVisibility(model.items.isEmpty ? .hidden : .automatic, for: .windowToolbar)
         } detail: {
             if let item = model.selectedItem {
                 DetailView(item: item)
@@ -25,6 +28,7 @@ struct MainWindow: View {
                 Color.clear
             }
         }
+        .defaultFocus($credentialListFocused, true)
         .frame(minWidth: 700, minHeight: 450)
         .searchable(
             text: $model.query, placement: .toolbar,
@@ -68,6 +72,12 @@ struct MainWindow: View {
                 EmptyVaultView(filtered: !model.query.isEmpty || model.kind != nil)
             } else {
                 CredentialList(model: model)
+                    .focused($credentialListFocused)
+                    .onAppear {
+                        guard !didFocusCredentialList, model.query.isEmpty, model.kind == nil else { return }
+                        credentialListFocused = true
+                        didFocusCredentialList = true
+                    }
             }
         case .unknown:
             VStack(spacing: DS.s2) {

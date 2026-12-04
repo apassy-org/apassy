@@ -6,7 +6,7 @@ private struct ReplyTransport: CoreTransport {
     let reply: String
     let events = AsyncStream<String> { $0.finish() }
 
-    func call(_ json: String) async throws -> String { reply }
+    func call(_ bytes: CoreRequestBytes) async throws -> String { reply }
 }
 
 @Test func decodesSuccessfulEnvelope() async throws {
@@ -48,7 +48,8 @@ func decodesErrorEnvelope(_ code: String, _ expected: CoreError) async {
     struct RequestCheck: CoreTransport {
         let events = AsyncStream<String> { $0.finish() }
 
-        func call(_ json: String) async throws -> String {
+        func call(_ bytes: CoreRequestBytes) async throws -> String {
+            let json = try bytes.consume { String(decoding: $0.dropLast(), as: UTF8.self) }
             let request = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
             #expect(request["op"] as? String == "items")
             #expect(request["query"] as? String == "Stripe")
@@ -66,7 +67,8 @@ func decodesErrorEnvelope(_ code: String, _ expected: CoreError) async {
         nonisolated let events = AsyncStream<String> { $0.finish() }
         private(set) var requests: [String] = []
 
-        func call(_ json: String) async throws -> String {
+        func call(_ bytes: CoreRequestBytes) async throws -> String {
+            let json = try bytes.consume { String(decoding: $0.dropLast(), as: UTF8.self) }
             requests.append(json)
             return #"{"ok":true,"result":{"state":"unlocked","vault":null,"touch_id_unlock":false}}"#
         }
@@ -74,10 +76,10 @@ func decodesErrorEnvelope(_ code: String, _ expected: CoreError) async {
 
     let transport = RequestCapture()
     let core = MacCore(transport: transport)
-    _ = try await core.vaultCreate(name: "Personal", passphrase: "fixture passphrase", touchID: true)
-    _ = try await core.unlock(passphrase: "fixture passphrase")
+    _ = try await core.vaultCreate(name: "Personal", passphrase: VaultPassphrase("fixture passphrase"), touchID: true)
+    _ = try await core.unlock(passphrase: VaultPassphrase("fixture passphrase"))
     #expect(await transport.requests == [
-        #"{"name":"Personal","op":"vault_create","passphrase":"fixture passphrase","touch_id":true}"#,
+        #"{"name":"Personal","op":"vault_create","touch_id":true,"passphrase":"fixture passphrase"}"#,
         #"{"op":"unlock","passphrase":"fixture passphrase"}"#
     ])
 }
@@ -87,7 +89,7 @@ func decodesErrorEnvelope(_ code: String, _ expected: CoreError) async {
         let error: any Error
         let events = AsyncStream<String> { $0.finish() }
 
-        func call(_ json: String) async throws -> String { throw error }
+        func call(_ bytes: CoreRequestBytes) async throws -> String { throw error }
     }
 
     let failure = NSError(domain: "ApassyTests", code: 1, userInfo: [

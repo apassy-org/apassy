@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// A synthetic vault for the app, previews, and tests. It has no file or Keychain access.
@@ -14,7 +15,7 @@ public actor FakeTransport: CoreTransport {
 
     private struct Vault {
         let ref: Session.Vault
-        let passphrase: String
+        let passphraseHash: SHA256.Digest
         let touchID: Bool
         let items: [ItemDetails]
     }
@@ -24,7 +25,7 @@ public actor FakeTransport: CoreTransport {
     private var state: Session.State
 
     public init(state: Session.State = .noVault, touchIDOutcome: TouchIDOutcome = .success) {
-        (events, eventContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+        (events, eventContinuation) = AsyncStream.makeStream(bufferingPolicy: .unbounded)
         self.touchIDOutcome = touchIDOutcome
         self.state = state
         if state == .noVault {
@@ -33,11 +34,11 @@ public actor FakeTransport: CoreTransport {
         } else {
             let personal = Vault(
                 ref: Session.Vault(name: "Personal", path: "/fake/Personal.apassy"),
-                passphrase: Self.fixturePassphrase, touchID: true, items: Self.fixtures
+                passphraseHash: Self.hash(Self.fixturePassphrase), touchID: true, items: Self.fixtures
             )
             let family = Vault(
                 ref: Session.Vault(name: "Family", path: "/fake/Family.apassy"),
-                passphrase: Self.fixturePassphrase, touchID: false, items: []
+                passphraseHash: Self.hash(Self.fixturePassphrase), touchID: false, items: []
             )
             vaults = [personal, family]
             active = personal
@@ -52,8 +53,11 @@ public actor FakeTransport: CoreTransport {
         if state == .unlocked { setState(.locked) }
     }
 
-    public func call(_ json: String) async throws -> String {
-        guard let request = try? JSONDecoder().decode(CoreRequest.self, from: Data(json.utf8)) else {
+    public func call(_ bytes: CoreRequestBytes) async throws -> String {
+        let request = try bytes.consume { buffer in
+            try? JSONDecoder().decode(CoreRequest.self, from: Data(buffer.dropLast()))
+        }
+        guard let request else {
             return try failure("invalid_input", "Invalid request.")
         }
         switch request.op {
@@ -84,7 +88,7 @@ public actor FakeTransport: CoreTransport {
             }
             let vault = Vault(
                 ref: Session.Vault(name: name, path: path),
-                passphrase: passphrase,
+                passphraseHash: Self.hash(passphrase),
                 touchID: request.touchID == true && touchIDOutcome != .unavailable, items: []
             )
             vaults.append(vault)
@@ -93,7 +97,7 @@ public actor FakeTransport: CoreTransport {
             return try success(session)
         case "unlock":
             guard let active else { return try failure("no_vault", "Open a vault first.") }
-            guard request.passphrase == active.passphrase else {
+            guard let passphrase = request.passphrase, Self.hash(passphrase) == active.passphraseHash else {
                 return try failure("wrong_passphrase", "The passphrase is incorrect.")
             }
             setState(.unlocked)
@@ -133,6 +137,10 @@ public actor FakeTransport: CoreTransport {
         default:
             return try failure("invalid_input", "Unknown operation.")
         }
+    }
+
+    private static func hash(_ text: String) -> SHA256.Digest {
+        SHA256.hash(data: Data(text.utf8))
     }
 
     private var session: Session {

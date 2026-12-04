@@ -1,0 +1,221 @@
+{
+  "info": {
+    "request": {
+      "op": "info"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "version": "0.5.23",
+        "commit": ""
+      }
+    }
+  },
+  "session_no_vault": {
+    "request": {
+      "op": "session"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "no_vault",
+        "vault": null,
+        "touch_id_unlock": false
+      }
+    }
+  },
+  "unlock_touch_id_no_vault": {
+    "request": {
+      "op": "unlock_touch_id"
+    },
+    "response": {
+      "ok": false,
+      "error": {
+        "code": "no_vault",
+        "message": "No vault is open."
+      }
+    }
+  },
+  "vault_create": {
+    "request": {
+      "op": "vault_create",
+      "name": "Personal",
+      "passphrase": "synthetic vault passphrase",
+      "touch_id": false
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "unlocked",
+        "vault": {
+          "name": "Personal",
+          "path": "/fixture/Personal.apassy"
+        },
+        "touch_id_unlock": false
+      }
+    }
+  },
+  "vaults": {
+    "request": {
+      "op": "vaults"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "vaults": [
+          {
+            "name": "Personal",
+            "path": "/fixture/Personal.apassy",
+            "current": true
+          }
+        ],
+        "touch_id": false
+      }
+    }
+  },
+  "activity": {
+    "request": {
+      "op": "activity"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "lock": {
+    "request": {
+      "op": "lock"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "locked",
+        "vault": {
+          "name": "Personal",
+          "path": "/fixture/Personal.apassy"
+        },
+        "touch_id_unlock": false
+      }
+    }
+  },
+  "vault_open": {
+    "request": {
+      "op": "vault_open",
+      "path": "/fixture/Personal.apassy"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "locked",
+        "vault": {
+          "name": "Personal",
+          "path": "/fixture/Personal.apassy"
+        },
+        "touch_id_unlock": false
+      }
+    }
+  },
+  "unlock": {
+    "request": {
+      "op": "unlock",
+      "passphrase": "synthetic vault passphrase"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "unlocked",
+        "vault": {
+          "name": "Personal",
+          "path": "/fixture/Personal.apassy"
+        },
+        "touch_id_unlock": false
+      }
+    }
+  },
+  "unlock_touch_id": {
+    "request": {
+      "op": "unlock_touch_id"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "unlocked",
+        "vault": {
+          "name": "Personal",
+          "path": "/fixture/Personal.apassy"
+        },
+        "touch_id_unlock": false
+      }
+    }
+  },
+  "items": {
+    "request": {
+      "op": "items",
+      "kind": null,
+      "query": "Stripe"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "items": [
+          {
+            "id": 1,
+            "name": "Stripe test",
+            "kind": "api_key",
+            "service": "api.stripe.com",
+            "project": "",
+            "revision": 1
+          }
+        ]
+      }
+    }
+  },
+  "item": {
+    "request": {
+      "op": "item",
+      "id": 1
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 1,
+        "name": "Stripe test",
+        "kind": "api_key",
+        "service": "api.stripe.com",
+        "project": "",
+        "revision": 1,
+        "notes": "Synthetic credential",
+        "username": "",
+        "website": "",
+        "host": "api.stripe.com",
+        "archived": false,
+        "secret_fields": [
+          {
+            "name": "token",
+            "label": "Token"
+          },
+          {
+            "name": "x_5265636f76657279",
+            "label": "Recovery"
+          }
+        ],
+        "details": [
+          {
+            "name": "x_5661726961626c65",
+            "label": "Variable",
+            "value": "STRIPE_SECRET_KEY",
+            "hidden": false,
+            "totp": false
+          },
+          {
+            "name": "x_5265636f76657279",
+            "label": "Recovery",
+            "value": null,
+            "hidden": true,
+            "totp": false
+          }
+        ]
+      }
+    }
+  }
+}

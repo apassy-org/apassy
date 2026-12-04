@@ -85,6 +85,7 @@ struct VaultHeader: View {
             Spacer()
             Icon(name: "chevrons-up-down", size: DS.signifier).foregroundStyle(.secondary)
         }
+        .opacity(state == .locked ? 0.55 : 1)
         .padding(.vertical, DS.s0_5)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)

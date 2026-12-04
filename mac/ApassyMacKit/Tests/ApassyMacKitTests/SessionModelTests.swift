@@ -12,7 +12,7 @@ import Testing
     #expect(model.vaults.isEmpty)
     #expect(model.touchIDAvailable)
 
-    await model.create(name: "Personal", passphrase: "fixture passphrase", touchID: false)
+    await model.create(name: "Personal", passphrase: VaultPassphrase("fixture passphrase"), touchID: false)
     #expect(model.session?.state == .unlocked)
     #expect(model.items.isEmpty)
     #expect(model.vaults.first?.current == true)
@@ -20,11 +20,11 @@ import Testing
     await model.lock()
     #expect(model.session?.state == .locked)
 
-    await model.unlock(passphrase: "wrong")
+    await model.unlock(passphrase: VaultPassphrase("wrong"))
     #expect(model.session?.state == .locked)
     #expect(model.error == .wrongPassphrase)
 
-    await model.unlock(passphrase: "fixture passphrase")
+    await model.unlock(passphrase: VaultPassphrase("fixture passphrase"))
     #expect(model.session?.state == .unlocked)
     #expect(model.error == nil)
 }
@@ -95,7 +95,7 @@ import Testing
     let transport = FakeTransport(state: .unlocked)
     let model = SessionModel(core: MacCore(transport: TestTransport(events: transport.events) { json in
         let request = try JSONDecoder().decode(CoreRequest.self, from: Data(json.utf8))
-        let reply = try await transport.call(json)
+        let reply = try await transport.call(CoreRequestBytes(Array(json.utf8) + [0]))
         if request.op == "items", request.query == "Stripe" { await gate.pause() }
         return reply
     }))
@@ -121,7 +121,7 @@ import Testing
     let transport = FakeTransport(state: .locked)
     let core = MacCore(transport: TestTransport(events: transport.events) { json in
         let request = try JSONDecoder().decode(CoreRequest.self, from: Data(json.utf8))
-        let reply = try await transport.call(json)
+        let reply = try await transport.call(CoreRequestBytes(Array(json.utf8) + [0]))
         if request.op == "unlock" { await gate.pause() }
         return reply
     })
@@ -129,7 +129,7 @@ import Testing
     var events = core.events.makeAsyncIterator()
     await model.load()
 
-    let unlock = Task { await model.unlock(passphrase: FakeTransport.fixturePassphrase) }
+    let unlock = Task { await model.unlock(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase)) }
     await gate.waitUntilPaused()
     #expect(model.isWorking)
     await transport.simulateAutoLock()
@@ -167,7 +167,7 @@ import Testing
     let transport = FakeTransport(state: .unlocked)
     let model = SessionModel(core: MacCore(transport: TestTransport(events: transport.events) { json in
         let request = try JSONDecoder().decode(CoreRequest.self, from: Data(json.utf8))
-        let reply = try await transport.call(json)
+        let reply = try await transport.call(CoreRequestBytes(Array(json.utf8) + [0]))
         if request.op == "session", reply.contains(#""state":"locked""#) {
             return reply.replacingOccurrences(of: #""state":"locked""#, with: #""state":"future_state""#)
         }
@@ -203,13 +203,17 @@ func mapsFakeTouchIDOutcome(
     await model.unlockTouchID()
     #expect(model.session?.state == .locked)
     #expect(model.error == modelError)
+    #expect(model.touchIDUnlockUnavailable == (expected == .unavailable))
 }
 
 private struct TestTransport: CoreTransport {
     let events: AsyncStream<String>
     let handler: @Sendable (String) async throws -> String
 
-    func call(_ json: String) async throws -> String { try await handler(json) }
+    func call(_ bytes: CoreRequestBytes) async throws -> String {
+        let json = try bytes.consume { String(decoding: $0.dropLast(), as: UTF8.self) }
+        return try await handler(json)
+    }
 }
 
 private struct CallGate: Sendable {
@@ -229,5 +233,57 @@ private struct CallGate: Sendable {
 
     func resume() {
         resumed.continuation.finish()
+    }
+}
+
+@MainActor
+@Test func updatesTouchIDAvailabilityOnSettingsEvent() async {
+    actor Probe {
+        private var ready = false
+        func complete() { ready = true }
+        func reply() -> String {
+            #"{"ok":true,"result":{"vaults":[],"touch_id":\#(ready)}}"#
+        }
+    }
+    let probe = Probe()
+    let transport = FakeTransport()
+    let model = SessionModel(core: MacCore(transport: TestTransport(events: transport.events) { json in
+        let request = try JSONDecoder().decode(CoreRequest.self, from: Data(json.utf8))
+        if request.op == "vaults" { return await probe.reply() }
+        return try await transport.call(CoreRequestBytes(Array(json.utf8) + [0]))
+    }))
+    await model.load()
+    #expect(!model.touchIDAvailable)
+    await probe.complete()
+    await model.receiveEvent(#"{"topics":["settings"]}"#)
+    #expect(model.touchIDAvailable)
+}
+
+@MainActor
+@Test(arguments: ["vault_open", "vault_create", "unlock", "unlock_touch_id", "lock", "session"])
+func cancellationAfterReplyPreservesMutations(op: String) async throws {
+    let gate = CallGate()
+    let transport = TestTransport(events: AsyncStream { $0.finish() }) { _ in
+        await gate.pause()
+        return #"{"ok":true,"result":{"state":"locked","vault":null,"touch_id_unlock":false}}"#
+    }
+    let core = MacCore(transport: transport)
+    let task = Task {
+        switch op {
+        case "vault_open": try await core.vaultOpen(path: "/fixture/Personal.apassy")
+        case "vault_create": try await core.vaultCreate(name: "Personal", passphrase: VaultPassphrase("sample"), touchID: false)
+        case "unlock": try await core.unlock(passphrase: VaultPassphrase("sample"))
+        case "unlock_touch_id": try await core.unlockTouchID()
+        case "lock": try await core.lock()
+        default: try await core.session()
+        }
+    }
+    await gate.waitUntilPaused()
+    task.cancel()
+    gate.resume()
+    if op == "session" {
+        await #expect(throws: CoreError.cancelled) { try await task.value }
+    } else {
+        #expect(try await task.value.state == .locked)
     }
 }
