@@ -69,4 +69,24 @@ final class SettingsUITests: UITestCase {
         settingsWindow.sheets.buttons["Done"].click()
         XCTAssertTrue(settingsWindow.sheets.firstMatch.waitForNonExistence(timeout: 3))
     }
+
+    /// "Remove <Device>?" closes with Escape, and Return never removes: Cancel is the
+    /// cancel button and nothing is the default.
+    func testRemoveDeviceEscapeCancelsAndReturnKeeps() {
+        launch()
+        openSettings()
+        section("Devices")
+        let remove = settingsWindow.buttons["Remove…"].firstMatch
+        XCTAssertTrue(remove.waitForExistence(timeout: 3))
+        remove.click()
+        let sheet = settingsWindow.sheets.firstMatch
+        XCTAssertTrue(sheet.buttons["Remove Device"].waitForExistence(timeout: 3))
+        shot("settings: remove device")
+        app.typeKey(.return, modifierFlags: [])
+        RunLoop.current.run(until: .now.addingTimeInterval(1))
+        XCTAssertTrue(sheet.buttons["Remove Device"].exists, "Return does not remove")
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 3), "Escape closes the sheet")
+        XCTAssertTrue(text(in: settingsWindow, "Demo iPhone").exists, "the device stays")
+    }
 }

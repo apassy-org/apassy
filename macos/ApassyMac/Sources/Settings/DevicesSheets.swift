@@ -183,8 +183,8 @@ private struct GuideNote: View {
     }
 }
 
-/// "Remove <Device>?": what changes, the watches of an iPhone, and Remove Device. Cancel
-/// is the default, so Return never removes.
+/// "Remove <Device>?": what changes, the watches of an iPhone, and Remove Device. Escape
+/// cancels; nothing is the default, so Return never removes.
 private struct RemoveSheet: View {
     let model: DevicesModel
     let sheet: DevicesSheet
@@ -202,12 +202,12 @@ private struct RemoveSheet: View {
             }
             HStack {
                 Spacer()
+                Button("Cancel", role: .cancel) { Task { await model.closeSheet() } }
+                    .keyboardShortcut(.cancelAction)
                 Button("Remove Device", role: .destructive) {
                     Task { await model.act("devices_remove", ["watches": .array(watches.map { .bool($0.remove) })]) }
                 }
                 .foregroundStyle(.red)
-                Button("Cancel", role: .cancel) { Task { await model.closeSheet() } }
-                    .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
@@ -758,6 +758,8 @@ private struct RelayDevicesSheet: View {
                 }
                 .formStyle(.grouped)
                 .frame(minHeight: 120, maxHeight: 280)
+                // A grouped form insets its groups by 20 points: the sheet has its own margin.
+                .padding(.horizontal, -20)
             }
             SheetStatus(progress: [sheet.removing].compactMap { $0 }, error: sheet.error)
             HStack {
