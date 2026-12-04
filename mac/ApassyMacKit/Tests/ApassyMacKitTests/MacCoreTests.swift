@@ -100,6 +100,25 @@ func decodesErrorEnvelope(_ code: String, _ expected: CoreError) async {
     #expect(try secret.consume { Array($0) } == Array(reply.utf8))
 }
 
+@Test func usesFakeSecretHandlerOnlyForSecretCalls() async throws {
+    let fake = FakeTransport()
+    let core = MacCore(transport: fake)
+    let request = Array(#"{"op":"test_reveal"}"#.utf8) + [0]
+    let secretBytes: [UInt8] = [0x7B, 0x7D]
+    await fake.registerSecret(op: "test_reveal") { _, _ in SecretReply(secretBytes) }
+
+    let unknown = try await core.call(raw: CoreRequestBytes(request))
+    let envelope = try JSONDecoder().decode(CoreEnvelope<EmptyResult>.self, from: Data(unknown.utf8))
+    #expect(envelope.error?.error == .invalidInput)
+
+    let ordinaryReply = #"{"ok":true,"result":{}}"#
+    await fake.register(op: "test_reveal") { _, _ in ordinaryReply }
+
+    let secret = try await core.callSecret(CoreRequestBytes(request))
+    #expect(try secret.consume { Array($0) } == secretBytes)
+    #expect(try await core.call(raw: CoreRequestBytes(request)) == ordinaryReply)
+}
+
 @Test func routesFakeOwnerCheckFinishBySubject() async throws {
     let transport = FakeTransport(questions: .touch)
     let core = MacCore(transport: transport)
