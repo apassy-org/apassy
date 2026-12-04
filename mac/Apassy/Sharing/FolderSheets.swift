@@ -25,9 +25,9 @@ struct FolderSheet: View {
     let model: SharingModel
     let session: SessionModel
     let action: Action
+    var undoManager: UndoManager?
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.undoManager) private var undoManager
     @FocusState private var nameFocused: Bool
     @State private var name = ""
     @State private var parent: String?

@@ -4,6 +4,7 @@ import SwiftUI
 struct DetailView: View {
     let item: ItemDetails
     let session: SessionModel
+    @Environment(SharingModel.self) private var sharing: SharingModel?
 
     private var hiddenDetails: [Detail] { item.details.filter { $0.hidden || $0.totp } }
     private var visibleDetails: [Detail] { item.details.filter { !$0.hidden && !$0.totp } }
@@ -45,6 +46,7 @@ struct DetailView: View {
             ItemActions(session: session, item: item)
         }
         .formStyle(.grouped)
+        .task(id: item.id) { await sharing?.inspect(item.id) }
         .modifier(ItemActionsSheets(item: item))
     }
 

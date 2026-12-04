@@ -74,6 +74,7 @@ private struct SharingEnvironment: ViewModifier {
 struct SharingSheets: ViewModifier {
     let session: SessionModel
 
+    @Environment(\.undoManager) private var undoManager
     @Environment(SharingModel.self) private var model: SharingModel?
     @Environment(SharingPresentation.self) private var presentation: SharingPresentation?
 
@@ -88,7 +89,7 @@ struct SharingSheets: ViewModifier {
                     case .share(let subject):
                         ShareSheet(model: model, subject: subject, vaultName: session.session?.vault?.name ?? "Personal")
                     case .folder(let action):
-                        FolderSheet(model: model, session: session, action: action)
+                        FolderSheet(model: model, session: session, action: action, undoManager: undoManager)
                     }
                 }
                 .onChange(of: session.session) { previous, current in

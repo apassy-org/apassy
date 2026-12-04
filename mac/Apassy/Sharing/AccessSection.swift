@@ -29,7 +29,6 @@ struct AccessSection: View {
                     }
                 }
             }
-            .task(id: item.id) { await model.inspect(item.id) }
         }
     }
 }
