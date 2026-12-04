@@ -789,7 +789,7 @@ impl OwnerSession {
             }
         };
         if let Some(queue) = approvals {
-            queue.invalidate_all();
+            queue.invalidate_for_vault_lock();
         }
         result
     }

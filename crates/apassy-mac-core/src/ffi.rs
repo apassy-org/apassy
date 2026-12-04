@@ -4,6 +4,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
+use apassy::host::owner_prompt::OwnerPromptEvent;
 use serde_json::json;
 use zeroize::Zeroize;
 
@@ -36,17 +37,40 @@ impl EventCallback {
     }
 }
 
+struct OwnerCallback {
+    call: unsafe extern "C" fn(*mut c_void, *const c_char),
+    context: *mut c_void,
+}
+
+// SAFETY: the C caller permits the callback and its context to be used on Rust
+// worker threads through free. Rust never dereferences the context.
+unsafe impl Send for OwnerCallback {}
+// SAFETY: the C caller supplies a callback and context safe for worker calls.
+// The callback can receive a new check and a cancel for an older ID independently.
+unsafe impl Sync for OwnerCallback {}
+
+impl OwnerCallback {
+    fn send(&self, event: OwnerPromptEvent<'_>) {
+        let event = serde_json::to_string(&event).expect("owner check JSON");
+        let event = CString::new(event).expect("JSON has no NUL bytes");
+        // SAFETY: the callback context remains valid through free. The C string
+        // remains valid until the callback returns.
+        unsafe { (self.call)(self.context, event.as_ptr()) };
+    }
+}
+
 /// Start the Mac host. A bad configuration returns NULL.
 ///
 /// # Safety
-/// `config_json` must be NULL or a valid NUL-terminated string. The callback and
-/// context must remain valid on the poll thread until `apassy_mac_free` returns.
-/// The callback must return promptly, without a synchronous call into this library.
+/// `config_json` must be NULL or a valid NUL-terminated string. The callbacks and
+/// context must remain valid on the poll and owner check threads until
+/// `apassy_mac_free` returns. The callbacks must return promptly, without a
+/// synchronous call into this library.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn apassy_mac_new(
     config_json: *const c_char,
     on_event: ApassyMacEvent,
-    _on_owner_check: ApassyMacOwnerCheck,
+    on_owner_check: ApassyMacOwnerCheck,
     ctx: *mut c_void,
 ) -> *mut ApassyMac {
     if config_json.is_null() {
@@ -61,7 +85,12 @@ pub unsafe extern "C" fn apassy_mac_new(
         context: ctx,
     };
     match catch_unwind(AssertUnwindSafe(|| {
-        MacCore::new(config, move |topics| event.send(topics))
+        let owner = on_owner_check.map(|call| OwnerCallback { call, context: ctx });
+        MacCore::new(
+            config,
+            move |topics| event.send(topics),
+            owner.map(|owner| move |event: OwnerPromptEvent<'_>| owner.send(event)),
+        )
     })) {
         Ok(Some(core)) => Box::into_raw(Box::new(ApassyMac(core))),
         _ => ptr::null_mut(),
@@ -148,6 +177,7 @@ mod tests {
                     let _ = send.send(());
                 }
             },
+            None::<fn(OwnerPromptEvent<'_>)>,
         )
         .unwrap();
         let mut mac = ApassyMac(core);

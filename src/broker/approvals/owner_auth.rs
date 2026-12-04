@@ -2327,6 +2327,16 @@ impl OwnerGate {
         self
     }
 
+    /// Bind an owner panel check to its attempt and question metadata.
+    #[cfg(feature = "host")]
+    pub(crate) fn with_local_authenticator(
+        mut self,
+        authenticator: Arc<dyn LocalAuthenticator>,
+    ) -> Self {
+        self.touch_id = Some(authenticator);
+        self
+    }
+
     /// True when [`Self::reuse_local`] would most likely give a proof for `action` from
     /// `source` now. It probes nothing, issues nothing and logs nothing, so the question
     /// window can ask it each frame before it starts a check by itself (ADR 0030,
