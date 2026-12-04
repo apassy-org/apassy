@@ -3,6 +3,7 @@
 use serde::Serialize;
 
 use super::Host;
+use super::question_alerts::PanelPresence;
 use crate::owner::model::ModelResult;
 use crate::vaults;
 
@@ -26,6 +27,12 @@ enum MenuVaultState {
 }
 
 impl Host {
+    pub fn set_panel_presence(&self, event: PanelPresence) {
+        if let Some(notifications) = &self.notifications {
+            notifications.set_panel_presence(event);
+        }
+    }
+
     pub fn menu_snapshot(&self) -> ModelResult<MenuSnapshot> {
         let session = self.session();
         let Some(path) = session.location() else {

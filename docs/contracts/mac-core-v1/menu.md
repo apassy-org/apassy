@@ -20,11 +20,8 @@ Send `{"op":"panel_presence","state":"shown"}`. The result is `{}`. Permitted
 states are `shown`, `hidden`, `later`, `screen_locked`, and `screen_unlocked`.
 Unknown states and extra fields return `invalid_input`.
 
-The current core validates these requests. A follow-up update will use them to
-set banner timing.
-
-The native app reports when the panel shows or closes. With the banner update, a
-local request that still waits can show a banner after **Later** keeps the panel
-hidden for 120 seconds. A screen lock permits the banner immediately. Screen
-unlock restores the panel's current presence state. Remote and summary notifications
-keep their current rules.
+The native app reports when the panel shows or closes. A local question can show
+a banner after **Later** keeps the panel hidden for 120 seconds. A screen lock
+permits the banner immediately. Screen unlock restores the panel's current
+presence state. Opening the panel resets the delay. Remote and summary
+notifications keep their current rules.

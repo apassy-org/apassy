@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 
 use apassy::host::Host;
+use apassy::host::question_alerts::PanelPresence;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -23,22 +24,11 @@ struct MenuRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum PanelState {
-    Shown,
-    Hidden,
-    Later,
-    ScreenLocked,
-    ScreenUnlocked,
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PanelPresenceRequest {
     #[serde(rename = "op")]
     _op: String,
-    #[serde(rename = "state")]
-    _state: PanelState,
+    state: PanelPresence,
 }
 
 pub(super) fn call(_state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
@@ -50,8 +40,8 @@ pub(super) fn call(_state: &State, host: &Mutex<Host>, op: &str, input: &str) ->
             Ok(Reply::Json(result))
         }
         "panel_presence" => {
-            // The banner gate will consume this state once the locked-vault wait lands.
-            let _: PanelPresenceRequest = parse(input)?;
+            let request: PanelPresenceRequest = parse(input)?;
+            lock_host(host)?.set_panel_presence(request.state);
             Ok(Reply::Json(json!({})))
         }
         _ => Err(Error::invalid_input()),

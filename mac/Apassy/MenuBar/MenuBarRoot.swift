@@ -18,6 +18,7 @@ struct MenuBarRoot: View, AppDomain {
         }
         let observer = ScreenLockObserver(menu: model)
         screen = observer
+        observer.send(.hidden)
         let events = context.panelPresence.subscribe()
         panelReader = Task {
             for await event in events {

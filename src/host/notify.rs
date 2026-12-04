@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use crate::broker::SharedVault;
 use crate::broker::approvals::ApprovalQueue;
 use crate::host::inbox::{EventKey, needs_notification};
-use crate::host::question_alerts::{Alert, OpenQuestion, QuestionAlerts};
+use crate::host::question_alerts::{Alert, OpenQuestion, PanelPresence, QuestionAlerts};
 use crate::native::{
     HelperErrorCode, MAX_AGENT_NAME_CHARS, NativeError, NativeHelper, Notification,
     NotificationAuthorization, NotificationEvent, NotificationSetting, NotificationStatus,
@@ -676,6 +676,12 @@ impl NotificationCenter {
         self.shared
             .question_wait
             .store(wait.as_secs(), Ordering::SeqCst);
+    }
+
+    /// Apply a panel or screen event and recheck the waiting questions.
+    pub fn set_panel_presence(&self, event: PanelPresence) {
+        self.shared.alerts().set_panel_presence(unix_now(), event);
+        self.shared.wake();
     }
 
     /// Apassy became active or got a reopen: a click on a notification opens it. The
@@ -1326,6 +1332,18 @@ fn send_loop(shared: &Shared, helper: &NativeHelper, jobs: &Receiver<Job>) {
                 route,
                 waiting_key,
             } => {
+                if matches!(key, EventKey::Run(_))
+                    && shared.alerts().hold_local_delivery(
+                        unix_now(),
+                        key,
+                        event == NotificationEvent::ApprovalReminder,
+                    )
+                {
+                    shared.update(|view| {
+                        view.deliveries.remove(&key);
+                    });
+                    continue;
+                }
                 // A delayed send can race settlement after a previous reconciliation.
                 // Force a new delivered-alert read on the next successful refresh.
                 if waiting_key.is_some() {

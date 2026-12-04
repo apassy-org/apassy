@@ -333,6 +333,23 @@ fn switching_an_unlocked_vault_ends_the_question_and_clears_closed_history() {
 }
 
 #[test]
+fn switching_a_locked_vault_ends_the_wait_for_unlock() {
+    let fixture = Fixture::new();
+    fixture.client.ok(json!({"op":"lock"}));
+    let waiting = fixture.run();
+    assert_eq!(fixture.client.question()["waiting_for_unlock"], true);
+    assert!(!waiting.is_finished());
+
+    fixture.switch();
+    let reply = waiting
+        .join()
+        .unwrap()
+        .expect("switch must send the waiting broker client a refusal");
+    assert!(!reply.ok);
+    assert_eq!(reply.error.unwrap().code, "approval_invalidated");
+}
+
+#[test]
 fn menu_rejects_bad_json_and_extra_fields() {
     let dir = test_directory();
     let client = Client::new(dir.path(), false);
