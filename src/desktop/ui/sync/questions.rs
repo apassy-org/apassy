@@ -774,6 +774,11 @@ impl QuestionsUi {
         }
     }
 
+    /// Cancel of the team sheet: the team code that waits for the owner check goes.
+    pub(crate) fn forget_pending(&mut self) {
+        self.pending = None;
+    }
+
     /// Whether this Mac joins the questions team of the vault `id` now.
     pub(crate) fn joining(&self, id: &str) -> bool {
         self.joining
@@ -782,7 +787,7 @@ impl QuestionsUi {
     }
 
     /// Whether the relay makes the team of the vault `id` now.
-    fn creating(&self, id: &str) -> bool {
+    pub(crate) fn creating(&self, id: &str) -> bool {
         self.creating
             .as_ref()
             .is_some_and(|creating| creating.vault == id)
@@ -2948,7 +2953,7 @@ pub(super) fn team_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &Vaul
         }
     }
     if cancel {
-        app.sync.relay.questions.pending = None;
+        app.sync.relay.questions.forget_pending();
         super::cancel_sheet(app, ctx);
     }
     response.escape

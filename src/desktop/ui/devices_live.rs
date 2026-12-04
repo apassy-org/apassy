@@ -934,17 +934,7 @@ fn ordered(rows: Vec<DeviceEntry>) -> Vec<DeviceEntry> {
 /// Settings › Devices.
 pub(crate) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
-    app.poll_devices(&ctx);
-    let starting = matches!(node_state(app).0, NodeState::On { address: None });
-    if starting {
-        app.ui
-            .devices
-            .cache
-            .starting_since
-            .get_or_insert_with(Instant::now);
-    } else {
-        app.ui.devices.cache.starting_since = None;
-    }
+    poll(app, &ctx);
     let view = view(app);
     let mut notify = None;
     let action = super::draw(ui, &view, |g| {
@@ -974,6 +964,22 @@ pub(crate) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
     }
 }
 
+/// The polls of the section while it shows: the node status (on a worker thread), and
+/// since when a direct connection that is on waits for its front.
+pub(crate) fn poll(app: &mut DesktopApp, ctx: &egui::Context) {
+    app.poll_devices(ctx);
+    let starting = matches!(node_state(app).0, NodeState::On { address: None });
+    if starting {
+        app.ui
+            .devices
+            .cache
+            .starting_since
+            .get_or_insert_with(Instant::now);
+    } else {
+        app.ui.devices.cache.starting_since = None;
+    }
+}
+
 /// "Move to Apassy Connect…": the move when the node runs on Apassy Connect; else the
 /// node turns its Apassy Connect route on and the move follows; else Settings › Connect,
 /// where the account starts.
@@ -991,7 +997,7 @@ fn move_to_connect(app: &mut DesktopApp, ctx: &egui::Context) {
     super::super::settings_view::open(app, super::super::settings_view::SettingsSection::Connect);
 }
 
-fn act(app: &mut DesktopApp, ctx: &egui::Context, view: &DevicesView, action: Action) {
+pub(crate) fn act(app: &mut DesktopApp, ctx: &egui::Context, view: &DevicesView, action: Action) {
     match action {
         Action::SetRoute(on) => {
             app.ask_owner(OwnerRequest::SetTailnetRoute { on }, Some(ctx));
@@ -1212,9 +1218,9 @@ fn ask_remove(
     app.ask_owner(OwnerRequest::RevokeNodeDevice(request), Some(ctx));
 }
 
-/// The sheets of the section, the Wi-Fi notice, the wait for Apassy Connect, and the
-/// account part of a removal.
-pub(crate) fn overlays(app: &mut DesktopApp, ctx: &egui::Context) {
+/// What runs each frame besides the sheets: the wait for Apassy Connect, the account part
+/// of a removal, and the Wi-Fi notice.
+pub(crate) fn tick(app: &mut DesktopApp, ctx: &egui::Context) {
     wait_for_connect(app, ctx);
     // The same device in the Apassy Connect account, once the node, the Linux node, or
     // the relay (for each device) confirmed its removal from the vault's team.
@@ -1227,6 +1233,30 @@ pub(crate) fn overlays(app: &mut DesktopApp, ctx: &egui::Context) {
     if app.ui.devices.sheet.is_none() {
         notice_due(app);
     }
+}
+
+/// "Remove Device" of the removal sheet of `device`: the watches that the owner left
+/// ticked, resolved to the rows now, then the owner check of the removal. A watch that
+/// changed while the sheet was open refuses the whole removal.
+pub(crate) fn confirm_remove(
+    app: &mut DesktopApp,
+    ctx: &egui::Context,
+    device: &DeviceEntry,
+    watches: &[super::WatchChoice],
+) {
+    app.ui.devices.sheet = None;
+    let binding = app.ui.devices.revoke_binding.take();
+    let view = view(app);
+    match super::chosen_watches(&view.devices, device, watches, binding.as_ref()) {
+        Ok(chosen) => ask_remove(app, ctx, device, &chosen),
+        Err(super::WatchesChanged) => app.set_err(super::WATCHES_CHANGED),
+    }
+}
+
+/// The sheets of the section, the Wi-Fi notice, the wait for Apassy Connect, and the
+/// account part of a removal.
+pub(crate) fn overlays(app: &mut DesktopApp, ctx: &egui::Context) {
+    tick(app, ctx);
     let Some(sheet) = app.ui.devices.sheet.clone() else {
         return;
     };
@@ -1240,16 +1270,7 @@ pub(crate) fn overlays(app: &mut DesktopApp, ctx: &egui::Context) {
             let (choice, escape) =
                 super::removal_sheet(ctx, &device, vault.as_deref(), &mut watches);
             match choice {
-                Some(Choice::Confirm) => {
-                    app.ui.devices.sheet = None;
-                    let binding = app.ui.devices.revoke_binding.take();
-                    let view = view(app);
-                    match super::chosen_watches(&view.devices, &device, &watches, binding.as_ref())
-                    {
-                        Ok(chosen) => ask_remove(app, ctx, &device, &chosen),
-                        Err(super::WatchesChanged) => app.set_err(super::WATCHES_CHANGED),
-                    }
-                }
+                Some(Choice::Confirm) => confirm_remove(app, ctx, &device, &watches),
                 Some(_) => {
                     app.ui.devices.sheet = None;
                     app.ui.devices.revoke_binding = None;

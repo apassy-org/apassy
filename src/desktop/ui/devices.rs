@@ -134,7 +134,7 @@ pub(crate) const TAILSCALE_DOWNLOAD: &str = "https://tailscale.com/download";
 pub(crate) const STARTING_FOR: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The help of the direct connection switch.
-const DIRECT_HELP: [&str; 2] = [
+pub(crate) const DIRECT_HELP: [&str; 2] = [
     "Only devices in your Tailscale network can connect. Nothing opens to the internet.",
     concat!(
         "Switching needs ",
@@ -158,12 +158,12 @@ pub(crate) const WORDS_HELP: [&str; 4] = [
     ),
 ];
 /// The help of the Wi-Fi Pairing group.
-const WIFI_HELP: [&str; 2] = [
+pub(crate) const WIFI_HELP: [&str; 2] = [
     "The iPhone app now uses Apassy Connect or the direct connection (Tailscale), on any network.",
     "Paired iPhones keep working until the removal.",
 ];
 /// The help of the requests switch.
-const REQUESTS_HELP: [&str; 3] = [
+pub(crate) const REQUESTS_HELP: [&str; 3] = [
     "End-to-end encrypted. The server sees no command or credential.",
     "Requests also reach your other devices of this vault.",
     concat!(
@@ -173,7 +173,7 @@ const REQUESTS_HELP: [&str; 3] = [
     ),
 ];
 /// The help of the feed switch.
-const SHOW_AGENTS_HELP: [&str; 3] = [
+pub(crate) const SHOW_AGENTS_HELP: [&str; 3] = [
     concat!(
         "Your iPhone and your other ",
         crate::computers!(),
@@ -189,7 +189,7 @@ const SHOW_AGENTS_HELP: [&str; 3] = [
     ),
 ];
 /// The help of the old entry line.
-const OLD_SERVER_ENTRY_HELP: [&str; 2] = [
+pub(crate) const OLD_SERVER_ENTRY_HELP: [&str; 2] = [
     concat!(
         "Approvals already go through this ",
         crate::computer!(),
@@ -1603,6 +1603,19 @@ pub(crate) enum DevicesSheet {
     Guide(GuideStep),
 }
 
+/// The one line of what a removal of `device` changes; `vault`: the vault that it syncs.
+pub(crate) fn removal_lead(device: &DeviceEntry, vault: Option<&str>) -> String {
+    match (&device.target, device.kind, vault) {
+        (Target::Linux { .. }, _, Some(vault)) => format!(
+            concat!("This ", crate::computer!(), " stops syncing {} through it."),
+            vault
+        ),
+        (_, Kind::Mac, Some(vault)) => format!("It stops syncing {vault} and seeing requests."),
+        (Target::Account(_), _, _) => "It leaves your Apassy Connect account.".to_owned(),
+        _ => "It can no longer see or answer requests.".to_owned(),
+    }
+}
+
 /// "Remove <Device>?": one line of what changes, the watches of an iPhone, and "Remove
 /// Device" in red. Cancel is the default, so Return never removes.
 pub(crate) fn removal_sheet(
@@ -1614,17 +1627,7 @@ pub(crate) fn removal_sheet(
     let mut choice = None;
     let response = kit::sheet(ctx, "devices-remove", 400.0, |ui| {
         let title = format!("Remove {}?", device.name);
-        let lead = match (&device.target, device.kind, vault) {
-            (Target::Linux { .. }, _, Some(vault)) => format!(
-                concat!("This ", crate::computer!(), " stops syncing {} through it."),
-                vault
-            ),
-            (_, Kind::Mac, Some(vault)) => {
-                format!("It stops syncing {vault} and seeing requests.")
-            }
-            (Target::Account(_), _, _) => "It leaves your Apassy Connect account.".to_owned(),
-            _ => "It can no longer see or answer requests.".to_owned(),
-        };
+        let lead = removal_lead(device, vault);
         kit::sheet_title(ui, &title, Some(&lead));
         if !watches.is_empty() {
             rows::group(ui, None, |g| {
@@ -2445,8 +2448,11 @@ pub(super) use live::{NodeCache, section, status_line};
 
 #[cfg(feature = "vault")]
 pub(crate) use live::RevokeRequest;
+/// The parts of the vault build that the native window calls (`headless/devices.rs`).
+#[cfg(feature = "vault")]
+pub(crate) use live::{act, confirm_remove, poll, route_facts, start, tick, view};
 #[cfg(all(test, feature = "vault"))]
-pub(crate) use live::{route_facts, start as guide_pick_for_test, view as view_for_test};
+pub(crate) use live::{start as guide_pick_for_test, view as view_for_test};
 
 /// The vault build: the view from the vault, the node cache, the account of Apassy
 /// Connect, and the owner check.

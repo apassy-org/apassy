@@ -24,7 +24,7 @@ use crate::desktop::companion::{Listener, QUIET_ZONE, QrModules, now};
 /// The Wi-Fi Pairing group of the open vault now: while a Wi-Fi iPhone is paired, or
 /// while the listener is on without one (so that the owner can still turn it off).
 /// `None` otherwise.
-pub(super) fn wifi_view(app: &DesktopApp) -> Option<WifiView> {
+pub(crate) fn wifi_view(app: &DesktopApp) -> Option<WifiView> {
     let devices = app.owner_ui.session.companion_devices().unwrap_or_default();
     let enabled = app
         .owner_ui

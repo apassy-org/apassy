@@ -37,7 +37,7 @@ pub(crate) mod cli_tools;
 /// The list column and the detail column of each place.
 mod columns;
 #[cfg(feature = "vault")]
-mod companion;
+pub(crate) mod companion;
 #[cfg(all(test, feature = "vault"))]
 mod companion_tests;
 /// Settings > Connect: the Apassy Connect account, plans, devices, and groups (plan s7 M2).
