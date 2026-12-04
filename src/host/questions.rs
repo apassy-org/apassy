@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -120,7 +120,6 @@ struct State {
     arrivals: BTreeMap<u64, u64>,
     next_arrival: u64,
     auto_started: BTreeSet<u64>,
-    hidden_since: Option<Instant>,
 }
 
 impl State {
@@ -186,7 +185,11 @@ impl QuestionDesk {
                         entry
                     })
                     .collect();
-                let closed = queue.ends_since(0).0.into_iter().map(closed).collect();
+                let closed = if locked {
+                    Vec::new()
+                } else {
+                    queue.ends_since(0).0.into_iter().map(closed).collect()
+                };
                 (questions, closed)
             },
         );
@@ -268,7 +271,6 @@ impl QuestionDesk {
             question: id,
             attempt,
             view: shown.to_owned(),
-            automatic,
             cancel: cancel.clone(),
         };
         let wake = Arc::clone(&self.wake);
@@ -299,7 +301,6 @@ impl QuestionDesk {
         if automatic {
             state.auto_started.insert(id);
         }
-        state.hidden_since = None;
         state.next_attempt = attempt;
         state.attempt = Some(Attempt {
             view: AttemptView {
@@ -321,8 +322,7 @@ impl QuestionDesk {
     }
 
     pub fn later(&self) {
-        let mut state = lock(&self.state);
-        state.hidden_since = Some(Instant::now());
+        let state = lock(&self.state);
         if let Some(attempt) = &state.attempt
             && !attempt.committing
         {
@@ -353,7 +353,6 @@ struct AnswerWork {
     question: u64,
     attempt: u64,
     view: String,
-    automatic: bool,
     cancel: AuthCancel,
 }
 
@@ -365,10 +364,16 @@ impl AnswerWork {
     }
 
     fn authorize(&self) -> Result<OwnerProof, OwnerAuthError> {
-        if self.cancel.is_cancelled() {
-            return Err(OwnerAuthError::Cancelled);
-        }
-        let source = if self.automatic {
+        let (automatic, answer) = {
+            let state = lock(&self.state);
+            let attempt = state
+                .attempt
+                .as_ref()
+                .filter(|attempt| attempt.view.id == self.attempt && !self.cancel.is_cancelled())
+                .ok_or(OwnerAuthError::Cancelled)?;
+            (attempt.automatic, attempt.view.answer)
+        };
+        let source = if automatic {
             LocalWindowSource::QuestionShown
         } else {
             LocalWindowSource::AllowOnceClick
@@ -381,7 +386,7 @@ impl AnswerWork {
         let expected = self.action.run().expect("an exact run").clone();
         let context = Arc::new(PromptContext {
             attempt: self.attempt,
-            question: Some(self.question),
+            question: self.question,
             deadline: self.prompt.deadline(),
             still_shown: Box::new(move || queue.is_waiting(&expected)),
         });
@@ -397,16 +402,28 @@ impl AnswerWork {
                 .clone()
                 .with_local_authenticator(Arc::new(authenticator));
             match gate.authorize_deferred(self.action.clone(), OwnerCheck::TouchId, &self.cancel) {
-                Err(OwnerAuthError::TouchIdFailed) => {
+                Err(OwnerAuthError::TouchIdFailed)
+                    if !automatic && answer == QuestionAnswer::Once =>
+                {
                     error = Some("touch_id_failed");
                     if failures < 2 {
                         continue;
                     }
                     break;
                 }
-                Err(
-                    OwnerAuthError::PassphraseRequested | OwnerAuthError::TouchIdUnavailable { .. },
-                ) => break,
+                Err(OwnerAuthError::PassphraseRequested) => {
+                    let mut state = lock(&self.state);
+                    let attempt = state
+                        .attempt
+                        .as_mut()
+                        .filter(|attempt| {
+                            attempt.view.id == self.attempt && !self.cancel.is_cancelled()
+                        })
+                        .ok_or(OwnerAuthError::Cancelled)?;
+                    attempt.automatic = false;
+                    break;
+                }
+                Err(OwnerAuthError::TouchIdUnavailable { .. }) => break,
                 result => return result,
             }
         }
@@ -448,16 +465,16 @@ impl AnswerWork {
                 .iter()
                 .find(|(run, _)| run.id == self.question)
                 .ok_or(QuestionError::NotWaiting)?;
-            if view(&entry(&current.0)) != self.view
-                || (self.automatic && pending.first() != Some(current))
-            {
-                return Err(QuestionError::Changed);
-            }
             let attempt = state
                 .attempt
                 .as_mut()
                 .filter(|attempt| attempt.view.id == self.attempt && !self.cancel.is_cancelled())
                 .ok_or(QuestionError::NotWaiting)?;
+            if view(&entry(&current.0)) != self.view
+                || (attempt.automatic && pending.first() != Some(current))
+            {
+                return Err(QuestionError::Changed);
+            }
             attempt.committing = true;
         }
         self.queue.approve(proof)?;
@@ -698,6 +715,65 @@ mod tests {
     }
 
     #[test]
+    fn passphrase_choice_allows_the_question_after_its_position_changes() {
+        use super::super::owner_prompt::{OwnerPromptEvent, PromptOutcome};
+        use zeroize::Zeroizing;
+
+        let dir = tempfile::tempdir().unwrap();
+        let passphrase = "Synthetic question passphrase";
+        let mut vault = Vault::create(&dir.path().join("test.apassy"), passphrase).unwrap();
+        vault.unlock(passphrase).unwrap();
+        let gate = OwnerGate::new(Arc::new(Mutex::new(Some(vault))), None);
+        let queue = Arc::new(ApprovalQueue::new());
+        let (first, waiter) = wait(&queue, "First", Duration::from_secs(10));
+        let mut state = State::default();
+        state.ordered(&queue);
+        let (second, other) = wait(&queue, "Second", Duration::from_secs(10));
+        let (send, events) = mpsc::channel();
+        let prompt = Arc::new(OwnerPrompt::new(Some(
+            move |event: OwnerPromptEvent<'_>| {
+                send.send(serde_json::to_value(event).unwrap()).unwrap();
+            },
+        )));
+        let desk = QuestionDesk {
+            queue: Some(Arc::clone(&queue)),
+            prompt: Arc::clone(&prompt),
+            state: Arc::new(Mutex::new(state)),
+            wake: Arc::new(|_| {}),
+        };
+        let request = AnswerRequest {
+            id: first.id,
+            view: &view(&entry(&first)),
+            answer: QuestionAnswer::Once,
+            scope: None,
+            automatic: true,
+        };
+        desk.answer(gate, false, request).unwrap();
+        let check = || events.recv_timeout(Duration::from_secs(2)).unwrap();
+        let touch_id = check();
+        assert!(prompt.finish(
+            touch_id["check_id"].as_str().unwrap(),
+            PromptOutcome::UsePassphrase
+        ));
+        let passphrase_check = check();
+        assert_eq!(passphrase_check["method"], "passphrase");
+
+        {
+            let mut state = lock(&desk.state);
+            state.arrivals.insert(first.id, u64::MAX);
+            assert_eq!(state.ordered(&queue)[0].0.id, second.id);
+        }
+        assert!(prompt.finish(
+            passphrase_check["check_id"].as_str().unwrap(),
+            PromptOutcome::Passphrase(Zeroizing::new(passphrase.to_owned()))
+        ));
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Approved);
+        desk.shutdown();
+        queue.invalidate_all();
+        assert_eq!(other.join().unwrap(), ApprovalOutcome::Invalidated);
+    }
+
+    #[test]
     fn only_a_settled_approval_applies_its_seed() {
         let dir = tempfile::tempdir().unwrap();
         let mut vault = Vault::create(&dir.path().join("test.apassy"), "Test passphrase").unwrap();
@@ -736,7 +812,6 @@ mod tests {
             question: pending.id,
             attempt: 1,
             view: view(&entry(&pending)),
-            automatic: false,
             cancel,
         };
         let proof = |action| {

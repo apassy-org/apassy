@@ -19,7 +19,7 @@ pub enum OwnerPromptEvent<'a> {
     Check {
         check_id: &'a str,
         attempt: u64,
-        question: Option<u64>,
+        question: u64,
         method: &'static str,
         title: &'a str,
         reason: &'a str,
@@ -170,7 +170,7 @@ impl OwnerPrompt {
             title: presentation.title,
             reason: presentation.reason,
             fresh: true,
-            allow_passphrase: context.question.is_some(),
+            allow_passphrase: true,
             error: presentation.error,
         });
 
@@ -257,26 +257,18 @@ struct Presentation<'a> {
 
 pub(crate) struct PromptContext {
     pub attempt: u64,
-    pub question: Option<u64>,
+    pub question: u64,
     pub deadline: Duration,
     pub still_shown: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
-pub struct PromptAuthenticator {
+pub(crate) struct PromptAuthenticator {
     prompt: Arc<OwnerPrompt>,
-    context: Option<Arc<PromptContext>>,
+    context: Arc<PromptContext>,
     error: Option<&'static str>,
 }
 
 impl PromptAuthenticator {
-    pub fn new(prompt: Arc<OwnerPrompt>) -> Self {
-        Self {
-            prompt,
-            context: None,
-            error: None,
-        }
-    }
-
     pub(crate) fn for_attempt(
         prompt: Arc<OwnerPrompt>,
         context: Arc<PromptContext>,
@@ -284,7 +276,7 @@ impl PromptAuthenticator {
     ) -> Self {
         Self {
             prompt,
-            context: Some(context),
+            context,
             error,
         }
     }
@@ -297,21 +289,8 @@ impl LocalAuthenticator for PromptAuthenticator {
         title: &str,
         cancel: &AuthCancel,
     ) -> Result<(), NativeError> {
-        let default;
-        let context = match &self.context {
-            Some(context) => context,
-            None => {
-                default = PromptContext {
-                    attempt: 0,
-                    question: None,
-                    deadline: self.prompt.deadline(),
-                    still_shown: Box::new(|| true),
-                };
-                &default
-            }
-        };
         let result = self.prompt.request(
-            context,
+            &self.context,
             Presentation {
                 title,
                 reason,
@@ -362,13 +341,21 @@ mod tests {
             (180, NativeError::Timeout(CHECK_LIMIT)),
             (0, NativeError::Cancelled),
         ] {
-            let authenticator = PromptAuthenticator::new(Arc::clone(&prompt));
+            let context = Arc::new(PromptContext {
+                attempt: 1,
+                question: 42,
+                deadline: prompt.deadline(),
+                still_shown: Box::new(|| true),
+            });
+            let authenticator =
+                PromptAuthenticator::for_attempt(Arc::clone(&prompt), context, None);
             let cancel = AuthCancel::new();
             let worker_cancel = cancel.clone();
             let worker = thread::spawn(move || {
                 authenticator.authenticate("Test reason", "Test title", &worker_cancel)
             });
             let check = events.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(check["question"], 42);
             let id = check["check_id"].as_str().unwrap();
             assert_eq!(id.len(), 32);
             assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));

@@ -1473,10 +1473,13 @@ impl ApprovalQueue {
         state.questions.remove(&id);
     }
 
-    /// End every waiting run and every decision that a run did not use yet. The
-    /// desktop app calls this when the owner locks the vault. The broker calls it
-    /// when it stops.
+    /// End every waiting run and every decision that a run did not use yet.
     pub fn invalidate_all(&self) {
+        self.invalidate(false);
+    }
+
+    /// End every waiting run and clear the panel history when the vault locks.
+    pub(crate) fn invalidate_for_vault_lock(&self) {
         self.invalidate(true);
     }
 
@@ -1502,6 +1505,9 @@ impl ApprovalQueue {
         state.questions.clear();
         state.decisions.clear();
         state.answer_devices.clear();
+        if vault_locked {
+            state.end_notes.clear();
+        }
         self.changed.notify_all();
         drop(state);
         self.notify_watchers();
@@ -2773,6 +2779,37 @@ mod tests {
             ApprovalOutcome::Invalidated
         );
         assert!(queue.pending().is_empty());
+    }
+
+    #[test]
+    fn vault_lock_clears_panel_history_and_preserves_run_ends() {
+        let queue = Arc::new(ApprovalQueue::new());
+        let wait = || {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || queue.wait_for(run(), Duration::from_secs(5), || true))
+        };
+
+        let before_lock = wait();
+        let withdrawn = wait_until_pending(&queue);
+        queue.invalidate_all();
+        assert_eq!(before_lock.join().unwrap(), ApprovalOutcome::Invalidated);
+        let (notes, cursor) = queue.ends_since(0);
+        assert_eq!(notes[0].id, withdrawn);
+        assert!(!notes[0].vault_locked);
+
+        let at_lock = wait();
+        let locked = wait_until_pending(&queue);
+        queue.invalidate_for_vault_lock();
+        assert_eq!(at_lock.join().unwrap(), ApprovalOutcome::Invalidated);
+        assert_eq!(queue.ends_since(0), (vec![], cursor + 1));
+        assert_eq!(
+            queue
+                .take_ended()
+                .iter()
+                .map(|end| end.id)
+                .collect::<Vec<_>>(),
+            [withdrawn, locked]
+        );
     }
 
     /// An approval that the run did not use yet is not valid after `invalidate_all`.

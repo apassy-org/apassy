@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use apassy::host::owner_prompt::{OwnerPrompt, OwnerPromptEvent, PromptAuthenticator};
+use apassy::host::owner_prompt::{OwnerPrompt, OwnerPromptEvent};
 use apassy::host::questions::QuestionDesk;
 use apassy::host::{Host, HostOptions, Topic};
 use serde::Deserialize;
@@ -72,14 +72,8 @@ impl MacCore {
         emit: impl FnMut(&[&str]) + Send + 'static,
         owner_check: Option<impl Fn(OwnerPromptEvent<'_>) + Send + Sync + 'static>,
     ) -> Option<Self> {
-        let mut options = serde_json::from_str::<Config>(config).ok()?.options()?;
-        let has_owner_callback = owner_check.is_some();
+        let options = serde_json::from_str::<Config>(config).ok()?.options()?;
         let owner_prompt = Arc::new(OwnerPrompt::new(owner_check));
-        if has_owner_callback {
-            options.authenticator = Some(Arc::new(PromptAuthenticator::new(Arc::clone(
-                &owner_prompt,
-            ))));
-        }
         let (messages, receiver) = mpsc::channel();
         let wake = messages.clone();
         let host = Host::start(
