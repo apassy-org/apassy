@@ -537,6 +537,7 @@ impl Vault {
                 _lock_file: dest_lock,
                 conn: None,
                 epoch,
+                instance: Default::default(),
                 delivery: Default::default(),
                 access_once: Default::default(),
                 request_memory: Default::default(),

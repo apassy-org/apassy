@@ -50,8 +50,10 @@ struct Client {
 
 impl Client {
     fn new(dir: &Path) -> Self {
-        let config =
-            CString::new(json!({"data_dir": dir, "start_broker": true}).to_string()).unwrap();
+        let config = CString::new(
+            json!({"data_dir": dir, "start_broker": true, "log_decisions": false}).to_string(),
+        )
+        .unwrap();
         let (send, events) = mpsc::channel();
         let mut sender = Box::new(send);
         // SAFETY: config lives through new. The sender lives through free.
@@ -302,6 +304,40 @@ fn check_fixture(client: &Client, name: &str, adapt: impl FnOnce(&mut Value)) ->
 fn show(request: &mut Value, question: &Value) {
     request["id"] = question["id"].clone();
     request["view"] = question["view"].clone();
+}
+
+#[test]
+fn locked_run_waits_then_uses_the_normal_question() {
+    let fixture = Fixture::new();
+    let client = &fixture.client;
+    client.ok(json!({"op":"lock"}));
+    let run = fixture.run();
+    let waiting = client.question();
+    let result = check_fixture(client, "questions_waiting_for_unlock", |_| {});
+    assert_eq!(result["result"]["vault"], "locked");
+    assert_eq!(waiting["waiting_for_unlock"], true);
+    assert_eq!(waiting["credentials"], json!([]));
+    assert_eq!(waiting["agent"], "Unverified agent");
+    assert_eq!(waiting["command"], "");
+    assert_eq!(waiting["action"], "");
+    assert_eq!(waiting["answers"]["once"], false);
+    assert!(!run.is_finished());
+    assert_eq!(
+        client.call(answer(&waiting, "once", false))["error"]["code"],
+        "locked"
+    );
+
+    client.ok(json!({"op":"unlock","passphrase":PASS}));
+    let question = client.question();
+    assert_eq!(question["waiting_for_unlock"], false);
+    assert_eq!(question["agent"], "Test agent");
+    assert_eq!(question["credentials"], json!(["Test key"]));
+    client.ok(answer(&question, "once", false));
+    let check = client.check();
+    assert_eq!(client.finish(&check, "passed")["ok"], true);
+    let done = run.join().unwrap().unwrap();
+    assert!(done.ok, "{done:?}");
+    assert_eq!(done.result.unwrap()["stdout"], "ok\n");
 }
 
 #[test]
@@ -567,6 +603,25 @@ fn closed_history_ends_at_lock_and_vault_switch() {
     assert_eq!(client.questions()["closed"], json!([]));
     client.ok(json!({"op":"unlock","passphrase":PASS}));
     assert_eq!(client.questions()["closed"], json!([]));
+}
+
+#[test]
+fn switch_from_a_locked_vault_ends_the_unlock_wait() {
+    let fixture = Fixture::new();
+    let client = &fixture.client;
+    let other = fixture.dir.path().join("locked-switch.apassy");
+    drop(Vault::create(&other, PASS).unwrap());
+    client.ok(json!({"op":"lock"}));
+    let run = fixture.run();
+    assert_eq!(client.question()["waiting_for_unlock"], true);
+    client.ok(json!({"op":"vault_open","path":other}));
+    assert_eq!(client.questions()["questions"], json!([]));
+    assert_eq!(
+        run.join().unwrap().unwrap().error.unwrap().code,
+        "approval_invalidated"
+    );
+    client.ok(json!({"op":"unlock","passphrase":PASS}));
+    assert_eq!(client.questions()["questions"], json!([]));
 }
 
 // The model is ready but cannot decide the run. The broker asks the owner and

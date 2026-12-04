@@ -194,7 +194,7 @@ pub(crate) fn owner_note(obs: &Observation) -> String {
 /// The note under "Lock after inactivity" on Linux.
 #[cfg(any(feature = "desktop", test))]
 pub(crate) fn lock_note(obs: &Observation) -> String {
-    let agents = "Agents cannot use credentials while the vault is locked.";
+    let agents = LOCKED_RUN_NOTE;
     match obs.coverage() {
         // What is not observed is listed once, in the note of "How often to ask".
         Coverage::None => format!(
@@ -212,6 +212,9 @@ pub(crate) fn lock_note(obs: &Observation) -> String {
         ),
     }
 }
+
+#[cfg(any(feature = "desktop", test))]
+pub(crate) const LOCKED_RUN_NOTE: &str = "Agent run requests wait for you to unlock the vault.";
 
 /// The device settings on Linux (`native::device_policy`): the setting values, parsed.
 #[cfg(any(target_os = "linux", test))]

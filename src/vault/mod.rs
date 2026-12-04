@@ -258,6 +258,8 @@ pub struct Vault {
     _lock_file: File,
     conn: Option<Connection>,
     epoch: [u8; 32],
+    /// Identity of the current unlock wait, stable across unlock attempts.
+    instance: std::sync::Arc<()>,
     delivery: std::sync::Arc<std::sync::RwLock<bool>>,
     access_once: access_once::Runtime,
     /// The field lists of the open credential requests (ADR 0049), in memory.
@@ -346,6 +348,7 @@ impl Vault {
             _lock_file: lock_file,
             conn: None,
             epoch,
+            instance: Default::default(),
             delivery: Default::default(),
             access_once: Default::default(),
             request_memory: Default::default(),
@@ -363,6 +366,7 @@ impl Vault {
             _lock_file: lock_file,
             conn: None,
             epoch: fresh_epoch()?,
+            instance: Default::default(),
             delivery: Default::default(),
             access_once: Default::default(),
             request_memory: Default::default(),
@@ -375,7 +379,7 @@ impl Vault {
     pub fn unlock(&mut self, passphrase: &str) -> VaultResult<()> {
         // End the previous epoch before any validation, including a refused
         // or incorrect passphrase. No old connection survives an error.
-        self.lock()?;
+        self.close_session()?;
         validate_unlock_passphrase(passphrase)?;
         let mut conn = open_working_conn_with(&self.path, passphrase, verify_vault_schema)?;
         answers::delete_answers_on_unlock(&mut conn)?;
@@ -389,6 +393,11 @@ impl Vault {
     }
 
     pub fn lock(&mut self) -> VaultResult<()> {
+        self.instance = Default::default();
+        self.close_session()
+    }
+
+    fn close_session(&mut self) -> VaultResult<()> {
         self.end_delivery();
         self.access_once = Default::default();
         #[cfg(feature = "host")]
@@ -454,6 +463,10 @@ impl Vault {
 
     pub fn epoch(&self) -> [u8; 32] {
         self.epoch
+    }
+
+    pub(crate) fn instance(&self) -> &std::sync::Arc<()> {
+        &self.instance
     }
 
     pub fn add(&mut self, draft: ItemDraft) -> VaultResult<ItemSummary> {
@@ -661,6 +674,7 @@ impl Vault {
             _lock_file: dest_lock,
             conn: None,
             epoch: fresh_epoch()?,
+            instance: Default::default(),
             delivery: Default::default(),
             access_once: Default::default(),
             request_memory: Default::default(),

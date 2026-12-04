@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rustix::io::Errno;
+use rustix::net::{SendFlags, send};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::SharedVault;
@@ -326,6 +328,8 @@ fn serve_connection(
     stop: &AtomicBool,
     operations: &super::operations::Operations,
 ) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    rustix::net::sockopt::set_socket_nosigpipe(&stream, true)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut writer = stream.try_clone()?;
@@ -356,15 +360,16 @@ fn serve_connection(
             return Ok(());
         }
         let response = match serde_json::from_slice::<WireRequest>(&line) {
-            Ok(request) => operations.handle(ctx, &request),
+            Ok(request) => {
+                operations.handle_connection(ctx, &request, &|| peer_disconnected(&writer))
+            }
             Err(_) => WireResponse::failure(
                 "bad_request",
                 "The request is not valid wire version 0 JSON.",
             ),
         };
-        // FLOW-07: a request that finds the vault locked is refused at once, as before.
-        // The queue counts it here, once per request, so the desktop app can tell the
-        // owner. Each path of a request ends here, also a tracked operation.
+        // FLOW-07: count other locked refusals so the desktop app can tell the owner.
+        // Runs that wait signal when they enter the unlock queue.
         if response
             .error
             .as_ref()
@@ -378,9 +383,39 @@ fn serve_connection(
     Ok(())
 }
 
+fn peer_disconnected(stream: &UnixStream) -> bool {
+    // A zero-byte send checks the write side without sending data, blocking,
+    // raising SIGPIPE, or treating a peer that only closed its write side as gone.
+    #[cfg(target_vendor = "apple")]
+    let flags = SendFlags::DONTWAIT;
+    #[cfg(not(target_vendor = "apple"))]
+    let flags = SendFlags::DONTWAIT | SendFlags::NOSIGNAL;
+    matches!(
+        send(stream, &[], flags),
+        Err(Errno::PIPE | Errno::CONNRESET | Errno::NOTCONN)
+    )
+}
+
 fn write_response(stream: &mut UnixStream, response: &WireResponse) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(response).map_err(io::Error::other)?;
     bytes.push(b'\n');
     stream.write_all(&bytes)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlock_wait_detects_disconnect_and_preserves_a_reading_peer() {
+        let (server, agent) = UnixStream::pair().unwrap();
+        #[cfg(target_vendor = "apple")]
+        rustix::net::sockopt::set_socket_nosigpipe(&server, true).unwrap();
+        assert!(!peer_disconnected(&server));
+        agent.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!peer_disconnected(&server));
+        drop(agent);
+        assert!(peer_disconnected(&server));
+    }
 }
