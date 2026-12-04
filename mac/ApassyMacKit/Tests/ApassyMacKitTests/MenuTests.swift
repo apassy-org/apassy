@@ -267,10 +267,18 @@ func quickAccessShowsVaultState(state: Session.State, expected: QuickAccessModel
     let second = try await nextItemCheck(&events)
     for _ in 0..<100 where model.itemEdit.ownerCheck == nil { await Task.yield() }
     #expect(model.state == .checking(second))
+    await model.itemEdit.cancel(checkID: second.checkID)
+    #expect(model.state == .results)
+    #expect(model.isOpen)
+
+    await model.copyPrimary()
+    let third = try await nextItemCheck(&events)
+    for _ in 0..<100 where model.itemEdit.ownerCheck == nil { await Task.yield() }
+    #expect(model.state == .checking(third))
     model.close()
     #expect(model.state == .idle)
-    var attempt = try await core.itemAttempt(second.attempt)
-    for _ in 0..<100 where attempt.state == .checking { attempt = try await core.itemAttempt(second.attempt) }
+    var attempt = try await core.itemAttempt(third.attempt)
+    for _ in 0..<100 where attempt.state == .checking { attempt = try await core.itemAttempt(third.attempt) }
     #expect(attempt.state == .failed)
     #expect(attempt.clearIn == nil)
 }

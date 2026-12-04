@@ -35,7 +35,8 @@ public final class QuickAccessModel {
         guard copyID != nil else { return baseState }
         if let check = itemEdit.ownerCheck { return .checking(check) }
         switch itemEdit.status {
-        case .idle, .starting: return .copying(nil)
+        case .idle: return baseState
+        case .starting: return .copying(nil)
         case .checking(let attempt): return .copying(attempt)
         case .done(let attempt): return .copied(attempt.clearIn)
         case .failed(let message): return .failed(.internal(message))
@@ -104,9 +105,9 @@ public final class QuickAccessModel {
             activeIndex = 0
             search(debounce: false, cancelOwnerCheck: true)
         } else if event.topics.contains("items") {
-            if copyID != nil {
-                if isCopying { await itemEdit.receive(event) }
-            } else if baseState != .searching {
+            if isCopying {
+                await itemEdit.receive(event)
+            } else if (copyID == nil || itemEdit.status == .idle) && baseState != .searching {
                 search(debounce: false)
             }
         }
@@ -119,7 +120,7 @@ public final class QuickAccessModel {
         clearCopyStatus()
         let id = UUID()
         copyID = id
-        baseState = .results
+        baseState = .copying(nil)
         await itemEdit.select(id: result.id, revision: result.revision)
         guard copyID == id else { return }
         guard let actions = itemEdit.actions, let field = result.primaryField(in: actions) else {
@@ -127,6 +128,7 @@ public final class QuickAccessModel {
             baseState = .failed(.notOffered)
             return
         }
+        baseState = .results
         await itemEdit.copy(id: result.id, revision: result.revision, field: field, session: snapshot.session)
     }
 
@@ -138,6 +140,7 @@ public final class QuickAccessModel {
         clearCopyStatus()
         let id = UUID()
         copyID = id
+        baseState = .copying(nil)
         do {
             let current = try await core.quickSearch(query: query)
             guard copyID == id else { return }
