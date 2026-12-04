@@ -1,11 +1,11 @@
 # Desktop UI
 
 Date: 2026-09-27; the window of ADR 0026 on 2026-10-12; main-flow changes on 2026-10-17.
-Scope: the layout and the design system of the desktop app (`src/desktop/ui.rs`, `src/desktop/ui/`, `src/desktop/learning_ui.rs`). Fresh owner checks remain required. Authenticated desktop Copy adds the deliberate clipboard disclosure accepted in [ADR 0027](../adr/0027-owner-desktop-copy.md). See [native app](native-app.md), sections A4 and F1 to F10.
+Scope: the layout and the design system of the egui desktop app (`src/desktop/ui.rs`, `src/desktop/ui/`, `src/desktop/learning_ui.rs`): the Linux window. Since [ADR 0050](../adr/0050-native-mac-window.md) stage 5 the Mac window is SwiftUI (`macos/ApassyMac`). Fresh owner checks remain required. Authenticated desktop Copy adds the deliberate clipboard disclosure accepted in [ADR 0027](../adr/0027-owner-desktop-copy.md). See [native app](native-app.md), sections A4 and F1 to F10.
 
 ## 1. Design
 
-The app follows SwiftUI on macOS, drawn with eframe/egui 0.36.2 (ADR 0001). It is not a SwiftUI app. [ADR 0050](../adr/0050-native-mac-window.md) moves the Mac window to SwiftUI over the same backend, in stages; until stage 5 this egui window ships.
+The Mac window is a SwiftUI app over the same Rust backend in the same process ([ADR 0050](../adr/0050-native-mac-window.md)): `macos/ApassyMac`, shipped as `Apassy.app/Contents/MacOS/apassy` (scripts/build-app.sh), with the system's split view, toolbar, lists, grouped forms, sheets, and menus. Its views follow the same screens and flows, with system components in place of the hand-made ones below (`docs/design/native-mac-window-brief.md`). The rest of this document describes the egui window, the Linux window (ADR 0041): it follows SwiftUI on macOS, drawn with eframe/egui 0.36.2 (ADR 0001).
 
 - The window has a transparent title bar and three columns, as Mail and 1Password ([ADR 0026](../adr/0026-simple-app.md), the approved [mockup](../design/app-v2-mockup.html)): the sidebar, the list, and the detail. The toolbars of the list and the detail (52 points) hold the title bar. A drag on them moves the window. A double click zooms it.
 - Text is 13 pt, controls are 28 points high. The list is white, the detail light gray (`#f6f6f7`) behind white groups, the sidebar `#ececef`. The selected row of a list has the accent fill. A credential shows the tile of its provider (Stripe, GitHub, Postgres…) or of its kind. The one red mark is Production.

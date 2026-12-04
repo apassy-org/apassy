@@ -2,7 +2,8 @@
 
 Date: 2026-12-04.
 Status: PROPOSED. The owner chose this option on 2026-12-04 ("do it"). Stage 1 is built as a
-preview app. No release or publication is authorized by this ADR.
+preview app. The packaging of stage 5 (the SwiftUI app as the shipped bundle) is built, not
+released. No release or publication is authorized by this ADR.
 
 ## Context
 
@@ -59,16 +60,43 @@ from ten pieces": it must look professional and native.
 | 2 | Owner checks (Touch ID helper in the signed bundle), Reveal and Copy, editing, folder actions, archive, Undo | |
 | 3 | Decisions and Agents, notifications, the question window; a push from the backend replaces the 1-second state read | |
 | 4 | Settings: vault, sync, devices, bouncer, tools, updates; import and backup | |
-| 5 | The Swift app becomes `Apassy.app/Contents/MacOS/apassy` (scripts/build-app.sh); egui leaves the macOS build | |
+| 5 | The Swift app becomes `Apassy.app/Contents/MacOS/apassy` (scripts/build-app.sh); egui leaves the macOS bundle | built: see "Stage 5" |
 
-Until stage 5 the egui window is the shipped Mac window, and the preview is not a release
+Before stage 5 the egui window was the shipped Mac window. The preview is not a release
 component. Its version follows the repository version (`MARKETING_VERSION`, and the crate in
 `scripts/check-release-versions.py`).
 
-### 4. Linux
+### 4. Stage 5: the shipped bundle
+
+- `macos/ApassyMac/project.yml` has two targets of the same sources: `ApassyMac` ("Apassy
+  Preview", `com.wydrox.apassy.native-preview`, for development) and `Apassy` (the shipped app:
+  `com.wydrox.apassy`, executable `apassy`, `packaging/Info.plist` and its icon).
+- One executable is the window and the command line. `Main.swift` passes a command to
+  `apassy_desktop_cli_main` (`crates/apassy-desktop-core`), which mirrors `main` of
+  `crates/apassy-app` without the window: hardening first, `apassy owner`, the node commands
+  (`serve`, `up`, `pair`, `team`), `--smoke-test`, `--notify-check`, and `apassy::cli::run`
+  (`setup` included, which the backend runs as `<current exe> setup`). Without a command, or
+  with only the arguments of a window launch (`-psn_…`, `-NS…`, `-Apple…`, `-Apassy…`), it starts
+  the window. The "Apassy Is Open" guard is only for the preview: the shipped app is that bundle.
+- `scripts/build-app.sh` builds the Rust tools, then the SwiftUI app with the release backend
+  (`APASSY_MAC_SCHEME=Apassy scripts/build-mac-native.sh`), and takes its executable as
+  `Contents/MacOS/apassy`; the layout, the helpers, the signatures, and the checks stay. The CI
+  job `release-binaries` puts the same executable into the release artifact as `apassy`.
+- The signature checks hold because the main executable keeps its path, its identifier
+  (`com.wydrox.apassy`, from the bundle signature), and the team: the helpers' caller check
+  (`native/ApassyHelper/Caller.swift`), the browser guard's check of the app on the socket
+  (main executable `Contents/MacOS/apassy`), the app's check of its helpers
+  (`src/native/child_trust.rs`, `crates/apassy-spawn`: the kernel's cdhash and signature of the
+  running process, whatever its language), and the updater's Developer ID requirement
+  (`src/desktop/update/system.rs`).
+- egui stays the Linux window. Its code still compiles on macOS (tests, `cargo clippy -p
+  apassy-app`), and the static backend still links eframe through `apassy/desktop`; removing
+  egui from the macOS build is later work.
+
+### 5. Linux
 
 Linux keeps the egui window (ADR 0041) until the owner decides otherwise. After stage 5 the
-egui UI is Linux-only.
+egui UI ships only on Linux.
 
 ## The preview of stage 1
 
@@ -82,7 +110,8 @@ egui UI is Linux-only.
   vault. `-ApassyDemo` (and `-ApassyDemoUnlocked`) runs the window on synthetic data in memory,
   without the backend; a build without the backend has only the demo.
 - Ad hoc signing has no Touch ID helper and no Keychain unlock (they answer only the signed
-  Apassy app): the passphrase unlocks. No owner check is offered, so values stay hidden.
+  Apassy app): the passphrase unlocks. No owner check is offered, so values stay hidden. The
+  shipped app (stage 5) has them: `scripts/build-app.sh` signs it as before.
 
 ## What this does not protect
 
