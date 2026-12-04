@@ -20,7 +20,7 @@ pub use crate::agent_hosts::sibling;
 #[cfg(feature = "vault")]
 use crate::agent_hosts::write::stage_connection;
 #[cfg(all(test, feature = "vault"))]
-use crate::agent_hosts::write::{apply_files_checked, codex_append_is_valid, write_wrapper};
+use crate::agent_hosts::write::{apply_files_checked, write_wrapper};
 use crate::agent_hosts::write::{
     claude_server_present, claude_timeout, codex_section, codex_section_present, hook_entry,
     managed_token, merge_hook, merge_hook_checked, migrate_codex_timeout, quote,
