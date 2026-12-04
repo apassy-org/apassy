@@ -333,7 +333,9 @@ private struct DeclarationSheet: View {
                         Text(hint).foregroundStyle(.orange)
                     }
                 }
-                .pickerStyle(.segmented)
+                // A pop-up menu, as the Environment of the credential's page: segments
+                // wrapped under a label with a hint and jumped when the hint came.
+                .pickerStyle(.menu)
             }
         } footer: {
             Text("A command that sends the secret of this credential to a host outside the known hosts of its provider and the global list waits for you.")
