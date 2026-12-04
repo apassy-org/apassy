@@ -557,21 +557,9 @@ struct DecisionActionBar<Content: View>: View {
     }
 }
 
-// MARK: - Commands and scenes
+// MARK: - Scenes
 
-/// The menu commands of Decisions.
-struct DecisionsCommands: Commands {
-    let model: AppModel
-
-    var body: some Commands {
-        CommandGroup(after: .sidebar) {
-            Button("Decisions") { model.place = .decisions }
-                .keyboardShortcut("2")
-                .disabled(!model.isOpen)
-            Divider()
-        }
-    }
-}
+// The menu command of Decisions (⌘2) is in `AppMenuCommands`.
 
 /// The scenes of Decisions besides the main window: the floating question window
 /// (ADR 0030), above the windows of every app.

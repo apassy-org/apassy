@@ -31,6 +31,7 @@ struct MainView: View {
             NewCredentialView()
         }
         .agentsSheets()
+        .focusedSceneValue(\.apassyWindow, model)
     }
 }
 
@@ -91,23 +92,6 @@ private struct SidebarView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
-        }
-    }
-}
-
-/// The commands of the credentials.
-struct VaultCommands: Commands {
-    let model: AppModel
-
-    var body: some Commands {
-        CommandGroup(after: .newItem) {
-            Button("New Credential…") {
-                if case .decisions = model.place { model.place = .allCredentials }
-                if case .agents = model.place { model.place = .allCredentials }
-                model.vault.showingNew = true
-            }
-            .keyboardShortcut("n")
-            .disabled(!model.isOpen)
         }
     }
 }

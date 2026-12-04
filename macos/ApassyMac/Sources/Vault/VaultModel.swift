@@ -51,6 +51,10 @@ final class VaultModel {
     var confirmingPasskey: ItemDetail?
     /// "Show History" of the ⋯ menu, for the selected credential.
     var showingHistory = false
+    /// The Share sheet (`ShareSheet`) of a credential or a folder.
+    var sharing: ShareTarget?
+    /// Find (⌘F): the search field of the list takes the focus.
+    var searchFocused = false
     @ObservationIgnored private var summary: JSONValue?
     @ObservationIgnored private var demoStarted = false
 
@@ -72,6 +76,7 @@ final class VaultModel {
         confirmingArchive = nil
         confirmingPasskey = nil
         showingHistory = false
+        sharing = nil
         summary = nil
     }
 
@@ -440,7 +445,8 @@ final class VaultModel {
 
     /// `-ApassyDemoSelect <id>`, `-ApassyDemoSelectMany`, `-ApassyDemoFolder <uuid>`,
     /// `-ApassyDemoEdit`, `-ApassyDemoReveal`, `-ApassyDemoHistory`, `-ApassyDemoFilter
-    /// archived|conflicts`: open the window in one state, for the snapshot tool.
+    /// archived|conflicts`, `-ApassyDemoShare`: open the window in one state, for the
+    /// snapshot tool.
     private func startDemo() async {
         demoStarted = true
         let arguments = CommandLine.arguments
@@ -461,5 +467,6 @@ final class VaultModel {
         guard let id = selection.first else { return }
         if arguments.contains("-ApassyDemoEdit") { await openEdit(id) }
         if arguments.contains("-ApassyDemoReveal"), let detail { await toggleReveal(detail) }
+        if arguments.contains("-ApassyDemoShare") { sharing = .item(id) }
     }
 }

@@ -694,19 +694,4 @@ struct CopyPlainButton: View {
     }
 }
 
-// MARK: - Commands
-
-/// The menu commands of Agents.
-struct AgentsCommands: Commands {
-    let model: AppModel
-
-    var body: some Commands {
-        CommandGroup(after: .newItem) {
-            Button("Connect an Agent…") {
-                model.place = .agents
-                model.agents.showingConnect = true
-            }
-            .disabled(!model.isOpen)
-        }
-    }
-}
+// The menu commands of Agents ("Connect an Agent…", ⌘3) are in `AppMenuCommands`.
