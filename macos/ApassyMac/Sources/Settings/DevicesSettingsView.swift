@@ -455,5 +455,11 @@ struct DeviceRow: View {
             }
         }
         .padding(.leading, device.under ? 34 : 0)
+        // The row's action in its context menu too, as the device rows of Settings › Connect.
+        .contextMenu {
+            if !device.waiting, device.button != nil {
+                Button("Remove \(device.name)…", action: remove)
+            }
+        }
     }
 }

@@ -57,8 +57,12 @@ final class SettingsUITests: UITestCase {
         let sheet = settingsWindow.sheets.firstMatch
         XCTAssertTrue(text(in: sheet, "Add a Device").waitForExistence(timeout: 3))
         shot("settings: add a device")
-        sheet.buttons.matching(NSPredicate(format: "label CONTAINS 'iPhone'")).firstMatch.click()
-        let confirm = sheet.buttons["Confirm…"]
+        // The kind is a radio group (iPhone first, chosen), then Continue; Return is Continue.
+        let iPhone = sheet.radioButtons.matching(NSPredicate(format: "label CONTAINS 'iPhone'")).firstMatch
+        XCTAssertTrue(iPhone.exists, "the kinds are radio buttons")
+        iPhone.click()
+        app.typeKey(.return, modifierFlags: [])
+        let confirm = sheet.buttons["Confirm"]
         XCTAssertTrue(confirm.waitForExistence(timeout: 15), "the synthetic device answers")
         shot("settings: safety words")
         confirm.click()

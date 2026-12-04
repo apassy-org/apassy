@@ -91,47 +91,29 @@ private struct Countdown<Content: View>: View {
 
 // MARK: Step 1, the guide, the removal
 
+/// The kind of device as a radio group, then Continue (Return): an assistant's first step
+/// on the Mac, not a list of rows that push.
 private struct ChooseStep: View {
     let model: DevicesModel
     let sheet: DevicesSheet
+    @State private var kind: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             SheetHead(title: sheet.title ?? "Add a Device", lead: sheet.text)
-            VStack(spacing: 0) {
+            Picker("Device", selection: $kind) {
                 ForEach(sheet.kinds ?? [], id: \.self) { kind in
-                    Button {
-                        Task { await model.add(kind.code) }
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: symbol(kind.code)).font(.title2).frame(width: 28)
-                            Text(kind.label)
-                            Spacer()
-                            Image(systemName: "chevron.right").foregroundStyle(.tertiary)
-                        }
-                        .padding(.vertical, 10).padding(.horizontal, 12)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    if kind != sheet.kinds?.last { Divider().padding(.leading, 52) }
+                    Text(kind.label).tag(Optional(kind.code))
                 }
             }
-            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { Task { await model.closeSheet() } }
-                    .keyboardShortcut(.cancelAction)
-            }
+            .pickerStyle(.radioGroup)
+            .labelsHidden()
+            SheetButtons(label: "Continue", enabled: kind != nil, go: {
+                if let kind { Task { await model.add(kind) } }
+            }, cancel: { Task { await model.closeSheet() } })
         }
         .padding(20)
-    }
-
-    private func symbol(_ code: String) -> String {
-        switch code {
-        case "iphone": "iphone"
-        case "watch": "applewatch"
-        default: "laptopcomputer"
-        }
+        .onAppear { kind = kind ?? sheet.kinds?.first?.code }
     }
 }
 
@@ -282,31 +264,23 @@ private struct AddDeviceSheet: View {
                     if let qr = sheet.qr {
                         QRCodeView(text: qr).frame(maxWidth: .infinity)
                     }
-                    VStack(spacing: 8) {
+                    Form {
                         if let link = sheet.link {
-                            HStack {
-                                Text("Link")
-                                Spacer()
-                                Text(verbatim: link).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
-                                if sheet.copy == true {
-                                    Button("Copy") { Task { await model.link("copy") } }
-                                        .help("Copy the link. It works once, for 10 minutes.")
+                            LabeledContent("Link") {
+                                HStack {
+                                    Text(verbatim: link).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                                    if sheet.copy == true {
+                                        Button("Copy") { Task { await model.link("copy") } }
+                                            .help("Copy the link. It works once, for 10 minutes.")
+                                    }
                                 }
                             }
-                            Divider()
                         }
-                        if let left {
-                            HStack {
-                                Text("Expires in")
-                                Spacer()
-                                Text(String(format: "%d:%02d", left / 60, left % 60))
-                                    .monospacedDigit()
-                            }
+                        if let expiresAt = sheet.expiresAt {
+                            ExpiryRow(expires: Date(timeIntervalSince1970: expiresAt))
                         }
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(10)
-                    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
+                    .sheetForm()
                     if sheet.waiting == true, sheet.error == nil {
                         Label { Text("Waiting for the other device…") } icon: { ProgressView().controlSize(.small) }
                             .foregroundStyle(.secondary)
@@ -333,7 +307,7 @@ private struct AddDeviceSheet: View {
                 Spacer()
                 Button("Cancel", role: .cancel) { Task { await model.closeSheet() } }
                     .keyboardShortcut(.cancelAction)
-                Button("Confirm…") {
+                Button("Confirm") {
                     if let id = sheet.asking?.id { Task { await model.link("confirm", ["id": .number(Double(id))]) } }
                 }
                 .keyboardShortcut(.defaultAction)
@@ -346,7 +320,7 @@ private struct AddDeviceSheet: View {
         Group {
             VStack(spacing: 8) {
                 Image(systemName: sheet.good == false ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                    .font(.system(size: 36))
+                    .font(.largeTitle).imageScale(.large)
                     .foregroundStyle(sheet.good == false ? .orange : .green)
                 Text(sheet.title ?? "").font(.title3.weight(.semibold)).multilineTextAlignment(.center)
                 ForEach(sheet.lines ?? [], id: \.self) { line in
@@ -359,7 +333,7 @@ private struct AddDeviceSheet: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Also remove the older \(older.kind) “\(older.name)”?")
                     HStack {
-                        Button("Remove…") { Task { await model.link("older", ["remove": true]) } }
+                        Button("Remove", role: .destructive) { Task { await model.link("older", ["remove": true]) } }
                         Button("Keep") { Task { await model.link("older", ["remove": false]) } }
                     }
                 }
@@ -405,7 +379,7 @@ private struct AddDeviceSheet: View {
     private var moved: some View {
         Group {
             VStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill").font(.system(size: 36)).foregroundStyle(.green)
+                Image(systemName: "checkmark.circle.fill").font(.largeTitle).imageScale(.large).foregroundStyle(.green)
                 Text(sheet.title ?? "").font(.title3.weight(.semibold))
                 ForEach(sheet.lines ?? [], id: \.self) { Text($0).foregroundStyle(.secondary) }
             }
@@ -427,7 +401,7 @@ private struct AddDeviceSheet: View {
     private var oldEntry: some View {
         Group {
             VStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 36)).foregroundStyle(.orange)
+                Image(systemName: "exclamationmark.triangle.fill").font(.largeTitle).imageScale(.large).foregroundStyle(.orange)
                 Text(sheet.title ?? "").font(.title3.weight(.semibold))
                 ForEach(sheet.lines ?? [], id: \.self) { Text($0).foregroundStyle(.secondary).multilineTextAlignment(.center) }
             }
@@ -526,7 +500,7 @@ private struct TeamSheet: View {
                 Spacer()
                 Button("Cancel", role: .cancel) { Task { await model.closeSheet() } }
                     .keyboardShortcut(.cancelAction)
-                Button(joining ? "Join…" : "Connect…") {
+                Button(joining ? "Join" : "Connect") {
                     let fields: [String: JSONValue] = joining
                         ? ["action": "join", "link": .string(link), "device": .string(name)]
                         : ["action": "connect", "url": .string(url), "device": .string(name)]
