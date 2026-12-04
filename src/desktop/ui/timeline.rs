@@ -65,7 +65,7 @@ pub(super) fn moved_detail(detail: &str) -> String {
 }
 
 /// The text, the detail line, and the tone of one history event.
-fn event_text(event: &ItemEvent) -> (String, Option<String>, Tone) {
+pub(crate) fn event_text(event: &ItemEvent) -> (String, Option<String>, Tone) {
     let detail = || Some(event.detail.clone()).filter(|detail| !detail.is_empty());
     match event.kind {
         ItemEventKind::Created => ("Added".to_owned(), None, Tone::Accent),

@@ -67,7 +67,7 @@ pub(super) fn until_next_second(now: SystemTime) -> Duration {
 /// detail has the label of a one-time password, or its stored value is an explicit
 /// `otpauth://totp` link under any label. The page keeps the label as the owner typed it
 /// and never gets the seed.
-pub(super) fn is_otp_detail(detail: &DetailLine) -> bool {
+pub(crate) fn is_otp_detail(detail: &DetailLine) -> bool {
     detail.hidden && detail.totp
 }
 
@@ -78,7 +78,7 @@ fn is_otp_draft(detail: &DetailDraft) -> bool {
 /// A visible custom detail that holds a setup key: it has the label of a one-time
 /// password, or its value is an explicit `otpauth://totp` link. The page does not draw its
 /// value. A visible detail with another label and another value is an ordinary detail.
-pub(super) fn exposes_setup_key(detail: &DetailLine) -> bool {
+pub(crate) fn exposes_setup_key(detail: &DetailLine) -> bool {
     !detail.hidden
         && detail
             .value
@@ -145,18 +145,18 @@ pub(super) fn is_locked_hidden(detail: &DetailDraft) -> bool {
 
 /// A code for the screen.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Code {
+pub(crate) struct Code {
     /// The digits, with no space.
-    pub(super) digits: String,
+    pub(crate) digits: String,
     /// Seconds until the code changes.
-    pub(super) left: u64,
+    pub(crate) left: u64,
     /// The length of one code period, in seconds.
-    pub(super) period: u64,
+    pub(crate) period: u64,
 }
 
 impl Code {
     /// The code of `seed` at `unix` seconds.
-    pub(super) fn at(seed: &str, unix: u64) -> Result<Self, OtpError> {
+    pub(crate) fn at(seed: &str, unix: u64) -> Result<Self, OtpError> {
         let totp = Totp::parse(seed)?;
         let (digits, left) = totp.code_at(unix);
         Ok(Self {
@@ -167,7 +167,7 @@ impl Code {
     }
 
     /// The digits in two groups: "482 913".
-    pub(super) fn grouped(&self) -> String {
+    pub(crate) fn grouped(&self) -> String {
         let (head, tail) = self.digits.split_at(self.digits.len().div_ceil(2));
         format!("{head} {tail}")
     }
@@ -252,7 +252,7 @@ impl CodeRows {
 }
 
 /// When Apassy clears a copied code from the clipboard.
-pub(super) fn clipboard_note() -> String {
+pub(crate) fn clipboard_note() -> String {
     format!(
         "Apassy clears a copied code from the clipboard after {} to {} seconds if it still holds the code.",
         MIN_CLEAR.as_secs(),
@@ -541,7 +541,7 @@ fn unique_label(form: &ItemDraft) -> String {
 
 /// The check before a save. A typed one-time password must be a TOTP setting that
 /// Apassy can read. Returns the message for the owner.
-pub(super) fn check_form(form: &ItemDraft, secrets: &SecretForm) -> Result<(), String> {
+pub(crate) fn check_form(form: &ItemDraft, secrets: &SecretForm) -> Result<(), String> {
     for (index, detail) in form.details.iter().enumerate() {
         let typed = secrets.details.get(index).map_or("", String::as_str);
         if is_otp_draft(detail) && !typed.trim().is_empty() {

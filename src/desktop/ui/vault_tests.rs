@@ -1742,11 +1742,11 @@ fn always_ask_turns_on_at_once_and_off_after_the_owner_check() {
     };
     let details = app.owner_ui.session.details(id).expect("details");
     let ctx = egui::Context::default();
-    super::items::set_always_ask(&mut app, &ctx, &details, true);
+    super::items::set_always_ask(&mut app, Some(&ctx), &details, true);
     assert!(app.owner.check.is_none(), "turning it on needs no check");
     assert!(always_ask(&app));
 
-    super::items::set_always_ask(&mut app, &ctx, &details, false);
+    super::items::set_always_ask(&mut app, Some(&ctx), &details, false);
     let check = app.owner.check.as_ref().expect("the owner check opens");
     assert!(
         matches!(&check.request, OwnerRequest::AlwaysAskOff { item_id, .. } if *item_id == id),
