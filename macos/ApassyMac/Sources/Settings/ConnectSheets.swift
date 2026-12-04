@@ -634,11 +634,13 @@ private struct AddDeviceView: View {
     var body: some View {
         SheetHead(title: "Add a Device",
                   lead: "On the other device, open Apassy and choose Add This Mac… in Settings › Connect, then paste this code, or scan it with the iPhone app.")
+        // Laid out as the Share Code sheet: a centered column grew wider than the sheet
+        // and clipped the lead.
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let expired = context.date >= expires
-            VStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 12) {
                 if !code.isEmpty, !expired {
-                    QRCodeView(text: code, side: 150)
+                    QRCodeView(text: code, side: 150).frame(maxWidth: .infinity)
                 }
                 LabeledContent("Code") {
                     HStack {
@@ -648,21 +650,13 @@ private struct AddDeviceView: View {
                             .help("Copy the code. The clipboard clears in 2 minutes.")
                     }
                 }
-                if expired {
-                    Label("The code expired.", systemImage: "clock.badge.exclamationmark").foregroundStyle(.orange)
-                } else {
-                    LabeledContent("Expires in") {
-                        Text(timerInterval: context.date...max(context.date, expires), countsDown: true)
-                            .monospacedDigit()
-                    }
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Waiting for the other device…").foregroundStyle(.secondary)
-                    }
-                }
-                HStack {
+                ExpiryRow(expires: expires)
+                HStack(spacing: 8) {
                     if expired {
                         Button("New Code") { choose("try_again") }
+                    } else {
+                        ProgressView().controlSize(.small)
+                        Text("Waiting for the other device…").foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button("Cancel") { choose("cancel") }.keyboardShortcut(.cancelAction)
@@ -799,7 +793,9 @@ private struct InviteView: View {
 
     var body: some View {
         SheetHead(title: sheet.group == "team" ? "Invite to Your Team" : "Invite to Your Family",
-                  lead: sheet.link == nil ? nil : "Send this link to the person. It works once. You confirm them here.")
+                  lead: sheet.link == nil
+                      ? "Apassy makes a link for one person. It works once, and you confirm the person here."
+                      : "Send this link to the person. It works once. You confirm them here.")
         if let link = sheet.link {
             Form {
                 LabeledContent("Link") {
@@ -875,7 +871,7 @@ private struct JoinGroupForm: View {
 
     var body: some View {
         SheetHead(title: "Join a Family or Team", lead: "Paste the invite link that the organizer sent you.")
-        TextField("Invite link", text: $link, prompt: Text("https://apassy.wyderka.cc/connect/join#…"))
+        TextField("Invite link", text: $link, prompt: Text(verbatim: "https://apassy.wyderka.cc/connect/join#…"))
             .textFieldStyle(.roundedBorder)
             .font(.body.monospaced())
             .focused($focused)
@@ -1108,6 +1104,7 @@ struct StoreJoinView: View {
     @State private var name = ""
     @State private var failure: String?
     @State private var working = false
+    @FocusState private var focused: Bool
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
@@ -1127,14 +1124,16 @@ struct StoreJoinView: View {
         if store.kind == "ready" {
             Grid(alignment: .leading, verticalSpacing: 8) {
                 GridRow {
-                    Text("Vault Passphrase").gridColumnAlignment(.trailing)
-                    SecureField("Vault Passphrase", text: $passphrase)
+                    Text("Vault passphrase").gridColumnAlignment(.trailing)
+                    SecureField("Vault passphrase", text: $passphrase, prompt: Text("Required"))
                         .labelsHidden()
+                        .focused($focused)
                         .onSubmit(open)
+                        .onAppear { focused = true }
                 }
                 GridRow {
-                    Text("Name on This Mac")
-                    TextField("Name on This Mac", text: $name, prompt: Text(store.team))
+                    Text("Name on this Mac")
+                    TextField("Name on this Mac", text: $name, prompt: Text(store.team))
                         .labelsHidden()
                 }
             }
