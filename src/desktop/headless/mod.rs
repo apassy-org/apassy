@@ -16,9 +16,8 @@
 //! The backend tells the window that something changed through the `wake` callback (an
 //! egui repaint request); `state.changes` counts them, so a view reloads only after one.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -47,6 +46,34 @@ const TICK: Duration = Duration::from_millis(100);
 /// Called on the backend thread when the window should read `state` again.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// The window's wake until the host stops. Worker threads keep the egui context (and so
+/// its repaint callback) past the backend thread; after [`WakeGate::close`] returns, the
+/// wake is never called again, so the window may free what it captured.
+#[derive(Clone)]
+struct WakeGate(Arc<Mutex<Option<Wake>>>);
+
+impl WakeGate {
+    fn new(wake: Option<Wake>) -> Self {
+        Self(Arc::new(Mutex::new(wake)))
+    }
+
+    /// The lock is held during the call: `close` waits for a wake that runs.
+    fn wake(&self) {
+        if let Some(wake) = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            wake();
+        }
+    }
+
+    fn close(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 enum Job {
     Call(Zeroizing<String>, mpsc::Sender<String>),
     Stop,
@@ -57,20 +84,25 @@ enum Job {
 pub struct Host {
     jobs: mpsc::Sender<Job>,
     thread: Option<JoinHandle<()>>,
+    wake: WakeGate,
 }
 
 impl Host {
-    /// Start the backend on its own thread, with the options of the app binary.
+    /// Start the backend on its own thread, with the options of the app binary. `wake`
+    /// is never called after the host is dropped.
     pub fn start(options: RunOptions, wake: Option<Wake>) -> Self {
         crate::decision_log::enable(crate::decision_log::default_path());
         let (jobs, inbox) = mpsc::channel::<Job>();
+        let wake = WakeGate::new(wake);
+        let gate = wake.clone();
         let thread = std::thread::Builder::new()
             .name("apassy-desktop".to_owned())
-            .spawn(move || run(options, wake, &inbox))
+            .spawn(move || run(options, gate, &inbox))
             .expect("start the desktop thread");
         Self {
             jobs,
             thread: Some(thread),
+            wake,
         }
     }
 
@@ -92,13 +124,14 @@ impl Drop for Host {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        self.wake.close();
     }
 }
 
 /// The repaint requests of the backend: each one is a change for the window.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 
-fn run(options: RunOptions, wake: Option<Wake>, inbox: &mpsc::Receiver<Job>) {
+fn run(options: RunOptions, wake: WakeGate, inbox: &mpsc::Receiver<Job>) {
     let ctx = egui::Context::default();
     ctx.set_request_repaint_callback(move |info| {
         // A delayed request is a timer of a view: the steps of `run` cover it.
@@ -106,12 +139,12 @@ fn run(options: RunOptions, wake: Option<Wake>, inbox: &mpsc::Receiver<Job>) {
             return;
         }
         CHANGES.fetch_add(1, Ordering::Relaxed);
-        if let Some(wake) = &wake {
-            wake();
-        }
+        wake.wake();
     });
     let mut app = DesktopApp::with_context(&ctx, options);
     let started = std::time::Instant::now();
+    // The areas keep the context for their calls: the first call may come before a tick.
+    tick(&mut app, &ctx);
     loop {
         match inbox.recv_timeout(TICK) {
             Ok(Job::Call(request, reply)) => {
@@ -127,7 +160,8 @@ fn run(options: RunOptions, wake: Option<Wake>, inbox: &mpsc::Receiver<Job>) {
 }
 
 /// egui calls the repaint callback again only after a pass, and moves the time of its
-/// input (the Bouncer cache reads it) only with a pass: an empty one after each step.
+/// input (auto-lock reads it) only with a pass: an empty one after each step. The Bouncer
+/// cache has its own clock ([`clock`]).
 pub(super) fn settle(ctx: &egui::Context, started: std::time::Instant) {
     let input = egui::RawInput {
         time: Some(started.elapsed().as_secs_f64()),
@@ -139,6 +173,9 @@ pub(super) fn settle(ctx: &egui::Context, started: std::time::Instant) {
 
 /// The backend step and the polls of the egui views (`ui::draw`).
 fn tick(app: &mut DesktopApp, ctx: &egui::Context) {
+    // A step can end an owner check, lock, or set a message without a repaint request of
+    // its own (the egui window drew the next frame anyway): wake the window for it.
+    let seen = shown(app);
     app.tick(ctx);
     app.poll_owner_flows(ctx);
     app.poll_sync(ctx);
@@ -154,6 +191,20 @@ fn tick(app: &mut DesktopApp, ctx: &egui::Context) {
     connect::tick(app, ctx);
     bouncer::tick(app, ctx);
     connect::flush(app, ctx);
+    if shown(app) != seen {
+        ctx.request_repaint();
+    }
+}
+
+/// What the window shows of `state` beside the areas, which wake it themselves.
+fn shown(app: &DesktopApp) -> (u64, bool, bool, Value) {
+    let session = &app.owner_ui.session;
+    (
+        app.status_seq,
+        session.has_file(),
+        session.is_locked(),
+        owner::check_state(app),
+    )
 }
 
 fn answer(app: &mut DesktopApp, request: &str) -> String {
@@ -333,5 +384,70 @@ pub(super) mod tests {
 
         assert_eq!(call(&mut app, json!({"method": "nope"}))["ok"], false);
         assert!(answer(&mut app, "not json").contains("invalid_input"));
+    }
+
+    #[test]
+    fn a_check_that_ends_in_a_tick_wakes_the_window() {
+        let (mut app, _dir) = unlocked_app();
+        let added = call(
+            &mut app,
+            json!({"method": "add", "kind": "api_key", "name": "Stripe", "secret": "sk_test_wake_value"}),
+        );
+        let id = added["result"]["id"].as_u64().expect("id");
+        let asked = call(&mut app, json!({"method": "reveal", "id": id}));
+        assert!(asked["result"]["owner_check"].is_object(), "{asked}");
+
+        let ctx = egui::Context::default();
+        let wakes = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&wakes);
+        ctx.set_request_repaint_callback(move |info| {
+            if info.delay.is_zero() {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let started = std::time::Instant::now();
+        // The first steps wake the window for their own reasons.
+        for _ in 0..5 {
+            tick(&mut app, &ctx);
+            settle(&ctx, started);
+        }
+        wakes.store(0, Ordering::Relaxed);
+        let passed = call(
+            &mut app,
+            json!({"method": "owner_check_passphrase", "passphrase": PASS}),
+        );
+        assert_eq!(
+            passed["result"]["owner_check"]["running"], "passphrase",
+            "{passed}"
+        );
+        // The check ends on its worker; the step that sees it end wakes the window.
+        while app.owner.check.is_some() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the check did not end"
+            );
+            tick(&mut app, &ctx);
+            settle(&ctx, started);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            wakes.load(Ordering::Relaxed) > 0,
+            "the window was not woken"
+        );
+    }
+
+    #[test]
+    fn a_closed_wake_gate_never_calls_the_window() {
+        let wakes = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&wakes);
+        let gate = WakeGate::new(Some(Arc::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        })));
+        let worker = gate.clone();
+        worker.wake();
+        gate.close();
+        worker.wake();
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        WakeGate::new(None).wake();
     }
 }

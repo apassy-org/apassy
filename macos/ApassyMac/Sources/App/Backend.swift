@@ -106,9 +106,10 @@ struct Client: Sendable {
 #if APASSY_FFI
 /// The desktop backend linked into this process (`crates/apassy-desktop-core`). The owner
 /// channel stays in the process: no port, no socket (ADR 0050). Sendable because `host` is
-/// used only on the serial `queue` (calls, then `stop`).
+/// read and written only on the serial `queue` (calls, then `stop`).
 final class FFIBackend: Backend, @unchecked Sendable {
-    private let host: OpaquePointer
+    /// Nil once stopped: a later call answers "stopped" instead of using a freed backend.
+    private var host: OpaquePointer?
     private let queue = DispatchQueue(label: "com.wydrox.apassy.desktop", qos: .userInitiated)
     private let wakeBox: Unmanaged<WakeBox>
 
@@ -136,10 +137,14 @@ final class FFIBackend: Backend, @unchecked Sendable {
         await withCheckedContinuation { continuation in
             // Capture self, not the pointer: the pointer is not Sendable, the backend is.
             queue.async { [self] in
+                guard let host else {
+                    continuation.resume(returning: Data(#"{"ok":false,"error":{"code":"stopped","message":"Apassy stopped."}}"#.utf8))
+                    return
+                }
                 var bytes = [UInt8](request)
                 bytes.append(0)
                 let answer = bytes.withUnsafeBufferPointer { buffer in
-                    buffer.withMemoryRebound(to: CChar.self) { apassy_desktop_call(self.host, $0.baseAddress) }
+                    buffer.withMemoryRebound(to: CChar.self) { apassy_desktop_call(host, $0.baseAddress) }
                 }
                 // The request can hold a passphrase: erase our copy (best effort, as on iOS).
                 bytes.withUnsafeMutableBufferPointer { buffer in
@@ -152,9 +157,15 @@ final class FFIBackend: Backend, @unchecked Sendable {
         }
     }
 
+    /// Stop once, after the calls before it. The wake's box goes after the backend stopped:
+    /// `apassy_desktop_stop` returns only when no wake can come any more.
     func stop() {
-        queue.sync { apassy_desktop_stop(host) }
-        wakeBox.release()
+        queue.sync {
+            guard let host else { return }
+            self.host = nil
+            apassy_desktop_stop(host)
+            wakeBox.release()
+        }
     }
 }
 #endif

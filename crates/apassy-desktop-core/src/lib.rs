@@ -27,8 +27,11 @@ pub type WakeCallback = extern "C" fn(context: *mut c_void);
 
 struct WakeContext(*mut c_void);
 
-// SAFETY: the window passes a context that it keeps alive and that it allows to be used
-// from any thread (`apassy_desktop_start`). The backend only hands it back to `wake`.
+// SAFETY: the window passes a context that it allows to be used from any thread and keeps
+// alive until `apassy_desktop_stop` returns (`apassy_desktop_start`). The backend only hands
+// it back to `wake`, and never after the `Host` is dropped (`Host::start`), which
+// `apassy_desktop_stop` does before it returns: worker threads that outlive the host find
+// the wake gone.
 unsafe impl Send for WakeContext {}
 // SAFETY: as above; the backend never reads or writes through the pointer.
 unsafe impl Sync for WakeContext {}
