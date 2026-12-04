@@ -170,6 +170,16 @@ impl QuestionDesk {
         let (questions, closed) = self.queue.as_ref().map_or_else(
             || (Vec::new(), Vec::new()),
             |queue| {
+                if locked {
+                    let waiting = queue.unlock_waits();
+                    let count = waiting.len();
+                    let questions = waiting
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (id, left))| unlock_entry(id, index + 1, count, left))
+                        .collect();
+                    return (questions, Vec::new());
+                }
                 let pending = state.ordered(queue);
                 let count = pending.len();
                 let questions = pending
@@ -186,11 +196,7 @@ impl QuestionDesk {
                         entry
                     })
                     .collect();
-                let closed = if locked {
-                    Vec::new()
-                } else {
-                    queue.ends_since(0).0.into_iter().map(closed).collect()
-                };
+                let closed = queue.ends_since(0).0.into_iter().map(closed).collect();
                 (questions, closed)
             },
         );
@@ -611,6 +617,34 @@ fn entry(run: &PendingRun) -> Value {
         "default_once": once && !production && question.action != ActionKind::Delete,
         "waiting_for_unlock": false,
     })
+}
+
+fn unlock_entry(id: u64, position: usize, count: usize, left: Duration) -> Value {
+    let mut entry = json!({
+        "id": id,
+        "agent": "Unverified agent",
+        "credentials": [],
+        "title": "Unlock Apassy to continue.",
+        "project": null,
+        "project_text": "",
+        "action": "change",
+        "hosts": [],
+        "reason": ReasonKind::Other,
+        "why": "",
+        "command": "",
+        "production": false,
+        "cloud": false,
+        "flags": [],
+        "answers": {"once": false, "in_project": null},
+        "default_once": false,
+        "waiting_for_unlock": true,
+    });
+    entry["view"] = json!(view(&entry));
+    entry["position"] = json!(position);
+    entry["count"] = json!(count);
+    entry["seconds_left"] = json!(left.as_secs() + u64::from(left.subsec_nanos() != 0));
+    entry["fresh"] = json!(false);
+    entry
 }
 
 fn view(entry: &Value) -> String {

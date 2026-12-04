@@ -34,7 +34,7 @@ The thin path contains these parts:
 
 - The agent never receives a secret value. The broker reads the secret only after all checks pass.
 - The agent request uses a named operation and a registered destination. The request has no URL, header, or SQL field. This follows `docs/contracts/rust-v1.md`.
-- A locked vault refuses all agent requests.
+- A locked vault refuses agent requests, with the run exception in the 2026-12-04 amendment.
 - A restore from backup revokes all agents. The owner must register the agents again.
 - Agent tokens are in the encrypted vault database. Comparison uses constant time.
 - The connector accepted only loopback `http://` destinations at first. [ADR 0005](0005-connector-tls.md) adds `https://` destinations.
@@ -52,3 +52,21 @@ The thin path contains these parts:
 - TLS client dependency: closed by [ADR 0005](0005-connector-tls.md).
 - Peer identity on the socket. The `std` library has no safe peer-credential call. The directory mode and the token are the controls in this phase.
 - Token life and rotation. A token is valid until revoke or restore in this phase.
+
+## Amendment 2026-12-04 — Runs that arrive while the vault is locked (R7)
+
+A local socket run that arrives while the selected vault is locked waits for
+unlock. The queue holds at most eight such runs. A full queue returns `busy`.
+The normal question deadline applies from the start of the unlock wait.
+An expired wait returns `approval_timeout`.
+
+The broker uses no vault data for admission and reads no item data while locked.
+The panel shows a generic run request and offers vault unlock. An operation status
+lookup with the same operation ID and token reports “Waiting for the owner to unlock
+Apassy.” The waiting run's socket still returns one final reply.
+
+After unlock, the broker authenticates the agent and applies the normal run rules.
+The bouncer or a remembered answer can allow the run. A run that needs an answer
+uses the time left on the same deadline. A disconnect removes the unlock wait.
+A new lock, a vault switch, or a broker stop ends the old wait with
+`approval_invalidated`. A lock also ends questions that already wait for an answer.

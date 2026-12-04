@@ -699,6 +699,8 @@ struct QueueState {
     /// The broker stopped. A new run does not wait.
     closed: bool,
     pending: Vec<PendingRun>,
+    /// Socket runs that arrived before authentication, with no raw request or vault data.
+    unlock_waits: BTreeMap<u64, UnlockWaitEntry>,
     /// The first-use offer of a waiting run (ADR 0024).
     offers: BTreeMap<u64, FirstUseOffer>,
     /// Local evaluation offers; excluded from PendingRun and remote signed digests.
@@ -739,6 +741,52 @@ pub struct ApprovalQueue {
     /// Called when a run starts to wait. The desktop app uses it to repaint at once.
     notifier: Mutex<Option<Notifier>>,
     watchers: Mutex<Vec<Notifier>>,
+}
+
+/// One slot in the pre-authentication queue. Dropping it withdraws the panel entry.
+pub(super) struct UnlockWait<'a> {
+    queue: &'a ApprovalQueue,
+    id: u64,
+    pub deadline: Instant,
+}
+
+pub(super) enum UnlockRefusal {
+    Full,
+    Closed,
+}
+
+#[derive(Debug)]
+struct UnlockWaitEntry {
+    deadline: Instant,
+    status_key: [u8; 32],
+    vault: Arc<()>,
+}
+
+impl UnlockWait<'_> {
+    pub fn pending(&self) -> bool {
+        self.queue.state().unlock_waits.contains_key(&self.id)
+    }
+
+    pub fn pause(&self) {
+        let state = self.queue.state();
+        if state.unlock_waits.contains_key(&self.id) {
+            let delay = self.deadline.saturating_duration_since(Instant::now());
+            drop(
+                self.queue
+                    .changed
+                    .wait_timeout(state, delay.min(WATCH_INTERVAL)),
+            );
+        }
+    }
+}
+
+impl Drop for UnlockWait<'_> {
+    fn drop(&mut self) {
+        let removed = self.queue.state().unlock_waits.remove(&self.id);
+        if removed.is_some() {
+            self.queue.notify_watchers();
+        }
+    }
 }
 
 impl std::fmt::Debug for ApprovalQueue {
@@ -873,7 +921,7 @@ impl ApprovalQueue {
         self.state().timed_out
     }
 
-    /// The broker refused a request of an agent because the vault is locked (FLOW-07).
+    /// A request found the vault locked (FLOW-07).
     /// The notification center tells the owner. The broker cannot name the agent without
     /// the vault, so this counts only.
     pub fn note_locked_request(&self) {
@@ -882,6 +930,69 @@ impl ApprovalQueue {
             state.locked_requests = state.locked_requests.saturating_add(1);
         }
         self.notify_owner();
+    }
+
+    /// Reserve a slot while the caller still holds the vault mutex. The caller
+    /// signals the owner after releasing that mutex.
+    pub(super) fn admit_unlock_wait(
+        &self,
+        timeout: Duration,
+        status_key: [u8; 32],
+        vault: Arc<()>,
+    ) -> Result<UnlockWait<'_>, UnlockRefusal> {
+        let mut state = self.state();
+        if state.closed {
+            return Err(UnlockRefusal::Closed);
+        }
+        // Keep half the socket slots free, including for operation status.
+        if state.unlock_waits.len() >= super::operations::MAX_ACTIVE {
+            return Err(UnlockRefusal::Full);
+        }
+        let deadline = Instant::now() + timeout;
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        state.unlock_waits.insert(
+            id,
+            UnlockWaitEntry {
+                deadline,
+                status_key,
+                vault,
+            },
+        );
+        Ok(UnlockWait {
+            queue: self,
+            id,
+            deadline,
+        })
+    }
+
+    pub(super) fn announce_unlock_wait(&self) {
+        self.note_locked_request();
+        self.notify_watchers();
+    }
+
+    pub(super) fn has_unlock_wait(&self, status_key: [u8; 32], vault: &Arc<()>) -> bool {
+        let now = Instant::now();
+        self.state().unlock_waits.values().any(|entry| {
+            entry.deadline > now
+                && entry.status_key == status_key
+                && Arc::ptr_eq(&entry.vault, vault)
+        })
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn unlock_waits(&self) -> Vec<(u64, Duration)> {
+        let now = Instant::now();
+        self.state()
+            .unlock_waits
+            .iter()
+            .filter_map(|(id, entry)| {
+                entry
+                    .deadline
+                    .checked_duration_since(now)
+                    .map(|left| (*id, left))
+            })
+            .collect()
     }
 
     /// How many requests found the vault locked since the queue started.
@@ -1512,6 +1623,7 @@ impl ApprovalQueue {
             );
         }
         state.pending.clear();
+        state.unlock_waits.clear();
         state.waiting_since.clear();
         state.deadlines.clear();
         state.offers.clear();
@@ -1676,7 +1788,13 @@ impl ApprovalQueue {
                             let id = *id;
                             let question = state.questions.get_mut(&id).expect("waiting question");
                             question.turn = question.turn.wrapping_add(1);
-                            Some((id, question.turn, question.deadline))
+                            if let Some(deadline) = super::operations::unlock_deadline() {
+                                question.deadline = question.deadline.min(deadline);
+                            }
+                            let turn = question.turn;
+                            let deadline = question.deadline;
+                            state.deadlines.insert(id, deadline);
+                            Some((id, turn, deadline))
                         } else {
                             replaced = Some(*id);
                             None
@@ -1699,6 +1817,8 @@ impl ApprovalQueue {
             Some(joined) => joined,
             None => {
                 let deadline = Instant::now() + timeout;
+                let deadline = super::operations::unlock_deadline()
+                    .map_or(deadline, |unlock_deadline| deadline.min(unlock_deadline));
                 state.next_id = state.next_id.wrapping_add(1);
                 let id = state.next_id;
                 run.id = id;

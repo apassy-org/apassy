@@ -35,6 +35,42 @@
       }
     }
   },
+  "questions_waiting_for_unlock": {
+    "request": {"op": "questions"},
+    "response": {
+      "ok": true,
+      "result": {
+        "broker": true,
+        "vault": "locked",
+        "questions": [{
+          "id": 41,
+          "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "position": 1,
+          "count": 1,
+          "agent": "Unverified agent",
+          "credentials": [],
+          "title": "Unlock Apassy to continue.",
+          "project": null,
+          "project_text": "",
+          "action": "change",
+          "hosts": [],
+          "reason": "Other",
+          "why": "",
+          "command": "",
+          "production": false,
+          "cloud": false,
+          "flags": [],
+          "answers": {"once": false, "in_project": null},
+          "default_once": false,
+          "fresh": false,
+          "seconds_left": 300,
+          "waiting_for_unlock": true
+        }],
+        "closed": [],
+        "attempt": null
+      }
+    }
+  },
   "questions_in_project": {
     "request": {"op": "questions"},
     "response": {

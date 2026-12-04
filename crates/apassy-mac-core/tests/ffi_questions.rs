@@ -305,6 +305,39 @@ fn show(request: &mut Value, question: &Value) {
 }
 
 #[test]
+fn locked_run_waits_then_uses_the_normal_question() {
+    let fixture = Fixture::new();
+    let client = &fixture.client;
+    client.ok(json!({"op":"lock"}));
+    let run = fixture.run();
+    let waiting = client.question();
+    let result = check_fixture(client, "questions_waiting_for_unlock", |_| {});
+    assert_eq!(result["result"]["vault"], "locked");
+    assert_eq!(waiting["waiting_for_unlock"], true);
+    assert_eq!(waiting["credentials"], json!([]));
+    assert_eq!(waiting["agent"], "Unverified agent");
+    assert_eq!(waiting["command"], "");
+    assert_eq!(waiting["answers"]["once"], false);
+    assert!(!run.is_finished());
+    assert_eq!(
+        client.call(answer(&waiting, "once", false))["error"]["code"],
+        "locked"
+    );
+
+    client.ok(json!({"op":"unlock","passphrase":PASS}));
+    let question = client.question();
+    assert_eq!(question["waiting_for_unlock"], false);
+    assert_eq!(question["agent"], "Test agent");
+    assert_eq!(question["credentials"], json!(["Test key"]));
+    client.ok(answer(&question, "once", false));
+    let check = client.check();
+    assert_eq!(client.finish(&check, "passed")["ok"], true);
+    let done = run.join().unwrap().unwrap();
+    assert!(done.ok, "{done:?}");
+    assert_eq!(done.result.unwrap()["stdout"], "ok\n");
+}
+
+#[test]
 fn shared_s2_fixtures_match_a_real_broker_answer() {
     let fixture = Fixture::new();
     let client = &fixture.client;

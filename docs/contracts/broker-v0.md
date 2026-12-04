@@ -213,7 +213,8 @@ Corrections (ADR 0025 §5, `src/broker/corrections.rs`): after each allowed run,
 
 ### 4a. Vault sessions and owner approvals (goal item V3)
 
-- The desktop app starts with no open vault. An opened, created, or restored vault starts locked. The broker refuses every request with `vault_locked` until the owner unlocks the vault.
+- The desktop app starts with no open vault. Until the owner selects a vault, requests receive `vault_locked`. With a selected vault locked, up to eight local socket `run` requests can wait for unlock. Other actions receive `vault_locked`. An operation status lookup with the waiting run's ID and token can report `waiting_for_owner` and “Waiting for the owner to unlock Apassy.” This receipt has no retained outcome before authentication.
+- A run that arrives while locked uses the normal question timeout from admission, including any question after unlock. A full queue returns `busy`. A disconnect withdraws the wait. An explicit lock, a change of vault, or a broker stop returns `approval_invalidated`. After unlock, the broker checks the token and routes the run as usual.
 - Each lock and each unlock gives the vault a new random epoch. A run records the epoch at its first check.
 - A run that waits for the owner ends with `approval_invalidated` when the vault is locked, backed up, restored, or replaced, or when the broker stops. The waiting thread checks the vault about every 100 ms. The desktop app also ends the waiting runs at once after these actions.
 - After a decision, the broker checks the epoch again. If the epoch changed, the run does not start. An approval from before a lock is not valid after the unlock. The code is `approval_invalidated`. A run without an approval gets `vault_locked`.
