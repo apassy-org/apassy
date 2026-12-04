@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 extension View {
@@ -14,9 +15,11 @@ private struct StatusToast: ViewModifier {
     @Environment(\.controlActiveState) private var activeState
     @State private var shown: BackendState.Status?
     @State private var lastSeq: UInt64?
+    @State private var host = HostWindow()
 
     func body(content: Content) -> some View {
         content
+            .background(host)
             .overlay(alignment: .bottom) {
                 if let shown, !shown.text.isEmpty {
                     Label(shown.text, systemImage: icon(shown.kind))
@@ -38,13 +41,17 @@ private struct StatusToast: ViewModifier {
                 // The alert says it now: one message, not two.
                 if error != nil, shown?.kind == "error" { shown = nil }
             }
-            .onChange(of: model.state?.status) { _, status in
+            // `initial`: a window that opens later (Settings) takes the line it opens with
+            // as seen, and shows the next one.
+            .onChange(of: model.state?.status, initial: true) { _, status in
                 guard let status else { return }
                 defer { lastSeq = status.seq }
-                // The first state after the start is not news.
+                // The first state after the start, or the window's opening, is not news.
                 guard let lastSeq, status.seq != lastSeq else { return }
                 // Another window is in front (Settings, the main window): it shows the line.
-                guard activeState != .inactive else { return }
+                // A window under its own sheet reads as inactive, and the result of an owner
+                // check comes while the check's sheet is still the key window.
+                guard activeState != .inactive || host.isUnderKeySheet else { return }
                 guard !(status.kind == "error" && model.alertShowsError(status.text)) else { return }
                 shown = status
                 Task {
@@ -61,4 +68,20 @@ private struct StatusToast: ViewModifier {
         default: "info.circle.fill"
         }
     }
+}
+
+/// The window of the toast, to tell a window under its own key sheet (an owner check, the
+/// Share sheet) from a window behind another one: both read as `.inactive`.
+private struct HostWindow: NSViewRepresentable {
+    private let probe = Probe()
+
+    var isUnderKeySheet: Bool {
+        guard let window = probe.window, let key = NSApp.keyWindow, key !== window else { return false }
+        return sequence(first: key, next: { $0.sheetParent }).contains { $0 === window }
+    }
+
+    func makeNSView(context: Context) -> NSView { probe }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class Probe: NSView {}
 }
