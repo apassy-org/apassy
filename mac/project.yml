@@ -41,7 +41,25 @@ targets:
         outputFiles:
           - "$(APASSY_MAC_CORE_BUILD_DIR)/libapassy_mac_core.a"
           - "$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt"
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/apassy-mcp"
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/apassy-hook"
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/apassy-sandbox"
         basedOnDependencyAnalysis: false
+    postBuildScripts:
+      - name: Install agent helpers
+        script: |
+          set -eu
+          for helper in apassy-mcp apassy-hook apassy-sandbox; do
+            install -m 0755 "$APASSY_MAC_CORE_BUILD_DIR/$helper" "$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/$helper"
+          done
+        inputFiles:
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/apassy-mcp"
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/apassy-hook"
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/apassy-sandbox"
+        outputFiles:
+          - "$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/apassy-mcp"
+          - "$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/apassy-hook"
+          - "$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/apassy-sandbox"
     settings:
       groups: [MacCoreLink]
       base:

@@ -32,3 +32,16 @@ mkdir -p "$output"
 cp "$CARGO_TARGET_DIR/$target/$profile/libapassy_mac_core.a" "$output/"
 cp "$core/include/apassy_mac_core.h" "$core/include/module.modulemap" "$output/"
 printf '%s\n' "$flags" > "$output/link-flags.txt"
+
+helpers=(apassy-mcp apassy-hook apassy-sandbox)
+helper_args=(--locked -p apassy --features host,vault --target "$target")
+if [[ "$profile" == release ]]; then
+    helper_args+=(--release)
+fi
+for helper in "${helpers[@]}"; do
+    helper_args+=(--bin "$helper")
+done
+cargo build "${helper_args[@]}"
+for helper in "${helpers[@]}"; do
+    install -m 0755 "$CARGO_TARGET_DIR/$target/$profile/$helper" "$output/$helper"
+done
