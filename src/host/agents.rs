@@ -329,6 +329,7 @@ impl AgentDesk {
             .then(|| {
                 tempfile::Builder::new()
                     .prefix("apassy-host-")
+                    .permissions(fs::Permissions::from_mode(0o700))
                     .tempdir()
                     .ok()
             })
