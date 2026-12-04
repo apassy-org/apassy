@@ -1295,12 +1295,10 @@ mod tests {
 
     #[test]
     fn cancelled_write_and_expired_other_token_revoke_the_agent() {
+        const PASSPHRASE: &str = "synthetic passphrase";
         let directory = tempfile::tempdir().unwrap();
-        let mut vault = Vault::create(
-            &directory.path().join("test.apassy"),
-            "synthetic passphrase",
-        )
-        .unwrap();
+        let mut vault = Vault::create(&directory.path().join("test.apassy"), PASSPHRASE).unwrap();
+        vault.unlock(PASSPHRASE).unwrap();
         let (cancelled, cancelled_token) = vault.register_agent("cancelled setup").unwrap();
         let (expired, expired_token) = vault.register_agent("expired setup").unwrap();
         let epoch = vault.epoch();
