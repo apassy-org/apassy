@@ -4,7 +4,9 @@ import SwiftUI
 struct Sidebar: View {
     let model: SessionModel
     @Binding var route: SidebarRoute
+    @Environment(QuestionsModel.self) private var questions: QuestionsModel?
     @State private var showVaults = false
+    @State private var showNewVault = false
 
     private static let categories: [CredentialKind] = [.login, .apiKey, .sshKey, .database, .custom]
 
@@ -42,7 +44,19 @@ struct Sidebar: View {
                 .help("Switch vault")
                 .disabled(model.isWorking || session.state == .unknown)
                 .popover(isPresented: $showVaults) {
-                    VaultSwitcher(vaults: model.vaults, session: session) { path in
+                    VaultSwitcher(
+                        vaults: model.vaults, session: session,
+                        newVault: {
+                            showVaults = false
+                            model.clearError()
+                            showNewVault = true
+                        },
+                        openFile: { path in
+                            showVaults = false
+                            await model.open(path: path)
+                        },
+                        waiting: questions?.waiting.count ?? 0
+                    ) { path in
                         showVaults = false
                         Task { await model.open(path: path) }
                     }
@@ -66,6 +80,12 @@ struct Sidebar: View {
             .disabled(model.session?.state != .unlocked || model.isWorking)
         }
         .listStyle(.sidebar)
+        .sheet(isPresented: $showNewVault) {
+            CreateVaultSheet(model: model)
+                .onChange(of: model.session?.vault?.path) { _, _ in
+                    showNewVault = false
+                }
+        }
     }
 
     private func categoryLabel(_ kind: CredentialKind?) -> some View {

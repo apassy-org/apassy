@@ -12,6 +12,7 @@ struct ApassyApp: App {
     var body: some Scene {
         Window("Apassy", id: "main") {
             MainWindow(model: model, usesTemporaryData: delegate.usesTemporaryData)
+                .environment(delegate.questions)
                 .modifier(DomainEnvironment(context: delegate.domainContext))
         }
         .defaultSize(width: 840, height: 560)

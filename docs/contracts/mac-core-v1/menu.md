@@ -16,6 +16,8 @@ Extra fields and invalid requests return `invalid_input`.
 
 ## `panel_presence`
 
+This operation requires the Rust banner gate update.
+
 Send `{"op":"panel_presence","state":"shown"}`. The result is `{}`. Permitted
 states are `shown`, `hidden`, `later`, `screen_locked`, and `screen_unlocked`.
 Unknown states and extra fields return `invalid_input`.
