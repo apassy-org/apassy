@@ -381,6 +381,8 @@ fn browser_state(app: &mut DesktopApp) -> Value {
             }))
         })
         .collect();
+    // On Linux no warning applies, so nothing pushes.
+    #[cfg_attr(target_os = "linux", allow(unused_mut))]
     let mut warnings: Vec<&str> = Vec::new();
     #[cfg(not(target_os = "linux"))]
     {
