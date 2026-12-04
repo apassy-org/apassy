@@ -81,7 +81,9 @@ struct SharingSheets: ViewModifier {
         if let model, let presentation {
             @Bindable var presentation = presentation
             content
-                .sheet(item: $presentation.sheet, onDismiss: model.closeSheet) { sheet in
+                .sheet(item: $presentation.sheet, onDismiss: {
+                    if model.target != nil { model.closeSheet() }
+                }) { sheet in
                     switch sheet {
                     case .share(let subject):
                         ShareSheet(model: model, subject: subject, vaultName: session.session?.vault?.name ?? "Personal")

@@ -18,7 +18,7 @@ struct ShareSheet: View {
     private var options: LinkOptions {
         LinkOptions(
             expiry: expiry, oneTime: oneTime,
-            emails: access == .emails ? addresses.split(whereSeparator: { ",;\n".contains($0) })
+            emails: access == .emails ? addresses.split(whereSeparator: { ",;".contains($0) || $0.isWhitespace })
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } : nil
         )
     }
@@ -34,7 +34,7 @@ struct ShareSheet: View {
     private var block: String? {
         guard let snapshot = model.sheetLinks else { return "Apassy is checking the account." }
         switch snapshot.account {
-        case .none: return "Set up an account in Settings › Connect to make public links."
+        case .none: return "This Mac has no Apassy Connect account. Set up an account in Settings › Connect."
         case .opening: return "Apassy is opening the Connect account."
         case .signedOut: return "Sign in again in Settings › Connect."
         case .removed: return "This Mac no longer has access to the Connect account."

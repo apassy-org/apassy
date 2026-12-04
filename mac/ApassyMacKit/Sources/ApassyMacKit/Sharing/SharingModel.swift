@@ -204,7 +204,7 @@ public final class SharingModel: OwnerCheckHandling {
         let before = generation
         manager.registerUndo(withTarget: self) { model in
             MainActor.assumeIsolated {
-                Task {
+                _ = Task {
                     guard before == model.generation else { return }
                     do { try await model.core.undoFolderChange(receipt) }
                     catch { model.error = error.localizedDescription }

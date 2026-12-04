@@ -39,8 +39,8 @@ struct PublicLinkAccessRow: View {
     let model: SharingModel
     @State private var copied = false
 
-    private var expiry: String {
-        "Until \(EffectSentence.date(Date(timeIntervalSince1970: TimeInterval(row.expiresAt))))"
+    private var expiryDate: String {
+        EffectSentence.date(Date(timeIntervalSince1970: TimeInterval(row.expiresAt)))
     }
 
     private var opens: String {
@@ -56,7 +56,7 @@ struct PublicLinkAccessRow: View {
             Tile(icon: "link").accessibilityHidden(true)
             VStack(alignment: .leading, spacing: DS.s0_5) {
                 Text(audience).lineLimit(1).help(audience)
-                Text(copied ? "Link copied. Clears in 2 minutes." : "\(expiry) · \(opens)")
+                Text(copied ? "Link copied. Clears in 2 minutes." : "Until \(expiryDate) · \(opens)")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -68,7 +68,7 @@ struct PublicLinkAccessRow: View {
                 Button("Revoke Link", role: .destructive) {
                     Task { await model.revoke(row.uuid) }
                 }
-                .accessibilityLabel("Revoke link, \(expiry.lowercased())")
+                .accessibilityLabel("Revoke link, until \(expiryDate)")
             }
         }
         .disabled(model.isWorking)

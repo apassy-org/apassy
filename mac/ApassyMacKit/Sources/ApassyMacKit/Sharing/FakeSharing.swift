@@ -16,6 +16,7 @@ private final class FakeSharing: Sendable {
     private struct State: Sendable {
         var vaults: [String: Vault] = [:]
         var next: UInt64 = 0
+        var path: String?
         var check: OwnerCheck?
         var pending: Request?
         var attempt: LinkAttempt?
@@ -58,7 +59,12 @@ private final class FakeSharing: Sendable {
     private func respond(_ fake: isolated FakeTransport, _ data: Data) throws -> String {
         guard let path = fake.session.vault?.path else { return try fake.failure("no_vault", "Open a vault first.") }
         guard fake.session.state == .unlocked else {
-            state.withLock { $0.vaults[path]?.undo = [:] }
+            state.withLock {
+                $0.vaults[path]?.undo = [:]
+                $0.check = nil
+                $0.attempt = nil
+                $0.pending = nil
+            }
             return try fake.failure("locked", "Unlock the vault first.")
         }
         let request = try JSONDecoder().decode(Request.self, from: data)
@@ -66,6 +72,12 @@ private final class FakeSharing: Sendable {
             fake.registerOwnerCheckFinish(subject: "sharing") { [self] fake, data in try finish(fake, data) }
         }
         return try state.withLock { state in
+            if state.path != path {
+                state.path = path
+                state.check = nil
+                state.attempt = nil
+                state.pending = nil
+            }
             var vault = state.vaults[path, default: Vault()]
             defer { state.vaults[path] = vault }
             switch request.op {
@@ -246,7 +258,7 @@ private final class FakeSharing: Sendable {
         return try state.withLock { state in
             guard let check = state.check, check.checkID == response.checkID,
                   let request = state.pending, let target = request.target,
-                  let path = fake.session.vault?.path, fake.session.state == .unlocked else {
+                  let path = fake.session.vault?.path, state.path == path, fake.session.state == .unlocked else {
                 return try fake.failure("not_found", "The owner check ended.")
             }
             state.check = nil
