@@ -61,7 +61,8 @@ struct NewCredentialView: View {
             .formStyle(.grouped)
             footer
         }
-        .frame(width: 520, height: 580)
+        // The paste is short until it finds credentials; the forms need the room.
+        .frame(width: 520, height: compact ? (detection?.nothingFound == nil ? 330 : 400) : 580)
         .navigationTitle("New Credential")
         .interactiveDismissDisabled(dirty)
         .onAppear(perform: start)
@@ -92,6 +93,7 @@ struct NewCredentialView: View {
     private var rows: [PastedRow] { detection?.rows ?? [] }
     private var keptCount: Int { rows.filter { !skipped.contains($0.key) }.count }
     private var editingPaste: Bool { text.isEmpty || pasteFocused }
+    private var compact: Bool { route == .paste && rows.isEmpty }
 
     @ViewBuilder private var pasteSections: some View {
         Section {
@@ -120,7 +122,7 @@ struct NewCredentialView: View {
                 }
             }
             .font(.system(.callout, design: .monospaced))
-            .frame(height: 84)
+            .frame(height: 110)
             HStack(spacing: 6) {
                 Text("Examples:")
                     .foregroundStyle(.secondary)

@@ -11,6 +11,17 @@ final class MenusUITests: UITestCase {
         // The commands are off while a sheet is open.
         XCTAssertFalse(menuEnabled("File", "New Credential…"), "New Credential… is off while a sheet is open")
         XCTAssertFalse(menuEnabled("View", "Decisions"), "View › Decisions is off while a sheet is open")
+
+        // The paste is short; the Login form and the found credentials get the room.
+        let short = sheet.frame.height
+        segment("Login", in: sheet).click()
+        until("the Login form has room") { sheet.frame.height > short }
+        shot("menus: new credential, login")
+        segment("Paste", in: sheet).click()
+        until("the paste is short again") { sheet.frame.height == short }
+        sheet.buttons[".env File"].click()
+        until("the found credentials have room") { sheet.frame.height > short }
+        shot("menus: new credential, pasted .env")
         app.typeKey(.escape, modifierFlags: [])
         XCTAssertTrue(sheet.waitForNonExistence(timeout: 3), "Escape closes New Credential")
 
