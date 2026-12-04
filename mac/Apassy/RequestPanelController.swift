@@ -30,6 +30,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
     private let panel: Panel
     private let host: HostingView
     private var presentation: Presentation?
+    private var entryAnimation: UUID?
     private var screen: NSScreen?
     private var preferredSize = CGSize(width: DS.panel, height: 160)
     private var keyMonitor: Any?
@@ -72,6 +73,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
 
     func stop() {
         isRunning = false
+        entryAnimation = nil
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
         panel.orderOut(nil)
@@ -88,6 +90,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         presentation = nil
+        entryAnimation = nil
         Task { await model.panelClosed() }
     }
 
@@ -105,6 +108,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
         guard let question else {
             guard presentation != nil else { return }
             presentation = nil
+            entryAnimation = nil
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.2
                 panel.animator().alphaValue = 0
@@ -122,6 +126,8 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
         let announce = question.id != presentation?.id
         presentation = next
         if enters {
+            let animation = UUID()
+            entryAnimation = animation
             screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
             let frame = frame(for: preferredSize)
             let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -134,16 +140,26 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
                 panel.animator().alphaValue = 1
             } completionHandler: { [weak self] in
                 MainActor.assumeIsolated {
-                    if let self { self.resize(self.preferredSize) }
+                    guard let self, entryAnimation == animation else { return }
+                    entryAnimation = nil
+                    resize(preferredSize)
+                    startVisibleQuestion()
                 }
             }
+        } else if entryAnimation == nil {
+            startVisibleQuestion()
         }
         if announce {
             NSAccessibility.post(element: panel, notification: .announcementRequested, userInfo: [
                 .announcement: question.panelTitle, .priority: NSAccessibilityPriorityLevel.high.rawValue
             ])
         }
-        Task { await model.panelDidShow() }
+    }
+
+    private func startVisibleQuestion() {
+        guard isRunning, panel.isVisible, panel.alphaValue == 1,
+              let question = model.question, Presentation(question) == presentation else { return }
+        Task { await model.panelDidShow(for: question) }
     }
 
     private func frame(for size: CGSize) -> CGRect {
@@ -164,7 +180,6 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
     }
 
     private func submitAnswer(_ answer: QuestionAnswer, for question: Question) {
-        model.cancelAutomaticTouch(for: question)
         Task { await model.answer(answer, for: question) }
     }
 
@@ -173,8 +188,8 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
         let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option])
         if event.keyCode == 53, modifiers.isEmpty { // Escape
             switch model.tray.state {
-            case .answers, .locked: Task { await model.later(for: question) }
-            case .touch, .passphrase, .unlockPassphrase: Task { await model.cancel() }
+            case .answers, .locked, .touch, .passphrase, .unlockPassphrase:
+                Task { await model.escape(for: question) }
             default: return false
             }
             return true

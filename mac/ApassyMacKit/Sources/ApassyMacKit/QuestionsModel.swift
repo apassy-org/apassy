@@ -16,14 +16,18 @@ public final class QuestionsModel {
     @ObservationIgnored private var read = 0
     @ObservationIgnored private var supportsQuestions = true
     @ObservationIgnored private var hidden: Set<Int64> = []
+    @ObservationIgnored private var panelShown = false
     @ObservationIgnored private var autoStarted = false
+    @ObservationIgnored private var automaticSend: Task<Void, Never>?
+    @ObservationIgnored private var projectMenuOpen = false
     @ObservationIgnored private var onlyAlways = false
     @ObservationIgnored private var earlyCheck: OwnerCheck?
     @ObservationIgnored private var startingAnswer = false
     @ObservationIgnored private var touchLease: TouchCheckLease?
     @ObservationIgnored private var checkReader: Task<Void, Never>?
     @ObservationIgnored private var hold: Task<Void, Never>?
-    @ObservationIgnored private var answerCancellation: Task<Void, Never>?
+    @ObservationIgnored private var pendingCancellation: Task<Void, Never>?
+    @ObservationIgnored private var replacedAttempt: Int64?
 
     public init(
         core: MacCore, hasInlineTouchIDUnlock: Bool = false, resultHold: Duration = .milliseconds(900)
@@ -75,6 +79,7 @@ public final class QuestionsModel {
             let value = try await core.questions()
             guard thisRead == read, !Task.isCancelled else { return }
             apply(value)
+            await startAutomaticCheck()
         } catch CoreError.invalidInput {
             // The S1 core has no questions operation.
             if thisRead == read { supportsQuestions = false }
@@ -84,11 +89,25 @@ public final class QuestionsModel {
     }
 
     /// The window calls this only after the question is visible.
-    public func panelDidShow() async {
-        guard !autoStarted, !isSending, tray.state == .answers,
+    public func panelDidShow(for target: Question? = nil) async {
+        if let target, !current(target) { return }
+        panelShown = true
+        await startAutomaticCheck()
+    }
+
+    private func startAutomaticCheck() async {
+        guard panelShown, !autoStarted, automaticSend == nil, !projectMenuOpen,
+              !isSending, tray.state == .answers, tray.attempt == nil,
               let question, question.answers.once else { return }
         autoStarted = true
-        await send(.once, question: question, scope: nil, automatic: true)
+        let task = Task {
+            await send(.once, question: question, scope: nil, automatic: true)
+        }
+        automaticSend = task
+        await task.value
+        automaticSend = nil
+        // The panel or menu can change while the automatic call returns.
+        await startAutomaticCheck()
     }
 
     public func summon(id: Int64? = nil) async {
@@ -98,9 +117,8 @@ public final class QuestionsModel {
                 ?? waiting.first : nil) else { return }
         hidden.removeAll()
         if question?.id != target.id {
-            let check = detachCheck()
             show(target)
-            await cancelInCore(check)
+            await pendingCancellation?.value
         }
     }
 
@@ -109,14 +127,34 @@ public final class QuestionsModel {
         guard !isSending, tray.state == .answers, let question else { return }
         guard answer != .once || question.answers.once else { return }
         guard answer != .inProject || scope.map(scopes.contains) == true else { return }
-        await send(answer, question: question, scope: scope, automatic: false)
+        if answer == .once, tray.presentAutomaticCheck() { return }
+
+        isSending = true
+        projectMenuOpen = false
+        if automaticSend != nil {
+            cancelCurrentCheck()
+            tray.reset()
+            await automaticSend?.value
+        }
+        if current(question), tray.state == .answers {
+            await send(answer, question: question, scope: scope, automatic: false)
+        }
+        isSending = false
+        await startAutomaticCheck()
     }
 
-    public func cancelAutomaticTouch(for target: Question) {
-        guard current(target) else { return }
-        guard tray.state == .answers, let check = detachCheck() else { return }
+    public func projectMenuDidOpen(for target: Question) {
+        guard current(target), tray.state == .answers else { return }
+        projectMenuOpen = true
+        cancelCurrentCheck()
         tray.reset()
-        answerCancellation = Task { await cancelInCore(check) }
+    }
+
+    public func projectMenuDidClose(for target: Question) async {
+        guard current(target), projectMenuOpen else { return }
+        projectMenuOpen = false
+        autoStarted = false
+        await startAutomaticCheck()
     }
 
     public func later(for target: Question? = nil) async {
@@ -124,9 +162,8 @@ public final class QuestionsModel {
         guard let question, tray.state == .answers || tray.state == .locked else { return }
         hidden.formUnion(waiting.map(\.id))
         hidden.insert(question.id)
-        let check = detachCheck()
         show(nil)
-        await cancelInCore(check)
+        await pendingCancellation?.value
         try? await core.questionLater()
         await load()
     }
@@ -134,13 +171,17 @@ public final class QuestionsModel {
     public func handle(_ event: OwnerCheckEvent) {
         switch event {
         case .check(let check):
+            if check.attempt == replacedAttempt {
+                queueCancellation(check)
+                return
+            }
             if startingAnswer, tray.attempt == nil, check.question == question?.id {
                 earlyCheck = check
                 return
             }
             if !tray.handle(event) {
                 if tray.check?.checkID != check.checkID {
-                    Task { await cancelInCore(check) }
+                    queueCancellation(check)
                 }
             }
         case .cancel(let id):
@@ -193,40 +234,40 @@ public final class QuestionsModel {
             message = nil
             tray.endUnlockPassphrase()
         } else if tray.answer != nil, question != nil {
-            let check = detachCheck()
+            cancelCurrentCheck()
             tray.reset()
             message = nil
-            await cancelInCore(check)
+            await pendingCancellation?.value
             await load()
+        }
+    }
+
+    public func escape(for target: Question? = nil) async {
+        if let target, !current(target) { return }
+        switch tray.state {
+        case .answers, .locked: await later(for: target)
+        case .touch, .passphrase, .unlockPassphrase: await cancel()
+        default: break
         }
     }
 
     public func panelClosed() async {
         guard question != nil else { return }
         hidden.formUnion(waiting.map(\.id))
-        let check = detachCheck()
         show(nil)
-        await cancelInCore(check)
+        await pendingCancellation?.value
         try? await core.questionLater()
     }
 
     private func send(
         _ answer: QuestionAnswer, question: Question, scope: AnswerScope?, automatic: Bool
     ) async {
-        let check = detachCheck()
-        let replacingAttempt = tray.attempt != nil || answerCancellation != nil
+        guard current(question), !automatic || (!isSending && !projectMenuOpen) else { return }
+        cancelCurrentCheck()
+        let replacingAttempt = replacedAttempt != nil || pendingCancellation != nil
         tray.begin(answer, automatic: automatic)
         message = nil
-        isSending = true
         read += 1
-        await cancelInCore(check)
-        await answerCancellation?.value
-        answerCancellation = nil
-        guard current(question) else {
-            isSending = false
-            await panelDidShow()
-            return
-        }
 
         do {
             startingAnswer = true
@@ -249,6 +290,9 @@ public final class QuestionsModel {
                 case .checking:
                     if let attempt = reply.attempt { tray.bind(attempt) } else { tray.reset() }
                 }
+            } else {
+                // The panel or project menu discarded the tray before the reply.
+                replacedAttempt = reply.attempt
             }
             if let early { handle(.check(early)) }
         } catch {
@@ -268,25 +312,27 @@ public final class QuestionsModel {
                     }
                 }
             }
-            await cancelInCore(early)
+            queueCancellation(early)
         }
-        isSending = false
         await load()
-        // The user can summon another question while the first answer call returns.
-        if !autoStarted { await panelDidShow() }
     }
 
     private func sendAnswer(
         _ answer: QuestionAnswer, question: Question, scope: AnswerScope?, automatic: Bool,
         replacingAttempt: Bool
     ) async throws -> QuestionAnswerReply {
+        defer { replacedAttempt = nil }
         // Rust clears the previous attempt on its worker after accepting cancellation.
         for delay in [0, 40, 100, 200, 400] {
             if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
-            guard current(question) else { throw CoreError.notWaiting }
+            while let cancellation = pendingCancellation {
+                pendingCancellation = nil
+                await cancellation.value
+            }
+            guard current(question), tray.answer == answer else { throw CoreError.notWaiting }
             do {
                 return try await core.questionAnswer(question, answer: answer, scope: scope, auto: automatic)
-            } catch CoreError.busy where replacingAttempt && delay < 400 {
+            } catch CoreError.busy where (replacingAttempt || automatic) && delay < 400 {
                 continue
             }
         }
@@ -323,7 +369,6 @@ public final class QuestionsModel {
         }
         isSending = false
         await load()
-        await panelDidShow()
     }
 
     private func apply(_ value: QuestionSnapshot) {
@@ -356,9 +401,10 @@ public final class QuestionsModel {
         if let updated = waiting.first(where: { $0.id == shown.id }) {
             question = updated
             if updated.view != shown.view || updated.waitingForUnlock != shown.waitingForUnlock {
-                let check = detachCheck()
                 show(updated)
-                Task { await cancelInCore(check) }
+            } else if !startingAnswer, let attempt = tray.attempt, value.attempt?.id != attempt {
+                cancelCurrentCheck()
+                tray.reset()
             }
             return
         }
@@ -366,25 +412,28 @@ public final class QuestionsModel {
         let closed = value.closed.first { $0.id == shown.id }
         // The queue can close before the answer call returns or the worker records success.
         if closed?.kind == .answeredHere, tray.answer != nil,
-           isSending || (value.attempt?.id == tray.attempt && value.attempt?.state == .checking) {
+           startingAnswer || (value.attempt?.id == tray.attempt && value.attempt?.state == .checking) {
             return
         }
-        let check = detachCheck()
+        cancelCurrentCheck()
         tray.close(closed ?? ClosedQuestion(id: shown.id, agent: shown.agent, kind: .withdrawn))
         holdResult()
-        Task { await cancelInCore(check) }
     }
 
     private func current(_ target: Question) -> Bool {
-        question?.id == target.id && question?.view == target.view && hold == nil
+        question?.id == target.id && question?.view == target.view
+            && question?.waitingForUnlock == target.waitingForUnlock && hold == nil
     }
 
     private func show(_ question: Question?) {
+        cancelCurrentCheck()
         hold?.cancel()
         hold = nil
         self.question = question
         message = nil
+        panelShown = false
         autoStarted = false
+        projectMenuOpen = false
         tray = TrayMachine()
         if let question { tray.show(question) }
     }
@@ -400,11 +449,12 @@ public final class QuestionsModel {
         }
     }
 
-    private func detachCheck() -> OwnerCheck? {
+    private func cancelCurrentCheck() {
+        if let attempt = tray.attempt { replacedAttempt = attempt }
         let check = tray.check ?? earlyCheck
         earlyCheck = nil
         releaseTouch(nil)
-        return check
+        queueCancellation(check)
     }
 
     private func releaseTouch(_ id: String?) {
@@ -413,8 +463,12 @@ public final class QuestionsModel {
         self.touchLease = nil
     }
 
-    private func cancelInCore(_ check: OwnerCheck?) async {
+    private func queueCancellation(_ check: OwnerCheck?) {
         guard let check else { return }
-        try? await core.ownerCheckFinish(check.checkID, outcome: .cancelled)
+        let previous = pendingCancellation
+        pendingCancellation = Task { [core] in
+            await previous?.value
+            try? await core.ownerCheckFinish(check.checkID, outcome: .cancelled)
+        }
     }
 }

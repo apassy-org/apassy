@@ -174,12 +174,13 @@ private final class FakeLAContext: LAContextProtocol {
 }
 
 @MainActor
-private func until(_ condition: () -> Bool) async throws {
+private func until(_ condition: () async -> Bool) async throws {
     let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-    while !condition(), ContinuousClock.now < deadline {
+    while await !condition(), ContinuousClock.now < deadline {
         try await Task.sleep(for: .milliseconds(5))
     }
-    try #require(condition())
+    let met = await condition()
+    try #require(met)
 }
 
 @MainActor
@@ -207,6 +208,9 @@ private func model(_ transport: FakeTransport, inlineUnlock: Bool = false) async
 
     model.handle(.cancel("old-check"))
     #expect(auth.invalidations == 0)
+    model.handle(.cancel(check.checkID))
+    #expect(auth.invalidations == 1)
+    #expect(model.tray.state == .waitingCore)
     await transport.simulateClose(check.question ?? -1)
     try await until { auth.invalidations == 1 }
     auth.reply?(true, nil)
@@ -250,6 +254,7 @@ private func model(_ transport: FakeTransport, inlineUnlock: Bool = false) async
     await model.submit(passphrase: VaultPassphrase("wrong"), questionID: id, checkID: nil)
     #expect(model.message == "The passphrase is incorrect.")
     await model.submit(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), questionID: id, checkID: nil)
+    await model.panelDidShow()
     try await until { model.tray.check?.question == id }
     #expect(model.tray.state == .answers)
     #expect(model.question?.waitingForUnlock == false)
@@ -263,7 +268,7 @@ private func model(_ transport: FakeTransport, inlineUnlock: Bool = false) async
     await model.panelDidShow()
     try await until { model.tray.check != nil }
     let auto = try #require(model.tray.check)
-    model.cancelAutomaticTouch(for: question)
+    model.projectMenuDidOpen(for: question)
     #expect(model.tray.check == nil)
     await model.answer(.inProject, scope: .day)
     #expect(model.scopes == [.always])
@@ -337,4 +342,358 @@ private actor SettlementTransport: CoreTransport {
     await model.load()
     #expect(model.tray.state == .success(.once))
     model.stop()
+}
+
+/// Holds the callback until the test delivers it, even after the checking reply.
+private actor DelayedCheckTransport: CoreTransport {
+    nonisolated let events = AsyncStream<String> { $0.finish() }
+    nonisolated let ownerChecks: AsyncStream<String>
+    private let checks: AsyncStream<String>.Continuation
+    private var questions: [Question]
+    private var closed: [ClosedQuestion] = []
+    private var attempt: QuestionAttempt?
+    private var check: OwnerCheck?
+    private var nextAttempt: Int64 = 0
+    private var isCancelling = false
+    private var busyAfterCancel = 0
+    private let automaticReplyDelay: Duration
+    private(set) var busyAnswers = 0
+    private(set) var prematureAnswers = 0
+    private(set) var answers: [CoreRequest] = []
+    private(set) var cancellations: [String] = []
+    private(set) var laterCalls = 0
+
+    init(automaticReplyDelay: Duration = .zero) throws {
+        (ownerChecks, checks) = AsyncStream<String>.makeStream()
+        self.automaticReplyDelay = automaticReplyDelay
+        let first = try fixture()
+        let second = try #require(decode(QuestionSnapshot.self, snapshotJSON.replacingOccurrences(
+            of: #""id":12"#, with: #""id":13"#
+        )).questions.first)
+        questions = [first, second]
+    }
+
+    func deliverCheck() throws -> OwnerCheck {
+        let check = try #require(check)
+        let event = try JSONEncoder().encode(OwnerCheckEvent.check(check))
+        checks.yield(String(decoding: event, as: UTF8.self))
+        return check
+    }
+
+    func changeView() throws {
+        questions[0] = try #require(decode(QuestionSnapshot.self, snapshotJSON.replacingOccurrences(
+            of: questions[0].view, with: "updated-view"
+        )).questions.first)
+    }
+
+    func closeFirstQuestion() {
+        let first = questions.removeFirst()
+        closed = [ClosedQuestion(id: first.id, agent: first.agent, kind: .answeredElsewhere)]
+    }
+
+    func forgetAttempt() {
+        attempt = nil
+        check = nil
+    }
+
+    func call(_ bytes: CoreRequestBytes) async throws -> String {
+        let request = try bytes.consume { try JSONDecoder().decode(CoreRequest.self, from: Data($0.dropLast())) }
+        switch request.op {
+        case "questions":
+            return try success(QuestionSnapshot(
+                broker: true, vault: .unlocked, questions: questions, closed: closed, attempt: attempt
+            ))
+        case "question_answer":
+            answers.append(request)
+            guard let question = questions.first(where: { $0.id == request.id }) else {
+                return failure("not_waiting")
+            }
+            guard request.view == question.view else { return failure("changed") }
+            if isCancelling { prematureAnswers += 1 }
+            if attempt != nil || busyAfterCancel > 0 {
+                busyAnswers += 1
+                if busyAfterCancel > 0 { busyAfterCancel -= 1 }
+                return failure("busy")
+            }
+            let answer = try #require(request.answer)
+            if answer == .deny {
+                questions.removeAll { $0.id == question.id }
+                return try success(QuestionAnswerReply(state: .done, outcome: "denied"))
+            }
+            nextAttempt += 1
+            attempt = QuestionAttempt(id: nextAttempt, question: question.id, answer: answer, state: .checking, message: nil)
+            check = OwnerCheck(
+                checkID: String(format: "%032llx", nextAttempt), attempt: nextAttempt, question: question.id,
+                method: .touchID, title: "Touch ID", reason: "Confirm the request.", fresh: answer == .inProject,
+                allowPassphrase: true, error: nil
+            )
+            if request.auto == true, automaticReplyDelay > .zero {
+                try await Task.sleep(for: automaticReplyDelay)
+            }
+            return try success(QuestionAnswerReply(state: .checking, attempt: nextAttempt))
+        case "owner_check_finish":
+            guard let check, request.checkID == check.checkID else { return failure("not_found") }
+            #expect(request.outcome == .cancelled)
+            cancellations.append(check.checkID)
+            isCancelling = true
+            try await Task.sleep(for: .milliseconds(50))
+            forgetAttempt()
+            isCancelling = false
+            // The core worker can still report busy after it accepts cancellation.
+            busyAfterCancel = 2
+            return try success(EmptyResult())
+        case "question_later":
+            laterCalls += 1
+            return try success(EmptyResult())
+        default:
+            return failure("invalid_input")
+        }
+    }
+
+    private func success<T: Codable>(_ result: T) throws -> String {
+        let data = try JSONEncoder().encode(CoreEnvelope(ok: true, result: result, error: nil))
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func failure(_ code: String) -> String {
+        #"{"ok":false,"error":{"code":"\#(code)","message":"\#(code)"}}"#
+    }
+}
+
+@MainActor
+private func delayedModel(_ transport: DelayedCheckTransport, resultHold: Duration = .seconds(2)) async -> QuestionsModel {
+    let model = QuestionsModel(core: MacCore(transport: transport), resultHold: resultHold)
+    model.start()
+    await model.load()
+    return model
+}
+
+@Test(arguments: [QuestionAnswer.deny, .inProject])
+@MainActor func replacingAnAutomaticAttemptCancelsItsDelayedCallback(answer: QuestionAnswer) async throws {
+    let transport = try DelayedCheckTransport()
+    let model = await delayedModel(transport)
+    defer { model.stop() }
+    await model.panelDidShow()
+    #expect(model.tray.attempt != nil)
+    #expect(model.tray.check == nil)
+    let manual = Task { await model.answer(answer, scope: answer == .inProject ? .day : nil) }
+    try await until { await transport.busyAnswers > 0 }
+    let old = try await transport.deliverCheck()
+    await manual.value
+    #expect(await transport.cancellations == [old.checkID])
+    if answer == .deny {
+        #expect(model.tray.state == .success(.deny))
+    } else {
+        let new = try await transport.deliverCheck()
+        try await until { model.tray.state == .touch(new) }
+        #expect(new.checkID != old.checkID)
+        #expect(await transport.answers.last?.scope == .day)
+    }
+}
+
+private enum QuestionChange: CaseIterable {
+    case summon, view, later, windowClose, next
+}
+
+@Test(arguments: QuestionChange.allCases)
+@MainActor private func nextQuestionStartsAfterDelayedCancellation(change: QuestionChange) async throws {
+    let transport = try DelayedCheckTransport()
+    let model = await delayedModel(transport, resultHold: .milliseconds(1))
+    defer { model.stop() }
+    await model.panelDidShow()
+    let oldAttempt = try #require(model.tray.attempt)
+    #expect(model.tray.check == nil)
+
+    switch change {
+    case .summon: await model.summon(id: 13)
+    case .view:
+        try await transport.changeView()
+        await model.load()
+        #expect(model.question?.view == "updated-view")
+    case .later:
+        await model.later()
+        await model.summon(id: 13)
+    case .windowClose:
+        await model.panelClosed()
+        await model.summon(id: 13)
+    case .next:
+        await transport.closeFirstQuestion()
+        await model.load()
+        try await until { model.question?.id == 13 }
+    }
+
+    let target = try #require(model.question)
+    #expect(target.id == (change == .view ? 12 : 13))
+    let automatic = Task { await model.panelDidShow(for: target) }
+    try await until { await transport.busyAnswers > 0 }
+    let old = try await transport.deliverCheck()
+    #expect(old.attempt == oldAttempt)
+    await automatic.value
+    let new = try await transport.deliverCheck()
+    try await until { model.tray.check == new }
+    #expect(new.question == target.id)
+    #expect(new.attempt != oldAttempt)
+    #expect(await transport.cancellations == [old.checkID])
+}
+
+@Test @MainActor func newQuestionWaitsForCancellationAlreadyInProgress() async throws {
+    let transport = try DelayedCheckTransport()
+    let model = await delayedModel(transport)
+    defer { model.stop() }
+    await model.panelDidShow()
+    let old = try await transport.deliverCheck()
+    try await until { model.tray.check == old }
+
+    let summon = Task { await model.summon(id: 13) }
+    try await until { await transport.cancellations == [old.checkID] }
+    #expect(model.question?.id == 13)
+    await model.panelDidShow()
+    await summon.value
+
+    #expect(await transport.prematureAnswers == 0)
+    #expect(await transport.busyAnswers == 2)
+    let new = try await transport.deliverCheck()
+    try await until { model.tray.check == new }
+    #expect(new.question == 13)
+}
+
+@Test @MainActor func disappearedAttemptRestoresAnswersAndStartsTheFirstAutomaticCheck() async throws {
+    let transport = try DelayedCheckTransport()
+    let model = await delayedModel(transport)
+    defer { model.stop() }
+    await model.answer(.inProject, scope: .day)
+    #expect(model.tray.state == .waitingCore)
+    await model.panelDidShow()
+    let manual = try #require(model.tray.attempt)
+
+    await transport.forgetAttempt()
+    await model.load()
+
+    #expect(model.tray.state == .answers)
+    #expect(model.tray.attempt != manual)
+    #expect(await transport.answers.map(\.auto) == [false, true])
+    let check = try await transport.deliverCheck()
+    try await until { model.tray.check == check }
+}
+
+@Test @MainActor func dismissingTheProjectMenuRestartsAutomaticTouchID() async throws {
+    let transport = try DelayedCheckTransport()
+    let model = await delayedModel(transport)
+    defer { model.stop() }
+    let question = try #require(model.question)
+    await model.panelDidShow()
+    let old = try await transport.deliverCheck()
+    try await until { model.tray.check == old }
+
+    model.projectMenuDidOpen(for: question)
+    #expect(model.tray.check == nil)
+    #expect(await transport.answers.count == 1)
+    await model.projectMenuDidClose(for: question)
+
+    let new = try await transport.deliverCheck()
+    try await until { model.tray.check == new }
+    #expect(model.tray.state == .answers)
+    #expect(new.checkID != old.checkID)
+    #expect(await transport.cancellations == [old.checkID])
+}
+
+@Test(arguments: [false, true])
+@MainActor func allowOnceShowsTheSameAutomaticCheck(delayed: Bool) async throws {
+    let transport = try DelayedCheckTransport()
+    let model = await delayedModel(transport)
+    defer { model.stop() }
+    await model.panelDidShow()
+    let attempt = try #require(model.tray.attempt)
+    let context = FakeLAContext()
+    if !delayed {
+        let old = try await transport.deliverCheck()
+        try await until { model.tray.check == old }
+        #expect(model.attachTouch(TouchCheckLease(checkID: old.checkID, context: context), checkID: old.checkID))
+    }
+
+    await model.answer(.once)
+
+    if delayed {
+        #expect(model.tray.state == .waitingCore)
+        let check = try await transport.deliverCheck()
+        try await until { model.tray.state == .touch(check) }
+    } else {
+        let check = try #require(model.tray.check)
+        #expect(model.tray.state == .touch(check))
+        #expect(context.invalidations == 0)
+    }
+    #expect(model.tray.attempt == attempt)
+    #expect(await transport.answers.count == 1)
+    #expect(await transport.cancellations.isEmpty)
+}
+
+@Test @MainActor func answersStayAvailableWhileTheAutomaticRequestReturns() async throws {
+    let transport = try DelayedCheckTransport(automaticReplyDelay: .milliseconds(150))
+    let model = await delayedModel(transport)
+    defer { model.stop() }
+    let automatic = Task { await model.panelDidShow() }
+    try await until { await transport.answers.count == 1 }
+
+    #expect(!model.isSending)
+    #expect(model.tray.state == .answers)
+    #expect(model.tray.attempt == nil)
+    await model.answer(.once)
+    #expect(model.tray.state == .waitingCore)
+
+    await automatic.value
+    let check = try await transport.deliverCheck()
+    try await until { model.tray.state == .touch(check) }
+    #expect(await transport.answers.count == 1)
+}
+
+@Test(arguments: [false, true])
+@MainActor func escapeHidesAnswersOrCancelsTheTouchStrip(touch: Bool) async throws {
+    let transport = try DelayedCheckTransport()
+    let model = await delayedModel(transport)
+    defer { model.stop() }
+    await model.panelDidShow()
+    let check = try await transport.deliverCheck()
+    try await until { model.tray.check == check }
+    if touch { await model.answer(.once) }
+
+    await model.escape()
+
+    #expect(await transport.cancellations == [check.checkID])
+    #expect(model.tray.state == .answers)
+    if touch {
+        #expect(model.question?.id == check.question)
+        #expect(await transport.laterCalls == 0)
+    } else {
+        #expect(model.question == nil)
+        #expect(await transport.laterCalls == 1)
+    }
+}
+
+@Test(arguments: [false, true])
+@MainActor func manualAnswerRefreshesAfterNotWaitingOrChanged(changed: Bool) async throws {
+    let transport = try DelayedCheckTransport()
+    let model = await delayedModel(transport)
+    defer { model.stop() }
+    let original = try #require(model.question)
+    if changed {
+        try await transport.changeView()
+    } else {
+        await transport.closeFirstQuestion()
+    }
+
+    await model.answer(.deny)
+
+    #expect(await transport.answers.count == 1)
+    #expect(await transport.answers.first?.view == original.view)
+    #expect(model.message == nil)
+    #expect(!model.isSending)
+    if changed {
+        #expect(model.question?.view == "updated-view")
+        #expect(model.tray.state == .answers)
+    } else if case .closed(let closed) = model.tray.state {
+        #expect(closed.id == original.id)
+        #expect(closed.kind == .answeredElsewhere)
+    } else {
+        Issue.record("The request must show its closed state.")
+    }
 }

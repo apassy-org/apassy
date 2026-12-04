@@ -153,14 +153,8 @@ private struct RequestCard: View {
 
     @ViewBuilder private var tray: some View {
         switch model.tray.state {
-        case .answers:
-            VStack(alignment: .trailing, spacing: 0) {
-                if let message = model.message {
-                    Text(message).font(.system(size: 11)).foregroundStyle(Color.warningText)
-                        .lineLimit(1)
-                }
-                answers
-            }
+        case .answers, .touch:
+            answerTray
         case .locked:
             locked
         case .unlockPassphrase:
@@ -172,13 +166,6 @@ private struct RequestCard: View {
                 checkID: check.checkID
             )
             .id(check.checkID)
-        case .touch(let check):
-            OwnerCheckStrip(
-                check: check, model: model, simulated: simulatedTouchID,
-                title: model.tray.answer == .inProject
-                    ? "Touch ID to allow in \(question.project?.label ?? "Project")"
-                    : "Touch ID to allow once"
-            )
         case .waitingCore:
             HStack(spacing: DS.s3) {
                 ProgressView().controlSize(.small).frame(width: DS.lead)
@@ -197,13 +184,36 @@ private struct RequestCard: View {
         }
     }
 
-    private var answers: some View {
-        HStack(spacing: DS.s2) {
+    private var answerTray: some View {
+        let touchTitle = model.tray.answer == .inProject
+            ? "Touch ID to allow in \(question.project?.label ?? "Project")"
+            : "Touch ID to allow once"
+        return HStack(spacing: DS.s2) {
+            // The glyph stays in place when Allow Once expands the current check.
             if let check = model.tray.check, check.method == .touchID {
                 TouchIDGlyph(
-                    check: check, model: model, label: "Touch ID allows once", simulated: simulatedTouchID
+                    check: check, model: model,
+                    label: model.tray.state == .answers ? "Touch ID allows once" : touchTitle,
+                    simulated: simulatedTouchID
                 )
             }
+            if case .touch(let check) = model.tray.state {
+                OwnerCheckStrip(check: check, model: model, title: touchTitle)
+                    .padding(.leading, DS.s1)
+            } else {
+                VStack(alignment: .trailing, spacing: 0) {
+                    if let message = model.message {
+                        Text(message).font(.system(size: 11)).foregroundStyle(Color.warningText)
+                            .lineLimit(1)
+                    }
+                    answers
+                }
+            }
+        }
+    }
+
+    private var answers: some View {
+        HStack(spacing: DS.s2) {
             if let queue = question.queueLabel {
                 Text(queue).font(.callout).monospacedDigit().foregroundStyle(.secondary).fixedSize()
             }
@@ -216,7 +226,8 @@ private struct RequestCard: View {
                 project: question.project?.label ?? "Project",
                 scopes: model.isSending ? [] : model.scopes,
                 production: question.answers.inProject?.production == true,
-                open: { model.cancelAutomaticTouch(for: question) },
+                open: { model.projectMenuDidOpen(for: question) },
+                dismiss: { Task { await model.projectMenuDidClose(for: question) } },
                 select: { scope in Task { await model.answer(.inProject, scope: scope, for: question) } }
             )
             .fixedSize()
@@ -229,7 +240,6 @@ private struct RequestCard: View {
     }
 
     private func submitAnswer(_ answer: QuestionAnswer) {
-        model.cancelAutomaticTouch(for: question)
         Task { await model.answer(answer, for: question) }
     }
 

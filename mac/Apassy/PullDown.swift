@@ -7,50 +7,61 @@ struct PullDown: NSViewRepresentable {
     let scopes: [AnswerScope]
     let production: Bool
     let open: () -> Void
+    let dismiss: () -> Void
     let select: (AnswerScope) -> Void
 
     final class Control: NSPopUpButton {
-        var openMenu: (() -> Void)?
         var menuProject: String?
         var menuScopes: [AnswerScope] = []
         var menuProduction = false
-
-        override func mouseDown(with event: NSEvent) {
-            if isEnabled { openMenu?() }
-            super.mouseDown(with: event)
-        }
-
-        override func performClick(_ sender: Any?) {
-            if isEnabled { openMenu?() }
-            super.performClick(sender)
-        }
     }
 
-    final class Coordinator: NSObject {
-        var select: (AnswerScope) -> Void
+    final class Coordinator: NSObject, NSMenuDelegate {
+        var open: () -> Void = {}
+        var dismiss: () -> Void = {}
+        var select: (AnswerScope) -> Void = { _ in }
+        private var selected = false
+        private var dismissed: Task<Void, Never>?
 
-        init(select: @escaping (AnswerScope) -> Void) { self.select = select }
+        func menuWillOpen(_ menu: NSMenu) {
+            dismissed?.cancel()
+            selected = false
+            open()
+        }
+
+        func menuDidClose(_ menu: NSMenu) {
+            guard !selected else { return }
+            // The menu can dispatch the selected item's action after this delegate call.
+            dismissed = Task { @MainActor [weak self] in
+                guard !Task.isCancelled else { return }
+                self?.dismiss()
+            }
+        }
 
         @objc func selectScope(_ item: NSMenuItem) {
             guard let value = item.representedObject as? String, let scope = AnswerScope(rawValue: value) else { return }
+            selected = true
+            dismissed?.cancel()
             select(scope)
         }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(select: select) }
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> Control {
         let button = Control(frame: .zero, pullsDown: true)
         button.bezelStyle = .rounded
         button.font = .systemFont(ofSize: NSFont.systemFontSize)
         button.menu?.autoenablesItems = false
+        button.menu?.delegate = context.coordinator
         button.setAccessibilityLabel("Allow in \(project)")
         button.toolTip = "Allow in \(project) (⌘↩)"
         return button
     }
 
     func updateNSView(_ button: Control, context: Context) {
-        button.openMenu = open
+        context.coordinator.open = open
+        context.coordinator.dismiss = dismiss
         context.coordinator.select = select
         guard button.menuProject != project || button.menuScopes != scopes
                 || button.menuProduction != production else { return }
@@ -61,13 +72,10 @@ struct PullDown: NSViewRepresentable {
         let width = (title as NSString).size(withAttributes: [.font: button.font as Any]).width
         button.removeAllItems()
         button.addItem(withTitle: width > 111 ? "Allow in Project" : title)
-        let header = "Every agent in \(project)"
+        let header = production
+            ? "Changes by every agent in \(project). Apassy still checks each run."
+            : "Every agent in \(project)"
         button.menu?.addItem(.sectionHeader(title: header))
-        if production {
-            let note = NSMenuItem(title: "Apassy still checks each run.", action: nil, keyEquivalent: "")
-            note.isEnabled = false
-            button.menu?.addItem(note)
-        }
         for scope in scopes {
             let item = NSMenuItem(title: scope.title, action: #selector(Coordinator.selectScope(_:)), keyEquivalent: "")
             item.target = context.coordinator

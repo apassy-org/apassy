@@ -35,6 +35,13 @@ public struct TrayMachine: Equatable, Sendable {
 
     mutating func bind(_ attempt: Int64) { self.attempt = attempt }
 
+    mutating func presentAutomaticCheck() -> Bool {
+        guard automatic, state == .answers else { return false }
+        automatic = false
+        state = check.map(State.touch) ?? .waitingCore
+        return true
+    }
+
     @discardableResult
     public mutating func handle(_ event: OwnerCheckEvent) -> Bool {
         switch event {

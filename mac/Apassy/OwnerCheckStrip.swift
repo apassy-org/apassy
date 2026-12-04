@@ -7,12 +7,10 @@ import SwiftUI
 struct OwnerCheckStrip: View {
     let check: OwnerCheck
     let model: QuestionsModel
-    let simulated: Bool
     let title: String
 
     var body: some View {
         HStack(spacing: DS.s3) {
-            TouchIDGlyph(check: check, model: model, label: title, simulated: simulated)
             VStack(alignment: .leading, spacing: DS.s0_5) {
                 Text(check.error == .touchIDFailed ? "Touch ID didn’t match" : title)
                     .font(.system(size: 13, weight: .semibold))
@@ -114,7 +112,9 @@ private struct EmbeddedTouchID: NSViewRepresentable {
         return container
     }
 
-    func updateNSView(_ nsView: Container, context: Context) {}
+    func updateNSView(_ nsView: Container, context: Context) {
+        nsView.subviews.first?.setAccessibilityLabel(label)
+    }
 
     static func dismantleNSView(_ nsView: Container, coordinator: Coordinator) {
         nsView.attached = nil
@@ -128,6 +128,8 @@ struct PassphraseRow: View {
     let isWorking: Bool
     let submit: (VaultPassphrase) -> Void
     let cancel: () -> Void
+    // As in the unlock view, SwiftUI binds the field to a @State String.
+    // Clear it on send and on disappear. VaultPassphrase converts it to UTF-8 bytes before the core call.
     @State private var passphrase = ""
     @FocusState private var focused: Bool
 
