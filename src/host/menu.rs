@@ -6,10 +6,11 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::Host;
+use super::history::local_outcome;
 use super::question_alerts::PanelPresence;
 use crate::companion::crypto::sha256_hex;
 use crate::contracts::CredentialKind;
-use crate::history::log::{self, LogOutcome};
+use crate::history::log;
 use crate::owner::model::{ModelError, ModelResult};
 use crate::vault::{Vault, VaultErrorKind};
 use crate::vaults;
@@ -207,16 +208,7 @@ fn recent(vault: &Vault, since: u64) -> Vec<TodayEntry> {
     rows.into_iter()
         .zip(events)
         .map(|(row, event)| {
-            let this_mac = concat!("this ", crate::computer!());
-            let outcome = match event.outcome {
-                LogOutcome::AllowedOn(ref device) if device.eq_ignore_ascii_case(this_mac) => {
-                    LogOutcome::AllowedByYou
-                }
-                LogOutcome::DeniedOn(ref device) if device.eq_ignore_ascii_case(this_mac) => {
-                    LogOutcome::DeniedByYou
-                }
-                other => other,
-            };
+            let outcome = local_outcome(event.outcome);
             TodayEntry {
                 id: row.decision_log_id,
                 at: event.at,

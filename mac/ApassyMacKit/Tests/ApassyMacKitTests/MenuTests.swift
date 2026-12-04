@@ -258,6 +258,10 @@ func quickAccessShowsVaultState(state: Session.State, expected: QuickAccessModel
     let first = try await nextItemCheck(&events)
     for _ in 0..<100 where model.itemEdit.ownerCheck == nil { await Task.yield() }
     #expect(model.state == .checking(first))
+    await model.receive(CoreEvent(topics: ["session"]))
+    await model.searchTask?.value
+    #expect(model.state == .checking(first))
+    #expect(model.activeResult?.name == "Stripe test")
     await model.itemEdit.submitOwnerCheck(
         passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: first.checkID
     )
@@ -281,6 +285,37 @@ func quickAccessShowsVaultState(state: Session.State, expected: QuickAccessModel
     for _ in 0..<100 where attempt.state == .checking { attempt = try await core.itemAttempt(third.attempt) }
     #expect(attempt.state == .failed)
     #expect(attempt.clearIn == nil)
+}
+
+@MainActor
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+func quickAccessDropsPendingCopyWhenTheVaultSessionEnds(locked: Bool) async throws {
+    let transport = FakeTransport(state: .unlocked)
+    let core = MacCore(transport: transport)
+    let model = QuickAccessModel(core: core)
+    var events = core.ownerChecks.makeAsyncIterator()
+    model.start()
+    defer { model.stop() }
+    model.open()
+    model.setQuery("Stripe test")
+    await model.searchTask?.value
+    await model.copyPrimary()
+    let check = try await nextItemCheck(&events)
+    for _ in 0..<100 where model.itemEdit.ownerCheck == nil { await Task.yield() }
+    #expect(model.state == .checking(check))
+
+    await transport.register(op: "quick_search") { fake, _ in
+        if locked { return try fake.failure("locked", "Unlock the vault first.") }
+        return try fake.success(QuickSearch(vault: "Personal", session: "new-session", results: []))
+    }
+    await model.receive(CoreEvent(topics: ["session"]))
+    await model.searchTask?.value
+    #expect(model.state == (locked ? .locked : .results))
+    #expect(model.itemEdit.ownerCheck == nil)
+    #expect(model.results.isEmpty)
+    var attempt = try await core.itemAttempt(check.attempt)
+    for _ in 0..<100 where attempt.state == .checking { attempt = try await core.itemAttempt(check.attempt) }
+    #expect(attempt.state == .failed)
 }
 
 private func nextItemCheck(_ events: inout AsyncStream<String>.Iterator) async throws -> OwnerCheck {

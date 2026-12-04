@@ -15,6 +15,7 @@ final class QuickAccessController: NSObject, NSWindowDelegate {
     private let router: AppRouter
     private var keyMonitor: Any?
     private var screen: NSScreen?
+    private var previousApplication: NSRunningApplication?
 
     init(session: SessionModel, core: MacCore, router: AppRouter, openMain: @escaping () -> Void) {
         self.router = router
@@ -36,7 +37,7 @@ final class QuickAccessController: NSObject, NSWindowDelegate {
         panel.delegate = self
         let host = NSHostingView(rootView: QuickAccessView(
             model: model, session: session,
-            close: { [weak self] in self?.close() },
+            close: { [weak self] in self?.close(restoreFocus: true) },
             openMain: { [weak self] in
                 self?.close()
                 openMain()
@@ -68,11 +69,14 @@ final class QuickAccessController: NSObject, NSWindowDelegate {
     }
 
     func toggle() {
-        if model.isOpen { close() } else { show() }
+        if model.isOpen { close(restoreFocus: true) } else { show() }
     }
 
     func show() {
         guard !model.isOpen else { return }
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        previousApplication = frontmost?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+            ? nil : frontmost
         screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         resize(panel.frame.height)
         model.open()
@@ -86,13 +90,13 @@ final class QuickAccessController: NSObject, NSWindowDelegate {
         guard event.window === panel, model.isOpen else { return false }
         let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option])
         if Int(event.keyCode) == kVK_Escape, modifiers.isEmpty {
-            close()
+            close(restoreFocus: true)
             return true
         }
         guard modifiers == .command, !model.isCopying, let result = model.activeResult else { return false }
         switch Int(event.keyCode) {
         case kVK_ANSI_C where result.kind == .login && result.username != nil:
-            Task { await model.copyUsername(write: Self.writeUsername) }
+            Task { await model.copyUsername(write: { Self.writeUsername($0) }) }
             return true
         case kVK_ANSI_O:
             openItem()
@@ -114,10 +118,13 @@ final class QuickAccessController: NSObject, NSWindowDelegate {
         return pasteboard.setString(username, forType: .string)
     }
 
-    private func close() {
+    private func close(restoreFocus: Bool = false) {
         guard model.isOpen else { return }
+        let previous = previousApplication
+        previousApplication = nil
         model.close()
         panel.orderOut(nil)
+        if restoreFocus { previous?.activate() }
     }
 
     private func resize(_ height: CGFloat) {

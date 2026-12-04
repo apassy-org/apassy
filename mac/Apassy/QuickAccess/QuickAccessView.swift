@@ -39,7 +39,7 @@ struct QuickAccessView: View {
     private var searchBar: some View {
         HStack(spacing: DS.s3) {
             Icon(name: "search", size: DS.iconLead).foregroundStyle(.secondary)
-            TextField("Search", text: Binding(get: { model.query }, set: model.setQuery))
+            TextField("Search", text: Binding(get: { model.query }, set: { model.setQuery($0) }))
                 .textFieldStyle(.plain)
                 .font(.system(size: 17))
                 .focused($searchFocused)
@@ -52,7 +52,7 @@ struct QuickAccessView: View {
                     model.moveSelection(by: 1)
                     return .handled
                 }
-                .onSubmit(copyPrimary)
+                .onSubmit { copyPrimary() }
             if let vault = model.vault ?? session.session?.vault?.name {
                 Text(vault).font(.callout).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -154,11 +154,14 @@ struct QuickAccessView: View {
             default:
                 HStack(spacing: DS.s4) {
                     if let result = model.activeResult {
-                        Button("↩ \(result.copyLabel)", action: copyPrimary)
+                        Button(result.copyLabel) { copyPrimary() }
+                            .help("↩")
                         if result.kind == .login, result.username != nil {
-                            Button("⌘C Copy Username", action: copyUsername)
+                            Button("Copy Username") { copyUsername() }
+                                .help("⌘C")
                         }
-                        Button("⌘O Open in Apassy", action: openItem)
+                        Button("Open in Apassy", action: openItem)
+                            .help("⌘O")
                     }
                     escapeButton
                     Spacer(minLength: 0)
@@ -174,7 +177,8 @@ struct QuickAccessView: View {
     }
 
     private var escapeButton: some View {
-        Button("⎋ Close", action: close)
+        Button("Close", action: close)
+            .help("⎋")
             .buttonStyle(.plain)
             .keyboardShortcut(.cancelAction)
     }
@@ -202,7 +206,7 @@ struct QuickAccessView: View {
     private func copyPrimary() { Task { await model.copyPrimary() } }
 
     private func copyUsername() {
-        Task { await model.copyUsername(write: QuickAccessController.writeUsername) }
+        Task { await model.copyUsername(write: { QuickAccessController.writeUsername($0) }) }
     }
 
     private func unlock() async {

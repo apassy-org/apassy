@@ -73,7 +73,7 @@ public final class QuickAccessModel {
         searchTask?.cancel()
         searchTask = nil
         searchID = UUID()
-        resetCopy(cancelOwnerCheck: true)
+        resetCopy()
         snapshot = nil
         activeIndex = 0
         baseState = .idle
@@ -100,16 +100,13 @@ public final class QuickAccessModel {
 
     public func receive(_ event: CoreEvent) async {
         guard isOpen else { return }
-        if event.topics.contains("session") {
-            snapshot = nil
-            activeIndex = 0
-            search(debounce: false, cancelOwnerCheck: true)
-        } else if event.topics.contains("items") {
-            if isCopying {
-                await itemEdit.receive(event)
-            } else if (copyID == nil || itemEdit.status == .idle) && baseState != .searching {
-                search(debounce: false)
-            }
+        let sessionChanged = event.topics.contains("session")
+        if sessionChanged { search(debounce: false, refreshSession: true) }
+        guard event.topics.contains("items") else { return }
+        if isCopying {
+            await itemEdit.receive(CoreEvent(topics: ["items"]))
+        } else if !sessionChanged, copyID == nil || itemEdit.status == .idle, baseState != .searching {
+            search(debounce: false)
         }
     }
 
@@ -159,26 +156,44 @@ public final class QuickAccessModel {
         }
     }
 
-    private func search(debounce: Bool, cancelOwnerCheck: Bool = false) {
-        resetCopy(cancelOwnerCheck: cancelOwnerCheck)
+    private func search(debounce: Bool, refreshSession: Bool = false) {
+        if !refreshSession {
+            resetCopy()
+            baseState = .searching
+        }
         searchTask?.cancel()
         let id = UUID()
         searchID = id
         let query = query
-        baseState = .searching
         searchTask = Task { [weak self, waitForDebounce, core] in
             do {
                 if debounce { try await waitForDebounce() }
                 try Task.checkCancellation()
                 let result = try await core.quickSearch(query: query)
                 guard let self, searchID == id, !Task.isCancelled else { return }
-                let selected = activeResult?.id
+                let sameSession = snapshot?.session == result.session
+                let selected = sameSession ? activeResult?.id : nil
+                if refreshSession, !sameSession {
+                    resetCopy()
+                    activeIndex = 0
+                }
                 snapshot = result
                 activeIndex = result.results.firstIndex(where: { $0.id == selected })
                     ?? min(activeIndex, max(0, result.results.count - 1))
-                baseState = .results
+                if !refreshSession || !sameSession || baseState == .searching {
+                    baseState = .results
+                }
             } catch {
                 guard let self, searchID == id, !Task.isCancelled else { return }
+                if refreshSession {
+                    let coreError = error as? CoreError
+                    if coreError == .locked || coreError == .noVault {
+                        resetCopy()
+                    } else if snapshot != nil {
+                        if baseState == .searching { baseState = .results }
+                        return
+                    }
+                }
                 apply(error)
             }
         }
@@ -200,9 +215,9 @@ public final class QuickAccessModel {
         baseState = .results
     }
 
-    private func resetCopy(cancelOwnerCheck: Bool = false) {
+    private func resetCopy() {
         copyID = nil
-        itemEdit.deselect(cancelOwnerCheck: cancelOwnerCheck)
+        itemEdit.deselect()
     }
 }
 

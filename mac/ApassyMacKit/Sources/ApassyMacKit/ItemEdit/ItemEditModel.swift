@@ -86,7 +86,7 @@ public final class ItemEditModel: OwnerCheckHandling {
         await refreshActions()
     }
 
-    public func deselect(id: Int64? = nil, cancelOwnerCheck: Bool = false) {
+    public func deselect(id: Int64? = nil) {
         guard id == nil || id == selectedID else { return }
         hide()
         selectedID = nil
@@ -105,13 +105,8 @@ public final class ItemEditModel: OwnerCheckHandling {
                 if pending?.token == token { await cancel(checkID: nil) }
             }
         } else {
-            let check = cancelOwnerCheck ? ownerCheck : nil
-            let attempt = reset()
-            if check != nil || attempt != nil {
-                Task { [core] in
-                    if let check { try? await core.ownerCheckFinish(check.checkID, outcome: .cancelled) }
-                    if let attempt { try? await core.itemCancel(attempt) }
-                }
+            if let attempt = reset() {
+                Task { [core] in try? await core.itemCancel(attempt) }
             }
         }
     }
