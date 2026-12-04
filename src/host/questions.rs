@@ -18,6 +18,7 @@ use crate::broker::approvals::{
 };
 use crate::broker::route_diagnostics::ReasonKind;
 use crate::native::AuthCancel;
+use crate::vault::answers::AnswerDuration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -218,9 +219,12 @@ impl QuestionDesk {
         if automatic && answer != QuestionAnswer::Once {
             return Err(QuestionError::InvalidInput);
         }
-        if scope.is_some() && (answer != QuestionAnswer::InProject || scope != Some("always")) {
-            return Err(QuestionError::NotOffered);
-        }
+        let duration = match (answer, scope) {
+            (_, None) | (QuestionAnswer::InProject, Some("always")) => AnswerDuration::Always,
+            (QuestionAnswer::InProject, Some("until_lock")) => AnswerDuration::UntilLock,
+            (QuestionAnswer::InProject, Some("24h")) => AnswerDuration::For24Hours,
+            _ => return Err(QuestionError::NotOffered),
+        };
         let queue = self.queue.as_ref().ok_or(QuestionError::Unavailable)?;
         if locked {
             return Err(QuestionError::Locked);
@@ -255,7 +259,7 @@ impl QuestionDesk {
             queue.deny_shown(run)?;
             return Ok(json!({"state": "done", "outcome": "denied"}));
         }
-        let action = action_for(run, answer)?;
+        let action = action_for(run, answer, duration)?;
         if !replace && (previous.is_some() || self.prompt.busy()) {
             return Err(QuestionError::Busy);
         }
@@ -510,7 +514,11 @@ fn project_answer(question: &QuestionInfo) -> Option<(ActionKind, bool)> {
         })
 }
 
-fn action_for(run: &PendingRun, answer: QuestionAnswer) -> Result<OwnerAction, QuestionError> {
+fn action_for(
+    run: &PendingRun,
+    answer: QuestionAnswer,
+    duration: AnswerDuration,
+) -> Result<OwnerAction, QuestionError> {
     match answer {
         QuestionAnswer::Once if run.question.valid_answers.contains(&AnswerKind::Once) => {
             Ok(OwnerAction::ApproveRun(run.clone()))
@@ -528,12 +536,14 @@ fn action_for(run: &PendingRun, answer: QuestionAnswer) -> Result<OwnerAction, Q
                     run: run.clone(),
                     project,
                     action,
+                    duration,
                 }
             } else {
                 OwnerAction::ApproveInProject {
                     run: run.clone(),
                     project,
                     action,
+                    duration,
                 }
             })
         }
@@ -595,7 +605,7 @@ fn entry(run: &PendingRun) -> Value {
         "answers": {
             "once": once,
             "in_project": project_answer(question).map(|(action, production)| json!({
-                "action": action.as_str(), "production": production, "scopes": ["always"],
+                "action": action.as_str(), "production": production, "scopes": ["until_lock", "24h", "always"],
             })),
         },
         "default_once": once && !production && question.action != ActionKind::Delete,

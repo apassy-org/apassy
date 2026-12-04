@@ -36,7 +36,7 @@ use tempfile::TempDir;
 const PASS: &str = "synthetic-upgrade-pass";
 const NEW_PASS: &str = "synthetic-upgrade-new-pass";
 const WRONG: &str = "synthetic-upgrade-wrong";
-const CURRENT: i64 = 36;
+const CURRENT: i64 = apassy::vault::SCHEMA_VERSION;
 /// Schema 18: folders, before trusted devices. Never released.
 const MID: i64 = 18;
 const OLD: i64 = 17;
@@ -211,6 +211,15 @@ fn set_schema(path: &Path, passphrase: &str, version: i64, digest: bool) {
         content_digest(&conn),
         "the test digest is the algorithm of the app"
     );
+    if version < 37 {
+        conn.execute_batch(
+            "DROP TABLE answer_clock;
+             DELETE FROM owner_answer WHERE expires_at IS NOT NULL OR unlock_id IS NOT NULL;
+             ALTER TABLE owner_answer DROP COLUMN unlock_id;
+             ALTER TABLE owner_answer DROP COLUMN expires_at;",
+        )
+        .unwrap();
+    }
     if version < 36 {
         // Schema 36: the programs that the owner allowed (`src/vault/schema36.rs`).
         conn.execute_batch(

@@ -63,7 +63,7 @@ use super::sync::{SyncIdentity, content_digest, hash_value, read_sync_row, to_he
 use super::types::{SCHEMA_VERSION, VaultErrorKind, VaultResult, err};
 use super::{
     FOLDER_SCHEMA_VERSION, MAX_ITEM_EVENTS, TRUSTED_DEVICE_SCHEMA_VERSION, Vault, agents, history,
-    schema18, schema19, schema32, schema35, schema36, verify_expected_columns_in,
+    schema18, schema19, schema32, schema35, schema36, schema37, verify_expected_columns_in,
 };
 
 /// Child tables of a credential in schema 14. Their triggers come with schema 14.
@@ -93,7 +93,7 @@ pub(super) const CHILD_TABLES: [&str; 11] = [
 
 /// Tables that stay on each Mac. A pushed copy keeps only the default companion setting, and a merge never
 /// reads them from another copy.
-pub const LOCAL_TABLES: [&str; 40] = [
+pub const LOCAL_TABLES: [&str; 41] = [
     "agent",
     "grant_rule",
     "activity",
@@ -122,6 +122,7 @@ pub const LOCAL_TABLES: [&str; 40] = [
     "access_request_clock",
     "agent_exception",
     "owner_answer",
+    "answer_clock",
     "bouncer_scope",
     "item_use",
     "item_origin",
@@ -202,9 +203,9 @@ pub const SYNCED_EVENT_KINDS: [&str; 11] = [
 /// Schema 35 gives a credential several folders and adds the synced table of public
 /// links (`schema35.rs`): a copy of an earlier schema has at most one folder per
 /// credential, so a record whose folder is one of the folders here keeps the folders of
-/// this vault ([`keep_local_v35`]), and it has no link rows. Schema 36 adds local state
-/// only (`schema36.rs`).
-pub(super) const UPGRADABLE_SCHEMA: i64 = schema36::PREVIOUS_SCHEMA_VERSION;
+/// this vault ([`keep_local_v35`]), and it has no link rows. Schemas 36 and 37 add
+/// local state only. The expiry of an owner answer stays with the answer on this device.
+pub(super) const UPGRADABLE_SCHEMA: i64 = schema37::PREVIOUS_SCHEMA_VERSION;
 
 /// The earliest supported copy: schema 16, written by the released 0.3.x apps.
 /// Its ordinary reserved-name fields need the same conversion as a local migration.
@@ -213,9 +214,8 @@ pub(super) const OLDEST_UPGRADABLE_SCHEMA: i64 = super::RELAY_DEVICE_SCHEMA_VERS
 // Reserved-field conversion and [`keep_local_v18`]/[`keep_local_v19`] cover 16 to 19.
 // Schemas 20 through 23 add local state only, schema 24 only widens a `CHECK` of a
 // synced table, schema 25 only adds values of reserved item fields, schemas 26, 27, 28,
-// 29, 34, and 36 add local state only, [`keep_local_v32`] covers 32, and
+// 29, 34, 36, and 37 add local state only, [`keep_local_v32`] covers 32, and
 // [`keep_local_v35`] covers 35; future synced schemas require another merge step.
-const _: () = assert!(SCHEMA_VERSION == schema36::PROGRAM_APPROVAL_SCHEMA_VERSION);
 const _: () =
     assert!(super::schema29::PREVIOUS_SCHEMA_VERSION == super::schema28::NODE_TRUST_SCHEMA_VERSION);
 const _: () = assert!(super::schema29::PREVIOUS_SCHEMA_VERSION == OLDEST_UPGRADABLE_SCHEMA + 12);
@@ -223,16 +223,17 @@ const _: () = assert!(super::schema29::PREVIOUS_SCHEMA_VERSION == OLDEST_UPGRADA
 /// The steps of the chain after the contiguous run of 16 to 28, in order. Numbers between
 /// them belong to no build (other plans hold them). A step that lands in a gap is added
 /// here with its own module.
-const LATER_SCHEMAS: [i64; 5] = [
+const LATER_SCHEMAS: [i64; 6] = [
     super::schema29::BOUNCER_HOST_SCHEMA_VERSION,
     super::schema32::SHORT_LIVED_SCHEMA_VERSION,
     super::schema34::ACCOUNT_KEY_SCHEMA_VERSION,
     schema35::MULTI_FOLDER_SCHEMA_VERSION,
     schema36::PROGRAM_APPROVAL_SCHEMA_VERSION,
+    schema37::ANSWER_EXPIRY_SCHEMA_VERSION,
 ];
 // The schema before this one is the last of the later steps before it.
-const _: () = assert!(LATER_SCHEMAS[3] == UPGRADABLE_SCHEMA);
-const _: () = assert!(LATER_SCHEMAS[4] == SCHEMA_VERSION);
+const _: () = assert!(LATER_SCHEMAS[4] == UPGRADABLE_SCHEMA);
+const _: () = assert!(LATER_SCHEMAS[5] == SCHEMA_VERSION);
 
 /// Whether a merge, a check, or an adoption takes a copy of `version`: this schema or
 /// one of the earlier schemas that it upgrades. A number between two steps of the chain

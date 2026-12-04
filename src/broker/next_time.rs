@@ -26,7 +26,7 @@
 //!    is reported; one that does not fit is never changed from here.
 
 use super::action_kind::ActionKind;
-use crate::vault::answers::{AnswerScope, OwnerAnswer, ProjectRef};
+use crate::vault::answers::{AnswerDuration, AnswerScope, OwnerAnswer, ProjectRef};
 use crate::vault::{
     DecidedBy, DecisionEntry, DeclarationSource, ItemEventKind, LoggedDecision, MAX_ITEM_EVENTS,
     RequestKind, Vault, VaultResult,
@@ -248,6 +248,7 @@ pub(crate) fn save(vault: &mut Vault, answer: &LaterAnswer, answered_on: &str) -
             &answer.hosts,
             true,
             with_value,
+            AnswerDuration::Always,
         ),
     }
 }
@@ -751,6 +752,7 @@ mod tests {
                 &[HOST.to_owned()],
                 true,
                 false,
+                AnswerDuration::Always,
             )
             .unwrap();
         let before = stored(&fx).expect("answer");

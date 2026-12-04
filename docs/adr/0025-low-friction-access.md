@@ -190,6 +190,20 @@ Decisions after the security review (Gate 2, 2026-10-12):
 - **Requests show their source as text.** "Where to get it" is plain text with the domain shown, never a link.
 - **Delivery.** Providers whose command-line tools do not accept a placeholder get the real value: AWS, Google Cloud, GitHub, Stripe, Supabase, PlanetScale. Their hosts stay known to the bouncer. Cloudflare keeps the placeholder, because Wrangler works with it.
 
+## Amendment 2026-12-04 · Duration of a project answer
+
+The native Mac request panel offers **Until Apassy Locks**, **For 24 Hours**, and **Always**. The project, credential, and action still apply to every agent in the project. An exception for one agent takes precedence.
+
+- **Until Apassy Locks.** The encrypted answer stores a SHA-256 fingerprint of the random vault epoch. A lock, unlock, rekey, vault switch, or process start changes the epoch. The fingerprint cannot match a new epoch. An unlock removes these answers.
+- **For 24 Hours.** The vault stores a Unix expiry time. On unlock and when Apassy reads or saves answers, it deletes expired answers and answers with a creation time in the future.
+- **Always.** The answer has no expiry. Schema 37 gives this duration to existing answers. Answers from the iPhone and the egui app still use Always.
+
+The broker and the lists of current answers ignore inactive answers. History keeps the reason for each past decision. Sync keeps each device's answers and expiry on that device. A new duration replaces the previous answer for the same credential, project, action, and production scope. It cannot extend authority for destinations from an answer with a different expiry.
+
+On unlock, answer lookup, or answer save, Apassy compares the system time with a clock mark stored in the local vault. If the time is more than 60 seconds ahead of the mark, Apassy saves the new time. If the time is below the mark, Apassy deletes all 24-hour answers and sets the mark to the new time. The vault epoch still controls Until Apassy Locks answers. The mark stays on the device.
+
+Apassy cannot detect a rollback to or above the saved mark. The clock can move back before an unlock, lookup, or save records a later time, or within the 60-second interval between mark updates. In these cases, an answer can remain active for more than 24 hours of elapsed time. Changing the system clock on macOS requires administrator rights.
+
 ## Implementation order
 
 Each stage is useful alone and has its own PR. There is no release until the owner asks.

@@ -268,6 +268,18 @@ pub(crate) fn now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// The duration displayed with an active owner answer.
+#[cfg(feature = "vault")]
+pub(crate) fn answer_expiry_text(expiry: crate::vault::answers::AnswerExpiry) -> Option<String> {
+    use crate::vault::answers::AnswerExpiry;
+
+    match expiry {
+        AnswerExpiry::UntilLock => Some("until Apassy locks".to_owned()),
+        AnswerExpiry::At(at) => Some(format!("until {}", crate::vault::format_utc(at))),
+        AnswerExpiry::Always => None,
+    }
+}
+
 /// "just now", "5 min ago", "3 h ago", "yesterday", "4 days ago", or from 7 days the
 /// day, as "9 Oct 2026". Lists and labels for the owner show this form; the exact UTC
 /// time goes in a tooltip or a detail sheet.

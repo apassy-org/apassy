@@ -26,6 +26,7 @@ use apassy::vault::agent_items::{
     CorrectionAnswer, CorrectionKind, CredentialRequestState, MAX_AGENT_ITEMS_PER_HOUR,
     MAX_AGENT_REQUESTS_PER_HOUR, NewCredentialRequest, RAISED_FROM_FACT, RequestOutcome,
 };
+use apassy::vault::answers::AnswerDuration;
 use apassy::vault::detect;
 use apassy::vault::usage::{NewItemUse, UseDecidedBy, UseOutcome};
 use apassy::vault::{
@@ -500,6 +501,7 @@ fn a_command_that_is_not_known_waits_for_the_owner_before_it_runs() {
     let remembered = OwnerGate::new(Arc::clone(&fx.vault), None)
         .authorize(
             OwnerAction::ApproveInProject {
+                duration: AnswerDuration::Always,
                 run: run.clone(),
                 project,
                 action: ActionKind::Read,

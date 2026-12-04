@@ -72,6 +72,7 @@ use crate::native::{
     AuthCancel, HelperErrorCode, MAX_AGENT_NAME_CHARS, MAX_REASON_CHARS, NativeError,
 };
 use crate::questions::envelope::{Choice, RemoteEnvironment, answer_string};
+use crate::vault::answers::AnswerDuration;
 use crate::vault::bouncer_scopes::EvaluationConfirmation;
 use crate::vault::exceptions::ExceptionKind;
 use crate::vault::usage::InteractionKind;
@@ -300,6 +301,7 @@ pub enum OwnerAction {
         run: PendingRun,
         project: Project,
         action: ActionKind,
+        duration: AnswerDuration,
     },
     /// Approve one waiting question with a production item and allow production for
     /// the project and the kind of action (ADR 0025 §3b). This is the only way to make a
@@ -308,6 +310,7 @@ pub enum OwnerAction {
         run: PendingRun,
         project: Project,
         action: ActionKind,
+        duration: AnswerDuration,
     },
     /// Save the project answer that a past question offered (ADR 0046). The answer
     /// covers every agent in the project. A phone cannot make it, and the owner window
@@ -1134,20 +1137,24 @@ impl OwnerAction {
                 run,
                 project,
                 action,
+                duration,
             } => format!(
-                "approve a run of agent \"{}\" and allow {} in \"{}\" for all agents",
+                "approve a run of agent \"{}\" and allow {} in \"{}\" for all agents{}",
                 short_name(run),
                 action_words(*action),
-                short_device_name(&project.label)
+                short_device_name(&project.label),
+                answer_duration_suffix(*duration)
             ),
             Self::AllowProduction {
                 run,
                 project,
                 action,
+                duration,
             } => format!(
-                "allow production for \"{}\": {} (run of agent \"{}\")",
+                "allow production for \"{}\": {}{} (run of agent \"{}\")",
                 short_device_name(&project.label),
                 action_words(*action),
+                answer_duration_suffix(*duration),
                 short_name(run)
             ),
             Self::RememberAnswer {
@@ -1542,6 +1549,14 @@ pub fn link_lasts(expires_at: u64, now: u64) -> String {
         plural((left + 30 * 60) / (60 * 60), "hour")
     } else {
         plural(((left + 30) / 60).max(1), "minute")
+    }
+}
+
+fn answer_duration_suffix(duration: AnswerDuration) -> &'static str {
+    match duration {
+        AnswerDuration::UntilLock => " until Apassy locks",
+        AnswerDuration::For24Hours => " for 24 hours",
+        AnswerDuration::Always => "",
     }
 }
 
@@ -2941,6 +2956,7 @@ fn remote_choice<'a>(
             run,
             project,
             action,
+            duration: AnswerDuration::Always,
         } => Ok((
             Choice::ApproveInProject {
                 action: *action,
@@ -2952,6 +2968,7 @@ fn remote_choice<'a>(
             run,
             project,
             action,
+            duration: AnswerDuration::Always,
         } => Ok((
             Choice::AllowProduction {
                 action: *action,
@@ -3848,6 +3865,7 @@ mod evaluation_tests {
                     root: "/tmp/synthetic".into(),
                 },
                 action: ActionKind::Read,
+                duration: AnswerDuration::Always,
             },
             OwnerAction::AllowProduction {
                 run: run.clone(),
@@ -3857,6 +3875,7 @@ mod evaluation_tests {
                     root: "/tmp/synthetic".into(),
                 },
                 action: ActionKind::Read,
+                duration: AnswerDuration::Always,
             },
         ] {
             assert!(LocalWindowSource::LocalOwner.permits(&sensitive));

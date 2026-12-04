@@ -35,6 +35,42 @@
       }
     }
   },
+  "questions_in_project": {
+    "request": {"op": "questions"},
+    "response": {
+      "ok": true,
+      "result": {
+        "broker": true,
+        "vault": "unlocked",
+        "questions": [{
+          "id": 42,
+          "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "position": 1,
+          "count": 1,
+          "agent": "Test agent",
+          "credentials": ["Test key"],
+          "title": "This request needs your approval.",
+          "project": {"label": "project"},
+          "project_text": "project",
+          "action": "change",
+          "hosts": [],
+          "reason": "Other",
+          "why": "",
+          "command": "/bin/echo ok",
+          "production": false,
+          "cloud": false,
+          "flags": [],
+          "answers": {"once": true, "in_project": {"action": "change", "production": false, "scopes": ["until_lock", "24h", "always"]}},
+          "default_once": true,
+          "fresh": true,
+          "seconds_left": 119,
+          "waiting_for_unlock": false
+        }],
+        "closed": [],
+        "attempt": null
+      }
+    }
+  },
   "question_answer": {
     "request": {"op": "question_answer", "id": 42, "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "answer": "once", "auto": false},
     "response": {"ok": true, "result": {"state": "checking", "attempt": 1}}
@@ -53,6 +89,14 @@
   },
   "question_in_project": {
     "request": {"op": "question_answer", "id": 42, "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "answer": "in_project", "scope": "always"},
+    "response": {"ok": true, "result": {"state": "checking", "attempt": 2}}
+  },
+  "question_in_project_until_lock": {
+    "request": {"op": "question_answer", "id": 42, "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "answer": "in_project", "scope": "until_lock"},
+    "response": {"ok": true, "result": {"state": "checking", "attempt": 2}}
+  },
+  "question_in_project_24h": {
+    "request": {"op": "question_answer", "id": 42, "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "answer": "in_project", "scope": "24h"},
     "response": {"ok": true, "result": {"state": "checking", "attempt": 2}}
   },
   "check": {

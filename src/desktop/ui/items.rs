@@ -2368,6 +2368,7 @@ fn answer_line(answer: &OwnerAnswer, now: u64) -> String {
     if answer.scope == AnswerScope::Production {
         parts.push("production".to_owned());
     }
+    parts.extend(kit::answer_expiry_text(answer.expiry));
     let on = if answer.answered_on.is_empty() {
         String::new()
     } else {
