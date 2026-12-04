@@ -39,6 +39,15 @@ final class AppModel {
 
     init(demo: Bool) {
         isDemo = demo
+        // Demo screenshots of an area: `-ApassyDemoPlace decisions|agents`.
+        let arguments = CommandLine.arguments
+        if demo, let index = arguments.firstIndex(of: "-ApassyDemoPlace"), index + 1 < arguments.count {
+            switch arguments[index + 1] {
+            case "decisions": place = .decisions
+            case "agents": place = .agents
+            default: break
+            }
+        }
     }
 
     var isOpen: Bool { state?.isOpen ?? false }
