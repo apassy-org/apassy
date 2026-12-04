@@ -35,7 +35,7 @@ struct BouncerHostingSheet: View {
             SheetHead(title: "Use My Server", lead: "Your server runs the bouncer brain. The bouncer gate still decides on this Mac.")
             Form {
                 Section {
-                    TextField("Address", text: $address, prompt: Text("https://brain.your-tailnet.ts.net"))
+                    TextField("Address", text: $address, prompt: Text(verbatim: "https://brain.your-tailnet.ts.net"))
                         .focused($focused)
                         .onSubmit { next() }
                 } footer: {

@@ -189,7 +189,7 @@ struct ShareSheet: View {
             .pickerStyle(.radioGroup)
             .disabled(view.noEmail)
             if emails, !view.noEmail {
-                TextField("Addresses", text: $addresses, prompt: Text("ada@example.com"), axis: .vertical)
+                TextField("Addresses", text: $addresses, prompt: Text(verbatim: "ada@example.com"), axis: .vertical)
                     .lineLimit(3...6)
             }
         } header: {

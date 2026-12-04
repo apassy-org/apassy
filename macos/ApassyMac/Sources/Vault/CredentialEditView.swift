@@ -37,6 +37,9 @@ struct CredentialEditView: View {
         VStack(spacing: 0) {
             Text("Edit “\(form.name)”")
                 .font(.headline)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 20)
                 .padding(.top, 18)
             Form {
                 Section {
@@ -234,8 +237,8 @@ struct CredentialEditView: View {
 
     private func placeholder(_ key: String) -> Text? {
         switch key {
-        case "username": Text("name@example.com")
-        case "website": Text("https://example.com/login")
+        case "username": Text(verbatim: "name@example.com")
+        case "website": Text(verbatim: "https://example.com/login")
         case "host": Text("db.example.com")
         case "database_name": Text("app")
         case "field_name": Text("webhook_secret")
