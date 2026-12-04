@@ -14,7 +14,7 @@ struct AddAgentSheet: View {
                 Label {
                     Text("\(model.add.host.title) is ready for its first request.")
                 } icon: {
-                    Icon(name: "check")
+                    Icon(name: "circle-check")
                 }
             case .failed(_, let message):
                 Label {
@@ -44,7 +44,7 @@ struct AddAgentSheet: View {
                     model.choose(option.host)
                 } label: {
                     HStack(spacing: DS.s3) {
-                        Tile(icon: "terminal").accessibilityHidden(true)
+                        Tile(icon: "square-terminal").accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: DS.s0_5) {
                             Text(option.host.title).fontWeight(.medium)
                             Text(option.reason ?? description(option.host))

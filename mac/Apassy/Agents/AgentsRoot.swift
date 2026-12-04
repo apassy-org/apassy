@@ -56,7 +56,7 @@ struct AgentsContent: View {
                 ProgressView()
             } else if model.agents.isEmpty {
                 ContentUnavailableView {
-                    Label { Text("No agents yet") } icon: { Icon(name: "terminal", size: DS.iconLead) }
+                    Label { Text("No agents yet") } icon: { Icon(name: "square-terminal", size: DS.iconLead) }
                 } description: {
                     Text("Add Claude Code, Codex or T3 Code. Apassy sets it up and checks it works.")
                 } actions: {
@@ -75,7 +75,7 @@ struct AgentsContent: View {
                         } else {
                             ContentUnavailableView {
                                 Label { Text("Select an agent") } icon: {
-                                    Icon(name: "terminal", size: DS.iconLead)
+                                    Icon(name: "square-terminal", size: DS.iconLead)
                                 }
                             }
                         }

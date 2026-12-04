@@ -11,7 +11,7 @@ struct AgentDetailView: View {
     var body: some View {
         Form {
             HStack(spacing: DS.s3) {
-                Tile(icon: "terminal", size: DS.lead).accessibilityHidden(true)
+                Tile(icon: "square-terminal", size: DS.lead).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: DS.s0_5) {
                     Text(detail.name).font(.title2.bold())
                     Text(detail.state.title).foregroundStyle(.secondary)
@@ -146,8 +146,8 @@ struct AgentDetailView: View {
 
     private func icon(_ state: ChecklistStep.State) -> String {
         switch state {
-        case .done: "check"
-        case .waiting, .unknown: "circle"
+        case .done: "circle-check"
+        case .waiting, .unknown: "circle-dashed"
         case .seen, .failed: "circle-alert"
         }
     }

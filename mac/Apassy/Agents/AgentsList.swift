@@ -30,7 +30,7 @@ private struct AgentRow: View {
 
     var body: some View {
         HStack(spacing: DS.s3) {
-            Tile(icon: "terminal").accessibilityHidden(true)
+            Tile(icon: "square-terminal").accessibilityHidden(true)
             VStack(alignment: .leading, spacing: DS.s0_5) {
                 Text(agent.name)
                     .font(.system(size: 13, weight: .medium))
