@@ -302,32 +302,6 @@ struct SafetyWords: View {
     }
 }
 
-/// A QR code of `text`, drawn by Core Image: the other device scans the code.
-struct QRCode: View {
-    let text: String
-
-    var body: some View {
-        if let image = Self.image(text) {
-            Image(nsImage: image)
-                .interpolation(.none)
-                .resizable()
-                .frame(width: 150, height: 150)
-                .accessibilityLabel("QR code of the code")
-        }
-    }
-
-    static func image(_ text: String) -> NSImage? {
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(text.utf8)
-        filter.correctionLevel = "M"
-        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 6, y: 6)) else { return nil }
-        let rep = NSCIImageRep(ciImage: output)
-        let image = NSImage(size: rep.size)
-        image.addRepresentation(rep)
-        return image
-    }
-}
-
 private struct ResultView: View {
     let title: String
     let lines: [String]
@@ -664,7 +638,7 @@ private struct AddDeviceView: View {
             let expired = context.date >= expires
             VStack(spacing: 12) {
                 if !code.isEmpty, !expired {
-                    QRCode(text: code)
+                    QRCodeView(text: code, side: 150)
                 }
                 LabeledContent("Code") {
                     HStack {
@@ -1037,7 +1011,7 @@ private struct ShareSheetView: View {
                 let expired = context.date >= expires
                 VStack(alignment: .leading, spacing: 12) {
                     if !shown.isEmpty, !expired {
-                        QRCode(text: shown).frame(maxWidth: .infinity)
+                        QRCodeView(text: shown, side: 150).frame(maxWidth: .infinity)
                     }
                     LabeledContent("Code") {
                         HStack {

@@ -51,23 +51,7 @@ private struct SheetStatus: View {
     }
 }
 
-/// The safety words, large: both devices show them.
-private struct DeviceSafetyWords: View {
-    let words: String
-
-    var body: some View {
-        Text(words)
-            .font(.title2.weight(.semibold).monospaced())
-            .multilineTextAlignment(.center)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 12)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
-            .accessibilityLabel("Safety words: \(words)")
-    }
-}
-
-/// A QR code of exactly the text of a link, black on white, drawn with Core Image.
+/// A QR code of exactly the text of a link or a code, black on white, drawn with Core Image.
 struct QRCodeView: View {
     let text: String
     var side: CGFloat = 180
@@ -80,7 +64,7 @@ struct QRCodeView: View {
                 .frame(width: side, height: side)
                 .padding(10)
                 .background(.white, in: RoundedRectangle(cornerRadius: 8))
-                .accessibilityLabel("Device link QR code")
+                .accessibilityLabel("QR code")
         }
     }
 
@@ -337,7 +321,7 @@ private struct AddDeviceSheet: View {
     private var words: some View {
         Group {
             SheetHead(title: sheet.title ?? "", lead: sheet.text)
-            if let words = sheet.asking?.words { DeviceSafetyWords(words: words) }
+            if let words = sheet.asking?.words { SafetyWords(words: words) }
             if let line = sheet.asking?.watchLine {
                 Label(line, systemImage: "applewatch").foregroundStyle(.secondary)
             }
@@ -530,7 +514,7 @@ private struct TeamSheet: View {
             if let notice = sheet.notice { Text(notice).font(.callout).foregroundStyle(.secondary) }
             if let words = sheet.words {
                 Text(sheet.wordsLead ?? "")
-                DeviceSafetyWords(words: words)
+                SafetyWords(words: words)
                 Text(sheet.wordsAfter ?? "").font(.callout).foregroundStyle(.secondary)
             } else if busy {
                 Label { Text(joining ? "Apassy sends the link to the relay…" : "Connecting…") } icon: { ProgressView().controlSize(.small) }
@@ -683,7 +667,7 @@ private struct RelaySetupSheet: View {
         switch join.step {
         case "waiting":
             Text(join.text)
-            if let words = join.words { DeviceSafetyWords(words: words) }
+            if let words = join.words { SafetyWords(words: words) }
             if let after = join.after { Text(after).font(.callout).foregroundStyle(.secondary) }
         case "passphrase":
             Label(join.text, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
