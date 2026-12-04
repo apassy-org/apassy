@@ -21,6 +21,7 @@ default-members = ["."]
 default = ["openssl"]
 openssl = ["rusqlite?/bundled-sqlcipher-vendored-openssl"]
 host = ["session-bus", "dep:toml_edit"]
+# On macOS, debug builds with --all-features use an in-memory clipboard. A copy succeeds but cannot be pasted.
 test-clipboard = []
 desktop = ["host", "dep:eframe", "dep:rfd", "dep:qrcode", "dep:arboard", "dep:toml_edit", "dep:muda", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "time?/local-offset"]
 # Linux: screen lock, sleep and session observation over D-Bus (src/native/linux/session_bus.rs).
