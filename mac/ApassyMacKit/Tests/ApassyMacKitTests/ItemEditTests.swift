@@ -51,7 +51,11 @@ import Testing
     #expect(check.subject == "item")
     #expect(check.item == 12)
     #expect(model.status == .checking(check.attempt))
-    await model.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: check.checkID)
+    let passphrase = VaultPassphrase(FakeTransport.fixturePassphrase)
+    await model.submitOwnerCheck(passphrase: passphrase, checkID: check.checkID)
+    #expect(throws: CoreError.self) {
+        try passphrase.append(to: Data(#"{"op":"owner_check_finish"}"#.utf8))
+    }
     let first = try #require(model.revealed)
     #expect(first.hasValue("secret"))
     #expect(first.withValue("secret") { $0.elementsEqual("synthetic-only".utf8) } == true)
