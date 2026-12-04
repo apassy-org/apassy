@@ -521,7 +521,9 @@ fn restore(app: &mut DesktopApp, ui: &mut egui::Ui) {
     super::form_error(app, ui, RESTORE_FORM);
     submit |= kit::wide_button(ui, "Restore", Style::Prominent).clicked();
     if submit {
-        app.in_form(RESTORE_FORM, |app| restore_now(app, &ctx));
+        app.in_form(RESTORE_FORM, |app| {
+            restore_now(app, Some(&ctx));
+        });
     }
 }
 
@@ -586,41 +588,45 @@ fn restore_fallback_name(app: &DesktopApp) -> String {
 
 /// Restore needs the typed passphrase. Touch ID never supplies it (A2). The restored
 /// file is a new vault in the list (ADR 0013). A vault that was open and unlocked ends
-/// its waiting runs, as at a switch.
-pub(super) fn restore_now(app: &mut DesktopApp, ctx: &egui::Context) {
+/// its waiting runs, as at a switch. True when the backup is restored. The native
+/// window (ADR 0050) calls it without a context.
+pub(crate) fn restore_now(app: &mut DesktopApp, ctx: Option<&egui::Context>) -> bool {
     let source = PathBuf::from(app.owner_ui.restore_source.trim());
     let fallback = restore_fallback_name(app);
     let (name, dest) = match app.new_vault_target(&app.owner_ui.restore_dest, Some(&fallback)) {
         Ok(target) => target,
         Err(message) => {
             app.set_err(message);
-            return;
+            return false;
         }
     };
     if let Err(message) = ensure_private_folder(&dest) {
         app.set_err(message);
-        return;
+        return false;
     }
     let passphrase = Ephemeral::take(&mut app.owner_ui.passphrase);
-    forget_secret_field(ctx, VAULT_PASSPHRASE_FIELD);
+    if let Some(ctx) = ctx {
+        forget_secret_field(ctx, VAULT_PASSPHRASE_FIELD);
+    }
     let result = app
         .owner_ui
         .session
         .restore(&source, &dest, passphrase.expose());
     drop(passphrase);
-    if app
+    let restored = app
         .apply(
             result,
             "The backup is restored. Unlock the vault, then review each credential.",
         )
-        .is_some()
-    {
-        app.reset_vault_state(Some(ctx));
+        .is_some();
+    if restored {
+        app.reset_vault_state(ctx);
         app.end_waiting_runs();
-        app.list_open_vault(&name, Some(ctx));
+        app.list_open_vault(&name, ctx);
         app.ui.start = Step::Home;
         app.place = Place::CREDENTIALS;
     }
+    restored
 }
 
 fn unlock(app: &mut DesktopApp, ui: &mut egui::Ui) {
@@ -816,7 +822,7 @@ fn enter_pressed(field: &egui::Response) -> bool {
             .input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Enter))
 }
 
-fn touch_id_ready(app: &DesktopApp) -> bool {
+pub(crate) fn touch_id_ready(app: &DesktopApp) -> bool {
     app.owner.unlock.reading.is_none()
         && app.owner.unlock.path == app.owner_ui.session.vault_path()
         && app
