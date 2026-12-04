@@ -82,13 +82,13 @@ actor DemoShare: DemoArea {
             let emails = request["emails"] == .bool(true)
             let addresses = (request["addresses"].string ?? "").split(whereSeparator: \.isWhitespace)
             if emails, addresses.isEmpty || addresses.contains(where: { !$0.contains("@") }) {
-                error = "Type 1 to 20 e-mail addresses, one per line."
+                error = "Type 1 to 20 email addresses, one per line."
                 return .ok(.null)
             }
             let expiry = request["expires_in"].uint64 ?? 7 * 86_400
             let label = Self.expiries.first { $0.seconds == expiry }?.label ?? "7 days"
             let oneTime = request["one_time"] == .bool(true)
-            let who = !emails ? "Anyone with the link" : addresses.count == 1 ? String(addresses[0]) : "\(addresses.count) e-mail addresses"
+            let who = !emails ? "Anyone with the link" : addresses.count == 1 ? String(addresses[0]) : "\(addresses.count) email addresses"
             return .ownerCheck(action: "Create a public link to “\(name)” for \(who), for \(label)\(oneTime ? ", shown once" : "")?") { [self] in
                 await self.create(key, who: who, detail: "Expires in \(label) · Not opened\(oneTime ? " · Show once" : "")")
             }

@@ -181,10 +181,10 @@ struct ShareSheet: View {
             }
             Picker(selection: $emails) {
                 Text("Anyone with the link").tag(false)
-                Text("Only these e-mail addresses").tag(true)
+                Text("Only these email addresses").tag(true)
             } label: {
                 Text("Who can open it")
-                if view.noEmail { Text("This relay cannot send e-mail codes.") }
+                if view.noEmail { Text("This relay cannot send email codes.") }
             }
             .pickerStyle(.radioGroup)
             .disabled(view.noEmail)
@@ -196,7 +196,7 @@ struct ShareSheet: View {
             Text("New Link")
         } footer: {
             if emails, !view.noEmail {
-                Text("1 to 20 addresses, one per line. Each gets a code by e-mail.")
+                Text("1 to 20 addresses, one per line. Each gets a code by email.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
