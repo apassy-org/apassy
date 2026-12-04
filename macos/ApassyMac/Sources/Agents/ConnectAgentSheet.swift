@@ -50,27 +50,13 @@ private struct AgentsSheets: ViewModifier {
     }
 }
 
-/// The steps of connecting: the dots on top of both sheets.
+/// The title of both sheets and what to do there.
 private struct StepHeader: View {
-    let step: Int
     let title: String
     let subtitle: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                ForEach(1...3, id: \.self) { index in
-                    Capsule()
-                        .fill(index <= step ? AnyShapeStyle(.tint) : AnyShapeStyle(.quaternary))
-                        .frame(width: index == step ? 22 : 8, height: 6)
-                }
-                Text("Step \(step) of 3")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 4)
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Step \(step) of 3")
             Text(title).font(.headline)
             Text(subtitle)
                 .foregroundStyle(.secondary)
@@ -89,7 +75,7 @@ private struct ConnectAgentSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            StepHeader(step: 1, title: "Connect an Agent",
+            StepHeader(title: "Connect an Agent",
                        subtitle: "Choose the client. Apassy sets it up; there is nothing else to configure.")
             List(AgentClient.allCases, selection: Binding(get: { client }, set: { if let new = $0 { choose(new) } })) { client in
                 HStack(spacing: 10) {
@@ -159,7 +145,7 @@ private struct AgentTokenSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let token {
-                StepHeader(step: connected ? 3 : 2, title: "Connect \(token.agentName)",
+                StepHeader(title: "Connect \(token.agentName)",
                            subtitle: client == .other
                            ? "Use this token in the client. Apassy shows it one time."
                            : "Apassy saves the settings of \(client.name). Then start it with the command below.")

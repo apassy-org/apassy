@@ -75,5 +75,14 @@ final class AgentsUITests: UITestCase {
         XCTAssertEqual(connect.frame, frame, "Connect an Agent stays put with an event")
         XCTAssertFalse(mainWindow.menuButtons["More"].exists, "no agent menu for an event")
         shot("agents: activity event")
+
+        // The row's context menu narrows the list to its agent.
+        let events = mainWindow.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'activity.'"))
+        let all = events.count
+        event.rightClick()
+        let only = mainWindow.menuItems.matching(NSPredicate(format: "title BEGINSWITH 'Show Only '")).firstMatch
+        XCTAssertTrue(only.waitForExistence(timeout: 3), "an event's context menu has Show Only")
+        only.click()
+        until("the list shows the events of one agent") { events.count < all && event.exists }
     }
 }

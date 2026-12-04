@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Every run, connect, disconnect, and change of remote access of every Mac of the vault,
@@ -13,6 +14,17 @@ struct ActivityList: View {
                 Section(group.id) {
                     ForEach(group.events) { event in
                         ActivityRow(event: event).tag(event.key)
+                            .contextMenu {
+                                if !event.command.isEmpty {
+                                    Button(event.run ? "Copy Command" : "Copy Request") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(event.command, forType: .string)
+                                    }
+                                }
+                                if let agent = event.agent, model.activityAgent != agent {
+                                    Button("Show Only \(agent)") { model.activityAgent = agent }
+                                }
+                            }
                     }
                 }
             }
@@ -44,7 +56,7 @@ struct ActivityList: View {
         }
         .listStyle(.inset)
         .environment(\.defaultMinListRowHeight, 40)
-        .searchable(text: $model.activitySearch, placement: .toolbar, prompt: "Filter")
+        .searchable(text: $model.activitySearch, placement: .toolbar, prompt: "Search")
         .navigationSubtitle(model.activityAgent ?? "All agents")
         .toolbar {
             ToolbarItem {
