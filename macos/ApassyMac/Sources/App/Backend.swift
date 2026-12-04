@@ -105,7 +105,8 @@ struct Client: Sendable {
 
 #if APASSY_FFI
 /// The desktop backend linked into this process (`crates/apassy-desktop-core`). The owner
-/// channel stays in the process: no port, no socket (ADR 0050).
+/// channel stays in the process: no port, no socket (ADR 0050). Sendable because `host` is
+/// used only on the serial `queue` (calls, then `stop`).
 final class FFIBackend: Backend, @unchecked Sendable {
     private let host: OpaquePointer
     private let queue = DispatchQueue(label: "com.wydrox.apassy.desktop", qos: .userInitiated)
@@ -133,11 +134,12 @@ final class FFIBackend: Backend, @unchecked Sendable {
 
     func send(_ request: Data) async -> Data {
         await withCheckedContinuation { continuation in
-            queue.async { [host] in
+            // Capture self, not the pointer: the pointer is not Sendable, the backend is.
+            queue.async { [self] in
                 var bytes = [UInt8](request)
                 bytes.append(0)
                 let answer = bytes.withUnsafeBufferPointer { buffer in
-                    buffer.withMemoryRebound(to: CChar.self) { apassy_desktop_call(host, $0.baseAddress) }
+                    buffer.withMemoryRebound(to: CChar.self) { apassy_desktop_call(self.host, $0.baseAddress) }
                 }
                 // The request can hold a passphrase: erase our copy (best effort, as on iOS).
                 bytes.withUnsafeMutableBufferPointer { buffer in
