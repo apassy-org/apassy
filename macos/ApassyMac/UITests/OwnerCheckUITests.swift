@@ -22,6 +22,7 @@ final class OwnerCheckUITests: UITestCase {
         XCTAssertTrue(message.waitForExistence(timeout: 3), "a wrong passphrase says so")
         XCTAssertTrue(field.exists, "and the check stays")
         shot("owner check: wrong passphrase")
+        until("the field takes the focus back") { hasFocus(field) }
 
         app.typeText("demo-passphrase\r")
         XCTAssertTrue(field.waitForNonExistence(timeout: 3))

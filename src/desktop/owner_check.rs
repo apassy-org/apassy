@@ -88,8 +88,6 @@ impl<T: Send + 'static> Task<T> {
     }
 }
 
-/// The note of every owner check on Linux, one line: the passphrase confirms, and the
-/// system authentication needs the polkit policy of the package.
 /// The result of the window's Touch ID unlock.
 pub(crate) const TOUCH_ID_UNLOCKED: &str = "The vault is unlocked with Touch ID.";
 
@@ -97,6 +95,8 @@ pub(crate) const TOUCH_ID_UNLOCKED: &str = "The vault is unlocked with Touch ID.
 pub(crate) const CODE_SHOWN: &str =
     "The code is visible for 30 seconds, or until you hide it or lock the vault.";
 
+/// The note of every owner check on Linux, one line: the passphrase confirms, and the
+/// system authentication needs the polkit policy of the package.
 pub(crate) const LINUX_PASSPHRASE_NOTE: &str =
     "Type your vault passphrase. System authentication needs a polkit policy.";
 

@@ -30,8 +30,10 @@ final class UnlockUITests: UITestCase {
         let unlock = mainWindow.buttons["Unlock"]
         XCTAssertTrue(unlock.waitForExistence(timeout: 5))
         XCTAssertFalse(unlock.isEnabled, "Unlock waits for a passphrase")
+        let field = mainWindow.secureTextFields.firstMatch
+        until("the passphrase field has the focus") { hasFocus(field) }
         app.typeText("demo-passphrase")
-        XCTAssertTrue(unlock.isEnabled)
+        until("Unlock is on") { unlock.isEnabled }
         unlock.click()
         XCTAssertTrue(credential("GitHub").waitForExistence(timeout: 5))
     }
