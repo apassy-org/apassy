@@ -41,22 +41,29 @@ actor DemoBackend: Backend {
     private var statusText = ""
     private var check: (action: String, question: Bool, then: @Sendable () async -> Void)?
     private var checkMessage: String?
-    private let start = DemoStart.shared
-    private let connect = DemoConnect.shared
-    private let areas: [(name: String, area: any DemoArea)] = [
-        ("vault", DemoVault.shared),
-        ("decisions", DemoDecisions()),
-        ("agents", DemoAgents()),
-        ("settings", DemoSettings()),
-        ("devices", DemoDevices()),
-        ("connect", DemoConnect.shared),
-        ("bouncer", DemoBouncer()),
-        ("share", DemoShare()),
-    ]
+    private let start: DemoStart
+    private let connect: DemoConnect
+    private let areas: [(name: String, area: any DemoArea)]
 
-    /// `-ApassyDemoUnlocked` starts on the list, for screenshots.
+    /// `-ApassyDemoUnlocked` starts on the list, for screenshots. Each backend has its own
+    /// data: the Share sheet names the credentials of its vault, Settings its vault list.
     init(unlocked: Bool = false) {
         locked = !unlocked
+        let start = DemoStart()
+        let vault = DemoVault()
+        let connect = DemoConnect()
+        self.start = start
+        self.connect = connect
+        areas = [
+            ("vault", vault),
+            ("decisions", DemoDecisions()),
+            ("agents", DemoAgents()),
+            ("settings", DemoSettings(start: start)),
+            ("devices", DemoDevices()),
+            ("connect", connect),
+            ("bouncer", DemoBouncer()),
+            ("share", DemoShare(vault: vault)),
+        ]
     }
 
     func send(_ data: Data) async -> Data {

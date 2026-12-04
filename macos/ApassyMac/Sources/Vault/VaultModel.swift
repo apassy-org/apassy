@@ -105,7 +105,8 @@ final class VaultModel {
     func reload() async {
         if let listing: Listing = await app.run("items") { self.listing = listing }
         await loadDuplicates()
-        if !search.isEmpty { await runSearch() }
+        // An emptied search (a saved credential clears it) shows every row again.
+        await runSearch()
         selection = selection.filter { id in listing.items.contains { $0.id == id } }
         if app.isDemo, !demoStarted { await startDemo() }
         await loadDetail()

@@ -3,6 +3,7 @@ import Foundation
 /// The settings of the demo: the values in memory, in the shape of `settings`
 /// (`src/desktop/headless/settings.rs`). The vault list is the one of `DemoStart`.
 actor DemoSettings: DemoArea {
+    private let start: DemoStart
     private var touchID = false
     private var touchIDNote = "Owner checks use the passphrase."
     private var ownerFrequency = "5m"
@@ -22,6 +23,10 @@ actor DemoSettings: DemoArea {
         ("iCloud Drive", "/Users/demo/Library/Mobile Documents/com~apple~CloudDocs/Apassy"),
         ("Dropbox", "/Users/demo/Library/CloudStorage/Dropbox/Apassy"),
     ]
+
+    init(start: DemoStart) {
+        self.start = start
+    }
 
     func handle(_ method: String, _ request: JSONValue) async -> DemoReply? {
         switch method {
@@ -98,7 +103,6 @@ actor DemoSettings: DemoArea {
     ]
 
     private func settings() async -> JSONValue {
-        let start = DemoStart.shared
         let vaults = await start.vaults
         let current = await start.current
         let rows: [JSONValue] = vaults.map { vault in

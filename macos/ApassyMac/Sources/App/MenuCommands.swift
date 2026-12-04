@@ -21,6 +21,12 @@ extension AppModel {
             || agents.disconnecting != nil || agents.rotating != nil
     }
 
+    /// The main window in front takes a command: unlocked, with nothing open on it.
+    var takesCommands: Bool { isOpen && !mainWindowBusy }
+
+    /// Lock: an owner check of the main window holds the lock; one of the question window does not.
+    var canLock: Bool { isOpen && state?.ownerCheck?.question != false }
+
     /// The list of credentials shows: a credential command switches to it first.
     fileprivate func showCredentials() {
         switch place {
@@ -40,7 +46,7 @@ struct AppMenuCommands: Commands {
 
     /// The unlocked main window in front, with nothing open on it.
     private var free: AppModel? {
-        guard let window, window.isOpen, !window.mainWindowBusy else { return nil }
+        guard let window, window.takesCommands else { return nil }
         return window
     }
 
@@ -101,10 +107,9 @@ struct AppMenuCommands: Commands {
 
         CommandMenu("Vault") {
             let vaults = model.state?.start?.vaults ?? []
-            // An owner check of the main window holds the lock; one of the question window does not.
             Button("Lock") { Task { await model.runState("lock") } }
                 .keyboardShortcut("l", modifiers: [.command, .control])
-                .disabled(!model.isOpen || model.state?.ownerCheck?.question == false)
+                .disabled(!model.canLock)
             Divider()
             Menu("Switch To") {
                 ForEach(vaults) { vault in
@@ -136,45 +141,46 @@ private struct ItemCommands: Commands {
     var body: some Commands {
         CommandMenu("Item") {
             let vault = app?.vault
-            let ids = inList ? vault?.selection ?? [] : []
-            let detail = ids.count == 1 ? vault?.detail.flatMap { ids.contains($0.id) ? $0 : nil } : nil
-            let row = ids.count == 1 ? ids.first.flatMap { vault?.row($0) } : nil
+            let menu = ItemMenuSelection(app)
+            let ids = menu.ids
+            let detail = menu.detail
+            let row = menu.row
 
             Button("Edit") { if let detail { Task { await vault?.openEdit(detail.id) } } }
                 .keyboardShortcut("e")
-                .disabled(detail == nil)
+                .disabled(!menu.canEdit)
             Divider()
             Button("Copy Username") { if let row { vault?.copyUsername(row.username) } }
-                .disabled(row?.username.isEmpty ?? true)
+                .disabled(!menu.canCopyUsername)
             Button("Copy \(row?.secretLabel ?? "Password")…") {
                 if let row { Task { await vault?.copySecret(of: row.id) } }
             }
             .keyboardShortcut("c", modifiers: [.command, .shift])
-            .disabled(row == nil)
+            .disabled(!menu.canCopySecret)
             Button(detail?.revealed == true || detail?.codeShown == true ? "Hide Values" : "Show Values…") {
                 if let detail { Task { await vault?.toggleReveal(detail) } }
             }
             .keyboardShortcut("h", modifiers: [.command, .shift])
-            .disabled(detail?.secrets.isEmpty ?? true)
+            .disabled(!menu.canToggleValues)
             Divider()
             Button("Move to Folder…") { vault?.folderAction = .init(mode: .move, ids: ids.sorted()) }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
-                .disabled(ids.isEmpty)
+                .disabled(!menu.canMove)
             Button("Add to Folder…") { vault?.folderAction = .init(mode: .add, ids: ids.sorted()) }
-                .disabled(ids.isEmpty || vault?.listing.folders.isEmpty != false || detail?.canAddFolder == false)
+                .disabled(!menu.canAddToFolder)
             Button("Remove from This Folder") {
                 // The key window's undo manager is the one of its views: Undo takes the change back.
                 Task { await vault?.removeFromThisFolder(ids.sorted(), undoManager: NSApp.keyWindow?.undoManager) }
             }
-            .disabled(!(vault?.canRemoveFromThisFolder(ids) ?? false))
+            .disabled(!menu.canRemoveFromThisFolder)
             Button("Share…") { if let detail { vault?.sharing = .item(detail.id) } }
-                .disabled(detail == nil)
+                .disabled(!menu.canShare)
             Divider()
             if detail?.archived == true {
                 Button("Restore from Archive…") { if let detail { Task { await vault?.unarchive(detail.id) } } }
             } else {
                 Button("Archive…") { vault?.confirmingArchive = detail }
-                    .disabled(detail == nil)
+                    .disabled(!menu.canArchive)
             }
             Button("Delete…") {
                 // ⌘⌫ in a text field (the search field) deletes to the start of the line there.
@@ -185,17 +191,43 @@ private struct ItemCommands: Commands {
                 }
             }
             .keyboardShortcut(.delete, modifiers: .command)
-                .disabled(detail == nil)
+            .disabled(!menu.canDelete)
         }
     }
+}
 
-    /// The list of credentials shows: its selection is what the items act on.
-    private var inList: Bool {
-        switch app?.place ?? .decisions {
+/// What the Item menu acts on: the selection of the list in front (none in Decisions or
+/// Agents), the detail of the one selected credential once it loaded, and its row.
+@MainActor
+struct ItemMenuSelection {
+    let ids: Set<UInt64>
+    let detail: ItemDetail?
+    let row: ItemRow?
+    private let vault: VaultModel?
+
+    init(_ app: AppModel?) {
+        let inList = switch app?.place ?? .decisions {
         case .allCredentials, .folder: true
         default: false
         }
+        let vault = app?.vault
+        let ids = inList ? vault?.selection ?? [] : []
+        self.vault = vault
+        self.ids = ids
+        detail = ids.count == 1 ? vault?.detail.flatMap { ids.contains($0.id) ? $0 : nil } : nil
+        row = ids.count == 1 ? ids.first.flatMap { vault?.row($0) } : nil
     }
+
+    var canEdit: Bool { detail != nil }
+    var canCopyUsername: Bool { !(row?.username.isEmpty ?? true) }
+    var canCopySecret: Bool { row != nil }
+    var canToggleValues: Bool { !(detail?.secrets.isEmpty ?? true) }
+    var canMove: Bool { !ids.isEmpty }
+    var canAddToFolder: Bool { !ids.isEmpty && vault?.listing.folders.isEmpty == false && detail?.canAddFolder != false }
+    var canRemoveFromThisFolder: Bool { vault?.canRemoveFromThisFolder(ids) ?? false }
+    var canShare: Bool { detail != nil }
+    var canArchive: Bool { detail != nil }
+    var canDelete: Bool { detail != nil }
 }
 
 /// Folder: the folder of the list (a folder place in the sidebar).

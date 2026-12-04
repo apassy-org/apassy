@@ -4,8 +4,6 @@ import Foundation
 /// `-ApassyDemoStart first|welcome|create|restore|missing` opens a screen for a snapshot;
 /// `-ApassyDemoTouchID` turns on Touch ID unlock, `-ApassyDemoTouchIDWaiting` shows it waiting.
 actor DemoStart: DemoArea {
-    static let shared = DemoStart()
-
     struct Vault: Sendable {
         var id: String
         var name: String

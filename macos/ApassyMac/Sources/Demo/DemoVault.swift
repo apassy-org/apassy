@@ -76,9 +76,6 @@ actor DemoVault: DemoArea {
     private var importStep: (read: Bool, report: ImportAnswer.Report?) = (false, nil)
     private var declarations: Set<UInt64> = []
 
-    /// One vault for the demo areas: the Share sheet names its credential or folder.
-    static let shared = DemoVault()
-
     /// The name of the credential `id` or of the folder `folder` of a call.
     func name(of request: JSONValue) -> String? {
         if let uuid = request["folder"].string { return folders.first { $0.uuid == uuid }?.name }
@@ -413,7 +410,8 @@ actor DemoVault: DemoArea {
             return .fail("invalid_input", "Type a name.")
         }
         let rows: [JSONValue] = if case .array(let rows) = request["details"] { rows } else { [] }
-        return mutate(item.id) { item in
+        // The backend answers whether it changed (`update` in vault.rs), not `state`.
+        _ = mutateItem(item.id) { item in
             item.name = name
             item.username = request["username"].string ?? item.username
             item.website = request["website"].string ?? item.website
@@ -430,6 +428,7 @@ actor DemoVault: DemoArea {
             item.revision += 1
             item.revealed = false
         }
+        return .encode(UpdateResult(changed: true))
     }
 
     /// The folder changes of `ui::folders`, with one Undo.

@@ -28,7 +28,10 @@ final class DecisionsModel {
     /// A decision id, or `past:KEY` for a decision of History.
     var selection: String? {
         didSet {
-            if selection != oldValue { Task { await loadPast() } }
+            guard selection != oldValue else { return }
+            // The detail never shows the facts of the decision selected before.
+            past = nil
+            Task { await loadPast() }
         }
     }
     /// The place of the selection in the list: after an answer, the decision that takes

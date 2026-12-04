@@ -156,6 +156,12 @@ struct ItemDetail: Codable, Equatable, Sendable {
         var hosts: [String]
         var hostsNote: String?
         var declaration: String?
+
+        /// The line under Environment. Without an environment the backend's note ("Each
+        /// run waits for you until you set it.") repeats the status under the section
+        /// ("…until you set the environment.", or why agents cannot use it at all): the
+        /// window says it once, in the status.
+        var shownEnvironmentNote: String? { canChooseEnvironment ? environmentNote : nil }
     }
 
     struct History: Codable, Hashable, Sendable {
