@@ -26,7 +26,7 @@
 //! (see [`relay`]).
 
 pub(super) mod questions;
-pub(super) mod relay;
+pub(crate) mod relay;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

@@ -2250,15 +2250,13 @@ impl DesktopApp {
     }
 }
 
-pub(crate) fn section(app: &mut DesktopApp, ui: &mut Ui) {
-    let ctx = ui.ctx().clone();
+/// What the section shows now, or `None` before the first status. The section counts as
+/// shown (its lists are read more often then).
+pub(crate) fn view(app: &mut DesktopApp) -> Option<ShareView> {
     app.ui.connect.share.shown_at = Some(Instant::now());
-    step(app, &ctx);
     let local = local_stores(app);
     let share = &app.ui.connect.share;
-    let Some(status) = share.status.as_ref() else {
-        return;
-    };
+    let status = share.status.as_ref()?;
     let checking = share.checks.quiet_teams(Instant::now());
     let me = app.ui.connect.share_account_id().unwrap_or_default();
     let in_group = share
@@ -2269,6 +2267,15 @@ pub(crate) fn section(app: &mut DesktopApp, ui: &mut Ui) {
     view.busy = share.busy();
     view.error = share.error.clone();
     view.notes.extend(share.notes.iter().cloned());
+    Some(view)
+}
+
+pub(crate) fn section(app: &mut DesktopApp, ui: &mut Ui) {
+    let ctx = ui.ctx().clone();
+    step(app, &ctx);
+    let Some(view) = view(app) else {
+        return;
+    };
     if let Some(action) = draw(ui, &view) {
         act(app, &ctx, action);
     }

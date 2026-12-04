@@ -35,7 +35,7 @@ use crate::node::tunnel::{AccountAuth, Failure, TunnelAuth};
 /// The fake Connect reads the app's sync module under this name.
 use crate::sync as relay_api;
 #[path = "../../../tests/common/fake_connect.rs"]
-pub(super) mod fake_connect;
+pub(crate) mod fake_connect;
 
 use fake_connect::FakeConnect;
 

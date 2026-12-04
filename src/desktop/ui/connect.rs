@@ -412,7 +412,7 @@ pub(crate) fn fallback_name(plan: &str) -> &'static str {
 }
 
 /// What a plan is for, in the picker. No amount: the prices come from Connect.
-fn plan_line(offer: &Offer, interval: &str, currency: &str) -> String {
+pub(crate) fn plan_line(offer: &Offer, interval: &str, currency: &str) -> String {
     match offer.plan.as_str() {
         "family" => {
             let extra = offer
@@ -434,7 +434,7 @@ fn plan_line(offer: &Offer, interval: &str, currency: &str) -> String {
 }
 
 /// "a month" or "a year".
-fn per(interval: &str) -> &'static str {
+pub(crate) fn per(interval: &str) -> &'static str {
     if interval == "year" {
         "a year"
     } else {
@@ -519,12 +519,12 @@ impl Offer {
     }
 
     /// The plan counts people or seats.
-    fn counted(&self) -> bool {
+    pub(crate) fn counted(&self) -> bool {
         self.max > 1
     }
 
     /// "People" or "Seats".
-    fn unit_label(&self) -> &'static str {
+    pub(crate) fn unit_label(&self) -> &'static str {
         if self.plan == "family" {
             "People"
         } else {
@@ -582,7 +582,7 @@ pub(crate) struct Device {
 }
 
 impl Device {
-    fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         match self.platform.as_str() {
             "iphone" => "iPhone",
             "linux" => "Linux",
@@ -648,11 +648,11 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    fn manages(&self) -> bool {
+    pub(crate) fn manages(&self) -> bool {
         self.state == "active" && matches!(self.role.as_str(), "owner" | "admin")
     }
 
-    fn active(&self) -> usize {
+    pub(crate) fn active(&self) -> usize {
         self.members
             .iter()
             .filter(|member| member.state == "active")
@@ -660,7 +660,7 @@ impl Group {
     }
 
     /// "Family" or "Team".
-    fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         if self.kind == "team" {
             "Team"
         } else {
@@ -704,7 +704,7 @@ pub(crate) struct RecoveryLine {
 
 impl Account {
     /// This account pays: it has no group, or owns it.
-    fn pays(&self) -> bool {
+    pub(crate) fn pays(&self) -> bool {
         self.group
             .as_ref()
             .is_none_or(|group| group.role == "owner")
@@ -1091,11 +1091,7 @@ fn account_section(
 ) {
     let plan = &account.plan;
     let group = account.group.as_ref();
-    let has_plan = plan.status != "none";
-    let can_choose = account.pays()
-        && matches!(plan.status.as_str(), "none" | "read_only" | "suspended")
-        && group.is_none_or(|group| group.role == "owner");
-    let billing = account.pays() && has_plan;
+    let (can_choose, billing) = plan_buttons(account);
     rows::group(ui, Some(GROUP_LABEL), |g| {
         // The problem lines first (frames 14h, 13a, 13d), each with its one button.
         if let Some(deleted) = account.recovered {
@@ -1250,6 +1246,19 @@ fn account_section(
     }
 }
 
+/// The buttons of the Plan row: "Choose a Plan…" (an account that pays and has no plan
+/// that works) and "Manage Billing…" (an account that pays and has a plan).
+pub(crate) fn plan_buttons(account: &Account) -> (bool, bool) {
+    let plan = &account.plan;
+    let can_choose = account.pays()
+        && matches!(plan.status.as_str(), "none" | "read_only" | "suspended")
+        && account
+            .group
+            .as_ref()
+            .is_none_or(|group| group.role == "owner");
+    (can_choose, account.pays() && plan.status != "none")
+}
+
 /// One item of the ⋯ menu of the Account row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MenuItem {
@@ -1399,7 +1408,7 @@ pub(crate) fn member_detail(kind: &str, member: &Member) -> String {
 }
 
 /// The role cap of a member: the owner of a family is its organizer.
-fn role_cap(kind: &str, role: &str) -> Option<&'static str> {
+pub(crate) fn role_cap(kind: &str, role: &str) -> Option<&'static str> {
     match (kind, role) {
         ("family", "owner") => Some("Organizer"),
         (_, "owner") => Some("Owner"),

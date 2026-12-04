@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 use super::{DesktopApp, RunOptions, StatusKind};
 
 mod agents;
+mod connect;
 mod decisions;
 mod owner;
 mod settings;
@@ -145,6 +146,7 @@ fn tick(app: &mut DesktopApp, ctx: &egui::Context) {
     decisions::tick(app, ctx);
     agents::tick(app, ctx);
     settings::tick(app, ctx);
+    connect::tick(app, ctx);
 }
 
 fn answer(app: &mut DesktopApp, request: &str) -> String {
@@ -162,6 +164,7 @@ fn answer(app: &mut DesktopApp, request: &str) -> String {
             .or_else(|| decisions::call(app, method, &request))
             .or_else(|| agents::call(app, method, &request))
             .or_else(|| settings::call(app, method, &request))
+            .or_else(|| connect::call(app, method, &request))
             .unwrap_or_else(|| Err(fail("invalid_input", "Apassy does not know this call.")))
     };
     match result {
@@ -253,6 +256,7 @@ pub(super) fn state(app: &DesktopApp) -> Value {
             "decisions": decisions::summary(app),
             "agents": agents::summary(app),
             "settings": settings::summary(app),
+            "connect": connect::summary(app),
         },
     })
 }
