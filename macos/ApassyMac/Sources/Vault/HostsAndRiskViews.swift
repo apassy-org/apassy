@@ -140,22 +140,30 @@ struct HostsAndRiskRow: View {
     var body: some View {
         DisclosureGroup(isExpanded: $open) {
             if let rows {
-                settingRow("Declaration", rows.declaration.subtitle, rows.declaration.value, warn: !rows.declaration.set) {
-                    model.hostsSheet = .declaration(detail.id, environment: nil)
-                }
-                if let variable = rows.variable {
-                    settingRow("Command Settings", "Optional variable name, secret field, and delivery settings.", variable.value) {
-                        model.hostsSheet = .variable(detail.id)
+                // One block with dividers: the rows of a disclosure in a grouped form have
+                // no separators or padding of their own.
+                VStack(alignment: .leading, spacing: 8) {
+                    settingRow("Declaration", rows.declaration.subtitle, rows.declaration.value, warn: !rows.declaration.set) {
+                        model.hostsSheet = .declaration(detail.id, environment: nil)
                     }
-                }
-                if let connector = rows.connector {
-                    settingRow("Connector", "Agents can call an HTTP API. Apassy adds the token.", connector.value) {
-                        model.hostsSheet = .connector(detail.id)
+                    if let variable = rows.variable {
+                        Divider()
+                        settingRow("Command Settings", "Optional variable name, secret field, and delivery settings.", variable.value) {
+                            model.hostsSheet = .variable(detail.id)
+                        }
                     }
+                    if let connector = rows.connector {
+                        Divider()
+                        settingRow("Connector", "Agents can call an HTTP API. Apassy adds the token.", connector.value) {
+                            model.hostsSheet = .connector(detail.id)
+                        }
+                    }
+                    Divider()
+                    Text(rows.note)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
-                Text(rows.note)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                .padding(.vertical, 4)
             } else {
                 ProgressView().controlSize(.small)
             }

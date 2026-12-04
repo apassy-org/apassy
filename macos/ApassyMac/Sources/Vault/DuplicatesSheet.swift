@@ -109,6 +109,7 @@ struct DuplicatesSheet: View {
             HStack {
                 Button("Merge All Identical") { act { try await model.mergeIdentical() } }
                     .disabled(busy || !groups.contains { $0.identical && $0.keep != nil })
+                    .help("Merge each group whose credentials have the same values")
                 Spacer()
                 Button("Done") { dismiss() }
                     .keyboardShortcut(.defaultAction)
