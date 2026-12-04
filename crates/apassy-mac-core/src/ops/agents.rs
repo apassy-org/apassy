@@ -1,16 +1,141 @@
-use std::sync::Mutex;
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
 
-use apassy::host::Host;
+use apassy::agent_hosts::AgentHost;
+use apassy::host::{
+    Host,
+    agents::{AgentDesk, AgentError, SetupStatus},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use super::{Error, Reply, Result};
+use super::{Context, Error, Reply, Result, SecretReply, parse};
 
-stateless_domain!();
+pub(super) struct State(AgentDesk);
 
-pub(super) const OPS: &[&str] = &[];
+impl State {
+    pub(super) fn new(context: &Context<'_>) -> Self {
+        Self(AgentDesk::new(
+            context.host,
+            Arc::clone(context.owner_prompt),
+            context.host_home,
+        ))
+    }
 
-pub(super) fn call(_state: &State, _host: &Mutex<Host>, _op: &str, _input: &str) -> Result<Reply> {
-    Err(Error::new(
-        "unavailable",
-        "This operation is not available.",
-    ))
+    pub(super) fn tick(&self, _host: &Host) {
+        self.0.tick();
+    }
+
+    pub(super) fn shutdown(&self) {
+        self.0.shutdown();
+    }
+}
+
+pub(super) const OPS: &[&str] = &[
+    "agents",
+    "agent",
+    "agent_add",
+    "agent_setup",
+    "agent_setup_finish",
+    "agent_remove",
+];
+
+#[derive(Deserialize)]
+struct AgentId {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+struct AddAgent {
+    host: AgentHost,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SetupId {
+    setup: String,
+}
+
+impl SetupId {
+    fn parse(input: &str) -> Result<Self> {
+        let value: Self = parse(input)?;
+        if value.setup.len() != 32 || !value.setup.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(Error::invalid_input());
+        }
+        Ok(value)
+    }
+}
+
+impl From<AgentError> for Error {
+    fn from(error: AgentError) -> Self {
+        Self::new(error.code, error.message)
+    }
+}
+
+pub(super) fn call(state: &State, _host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
+    let desk = &state.0;
+    let value = match op {
+        "agents" => json!(desk.list()?),
+        "agent" => json!(desk.detail(parse::<AgentId>(input)?.id)?),
+        "agent_add" => {
+            let add: AddAgent = parse(input)?;
+            json!(desk.add(add.host, add.name.as_deref())?)
+        }
+        "agent_setup" => return setup_reply(desk.setup(&SetupId::parse(input)?.setup)?),
+        "agent_setup_finish" => {
+            desk.finish(&SetupId::parse(input)?.setup);
+            json!({})
+        }
+        "agent_remove" => json!(desk.remove(parse::<AgentId>(input)?.id)?),
+        _ => return Err(Error::invalid_input()),
+    };
+    Ok(Reply::Json(value))
+}
+
+#[derive(Serialize)]
+struct SetupFields<'a> {
+    #[serde(flatten)]
+    status: &'a SetupStatus,
+    token: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Envelope<T> {
+    ok: bool,
+    result: T,
+}
+
+fn setup_reply(status: SetupStatus) -> Result<Reply> {
+    let fields = SetupFields {
+        status: &status,
+        token: status.token.as_deref().map(String::as_str),
+    };
+    if fields.token.is_none() {
+        return serde_json::to_value(fields)
+            .map(Reply::Json)
+            .map_err(|_| Error::internal());
+    }
+    // Serialize the token directly into the zeroizing FFI allocation.
+    let envelope = Envelope {
+        ok: true,
+        result: fields,
+    };
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, &envelope).map_err(|_| Error::internal())?;
+    let mut reply = SecretReply::new(count.0);
+    serde_json::to_writer(reply.json_mut(), &envelope).map_err(|_| Error::internal())?;
+    Ok(Reply::Secret(reply))
+}
+
+struct ByteCount(usize);
+
+impl Write for ByteCount {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0 += data.len();
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }

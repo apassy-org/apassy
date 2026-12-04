@@ -1,1 +1,1203 @@
-//! Host operations for agents will go here.
+//! Local agents and their setup state for the native owner shell.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use zeroize::Zeroizing;
+
+use super::{
+    BrokerState, Host, Topic, Waker,
+    owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted},
+};
+use crate::agent_hosts::{
+    AgentHost, HostDirs, SetupHost, SetupPaths, failure_message, host_health, write,
+};
+use crate::broker::{
+    SharedVault,
+    approvals::{ApprovalQueue, OwnerAction, OwnerAuthError, OwnerGate},
+};
+use crate::decision_log::{self, DecisionOutcome};
+use crate::native::AuthCancel;
+use crate::owner::{owner_store::OwnerSession, wire::SecretText};
+use crate::vault::{
+    AgentSummary, Declaration, Environment, Field, ItemDraft, Reversibility, RiskLevel, Scope,
+    SecretValue, Vault, VaultError, VaultErrorKind, exceptions::ExceptionKind, stats,
+};
+
+const SANDBOX: &str = "apassy-sandbox";
+const SANDBOX_TITLE: &str = "Sandbox test";
+const SANDBOX_NOTES: &str = "Synthetic value for the Apassy setup test.";
+const SANDBOX_ENV: &str = "SANDBOX_TEST_TOKEN";
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const POLL_LIMIT: Duration = Duration::from_secs(15 * 60);
+const TOKEN_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+type Result<T> = std::result::Result<T, AgentError>;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentError {
+    pub code: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+}
+
+impl AgentError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            reason: None,
+        }
+    }
+
+    fn not_found() -> Self {
+        Self::new("not_found", "The agent is no longer available.")
+    }
+
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self::new("unavailable", message)
+    }
+
+    fn sandbox_failure() -> Self {
+        Self::new("setup_failed", "Cannot prepare the Apassy sandbox test.")
+    }
+}
+
+impl From<VaultError> for AgentError {
+    fn from(error: VaultError) -> Self {
+        match error.kind() {
+            VaultErrorKind::Locked => Self::new("locked", "Unlock the vault first."),
+            VaultErrorKind::NotFound => Self::not_found(),
+            VaultErrorKind::InvalidInput => Self::new("invalid_input", "The request is invalid."),
+            _ => Self::new("internal", "Cannot read or change the agent."),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AgentState {
+    SettingUp,
+    Ready,
+    NeedsAttention,
+    TokenExpired,
+}
+
+#[derive(Serialize)]
+pub struct AgentRow {
+    id: u64,
+    name: String,
+    host: AgentHost,
+    state: AgentState,
+    last_request_at: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct HostOption {
+    host: AgentHost,
+    available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct AgentList {
+    agents: Vec<AgentRow>,
+    hosts: Vec<HostOption>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CheckState {
+    Done,
+    Waiting,
+    Seen,
+    Failed,
+}
+
+#[derive(Serialize)]
+struct Check {
+    step: &'static str,
+    state: CheckState,
+    reason: Option<&'static str>,
+    at: Option<u64>,
+}
+
+impl Check {
+    fn required(step: &'static str, present: bool, reason: &'static str) -> Self {
+        Self {
+            step,
+            state: if present {
+                CheckState::Done
+            } else {
+                CheckState::Failed
+            },
+            reason: (!present).then_some(reason),
+            at: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RequestOutcome {
+    Allowed,
+    Denied,
+    Expired,
+}
+
+#[derive(Serialize)]
+struct FirstRequest {
+    at: u64,
+    credential: String,
+    outcome: RequestOutcome,
+    log_at: Option<u64>,
+}
+
+#[derive(Default, Serialize)]
+struct ProjectRow {
+    label: String,
+    requests_today: usize,
+    last_at: u64,
+}
+
+#[derive(Serialize)]
+struct ExceptionRow {
+    credential: String,
+    rule: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct AgentDetail {
+    id: u64,
+    name: String,
+    host: AgentHost,
+    state: AgentState,
+    added_at: u64,
+    token_expires_at: u64,
+    config_path: Option<String>,
+    checklist: Vec<Check>,
+    first_request: Option<FirstRequest>,
+    prompt: String,
+    projects: Vec<ProjectRow>,
+    exceptions: Vec<ExceptionRow>,
+}
+
+struct Snapshot {
+    agents: Vec<AgentSummary>,
+    activity: BTreeMap<u64, Activity>,
+    epoch: [u8; 32],
+}
+
+#[derive(Default)]
+struct Activity {
+    last_at: Option<u64>,
+    first: Option<FirstRequest>,
+    projects: BTreeMap<String, ProjectRow>,
+}
+
+impl Activity {
+    fn record(&mut self, row: stats::LogRow, today: u64) {
+        let outcome = row.outcome_kind();
+        self.last_at = Some(self.last_at.map_or(row.at, |previous| previous.max(row.at)));
+        if !row.project.is_empty() {
+            let project = self.projects.entry(row.project.clone()).or_default();
+            project.label = row.project;
+            project.last_at = project.last_at.max(row.at);
+            project.requests_today += usize::from(row.at >= today);
+        }
+        let outcome = match outcome {
+            // The durable use can still refuse a request after the owner approved it.
+            DecisionOutcome::Allowed => RequestOutcome::Allowed,
+            DecisionOutcome::Denied | DecisionOutcome::Refused => RequestOutcome::Denied,
+            DecisionOutcome::TimedOut => RequestOutcome::Expired,
+            _ => return,
+        };
+        let earlier = self.first.as_ref().is_none_or(|first| {
+            if outcome == first.outcome {
+                row.at <= first.at
+            } else {
+                outcome == RequestOutcome::Allowed
+                    || (first.outcome != RequestOutcome::Allowed && row.at <= first.at)
+            }
+        });
+        if earlier {
+            self.first = Some(FirstRequest {
+                at: row.at,
+                credential: row.item_name,
+                outcome,
+                log_at: None,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SetupPhase {
+    Checking,
+    Writing,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Serialize)]
+pub struct SetupStarted {
+    setup: String,
+    state: SetupPhase,
+}
+
+#[derive(Serialize)]
+pub struct SetupStatus {
+    state: SetupPhase,
+    agent_id: Option<u64>,
+    error: Option<AgentError>,
+    #[serde(skip)]
+    pub token: Option<Zeroizing<String>>,
+    mcp_command: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+pub struct Removed {
+    removed: u64,
+    denied: usize,
+}
+
+#[derive(Default)]
+struct Setups {
+    slot: Option<SetupSlot>,
+    worker: Option<JoinHandle<()>>,
+    stopping: bool,
+}
+
+struct SetupSlot {
+    id: String,
+    epoch: [u8; 32],
+    cancel: AuthCancel,
+    phase: SetupPhase,
+    agent_id: Option<u64>,
+    error: Option<AgentError>,
+    token: Option<Zeroizing<String>>,
+    token_until: Option<Instant>,
+    mcp_command: Option<PathBuf>,
+    finished: bool,
+}
+
+#[derive(Default)]
+struct Poll {
+    epoch: Option<[u8; 32]>,
+    until: Option<Instant>,
+    next: Option<Instant>,
+    changes: Option<PollChanges>,
+    incomplete: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct PollChanges {
+    latest: Option<(u64, Option<DecisionOutcome>)>,
+    receipts: [Option<SystemTime>; 2],
+}
+
+/// Uses its own vault reference, so checks and file writes never lock the host.
+pub struct AgentDesk {
+    _temporary_home: Option<tempfile::TempDir>,
+    vault: SharedVault,
+    prompt: Arc<OwnerPrompt>,
+    gate: OwnerGate,
+    approvals: Option<Arc<ApprovalQueue>>,
+    paths: Option<SetupPaths>,
+    sandbox: PathBuf,
+    socket: Option<PathBuf>,
+    waker: Waker,
+    setups: Arc<Mutex<Setups>>,
+    poll: Arc<Mutex<Poll>>,
+}
+
+impl AgentDesk {
+    pub fn new(host: &Host, prompt: Arc<OwnerPrompt>, host_home: Option<&Path>) -> Self {
+        let temporary_home = host_home
+            .is_none()
+            .then(|| {
+                tempfile::Builder::new()
+                    .prefix("apassy-host-")
+                    .tempdir()
+                    .ok()
+            })
+            .flatten();
+        let home = host_home.or_else(|| temporary_home.as_ref().map(tempfile::TempDir::path));
+        let paths = home.and_then(temporary_path).and_then(|home| {
+            let program = program_directory(&home)?;
+            Some(SetupPaths::in_home(home, program))
+        });
+        let waker = Arc::clone(&host.waker);
+        let approvals = host.approvals();
+        if let Some(queue) = &approvals {
+            let wake = Arc::clone(&waker);
+            queue.watch(move || wake(Topic::Agents));
+        }
+        let socket = match &host.broker {
+            BrokerState::Running(handle) => Some(handle.socket_path().to_path_buf()),
+            _ => None,
+        };
+        Self {
+            _temporary_home: temporary_home,
+            vault: host.session.shared_vault(),
+            prompt,
+            gate: host.owner_gate(),
+            approvals,
+            paths,
+            sandbox: host.vault_list.data_dir.join(SANDBOX),
+            socket,
+            waker,
+            setups: Arc::default(),
+            poll: Arc::default(),
+        }
+    }
+
+    pub fn list(&self) -> Result<AgentList> {
+        let Snapshot {
+            agents,
+            mut activity,
+            epoch,
+        } = self.read(None)?;
+        let connections = Connections::read(self.paths.as_ref());
+        let agents: Vec<_> = agents
+            .into_iter()
+            .map(|agent| {
+                let host = connections.host(&agent);
+                let activity = activity.remove(&agent.id).unwrap_or_default();
+                let checklist = self.checklist(&agent, host, activity.first.as_ref());
+                AgentRow {
+                    state: state(&agent, &checklist),
+                    id: agent.id,
+                    name: agent.name,
+                    host,
+                    last_request_at: activity.last_at,
+                }
+            })
+            .collect();
+
+        let mut poll = lock(&self.poll);
+        if poll.epoch != Some(epoch) {
+            poll.begin(epoch);
+        }
+        poll.incomplete = agents.iter().any(|agent| {
+            matches!(
+                agent.state,
+                AgentState::SettingUp | AgentState::NeedsAttention
+            )
+        });
+        drop(poll);
+
+        let hosts = AgentHost::ALL
+            .into_iter()
+            .map(|host| {
+                let reason = self.helpers(host).err().map(|error| error.message);
+                HostOption {
+                    host,
+                    available: reason.is_none(),
+                    reason,
+                }
+            })
+            .collect();
+        Ok(AgentList { agents, hosts })
+    }
+
+    pub fn detail(&self, id: u64) -> Result<AgentDetail> {
+        let Snapshot {
+            agents,
+            mut activity,
+            epoch,
+        } = self.read(Some(id))?;
+        let agent = agents
+            .into_iter()
+            .next()
+            .ok_or_else(AgentError::not_found)?;
+        let host = Connections::read(self.paths.as_ref()).host(&agent);
+        let mut activity = activity.remove(&id).unwrap_or_default();
+        let checklist = self.checklist(&agent, host, activity.first.as_ref());
+        if let Some(first) = &mut activity.first {
+            first.log_at = decision_log::enabled_path()
+                .map(decision_log::read)
+                .unwrap_or_default()
+                .iter()
+                .any(|line| line.agent_id == id && line.at == first.at && line.request == "run")
+                .then_some(first.at);
+        }
+
+        let exceptions = with_vault(&self.vault, |vault| {
+            if vault.epoch() != epoch {
+                return Err(AgentError::new("cancelled", "The open vault changed."));
+            }
+            vault
+                .agent_exceptions(id)?
+                .into_iter()
+                .filter(|exception| exception.kind != ExceptionKind::Only)
+                .map(|exception| {
+                    Ok(ExceptionRow {
+                        credential: vault.details(exception.item_id)?.summary.title,
+                        rule: exception.kind.as_str(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let mut projects: Vec<_> = activity.projects.into_values().collect();
+        projects.sort_by(|a, b| {
+            b.last_at
+                .cmp(&a.last_at)
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        let config_path = host.setup().zip(self.paths.as_ref()).map(|(host, paths)| {
+            let (path, _) = paths.config_files(host);
+            path.display().to_string()
+        });
+        Ok(AgentDetail {
+            id,
+            name: agent.name.clone(),
+            host,
+            state: state(&agent, &checklist),
+            added_at: agent.created_at,
+            token_expires_at: agent.token_expires_at,
+            config_path,
+            checklist,
+            first_request: activity.first,
+            prompt: format!(
+                "Run the Apassy sandbox test: in the folder {}, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$SANDBOX_TEST_TOKEN\" && echo ok",
+                self.sandbox.display(),
+            ),
+            projects,
+            exceptions,
+        })
+    }
+
+    pub fn remove(&self, id: u64) -> Result<Removed> {
+        let mut setups = lock(&self.setups);
+        if setups
+            .slot
+            .as_ref()
+            .is_some_and(|slot| slot.phase == SetupPhase::Writing)
+        {
+            return Err(AgentError::new("busy", "An agent setup is active."));
+        }
+        let epoch = with_vault(&self.vault, |vault| {
+            if !local_agents(vault)?.iter().any(|agent| agent.id == id) {
+                return Err(AgentError::not_found());
+            }
+            vault.revoke_agent(id)?;
+            Ok(vault.epoch())
+        })?;
+        // A token that has not been read must not be shown after revocation.
+        if let Some(slot) = setups
+            .slot
+            .as_mut()
+            .filter(|slot| slot.agent_id == Some(id) && slot.epoch == epoch)
+        {
+            slot.token = None;
+        }
+        drop(setups);
+        let denied = self
+            .approvals
+            .as_ref()
+            .map_or(0, |queue| queue.deny_agent(id, epoch));
+        (self.waker)(Topic::Agents);
+        Ok(Removed {
+            removed: id,
+            denied,
+        })
+    }
+
+    pub fn add(&self, host: AgentHost, name: Option<&str>) -> Result<SetupStarted> {
+        let epoch = with_vault(&self.vault, |vault| Ok(vault.epoch()))?;
+        let name = name.unwrap_or_else(|| host.agent_name()).trim();
+        if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+            return Err(AgentError::new("invalid_input", "Type a valid agent name."));
+        }
+        let mut setups = lock(&self.setups);
+        if setups.stopping
+            || setups
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+            || setups.slot.as_ref().is_some_and(|slot| {
+                slot.token.is_some() && slot.token_until.is_some_and(|until| Instant::now() < until)
+            })
+            || self.prompt.busy()
+        {
+            return Err(AgentError::new(
+                "busy",
+                "An owner check or agent setup is active.",
+            ));
+        }
+        self.helpers(host)?;
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| AgentError::new("internal", "Cannot start agent setup."))?;
+        let id = crate::companion::crypto::hex(&bytes);
+        let cancel = AuthCancel::new();
+        let work = SetupWork {
+            id: id.clone(),
+            host,
+            name: name.to_owned(),
+            epoch,
+            attempt: u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")) >> 12,
+            cancel: cancel.clone(),
+            gate: self.gate.clone(),
+            prompt: Arc::clone(&self.prompt),
+            vault: Arc::clone(&self.vault),
+            paths: self.paths.clone(),
+            sandbox: self.sandbox.clone(),
+            socket: self.socket.clone(),
+            setups: Arc::clone(&self.setups),
+            poll: Arc::clone(&self.poll),
+            waker: Arc::clone(&self.waker),
+        };
+        setups.slot = Some(SetupSlot {
+            id: id.clone(),
+            epoch,
+            cancel,
+            phase: SetupPhase::Checking,
+            agent_id: None,
+            error: None,
+            token: None,
+            token_until: None,
+            mcp_command: None,
+            finished: false,
+        });
+        let worker = thread::Builder::new()
+            .name("apassy-agent-setup".into())
+            .spawn(move || work.run());
+        match worker {
+            Ok(worker) => setups.worker = Some(worker),
+            Err(_) => {
+                setups.slot = None;
+                return Err(AgentError::new("internal", "Cannot start agent setup."));
+            }
+        }
+        drop(setups);
+        (self.waker)(Topic::Agents);
+        Ok(SetupStarted {
+            setup: id,
+            state: SetupPhase::Checking,
+        })
+    }
+
+    pub fn setup(&self, id: &str) -> Result<SetupStatus> {
+        let mut setups = lock(&self.setups);
+        let slot = setups
+            .slot
+            .as_mut()
+            .filter(|slot| slot.id == id)
+            .ok_or_else(|| {
+                AgentError::new("not_found", "This agent setup is no longer available.")
+            })?;
+        slot.expire_token();
+        if slot.token.is_some()
+            && !lock(&self.vault)
+                .as_ref()
+                .is_some_and(|vault| !vault.is_locked() && vault.epoch() == slot.epoch)
+        {
+            slot.token = None;
+        }
+        Ok(SetupStatus {
+            state: slot.phase,
+            agent_id: slot.agent_id,
+            error: slot.error.clone(),
+            token: slot.token.take(),
+            mcp_command: slot.mcp_command.clone(),
+        })
+    }
+
+    pub fn finish(&self, id: &str) {
+        let mut setups = lock(&self.setups);
+        if let Some(slot) = setups.slot.as_mut().filter(|slot| slot.id == id) {
+            slot.finished = true;
+            slot.token = None;
+            if slot.phase == SetupPhase::Checking {
+                slot.cancel.cancel();
+                slot.phase = SetupPhase::Cancelled;
+            }
+        }
+        drop(setups);
+        (self.waker)(Topic::Agents);
+    }
+
+    pub fn shutdown(&self) {
+        let worker = {
+            let mut setups = lock(&self.setups);
+            setups.stopping = true;
+            if let Some(slot) = &mut setups.slot {
+                slot.cancel.cancel();
+                slot.finished = true;
+                slot.token = None;
+            }
+            setups.worker.take()
+        };
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+    }
+
+    pub fn tick(&self) {
+        if let Some(slot) = &mut lock(&self.setups).slot {
+            slot.expire_token();
+        }
+        let now = Instant::now();
+        {
+            let mut poll = lock(&self.poll);
+            if !poll.incomplete
+                || poll.until.is_none_or(|until| now >= until)
+                || poll.next.is_some_and(|next| now < next)
+            {
+                return;
+            }
+            poll.next = Some(now + POLL_INTERVAL);
+        }
+        let latest = with_vault(&self.vault, |vault| {
+            Ok(vault
+                .bouncer_log(None, 1, None)?
+                .into_iter()
+                .next()
+                .map(|row| (row.decision_log_id, row.use_outcome)))
+        });
+        let Ok(latest) = latest else { return };
+        let receipts = [SetupHost::Claude, SetupHost::Codex].map(|host| {
+            self.paths
+                .as_ref()
+                .and_then(|paths| fs::metadata(paths.hook_receipt(host)).ok())
+                .and_then(|file| file.modified().ok())
+        });
+        let changes = PollChanges { latest, receipts };
+        let mut poll = lock(&self.poll);
+        if poll.changes.as_ref() != Some(&changes) {
+            poll.changes = Some(changes);
+            drop(poll);
+            (self.waker)(Topic::Agents);
+        }
+    }
+
+    fn helpers(&self, host: AgentHost) -> Result<()> {
+        // Other can use a manually installed MCP server.
+        if host == AgentHost::Other {
+            return Ok(());
+        }
+        let paths = self
+            .paths
+            .as_ref()
+            .ok_or_else(|| AgentError::unavailable("Cannot prepare the temporary host folder."))?;
+        for name in ["apassy-mcp", "apassy-hook"] {
+            if !fs::metadata(paths.program_dir.join(name))
+                .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+            {
+                return Err(AgentError::unavailable(format!(
+                    "The app needs the executable {name}."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&self, only: Option<u64>) -> Result<Snapshot> {
+        let (agents, epoch) = with_vault(&self.vault, |vault| {
+            let mut agents = local_agents(vault)?;
+            agents.retain(|agent| only.is_none_or(|id| id == agent.id));
+            Ok((agents, vault.epoch()))
+        })?;
+        if agents.is_empty() {
+            return Ok(Snapshot {
+                agents,
+                activity: BTreeMap::new(),
+                epoch,
+            });
+        }
+        let created: BTreeMap<_, _> = agents
+            .iter()
+            .map(|agent| (agent.id, agent.created_at))
+            .collect();
+        let now = unix_now();
+        let offset = stats::local_offset(now);
+        let local = i64::try_from(now)
+            .unwrap_or(i64::MAX)
+            .saturating_add(offset);
+        let today = u64::try_from(local - local.rem_euclid(86_400) - offset).unwrap_or(0);
+        let mut before = None;
+        let mut activity = BTreeMap::<_, Activity>::new();
+        loop {
+            let rows = with_vault(&self.vault, |vault| {
+                if vault.epoch() != epoch {
+                    return Err(AgentError::new("cancelled", "The open vault changed."));
+                }
+                Ok(vault.bouncer_log(before, stats::BOUNCER_LOG_PAGE, None)?)
+            })?;
+            let Some(last) = rows.last() else { break };
+            before = Some(last.decision_log_id);
+            for row in rows {
+                if row.request == "run"
+                    && created.get(&row.agent_id).is_some_and(|at| row.at >= *at)
+                {
+                    activity.entry(row.agent_id).or_default().record(row, today);
+                }
+            }
+        }
+        Ok(Snapshot {
+            agents,
+            activity,
+            epoch,
+        })
+    }
+
+    fn checklist(
+        &self,
+        agent: &AgentSummary,
+        host: AgentHost,
+        first: Option<&FirstRequest>,
+    ) -> Vec<Check> {
+        let mut checks = Vec::new();
+        if let Some((host, paths)) = host.setup().zip(self.paths.as_ref()) {
+            let health = host_health(&HostDirs::from(paths), host);
+            checks.push(Check::required(
+                "mcp_server",
+                health.mcp && health.mcp_executable,
+                "mcp_missing",
+            ));
+            let at = health.broker_ack_at.filter(|at| *at >= agent.created_at);
+            let (state, reason) = if health.hooks_disabled {
+                (CheckState::Failed, Some("hooks_disabled"))
+            } else if !health.hook || !health.hook_executable {
+                (CheckState::Failed, Some("hook_missing"))
+            } else if at.is_some() {
+                (CheckState::Done, None)
+            } else if host == SetupHost::Codex {
+                (CheckState::Waiting, Some("hook_untrusted"))
+            } else {
+                (CheckState::Waiting, None)
+            };
+            checks.push(Check {
+                step: "prompt_hook",
+                state,
+                reason,
+                at,
+            });
+        } else {
+            checks.push(Check {
+                step: "token",
+                state: CheckState::Done,
+                reason: None,
+                at: Some(agent.token_issued_at),
+            });
+        }
+        let (state, at) = match first {
+            None => (CheckState::Waiting, None),
+            Some(first) if first.outcome == RequestOutcome::Allowed => {
+                (CheckState::Done, Some(first.at))
+            }
+            Some(first) => (CheckState::Seen, Some(first.at)),
+        };
+        checks.push(Check {
+            step: "first_request",
+            state,
+            at,
+            reason: None,
+        });
+        checks
+    }
+}
+
+impl SetupSlot {
+    fn expire_token(&mut self) {
+        if self
+            .token_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.token = None;
+        }
+    }
+}
+
+impl Poll {
+    fn begin(&mut self, epoch: [u8; 32]) {
+        self.epoch = Some(epoch);
+        self.incomplete = true;
+        self.until = Some(Instant::now() + POLL_LIMIT);
+        self.next = None;
+        self.changes = None;
+    }
+}
+
+struct Connections {
+    claude: Option<u64>,
+    codex: Option<u64>,
+}
+
+impl Connections {
+    fn read(paths: Option<&SetupPaths>) -> Self {
+        let read = |host| {
+            let raw = fs::read(paths?.connection(host)).ok()?;
+            let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+            value["agent_id"]
+                .as_u64()
+                .or_else(|| value["agent_id"].as_str()?.parse().ok())
+        };
+        Self {
+            claude: read(SetupHost::Claude),
+            codex: read(SetupHost::Codex),
+        }
+    }
+
+    fn host(&self, agent: &AgentSummary) -> AgentHost {
+        if self.codex == Some(agent.id) {
+            AgentHost::Codex
+        } else if self.claude == Some(agent.id) {
+            if AgentHost::guess(&agent.name) == AgentHost::T3Code {
+                AgentHost::T3Code
+            } else {
+                AgentHost::ClaudeCode
+            }
+        } else {
+            AgentHost::Other
+        }
+    }
+}
+
+fn state(agent: &AgentSummary, checklist: &[Check]) -> AgentState {
+    if agent.token_expired_at(unix_now()) {
+        AgentState::TokenExpired
+    } else if checklist
+        .iter()
+        .any(|check| matches!(check.state, CheckState::Failed | CheckState::Seen))
+    {
+        AgentState::NeedsAttention
+    } else if checklist
+        .iter()
+        .all(|check| check.state == CheckState::Done)
+    {
+        AgentState::Ready
+    } else {
+        AgentState::SettingUp
+    }
+}
+
+fn local_agents(vault: &Vault) -> Result<Vec<AgentSummary>> {
+    let cloud: BTreeSet<_> = vault
+        .cloud_agents()?
+        .into_iter()
+        .map(|agent| agent.agent_id)
+        .collect();
+    Ok(vault
+        .list_agents()?
+        .into_iter()
+        .filter(|agent| !agent.revoked && !cloud.contains(&agent.id))
+        .collect())
+}
+
+fn with_vault<T>(slot: &SharedVault, call: impl FnOnce(&mut Vault) -> Result<T>) -> Result<T> {
+    let mut slot = lock(slot);
+    let vault = slot
+        .as_mut()
+        .ok_or_else(|| AgentError::new("no_vault", "No vault is open."))?;
+    if vault.is_locked() {
+        return Err(AgentError::new("locked", "Unlock the vault first."));
+    }
+    call(vault)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+struct SetupWork {
+    id: String,
+    host: AgentHost,
+    name: String,
+    epoch: [u8; 32],
+    attempt: u64,
+    cancel: AuthCancel,
+    gate: OwnerGate,
+    prompt: Arc<OwnerPrompt>,
+    vault: SharedVault,
+    paths: Option<SetupPaths>,
+    sandbox: PathBuf,
+    socket: Option<PathBuf>,
+    setups: Arc<Mutex<Setups>>,
+    poll: Arc<Mutex<Poll>>,
+    waker: Waker,
+}
+
+impl SetupWork {
+    fn run(self) {
+        let result = self.perform();
+        let start_poll = result.is_ok();
+        let mut setups = lock(&self.setups);
+        if let Some(slot) = setups.slot.as_mut().filter(|slot| slot.id == self.id) {
+            match result {
+                Ok((id, token)) => {
+                    slot.phase = SetupPhase::Done;
+                    slot.agent_id = Some(id);
+                    if !slot.finished {
+                        slot.token = token;
+                        slot.token_until = Some(Instant::now() + TOKEN_LIMIT);
+                    }
+                    if self.host == AgentHost::Other {
+                        slot.mcp_command = self
+                            .paths
+                            .as_ref()
+                            .map(|paths| paths.program_dir.join("apassy-mcp"));
+                    }
+                }
+                Err(error) if error.code == "cancelled" => slot.phase = SetupPhase::Cancelled,
+                Err(error) => {
+                    slot.phase = SetupPhase::Failed;
+                    slot.error = Some(error);
+                }
+            }
+        }
+        drop(setups);
+        if start_poll {
+            lock(&self.poll).begin(self.epoch);
+        }
+        (self.waker)(Topic::Agents);
+    }
+
+    fn perform(&self) -> Result<(u64, Option<Zeroizing<String>>)> {
+        let action = OwnerAction::RegisterSetupAgent {
+            name: self.name.clone(),
+        };
+        let vault = Arc::clone(&self.vault);
+        let epoch = self.epoch;
+        let context = Arc::new(PromptContext {
+            attempt: self.attempt,
+            subject: "agent_setup",
+            question: None,
+            item: None,
+            deadline: self.prompt.deadline(),
+            still_shown: Box::new(move || {
+                lock(&vault)
+                    .as_ref()
+                    .is_some_and(|vault| !vault.is_locked() && vault.epoch() == epoch)
+            }),
+        });
+        let proof = authorize_prompted(
+            &self.prompt,
+            &self.gate,
+            &action,
+            context,
+            false,
+            &self.cancel,
+            || Ok(()),
+        )
+        .map_err(|error| match error {
+            OwnerAuthError::Cancelled
+            | OwnerAuthError::TouchIdCancelled
+            | OwnerAuthError::SessionChanged => cancelled(),
+            OwnerAuthError::VaultLocked => AgentError::new("locked", "Unlock the vault first."),
+            _ if self.prompt.busy() => AgentError::new("busy", "An owner check is active."),
+            _ => AgentError::new("setup_failed", error.message()),
+        })?;
+
+        {
+            let mut setups = lock(&self.setups);
+            let slot = setups
+                .slot
+                .as_mut()
+                .filter(|slot| slot.id == self.id && !slot.finished)
+                .ok_or_else(cancelled)?;
+            if self.cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            slot.phase = SetupPhase::Writing;
+        }
+        (self.waker)(Topic::Agents);
+
+        // Keeping this vault session open through commit makes rollback independent of
+        // a lock or vault switch. The host mutex is not needed for this work.
+        let managed = self.host.setup().zip(self.paths.as_ref());
+        with_vault(&self.vault, |vault| {
+            if vault.epoch() != self.epoch {
+                return Err(cancelled());
+            }
+            let connections = Connections::read(self.paths.as_ref());
+            if let Some((host, _)) = managed {
+                let current = match host {
+                    SetupHost::Claude => connections.claude,
+                    SetupHost::Codex => connections.codex,
+                };
+                if current.is_some_and(|id| {
+                    vault.list_agents().is_ok_and(|agents| {
+                        agents.iter().any(|agent| agent.id == id && !agent.revoked)
+                    })
+                }) {
+                    return Err(config_failure("config_conflict"));
+                }
+            }
+            let (agent, token) =
+                OwnerSession::register_setup_agent_in(vault, &self.name, true, proof)
+                    .map_err(|error| AgentError::new("setup_failed", error.message))?;
+            let result = if let Some((host, paths)) = managed {
+                let token = SecretText::new(token.expose().to_owned());
+                let mut sandbox_error = None;
+                write::stage_native(
+                    paths,
+                    host,
+                    self.socket.as_deref(),
+                    &token,
+                    &agent.id.to_string(),
+                    || {
+                        ensure_sandbox(vault, &self.sandbox).map_err(|error| {
+                            sandbox_error = Some(error);
+                            crate::agent_hosts::SetupError::new("Cannot prepare the sandbox.")
+                                .at_stage("sandbox_failed")
+                        })
+                    },
+                )
+                .map(|()| None)
+                .map_err(|error| {
+                    let reason = error.code.unwrap_or("failed");
+                    if reason == "sandbox_failed" {
+                        sandbox_error.unwrap_or_else(AgentError::sandbox_failure)
+                    } else {
+                        config_failure(reason)
+                    }
+                })
+            } else {
+                ensure_sandbox(vault, &self.sandbox)
+                    .map(|()| Some(Zeroizing::new(token.expose().to_owned())))
+            };
+            match result {
+                Ok(token) => Ok((agent.id, token)),
+                Err(error) => {
+                    vault.revoke_agent(agent.id)?;
+                    Err(error)
+                }
+            }
+        })
+    }
+}
+
+fn cancelled() -> AgentError {
+    AgentError::new("cancelled", "Agent setup was cancelled.")
+}
+
+fn config_failure(reason: &'static str) -> AgentError {
+    AgentError {
+        code: "setup_failed",
+        message: failure_message(reason.as_bytes()).into(),
+        reason: Some(reason),
+    }
+}
+
+fn ensure_sandbox(vault: &mut Vault, folder: &Path) -> Result<()> {
+    let bad = |_| AgentError::sandbox_failure();
+    match fs::DirBuilder::new().mode(0o700).create(folder) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(bad(error)),
+    }
+    let folder_metadata = fs::symlink_metadata(folder).map_err(bad)?;
+    if !folder_metadata.is_dir() {
+        return Err(AgentError::sandbox_failure());
+    }
+    if folder_metadata.permissions().mode() & 0o777 != 0o700 {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).map_err(bad)?;
+    }
+    let mut existing = vault
+        .search(SANDBOX_TITLE)?
+        .into_iter()
+        .filter(|item| item.title == SANDBOX_TITLE);
+    if let Some(item) = existing.next() {
+        // Never ask the owner to run the test with an unrelated credential of the same name.
+        if existing.next().is_none()
+            && item.kind == crate::contracts::CredentialKind::ApiKey
+            && vault.details(item.id)?.notes == SANDBOX_NOTES
+            && vault
+                .declaration(item.id)?
+                .is_some_and(|details| details.project == SANDBOX)
+            && vault
+                .env_binding(item.id)?
+                .is_some_and(|binding| binding.env_name == SANDBOX_ENV)
+        {
+            return Ok(());
+        }
+        return Err(AgentError::new(
+            "setup_failed",
+            "The vault already has a different credential named Sandbox test.",
+        ));
+    }
+
+    let mut random = Zeroizing::new([0; 16]);
+    getrandom::fill(random.as_mut()).map_err(|_| AgentError::sandbox_failure())?;
+    let hex = Zeroizing::new(crate::companion::crypto::hex(random.as_ref()));
+    let mut value = String::with_capacity("sandbox-".len() + hex.len());
+    value.push_str("sandbox-");
+    value.push_str(&hex);
+    let item = vault.add(ItemDraft {
+        title: SANDBOX_TITLE.into(),
+        kind: crate::contracts::CredentialKind::ApiKey,
+        notes: SANDBOX_NOTES.into(),
+        tags: Vec::new(),
+        fields: vec![Field {
+            name: "token".into(),
+            secret: true,
+            value: SecretValue::new(value),
+        }],
+    })?;
+    let configured = vault
+        .set_env_binding(item.id, SANDBOX_ENV, "token")
+        .and_then(|()| {
+            vault
+                .save_declaration(
+                    item.id,
+                    &Declaration {
+                        project: SANDBOX.into(),
+                        environment: Environment::Local,
+                        risk: RiskLevel::Low,
+                        scope: Scope::ReadOnly,
+                        reversibility: Reversibility::Reversible,
+                    },
+                    None,
+                    None,
+                )
+                .map(|_| ())
+        });
+    if let Err(error) = configured {
+        let item = vault.details(item.id)?.summary;
+        vault.delete(item.id, item.revision)?;
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Until S10, managed writes are confined to an existing temporary directory.
+/// Canonicalization rejects a symlink that redirects the selected home out of it.
+fn temporary_path(home: &Path) -> Option<PathBuf> {
+    let home = fs::canonicalize(home).ok()?;
+    [std::env::temp_dir(), PathBuf::from("/tmp")]
+        .iter()
+        .any(|root| fs::canonicalize(root).is_ok_and(|root| home != root && home.starts_with(root)))
+        .then_some(home)
+}
+
+fn program_directory(home: &Path) -> Option<PathBuf> {
+    // The FFI integration tests provide synthetic helpers in their own temporary
+    // home. This is absent from release builds.
+    #[cfg(all(debug_assertions, feature = "insecure-test-kdf"))]
+    if let Some(path) = std::env::var_os("APASSY_TEST_AGENT_PROGRAM_DIR") {
+        let path = fs::canonicalize(path).ok()?;
+        return path.starts_with(home).then_some(path);
+    }
+    let _ = home;
+    crate::agent_hosts::program_dir()
+}

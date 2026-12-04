@@ -175,3 +175,28 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
         }
     }
 }
+
+@Test func readsSharedAgentsFixtureEnvelopes() throws {
+    let fixtureFile = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in
+        url.deletingLastPathComponent()
+    }.appending(path: "docs/contracts/mac-core-v1/fixtures/agents.json")
+    let cases = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: fixtureFile)) as? [String: [String: Any]])
+    #expect(Set(cases.keys) == [
+        "agents_empty", "agents_two", "agent_setting_up", "agent_ready",
+        "agent_hook_untrusted", "agent_add", "agent_setup_done_codex",
+        "agent_setup_done_other_token", "agent_setup_done_other_again",
+        "agent_setup_failed_conflict", "agent_remove", "agent_add_busy",
+    ])
+    for (name, fixture) in cases {
+        let request = try #require(fixture["request"] as? [String: Any])
+        let response = try #require(fixture["response"] as? [String: Any])
+        #expect(request["op"] is String)
+        #expect(response["ok"] as? Bool == (name != "agent_add_busy"))
+        if name != "agent_add_busy" {
+            #expect(response["result"] is [String: Any])
+        } else {
+            let error = try #require(response["error"] as? [String: Any])
+            #expect(error["code"] as? String == "busy")
+        }
+    }
+}

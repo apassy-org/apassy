@@ -2289,6 +2289,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(route, outcome)| crate::decision_log::Line {
+            agent_id: 1,
             route: route.into(),
             outcome: outcome.into(),
             reason: "Synthetic".into(),
@@ -2337,6 +2338,7 @@ mod tests {
             ("mail_send", "Refused", "invalidated"),
         ]
         .map(|(request, route, outcome)| crate::decision_log::Line {
+            agent_id: 1,
             request: request.into(),
             route: route.into(),
             outcome: outcome.into(),

@@ -1270,6 +1270,7 @@ fn run_inner(
                         }
                         .to_owned(),
                         agent: agent.name.clone(),
+                        agent_id: agent.id,
                         items: items
                             .iter()
                             .map(|id| decision_log::Item {
@@ -1667,6 +1668,7 @@ fn run_inner(
         }
         .to_owned(),
         agent: checked.agent.name.clone(),
+        agent_id: checked.agent.id,
         items: items
             .iter()
             .zip(&checked.facts)
