@@ -354,7 +354,10 @@ private struct CredentialDetailForm: View {
             } header: {
                 Text("Agent Access")
             } footer: {
-                Text(access.status)
+                // The status line often says what the Environment note already says: once.
+                if access.status != access.environmentNote, !access.status.isEmpty {
+                    Text(access.status)
+                }
             }
         }
     }
