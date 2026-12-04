@@ -953,7 +953,7 @@ fn share_sheet(app: &mut DesktopApp, ctx: &egui::Context, request: &Request) -> 
 
 // ---- Public Links. ----
 
-fn link_json(row: &LinkRow) -> Value {
+pub(super) fn link_json(row: &LinkRow) -> Value {
     json!({
         "uuid": row.uuid,
         "link_id": row.link_id,
@@ -1187,7 +1187,7 @@ fn store_take(app: &mut DesktopApp, ctx: &egui::Context, what: &str) -> Answer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -1203,7 +1203,12 @@ mod tests {
 
     /// The Connect of `app` is `connect`, with a key store in memory, a data directory in
     /// `dir`, and short polls.
-    fn use_connect(app: &mut DesktopApp, dir: &TempDir, name: &str, connect: &FakeConnect) {
+    pub(crate) fn use_connect(
+        app: &mut DesktopApp,
+        dir: &TempDir,
+        name: &str,
+        connect: &FakeConnect,
+    ) {
         let data = dir.path().join(name);
         std::fs::create_dir_all(&data).expect("data dir");
         app.connect_configure(Some(Arc::new(MemoryKeyStore::new())), Some(data));
@@ -1239,7 +1244,7 @@ mod tests {
 
     /// Create the account through the calls, save the recovery code, and wait for the
     /// account. Returns the 16 words, which no other answer may hold.
-    fn create_account(app: &mut DesktopApp, ctx: &egui::Context) -> Vec<String> {
+    pub(crate) fn create_account(app: &mut DesktopApp, ctx: &egui::Context) -> Vec<String> {
         ok(&call(
             app,
             json!({"method": "connect_act", "action": "create"}),

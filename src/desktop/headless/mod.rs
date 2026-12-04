@@ -35,6 +35,7 @@ mod decisions;
 mod devices;
 mod owner;
 mod settings;
+mod share;
 mod start;
 mod vault;
 
@@ -171,6 +172,7 @@ fn answer(app: &mut DesktopApp, request: &str) -> String {
             .or_else(|| settings::call(app, method, &request))
             .or_else(|| devices::call(app, method, &request))
             .or_else(|| connect::call(app, method, &request))
+            .or_else(|| share::call(app, method, &request))
             .or_else(|| bouncer::call(app, method, &request))
             .unwrap_or_else(|| Err(fail("invalid_input", "Apassy does not know this call.")))
     };
@@ -265,6 +267,7 @@ pub(super) fn state(app: &DesktopApp) -> Value {
             "settings": settings::summary(app),
             "devices": devices::summary(app),
             "connect": connect::summary(app),
+            "share": share::summary(app),
             "bouncer": bouncer::summary(app),
         },
     })
