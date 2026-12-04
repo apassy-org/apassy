@@ -36,6 +36,8 @@ use crate::desktop::notify::{self, Delivery};
 use crate::desktop::owner_store::Ephemeral;
 use crate::desktop::unlock::{HELPER_MISSING_NOTE, UnlockMethod};
 use crate::desktop::{BrokerState, DesktopApp};
+#[cfg(test)]
+use crate::host::settings::local_day_bounds_with;
 
 #[path = "settings_rows.rs"]
 pub(crate) mod rows;
