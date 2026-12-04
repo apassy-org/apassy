@@ -396,6 +396,13 @@ fn peer_disconnected(stream: &UnixStream) -> bool {
     )
 }
 
+fn write_response(stream: &mut UnixStream, response: &WireResponse) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(response).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    stream.write_all(&bytes)?;
+    stream.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,11 +418,4 @@ mod tests {
         drop(agent);
         assert!(peer_disconnected(&server));
     }
-}
-
-fn write_response(stream: &mut UnixStream, response: &WireResponse) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec(response).map_err(io::Error::other)?;
-    bytes.push(b'\n');
-    stream.write_all(&bytes)?;
-    stream.flush()
 }
