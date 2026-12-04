@@ -65,8 +65,10 @@ struct Client {
 
 impl Client {
     fn new(dir: &Path, secret: &str, hidden: &str) -> Self {
-        let config =
-            CString::new(json!({"data_dir":dir,"start_broker":false}).to_string()).unwrap();
+        let config = CString::new(
+            json!({"data_dir":dir,"start_broker":false,"log_decisions":false}).to_string(),
+        )
+        .unwrap();
         let (send, events) = mpsc::channel();
         let mut callback = Box::new(Callback {
             canaries: [secret, hidden, OTP, PASS]
