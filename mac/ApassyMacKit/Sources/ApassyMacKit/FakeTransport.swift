@@ -6,6 +6,7 @@ public actor FakeTransport: CoreTransport {
     public static let fixturePassphrase = "correct horse battery"
 
     public typealias Handler = @Sendable (isolated FakeTransport, Data) throws -> String
+    public typealias SecretHandler = @Sendable (isolated FakeTransport, Data) throws -> SecretReply
 
     private struct OperationName: Decodable {
         let op: String
@@ -21,6 +22,7 @@ public actor FakeTransport: CoreTransport {
             handlers[op] = handler
         }
     }
+    private var secretHandlers: [String: SecretHandler] = [:]
 
     public enum TouchIDOutcome: Sendable {
         case success, cancelled, unavailable
@@ -36,6 +38,8 @@ public actor FakeTransport: CoreTransport {
 
     public nonisolated let events: AsyncStream<String>
     public nonisolated let ownerChecks: AsyncStream<String>
+    private var finishHandlers: [String: Handler] = [:]
+    private var checkSubjects: [String: String] = [:]
     private let ownerContinuation: AsyncStream<String>.Continuation
     private let questionScript: QuestionScript?
     private let answerScopes: [AnswerScope]
@@ -102,6 +106,15 @@ public actor FakeTransport: CoreTransport {
         handlers[op] = handler
     }
 
+    /// Only secret calls use this handler.
+    public func registerSecret(op: String, handler: @escaping SecretHandler) {
+        secretHandlers[op] = handler
+    }
+
+    public func registerOwnerCheckFinish(subject: String, handler: @escaping Handler) {
+        finishHandlers[subject] = handler
+    }
+
     public func emit(topics: [String]) {
         if let data = try? JSONEncoder().encode(CoreEvent(topics: topics)) {
             eventContinuation.yield(String(decoding: data, as: UTF8.self))
@@ -120,6 +133,9 @@ public actor FakeTransport: CoreTransport {
             guard let name = try? JSONDecoder().decode(OperationName.self, from: data) else {
                 throw CoreError.invalidInput
             }
+            if let handler = secretHandlers[name.op] {
+                return try handler(self, data)
+            }
             guard let handler = handlers[name.op] else { throw CoreError.unavailable }
             let reply = try handler(self, data)
             return SecretReply(Array(reply.utf8))
@@ -131,7 +147,7 @@ public actor FakeTransport: CoreTransport {
         guard let name = try? decoder.decode(OperationName.self, from: data) else {
             return try failure("invalid_input", "Invalid request.")
         }
-        if let handler = handlers[name.op] {
+        if name.op != "owner_check_finish", let handler = handlers[name.op] {
             return try handler(self, data)
         }
         guard let request = try? decoder.decode(CoreRequest.self, from: data) else {
@@ -200,6 +216,16 @@ public actor FakeTransport: CoreTransport {
         case "question_later":
             return try success(EmptyResult())
         case "owner_check_finish":
+            if let id = request.checkID, let subject = checkSubjects[id] {
+                guard let handler = finishHandlers[subject] else {
+                    return try failure("unavailable", "No handler can finish this owner check.")
+                }
+                let reply = try handler(self, data)
+                if (try? decoder.decode(CoreEnvelope<EmptyResult>.self, from: Data(reply.utf8)))?.ok == true {
+                    checkSubjects.removeValue(forKey: id)
+                }
+                return reply
+            }
             return try finishCheck(request)
         case "activity":
             return try success(EmptyResult())
@@ -356,7 +382,7 @@ public actor FakeTransport: CoreTransport {
             allowPassphrase: true, error: error
         )
         self.check = check
-        emit(.check(check))
+        emitOwnerCheck(.check(check))
         eventContinuation.yield(#"{"topics":["questions"]}"#)
     }
 
@@ -375,7 +401,7 @@ public actor FakeTransport: CoreTransport {
         }
         if let check, check.question == question.id {
             self.check = nil
-            emit(.cancel(check.checkID))
+            emitOwnerCheck(.cancel(check.checkID))
         }
         closed.insert(ClosedQuestion(
             id: question.id, agent: question.agent, kind: kind,
@@ -386,7 +412,15 @@ public actor FakeTransport: CoreTransport {
         eventContinuation.yield(#"{"topics":["questions"]}"#)
     }
 
-    private func emit(_ event: OwnerCheckEvent) {
+    public func emitOwnerCheck(_ event: OwnerCheckEvent) {
+        switch event {
+        case .check(let check) where check.subject != "question":
+            checkSubjects[check.checkID] = check.subject
+        case .cancel(let checkID):
+            checkSubjects.removeValue(forKey: checkID)
+        default:
+            break
+        }
         if let data = try? JSONEncoder().encode(event) {
             ownerContinuation.yield(String(decoding: data, as: UTF8.self))
         }

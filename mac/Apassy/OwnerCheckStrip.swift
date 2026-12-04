@@ -6,7 +6,7 @@ import SwiftUI
 
 struct OwnerCheckStrip: View {
     let check: OwnerCheck
-    let model: QuestionsModel
+    let model: any OwnerCheckHandling
     let title: String
 
     var body: some View {
@@ -44,7 +44,7 @@ extension OwnerCheck.Failure {
 
 struct TouchIDGlyph: View {
     let check: OwnerCheck
-    let model: QuestionsModel
+    let model: any OwnerCheckHandling
     let label: String
     let simulated: Bool
 
@@ -69,7 +69,7 @@ struct TouchIDGlyph: View {
 
 private struct EmbeddedTouchID: NSViewRepresentable {
     let check: OwnerCheck
-    let model: QuestionsModel
+    let model: any OwnerCheckHandling
     let label: String
 
     final class Container: NSView {
@@ -156,7 +156,7 @@ struct PassphraseRow: View {
                         .onSubmit(send)
                         .disabled(isWorking)
                     if let error {
-                        Text(error).font(.system(size: 11)).foregroundStyle(Color.productionText).lineLimit(1)
+                        Text(error).font(.system(size: 11)).foregroundStyle(Color.productionText).lineLimit(2)
                     }
                 }
                 .layoutPriority(1)
@@ -176,5 +176,17 @@ struct PassphraseRow: View {
         let secret = VaultPassphrase(passphrase)
         passphrase = ""
         submit(secret)
+    }
+}
+
+extension PassphraseRow {
+    init(action: String, check: OwnerCheck, model: any OwnerCheckHandling) {
+        self.init(
+            action: action, error: check.error?.message ?? model.message, isWorking: model.isSending,
+            submit: { passphrase in
+                Task { await model.submitOwnerCheck(passphrase: passphrase, checkID: check.checkID) }
+            },
+            cancel: { Task { await model.cancel(checkID: check.checkID) } }
+        )
     }
 }

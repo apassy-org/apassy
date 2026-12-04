@@ -2,7 +2,7 @@ import Foundation
 import Observation
 
 @MainActor @Observable
-public final class QuestionsModel {
+public final class QuestionsModel: OwnerCheckHandling {
     public private(set) var waiting: [Question] = []
     public private(set) var question: Question?
     public private(set) var tray = TrayMachine()
@@ -13,6 +13,7 @@ public final class QuestionsModel {
     private var deadlines: [UInt64: Date] = [:]
     @ObservationIgnored private let core: MacCore
     @ObservationIgnored private let resultHold: Duration
+    @ObservationIgnored private let presence: PanelPresenceEvents?
     @ObservationIgnored private var read = 0
     @ObservationIgnored private var supportsQuestions = true
     @ObservationIgnored private var hidden: Set<UInt64> = []
@@ -20,7 +21,6 @@ public final class QuestionsModel {
     @ObservationIgnored private var autoStarted = false
     @ObservationIgnored private var automaticSend: Task<Void, Never>?
     @ObservationIgnored private var projectMenuOpen = false
-    @ObservationIgnored private var onlyAlways = false
     @ObservationIgnored private var earlyCheck: OwnerCheck?
     @ObservationIgnored private var startingAnswer = false
     @ObservationIgnored private var touchLease: TouchCheckLease?
@@ -30,16 +30,18 @@ public final class QuestionsModel {
     @ObservationIgnored private var replacedAttempt: UInt64?
 
     public init(
-        core: MacCore, hasInlineTouchIDUnlock: Bool = false, resultHold: Duration = .milliseconds(900)
+        core: MacCore, hasInlineTouchIDUnlock: Bool = false, resultHold: Duration = .milliseconds(900),
+        presence: PanelPresenceEvents? = nil
     ) {
         self.core = core
         self.hasInlineTouchIDUnlock = hasInlineTouchIDUnlock
         self.resultHold = resultHold
+        self.presence = presence
     }
 
     public var scopes: [AnswerScope] {
         let offered = question?.answers.inProject?.scopes ?? []
-        return onlyAlways ? offered.filter { $0 == .always } : offered
+        return AnswerScope.allCases.filter { offered.contains($0) }
     }
 
     public func deadline(for id: UInt64) -> Date? { deadlines[id] }
@@ -162,6 +164,7 @@ public final class QuestionsModel {
         guard let question, tray.state == .answers || tray.state == .locked else { return }
         hidden.formUnion(waiting.map(\.id))
         hidden.insert(question.id)
+        presence?.post(.later)
         show(nil)
         await pendingCancellation?.value
         try? await core.questionLater()
@@ -171,6 +174,7 @@ public final class QuestionsModel {
     public func handle(_ event: OwnerCheckEvent) {
         switch event {
         case .check(let check):
+            guard check.subject == "question" else { return }
             guard let questionID = check.question, check.attempt != replacedAttempt else {
                 queueCancellation(check)
                 return
@@ -182,7 +186,7 @@ public final class QuestionsModel {
             }
             if tray.handle(event) {
                 if check.method == .unknown {
-                    Task { await finish(check.checkID, outcome: .unavailable) }
+                    Task { @MainActor in await finish(check.checkID, outcome: .cancelled) }
                 }
             } else if tray.check?.checkID != check.checkID {
                 queueCancellation(check)
@@ -192,6 +196,8 @@ public final class QuestionsModel {
             if tray.handle(event) { releaseTouch(id) }
         }
     }
+
+    public var ownerCheck: OwnerCheck? { tray.check }
 
     public func attachTouch(_ lease: TouchCheckLease, checkID: String) -> Bool {
         guard tray.check?.checkID == checkID, tray.check?.method == .touchID else {
@@ -226,6 +232,11 @@ public final class QuestionsModel {
         }
     }
 
+    public func submitOwnerCheck(passphrase: VaultPassphrase, checkID: String) async {
+        guard let questionID = question?.id else { return }
+        await submit(passphrase: passphrase, questionID: questionID, checkID: checkID)
+    }
+
     public func unlockTouchID() async {
         guard hasInlineTouchIDUnlock, tray.state == .locked else { return }
         await unlock(passphrase: nil)
@@ -257,6 +268,7 @@ public final class QuestionsModel {
     public func panelClosed() async {
         guard question != nil else { return }
         hidden.formUnion(waiting.map(\.id))
+        presence?.post(.later)
         show(nil)
         await pendingCancellation?.value
         try? await core.questionLater()
@@ -300,10 +312,7 @@ public final class QuestionsModel {
             earlyCheck = nil
             if current(question), tray.answer == answer {
                 tray.reset()
-                if error as? CoreError == .notOffered, answer == .inProject, scope != .always {
-                    onlyAlways = true
-                    message = "Only Always is available."
-                } else if !automatic {
+                if !automatic {
                     switch error as? CoreError {
                     case .notWaiting, .changed, .locked: break
                     case .busy: message = "An owner check is still active. Try again."

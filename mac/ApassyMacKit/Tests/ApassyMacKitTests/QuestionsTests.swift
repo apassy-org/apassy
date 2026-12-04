@@ -4,9 +4,10 @@ import Testing
 @testable import ApassyMacKit
 
 private func fixture(
-    id: UInt64? = nil, view: String? = nil, production: Bool = false, action: String? = nil
+    id: UInt64? = nil, view: String? = nil, production: Bool = false, action: String? = nil,
+    scopes: [String]? = nil
 ) throws -> Question {
-    let response = try #require(loadS2Fixtures()["questions"]?["response"] as? [String: Any])
+    let response = try #require(loadS2Fixtures()["questions_in_project"]?["response"] as? [String: Any])
     let result = try #require(response["result"] as? [String: Any])
     let questions = try #require(result["questions"] as? [[String: Any]])
     var question = try #require(questions.first)
@@ -15,10 +16,12 @@ private func fixture(
     if let action { question["action"] = action }
     question["production"] = production
     question["count"] = 3
-    question["answers"] = [
-        "once": true,
-        "in_project": ["action": "change", "production": production, "scopes": ["always"]]
-    ]
+    var answers = try #require(question["answers"] as? [String: Any])
+    var inProject = try #require(answers["in_project"] as? [String: Any])
+    inProject["production"] = production
+    if let scopes { inProject["scopes"] = scopes }
+    answers["in_project"] = inProject
+    question["answers"] = answers
     return try JSONDecoder().decode(Question.self, from: JSONSerialization.data(withJSONObject: question))
 }
 
@@ -40,7 +43,7 @@ private func check(
     #expect(question.action == "change")
     #expect(question.reason == "Other")
     #expect(question.why.isEmpty)
-    #expect(question.answers.inProject?.scopes == [.always])
+    #expect(question.answers.inProject?.scopes == [.untilLock, .day, .always])
     #expect(try !fixture(production: true).allowsReturn)
     #expect(try !fixture(action: "delete").allowsReturn)
 }
@@ -234,8 +237,8 @@ private func model(_ transport: FakeTransport, inlineUnlock: Bool = false) async
     #expect(model.question?.waitingForUnlock == false)
 }
 
-@Test @MainActor func projectMenuCancelsAutoAndFallsBackToAlways() async throws {
-    let transport = FakeTransport(questions: .answers, answerScopes: [.always])
+@Test @MainActor func projectMenuCancelsAutoAndStartsAFreshCheck() async throws {
+    let transport = FakeTransport(questions: .answers)
     let model = await model(transport)
     defer { model.stop() }
     let question = try #require(model.question)
@@ -244,8 +247,7 @@ private func model(_ transport: FakeTransport, inlineUnlock: Bool = false) async
     let auto = try #require(model.tray.check)
     model.projectMenuDidOpen(for: question)
     #expect(model.tray.check == nil)
-    await model.answer(.inProject, scope: .day)
-    #expect(model.scopes == [.always])
+    #expect(model.scopes == [.untilLock, .day, .always])
     #expect(model.tray.state == .answers)
 
     await model.answer(.inProject, scope: .always)
@@ -405,6 +407,7 @@ private actor SettlementTransport: CoreTransport {
     private var started = false
     private var closed = false
     private var succeeded = false
+    private var cancelled = false
     private(set) var outcomes: [OwnerCheckOutcome] = []
 
     func settle() { succeeded = true }
@@ -418,7 +421,8 @@ private actor SettlementTransport: CoreTransport {
                 var result = try #require(response["result"] as? [String: Any])
                 if started {
                     result["attempt"] = [
-                        "id": 1, "question": 42, "answer": "once", "state": "checking", "message": NSNull()
+                        "id": 1, "question": 42, "answer": "once",
+                        "state": cancelled ? "failed" : "checking", "message": NSNull()
                     ]
                 }
                 let data = try JSONSerialization.data(withJSONObject: ["ok": true, "result": result])
@@ -435,7 +439,9 @@ private actor SettlementTransport: CoreTransport {
             return #"{"ok":true,"result":{"state":"checking","attempt":1}}"#
         case "owner_check_finish":
             if let outcome = request.outcome { outcomes.append(outcome) }
+            guard request.outcome == .passed || request.outcome == .cancelled else { throw CoreError.notFound }
             closed = request.outcome == .passed
+            cancelled = request.outcome == .cancelled
             return #"{"ok":true,"result":{}}"#
         default:
             throw CoreError.invalidInput
@@ -461,7 +467,7 @@ private actor SettlementTransport: CoreTransport {
 }
 
 @Test(arguments: [false, true])
-@MainActor func unsupportedCheckSendsCoreReply(nullQuestion: Bool) async throws {
+@MainActor func unsupportedCheckSendsCancellation(nullQuestion: Bool) async throws {
     let transport = SettlementTransport()
     let model = QuestionsModel(core: MacCore(transport: transport))
     defer { model.stop() }
@@ -472,9 +478,30 @@ private actor SettlementTransport: CoreTransport {
     #expect(nullQuestion ? check.question == nil : check.method == .unknown)
     model.handle(.check(check))
 
-    let expected: OwnerCheckOutcome = nullQuestion ? .cancelled : .unavailable
-    try await until { await transport.outcomes == [expected] }
+    try await until { await transport.outcomes == [.cancelled] }
     #expect(model.tray.check == nil)
+    if !nullQuestion {
+        try await until { model.tray.state == .answers }
+    }
+}
+
+@Test @MainActor func ignoresHistoryOwnerCheckAndPostsLater() async throws {
+    let transport = try DelayedCheckTransport()
+    let presence = PanelPresenceEvents()
+    var events = presence.subscribe().makeAsyncIterator()
+    let model = QuestionsModel(core: MacCore(transport: transport), presence: presence)
+    await model.load()
+    let history = try check(["subject": "history", "question": NSNull(), "item": 12])
+    #expect(history.subject == "history")
+    #expect(history.item == 12)
+
+    model.handle(.check(history))
+    await model.later()
+
+    #expect(model.ownerCheck == nil)
+    #expect(await transport.cancellationRequests.isEmpty)
+    #expect(await transport.laterCalls == 1)
+    #expect(await events.next() == .later)
 }
 
 /// Holds the callback until the test delivers it, even after the checking reply.
@@ -497,10 +524,10 @@ private actor DelayedCheckTransport: CoreTransport {
     private(set) var cancellationRequests: [String] = []
     private(set) var laterCalls = 0
 
-    init(automaticReplyGate: AsyncStream<Void>? = nil) throws {
+    init(automaticReplyGate: AsyncStream<Void>? = nil, scopes: [String]? = nil) throws {
         (ownerChecks, checks) = AsyncStream<String>.makeStream()
         self.automaticReplyGate = automaticReplyGate
-        questions = try [fixture(id: 12), fixture(id: 13)]
+        questions = try [fixture(id: 12, scopes: scopes), fixture(id: 13)]
     }
 
     func currentCheck() throws -> OwnerCheck { try #require(check) }
@@ -598,6 +625,40 @@ private func delayedModel(_ transport: DelayedCheckTransport, resultHold: Durati
     model.start()
     await model.load()
     return model
+}
+
+@Test(arguments: AnswerScope.allCases)
+@MainActor func selectingAProjectMenuScopeSendsThatScope(scope: AnswerScope) async throws {
+    let transport = try DelayedCheckTransport()
+    let model = await delayedModel(transport)
+    defer { model.stop() }
+    let question = try #require(model.question)
+    #expect(model.scopes.contains(scope))
+    model.projectMenuDidOpen(for: question)
+    await model.answer(.inProject, scope: scope, for: question)
+
+    let requests = await transport.answers
+    let request = try #require(requests.first)
+    #expect(requests.count == 1)
+    #expect(request.answer == .inProject)
+    #expect(request.scope == scope)
+    #expect(request.auto == false)
+}
+
+@Test @MainActor func projectMenuOffersOnlyKnownScopesInMenuOrder() async throws {
+    let mixed = try DelayedCheckTransport(scopes: ["always", "future_scope", "until_lock", "always"])
+    let mixedModel = await delayedModel(mixed)
+    defer { mixedModel.stop() }
+    #expect(mixedModel.question?.answers.inProject?.scopes == [.always, .untilLock, .always])
+    #expect(mixedModel.scopes == [.untilLock, .always])
+    await mixedModel.answer(.inProject, scope: .day)
+    #expect(await mixed.answers.isEmpty)
+
+    let unknown = try DelayedCheckTransport(scopes: ["future_scope"])
+    let unknownModel = await delayedModel(unknown)
+    defer { unknownModel.stop() }
+    #expect(unknownModel.question != nil)
+    #expect(unknownModel.scopes.isEmpty)
 }
 
 @Test(arguments: [QuestionAnswer.deny, .once, .inProject])
