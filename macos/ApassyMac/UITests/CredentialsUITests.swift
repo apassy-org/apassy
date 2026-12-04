@@ -34,6 +34,7 @@ final class CredentialsUITests: UITestCase {
         credential("GitHub").rightClick()
         let copy = contextItem("Copy Username")
         XCTAssertTrue(copy.waitForExistence(timeout: 3), "the context menu has Copy Username")
+        XCTAssertTrue(contextItem("Edit").exists, "the context menu opens the credential to edit")
         XCTAssertTrue(contextItem("Move to Folder…").exists)
         XCTAssertTrue(contextItem("Delete…").exists)
         shot("credentials: context menu")
@@ -66,6 +67,19 @@ final class CredentialsUITests: UITestCase {
         open("Work")
         XCTAssertTrue(credential("GitHub").waitForExistence(timeout: 3), "GitHub is in Work › Apassy again")
         shot("credentials: after undo")
+    }
+
+    /// A double-click on a row opens it to edit, as Finder and Mail open an item.
+    func testDoubleClickOpensTheEditSheet() {
+        launch()
+        select("Netflix")
+        XCTAssertTrue(detailShows("Netflix"))
+        credential("Netflix").doubleClick()
+        let sheet = mainWindow.sheets.firstMatch
+        XCTAssertTrue(sheet.staticTexts["Edit “Netflix”"].waitForExistence(timeout: 3), "a double-click opens the edit sheet")
+        shot("credentials: double-click edit")
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 3), "Escape cancels the unchanged sheet")
     }
 
     func testEditSheetFocusEscapeAndDiscard() {

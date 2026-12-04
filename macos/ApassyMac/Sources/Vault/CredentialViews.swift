@@ -35,6 +35,9 @@ struct ItemListView: View {
         .environment(\.defaultMinListRowHeight, 44)
         .contextMenu(forSelectionType: UInt64.self) { ids in
             ItemContextMenu(ids: ids)
+        } primaryAction: { ids in
+            // A double-click opens the credential to edit, as Finder and Mail open an item.
+            if ids.count == 1, let id = ids.first { Task { await model.openEdit(id) } }
         }
         .onCopyCommand(perform: copySelection)
         .onDeleteCommand {
@@ -193,6 +196,8 @@ private struct ItemContextMenu: View {
     var body: some View {
         let rows = ids.compactMap(model.row)
         if rows.count == 1, let row = rows.first {
+            Button("Edit") { Task { await model.openEdit(row.id) } }
+            Divider()
             if !row.username.isEmpty {
                 Button("Copy Username") { model.copyUsername(row.username) }
             }
@@ -302,6 +307,7 @@ private struct FolderPickerSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 400, height: 380)
+        .frame(minWidth: 360, idealWidth: 400, minHeight: 320, idealHeight: 380)
+        .presentationSizing(.fitted)
     }
 }

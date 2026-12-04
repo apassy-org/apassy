@@ -628,8 +628,13 @@ private struct OverviewView: View {
                 .scrollDisabled(true)
                 .frame(maxHeight: 320)
             }
-            ContentUnavailableView("No Credential Selected", systemImage: "key",
-                                   description: Text("Select a credential in the list."))
+            if model.groups.isEmpty {
+                // The list says why it is empty; a second empty state here only repeats it.
+                Color.clear
+            } else {
+                ContentUnavailableView("No Credential Selected", systemImage: "key",
+                                       description: Text("Select a credential in the list."))
+            }
         }
     }
 }
