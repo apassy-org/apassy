@@ -351,6 +351,7 @@ fn record_request_failure(ctx: &BrokerContext, token: &str, code: &str) {
             at: super::learning::now(),
             request: "mail_task_access".into(),
             agent: agent.id.to_string(),
+            agent_id: agent.id,
             route: "Refused".into(),
             reason: "AccessCheck".into(),
             outcome: "refused".into(),

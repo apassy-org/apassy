@@ -1,0 +1,277 @@
+{
+  "actions": {
+    "request": {
+      "op": "item_actions",
+      "id": 12
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 12,
+        "revision": 3,
+        "production": false,
+        "archived": false,
+        "copyable": [
+          "token"
+        ],
+        "codes": [
+          {
+            "field": "x_4f5450",
+            "label": "OTP"
+          }
+        ],
+        "clipboard": true,
+        "clipboard_note": null
+      }
+    }
+  },
+  "form": {
+    "request": {
+      "op": "item_form",
+      "id": 12
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 12,
+        "revision": 3,
+        "kind": "api_key",
+        "name": "Synthetic credential",
+        "service": "example.test",
+        "project": "Test project",
+        "notes": "",
+        "username": "",
+        "website": "",
+        "host": "",
+        "database_name": "",
+        "field_name": "",
+        "public_label": "",
+        "details": [
+          {
+            "label": "OTP",
+            "value": "",
+            "hidden": true,
+            "stored": "x_4f5450"
+          }
+        ],
+        "environment": "development",
+        "secrets": {
+          "token": true,
+          "password": false,
+          "private_key": false,
+          "key_passphrase": false,
+          "custom_value": false
+        }
+      }
+    }
+  },
+  "create": {
+    "request": {
+      "op": "item_create",
+      "draft": {
+        "kind": "api_key",
+        "name": "Synthetic credential",
+        "service": "example.test",
+        "project": "Test project",
+        "notes": "",
+        "username": "",
+        "website": "",
+        "host": "",
+        "database_name": "",
+        "field_name": "",
+        "public_label": "",
+        "details": []
+      },
+      "secrets": {
+        "token": "73796e7468657469632d6f6e6c79"
+      }
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 12,
+        "revision": 1
+      }
+    }
+  },
+  "update": {
+    "request": {
+      "op": "item_update",
+      "id": 12,
+      "revision": 3,
+      "draft": {
+        "kind": "api_key",
+        "name": "Synthetic credential",
+        "service": "example.test",
+        "project": "Test project",
+        "notes": "",
+        "username": "",
+        "website": "",
+        "host": "",
+        "database_name": "",
+        "field_name": "",
+        "public_label": "",
+        "details": [
+          {
+            "label": "OTP",
+            "value": "",
+            "hidden": true,
+            "stored": "x_4f5450"
+          }
+        ]
+      }
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 12,
+        "revision": 4
+      }
+    }
+  },
+  "archive": {
+    "request": {
+      "op": "item_archive",
+      "id": 12,
+      "revision": 3
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "environment": {
+    "request": {
+      "op": "item_environment",
+      "id": 12,
+      "revision": 3,
+      "environment": "production"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "done",
+        "attempt": 7
+      }
+    }
+  },
+  "reveal": {
+    "request": {
+      "op": "item_reveal",
+      "id": 12,
+      "revision": 3
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "checking",
+        "attempt": 7
+      }
+    }
+  },
+  "revealed": {
+    "request": {
+      "op": "item_revealed",
+      "attempt": 7
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 12,
+        "seconds": 30,
+        "values": [
+          {
+            "field": "token",
+            "label": "Token",
+            "hex": "73796e7468657469632d6f6e6c79"
+          }
+        ]
+      }
+    },
+    "wire": "{\"ok\":true,\"result\":{\"id\":12,\"seconds\":30,\"values\":[{\"field\":\"token\",\"label\":\"Token\",\"hex\":\"73796e7468657469632d6f6e6c79\"}]}}"
+  },
+  "copy": {
+    "request": {
+      "op": "item_copy",
+      "id": 12,
+      "revision": 3,
+      "field": "token"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "checking",
+        "attempt": 7
+      }
+    }
+  },
+  "code_copy": {
+    "request": {
+      "op": "item_code_copy",
+      "id": 12,
+      "field": "x_4f5450"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "checking",
+        "attempt": 7
+      }
+    }
+  },
+  "unarchive": {
+    "request": {
+      "op": "item_unarchive",
+      "id": 12
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "checking",
+        "attempt": 7
+      }
+    }
+  },
+  "delete": {
+    "request": {
+      "op": "item_delete",
+      "id": 12,
+      "revision": 3
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "checking",
+        "attempt": 7
+      }
+    }
+  },
+  "attempt": {
+    "request": {
+      "op": "item_attempt",
+      "attempt": 7
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "attempt": 7,
+        "id": 12,
+        "action": "reveal",
+        "state": "done",
+        "outcome": "revealed",
+        "clear_in": null,
+        "message": null
+      }
+    }
+  },
+  "cancel": {
+    "request": {
+      "op": "item_cancel",
+      "attempt": 7
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  }
+}

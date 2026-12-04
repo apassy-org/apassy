@@ -9,18 +9,21 @@ use ring::hmac;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
+use super::approvals::{UnlockRefusal, UnlockWait};
 use super::decide::{self, BrokerContext};
 #[cfg(test)]
 use crate::agent::wire::WIRE_VERSION;
 use crate::agent::wire::{Action, WireRequest, WireResponse};
+use crate::vault::Vault;
 
 const RETENTION: Duration = Duration::from_secs(15 * 60);
 const MAX_RECORDS: usize = 256;
-const MAX_ACTIVE: usize = 8;
-const MAX_AGENT_ACTIVE: usize = 3;
+pub(super) const MAX_ACTIVE: usize = 8;
+pub(super) const MAX_AGENT_ACTIVE: usize = 3;
 const MAX_AGENT_RECORDS: usize = 64;
 
 type Scope = ([u8; 32], u64);
+type VaultGuard<'a> = MutexGuard<'a, Option<Vault>>;
 
 #[derive(Debug, Default)]
 struct State {
@@ -39,6 +42,7 @@ struct State {
 #[derive(Debug, Default)]
 pub(super) struct Control {
     epoch: [u8; 32],
+    unlock_deadline: Option<Instant>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -72,6 +76,10 @@ pub(super) fn start_effect() -> bool {
 
 pub(super) fn session_matches(epoch: [u8; 32]) -> bool {
     CURRENT.with(|current| current.borrow().as_ref().is_none_or(|c| c.epoch == epoch))
+}
+
+pub(super) fn unlock_deadline() -> Option<Instant> {
+    CURRENT.with(|current| current.borrow().as_ref().and_then(|c| c.unlock_deadline))
 }
 
 pub(super) fn observed_effect() {
@@ -196,7 +204,98 @@ impl Operations {
             .expect("SHA-256")
     }
 
-    pub(super) fn handle(&self, ctx: &BrokerContext, request: &WireRequest) -> WireResponse {
+    #[cfg(test)]
+    fn handle(&self, ctx: &BrokerContext, request: &WireRequest) -> WireResponse {
+        self.handle_connection(ctx, request, &|| false)
+    }
+
+    fn unlock_status_key(&self, id: &str, token: &str) -> [u8; 32] {
+        let mut mac = hmac::Context::with_key(&self.digest_key);
+        mac.update(b"unlock status\0");
+        mac.update(id.as_bytes());
+        mac.update(token.as_bytes());
+        mac.sign().as_ref().try_into().expect("SHA-256")
+    }
+
+    fn unlock_token_key(&self, token: &str) -> [u8; 32] {
+        let mut mac = hmac::Context::with_key(&self.digest_key);
+        mac.update(b"unlock token\0");
+        mac.update(token.as_bytes());
+        mac.sign().as_ref().try_into().expect("SHA-256")
+    }
+
+    fn wait_for_unlock<'a>(
+        ctx: &'a BrokerContext,
+        mut guard: VaultGuard<'a>,
+        instance: Arc<()>,
+        status_key: [u8; 32],
+        token_key: [u8; 32],
+        disconnected: &impl Fn() -> bool,
+    ) -> Result<(VaultGuard<'a>, UnlockWait<'a>), WireResponse> {
+        let mut wait = match ctx.approvals.admit_unlock_wait(
+            ctx.approval_timeout,
+            status_key,
+            token_key,
+            Arc::clone(&instance),
+        ) {
+            Ok(wait) => wait,
+            Err(UnlockRefusal::Closed) => return Err(unlock_invalidated()),
+            Err(UnlockRefusal::TokenLimit) => {
+                return Err(WireResponse::failure(
+                    "busy",
+                    format!("At most {MAX_AGENT_ACTIVE} runs per agent token can wait for unlock."),
+                ));
+            }
+            Err(UnlockRefusal::Full) => {
+                return Err(WireResponse::failure(
+                    "busy",
+                    "Too many runs wait for the vault to unlock.",
+                ));
+            }
+        };
+        drop(guard);
+        ctx.approvals.announce_unlock_wait();
+        loop {
+            guard = decide::lock(&ctx.vault);
+            let result = if wait.cancelled() || disconnected() {
+                Some(cancelled_response())
+            } else if !wait.pending()
+                || guard
+                    .as_ref()
+                    .is_none_or(|v| !Arc::ptr_eq(v.instance(), &instance))
+            {
+                Some(unlock_invalidated())
+            } else if Instant::now() >= wait.deadline {
+                wait.finish(true);
+                let timeout = ctx
+                    .approval_timeout
+                    .as_secs()
+                    .saturating_add(u64::from(ctx.approval_timeout.subsec_nanos() != 0));
+                Some(WireResponse::failure(
+                    "approval_timeout",
+                    format!("The owner did not unlock Apassy in {timeout} seconds."),
+                ))
+            } else if guard.as_ref().is_some_and(|v| !v.is_locked()) {
+                wait.finish(false);
+                return Ok((guard, wait));
+            } else {
+                None
+            };
+            // Release the vault before removing the panel entry or waiting again.
+            drop(guard);
+            if let Some(response) = result {
+                return Err(response);
+            }
+            wait.pause();
+        }
+    }
+
+    pub(super) fn handle_connection(
+        &self,
+        ctx: &BrokerContext,
+        request: &WireRequest,
+        disconnected: &impl Fn() -> bool,
+    ) -> WireResponse {
         if request.v != request.action.wire_version() {
             return decide::handle(ctx, request);
         }
@@ -208,7 +307,7 @@ impl Operations {
                 return WireResponse::failure("busy", "No operation was started.");
             }
             let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
-            let mut response = self.handle(
+            let mut response = self.handle_connection(
                 ctx,
                 &WireRequest {
                     v: request.v,
@@ -220,6 +319,7 @@ impl Operations {
                         action: Box::new(request.action.clone()),
                     },
                 },
+                disconnected,
             );
             lock(&self.records).remove(&id);
             response.operation_id = None;
@@ -233,8 +333,88 @@ impl Operations {
         ) {
             return decide::handle(ctx, request);
         }
+        let (id, key, action) = match &request.action {
+            Action::Tracked {
+                operation_id,
+                idempotency_key,
+                action,
+            } => (
+                operation_id,
+                idempotency_key.as_deref(),
+                Some(action.as_ref()),
+            ),
+            Action::OperationStatus { operation_id } | Action::CancelOperation { operation_id } => {
+                (operation_id, None, None)
+            }
+            _ => unreachable!(),
+        };
+        if id.len() != 32
+            || !id.bytes().all(|b| b.is_ascii_hexdigit())
+            || key.is_some_and(|k| k.is_empty() || k.len() > 128)
+            || action.is_some_and(|a| !a.trackable())
+        {
+            return WireResponse::failure(
+                "invalid_request",
+                "Invalid operation ID, key, or action.",
+            );
+        }
+        let mut guard = decide::lock(&ctx.vault);
+        let mut unlock_wait = None;
+        if let Some(vault) = guard.as_ref() {
+            let status_key = self.unlock_status_key(id, &request.token);
+            if vault.is_locked() && matches!(action, Some(Action::Run { .. })) {
+                let instance = Arc::clone(vault.instance());
+                let token_key = self.unlock_token_key(&request.token);
+                match Self::wait_for_unlock(
+                    ctx,
+                    guard,
+                    instance,
+                    status_key,
+                    token_key,
+                    disconnected,
+                ) {
+                    Ok((unlocked, wait)) => {
+                        guard = unlocked;
+                        unlock_wait = Some(wait);
+                    }
+                    Err(mut response) => {
+                        response.operation_id = Some(id.clone());
+                        return response;
+                    }
+                }
+            } else if matches!(request.action, Action::OperationStatus { .. })
+                && ctx.approvals.has_unlock_wait(status_key, vault.instance())
+            {
+                return unlock_receipt(
+                    id,
+                    &State {
+                        waiting: true,
+                        ..State::default()
+                    },
+                    Some(super::reasons::WAITING_FOR_UNLOCK),
+                );
+            } else if matches!(request.action, Action::CancelOperation { .. })
+                && ctx
+                    .approvals
+                    .cancel_unlock_wait(status_key, vault.instance())
+            {
+                drop(guard);
+                ctx.approvals.notify_watchers();
+                return unlock_receipt(
+                    id,
+                    &State {
+                        cancelled: true,
+                        outcome: Some(summary(&cancelled_response())),
+                        ..State::default()
+                    },
+                    None,
+                );
+            }
+        }
+        // Keep the vault selected at unlock through authentication. Release it before
+        // dropping the wait and notifying the panel, including on an early return.
         let scope = {
-            let mut guard = decide::lock(&ctx.vault);
+            let mut guard = guard;
             let Some(vault) = guard.as_mut().filter(|v| !v.is_locked()) else {
                 return decide::locked_response();
             };
@@ -264,35 +444,16 @@ impl Operations {
             }
             (vault.epoch(), agent.id)
         };
-        let (id, key, action) = match &request.action {
-            Action::Tracked {
-                operation_id,
-                idempotency_key,
-                action,
-            } => (
-                operation_id,
-                idempotency_key.as_deref(),
-                Some(action.as_ref()),
-            ),
-            Action::OperationStatus { operation_id } | Action::CancelOperation { operation_id } => {
-                (operation_id, None, None)
-            }
-            _ => unreachable!(),
-        };
-        if id.len() != 32
-            || !id.bytes().all(|b| b.is_ascii_hexdigit())
-            || key.is_some_and(|k| k.is_empty() || k.len() > 128)
-            || action.is_some_and(|a| !a.trackable())
-        {
-            return WireResponse::failure(
-                "invalid_request",
-                "Invalid operation ID, key, or action.",
-            );
-        }
+        let unlock_deadline = unlock_wait.as_ref().map(|wait| wait.deadline);
+        drop(unlock_wait);
         let mut records = lock(&self.records);
         // A lock can occur after authentication but before table admission.
         if *lock(&self.session) != Some(scope.0) {
-            return decide::locked_response();
+            return if unlock_deadline.is_some() {
+                unlock_invalidated()
+            } else {
+                decide::locked_response()
+            };
         }
         records.retain(|_, r| {
             lock(&r.control.state)
@@ -483,6 +644,7 @@ impl Operations {
         }
         let control = Arc::new(Control {
             epoch: scope.0,
+            unlock_deadline,
             ..Control::default()
         });
         records.insert(
@@ -519,6 +681,14 @@ impl Operations {
                 })
         };
         CURRENT.with(|current| *current.borrow_mut() = None);
+        if unlock_deadline.is_some()
+            && response
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == "vault_locked")
+        {
+            response = unlock_invalidated();
+        }
         let mut state = lock(&control.state);
         if state.cancelled
             && !state.invalidated
@@ -535,6 +705,13 @@ impl Operations {
         response.operation_id = Some(id.clone());
         response
     }
+}
+
+fn unlock_invalidated() -> WireResponse {
+    WireResponse::failure(
+        "approval_invalidated",
+        "The vault changed or Apassy stopped before the run could start. Send the request again after the owner unlocks the vault.",
+    )
 }
 
 fn clear_records(records: &Mutex<BTreeMap<String, Record>>) {
@@ -586,6 +763,17 @@ fn receipt(id: &str, state: &State) -> WireResponse {
     }));
     response.operation_id = Some(id.to_owned());
     response
+}
+
+fn unlock_receipt(id: &str, state: &State, message: Option<&str>) -> WireResponse {
+    let mut reply = receipt(id, state);
+    if let Some(result) = &mut reply.result {
+        result["retention_seconds"] = json!(0);
+        if let Some(message) = message {
+            result["message"] = json!(message);
+        }
+    }
+    reply
 }
 
 /// Deliberately omit stdout, stderr, names, paths, network data, parameters, and

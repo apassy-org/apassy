@@ -943,7 +943,7 @@ impl OwnerAction {
             Self::ExportDecisions => "Export decisions",
             Self::RegisterAgent { .. }
             | Self::RegisterSetupAgent { .. }
-            | Self::AddRemoteAgent { .. } => "Connect an agent",
+            | Self::AddRemoteAgent { .. } => "Add an agent",
             Self::AllowConnect { .. } => "Connect a remote agent",
             Self::TurnOnRemoteAccess => "Turn on remote access",
             Self::ChangeOwnerFrequency { .. } => "Change owner checks",

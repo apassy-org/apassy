@@ -9,14 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+use crate::agent_hosts::failure_message;
 use eframe::egui;
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Host {
-    Claude,
-    Codex,
-}
+pub(super) use crate::agent_hosts::SetupHost as Host;
 
 impl Host {
     pub(super) fn from_index(index: usize) -> Self {
@@ -31,18 +28,8 @@ impl Host {
         usize::from(self == Self::Codex)
     }
 
-    pub(super) fn id(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-        }
-    }
-
     pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Codex => "Codex",
-        }
+        self.default_name()
     }
 }
 
@@ -305,67 +292,6 @@ fn read_failure_status(path: &Path) -> &'static str {
         return failure_message(b"");
     }
     failure_message(&code)
-}
-
-fn failure_message(code: &[u8]) -> &'static str {
-    match code {
-        b"missing_mcp" => {
-            concat!(
-                "The app package needs apassy-mcp. Reinstall the complete ",
-                crate::app_package!(),
-                " package."
-            )
-        }
-        b"missing_hook" => {
-            concat!(
-                "The app package needs apassy-hook. Reinstall the complete ",
-                crate::app_package!(),
-                " package."
-            )
-        }
-        b"home_missing" => "Cannot find your home folder. Use Advanced setup.",
-        b"config_read" => {
-            "Cannot read the host configuration. Check file permissions in Advanced setup."
-        }
-        b"config_invalid" => {
-            "The host configuration is not valid. Correct it in Advanced setup, then try again."
-        }
-        b"config_conflict" => {
-            "The host has different Apassy settings. Check the existing server in Advanced setup before you try again."
-        }
-        b"config_write" => {
-            "Cannot save the host configuration. Some settings can be saved. Check file permissions in Advanced setup."
-        }
-        b"wrapper_write" => {
-            "Cannot save the Apassy scripts. Check file permissions for ~/.config/apassy, then try again."
-        }
-        b"hooks_read" => {
-            "Cannot read the host hook settings. Some settings can be saved. Check file permissions in Advanced setup."
-        }
-        b"hooks_invalid" => {
-            "The host hook settings are not valid JSON. Some settings can be saved. Correct the hook settings in Advanced setup."
-        }
-        b"hooks_disabled" => {
-            "The host settings disable all hooks. Enable hooks in the host settings, then try again."
-        }
-        b"hooks_write" => {
-            "Cannot save the host hook settings. Some settings can be saved. Check file permissions in Advanced setup."
-        }
-        b"host_start" => {
-            "Cannot start Claude Code. Check the installation with claude --version, then try again."
-        }
-        b"host_failed" => {
-            "Claude Code did not add the Apassy server. Check claude mcp list and the existing server in Advanced setup."
-        }
-        b"host_verify" => {
-            "Claude Code did not save the expected Apassy server. Check the existing server in Advanced setup."
-        }
-        b"token_read" => "Cannot read the agent token. Try again or use Advanced setup.",
-        b"token_invalid" => "The agent token is not valid. Create a new token, then try again.",
-        _ => {
-            "Setup failed. Some settings can be saved. Check the host installation, then try again or use Advanced setup."
-        }
-    }
 }
 
 #[cfg(test)]

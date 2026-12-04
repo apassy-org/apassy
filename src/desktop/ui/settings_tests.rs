@@ -149,7 +149,7 @@ fn cases() -> [(
                     "How often to ask",
                     "Lock after inactivity",
                     "Never",
-                    "Agents cannot use credentials while the vault is locked.",
+                    "Agent run requests wait for you to unlock the vault.",
                     "Every time",
                     "Change passphrase…",
                 ]
@@ -160,7 +160,7 @@ fn cases() -> [(
                     "Owner checks use",
                     "Lock after inactivity",
                     "Never",
-                    "Agents can't use your credentials while the vault is locked.",
+                    "Agent run requests wait for you to unlock the vault.",
                     "How often to ask for Touch ID",
                     "Every time",
                     "Change passphrase…",
@@ -2815,11 +2815,11 @@ fn security_owner_frequency_defaults_every_time_and_names_covered_actions() {
             "Approval reuse is off: Apassy cannot observe the screen lock here.",
             "Lock the vault manually when you finish.",
             "Inactivity counts only input in the Apassy window",
-            "Agents cannot use credentials while the vault is locked.",
+            "Agent run requests wait for you to unlock the vault.",
         ]
     } else {
         &[
-            "Agents can't use your credentials while the vault is locked.",
+            "Agent run requests wait for you to unlock the vault.",
             "How often to ask for Touch ID",
             "After you confirm with Touch ID or your passphrase",
             "Apassy doesn't ask again for anything until this time is up",

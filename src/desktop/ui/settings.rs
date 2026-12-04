@@ -366,7 +366,7 @@ fn security_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
         g.note_row(if cfg!(target_os = "linux") {
             crate::desktop::session_watch::lock_note(&app.host.session_watch.observation())
         } else {
-            "Agents can't use your credentials while the vault is locked.".to_owned()
+            crate::desktop::session_watch::LOCKED_RUN_NOTE.to_owned()
         });
     });
     if let Some(note) = &app.host.auto_lock.note {

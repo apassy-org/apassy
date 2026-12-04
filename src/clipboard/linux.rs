@@ -352,7 +352,7 @@ pub(super) mod system {
     }
 
     /// `Ok` when this session can copy with ownership. Starts the check once.
-    pub(in crate::desktop::clipboard) fn availability() -> Result<(), &'static str> {
+    pub(in crate::clipboard) fn availability() -> Result<(), &'static str> {
         STARTED.call_once(|| {
             let started = std::thread::Builder::new()
                 .name("apassy-clipboard-check".into())
@@ -371,7 +371,7 @@ pub(super) mod system {
     }
 
     /// The session clipboard, once the check found one.
-    pub(in crate::desktop::clipboard) fn open() -> Result<Box<dyn Pasteboard>, PasteboardError> {
+    pub(in crate::clipboard) fn open() -> Result<Box<dyn Pasteboard>, PasteboardError> {
         match SESSION.get() {
             Some(Ok(board)) => Ok(Box::new(Handle(board))),
             _ => Err(PasteboardError),
@@ -401,7 +401,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::desktop::clipboard::{CodeClipboard, MAX_CLEAR};
+    use crate::clipboard::{CodeClipboard, MAX_CLEAR};
 
     const EPOCH: [u8; 32] = [7; 32];
 

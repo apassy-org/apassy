@@ -259,6 +259,7 @@
 				0B017C83E34D1D679F7670A0 /* Build Apassy Mac core */,
 				F23E2FAC11A70EEC8A7AAF61 /* Sources */,
 				16347B42F6648FEBB78CE300 /* Frameworks */,
+				C88AFBFB961BE1B1D3079A53 /* Install agent helpers */,
 			);
 			buildRules = (
 			);
@@ -343,10 +344,37 @@
 			outputPaths = (
 				"$(APASSY_MAC_CORE_BUILD_DIR)/libapassy_mac_core.a",
 				"$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt",
+				"$(APASSY_MAC_CORE_BUILD_DIR)/apassy-mcp",
+				"$(APASSY_MAC_CORE_BUILD_DIR)/apassy-hook",
+				"$(APASSY_MAC_CORE_BUILD_DIR)/apassy-sandbox",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -eu\nexport PATH=\"$HOME/.cargo/bin:$PATH\"\nprofile=release\nif [ \"$CONFIGURATION\" = Debug ]; then profile=debug; fi\n\"$SRCROOT/../scripts/build-mac-core.sh\" \"$profile\"\n";
+		};
+		C88AFBFB961BE1B1D3079A53 /* Install agent helpers */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(APASSY_MAC_CORE_BUILD_DIR)/apassy-mcp",
+				"$(APASSY_MAC_CORE_BUILD_DIR)/apassy-hook",
+				"$(APASSY_MAC_CORE_BUILD_DIR)/apassy-sandbox",
+			);
+			name = "Install agent helpers";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/apassy-mcp",
+				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/apassy-hook",
+				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/apassy-sandbox",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nfor helper in apassy-mcp apassy-hook apassy-sandbox; do\n  install -m 0755 \"$APASSY_MAC_CORE_BUILD_DIR/$helper\" \"$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/$helper\"\ndone\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
