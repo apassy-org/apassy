@@ -233,16 +233,36 @@ jobs:
         run: rustup run 1.97.0 bash scripts/build-mac-core.sh debug
       - name: Test ApassyMacKit
         run: swift test --package-path mac/ApassyMacKit
-      - name: Build Apassy Next
+      - name: Build Apassy Next (Debug)
         run: >-
-          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -destination 'platform=macOS'
+          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS'
           -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
+
+      - name: Check that a Rust change links Apassy Next again
+        run: |
+          binary="$RUNNER_TEMP/dd/Build/Products/Debug/Apassy Next.app/Contents/MacOS/apassy"
+          if [ -f "$binary.debug.dylib" ]; then
+            binary="$binary.debug.dylib"
+          fi
+          before=$(stat -f %m "$binary")
+          sleep 1
+          touch crates/apassy-mac-core/src/lib.rs
+          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
+          after=$(stat -f %m "$binary")
+          echo "$(basename "$binary") modification time: $before -> $after"
+          test "$after" -gt "$before"
 
       - name: Test the Swift to Rust connection
         run: |
           xcodebuild -project mac/Apassy.xcodeproj -scheme ApassyCoreSmoke -destination 'platform=macOS' \
             -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
           "$RUNNER_TEMP/dd/Build/Products/Debug/ApassyCoreSmoke"
+
+      - name: Build Apassy Next (Release)
+        run: >-
+          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Release -destination 'platform=macOS'
+          -derivedDataPath "$RUNNER_TEMP/dd-release" CODE_SIGNING_ALLOWED=NO build
 
   portable:
     needs: reuse-pr

@@ -1,0 +1,57 @@
+import Foundation
+import Testing
+@testable import ApassyMacKit
+
+@Test func debugConfigurationCreatesPrivateDirectories() throws {
+    let files = FileManager.default
+    let root = files.temporaryDirectory.appending(path: "apassy-config-\(UUID())", directoryHint: .isDirectory)
+    try files.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: root) }
+
+    let first = try CoreConfiguration.forApp(debug: true, environment: [:], temporaryRoot: root)
+    let second = try CoreConfiguration.forApp(debug: true, environment: [:], temporaryRoot: root)
+    #expect(first.usesTemporaryData)
+    #expect(second.usesTemporaryData)
+
+    let firstJSON = try configurationJSON(first)
+    let secondJSON = try configurationJSON(second)
+    let firstPath = try #require(firstJSON["data_dir"] as? String)
+    let secondPath = try #require(secondJSON["data_dir"] as? String)
+    #expect(firstPath != secondPath)
+    for path in [firstPath, secondPath] {
+        #expect(URL(fileURLWithPath: path).deletingLastPathComponent().path == root.path)
+        let attributes = try files.attributesOfItem(atPath: path)
+        #expect(attributes[.type] as? FileAttributeType == .typeDirectory)
+        #expect(attributes[.posixPermissions] as? Int == 0o700)
+    }
+}
+
+@Test func debugConfigurationUsesTheExplicitDataDirectory() throws {
+    let path = "/private/tmp/apassy-test-data"
+    let configuration = try CoreConfiguration.forApp(debug: true, environment: ["APASSY_DEBUG_DATA_DIR": path])
+    let fields = try configurationJSON(configuration)
+    #expect(fields["data_dir"] as? String == path)
+    #expect(!configuration.usesTemporaryData)
+}
+
+@Test func debugConfigurationRejectsARelativeDataDirectory() {
+    #expect(throws: CoreError.self) {
+        try CoreConfiguration.forApp(debug: true, environment: ["APASSY_DEBUG_DATA_DIR": "relative"])
+    }
+}
+
+@Test func releaseConfigurationUsesTheStandardDataDirectory() throws {
+    let configuration = try CoreConfiguration.forApp(
+        debug: false, environment: ["APASSY_DEBUG_DATA_DIR": "/private/tmp/apassy-test-data"]
+    )
+    let fields = try configurationJSON(configuration)
+    #expect(fields["data_dir"] is NSNull)
+    #expect(fields["start_broker"] as? Bool == true)
+    #expect(fields["updates"] as? Bool == false)
+    #expect(!configuration.usesTemporaryData)
+}
+
+private func configurationJSON(_ configuration: CoreConfiguration) throws -> [String: Any] {
+    let data = try JSONEncoder().encode(configuration)
+    return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+}

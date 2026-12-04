@@ -18,15 +18,32 @@ struct Smoke {
             at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
         )
         defer { try? FileManager.default.removeItem(at: directory) }
-        try await exerciseCore(in: directory)
+        do {
+            let transport = try FFITransport(configuration: .directory(directory))
+            defer { transport.close() }
+            try await exerciseCore(MacCore(transport: transport))
+        }
         print("FFI smoke test passed. The core created, locked, and unlocked a vault, and returned an empty list.")
     }
 
     @MainActor
-    private static func exerciseCore(in directory: URL) async throws {
-        let core = MacCore(transport: try FFITransport(dataDirectory: directory))
+    private static func exerciseCore(_ core: MacCore) async throws {
         let model = SessionModel(core: core)
-        model.startEventReader()
+        let reader = model.startEventReader()
+        let result: Result<Void, any Error>
+        do {
+            try await exerciseVault(core: core, model: model)
+            result = .success(())
+        } catch {
+            result = .failure(error)
+        }
+        reader.cancel()
+        await reader.value
+        try result.get()
+    }
+
+    @MainActor
+    private static func exerciseVault(core: MacCore, model: SessionModel) async throws {
         await model.load()
         guard model.session?.state == .noVault else { throw Failure.wrongSession(.noVault) }
 

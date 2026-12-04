@@ -18,30 +18,18 @@ private let onEvent: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CCh
 
 private let onOwnerCheck: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Void = { _, _ in }
 
-/// Calls retain this transport until they leave the serial queue. Only the queue uses the
-/// handle after initialization. The Rust event callback only uses the retained EventBox.
+/// Only the serial queue uses the handle after initialization. Calls retain the transport
+/// until they leave the queue. The Rust event callback only uses the retained EventBox.
 final class FFITransport: CoreTransport, @unchecked Sendable {
     let events: AsyncStream<String>
 
     private let queue = DispatchQueue(label: "com.wydrox.apassy.mac-core")
-    private let handle: OpaquePointer
+    private var handle: OpaquePointer?
     private let context: Unmanaged<EventBox>
 
     /// Transport failures throw CoreError.transportFailed. Operation errors come in JSON replies.
-    init(dataDirectory: URL? = nil) throws(CoreError) {
-        struct Config: Encodable {
-            let dataDirectory: URL?
-            enum CodingKeys: String, CodingKey { case dataDir = "data_dir", startBroker = "start_broker", updates }
-
-            func encode(to encoder: any Encoder) throws {
-                var fields = encoder.container(keyedBy: CodingKeys.self)
-                try fields.encode(dataDirectory?.path, forKey: .dataDir)
-                try fields.encode(true, forKey: .startBroker)
-                try fields.encode(false, forKey: .updates)
-            }
-        }
-
-        guard let data = try? JSONEncoder().encode(Config(dataDirectory: dataDirectory)) else {
+    init(configuration: CoreConfiguration) throws(CoreError) {
+        guard let data = try? JSONEncoder().encode(configuration) else {
             throw .transportFailed("Apassy could not prepare the core configuration.")
         }
         let (events, continuation) = AsyncStream<String>.makeStream()
@@ -60,6 +48,16 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
     }
 
     deinit {
+        freeHandle()
+    }
+
+    func close() {
+        queue.sync { freeHandle() }
+    }
+
+    private func freeHandle() {
+        guard let handle else { return }
+        self.handle = nil
         apassy_mac_free(handle)
         context.takeUnretainedValue().continuation.finish()
         context.release()
@@ -69,6 +67,9 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
         try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
                 do {
+                    guard let handle else {
+                        throw CoreError.transportFailed("The Apassy core is unavailable.")
+                    }
                     let reply = try request.consume { buffer in
                         let response = buffer.withMemoryRebound(to: CChar.self) {
                             apassy_mac_call(handle, $0.baseAddress)
