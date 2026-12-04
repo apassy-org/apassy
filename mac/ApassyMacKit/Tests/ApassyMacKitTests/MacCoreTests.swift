@@ -44,6 +44,44 @@ func decodesErrorEnvelope(_ code: String, _ expected: CoreError) async {
     await #expect(throws: CoreError.internal("Invalid core response.")) { try await core.session() }
 }
 
+@Test func sendsDomainRequestToRegisteredFakeHandler() async throws {
+    struct Request: Encodable, Sendable {
+        let op = "history"
+        let filter = ["sample"]
+    }
+
+    struct Reply: Decodable, Sendable {
+        let count: Int
+    }
+
+    let transport = FakeTransport()
+    await transport.register(op: "history") { _, data in
+        let request = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        #expect(request?["filter"] as? [String] == ["sample"])
+        return #"{"ok":true,"result":{"count":1}}"#
+    }
+    let reply: Reply = try await MacCore(transport: transport).send(Request())
+    #expect(reply.count == 1)
+}
+
+@Test func givesEveryOwnerCheckSubscriberTheSameEvents() async {
+    let (source, producer) = AsyncStream<String>.makeStream()
+    let broadcast = OwnerCheckBroadcast(source: source)
+    var first = broadcast.subscribe().makeAsyncIterator()
+    var second = broadcast.subscribe().makeAsyncIterator()
+
+    producer.yield("check")
+    producer.yield("cancel")
+    producer.finish()
+
+    #expect(await first.next() == "check")
+    #expect(await second.next() == "check")
+    #expect(await first.next() == "cancel")
+    #expect(await second.next() == "cancel")
+    #expect(await first.next() == nil)
+    #expect(await second.next() == nil)
+}
+
 @Test func sendsExplicitNullKind() async throws {
     struct RequestCheck: CoreTransport {
         let events = AsyncStream<String> { $0.finish() }

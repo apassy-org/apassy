@@ -1,13 +1,16 @@
 use std::path::Path;
+use std::sync::Mutex;
 
 use apassy::host::Host;
 use apassy::vaults;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{MacCore, lock_host};
+use crate::lock_host;
 
-use super::{Error, Passphrase, Result, parse, required};
+use super::{Error, Passphrase, Reply, Result, parse, required};
+
+stateless_domain!();
 
 pub(super) const OPS: &[&str] = &[
     "info",
@@ -32,9 +35,13 @@ struct Request {
     touch_id: Option<bool>,
 }
 
-pub(super) fn call(core: &MacCore, op: &str, input: &str) -> Result<Value> {
+pub(super) fn call(_state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
+    dispatch(host, op, input).map(Reply::Json)
+}
+
+fn dispatch(host_lock: &Mutex<Host>, op: &str, input: &str) -> Result<Value> {
     let request: Request = parse(input)?;
-    let mut host = lock_host(&core.host)?;
+    let mut host = lock_host(host_lock)?;
     Ok(match op {
         "info" => json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -71,7 +78,7 @@ pub(super) fn call(core: &MacCore, op: &str, input: &str) -> Result<Value> {
             if let Some(ticket) = host.begin_touch_id_unlock()? {
                 drop(host);
                 let keys = ticket.read();
-                host = lock_host(&core.host)?;
+                host = lock_host(host_lock)?;
                 if let Err(err) = host.finish_touch_id_unlock(&ticket, keys) {
                     drop(host);
                     return Err(if err.code == "wrong_key" {

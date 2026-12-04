@@ -7,7 +7,9 @@ The configuration is `{"data_dir":null,"start_broker":true,"updates":false}`. An
 sets the vault registry directory and the directory for the broker, owner, and browser
 sockets. A null `data_dir` uses the paths from `HostOptions::default()`.
 The optional `updates` field defaults to `false`. With this value, the host skips update
-checks and automatic installation at quit.
+checks and automatic installation at quit. An optional absolute `host_home` path sets the home
+directory that agents use for host configuration. Set `host_home` to null to use the normal home
+directory.
 
 A call takes `{"op":"…",…}`. It returns `{"ok":true,"result":{…}}` or
 `{"ok":false,"error":{"code":"…","message":"…"}}`. The error codes are `invalid_input`,

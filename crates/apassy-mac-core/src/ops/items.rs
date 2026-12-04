@@ -1,11 +1,16 @@
+use std::sync::Mutex;
+
 use apassy::contracts::CredentialKind;
+use apassy::host::Host;
 use apassy::owner::owner_store::{OwnerSession, field_label};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{MacCore, lock_host};
+use crate::lock_host;
 
-use super::{Error, Result, parse, required};
+use super::{Error, Reply, Result, parse, required};
+
+stateless_domain!();
 
 pub(super) const OPS: &[&str] = &["items", "item"];
 
@@ -16,9 +21,13 @@ struct Request {
     id: Option<u64>,
 }
 
-pub(super) fn call(core: &MacCore, op: &str, input: &str) -> Result<Value> {
+pub(super) fn call(_state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
+    dispatch(host, op, input).map(Reply::Json)
+}
+
+fn dispatch(host: &Mutex<Host>, op: &str, input: &str) -> Result<Value> {
     let request: Request = parse(input)?;
-    let host = lock_host(&core.host)?;
+    let host = lock_host(host)?;
     match op {
         "items" => list(host.session(), &required(request.query)?, request.kind),
         "item" => detail(host.session(), required(request.id)?),

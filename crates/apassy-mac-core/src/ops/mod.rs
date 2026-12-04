@@ -1,3 +1,19 @@
+macro_rules! stateless_domain {
+    () => {
+        pub(super) struct State;
+
+        impl State {
+            pub(super) fn new(_context: &super::Context<'_>) -> Self {
+                Self
+            }
+
+            pub(super) fn tick(&self, _host: &apassy::host::Host) {}
+
+            pub(super) fn shutdown(&self) {}
+        }
+    };
+}
+
 mod agents;
 mod devices;
 mod history;
@@ -9,6 +25,10 @@ mod session;
 mod settings;
 mod sharing;
 
+use std::path::Path;
+use std::sync::Arc;
+
+use apassy::host::{Host, owner_prompt::OwnerPrompt};
 use apassy::owner::model::ModelError;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -87,55 +107,54 @@ struct OperationName {
     op: String,
 }
 
-struct Domain {
-    ops: &'static [&'static str],
-    call: fn(&MacCore, &str, &str) -> Result<Value>,
+pub(super) struct Context<'a> {
+    pub(super) host: &'a Host,
+    pub(super) owner_prompt: &'a Arc<OwnerPrompt>,
+    // The agents slice will use this field.
+    #[allow(dead_code)]
+    pub(super) host_home: Option<&'a Path>,
 }
 
-const DOMAINS: &[Domain] = &[
-    Domain {
-        ops: agents::OPS,
-        call: agents::call,
-    },
-    Domain {
-        ops: devices::OPS,
-        call: devices::call,
-    },
-    Domain {
-        ops: history::OPS,
-        call: history::call,
-    },
-    Domain {
-        ops: item_edit::OPS,
-        call: item_edit::call,
-    },
-    Domain {
-        ops: items::OPS,
-        call: items::call,
-    },
-    Domain {
-        ops: menu::OPS,
-        call: menu::call,
-    },
-    Domain {
-        ops: questions::OPS,
-        call: questions::call,
-    },
-    Domain {
-        ops: session::OPS,
-        call: session::call,
-    },
-    Domain {
-        ops: settings::OPS,
-        call: settings::call,
-    },
-    Domain {
-        ops: sharing::OPS,
-        call: sharing::call,
-    },
-];
+struct Domain {
+    ops: &'static [&'static str],
+    call: fn(&MacCore, &str, &str) -> Result<Reply>,
+}
 
-pub(super) fn call(core: &MacCore, input: &str) -> Result<Value> {
+macro_rules! domains {
+    ($($name:ident),+ $(,)?) => {
+        pub(super) struct State {
+            $($name: $name::State),+
+        }
+
+        impl State {
+            pub(super) fn new(context: &Context<'_>) -> Self {
+                Self { $($name: $name::State::new(context)),+ }
+            }
+
+            pub(super) fn tick(&self, host: &Host) {
+                $(self.$name.tick(host);)+
+            }
+
+            pub(super) fn shutdown(&self) {
+                $(self.$name.shutdown();)+
+            }
+        }
+
+        const DOMAINS: &[Domain] = &[
+            $(Domain {
+                ops: $name::OPS,
+                call: |core, op, input| $name::call(&core.domains.$name, &core.host, op, input),
+            }),+
+        ];
+    };
+}
+
+// Shut down the question desk before the other domains and before the host.
+domains!(
+    questions, agents, devices, history, item_edit, items, menu, session, settings, sharing
+);
+
+pub(super) fn call(core: &MacCore, input: &str) -> Result<Reply> {
     let OperationName { op } = parse(input)?;
     let domain = DOMAINS
         .iter()
@@ -144,10 +163,53 @@ pub(super) fn call(core: &MacCore, input: &str) -> Result<Value> {
     (domain.call)(core, &op, input)
 }
 
-pub(super) fn reply(result: Result<Value>) -> String {
-    match result {
+pub(super) enum Reply {
+    Json(Value),
+    // The item-edit slice will use this path for secret replies.
+    #[allow(dead_code)]
+    Secret(SecretReply),
+}
+
+pub(super) struct SecretReply(Zeroizing<Vec<u8>>);
+
+impl SecretReply {
+    // Allocate the complete JSON envelope and terminator before writing a secret.
+    #[allow(dead_code)]
+    pub(super) fn new(json_len: usize) -> Self {
+        Self(Zeroizing::new(vec![0; json_len + 1]))
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn json_mut(&mut self) -> &mut [u8] {
+        let json_len = self.0.len() - 1;
+        &mut self.0[..json_len]
+    }
+
+    pub(super) fn into_c_string(mut self) -> Result<std::ffi::CString> {
+        let bytes = &*self.0;
+        if bytes.capacity() != bytes.len() || std::ffi::CStr::from_bytes_with_nul(bytes).is_err() {
+            return Err(Error::internal());
+        }
+        // The vector is full and already terminated, so CString keeps its allocation.
+        Ok(
+            std::ffi::CString::from_vec_with_nul(std::mem::take(&mut *self.0))
+                .expect("validated C string"),
+        )
+    }
+}
+
+pub(super) fn reply(result: Result<Reply>) -> std::ffi::CString {
+    let result = match result {
+        Ok(Reply::Secret(secret)) => match secret.into_c_string() {
+            Ok(reply) => return reply,
+            Err(error) => Err(error),
+        },
+        Ok(Reply::Json(value)) => Ok(value),
+        Err(error) => Err(error),
+    };
+    let json = match result {
         Ok(result) => json!({"ok": true, "result": result}),
         Err(err) => json!({"ok": false, "error": {"code": err.code, "message": err.message}}),
-    }
-    .to_string()
+    };
+    std::ffi::CString::new(json.to_string()).expect("JSON has no NUL bytes")
 }

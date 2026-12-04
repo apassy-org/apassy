@@ -5,13 +5,13 @@ import Foundation
 public actor FakeTransport: CoreTransport {
     public static let fixturePassphrase = "correct horse battery"
 
-    typealias Handler = @Sendable (isolated FakeTransport, Data) throws -> String
+    public typealias Handler = @Sendable (isolated FakeTransport, Data) throws -> String
 
     private struct OperationName: Decodable {
         let op: String
     }
 
-    private let handlers: [String: Handler] = Dictionary(uniqueKeysWithValues: [
+    private var handlers: [String: Handler] = Dictionary(uniqueKeysWithValues: [
         FakeTransport.historyHandlers, FakeTransport.agentsHandlers, FakeTransport.itemsHandlers,
         FakeTransport.settingsHandlers, FakeTransport.devicesHandlers,
         FakeTransport.menuBarHandlers, FakeTransport.sharingHandlers,
@@ -91,6 +91,10 @@ public actor FakeTransport: CoreTransport {
 
     public func simulateAutoLock() {
         if state == .unlocked { setState(.locked) }
+    }
+
+    public func register(op: String, handler: @escaping Handler) {
+        handlers[op] = handler
     }
 
     public func call(_ bytes: CoreRequestBytes) async throws -> String {

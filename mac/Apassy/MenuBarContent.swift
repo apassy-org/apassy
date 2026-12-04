@@ -19,7 +19,7 @@ struct MenuBarContent: View {
     let questions: QuestionsModel
     let summon: (UInt64?) -> Void
     @Environment(\.openWindow) private var openWindow
-    @Environment(\.openSettings) private var openSettings
+    @Environment(AppRouter.self) private var router: AppRouter?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -54,8 +54,7 @@ struct MenuBarContent: View {
             MenuAction("Open Apassy", action: openMainWindow)
             MenuAction("Settings…", shortcut: "⌘,") {
                 dismiss()
-                openSettings()
-                NSApplication.shared.activate()
+                router?.openSettings(section: "")
             }
             .disabled(!SettingsRoot.isAvailable)
             divider

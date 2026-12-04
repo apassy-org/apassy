@@ -3,7 +3,7 @@ import SwiftUI
 
 struct Sidebar: View {
     let model: SessionModel
-    @Binding var route: MainRoute
+    @Binding var route: SidebarRoute
     @State private var showVaults = false
 
     private static let categories: [CredentialKind] = [.login, .apiKey, .sshKey, .database, .custom]
@@ -24,7 +24,7 @@ struct Sidebar: View {
             route == .credentials ? model.kind?.rawValue ?? route.rawValue : route.rawValue
         } set: { value in
             guard model.session?.state == .unlocked else { return }
-            let nextRoute = value.flatMap(MainRoute.init(rawValue:)) ?? .credentials
+            let nextRoute = value.flatMap(SidebarRoute.init(rawValue:)) ?? .credentials
             if nextRoute == .credentials {
                 model.kind = value.flatMap(CredentialKind.init(rawValue:))
             }
@@ -49,18 +49,18 @@ struct Sidebar: View {
                 }
             }
             Group {
-                categoryLabel(nil).tag(MainRoute.credentials.rawValue)
+                categoryLabel(nil).tag(SidebarRoute.credentials.rawValue)
                 ForEach(Self.categories, id: \.self) { kind in
                     categoryLabel(kind).tag(kind.rawValue)
                 }
                 if HistoryRoot.isAvailable {
-                    Label("History", systemImage: "clock").tag(MainRoute.history.rawValue)
+                    Label("History", systemImage: "clock").tag(SidebarRoute.history.rawValue)
                 }
                 if AgentsRoot.isAvailable {
-                    Label("Agents", systemImage: "person.2").tag(MainRoute.agents.rawValue)
+                    Label("Agents", systemImage: "person.2").tag(SidebarRoute.agents.rawValue)
                 }
                 if SharingRoot.isAvailable {
-                    Label("Sharing", systemImage: "folder").tag(MainRoute.sharing.rawValue)
+                    Label("Sharing", systemImage: "folder").tag(SidebarRoute.sharing.rawValue)
                 }
             }
             .disabled(model.session?.state != .unlocked || model.isWorking)

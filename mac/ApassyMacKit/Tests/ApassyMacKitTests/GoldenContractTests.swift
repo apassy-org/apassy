@@ -81,10 +81,16 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
 @Test func readsSharedS2ContractFixtures() async throws {
     let cases = try loadS2Fixtures()
     #expect(cases.count == 16)
-    let snapshot = try #require(cases["questions"]?["response"] as? [String: Any])
-    let result = try #require(snapshot["result"])
-    let data = try JSONSerialization.data(withJSONObject: result)
-    let question = try #require(JSONDecoder().decode(QuestionSnapshot.self, from: data).questions.first)
+    func snapshotData(for name: String) throws -> Data {
+        let snapshot = try #require(cases[name]?["response"] as? [String: Any])
+        let result = try #require(snapshot["result"])
+        return try JSONSerialization.data(withJSONObject: result)
+    }
+    let questionData = try snapshotData(for: "questions")
+    let projectData = try snapshotData(for: "questions_in_project")
+    let decoder = JSONDecoder()
+    let question = try #require(decoder.decode(QuestionSnapshot.self, from: questionData).questions.first)
+    let projectQuestion = try #require(decoder.decode(QuestionSnapshot.self, from: projectData).questions.first)
 
     for (name, fixture) in cases {
         if let callback = fixture["callback"] {
@@ -120,7 +126,7 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
         case "questions":
             #expect(try await core.questions().questions == [question])
         case "questions_in_project":
-            let projectQuestion = try #require(try await core.questions().questions.first)
+            #expect(try await core.questions().questions == [projectQuestion])
             #expect(projectQuestion.answers.inProject?.scopes == [.untilLock, .day, .always])
         case "questions_closed":
             let closed = try await core.questions()
@@ -131,17 +137,18 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
             #expect(reply.state == .checking)
         case "question_deny":
             #expect(try await core.questionAnswer(question, answer: .deny).outcome == "denied")
-        case "question_in_project", "question_in_project_until_lock", "question_in_project_24h":
-            let scopes: [String: AnswerScope] = [
-                "question_in_project": .always,
-                "question_in_project_until_lock": .untilLock,
-                "question_in_project_24h": .day,
-            ]
-            let scope = try #require(scopes[name])
-            #expect(try await core.questionAnswer(question, answer: .inProject, scope: scope).state == .checking)
+        case "question_in_project":
+            #expect(try await core.questionAnswer(projectQuestion, answer: .inProject, scope: .always).state == .checking)
+        case "question_in_project_until_lock":
+            let reply = try await core.questionAnswer(projectQuestion, answer: .inProject, scope: .untilLock)
+            #expect(reply.state == .checking)
+            #expect(reply.attempt == 2)
+        case "question_in_project_24h":
+            let reply = try await core.questionAnswer(projectQuestion, answer: .inProject, scope: .day)
+            #expect(reply.state == .checking)
+            #expect(reply.attempt == 2)
         case "changed":
-            let staleData = try JSONSerialization.data(withJSONObject: result)
-            let staleJSON = String(decoding: staleData, as: UTF8.self).replacingOccurrences(
+            let staleJSON = String(decoding: questionData, as: UTF8.self).replacingOccurrences(
                 of: question.view, with: try #require(request["view"] as? String)
             )
             let stale = try JSONDecoder().decode(QuestionSnapshot.self, from: Data(staleJSON.utf8))

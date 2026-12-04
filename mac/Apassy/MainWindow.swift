@@ -1,7 +1,7 @@
 import ApassyMacKit
 import SwiftUI
 
-enum MainRoute: String {
+enum SidebarRoute: String {
     case credentials = "all"
     case history, agents, sharing
 }
@@ -9,8 +9,10 @@ enum MainRoute: String {
 struct MainWindow: View {
     @Bindable var model: SessionModel
     var usesTemporaryData = false
+    @Environment(AppRouter.self) private var router: AppRouter?
+    @State private var historyFilter: String?
     @State private var showCreateVault = false
-    @State private var route: MainRoute = .credentials
+    @State private var route: SidebarRoute = .credentials
     @FocusState private var credentialListFocused: Bool
     @State private var didFocusCredentialList = false
 
@@ -33,6 +35,28 @@ struct MainWindow: View {
         .onChange(of: model.session?.state, initial: true) { _, state in
             showCreateVault = state == .noVault
             if state != .unlocked { route = .credentials }
+        }
+        .onChange(of: router?.route, initial: true) { _, destination in
+            guard let destination else { return }
+            switch destination {
+            case .item(let id):
+                guard let id = Int64(exactly: id), model.session?.state == .unlocked else {
+                    router?.didHandle(destination)
+                    return
+                }
+                route = .credentials
+                Task { await model.select(id) }
+            case .history(let filter):
+                guard HistoryRoot.isAvailable, model.session?.state == .unlocked else {
+                    router?.didHandle(destination)
+                    return
+                }
+                historyFilter = filter
+                route = .history
+            case .settings:
+                return
+            }
+            router?.didHandle(destination)
         }
         .sheet(isPresented: $showCreateVault) {
             CreateVaultSheet(model: model)
@@ -66,7 +90,7 @@ struct MainWindow: View {
                 }
             }
         case .history:
-            domainColumns(HistoryRoot(session: model))
+            domainColumns(HistoryRoot(session: model, filter: historyFilter))
         case .agents:
             domainColumns(AgentsRoot(session: model))
         case .sharing:

@@ -59,6 +59,13 @@ pub mod desktop;
 #[cfg(feature = "host")]
 pub mod host;
 
+#[cfg(all(feature = "vault", feature = "host"))]
+pub mod agent_hosts;
+#[cfg(feature = "host")]
+pub mod clipboard;
+#[cfg(all(feature = "vault", feature = "host"))]
+pub mod history;
+
 /// Process isolation outside Seatbelt: the bubblewrap sandbox of Linux (ADR 0011
 /// stage 2, ADR 0037 stage 8). It needs no feature, so `apassy-sandbox` uses it.
 pub mod isolation;

@@ -32,6 +32,19 @@ public final class CoreRequestBytes: Sendable {
     }
 }
 
+/// A reply that keeps its UTF-8 bytes in erasable storage.
+public struct SecretReply: Sendable {
+    private let storage: CoreRequestBytes
+
+    public init(_ bytes: consuming [UInt8]) {
+        storage = CoreRequestBytes(bytes)
+    }
+
+    public func consume<Result: Sendable>(_ body: (UnsafeBufferPointer<UInt8>) throws -> Result) throws -> Result {
+        try storage.consume(body)
+    }
+}
+
 /// Copy the field's UTF-8 bytes before clearing its String binding.
 public struct VaultPassphrase: Sendable {
     private let storage: CoreRequestBytes

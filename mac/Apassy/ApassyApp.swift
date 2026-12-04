@@ -1,5 +1,6 @@
 import AppKit
 import ApassyMacKit
+import Carbon
 import SwiftUI
 
 @main
@@ -11,6 +12,7 @@ struct ApassyApp: App {
     var body: some Scene {
         Window("Apassy", id: "main") {
             MainWindow(model: model, usesTemporaryData: delegate.usesTemporaryData)
+                .modifier(DomainEnvironment(context: delegate.domainContext))
         }
         .defaultSize(width: 840, height: 560)
         .commands {
@@ -25,6 +27,7 @@ struct ApassyApp: App {
 
         MenuBarExtra {
             MenuBarContent(session: model, questions: delegate.questions, summon: delegate.summon)
+                .modifier(DomainEnvironment(context: delegate.domainContext))
         } label: {
             MenuBarLabel(count: delegate.questions.waiting.count)
         }
@@ -32,6 +35,7 @@ struct ApassyApp: App {
 
         Settings {
             SettingsRoot(session: model)
+                .modifier(DomainEnvironment(context: delegate.domainContext))
         }
         .commands {
             CommandGroup(replacing: .appSettings) {
@@ -44,6 +48,14 @@ struct ApassyApp: App {
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     let model: SessionModel
+    let router = AppRouter()
+    var domainContext: DomainContext {
+        DomainContext(core: model.core, session: model, router: router)
+    }
+
+    private static let domains: [any AppDomain.Type] = [
+        HistoryRoot.self, AgentsRoot.self, ItemActions.self, SettingsRoot.self, MenuBarRoot.self, SharingRoot.self,
+    ]
     let questions: QuestionsModel
     let usesTemporaryData: Bool
     private let panel: RequestPanelController
@@ -70,7 +82,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.start()
         questions.start()
         Task { [questions] in await questions.load() }
-        hotKey = GlobalHotKey { [weak self] in self?.summon(nil) }
+        for domain in Self.domains { domain.start(domainContext) }
+        hotKey = GlobalHotKey(keyCode: UInt32(kVK_ANSI_A), modifiers: UInt32(cmdKey | shiftKey), id: 1) { [weak self] in self?.summon(nil) }
         Task { [model] in await model.load() }
         monitor = NSEvent.addLocalMonitorForEvents(
             matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
@@ -85,6 +98,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        for domain in Self.domains.reversed() { domain.stop() }
+        router.present = nil
         hotKey?.stop()
         hotKey = nil
         questions.stop()

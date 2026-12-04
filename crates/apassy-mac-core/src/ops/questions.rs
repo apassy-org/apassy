@@ -1,11 +1,34 @@
-use apassy::host::owner_prompt::PromptOutcome;
-use apassy::host::questions::{AnswerRequest, QuestionAnswer, QuestionError};
+use std::sync::{Arc, Mutex};
+
+use apassy::host::Host;
+use apassy::host::owner_prompt::{OwnerPrompt, PromptOutcome};
+use apassy::host::questions::{AnswerRequest, QuestionAnswer, QuestionDesk, QuestionError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{MacCore, lock_host};
+use crate::lock_host;
 
-use super::{Error, Passphrase, Result, parse, required};
+use super::{Error, Passphrase, Reply, Result, parse, required};
+
+pub(super) struct State {
+    desk: QuestionDesk,
+    owner_prompt: Arc<OwnerPrompt>,
+}
+
+impl State {
+    pub(super) fn new(context: &super::Context<'_>) -> Self {
+        Self {
+            desk: QuestionDesk::new(context.host, Arc::clone(context.owner_prompt)),
+            owner_prompt: Arc::clone(context.owner_prompt),
+        }
+    }
+
+    pub(super) fn tick(&self, _host: &Host) {}
+
+    pub(super) fn shutdown(&self) {
+        self.desk.shutdown();
+    }
+}
 
 pub(super) const OPS: &[&str] = &[
     "questions",
@@ -46,7 +69,11 @@ enum CheckOutcome {
     Passphrase,
 }
 
-pub(super) fn call(core: &MacCore, op: &str, input: &str) -> Result<Value> {
+pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
+    dispatch(state, host, op, input).map(Reply::Json)
+}
+
+fn dispatch(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Value> {
     let request: Request = parse(input)?;
     match op {
         "owner_check_finish" => {
@@ -63,7 +90,7 @@ pub(super) fn call(core: &MacCore, op: &str, input: &str) -> Result<Value> {
                     PromptOutcome::Passphrase(required(request.passphrase)?.0)
                 }
             };
-            if core.owner_prompt.finish(&check_id, outcome) {
+            if state.owner_prompt.finish(&check_id, outcome) {
                 Ok(json!({}))
             } else {
                 Err(Error::new(
@@ -73,18 +100,18 @@ pub(super) fn call(core: &MacCore, op: &str, input: &str) -> Result<Value> {
             }
         }
         "question_later" => {
-            core.desk.later();
+            state.desk.later();
             Ok(json!({}))
         }
         "questions" | "question_answer" => {
             let (locked, gate) = {
-                let host = lock_host(&core.host)?;
+                let host = lock_host(host)?;
                 (host.session().is_locked(), host.owner_gate())
             };
             if op == "questions" {
-                Ok(core.desk.questions(locked, &gate))
+                Ok(state.desk.questions(locked, &gate))
             } else {
-                Ok(core.desk.answer(
+                Ok(state.desk.answer(
                     gate,
                     locked,
                     AnswerRequest {
