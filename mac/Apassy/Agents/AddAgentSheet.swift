@@ -11,9 +11,17 @@ struct AddAgentSheet: View {
             case .done(let token?, let command):
                 AgentTokenView(token: token, command: command)
             case .done:
-                Label("\(model.add.host.title) is ready for its first request.", systemImage: "checkmark.circle")
+                Label {
+                    Text("\(model.add.host.title) is ready for its first request.")
+                } icon: {
+                    Icon(name: "check")
+                }
             case .failed(_, let message):
-                Label(message, systemImage: "exclamationmark.circle")
+                Label {
+                    Text(message)
+                } icon: {
+                    Icon(name: "circle-alert")
+                }
                     .foregroundStyle(Color.productionText)
                     .fixedSize(horizontal: false, vertical: true)
             case .cancelled:
@@ -44,7 +52,7 @@ struct AddAgentSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer(minLength: DS.s2)
-                        Image(systemName: model.add.host == option.host ? "largecircle.fill.circle" : "circle")
+                        Icon(name: model.add.host == option.host ? "check" : "circle")
                             .foregroundStyle(model.add.host == option.host ? Color.accentColor : .secondary)
                             .accessibilityHidden(true)
                     }

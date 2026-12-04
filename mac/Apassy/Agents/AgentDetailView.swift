@@ -76,7 +76,7 @@ struct AgentDetailView: View {
         let description = text(step)
         return HStack(alignment: .firstTextBaseline, spacing: DS.s3) {
             HStack(alignment: .firstTextBaseline, spacing: DS.s3) {
-                Image(systemName: icon(step.state))
+                Icon(name: icon(step.state))
                     .foregroundStyle(color(step.state))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: DS.s1) {
@@ -146,9 +146,9 @@ struct AgentDetailView: View {
 
     private func icon(_ state: ChecklistStep.State) -> String {
         switch state {
-        case .done: "checkmark.circle"
-        case .waiting, .unknown: "circle.dashed"
-        case .seen, .failed: "exclamationmark.circle"
+        case .done: "check"
+        case .waiting, .unknown: "circle"
+        case .seen, .failed: "circle-alert"
         }
     }
 

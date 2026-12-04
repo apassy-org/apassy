@@ -56,7 +56,7 @@ struct AgentsContent: View {
                 ProgressView()
             } else if model.agents.isEmpty {
                 ContentUnavailableView {
-                    Label("No agents yet", systemImage: "terminal")
+                    Label { Text("No agents yet") } icon: { Icon(name: "terminal", size: DS.iconLead) }
                 } description: {
                     Text("Add Claude Code, Codex or T3 Code. Apassy sets it up and checks it works.")
                 } actions: {
@@ -73,7 +73,11 @@ struct AgentsContent: View {
                                 removal = Removal(id: detail.id, name: detail.name)
                             }
                         } else {
-                            ContentUnavailableView("Select an agent", systemImage: "terminal")
+                            ContentUnavailableView {
+                                Label { Text("Select an agent") } icon: {
+                                    Icon(name: "terminal", size: DS.iconLead)
+                                }
+                            }
                         }
                     }
                     .frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
@@ -84,7 +88,7 @@ struct AgentsContent: View {
         .navigationTitle("Agents")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button(action: model.showAdd) { Image(systemName: "plus") }
+                Button(action: model.showAdd) { Icon(name: "plus") }
                     .help("Add Agent…")
                     .accessibilityLabel("Add Agent…")
                     .disabled(model.hosts.isEmpty)
