@@ -2513,7 +2513,7 @@ pub(crate) fn check_new_passphrase(passphrase: &str) -> Result<(), String> {
     require_new_passphrase(passphrase).map_err(|error| error.message)
 }
 
-fn require_new_passphrase(passphrase: &str) -> ModelResult<()> {
+pub(crate) fn require_new_passphrase(passphrase: &str) -> ModelResult<()> {
     require_passphrase(passphrase)?;
     if passphrase.len() < MIN_PASSPHRASE_BYTES {
         return Err(fail(
