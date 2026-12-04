@@ -8,32 +8,55 @@ struct StartConnectView: View {
     @State private var connect: ConnectModel?
 
     var body: some View {
-        VStack(spacing: 20) {
-            Image(systemName: "network")
-                .font(.system(size: 44))
-                .foregroundStyle(.tint)
-                .accessibilityHidden(true)
-            VStack(spacing: 6) {
-                Text("Use a Vault from Apassy Connect").font(.title2.weight(.semibold))
-                Text("Your vaults in Apassy Connect. Open one with its passphrase.")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            if let connect, let data = connect.startData {
-                StartConnectBody(connect: connect, data: data)
-                    .connectSheets(connect: connect, sheet: data.sheet, error: data.sheetError, busy: data.busy, plans: nil)
+        Group {
+            if let connect, let data = connect.startData, Self.noVault(data) {
+                // The account has no vault for this Mac: an empty state, not a list header.
+                ContentUnavailableView {
+                    Label("No Vault for This Mac Yet", systemImage: "network")
+                } description: {
+                    Text("On the other Mac, turn on sync through Apassy Connect in Settings › Devices. The vault shows here.")
+                } actions: {
+                    Button("Check Again") { Task { await connect.run("connect_stores_again") } }
+                    back
+                }
             } else {
-                ProgressView()
+                VStack(spacing: 20) {
+                    Image(systemName: "network")
+                        .font(.system(size: 44))
+                        .foregroundStyle(.tint)
+                        .accessibilityHidden(true)
+                    VStack(spacing: 6) {
+                        Text("Use a Vault from Apassy Connect").font(.title2.weight(.semibold))
+                        Text("Open a vault of your Apassy Connect account with its passphrase.")
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    if let connect, let data = connect.startData {
+                        StartConnectBody(connect: connect, data: data)
+                            .connectSheets(connect: connect, sheet: data.sheet, error: data.sheetError, busy: data.busy, plans: nil)
+                    } else {
+                        ProgressView()
+                    }
+                    back
+                }
             }
-            Button("Back") { Task { await app.runState("connect_start_open", ["on": false]) } }
-                .buttonStyle(.link)
-                .font(.callout)
         }
         .task(id: app.state?.changes) {
             let model = connect ?? ConnectModel(app: app, start: true)
             connect = model
             await model.reload()
         }
+    }
+
+    private var back: some View {
+        Button("Back") { Task { await app.runState("connect_start_open", ["on": false]) } }
+            .buttonStyle(.link)
+            .font(.callout)
+    }
+
+    /// Signed in, nothing to download or open, and the account lists no vault.
+    static func noVault(_ data: StartConnectData) -> Bool {
+        data.store == nil && data.sheet == nil && data.account.kind == "open" && data.stores?.list?.isEmpty == true
     }
 }
 
@@ -103,13 +126,8 @@ private struct StartConnectBody: View {
     @ViewBuilder
     private var stores: some View {
         if let list = data.stores?.list {
-            if list.isEmpty {
-                VStack(spacing: 10) {
-                    Text("No vault waits for this Mac. On the other Mac, turn on sync through Apassy Connect in Settings › Devices.")
-                        .foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    Button("Check Again") { Task { await connect.run("connect_stores_again") } }
-                }
-            } else {
+            // An empty list is the empty state of `StartConnectView`.
+            if !list.isEmpty {
                 Form {
                     Section("Vaults in Apassy Connect") {
                         ForEach(list) { store in

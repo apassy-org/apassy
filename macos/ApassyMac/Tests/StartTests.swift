@@ -25,6 +25,22 @@ final class StartTests: ModelTestCase {
         XCTAssertEqual(sent.firstIndex(of: "items").map { $0 > sent.lastIndex(of: "unlock")! }, true)
     }
 
+    /// The start screen's Connect path shows its empty state only for a signed-in account
+    /// whose list is loaded and empty.
+    func testConnectStartWithoutAVaultIsTheEmptyState() {
+        let empty = StartConnectData(account: .init(kind: "open"), stores: .init(list: []), busy: false)
+        XCTAssertTrue(StartConnectView.noVault(empty))
+        var one = empty
+        one.stores = .init(list: [.init(teamId: "t1", name: "Personal", shared: false)])
+        XCTAssertFalse(StartConnectView.noVault(one), "a vault to open")
+        var loading = empty
+        loading.stores = nil
+        XCTAssertFalse(StartConnectView.noVault(loading), "still asking")
+        var signedOut = empty
+        signedOut.account.kind = "signed_out"
+        XCTAssertFalse(StartConnectView.noVault(signedOut), "sign in first")
+    }
+
     /// The lock button of the sidebar (and ⌃⌘L): every area forgets what it showed.
     func testLockClearsEveryArea() async throws {
         try await openVault()
