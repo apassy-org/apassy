@@ -1,0 +1,34 @@
+{
+  "menu_no_vault": {
+    "request": {"op":"menu","since":1764802800},
+    "response": {"ok":true,"result":{"vault":null,"credentials":null}}
+  },
+  "menu_locked": {
+    "request": {"op":"menu","since":1764802800},
+    "response": {"ok":true,"result":{"vault":{"name":"Personal","state":"locked"},"credentials":null}}
+  },
+  "menu_unlocked": {
+    "request": {"op":"menu","since":1764802800},
+    "response": {"ok":true,"result":{"vault":{"name":"Personal","state":"unlocked"},"credentials":1}}
+  },
+  "panel_presence_shown": {
+    "request": {"op":"panel_presence","state":"shown"},
+    "response": {"ok":true,"result":{}}
+  },
+  "panel_presence_hidden": {
+    "request": {"op":"panel_presence","state":"hidden"},
+    "response": {"ok":true,"result":{}}
+  },
+  "panel_presence_later": {
+    "request": {"op":"panel_presence","state":"later"},
+    "response": {"ok":true,"result":{}}
+  },
+  "panel_presence_screen_locked": {
+    "request": {"op":"panel_presence","state":"screen_locked"},
+    "response": {"ok":true,"result":{}}
+  },
+  "panel_presence_screen_unlocked": {
+    "request": {"op":"panel_presence","state":"screen_unlocked"},
+    "response": {"ok":true,"result":{}}
+  }
+}

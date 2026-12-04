@@ -5,6 +5,8 @@
 //!   question of this computer by its run, a question of another computer by its `qid`
 //!   ([`remote_key`]). A lock and an unlock list the questions of the other computers
 //!   again; a question that was announced is not announced again.
+//! - The native Mac panel holds local alerts while it is visible. Later starts a
+//!   two-minute wait, and a screen lock permits an alert immediately.
 //! - One reminder about [`REMINDER_BEFORE`] before the wait ends, when the question was
 //!   announced at least [`REMINDER_GAP`] before that.
 //! - Questions that end with no answer count as missed until the owner looks at
@@ -27,6 +29,7 @@ pub const REMINDER_BEFORE: u64 = 60;
 /// A question announced less than this long before its reminder time gets no reminder:
 /// its first notification has just come.
 pub const REMINDER_GAP: u64 = 60;
+const PANEL_HIDDEN_BANNER: u64 = 120;
 /// The shortest time between two "N questions expired" notifications.
 pub const EXPIRED_EVERY: u64 = 10 * 60;
 /// The shortest time between two "Apassy is locked" notifications while agents ask.
@@ -110,11 +113,47 @@ struct Seen {
     listed: bool,
 }
 
+/// An event from the native Mac request panel or the screen lock observer.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelPresence {
+    Shown,
+    Hidden,
+    Later,
+    ScreenLocked,
+    ScreenUnlocked,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+enum Presence {
+    #[default]
+    Unknown,
+    Shown,
+    Hidden {
+        since: u64,
+    },
+    ScreenLocked,
+}
+
+impl Presence {
+    fn permits_alert(self, now: u64, ends_at: u64) -> bool {
+        let waiting = ends_at > now;
+        match self {
+            Self::Unknown => true,
+            Self::Shown => false,
+            Self::Hidden { since } => waiting && now.saturating_sub(since) > PANEL_HIDDEN_BANNER,
+            Self::ScreenLocked => waiting,
+        }
+    }
+}
+
 /// The state of the alerts of one notification center.
 #[derive(Debug, Default)]
 pub struct QuestionAlerts {
     local: BTreeMap<EventKey, Seen>,
     remote: BTreeMap<EventKey, Seen>,
+    panel: Presence,
+    screen_locked: bool,
     /// The total of timed-out questions of the queue at the last look.
     timed_out: Option<u64>,
     /// Questions that ended with no answer since the owner last looked at Decisions.
@@ -131,14 +170,65 @@ pub struct QuestionAlerts {
 }
 
 impl QuestionAlerts {
+    pub fn set_panel_presence(&mut self, now: u64, event: PanelPresence) {
+        match event {
+            PanelPresence::Shown => self.panel = Presence::Shown,
+            PanelPresence::Hidden => {
+                // Start the fallback timer at launch. A later close keeps the
+                // timer from Later, if the owner used it.
+                if matches!(self.panel, Presence::Unknown) {
+                    self.panel = Presence::Hidden { since: now };
+                }
+            }
+            PanelPresence::Later => self.panel = Presence::Hidden { since: now },
+            PanelPresence::ScreenLocked => self.screen_locked = true,
+            PanelPresence::ScreenUnlocked => self.screen_locked = false,
+        }
+    }
+
+    fn presence(&self) -> Presence {
+        if self.screen_locked {
+            Presence::ScreenLocked
+        } else {
+            self.panel
+        }
+    }
+
     /// The questions of this computer that wait now. Returns the new ones and the
     /// reminders that are due.
     pub fn local(&mut self, now: u64, open: &[OpenQuestion]) -> Vec<Alert> {
-        let alerts = step(&mut self.local, now, open);
+        let presence = self.presence();
+        let alerts = step(&mut self.local, now, open, |question| {
+            presence.permits_alert(now, question.ends_at)
+        });
         // A question of this computer that leaves is forgotten: the queue counts its
         // timeout ([`Self::timed_out`]), and its run ID never comes back.
         self.local.retain(|_, seen| seen.listed);
         alerts
+    }
+
+    /// Recheck a local alert that waited for the sender. If the panel reopened,
+    /// make the question eligible to alert again as soon as the gate permits it.
+    pub(crate) fn hold_local_delivery(&mut self, now: u64, key: EventKey, reminder: bool) -> bool {
+        let presence = self.presence();
+        if matches!(presence, Presence::Unknown) {
+            return false;
+        }
+        let Some(seen) = self.local.get_mut(&key) else {
+            return true;
+        };
+        if reminder && !seen.reminded {
+            return true;
+        }
+        if presence.permits_alert(now, seen.ends_at) {
+            return false;
+        }
+        if reminder {
+            seen.reminded = false;
+        } else {
+            self.local.remove(&key);
+        }
+        true
     }
 
     /// The questions of the other computers that wait now, or `None` when this computer
@@ -157,7 +247,7 @@ impl QuestionAlerts {
             .iter()
             .map(|(key, seen)| (*key, seen.listed))
             .collect();
-        let alerts = step(&mut self.remote, now, open);
+        let alerts = step(&mut self.remote, now, open, |_| true);
         let looking = self.looking(now);
         let mut ended = 0u32;
         for (key, was_listed) in before {
@@ -274,7 +364,12 @@ impl QuestionAlerts {
 }
 
 /// Mark what `open` lists, announce what is new, and give the reminders that are due.
-fn step(known: &mut BTreeMap<EventKey, Seen>, now: u64, open: &[OpenQuestion]) -> Vec<Alert> {
+fn step(
+    known: &mut BTreeMap<EventKey, Seen>,
+    now: u64,
+    open: &[OpenQuestion],
+    can_announce: impl Fn(&OpenQuestion) -> bool,
+) -> Vec<Alert> {
     for seen in known.values_mut() {
         seen.listed = false;
     }
@@ -289,6 +384,7 @@ fn step(known: &mut BTreeMap<EventKey, Seen>, now: u64, open: &[OpenQuestion]) -
                 && question.ends_at > now
                 && question.ends_at.saturating_sub(now) <= REMINDER_BEFORE
                 && now >= seen.first.saturating_add(REMINDER_GAP)
+                && can_announce(question)
             {
                 seen.reminded = true;
                 alerts.push(Alert::Reminder {
@@ -298,7 +394,7 @@ fn step(known: &mut BTreeMap<EventKey, Seen>, now: u64, open: &[OpenQuestion]) -
             }
             continue;
         }
-        if known.len() >= MAX_TRACKED {
+        if known.len() >= MAX_TRACKED || !can_announce(question) {
             continue;
         }
         known.insert(
@@ -426,6 +522,105 @@ mod tests {
             waiting(&alerts.local(1003, std::slice::from_ref(&next))),
             vec![next.key]
         );
+    }
+
+    #[test]
+    fn a_shown_panel_holds_local_alerts_but_leaves_remote_alerts_due() {
+        let mut alerts = QuestionAlerts::default();
+        alerts.set_panel_presence(1000, PanelPresence::Shown);
+        let run = [local(7, 1300)];
+        assert!(alerts.local(1000, &run).is_empty());
+        assert!(alerts.local(1240, &run).is_empty());
+        let other = [remote("qid-other", 1300)];
+        assert_eq!(waiting(&alerts.remote(1000, Some(&other))), [other[0].key]);
+    }
+
+    #[test]
+    fn a_panel_hidden_at_start_allows_a_banner_after_the_delay() {
+        let mut alerts = QuestionAlerts::default();
+        let run = [local(7, 1300)];
+        alerts.set_panel_presence(1000, PanelPresence::Hidden);
+        assert!(alerts.local(1000, &run).is_empty());
+        assert!(alerts.local(1120, &run).is_empty());
+        assert_eq!(waiting(&alerts.local(1121, &run)), [run[0].key]);
+        assert!(alerts.local(1122, &run).is_empty());
+    }
+
+    #[test]
+    fn later_waits_two_minutes_and_keeps_the_normal_reminder() {
+        let mut alerts = QuestionAlerts::default();
+        let run = [local(7, 1300)];
+        alerts.set_panel_presence(1000, PanelPresence::Shown);
+        assert!(alerts.local(1000, &run).is_empty());
+        alerts.set_panel_presence(1001, PanelPresence::Later);
+        alerts.set_panel_presence(1002, PanelPresence::Hidden);
+        assert!(alerts.local(1120, &run).is_empty());
+        assert!(alerts.local(1121, &run).is_empty());
+        assert_eq!(waiting(&alerts.local(1122, &run)), [run[0].key]);
+        assert!(alerts.local(1123, &run).is_empty());
+        assert!(alerts.local(1239, &run).is_empty());
+        assert_eq!(reminders(&alerts.local(1240, &run)), [run[0].key]);
+        assert!(alerts.local(1241, &run).is_empty());
+    }
+
+    #[test]
+    fn a_screen_lock_announces_now_and_unlock_restores_the_panel_delay() {
+        let mut alerts = QuestionAlerts::default();
+        let a = local(7, 1300);
+        let b = local(8, 1300);
+        alerts.set_panel_presence(1000, PanelPresence::Later);
+        alerts.set_panel_presence(1010, PanelPresence::ScreenLocked);
+        assert_eq!(
+            waiting(&alerts.local(1010, std::slice::from_ref(&a))),
+            [a.key]
+        );
+        alerts.set_panel_presence(1011, PanelPresence::Hidden);
+        alerts.set_panel_presence(1012, PanelPresence::ScreenUnlocked);
+        let key = b.key;
+        let both = [a, b];
+        assert!(alerts.local(1119, &both).is_empty());
+        assert!(alerts.local(1120, &both).is_empty());
+        assert_eq!(waiting(&alerts.local(1121, &both)), [key]);
+    }
+
+    #[test]
+    fn reopening_resets_the_delay_and_hiding_without_later_does_not_start_it() {
+        let mut alerts = QuestionAlerts::default();
+        let run = [local(7, 1500)];
+        alerts.set_panel_presence(1000, PanelPresence::Later);
+        alerts.set_panel_presence(1001, PanelPresence::Shown);
+        alerts.set_panel_presence(1002, PanelPresence::Hidden);
+        assert!(alerts.local(1122, &run).is_empty());
+        alerts.set_panel_presence(1123, PanelPresence::Later);
+        assert!(alerts.local(1242, &run).is_empty());
+        assert!(alerts.local(1243, &run).is_empty());
+        assert_eq!(waiting(&alerts.local(1244, &run)), [run[0].key]);
+        alerts.set_panel_presence(1300, PanelPresence::Shown);
+        assert!(alerts.local(1440, &run).is_empty());
+    }
+
+    #[test]
+    fn a_question_that_expires_during_the_delay_does_not_announce() {
+        let mut alerts = QuestionAlerts::default();
+        let run = [local(7, 1121)];
+        alerts.set_panel_presence(1000, PanelPresence::Later);
+        assert!(alerts.local(1121, &run).is_empty());
+        alerts.set_panel_presence(1122, PanelPresence::ScreenLocked);
+        assert!(alerts.local(1122, &run).is_empty());
+    }
+
+    #[test]
+    fn reopening_holds_a_queued_local_alert_and_later_can_send_it_again() {
+        let mut alerts = QuestionAlerts::default();
+        let run = [local(7, 1500)];
+        let key = run[0].key;
+        alerts.set_panel_presence(1000, PanelPresence::Later);
+        assert_eq!(waiting(&alerts.local(1121, &run)), [key]);
+        alerts.set_panel_presence(1122, PanelPresence::Shown);
+        assert!(alerts.hold_local_delivery(1122, key, false));
+        alerts.set_panel_presence(1123, PanelPresence::Later);
+        assert_eq!(waiting(&alerts.local(1244, &run)), [key]);
+        assert!(!alerts.hold_local_delivery(1244, key, false));
     }
 
     /// Item 2: one reminder about a minute before the end, never two, and none for a
