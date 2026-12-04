@@ -7,7 +7,6 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::owner_prompt::{OwnerPrompt, PromptAuthenticator, PromptContext};
 use super::{Host, Topic, Waker};
@@ -590,7 +589,7 @@ fn entry(run: &PendingRun) -> Value {
 }
 
 fn view(entry: &Value) -> String {
-    crate::companion::crypto::hex(&Sha256::digest(entry.to_string()))
+    crate::companion::crypto::sha256_hex(entry.to_string().as_bytes())
 }
 
 fn closed(note: EndNote) -> Value {
