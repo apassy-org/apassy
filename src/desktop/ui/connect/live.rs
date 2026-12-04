@@ -272,6 +272,8 @@ pub(crate) struct Live {
     watch_until: Option<Instant>,
     /// The last refresh could not reach Connect, and when.
     unreachable: Option<(ConnectError, Instant)>,
+    /// When the native window last read Settings › Connect ([`page_shown`]).
+    page_shown: Option<Instant>,
     /// The start screen showed the Connect path at the last frame ([`start_path`]).
     start_path: bool,
     /// A link for the account's origin on the start screen waits for the session of the
@@ -1359,12 +1361,30 @@ fn watching(app: &DesktopApp) -> bool {
     use super::super::settings_view::SettingsSection;
     let page = app.place == crate::desktop::Place::Settings
         && app.ui.settings_section == SettingsSection::Connect;
-    page || app
+    let native = app
         .ui
         .connect
         .live
-        .watch_until
-        .is_some_and(|until| Instant::now() < until)
+        .page_shown
+        .is_some_and(|at| at.elapsed() < PAGE_SHOWN_FOR);
+    page || native
+        || app
+            .ui
+            .connect
+            .live
+            .watch_until
+            .is_some_and(|until| Instant::now() < until)
+}
+
+/// The native window reads Settings › Connect while it shows it, at least after each
+/// refresh: the page counts as shown this long after a read.
+const PAGE_SHOWN_FOR: Duration = Duration::from_secs(60);
+
+/// The native window read Settings › Connect: join requests are watched ([`watching`]),
+/// and a join of this device that waited on disk resumes, as when egui draws the section.
+pub(crate) fn page_shown(app: &mut DesktopApp, ctx: &egui::Context) {
+    app.ui.connect.live.page_shown = Some(Instant::now());
+    resume_join(app, ctx);
 }
 
 /// Tests: the last read of the account was `ago`.

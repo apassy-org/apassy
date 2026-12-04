@@ -1026,6 +1026,11 @@ pub(crate) fn settings_section(app: &mut DesktopApp, ui: &mut Ui) {
     }
 }
 
+/// A press in the Public Links group of Settings › Connect, from the native window.
+pub(crate) fn settings_act(app: &mut DesktopApp, ctx: &egui::Context, action: LinkAction) {
+    act(app, ctx, &LinkTarget::Folder(String::new()), action);
+}
+
 fn act(app: &mut DesktopApp, ctx: &egui::Context, target: &LinkTarget, action: LinkAction) {
     match action {
         LinkAction::OpenForm => {

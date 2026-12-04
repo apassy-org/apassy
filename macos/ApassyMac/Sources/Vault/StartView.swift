@@ -61,11 +61,15 @@ struct StartView: View {
                 if let summary {
                     StartNotices(summary: summary)
                 }
-                switch screen(summary) {
-                case .create: CreateVaultForm(first: summary?.vaults.isEmpty ?? true)
-                case .restore: RestoreForm(cancel: { Task { await model.runState("start_step", ["step": "home"]) } })
-                case .welcome: WelcomeView(vaults: summary?.vaults ?? [])
-                case .unlock: UnlockView(summary: summary)
+                if model.state?.connect?.startPath == true {
+                    StartConnectView()
+                } else {
+                    switch screen(summary) {
+                    case .create: CreateVaultForm(first: summary?.vaults.isEmpty ?? true)
+                    case .restore: RestoreForm(cancel: { Task { await model.runState("start_step", ["step": "home"]) } })
+                    case .welcome: WelcomeView(vaults: summary?.vaults ?? [])
+                    case .unlock: UnlockView(summary: summary)
+                    }
                 }
             }
             .frame(width: 400)
@@ -148,6 +152,10 @@ private struct StartLinks: View {
         }
         .buttonStyle(.link)
         .font(.callout)
+        // The vault of an Apassy Connect account, on a Mac that has none of its own yet.
+        Button("Use a Vault from Apassy Connect…") { Task { await model.runState("connect_start_open", ["on": true]) } }
+            .buttonStyle(.link)
+            .font(.callout)
     }
 }
 

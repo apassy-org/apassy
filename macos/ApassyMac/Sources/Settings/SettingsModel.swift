@@ -9,7 +9,7 @@ import Observation
 @Observable
 final class SettingsModel {
     enum Section: String, CaseIterable, Identifiable, Hashable {
-        case vault, security, tools, updates, devices, bouncer
+        case vault, security, tools, updates, devices, connect, bouncer
 
         var id: Self { self }
 
@@ -20,6 +20,7 @@ final class SettingsModel {
             case .tools: "Tools"
             case .updates: "Updates"
             case .devices: "Devices"
+            case .connect: "Connect"
             case .bouncer: "Bouncer"
             }
         }
@@ -31,6 +32,7 @@ final class SettingsModel {
             case .tools: "terminal"
             case .updates: "arrow.down.circle"
             case .devices: "laptopcomputer.and.iphone"
+            case .connect: "network"
             case .bouncer: "checkmark.shield"
             }
         }
@@ -46,7 +48,7 @@ final class SettingsModel {
 
     init(app: AppModel) {
         self.app = app
-        // Demo screenshots of a section: `-ApassySettingsSection vault|security|tools|updates|devices|bouncer`.
+        // Demo screenshots of a section: `-ApassySettingsSection vault|security|tools|updates|devices|connect|bouncer`.
         let arguments = CommandLine.arguments
         if let index = arguments.firstIndex(of: "-ApassySettingsSection"), index + 1 < arguments.count {
             section = Section(rawValue: arguments[index + 1]) ?? .vault

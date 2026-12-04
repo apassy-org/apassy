@@ -122,10 +122,10 @@ pub(crate) const REPLACE_DEPARTED: &str =
     concat!("Replace It with This ", crate::computer_cap!(), "'s Copy…");
 /// The click of "Use the Copy That … Left…" on a screen of a device that joins: the next
 /// step of the join takes it ([`DesktopApp::relay_join_step`]).
-const TAKE_DEPARTED: &str = "sync-relay-take-departed";
+pub(crate) const TAKE_DEPARTED: &str = "sync-relay-take-departed";
 /// The click of "Take This Copy Without Its Earlier History…" on a screen of a device that
 /// joins ([`DesktopApp::relay_join_step`]).
-const TAKE_WITHOUT_HISTORY: &str = "sync-relay-take-without-history";
+pub(crate) const TAKE_WITHOUT_HISTORY: &str = "sync-relay-take-without-history";
 /// The button of a first download whose earlier history does not verify.
 pub(crate) const WITHOUT_HISTORY: &str = "Take This Copy Without Its Earlier History…";
 /// The step of a vault whose vault store Apassy Connect deleted at a recovery: the sync
