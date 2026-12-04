@@ -25,6 +25,7 @@ actor DemoStart: DemoArea {
 
     init() {
         let arguments = CommandLine.arguments
+        if arguments.contains("-ApassyDemoLong") { vaults[0].name = "Shared Family and Small Business Vault (demo)" }
         guard let index = arguments.firstIndex(of: "-ApassyDemoStart"), index + 1 < arguments.count else { return }
         switch arguments[index + 1] {
         case "first":

@@ -131,9 +131,19 @@ actor DemoVault: DemoArea {
         items.append(Item(id: 15, name: "GitHub (old laptop)", kind: "login", username: "octo@example.com",
                           website: "github.com", daysAgo: 200))
         if CommandLine.arguments.contains("-ApassyDemoEmpty") { items = [] }
+        // `-ApassyDemoLong`: long names, for truncation and wrapping checks.
+        if CommandLine.arguments.contains("-ApassyDemoLong"), let first = items.indices.first {
+            items[first].name = "GitHub Enterprise Production Deploy Account of the Payments Platform Team (Ireland)"
+            items[first].username = "very.long.service.account.name.for.deployments@payments-platform.example.com"
+        }
         if CommandLine.arguments.contains("-ApassyDemoRevealed") {
             for index in items.indices { items[index].revealed = true }
         }
+    }
+
+    /// "Yesterday", "3 days ago".
+    private static func daysAgo(_ days: UInt64) -> String {
+        days == 1 ? "Yesterday" : "\(days) days ago"
     }
 
     // MARK: Calls
@@ -332,14 +342,14 @@ actor DemoVault: DemoArea {
                 events: [
                     .init(id: 3, text: "Edited name, Username", detail: nil, when: "Yesterday"),
                     .init(id: 2, text: "Moved", detail: item.folders.isEmpty ? "No folder" : path(item.folders[0]), when: "3 days ago"),
-                    .init(id: 1, text: "Added", detail: nil, when: "\(item.daysAgo) days ago"),
+                    .init(id: 1, text: "Added", detail: nil, when: Self.daysAgo(item.daysAgo)),
                 ],
                 requests: item.uses.prefix(2).enumerated().map { index, use in
                     .init(id: UInt64(index), agent: use.who, operation: use.command, decision: use.mark == "refused" ? "Denied" : "Allowed",
                           reason: "", when: use.when)
                 }
             ) : nil,
-            footer: item.daysAgo == 0 ? "Added today" : "Added \(item.daysAgo) days ago · Changed yesterday"
+            footer: item.daysAgo == 0 ? "Added today" : "Added \(Self.daysAgo(item.daysAgo).lowercased()) · Changed yesterday"
         )
     }
 

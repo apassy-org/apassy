@@ -311,8 +311,12 @@ actor DemoAgents: DemoArea {
     private func status(_ agent: Agent) -> String {
         if agent.waits { return "Waits for you" }
         guard let last = agent.lastActive else { return "—" }
+        return Self.now - last < 120 ? "Active now" : ago(last)
+    }
+
+    /// "5 min ago", "2 h ago", "3 Dec", as the backend's `bouncer::ago`.
+    private func ago(_ last: TimeInterval) -> String {
         let age = Self.now - last
-        if age < 120 { return "Active now" }
         if age < 3_600 { return "\(Int(age / 60)) min ago" }
         if age < Self.day { return "\(Int(age / 3_600)) h ago" }
         return Date(timeIntervalSince1970: last).formatted(.dateTime.day().month(.abbreviated))
@@ -320,7 +324,10 @@ actor DemoAgents: DemoArea {
 
     private func detail(_ agent: Agent) -> AgentDetail {
         let mac = agent.env == "this" ? "Studio Mac" : "Mac mini (office)"
-        let when = status(agent) == "Active now" ? "last seen now" : agent.lastActive.map { _ in "last seen \(status(agent).lowercased())" } ?? "connected"
+        // As the backend: "last seen …" on this Mac, the time alone for another Mac.
+        let when = agent.lastActive.map { last in
+            Self.now - last < 120 ? "last seen now" : agent.env == "this" ? "last seen \(ago(last))" : ago(last)
+        } ?? "connected"
         var help: [String] = []
         if agent.remote {
             help.append("An MCP client on the internet. Every run asks you.")
