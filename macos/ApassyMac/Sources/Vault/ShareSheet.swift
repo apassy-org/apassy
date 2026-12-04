@@ -116,7 +116,9 @@ struct ShareSheet: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
-        .frame(minHeight: view.form == nil ? 140 : 340)
+        // The choices keep room for the addresses; the links fit their rows, with no empty
+        // band under "No link yet.".
+        .frame(minHeight: view.form == nil ? nil : 340)
         .fixedSize(horizontal: false, vertical: true)
     }
 

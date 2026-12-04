@@ -22,7 +22,8 @@ final class RealBackendUITests: UITestCase {
         return (root, ["HOME": root + "/home", "APASSY_DEBUG_DATA_DIR": root + "/data"])
     }
 
-    func testUnlockRevealAndLockOnTheRustBackend() throws {
+    /// Seed a synthetic vault in a fresh folder, then launch the app on it, locked.
+    private func launchSeeded() throws {
         // The app has the dev backend when the build used it (`APASSY_DEV_CORE`).
         let generated = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../build/Native.generated.xcconfig").standardized
@@ -54,6 +55,18 @@ final class RealBackendUITests: UITestCase {
                        "the shipped Apassy is running: quit it to test the preview")
         XCTAssertTrue(text(in: mainWindow, "Apassy Is Locked").waitForExistence(timeout: 15), "the seeded vault is locked")
         XCTAssertFalse(text(in: mainWindow, "Demo: the passphrase is “demo-passphrase”.").exists, "this is not the demo")
+    }
+
+    /// Type the passphrase into the unlock screen; the list shows.
+    private func unlock() {
+        let field = mainWindow.secureTextFields.firstMatch
+        until("the passphrase field has the focus") { hasFocus(field) }
+        app.typeText(passphrase + "\r")
+        XCTAssertTrue(credential("Self-test Login").waitForExistence(timeout: 20), "the vault opens with its credentials")
+    }
+
+    func testUnlockRevealAndLockOnTheRustBackend() throws {
+        try launchSeeded()
         let field = mainWindow.secureTextFields.firstMatch
         until("the passphrase field has the focus") { hasFocus(field) }
         shot("real backend: locked")
@@ -64,8 +77,7 @@ final class RealBackendUITests: UITestCase {
         shot("real backend: wrong passphrase")
         ok.click()
         until("the focus comes back") { hasFocus(field) }
-        app.typeText(passphrase + "\r")
-        XCTAssertTrue(credential("Self-test Login").waitForExistence(timeout: 20), "the vault opens with its credentials")
+        unlock()
         XCTAssertFalse(toastShows(in: mainWindow, timeout: 2), "the open vault says it: no toast repeats it")
         shot("real backend: open")
 
@@ -79,6 +91,7 @@ final class RealBackendUITests: UITestCase {
         app.typeText("wrong-passphrase\r")
         XCTAssertTrue(mainWindow.staticTexts["ownerCheck.message"].waitForExistence(timeout: 15), "a wrong passphrase says so")
         shot("real backend: owner check, wrong")
+        until("the field takes the focus back") { hasFocus(check) }
         app.typeText(passphrase + "\r")
         XCTAssertTrue(check.waitForNonExistence(timeout: 15))
         XCTAssertTrue(text(in: mainWindow, "not-a-real-password-1").waitForExistence(timeout: 5), "the revealed value shows")
@@ -87,5 +100,30 @@ final class RealBackendUITests: UITestCase {
 
         app.typeKey("l", modifierFlags: [.command, .control])
         XCTAssertTrue(text(in: mainWindow, "Apassy Is Locked").waitForExistence(timeout: 10), "⌃⌘L locks")
+    }
+
+    /// The Share sheet of a credential without a link, on a vault without an Apassy Connect
+    /// account: it says what a link needs, Create Link… is off, and Return (Done) and
+    /// Escape close it. A link needs the account and the relay: the demo test makes one.
+    func testShareBeforeAnyLinkOnTheRustBackend() throws {
+        try launchSeeded()
+        unlock()
+        select("Self-test Login")
+        XCTAssertTrue(detailShows("Self-test Login"))
+        choose("Item", "Share…")
+        let sheet = mainWindow.sheets.firstMatch
+        XCTAssertTrue(text(in: sheet, "Share “Self-test Login”").waitForExistence(timeout: 5), "Item › Share… opens the sheet")
+        XCTAssertTrue(text(in: sheet, "BEGINSWITH", "Public links need an Apassy Connect account").waitForExistence(timeout: 5),
+                      "the sheet says what a link needs")
+        XCTAssertFalse(sheet.buttons["Create Link…"].isEnabled, "no link without an account")
+        XCTAssertFalse(sheet.buttons["Copy Link"].exists)
+        shot("real backend: share, no account")
+
+        app.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 5), "Return (Done) closes the Share sheet")
+        choose("Item", "Share…")
+        XCTAssertTrue(sheet.waitForExistence(timeout: 5))
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 5), "Escape closes the Share sheet")
     }
 }
