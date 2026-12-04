@@ -100,7 +100,7 @@ pub(crate) enum PlatformMessage {
     Request {
         op: String,
         args: Value,
-        ticket: PlatformTicket,
+        ticket: Box<PlatformTicket>,
     },
     Closed(String),
 }
@@ -275,12 +275,12 @@ impl PlatformHost {
                 } => PlatformMessage::Request {
                     op,
                     args,
-                    ticket: PlatformTicket::new(
+                    ticket: Box::new(PlatformTicket::new(
                         rid,
                         out.clone(),
                         cancel,
                         Some(Arc::clone(&waiting)),
-                    ),
+                    )),
                 },
                 PlatformEvent::Closed(why) => PlatformMessage::Closed(why),
             })

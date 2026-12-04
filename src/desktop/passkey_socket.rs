@@ -203,7 +203,7 @@ impl DesktopApp {
             match event {
                 PlatformMessage::Ready(socket) => self.host.platform.socket = Some(socket),
                 PlatformMessage::Request { op, args, ticket } => {
-                    self.handle_platform(&op, args, ticket, ctx);
+                    self.handle_platform(&op, args, *ticket, ctx);
                 }
                 PlatformMessage::Closed(why) => self.host.platform.closed(why),
             }
