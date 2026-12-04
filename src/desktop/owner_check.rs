@@ -1069,6 +1069,81 @@ pub enum OwnerRequest {
     },
 }
 
+impl From<crate::history::act::Loosen> for OwnerRequest {
+    fn from(request: crate::history::act::Loosen) -> Self {
+        use crate::history::act::Loosen;
+
+        match request {
+            Loosen::AlwaysAskOff { item_id, name } => Self::AlwaysAskOff { item_id, name },
+            Loosen::RememberAnswer {
+                decision_id,
+                item_id,
+                name,
+                project,
+                project_key,
+                action,
+                codes,
+            } => Self::RememberAnswer {
+                decision_id,
+                item_id,
+                name,
+                project,
+                project_key,
+                action,
+                codes,
+            },
+            Loosen::RemoveAgentException {
+                agent_id,
+                agent_name,
+                item_id,
+                kind,
+            } => Self::RemoveAgentException {
+                agent_id,
+                agent_name,
+                item_id,
+                kind,
+            },
+        }
+    }
+}
+
+impl From<OwnerRequest> for crate::history::act::Loosen {
+    fn from(request: OwnerRequest) -> Self {
+        match request {
+            OwnerRequest::AlwaysAskOff { item_id, name } => Self::AlwaysAskOff { item_id, name },
+            OwnerRequest::RememberAnswer {
+                decision_id,
+                item_id,
+                name,
+                project,
+                project_key,
+                action,
+                codes,
+            } => Self::RememberAnswer {
+                decision_id,
+                item_id,
+                name,
+                project,
+                project_key,
+                action,
+                codes,
+            },
+            OwnerRequest::RemoveAgentException {
+                agent_id,
+                agent_name,
+                item_id,
+                kind,
+            } => Self::RemoveAgentException {
+                agent_id,
+                agent_name,
+                item_id,
+                kind,
+            },
+            _ => unreachable!("only History actions use this conversion"),
+        }
+    }
+}
+
 impl OwnerRequest {
     /// True for a request that requires a live browser or platform ticket. Without
     /// one, no passkey signs, no code is made and no browser login is filled or updated.
@@ -1547,36 +1622,14 @@ impl OwnerRequest {
             | Self::ConfirmReview { item_id }
             | Self::Unarchive { item_id, .. }
             | Self::SetEnvironment { item_id, .. }
-            | Self::AnswerSuggestion { item_id, .. }
-            | Self::AlwaysAskOff { item_id, .. } => {
+            | Self::AnswerSuggestion { item_id, .. } => {
                 OwnerAction::ChangeItemRules { item_id: *item_id }
             }
-            Self::RememberAnswer {
-                decision_id,
-                item_id,
-                project,
-                project_key,
-                action,
-                codes,
-                ..
-            } => OwnerAction::RememberAnswer {
-                decision_id: *decision_id,
-                item_id: *item_id,
-                project_key: project_key.clone(),
-                project_label: project.clone(),
-                action: *action,
-                codes: *codes,
-            },
-            Self::RemoveAgentException {
-                agent_id,
-                item_id,
-                kind,
-                ..
-            } => OwnerAction::RemoveAgentException {
-                agent_id: *agent_id,
-                item_id: *item_id,
-                kind: *kind,
-            },
+            request @ (Self::AlwaysAskOff { .. }
+            | Self::RememberAnswer { .. }
+            | Self::RemoveAgentException { .. }) => {
+                crate::history::act::Loosen::from(request.clone()).action()
+            }
             Self::ConnectAgent {
                 agent_id, show_all, ..
             } => OwnerAction::ConnectAgent {
@@ -3530,56 +3583,12 @@ impl DesktopApp {
                 name,
                 environment,
             } => self.complete_set_environment(item_id, &name, environment, proof),
-            OwnerRequest::AlwaysAskOff { item_id, name } => {
-                let action = OwnerAction::ChangeItemRules { item_id };
-                let result = session.with_vault(|vault| {
-                    proof
-                        .check(&action, &vault.epoch())
-                        .map_err(|refusal| refusal.message().to_owned())?;
-                    vault
-                        .set_always_ask(item_id, false)
-                        .map_err(|err| format!("\"Always ask me\" did not change: {err}."))
-                });
-                match result {
-                    Some(Ok(())) => self.set_ok(format!(
-                        "\"Always ask me\" is off for {name}. The bouncer decides each use."
-                    )),
-                    Some(Err(message)) => self.set_err(message),
-                    None => self.set_err("The vault is locked."),
-                }
-            }
-            request @ OwnerRequest::RememberAnswer { .. } => {
-                match session.remember_from_decision(&request.action(), proof) {
-                    Ok(_) => self.set_ok(
-                        "Saved. Safety rules can still ask.",
-                    ),
-                    Err(err) if err.code == "already_exists" => self.set_ok("Already saved."),
-                    Err(err) => self.set_err(err.message),
-                }
-            }
-            OwnerRequest::RemoveAgentException {
-                agent_id,
-                agent_name,
-                item_id,
-                kind,
-            } => {
-                let action = OwnerAction::RemoveAgentException {
-                    agent_id,
-                    item_id,
-                    kind,
-                };
-                let result = session.with_vault(|vault| {
-                    proof
-                        .check(&action, &vault.epoch())
-                        .map_err(|refusal| refusal.message().to_owned())?;
-                    vault
-                        .remove_agent_exception(agent_id, item_id, kind)
-                        .map_err(|err| format!("The exception did not change: {err}."))
-                });
-                match result {
-                    Some(Ok(_)) => self.set_ok(format!(
-                        "The exception for {agent_name} is removed. The bouncer decides each use."
-                    )),
+            request @ (OwnerRequest::AlwaysAskOff { .. }
+            | OwnerRequest::RememberAnswer { .. }
+            | OwnerRequest::RemoveAgentException { .. }) => {
+                let loosen = crate::history::act::Loosen::from(request);
+                match session.with_vault(|vault| crate::history::act::apply(vault, &loosen, proof)) {
+                    Some(Ok(message)) => self.set_ok(message),
                     Some(Err(message)) => self.set_err(message),
                     None => self.set_err("The vault is locked."),
                 }

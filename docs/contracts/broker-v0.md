@@ -93,7 +93,7 @@ Response:
 
 The broker does the checks in this order:
 
-1. The vault is open and unlocked. If not, the code is `vault_locked`.
+1. The vault is open and unlocked. A socket run can wait for the selected vault to unlock (§4a). Otherwise, the code is `vault_locked`.
 2. The token belongs to an active agent of the open vault. If not, the code is `unauthenticated`; the text says that the token is not valid for the vault that is open now, and names no other vault ([ADR 0013](../adr/0013-multiple-vaults.md)). If the token is older than the token lifetime, the code is `token_expired`. The activity log names the agent.
 3. The agent has a grant for the item and the operation (a connector call), and no exception hides the item from the agent. If not, the code is `not_granted`. A run does not need a process grant: see section 4b.
 3a. If the item came from a restored backup, the owner confirmed its agent settings. If not, the code is `review_required` (goal item V4, [backup and restore](../operations/backup-restore.md)).
@@ -213,7 +213,8 @@ Corrections (ADR 0025 §5, `src/broker/corrections.rs`): after each allowed run,
 
 ### 4a. Vault sessions and owner approvals (goal item V3)
 
-- The desktop app starts with no open vault. An opened, created, or restored vault starts locked. The broker refuses every request with `vault_locked` until the owner unlocks the vault.
+- The desktop app starts with no open vault. Until the owner selects a vault, requests receive `vault_locked`. With a selected vault locked, up to eight local socket `run` requests can wait for unlock, with at most three per presented token. Status and cancellation calls for a waiting run must send its operation ID and token. Status reports `waiting_for_owner` and “Waiting for the owner to unlock Apassy.” Cancellation removes the wait, returns a completed receipt with `may_have_run:false`, and ends the run with `cancelled`. These receipts have no retention before authentication. Other actions receive `vault_locked`.
+- A run that arrives while locked uses the normal question timeout from admission, including any question after unlock. A full queue or a fourth wait for the same token returns `busy`. A timeout before unlock returns `approval_timeout` and “The owner did not unlock Apassy in N seconds.” A disconnect withdraws the wait. An explicit lock, a change of vault, or a broker stop returns `approval_invalidated`. After unlock, the broker checks the token and applies the usual limits for authenticated operations before it routes the run.
 - Each lock and each unlock gives the vault a new random epoch. A run records the epoch at its first check.
 - A run that waits for the owner ends with `approval_invalidated` when the vault is locked, backed up, restored, or replaced, or when the broker stops. The waiting thread checks the vault about every 100 ms. The desktop app also ends the waiting runs at once after these actions.
 - After a decision, the broker checks the epoch again. If the epoch changed, the run does not start. An approval from before a lock is not valid after the unlock. The code is `approval_invalidated`. A run without an approval gets `vault_locked`.

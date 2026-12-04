@@ -149,6 +149,13 @@ const MAX_LABEL_BYTES: usize = 64;
 /// starts with "Owner approved", so the desktop inbox classifies it as before.
 const OWNER_APPROVED_ON_IPHONE: &str = "Owner approved on the iPhone";
 const INVALIDATED: &str = "The vault was locked, or Apassy stopped, before the run started. The approval is not valid. Send the request again after the owner unlocks the vault.";
+
+fn owner_timeout(timeout: std::time::Duration) -> String {
+    format!(
+        "The owner did not decide in {:.1} seconds.",
+        timeout.as_secs_f32()
+    )
+}
 /// ADR 0025 §3: an agent has at most one waiting question.
 pub(super) const QUESTION_WAITING: &str = "Another question of this agent waits for the owner in Apassy (up to 5 minutes). Wait for that answer, then call again with the same request. The same request again joins the waiting question.";
 const QUESTION_SUPERSEDED: &str = "A newer call with the same request took over the waiting question. The answer goes to that call.";
@@ -1244,6 +1251,9 @@ fn run_inner(
         let Some(vault) = guard.as_mut().filter(|vault| !vault.is_locked()) else {
             return locked_response();
         };
+        if !super::operations::session_matches(vault.epoch()) {
+            return locked_response();
+        }
         let label = caller.label(request, vault);
         let agent = match caller.agent(vault, &label) {
             Ok(agent) => agent,
@@ -2081,10 +2091,7 @@ fn run_inner(
             )),
             ApprovalOutcome::TimedOut => Some((
                 "approval_timeout",
-                format!(
-                    "The owner did not decide in {:.1} seconds.",
-                    ctx.approval_timeout.as_secs_f32()
-                ),
+                owner_timeout(ctx.approval_timeout),
                 UseOutcome::TimedOut,
                 UseDecidedBy::Owner,
             )),
