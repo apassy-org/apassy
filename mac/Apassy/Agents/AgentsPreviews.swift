@@ -107,6 +107,3 @@ private struct AgentPreviewScene: View {
     AgentsPreview().preferredColorScheme(.dark)
 }
 #endif
-rg -n 'error:|warning:|passed after|Test run' /tmp/apassy-s4-swift.log | cut -c1-240 | tail -22
-tail -17 /tmp/apassy-s4-nextest.log
-git status --short

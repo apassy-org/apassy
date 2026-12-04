@@ -4,7 +4,7 @@ import SwiftUI
 
 struct AgentsRoot: View, AppDomain {
     static let isAvailable = true
-    @MainActor @Observable private final class Domain {
+    @MainActor @Observable fileprivate final class Domain {
         var model: AgentsModel?
     }
 
