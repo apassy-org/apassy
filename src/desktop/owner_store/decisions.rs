@@ -541,40 +541,27 @@ impl OwnerSession {
         expected: &OwnerAction,
         proof: OwnerProof,
     ) -> ModelResult<u64> {
-        let OwnerAction::RememberAnswer {
-            decision_id,
-            item_id,
-            project_key,
-            action,
-            codes,
-            ..
-        } = expected
-        else {
-            return Err(fail("invalid_request", "This is not a remembered answer."));
-        };
-        let mut vault = self.unlocked_for(proof, expected)?;
-        let refused = || {
-            fail(
+        if !matches!(expected, OwnerAction::RememberAnswer { .. }) {
+            return Err(crate::vault::answers::remember::RememberError::Invalid.into());
+        }
+        self.unlocked_for(proof, expected)?
+            .save_history_answer(expected)
+            .map_err(Into::into)
+    }
+}
+
+impl From<crate::vault::answers::remember::RememberError> for crate::owner::model::ModelError {
+    fn from(error: crate::vault::answers::remember::RememberError) -> Self {
+        use crate::vault::answers::remember::RememberError;
+        match error {
+            RememberError::Invalid => fail("invalid_request", "This is not a remembered answer."),
+            RememberError::AlreadySaved => fail("already_exists", "Already saved."),
+            RememberError::Changed => fail(
                 "conflict",
                 "This answer is no longer offered. Answer the next question.",
-            )
-        };
-        let answer = match crate::broker::next_time::later_answer(&vault, *decision_id) {
-            Ok(answer) => answer,
-            Err(crate::broker::next_time::NotOffered::Covered(_)) => {
-                return Err(fail("already_exists", "Already saved."));
-            }
-            Err(_) => return Err(refused()),
-        };
-        if answer.item_id != *item_id
-            || answer.project.key != *project_key
-            || answer.action != *action
-            || answer.codes.is_some() != *codes
-        {
-            return Err(refused());
+            ),
+            RememberError::Storage(error) => map_err(error),
         }
-        crate::broker::next_time::save(&mut vault, &answer, concat!("this ", crate::computer!()))
-            .map_err(map_err)
     }
 }
 

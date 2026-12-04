@@ -37,54 +37,10 @@ pub(crate) const HISTORY_ROWS: usize = 200;
 
 // ---- History. ----
 
-/// The segmented choice of History.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum HistoryFilter {
-    #[default]
-    All,
-    AskedYou,
-    Automatic,
-    Denied,
-}
-
-impl HistoryFilter {
-    pub(crate) const ALL: [Self; 4] = [Self::All, Self::AskedYou, Self::Automatic, Self::Denied];
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::AskedYou => "Asked You",
-            Self::Automatic => "Automatic",
-            Self::Denied => "Denied",
-        }
-    }
-
-    pub(crate) fn matches(self, outcome: &LogOutcome) -> bool {
-        match self {
-            Self::All => true,
-            Self::AskedYou => asked_you(outcome),
-            Self::Automatic => matches!(
-                outcome,
-                LogOutcome::AllowedByBouncer | LogOutcome::DeniedByBouncer
-            ),
-            Self::Denied => outcome.denied(),
-        }
-    }
-}
-
-/// The run asked you (you answered, or it waited and no answer came).
-pub(crate) fn asked_you(outcome: &LogOutcome) -> bool {
-    matches!(
-        outcome,
-        LogOutcome::AllowedByYou
-            | LogOutcome::AllowedOn(_)
-            | LogOutcome::DeniedByYou
-            | LogOutcome::DeniedOn(_)
-            | LogOutcome::NoAnswer
-            | LogOutcome::TimedOut
-            | LogOutcome::Invalidated
-    )
-}
+#[cfg(not(feature = "vault"))]
+pub(crate) use super::bouncer::demo_log::HistoryFilter;
+#[cfg(feature = "vault")]
+pub(crate) use crate::history::log::HistoryFilter;
 
 /// The state of History in both builds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

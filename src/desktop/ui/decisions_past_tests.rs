@@ -2,18 +2,23 @@
 //! "Details" on demand. Synthetic values only.
 
 use super::*;
+use crate::desktop::owner_check::OwnerRequest;
+use crate::history::act::Loosen;
+use crate::history::past::{NextAct as Act, NextRow};
+use crate::history::tests::{Decision, KEY};
+use crate::vault::answers::AnswerScope;
+use crate::vault::exceptions::ExceptionKind;
+use crate::vault::{DecidedBy, DecisionWhy, LoggedDecision};
+
 use crate::broker::action_kind::ActionKind;
 use crate::broker::approvals::OwnerCheck;
 use crate::contracts::CredentialKind;
 use crate::desktop::ui::owner_tests::{PASS, unlocked_app_with_item};
-use crate::vault::usage::{NewItemUse, UseDecidedBy, UseOutcome};
+use crate::vault::usage::{UseDecidedBy, UseOutcome};
 use crate::vault::{
-    Declaration, Environment, Field, ItemDraft, RequestSource, Reversibility, RiskLevel, Scope,
-    SecretValue,
+    Declaration, Environment, Field, ItemDraft, Reversibility, RiskLevel, Scope, SecretValue,
 };
 use tempfile::TempDir;
-
-const KEY: &str = "/synthetic/apassy/.git";
 
 struct Fixture {
     _dir: TempDir,
@@ -56,65 +61,12 @@ fn fixture() -> Fixture {
     }
 }
 
-/// One decision and the uses of its credentials, as the broker writes them.
-struct Decision<'a> {
-    items: Vec<u64>,
-    asked: bool,
-    decided_by: DecidedBy,
-    decision: LoggedDecision,
-    why: DecisionWhy,
-    flags: &'a [&'a str],
-    note: &'a str,
-    /// The generalized command of a run that a remembered pattern allowed.
-    pattern: &'a str,
-    /// The variables of the run.
-    env_names: Vec<String>,
-}
-
-impl Decision<'_> {
-    /// A question about the credential that nobody answered, and that offered "Allow
-    /// changes in apassy".
-    fn unanswered(item: u64) -> Self {
-        Self {
-            items: vec![item],
-            asked: true,
-            decided_by: DecidedBy::NoAnswer,
-            decision: LoggedDecision::Deny,
-            why: DecisionWhy {
-                reason: "ForeignProject".to_owned(),
-                offered: "in_project:change".to_owned(),
-                ..DecisionWhy::default()
-            },
-            flags: &[],
-            note: "\"Guarded key\" is declared for the project \"platform\", not for \"apassy\".",
-            pattern: "",
-            env_names: vec!["SYNTH_SENTRY_KEY".to_owned()],
-        }
-    }
-}
-
 fn record(fx: &mut Fixture, decision: Decision<'_>) -> u64 {
-    let outcome = match (decision.decision, decision.decided_by) {
-        (LoggedDecision::Allow, _) => UseOutcome::Allowed,
-        (_, DecidedBy::Owner) => UseOutcome::Denied,
-        (_, DecidedBy::NoAnswer) if decision.why.code == "approval_invalidated" => {
-            UseOutcome::Refused
-        }
-        (_, DecidedBy::NoAnswer) => UseOutcome::TimedOut,
-        _ => UseOutcome::Refused,
-    };
-    let by = if outcome == UseOutcome::Refused {
-        UseDecidedBy::Rule
-    } else {
-        match decision.decided_by {
-            DecidedBy::Owner | DecidedBy::NoAnswer => UseDecidedBy::Owner,
-            DecidedBy::Answer => UseDecidedBy::Answer,
-            DecidedBy::Pattern => UseDecidedBy::Pattern,
-            DecidedBy::Rule => UseDecidedBy::Rule,
-            DecidedBy::Model => UseDecidedBy::Bouncer,
-        }
-    };
-    record_with_use(fx, decision, Some((outcome, by)))
+    fx.app
+        .host
+        .session
+        .with_vault(|vault| crate::history::tests::record(vault, fx.agent, decision))
+        .expect("open")
 }
 
 fn record_with_use(
@@ -122,60 +74,11 @@ fn record_with_use(
     decision: Decision<'_>,
     use_result: Option<(UseOutcome, UseDecidedBy)>,
 ) -> u64 {
-    let agent = fx.agent;
     fx.app
         .host
         .session
         .with_vault(|vault| {
-            let entry = DecisionEntry {
-                at: crate::broker::learning::now(),
-                agent_id: agent,
-                agent_name: "Claude Code".to_owned(),
-                project_dir: "/synthetic/apassy".to_owned(),
-                cwd_rel: ".".to_owned(),
-                items: decision.items.clone(),
-                user_request: "Check the Sentry releases.".to_owned(),
-                user_request_source: RequestSource::Host,
-                command: vec!["sentry-cli".to_owned(), "releases".to_owned()],
-                purpose: "Check the releases.".to_owned(),
-                env_names: decision.env_names.clone(),
-                declarations: Vec::new(),
-                rule_flags: decision.flags.iter().map(|f| (*f).to_owned()).collect(),
-                known_safe: false,
-                model_facts: Vec::new(),
-                pattern: decision.pattern.to_owned(),
-                grant_asks: false,
-                asked: decision.asked,
-                decision: decision.decision,
-                decided_by: decision.decided_by,
-                remembered: false,
-                policy: "apassy-bouncer-v9".to_owned(),
-                note: decision.note.to_owned(),
-                instruction: String::new(),
-            }
-            .with_why(&decision.why);
-            let id = vault.record_decision(&entry).expect("decision");
-            if let Some((outcome, decided_by)) = use_result {
-                for item in &decision.items {
-                    vault
-                        .record_item_use(&NewItemUse {
-                            item_id: *item,
-                            agent_id: Some(agent),
-                            agent_name: "Claude Code".to_owned(),
-                            project_key: KEY.to_owned(),
-                            project_label: "apassy".to_owned(),
-                            action: ActionKind::Change,
-                            command_summary: "run sentry-cli releases".to_owned(),
-                            hosts: vec!["sentry.io".to_owned()],
-                            outcome,
-                            decided_by,
-                            answered_on: String::new(),
-                            decision_log_id: Some(id),
-                        })
-                        .expect("use");
-                }
-            }
-            id
+            crate::history::tests::record_with_use(vault, fx.agent, decision, use_result)
         })
         .expect("open")
 }
@@ -335,7 +238,7 @@ fn always_ask_and_never_act_at_once_and_remove_asks_for_the_check() {
             "Never give Guarded key to Claude Code"
         ]
     );
-    assert_eq!(standing.buttons[1].style, Style::DestructiveBordered);
+    assert_eq!(standing.buttons[1].role, ButtonRole::Destructive);
     press(&mut fx, &standing.buttons[0].act);
     assert!(fx.app.owner.check.is_none(), "stricter: no check");
     assert_eq!(
@@ -612,15 +515,7 @@ fn acts(past: &Past) -> Vec<(&'static str, &Act)> {
 
 /// A button that gives authority back: it opens an owner check that loosens.
 fn loosens(act: &Act) -> bool {
-    matches!(
-        act,
-        Act::Ask(request) if matches!(
-            **request,
-            OwnerRequest::RememberAnswer { .. }
-                | OwnerRequest::AlwaysAskOff { .. }
-                | OwnerRequest::RemoveAgentException { .. }
-        )
-    )
+    matches!(act, Act::Loosen(_))
 }
 
 fn pattern_key(agent: u64, project: &str, item: u64, template: &str) -> crate::vault::PatternKey {
@@ -871,7 +766,7 @@ fn codes_old_rows_and_why_nothing_is_remembered_read_in_plain_words() {
     );
     assert!(matches!(
         &allow.buttons[0].act,
-        Act::Ask(request) if matches!(**request, OwnerRequest::RememberAnswer { codes: true, .. })
+        Act::Loosen(Loosen::RememberAnswer { codes: true, .. })
     ));
     // Rows from before the words: the kind comes from the columns.
     let old_flagged = record(

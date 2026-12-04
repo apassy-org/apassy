@@ -14,6 +14,14 @@
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+#[cfg(not(feature = "vault"))]
+#[path = "../../history/log.rs"]
+pub(super) mod demo_log;
+#[cfg(feature = "vault")]
+pub(crate) use crate::history::log::{LogKind, LogOutcome, clip};
+#[cfg(not(feature = "vault"))]
+pub(crate) use demo_log::{LogKind, LogOutcome, clip};
+
 /// The window of the Overview: the last 7 × 24 hours.
 pub(crate) const WEEK: u64 = 7 * DAY;
 pub(crate) const DAY: u64 = 86_400;
@@ -30,10 +38,6 @@ pub(crate) const REFRESH_MIN: f64 = 2.0;
 /// Without a change that the window can see (a run that the bouncer allowed by itself
 /// changes nothing in memory), the cache computes again after this many seconds.
 pub(crate) const REFRESH_IDLE: f64 = 10.0;
-/// The rows of Logs per page of this Mac (the "Load More" step).
-pub(crate) const LOG_PAGE: usize = 200;
-/// The longest name of a Mac, an agent, or a credential in a row.
-const SHOWN_NAME: usize = 40;
 /// The vault's token end of a remote agent of the MCP authorization flow
 /// (`crate::node::NO_TOKEN_EXPIRY`, 9999-12-31T23:59:59Z): it has no end, so no page
 /// shows it as a date.
@@ -282,22 +286,6 @@ pub(crate) fn local_offset(now: u64) -> i64 {
     {
         let _ = now;
         0
-    }
-}
-
-/// A name cut to [`SHOWN_NAME`] characters, with control characters as `?`.
-pub(crate) fn clip(name: &str) -> String {
-    let clean: String = name
-        .trim()
-        .chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect();
-    if clean.chars().count() <= SHOWN_NAME {
-        clean
-    } else {
-        let mut cut: String = clean.chars().take(SHOWN_NAME - 1).collect();
-        cut.push('…');
-        cut
     }
 }
 
@@ -644,150 +632,6 @@ pub(crate) enum Severity {
 // ---- Logs. ----
 
 /// What happened in one row of Logs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum LogKind {
-    Run,
-    /// An agent request refused before it had a decision-log entry.
-    Request,
-    MailTask,
-    Connect,
-    Disconnect,
-    RemoteAccessOn,
-    RemoteAccessOff,
-}
-
-impl LogKind {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Run => "Run",
-            Self::Request => "Request",
-            Self::MailTask => "Mail task",
-            Self::Connect => "Connect",
-            Self::Disconnect => "Disconnect",
-            Self::RemoteAccessOn => "Remote access on",
-            Self::RemoteAccessOff => "Remote access off",
-        }
-    }
-
-    pub(crate) fn is_connection(self) -> bool {
-        matches!(
-            self,
-            Self::Connect | Self::Disconnect | Self::RemoteAccessOn | Self::RemoteAccessOff
-        )
-    }
-
-    /// The kind of an activity line of the node (U2b writes them), or `None` for any
-    /// other line.
-    pub(crate) fn of_operation(operation: &str) -> Option<Self> {
-        match operation.trim() {
-            "remote agent connected" => Some(Self::Connect),
-            "agent disconnected" => Some(Self::Disconnect),
-            "remote access on" => Some(Self::RemoteAccessOn),
-            "remote access off" => Some(Self::RemoteAccessOff),
-            _ => None,
-        }
-    }
-}
-
-/// How a row of Logs ended, in the words of the mockup.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum LogOutcome {
-    AllowedByBouncer,
-    AllowedByYou,
-    /// Allowed on another device: "Allowed on iPhone".
-    AllowedOn(String),
-    DeniedByYou,
-    DeniedOn(String),
-    /// An old access request has a denial but no reliable actor.
-    Denied,
-    DeniedByBouncer,
-    /// The broker refused the agent token: it expired. "Reconnect…" gives a new one.
-    TokenExpired,
-    NoAnswer,
-    TimedOut,
-    Invalidated,
-    AnotherQuestionPending,
-    /// An activity row has no structured reason or actor for its failure.
-    NotAllowed,
-    Failed,
-    WaitsForYou,
-    /// A change that you made: remote access, a disconnect.
-    ByYou,
-}
-
-impl LogOutcome {
-    pub(crate) fn text(&self) -> String {
-        match self {
-            Self::AllowedByBouncer => "Allowed by bouncer".to_owned(),
-            Self::AllowedByYou => "Allowed by you".to_owned(),
-            Self::AllowedOn(device) => format!("Allowed on {device}"),
-            Self::DeniedByYou => "Denied by you".to_owned(),
-            Self::DeniedOn(device) => format!("Denied on {device}"),
-            Self::Denied => "Denied".to_owned(),
-            Self::DeniedByBouncer => "Refused by policy".to_owned(),
-            Self::TokenExpired => "Token expired".to_owned(),
-            Self::NoAnswer => "No answer".to_owned(),
-            Self::TimedOut => "Timed out".to_owned(),
-            Self::Invalidated => "Request invalidated".to_owned(),
-            Self::AnotherQuestionPending => "Another question was pending".to_owned(),
-            Self::NotAllowed => "Not allowed".to_owned(),
-            Self::Failed => "Request failed".to_owned(),
-            Self::WaitsForYou => "Waits for you".to_owned(),
-            Self::ByYou => "By you".to_owned(),
-        }
-    }
-
-    pub(crate) fn denied(&self) -> bool {
-        matches!(
-            self,
-            Self::DeniedByYou
-                | Self::DeniedOn(_)
-                | Self::DeniedByBouncer
-                | Self::Denied
-                | Self::TokenExpired
-        )
-    }
-
-    /// The outcome of a decision: `allowed`, whether it asked you, who decided
-    /// (`rule`, `model`, `pattern`, `answer`, `bouncer`, `owner`, `no_answer`), and the
-    /// device that answered ("" or this Mac: you, on this Mac).
-    pub(crate) fn of_decision(allowed: bool, decided_by: &str, answered_on: &str) -> Self {
-        let outcome = if decided_by == "timed_out" {
-            crate::decision_log::DecisionOutcome::TimedOut
-        } else {
-            crate::decision_log::DecisionOutcome::of_decision(allowed, decided_by, "")
-        };
-        Self::of_outcome(outcome, decided_by, answered_on)
-    }
-
-    /// Keep stored and feed outcomes distinct from who answered. Older no-answer
-    /// records remain neutral because they do not identify a timeout or cancellation.
-    pub(crate) fn of_outcome(
-        outcome: crate::decision_log::DecisionOutcome,
-        decided_by: &str,
-        answered_on: &str,
-    ) -> Self {
-        use crate::decision_log::DecisionOutcome;
-        let device = answered_on.trim();
-        let elsewhere = (!device.is_empty()).then(|| clip(device));
-        match outcome {
-            DecisionOutcome::TimedOut => Self::TimedOut,
-            DecisionOutcome::Invalidated => Self::Invalidated,
-            DecisionOutcome::Unanswered | DecisionOutcome::Unknown => Self::NoAnswer,
-            DecisionOutcome::QuestionWaiting => Self::AnotherQuestionPending,
-            DecisionOutcome::Denied if decided_by == "owner" => {
-                elsewhere.map_or(Self::DeniedByYou, Self::DeniedOn)
-            }
-            DecisionOutcome::Denied => Self::DeniedByBouncer,
-            DecisionOutcome::Refused => Self::DeniedByBouncer,
-            DecisionOutcome::Allowed if decided_by == "owner" => {
-                elsewhere.map_or(Self::AllowedByYou, Self::AllowedOn)
-            }
-            DecisionOutcome::Allowed => Self::AllowedByBouncer,
-        }
-    }
-}
-
 /// Where a row of Logs comes from, for its key and for a notification.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum LogSource {

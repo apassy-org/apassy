@@ -11,14 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use eframe::egui;
 
 use super::bouncer::{
-    self, AgentLine, AgentRef, BouncerData, ConnectLine, DayBar, DeviceScope, EnvStats, LOG_PAGE,
-    LogEvent, LogKind, LogOutcome, LogSource, ProductionUse, ProxyRow, RemoteAccessWord, WEEK,
+    self, AgentLine, AgentRef, BouncerData, ConnectLine, DayBar, DeviceScope, EnvStats, LogEvent,
+    LogKind, LogOutcome, LogSource, ProductionUse, ProxyRow, RemoteAccessWord, WEEK,
 };
 use super::kit;
 use crate::broker::approvals::PendingRun;
-use crate::broker::reasons;
 use crate::desktop::DesktopApp;
 use crate::desktop::remote_feeds::{self, RemoteFeedState, RemoteMac};
+use crate::history::log::{self, LocalEvent, LocalSource};
 use crate::questions::feed::{Feed, FeedAgent};
 
 /// The connect requests that wait on this Mac now, oldest first (memory of the node only:
@@ -149,71 +149,19 @@ pub(super) fn load(
     data.agent_answer_p50 = agent_medians(&local.rows, since);
     data.production = production_uses(&local.rows, since, &this_name);
     data.more_events = local.more;
-    for row in &local.rows {
-        let kind = reasons::kind_of(&row.why, &row.decided_by, &row.flags);
-        let short = reasons::words(kind, &row.flags, &row.why.code).short;
-        if !short.is_empty() {
-            data.reasons.insert(row.decision_log_id, short.to_owned());
-        }
-        data.events.push(LogEvent {
-            source: LogSource::Decision(row.decision_log_id),
-            at: row.at,
-            env: DeviceScope::ThisMac,
-            env_name: this_name.clone(),
-            agent: Some(bouncer::clip(&row.agent_name)),
-            remote_agent: local.cloud.contains(&row.agent_id),
-            kind: if row.why.reason == "MailTask" {
-                LogKind::MailTask
-            } else {
-                LogKind::Run
-            },
-            credential: Some(bouncer::clip(&row.item_name)),
-            production: row.production,
-            project: row.project.clone(),
-            outcome: LogOutcome::of_outcome(row.outcome_kind(), &row.decided_by, &row.answered_on),
-            relay_run: row.relay_run,
-            command: String::new(),
-        });
+    let (events, reasons) = log::decision_events(&local.rows, &local.cloud);
+    data.reasons = reasons;
+    data.events
+        .extend(events.into_iter().map(|e| local_event(e, &this_name)));
+    if let Some((events, more)) = app
+        .host
+        .session
+        .with_vault(|vault| log::access_request_events(vault, pages, &local.cloud))
+    {
+        data.events
+            .extend(events.into_iter().map(|e| local_event(e, &this_name)));
+        data.more_events |= more;
     }
-    // A click on Deny for an access card changes access_request itself. It has never
-    // required an activity/decision row, so project its existing durable state by ID.
-    let _ = app.host.session.with_vault(|vault| {
-        let mut before = None;
-        let mut more_requests = false;
-        for _ in 0..pages {
-            let rows = vault
-                .denied_access_requests(before, LOG_PAGE)
-                .unwrap_or_default();
-            let more = rows.len() >= LOG_PAGE;
-            more_requests = more;
-            before = rows.last().map(|row| (row.at, row.id));
-            for row in rows {
-                data.events.push(LogEvent {
-                    source: LogSource::AccessRequest(row.id),
-                    at: row.at,
-                    env: DeviceScope::ThisMac,
-                    env_name: this_name.clone(),
-                    agent: Some(bouncer::clip(&row.agent_name)),
-                    remote_agent: local.cloud.contains(&row.agent_id),
-                    kind: LogKind::Request,
-                    credential: Some(bouncer::clip(&row.item_name)),
-                    production: false,
-                    project: bouncer::clip(&row.project),
-                    outcome: if row.owner_answered {
-                        LogOutcome::of_decision(false, "owner", &row.answered_on)
-                    } else {
-                        LogOutcome::Denied
-                    },
-                    relay_run: None,
-                    command: "Request for credential access".to_owned(),
-                });
-            }
-            if !more {
-                break;
-            }
-        }
-        data.more_events |= more_requests;
-    });
     for run in pending {
         let question = &run.question;
         data.events.push(LogEvent {
@@ -257,59 +205,16 @@ pub(super) fn load(
             command: String::new(),
         });
     }
-    let selected_activity = app.ui.logs.activity_id();
-    for row in app
+    let activity = app
         .host
         .session
         .activity(crate::vault::MAX_ACTIVITY_ROWS)
-        .unwrap_or_default()
-    {
-        let kind = LogKind::of_operation(&row.operation);
-        // Most run activity repeats a decision. These specific request failures never
-        // create one, so retain them without matching unrelated rows by time or name.
-        let request_only = activity_only_refusal(&row);
-        if kind.is_none() && !request_only && selected_activity != Some(row.id) {
-            continue;
-        }
-        let kind = kind.unwrap_or(if request_only {
-            LogKind::Request
-        } else {
-            LogKind::Run
-        });
-        let agent = (!row.agent.trim().is_empty()
-            && !matches!(kind, LogKind::RemoteAccessOn | LogKind::RemoteAccessOff))
-        .then(|| bouncer::clip(&row.agent));
-        data.events.push(LogEvent {
-            source: LogSource::Activity(row.id),
-            at: row.at,
-            env: DeviceScope::ThisMac,
-            env_name: this_name.clone(),
-            agent,
-            remote_agent: matches!(kind, LogKind::Connect | LogKind::Disconnect),
-            kind,
-            credential: matches!(kind, LogKind::Run | LogKind::Request)
-                .then(|| bouncer::clip(&row.item)),
-            production: false,
-            project: String::new(),
-            outcome: match (kind, row.decision) {
-                (LogKind::Run, crate::vault::ActivityDecision::Allow) => {
-                    LogOutcome::AllowedByBouncer
-                }
-                (LogKind::Run, crate::vault::ActivityDecision::Deny) => LogOutcome::NotAllowed,
-                (LogKind::Run, _) => LogOutcome::Failed,
-                (LogKind::Request, _) if token_expired(&row.reason) => LogOutcome::TokenExpired,
-                (LogKind::Request, _) => LogOutcome::DeniedByBouncer,
-                (LogKind::Connect, _) => LogOutcome::AllowedByYou,
-                _ => LogOutcome::ByYou,
-            },
-            relay_run: None,
-            command: if request_only {
-                format!("{}\n{}", row.operation, row.reason)
-            } else {
-                String::new()
-            },
-        });
-    }
+        .unwrap_or_default();
+    data.events.extend(
+        log::activity_events(&activity, app.ui.logs.activity_id())
+            .into_iter()
+            .map(|e| local_event(e, &this_name)),
+    );
 
     // The other Macs: their feeds, read-only.
     for mac in &app.remote_macs {
@@ -352,30 +257,26 @@ pub(super) fn load(
     data
 }
 
-/// Only failures whose writers do not also write a decision. Activity has no decision
-/// foreign key: broad denial matching would duplicate real owner answers and could
-/// attribute a timeout to a refusal. Keep the broker's authentication messages exact.
-fn activity_only_refusal(row: &crate::desktop::owner_store::AgentActivityRow) -> bool {
-    if row.decision != crate::vault::ActivityDecision::Deny {
-        return false;
+fn local_event(event: LocalEvent, name: &str) -> LogEvent {
+    LogEvent {
+        source: match event.source {
+            LocalSource::Decision(id) => LogSource::Decision(id),
+            LocalSource::Activity(id) => LogSource::Activity(id),
+            LocalSource::AccessRequest(id) => LogSource::AccessRequest(id),
+        },
+        at: event.at,
+        env: DeviceScope::ThisMac,
+        env_name: name.to_owned(),
+        agent: event.agent,
+        remote_agent: event.remote_agent,
+        kind: event.kind,
+        credential: event.credential,
+        production: event.production,
+        project: event.project,
+        outcome: event.outcome,
+        relay_run: event.relay_run,
+        command: event.command,
     }
-    matches!(
-        row.operation.as_str(),
-        "request access" | "request scoped access" | "mail task access"
-    ) || matches!(
-        row.reason.as_str(),
-        "The token is not valid or the agent is revoked."
-            | "The cloud agent is revoked or not in this vault."
-    ) || token_expired(&row.reason)
-}
-
-/// The broker refused an expired token (`src/broker/decide.rs`, `src/broker/run.rs`):
-/// of an agent of this Mac, or of a remote agent. Keep the messages exact.
-pub(super) fn token_expired(reason: &str) -> bool {
-    reason
-        == "The token of the remote agent expired. Connect the agent again: give it the MCP address of Bouncer > Agents."
-        || (reason.starts_with("The agent token expired on ")
-            && reason.ends_with(". Rotate the token in Agents."))
 }
 
 /// The agents and the runs of one other Mac from its feed.
@@ -627,19 +528,7 @@ impl LocalRead {
                 read.own.insert(device.uuid);
             }
         }
-        // The newest rows, one page of `LOG_PAGE` after the other.
-        let mut before = None;
-        for _ in 0..pages {
-            let page = vault
-                .bouncer_log(before, LOG_PAGE, project)
-                .unwrap_or_default();
-            read.more = page.len() >= LOG_PAGE;
-            before = page.last().map(|row| row.decision_log_id);
-            read.rows.extend(page);
-            if !read.more {
-                break;
-            }
-        }
+        (read.rows, read.more) = log::decision_rows(vault, pages, project);
         for row in &read.rows {
             let projects = read.projects_of.entry(row.agent_id).or_default();
             if !row.project.is_empty() && !projects.contains(&row.project) {

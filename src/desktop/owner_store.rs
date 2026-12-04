@@ -2114,7 +2114,7 @@ impl OwnerSession {
 }
 
 /// Activity rows with item names. A deleted item keeps its number.
-fn activity_rows(vault: &Vault, records: Vec<ActivityRecord>) -> Vec<AgentActivityRow> {
+pub(crate) fn activity_rows(vault: &Vault, records: Vec<ActivityRecord>) -> Vec<AgentActivityRow> {
     records
         .into_iter()
         .map(|record| {

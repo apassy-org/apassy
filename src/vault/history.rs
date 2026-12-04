@@ -337,6 +337,23 @@ pub(super) fn prune_activity_links(conn: &Connection) -> VaultResult<()> {
 }
 
 impl Vault {
+    /// The newest IDs of the three sources of the local History list.
+    #[cfg(feature = "host")]
+    pub(crate) fn history_max_ids(&self) -> VaultResult<[u64; 3]> {
+        let conn = self.conn_ref()?;
+        let max = |sql| {
+            let id = conn
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .map_err(|_| err(VaultErrorKind::Storage))?;
+            u64::try_from(id).map_err(|_| err(VaultErrorKind::Storage))
+        };
+        Ok([
+            max("SELECT COALESCE(MAX(id), 0) FROM decision_log")?,
+            max("SELECT COALESCE(MAX(id), 0) FROM access_request WHERE state = 'denied'")?,
+            max("SELECT COALESCE(MAX(id), 0) FROM activity")?,
+        ])
+    }
+
     /// The history of one item, newest first.
     pub fn item_events(&self, item_id: u64, limit: usize) -> VaultResult<Vec<ItemEvent>> {
         let item = to_sql_id(item_id)?;
