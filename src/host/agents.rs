@@ -33,7 +33,7 @@ use crate::vault::{
 const SANDBOX: &str = "apassy-sandbox";
 const SANDBOX_TITLE: &str = "Sandbox test";
 const SANDBOX_NOTES: &str = "Synthetic value for the Apassy setup test.";
-const SANDBOX_ENV: &str = "APASSY_SANDBOX_TEST";
+const SANDBOX_ENV: &str = "SANDBOX_TEST_TOKEN";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const POLL_LIMIT: Duration = Duration::from_secs(15 * 60);
 const TOKEN_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -188,6 +188,12 @@ pub struct AgentDetail {
     prompt: String,
     projects: Vec<ProjectRow>,
     exceptions: Vec<ExceptionRow>,
+}
+
+struct Snapshot {
+    agents: Vec<AgentSummary>,
+    activity: BTreeMap<u64, Activity>,
+    epoch: [u8; 32],
 }
 
 #[derive(Default)]
@@ -357,7 +363,11 @@ impl AgentDesk {
     }
 
     pub fn list(&self) -> Result<AgentList> {
-        let (agents, mut activity, epoch) = self.read(None)?;
+        let Snapshot {
+            agents,
+            mut activity,
+            epoch,
+        } = self.read(None)?;
         let connections = Connections::read(self.paths.as_ref());
         let agents: Vec<_> = agents
             .into_iter()
@@ -402,7 +412,11 @@ impl AgentDesk {
     }
 
     pub fn detail(&self, id: u64) -> Result<AgentDetail> {
-        let (agents, mut activity, epoch) = self.read(Some(id))?;
+        let Snapshot {
+            agents,
+            mut activity,
+            epoch,
+        } = self.read(Some(id))?;
         let agent = agents
             .into_iter()
             .next()
@@ -456,7 +470,7 @@ impl AgentDesk {
             checklist,
             first_request: activity.first,
             prompt: format!(
-                "Run the Apassy sandbox test: in the folder {}, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$APASSY_SANDBOX_TEST\" && echo ok",
+                "Run the Apassy sandbox test: in the folder {}, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$SANDBOX_TEST_TOKEN\" && echo ok",
                 self.sandbox.display(),
             ),
             projects,
@@ -465,7 +479,7 @@ impl AgentDesk {
     }
 
     pub fn remove(&self, id: u64) -> Result<Removed> {
-        let setups = lock(&self.setups);
+        let mut setups = lock(&self.setups);
         if setups
             .slot
             .as_ref()
@@ -480,19 +494,19 @@ impl AgentDesk {
             vault.revoke_agent(id)?;
             Ok(vault.epoch())
         })?;
+        // A token that has not been read must not be shown after revocation.
+        if let Some(slot) = setups
+            .slot
+            .as_mut()
+            .filter(|slot| slot.agent_id == Some(id) && slot.epoch == epoch)
+        {
+            slot.token = None;
+        }
         drop(setups);
         let denied = self
             .approvals
             .as_ref()
             .map_or(0, |queue| queue.deny_agent(id, epoch));
-        // A token that has not been read must not be shown after revocation.
-        if let Some(slot) = lock(&self.setups)
-            .slot
-            .as_mut()
-            .filter(|slot| slot.agent_id == Some(id))
-        {
-            slot.token = None;
-        }
         (self.waker)(Topic::Agents);
         Ok(Removed {
             removed: id,
@@ -503,7 +517,7 @@ impl AgentDesk {
     pub fn add(&self, host: AgentHost, name: Option<&str>) -> Result<SetupStarted> {
         let epoch = with_vault(&self.vault, |vault| Ok(vault.epoch()))?;
         let name = name.unwrap_or_else(|| host.agent_name()).trim();
-        if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+        if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
             return Err(AgentError::new("invalid_input", "Type a valid agent name."));
         }
         let mut setups = lock(&self.setups);
@@ -690,17 +704,18 @@ impl AgentDesk {
         Ok(())
     }
 
-    fn read(
-        &self,
-        only: Option<u64>,
-    ) -> Result<(Vec<AgentSummary>, BTreeMap<u64, Activity>, [u8; 32])> {
+    fn read(&self, only: Option<u64>) -> Result<Snapshot> {
         let (agents, epoch) = with_vault(&self.vault, |vault| {
             let mut agents = local_agents(vault)?;
             agents.retain(|agent| only.is_none_or(|id| id == agent.id));
             Ok((agents, vault.epoch()))
         })?;
         if agents.is_empty() {
-            return Ok((agents, BTreeMap::new(), epoch));
+            return Ok(Snapshot {
+                agents,
+                activity: BTreeMap::new(),
+                epoch,
+            });
         }
         let created: BTreeMap<_, _> = agents
             .iter()
@@ -731,7 +746,11 @@ impl AgentDesk {
                 }
             }
         }
-        Ok((agents, activity, epoch))
+        Ok(Snapshot {
+            agents,
+            activity,
+            epoch,
+        })
     }
 
     fn checklist(
@@ -1027,22 +1046,36 @@ impl SetupWork {
             let (agent, token) =
                 OwnerSession::register_setup_agent_in(vault, &self.name, true, proof)
                     .map_err(|error| AgentError::new("setup_failed", error.message))?;
-            let result = ensure_sandbox(vault, &self.sandbox).and_then(|()| {
-                if let Some((host, paths)) = managed {
-                    let token = SecretText::new(token.expose().to_owned());
-                    write::stage_native(
-                        paths,
-                        host,
-                        self.socket.as_deref(),
-                        &token,
-                        &agent.id.to_string(),
-                    )
-                    .map_err(|error| config_failure(error.code.unwrap_or("failed")))?;
-                    Ok(None)
-                } else {
-                    Ok(Some(Zeroizing::new(token.expose().to_owned())))
-                }
-            });
+            let result = if let Some((host, paths)) = managed {
+                let token = SecretText::new(token.expose().to_owned());
+                let mut sandbox_error = None;
+                write::stage_native(
+                    paths,
+                    host,
+                    self.socket.as_deref(),
+                    &token,
+                    &agent.id.to_string(),
+                    || {
+                        ensure_sandbox(vault, &self.sandbox).map_err(|error| {
+                            sandbox_error = Some(error);
+                            crate::agent_hosts::SetupError::new("Cannot prepare the sandbox.")
+                                .at_stage("sandbox_failed")
+                        })
+                    },
+                )
+                .map(|()| None)
+                .map_err(|error| {
+                    let reason = error.code.unwrap_or("failed");
+                    if reason == "sandbox_failed" {
+                        sandbox_error.unwrap_or_else(AgentError::sandbox_failure)
+                    } else {
+                        config_failure(reason)
+                    }
+                })
+            } else {
+                ensure_sandbox(vault, &self.sandbox)
+                    .map(|()| Some(Zeroizing::new(token.expose().to_owned())))
+            };
             match result {
                 Ok(token) => Ok((agent.id, token)),
                 Err(error) => {
@@ -1116,13 +1149,13 @@ fn ensure_sandbox(vault: &mut Vault, folder: &Path) -> Result<()> {
         notes: SANDBOX_NOTES.into(),
         tags: Vec::new(),
         fields: vec![Field {
-            name: "key".into(),
+            name: "token".into(),
             secret: true,
             value: SecretValue::new(value),
         }],
     })?;
     let configured = vault
-        .set_env_binding(item.id, SANDBOX_ENV, "key")
+        .set_env_binding(item.id, SANDBOX_ENV, "token")
         .and_then(|()| {
             vault
                 .save_declaration(

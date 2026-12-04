@@ -16,23 +16,26 @@ use std::path::PathBuf;
 use super::args::{Args, usage};
 use super::terminal;
 use super::{Cli, Failure, Outcome};
-use crate::agent_hosts::{SetupError, SetupHost as Host, SetupPaths};
 pub use crate::agent_hosts::sibling;
-use crate::agent_hosts::write::{
-    claude_server_present, claude_timeout, codex_section, codex_section_present, hook_entry,
-    managed_token, merge_hook, merge_hook_checked, migrate_codex_timeout, quote, read_optional_config,
-    writable_destination,
-};
 #[cfg(feature = "vault")]
 use crate::agent_hosts::write::stage_connection;
 #[cfg(all(test, feature = "vault"))]
-use crate::agent_hosts::write::{apply_files_checked, codex_append_is_valid};
+use crate::agent_hosts::write::{apply_files_checked, codex_append_is_valid, write_wrapper};
+use crate::agent_hosts::write::{
+    claude_server_present, claude_timeout, codex_section, codex_section_present, hook_entry,
+    managed_token, merge_hook, merge_hook_checked, migrate_codex_timeout, quote,
+    read_optional_config, writable_destination,
+};
+use crate::agent_hosts::{SetupError, SetupHost as Host, SetupPaths};
 use crate::owner::wire::{Command, Data, SecretText};
 
 impl From<SetupError> for Failure {
     fn from(error: SetupError) -> Self {
         match error.code {
-            Some(code) => Self::App { code: code.to_owned(), message: error.message },
+            Some(code) => Self::App {
+                code: code.to_owned(),
+                message: error.message,
+            },
             None => Self::Other(error.message),
         }
     }
@@ -400,10 +403,12 @@ fn run_host(cli: &Cli, mut args: Args, stages: &mut Vec<&'static str>) -> Outcom
         &paths,
         host,
         &mcp,
-        hook.as_deref().ok_or_else(|| Failure::Other("Missing hook.".into()))?,
+        hook.as_deref()
+            .ok_or_else(|| Failure::Other("Missing hook.".into()))?,
         &token,
         identity.as_deref(),
-    ).map_err(Into::into);
+    )
+    .map_err(Into::into);
     #[cfg(not(feature = "vault"))]
     let result: Outcome = Err(Failure::Other(
         "Connection setup requires a vault-enabled build.".into(),
@@ -697,7 +702,7 @@ mod tests {
         let program = Path::new("/tmp/App space/mcp");
         assert!(managed_token(&file, program).unwrap().is_none());
         let token = SecretText::new("apassy_agt_synthetic'quote".into());
-        write_wrapper(&file, program, &token).unwrap();
+        write_wrapper(&file, program, &token, None, None).unwrap();
         assert_eq!(
             managed_token(&file, program).unwrap().unwrap().expose(),
             token.expose()
@@ -919,7 +924,7 @@ mod tests {
         ] {
             assert!(original.parse::<toml_edit::DocumentMut>().is_ok());
             let failure = codex_section_present(original, &expected).unwrap_err();
-            assert_eq!(status_code(&Err(failure)), "config_conflict");
+            assert_eq!(status_code(&Err(failure.into())), "config_conflict");
         }
     }
 
@@ -998,7 +1003,7 @@ mod tests {
             Failure::Other("apassy_agt_canary-secret".to_owned()),
             "config_write",
         );
-        assert_eq!(status_code(&Err(failure)), "config_write");
+        assert_eq!(status_code(&Err(failure.into())), "config_write");
         assert_eq!(
             status_code(&Err(Failure::App {
                 code: "apassy_agt_canary-secret".to_owned(),
@@ -1026,15 +1031,15 @@ mod tests {
         ] {
             fs::write(&hooks, original).unwrap();
             let failure = merge_hook(&hooks, wrapper).unwrap_err();
-            assert_eq!(status_code(&Err(failure)), code);
+            assert_eq!(status_code(&Err(failure.into())), code);
             assert_eq!(fs::read_to_string(&hooks).unwrap(), original);
         }
         assert_eq!(
-            status_code(&Err(merge_hook(dir.path(), wrapper).unwrap_err())),
+            status_code(&Err(merge_hook(dir.path(), wrapper).unwrap_err().into())),
             "hooks_read"
         );
         assert_eq!(
-            status_code(&Err(read_optional_config(dir.path()).unwrap_err())),
+            status_code(&Err(read_optional_config(dir.path()).unwrap_err().into())),
             "config_read"
         );
     }
@@ -1048,12 +1053,16 @@ mod tests {
             &wrapper,
             Path::new("/Applications/Apassy.app/Contents/MacOS/apassy-mcp"),
             &token,
+            None,
+            None,
         )
         .expect("write");
         let text = fs::read_to_string(&wrapper).expect("read");
         assert!(
             text.contains("APASSY_AGENT_TOKEN='apassy_agt_it'\\''s-a-canary' exec"),
             "{text}"
+            None,
+            None,
         );
         let mode = fs::metadata(&wrapper).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
@@ -1072,6 +1081,8 @@ mod tests {
         fs::write(
             &settings,
             r#"{"model":"opus","hooks":{"Stop":[{"hooks":[]}]}}"#,
+            None,
+            None,
         )
         .expect("write");
         let wrapper = Path::new("/Users/me/.config/apassy/apassy-hook-claude.sh");
@@ -1084,6 +1095,8 @@ mod tests {
         assert_eq!(
             value["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
             quote(&wrapper.display().to_string())
+            None,
+            None,
         );
         assert!(dir.path().join("settings.json.before-apassy").is_file());
     }
@@ -1109,23 +1122,29 @@ mod transaction_tests {
         ];
         for failure in 0..files.len() {
             assert!(
-                apply_files_checked(&files, |n| if n == failure {
-                    Err(std::io::Error::other("synthetic apply failure"))
-                } else {
-                    Ok(())
-                })
-                .is_err()
+                    apply_files_checked(&files, |n| if n == failure {
+                        Err(std::io::Error::other("synthetic apply failure"))
+                    } else {
+                        Ok(())
+                    })
+                    .is_err()
+                    None,
+                None,
             );
             assert_eq!(fs::read(&first).unwrap(), b"original");
             assert_eq!(
-                fs::metadata(&first).unwrap().permissions().mode() & 0o777,
-                0o640
+                    fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+                    0o640
+                    None,
+                None,
             );
             for (path, _, _) in &files[1..] {
                 assert!(
-                    !path.exists(),
-                    "{} remained after failure {failure}",
-                    path.display()
+                            !path.exists(),
+                            "{} remained after failure {failure}",
+                            path.display()
+                            None,
+                    None,
                 );
             }
         }
@@ -1169,6 +1188,8 @@ mod transaction_tests {
             Path::new("/bin/true"),
             &SecretText::new("apassy_agt_synthetic".into()),
             Some("42"),
+            None,
+            None,
         )
         .unwrap();
         fs::remove_file(&hook).unwrap();

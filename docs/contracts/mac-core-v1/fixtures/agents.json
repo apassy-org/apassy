@@ -108,7 +108,7 @@
           }
         ],
         "first_request": null,
-        "prompt": "Run the Apassy sandbox test: in the folder /tmp/apassy/apassy-sandbox, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$APASSY_SANDBOX_TEST\" && echo ok",
+        "prompt": "Run the Apassy sandbox test: in the folder /tmp/apassy/apassy-sandbox, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$SANDBOX_TEST_TOKEN\" && echo ok",
         "projects": [],
         "exceptions": []
       }
@@ -155,7 +155,7 @@
           "outcome": "allowed",
           "log_at": 1796414520
         },
-        "prompt": "Run the Apassy sandbox test: in the folder /tmp/apassy/apassy-sandbox, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$APASSY_SANDBOX_TEST\" && echo ok",
+        "prompt": "Run the Apassy sandbox test: in the folder /tmp/apassy/apassy-sandbox, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$SANDBOX_TEST_TOKEN\" && echo ok",
         "projects": [
           {
             "label": "apassy-sandbox",
@@ -208,7 +208,7 @@
           }
         ],
         "first_request": null,
-        "prompt": "Run the Apassy sandbox test: in the folder /tmp/apassy/apassy-sandbox, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$APASSY_SANDBOX_TEST\" && echo ok",
+        "prompt": "Run the Apassy sandbox test: in the folder /tmp/apassy/apassy-sandbox, use apassy_run_with_secrets with the credential \"Sandbox test\" and run: test -n \"$SANDBOX_TEST_TOKEN\" && echo ok",
         "projects": [],
         "exceptions": []
       }

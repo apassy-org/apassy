@@ -26,7 +26,7 @@ pub fn quote(text: &str) -> String {
 
 /// Write a wrapper with mode 0700. The directory gets mode 0700 too.
 #[cfg(feature = "vault")]
-fn write_wrapper(
+pub(crate) fn write_wrapper(
     path: &Path,
     program: &Path,
     token: &SecretText,
@@ -473,18 +473,30 @@ pub fn codex_append_is_valid(current: &str, expected: &str) -> Result<bool, Setu
 /// Every replacement is prepared on the destination filesystem before commit.
 /// On an apply error, restore original bytes and modes in reverse order.
 #[cfg(feature = "vault")]
-fn apply_files(files: &[(PathBuf, zeroize::Zeroizing<Vec<u8>>, u32)]) -> Outcome {
+fn apply_files(
+    files: &[(PathBuf, zeroize::Zeroizing<Vec<u8>>, u32)],
+    finish: impl FnOnce() -> Outcome,
+) -> Outcome {
     let borrowed: Vec<_> = files
         .iter()
         .map(|(path, bytes, mode)| (path.clone(), bytes.as_slice(), *mode))
         .collect();
-    apply_files_checked(&borrowed, |_| Ok(()))
+    apply_files_with(&borrowed, |_| Ok(()), finish)
 }
 
-#[cfg(feature = "vault")]
+#[cfg(all(test, feature = "desktop", feature = "vault"))]
 pub(crate) fn apply_files_checked(
     files: &[(PathBuf, impl AsRef<[u8]>, u32)],
     before_apply: impl Fn(usize) -> std::io::Result<()>,
+) -> Outcome {
+    apply_files_with(files, before_apply, || Ok(()))
+}
+
+#[cfg(feature = "vault")]
+fn apply_files_with(
+    files: &[(PathBuf, impl AsRef<[u8]>, u32)],
+    before_apply: impl Fn(usize) -> std::io::Result<()>,
+    finish: impl FnOnce() -> Outcome,
 ) -> Outcome {
     let mut prepared = Vec::new();
     let mut originals = Vec::new();
@@ -510,34 +522,41 @@ pub(crate) fn apply_files_checked(
         prepared.push(temp);
         originals.push(old);
     }
-    for (index, temp) in prepared.iter().enumerate() {
-        if let Err(error) =
-            before_apply(index).and_then(|()| fs::rename(temp.path(), &files[index].0))
-        {
-            let mut rollback_failed = false;
-            for n in (0..index).rev() {
-                let path = &files[n].0;
-                let restored = match &originals[n] {
-                    Some((bytes, permissions)) => (|| -> std::io::Result<()> {
-                        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-                        temp.as_file().set_permissions(permissions.clone())?;
-                        temp.write_all(bytes)?;
-                        temp.as_file().sync_all()?;
-                        fs::rename(temp.path(), path)
-                    })(),
-                    None => fs::remove_file(path),
-                };
-                rollback_failed |= restored.is_err();
-            }
-            if rollback_failed {
-                return Err(SetupError::new(
-                    "Setup failed and rollback is incomplete. Review host files before retrying.",
-                ));
-            }
-            return Err(error.into());
+    let mut applied = 0;
+    let result: Outcome = (|| {
+        for (index, temp) in prepared.iter().enumerate() {
+            before_apply(index)?;
+            fs::rename(temp.path(), &files[index].0)?;
+            applied += 1;
         }
+        finish()
+    })();
+    if result.is_ok() {
+        return result;
     }
-    Ok(())
+
+    let mut rollback_failed = false;
+    for n in (0..applied).rev() {
+        let path = &files[n].0;
+        let restored = match &originals[n] {
+            Some((bytes, permissions)) => (|| -> std::io::Result<()> {
+                let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+                temp.as_file().set_permissions(permissions.clone())?;
+                temp.write_all(bytes)?;
+                temp.as_file().sync_all()?;
+                fs::rename(temp.path(), path)
+            })(),
+            None => fs::remove_file(path),
+        };
+        rollback_failed |= restored.is_err();
+    }
+    if rollback_failed {
+        return Err(SetupError::new(
+            "Setup failed and rollback is incomplete. Review host files before retrying.",
+        )
+        .at_stage("rollback_failed"));
+    }
+    result
 }
 
 #[cfg(feature = "vault")]
@@ -549,7 +568,15 @@ pub fn stage_connection(
     token: &SecretText,
     identity: Option<&str>,
 ) -> Outcome {
-    stage(paths, host, mcp, hook, token, identity, None, None)
+    stage(paths, host, mcp, hook, token, identity, None, None, || {
+        Ok(())
+    })
+    .map_err(|mut error| {
+        if error.code == Some("rollback_failed") {
+            error.code = None;
+        }
+        error
+    })
 }
 
 /// Use the native broker and keep the prompt hook receipt inside the selected home.
@@ -560,6 +587,7 @@ pub(crate) fn stage_native(
     socket: Option<&Path>,
     token: &SecretText,
     identity: &str,
+    finish: impl FnOnce() -> Outcome,
 ) -> Outcome {
     let (config, hooks) = paths.config_files(host);
     for file in [
@@ -596,6 +624,7 @@ pub(crate) fn stage_native(
         Some(identity),
         socket,
         Some(&paths.home),
+        finish,
     )
 }
 
@@ -610,6 +639,7 @@ fn stage(
     identity: Option<&str>,
     socket: Option<&Path>,
     hook_home: Option<&Path>,
+    finish: impl FnOnce() -> Outcome,
 ) -> Outcome {
     let mcp_wrapper = paths.wrapper(host, "mcp");
     let hook_wrapper = paths.wrapper(host, "hook");
@@ -672,5 +702,5 @@ fn stage(
             0o600,
         ),
     ];
-    apply_files(&files)
+    apply_files(&files, finish)
 }

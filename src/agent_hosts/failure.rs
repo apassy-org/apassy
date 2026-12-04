@@ -79,6 +79,9 @@ pub fn failure_message(code: &[u8]) -> &'static str {
         b"host_verify" => {
             "Claude Code did not save the expected Apassy server. Check the existing server in Advanced setup."
         }
+        b"rollback_failed" => {
+            "Setup failed and rollback is incomplete. Review the host files before retrying."
+        }
         b"token_read" => "Cannot read the agent token. Try again or use Advanced setup.",
         b"token_invalid" => "The agent token is not valid. Create a new token, then try again.",
         _ => {

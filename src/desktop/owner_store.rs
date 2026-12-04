@@ -1326,7 +1326,7 @@ impl OwnerSession {
     // The window and its owner command line only (`owner.sock`).
     #[cfg(feature = "desktop")]
     pub(crate) fn register_setup_agent_checked(
-        &self,
+        &mut self,
         name: &str,
         show_all: bool,
         proof: OwnerProof,
@@ -1354,7 +1354,8 @@ impl OwnerSession {
         } else {
             OwnerAction::RegisterAgent { name: name.into() }
         };
-        proof.check(&action, &vault.epoch())
+        proof
+            .check(&action, &vault.epoch())
             .map_err(|refusal| fail("owner_check_required", refusal.message()))?;
         let (agent, token) = vault.register_agent(name).map_err(map_err)?;
         if show_all && let Err(error) = vault.set_agent_sees_all(agent.id, true) {

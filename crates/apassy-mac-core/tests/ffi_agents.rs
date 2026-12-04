@@ -2,7 +2,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -174,7 +174,7 @@ fn run(socket: &Path, token: &str, item: u64, cwd: &Path) -> thread::JoinHandle<
                 command: vec![
                     "/bin/sh".into(),
                     "-c".into(),
-                    "test -n \"$APASSY_SANDBOX_TEST\" && echo ok".into(),
+                    "test -n \"$SANDBOX_TEST_TOKEN\" && echo ok".into(),
                 ],
                 cwd,
                 purpose: "Run the Apassy sandbox test.".into(),
@@ -252,7 +252,7 @@ fn setup_list_checklist_and_remove() {
 fn run_cases(root: &Path) {
     let data = root.join("data");
     let home = root.join("home");
-    fs::create_dir(&data).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&data).unwrap();
     BouncerSettings {
         start: StartMode::Off,
         ..Default::default()
@@ -294,6 +294,7 @@ fn run_cases(root: &Path) {
     fixture_shape("agent_setup_failed_conflict", &status);
     assert_eq!(status["error"]["reason"], "config_conflict");
     assert_eq!(fs::read(&config).unwrap(), original);
+    assert!(!data.join("apassy-sandbox").exists());
     assert_eq!(client.ok(json!({"op":"agents"}))["agents"], json!([]));
     fs::remove_file(&config).unwrap();
 
@@ -337,6 +338,7 @@ fn run_cases(root: &Path) {
     assert_eq!(detail()["checklist"][1]["state"], "done");
 
     let socket = data.join("broker.sock");
+    assert_eq!(client.ok(json!({"op":"questions"}))["broker"], true);
     let catalog = client::send(&socket, &token, Action::ListAccess)
         .unwrap()
         .result

@@ -93,3 +93,35 @@ pub fn sibling(name: &str) -> Option<PathBuf> {
         .map(|dir| dir.join(name))
         .filter(|path| path.is_file())
 }
+
+#[cfg(all(test, feature = "vault"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn injected_home_supplies_every_host_path() {
+        let home = tempfile::tempdir().unwrap();
+        let program = tempfile::tempdir().unwrap();
+        let paths = SetupPaths::in_home(home.path(), program.path());
+        assert_eq!(paths.program_dir, program.path());
+        assert_eq!(
+            paths.config_files(SetupHost::Claude),
+            (
+                home.path().join(".claude.json"),
+                home.path().join(".claude/settings.json"),
+            )
+        );
+        assert_eq!(
+            paths.config_files(SetupHost::Codex),
+            (
+                home.path().join(".codex/config.toml"),
+                home.path().join(".codex/hooks.json"),
+            )
+        );
+        assert!(
+            paths
+                .wrapper(SetupHost::Codex, "mcp")
+                .starts_with(home.path())
+        );
+    }
+}
