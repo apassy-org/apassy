@@ -219,13 +219,11 @@ impl Request<'_> {
             .ok_or_else(|| fail("invalid_input", format!("The call needs `{name}`.")))
     }
 
-    #[allow(dead_code)] // TODO(ADR 0050 integration): drop once an area uses it.
     pub(super) fn bool(&self, name: &str) -> bool {
         self.0[name].as_bool().unwrap_or(false)
     }
 
     /// The raw field, for a list or an object.
-    #[allow(dead_code)] // TODO(ADR 0050 integration): drop once an area uses it.
     pub(super) fn get(&self, name: &str) -> &Value {
         &self.0[name]
     }
