@@ -207,7 +207,9 @@ struct DeskState {
     undo: BTreeMap<u64, Vec<ItemFolderMove>>,
     cache: Option<LinkCache>,
     current: Option<Attempt>,
-    running: bool,
+    refreshing: bool,
+    attempting: bool,
+    cache_revision: u64,
     workers: Vec<JoinHandle<()>>,
     stopped: bool,
 }
@@ -289,7 +291,7 @@ impl SharingDesk {
         guard(&self.clipboard).tick(Instant::now(), epoch);
         let mut state = guard(&self.state);
         state.follow(epoch);
-        if state.running || state.stopped {
+        if state.refreshing || state.attempting || state.stopped {
             return;
         }
         let Some(LinkCache {
@@ -519,6 +521,9 @@ impl SharingDesk {
         let connect = host.connect_session();
         let mut state = guard(&self.state);
         state.ready(Some(epoch))?;
+        if state.refreshing {
+            return Err(busy());
+        }
         let account = open_account(&connect)?;
         if let Some(Cached::NoLinks { at, .. }) = state.cached(epoch, Some(&account))
             && at.elapsed() < NO_LINKS_AGAIN
@@ -536,9 +541,11 @@ impl SharingDesk {
         account: AccountKey,
     ) -> ModelResult<()> {
         let expected = account.clone();
-        self.spawn(state, move || WorkResult::Refresh {
+        let cache_revision = state.cache_revision;
+        self.spawn(state, WorkKind::Refresh, move || WorkResult::Refresh {
             epoch,
             account,
+            cache_revision,
             result: with_account(&connect, &expected, LinkError::from, |account| {
                 account.public_links()
             }),
@@ -749,13 +756,18 @@ impl SharingDesk {
     ) -> ModelResult<LinkAttempt> {
         let view = attempt.view(true);
         state.current = Some(attempt);
-        self.spawn(state, move || WorkResult::Attempt(work()))?;
+        self.spawn(
+            state,
+            WorkKind::Attempt,
+            move || WorkResult::Attempt(work()),
+        )?;
         Ok(view)
     }
 
     fn spawn(
         &self,
         state: &mut DeskState,
+        kind: WorkKind,
         work: impl FnOnce() -> WorkResult + Send + 'static,
     ) -> ModelResult<()> {
         let shared = Arc::clone(&self.state);
@@ -766,31 +778,44 @@ impl SharingDesk {
             .spawn(move || {
                 let result = catch_unwind(AssertUnwindSafe(work));
                 let mut state = guard(&shared);
-                state.running = false;
+                *kind.running_flag(&mut state) = false;
                 match result {
                     Ok(result) => state.complete(result),
-                    Err(_) => {
-                        if let Some(attempt) = &mut state.current
-                            && matches!(attempt.phase, Phase::Checking | Phase::Sending)
-                        {
-                            attempt.phase = Phase::Failed(internal(), None);
-                        }
-                    }
+                    Err(_) => kind.fail_attempt(&mut state),
                 }
                 drop(state);
                 wake(Topic::Items);
             })
             .map_err(|_| {
-                if let Some(attempt) = &mut state.current
-                    && matches!(attempt.phase, Phase::Checking | Phase::Sending)
-                {
-                    attempt.phase = Phase::Failed(internal(), None);
-                }
+                kind.fail_attempt(state);
                 internal()
             })?;
-        state.running = true;
+        *kind.running_flag(state) = true;
         state.workers.push(worker);
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WorkKind {
+    Refresh,
+    Attempt,
+}
+
+impl WorkKind {
+    fn running_flag(self, state: &mut DeskState) -> &mut bool {
+        match self {
+            Self::Refresh => &mut state.refreshing,
+            Self::Attempt => &mut state.attempting,
+        }
+    }
+
+    fn fail_attempt(self, state: &mut DeskState) {
+        if matches!(self, Self::Attempt)
+            && let Some(attempt) = &mut state.current
+        {
+            attempt.phase = Phase::Failed(internal(), None);
+        }
     }
 }
 
@@ -798,6 +823,7 @@ enum WorkResult {
     Refresh {
         epoch: Epoch,
         account: AccountKey,
+        cache_revision: u64,
         result: Result<LinkList, LinkError>,
     },
     Attempt(Step),
@@ -827,7 +853,7 @@ impl DeskState {
 
     fn ready(&mut self, epoch: Option<Epoch>) -> ModelResult<()> {
         self.follow(epoch);
-        if self.running || self.stopped {
+        if self.attempting || self.stopped {
             Err(busy())
         } else {
             Ok(())
@@ -875,8 +901,9 @@ impl DeskState {
             WorkResult::Refresh {
                 epoch,
                 account,
+                cache_revision,
                 result,
-            } if self.epoch == Some(epoch) => {
+            } if self.epoch == Some(epoch) && self.cache_revision == cache_revision => {
                 let result = match result {
                     Ok(list) => Cached::List(list),
                     Err(LinkError::NoLinks) => Cached::NoLinks {
@@ -913,6 +940,7 @@ impl DeskState {
                     .filter(|cache| current && cache.account == attempt.account);
                 attempt.phase = match step {
                     Step::Created { uuid, view } => {
+                        self.cache_revision += 1;
                         if let Some(LinkCache {
                             result: Cached::List(list),
                             ..
@@ -927,6 +955,7 @@ impl DeskState {
                         Phase::Done(current.then_some(uuid))
                     }
                     Step::Revoked(id) => {
+                        self.cache_revision += 1;
                         if let Some(LinkCache {
                             result: Cached::List(list),
                             ..
@@ -946,6 +975,7 @@ impl DeskState {
                     }
                     Step::Failed(error, retry) => {
                         if current && error.code == "no_links" {
+                            self.cache_revision += 1;
                             self.cache = Some(LinkCache {
                                 epoch: attempt.epoch,
                                 account: attempt.account.clone(),

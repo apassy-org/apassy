@@ -22,8 +22,8 @@ All requests include `op`. The table shows the other fields. Unknown fields fail
 | `link_attempt` | `{"attempt":4}` | Link attempt. |
 | `link_copy` | `{"uuid":"l1"}` | `{"clear_in":120}` |
 
-Folders can contain other folders. Counts include subfolders and count each credential
-once. A null parent means the top level. For a credential move, null `from` replaces
+Folders can contain other folders. Counts include credentials in subfolders and archived
+credentials, as the native credential list does. Each credential counts once. A null parent means the top level. For a credential move, null `from` replaces
 all its folder memberships. Null `to` moves the credential to the top level.
 Folder deletion moves credentials to the parent. Undo receipts apply to one vault
 session and can be used once. If a later folder change prevents Undo, the operation
