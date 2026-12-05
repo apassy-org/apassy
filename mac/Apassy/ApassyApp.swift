@@ -40,7 +40,7 @@ struct ApassyApp: App {
         }
         .commands {
             CommandGroup(replacing: .appSettings) {
-                if SettingsRoot.isAvailable { SettingsLink() }
+                if SettingsRoot.isAvailable { SettingsLink().keyboardShortcut(",", modifiers: .command) }
             }
         }
     }

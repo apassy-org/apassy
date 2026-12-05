@@ -20,10 +20,10 @@ default-members = ["."]
 # Apple Watch core (ADR 0039 section 4), because openssl-src cannot configure OpenSSL for watchOS.
 default = ["openssl"]
 openssl = ["rusqlite?/bundled-sqlcipher-vendored-openssl"]
-host = ["session-bus", "dep:toml_edit"]
+host = ["session-bus", "dep:toml_edit", "time?/local-offset"]
 # On macOS, debug builds with --all-features use an in-memory clipboard. A copy succeeds but cannot be pasted.
 test-clipboard = []
-desktop = ["host", "dep:eframe", "dep:rfd", "dep:qrcode", "dep:arboard", "dep:toml_edit", "dep:muda", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "time?/local-offset"]
+desktop = ["host", "dep:eframe", "dep:rfd", "dep:qrcode", "dep:arboard", "dep:toml_edit", "dep:muda", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr"]
 # Linux: screen lock, sleep and session observation over D-Bus (src/native/linux/session_bus.rs).
 # The host turns it on; a headless owner service may name it. No effect on macOS.
 session-bus = ["dep:zbus"]

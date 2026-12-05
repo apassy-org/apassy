@@ -717,6 +717,15 @@ impl OwnerSession {
     /// two times. After a failure, the old passphrase stays valid.
     pub fn change_passphrase(&mut self, current: &str, new: &str, repeat: &str) -> ModelResult<()> {
         self.owner_window.invalidate();
+        Self::validate_passphrase_change(current, new, repeat)?;
+        self.change_passphrase_inner(current, new, Vault::change_passphrase)
+    }
+
+    pub(crate) fn validate_passphrase_change(
+        current: &str,
+        new: &str,
+        repeat: &str,
+    ) -> ModelResult<()> {
         if current.is_empty() {
             return Err(fail("invalid_input", "Type the current passphrase."));
         }
@@ -733,16 +742,35 @@ impl OwnerSession {
                 "The new passphrase is the same as the current passphrase.",
             ));
         }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn verify_change_passphrase(path: &Path, current: &str) -> ModelResult<()> {
+        Vault::verify_passphrase_at(path, current).map_err(|err| match err.kind() {
+            VaultErrorKind::WrongKeyOrCorrupt => wrong_current_passphrase(),
+            _ => map_err(err),
+        })
+    }
+
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn rekey_verified(&mut self, current: &str, new: &str) -> ModelResult<()> {
+        self.change_passphrase_inner(current, new, Vault::rekey_verified)
+    }
+
+    fn change_passphrase_inner(
+        &mut self,
+        current: &str,
+        new: &str,
+        rekey: impl FnOnce(&mut Vault, &str, &str) -> Result<(), VaultError>,
+    ) -> ModelResult<()> {
         self.forget_all_reveals();
-        let result = self.unlocked()?.change_passphrase(current, new);
+        let result = rekey(&mut *self.unlocked()?, current, new);
         let Err(err) = result else {
             return Ok(());
         };
         Err(match (err.kind(), self.is_locked()) {
-            (VaultErrorKind::WrongKeyOrCorrupt, false) => fail(
-                "wrong_key",
-                "The current passphrase is incorrect. The passphrase did not change.",
-            ),
+            (VaultErrorKind::WrongKeyOrCorrupt, false) => wrong_current_passphrase(),
             (VaultErrorKind::Busy, true) => fail(
                 "busy",
                 "Another program uses the vault file. The passphrase did not change. The vault is locked. Close the other program, then unlock with the old passphrase.",
@@ -1248,8 +1276,8 @@ impl OwnerSession {
         self.backup_inner(destination, None)
     }
 
-    // The window and its owner command line only (`owner.sock`).
-    #[cfg(feature = "desktop")]
+    // The owner shells and their owner command line only (`owner.sock`).
+    #[cfg(all(feature = "host", any(feature = "desktop", target_os = "macos")))]
     pub(crate) fn backup_checked(
         &mut self,
         destination: &Path,
@@ -1309,6 +1337,24 @@ impl OwnerSession {
                 Err(unlock_err(err, backup))
             }
         }
+    }
+
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn prepare_restore(
+        backup: &Path,
+        destination: &Path,
+        passphrase: &str,
+    ) -> ModelResult<Vault> {
+        require_path(backup)?;
+        require_path(destination)?;
+        require_passphrase(passphrase)?;
+        Vault::restore(backup, destination, passphrase).map_err(|err| unlock_err(err, backup))
+    }
+
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn install_restored(&mut self, vault: Vault, destination: PathBuf) {
+        self.owner_window.invalidate();
+        self.install(vault, destination);
     }
 
     // ---- Agent access (ADR 0004). Manual grants are temporary. ----
@@ -2469,6 +2515,13 @@ fn unlock_err(error: VaultError, path: &Path) -> ModelError {
         mapped.message = DAMAGED_FILE.to_owned();
     }
     mapped
+}
+
+fn wrong_current_passphrase() -> ModelError {
+    fail(
+        "wrong_key",
+        "The current passphrase is incorrect. The passphrase did not change.",
+    )
 }
 
 /// An encrypted vault file is a whole number of 4096-byte pages, and at least one.

@@ -1,0 +1,58 @@
+{
+  "settings_unlocked": {
+    "request": {"op":"settings"},
+    "response": {"ok":true,"result":{"security":{"touch_id_unlock":{"available":true,"on":true},"lock_after":{"value":"15m","storable":true,"options":[{"code":"never","label":"Never"},{"code":"15m","label":"15 minutes"},{"code":"1h","label":"1 hour"},{"code":"4h","label":"4 hours"},{"code":"session","label":"When the Mac locks or sleeps"}]},"ask_touch_id":{"value":"15m","storable":true,"options":[{"code":"every_time","label":"Every time"},{"code":"1m","label":"1 minute"},{"code":"5m","label":"5 minutes"},{"code":"15m","label":"15 minutes"},{"code":"1h","label":"1 hour"},{"code":"until_lock","label":"Until the Mac locks"}]}},"approvals":{"state":"ready","text":"Ready","can_start":false,"can_stop":true,"today":{"by_apassy":14,"asked":3,"failed":0},"reasons":[{"text":"First time in this project.","count":2}],"learning":{"active":4,"learning":2},"always_asks":"Production asks the first time in each project, then Apassy checks each run. Deleting asks every time."},"vault":{"name":"Personal","can_back_up":true},"notifications":{"text":"On","detail":null,"can_allow":false,"can_open":false,"can_refresh":false}}}
+  },
+  "settings_locked": {
+    "request": {"op":"settings"},
+    "response": {"ok":true,"result":{"security":{"touch_id_unlock":{"available":true,"on":true},"lock_after":{"value":"15m","storable":true,"options":[{"code":"never","label":"Never"},{"code":"15m","label":"15 minutes"},{"code":"1h","label":"1 hour"},{"code":"4h","label":"4 hours"},{"code":"session","label":"When the Mac locks or sleeps"}]},"ask_touch_id":{"value":"15m","storable":true,"options":[{"code":"every_time","label":"Every time"},{"code":"1m","label":"1 minute"},{"code":"5m","label":"5 minutes"},{"code":"15m","label":"15 minutes"},{"code":"1h","label":"1 hour"},{"code":"until_lock","label":"Until the Mac locks"}]}},"approvals":{"state":"ready","text":"Ready","can_start":false,"can_stop":true,"today":null,"reasons":null,"learning":null,"always_asks":"Production asks the first time in each project, then Apassy checks each run. Deleting asks every time."},"vault":null,"notifications":{"text":"On","detail":null,"can_allow":false,"can_open":false,"can_refresh":false}}}
+  },
+  "show_settings": {
+    "request": {"op":"settings_visibility","visible":true},
+    "response": {"ok":true,"result":{}}
+  },
+  "set_lock_after": {
+    "request": {"op":"set_lock_after","value":"1h"},
+    "response": {"ok":true,"result":{}}
+  },
+  "set_ask_touch_id": {
+    "request": {"op":"set_ask_touch_id","old":"15m","value":"until_lock"},
+    "response": {"ok":true,"result":{"value":"until_lock"}}
+  },
+  "touch_id_unlock_on": {
+    "request": {"op":"touch_id_unlock_on","passphrase":"<secret>"},
+    "response": {"ok":true,"result":{}}
+  },
+  "touch_id_unlock_off": {
+    "request": {"op":"touch_id_unlock_off"},
+    "response": {"ok":true,"result":{}}
+  },
+  "change_passphrase": {
+    "request": {"op":"change_passphrase","current":"<secret>","new":"<secret>","repeat":"<secret>"},
+    "response": {"ok":true,"result":{}}
+  },
+  "bouncer_start": {
+    "request": {"op":"bouncer_start"},
+    "response": {"ok":true,"result":{}}
+  },
+  "bouncer_stop": {
+    "request": {"op":"bouncer_stop"},
+    "response": {"ok":true,"result":{}}
+  },
+  "backup": {
+    "request": {"op":"backup","path":"/tmp/apassy.backup"},
+    "response": {"ok":true,"result":{"locked":true}}
+  },
+  "restore": {
+    "request": {"op":"restore","backup":"/tmp/apassy.backup","name":"Restored","passphrase":"<secret>"},
+    "response": {"ok":true,"result":{"vault":{"id":"fixture","name":"Restored"},"state":"locked"}}
+  },
+  "notifications": {
+    "request": {"op":"settings_notify","action":"allow"},
+    "response": {"ok":true,"result":{}}
+  },
+  "restore_wrong_passphrase": {
+    "request": {"op":"restore","backup":"/tmp/apassy.backup","name":"Restored","passphrase":"<secret>"},
+    "response": {"ok":false,"error":{"code":"wrong_passphrase","message":"The passphrase is incorrect."}}
+  }
+}

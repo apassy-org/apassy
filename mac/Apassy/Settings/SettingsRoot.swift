@@ -2,13 +2,188 @@ import ApassyMacKit
 import SwiftUI
 
 struct SettingsRoot: View, AppDomain {
-    static let isAvailable = false
+    static let isAvailable = true
+    private static var model: SettingsModel?
 
     let session: SessionModel
 
-    static func inject(_ context: DomainContext) -> some ViewModifier {
-        EmptyDomainModifier()
+    @Environment(SettingsModel.self) private var settings: SettingsModel?
+    @Environment(AppRouter.self) private var router
+    @SceneStorage("settings-section") private var section = SettingsSection.security
+    @State private var search = ""
+    @State private var sheet: SettingsSheet?
+
+    static func start(_ context: DomainContext) {
+        guard model == nil else { return }
+        let model = SettingsModel(core: context.core)
+        self.model = model
+        model.start()
     }
 
-    var body: some View { EmptyView() }
+    static func stop() {
+        model?.stop()
+        model = nil
+    }
+
+    static func receive(_ event: CoreEvent) async {
+        await model?.receive(event)
+    }
+
+    static func inject(_ context: DomainContext) -> some ViewModifier {
+        start(context)
+        return SettingsEnvironment(model: model)
+    }
+
+    var body: some View {
+        if let settings {
+            NavigationSplitView {
+                List(selection: Binding<SettingsSection?>(
+                    get: { section },
+                    set: { if let value = $0 { section = value } }
+                )) {
+                    ForEach(SettingsSection.allCases.filter { available($0) && $0.matches(search) }) { section in
+                        Label { Text(section.title) } icon: { Icon(name: section.icon) }
+                            .tag(section)
+                    }
+                }
+                .navigationSplitViewColumnWidth(190)
+                .disabled(settings.action != nil)
+            } detail: {
+                VStack(spacing: 0) {
+                    pane(section, settings)
+                    if sheet == nil {
+                        SettingsFeedback(model: settings)
+                            .padding(.horizontal, DS.s5)
+                    }
+                }
+                .navigationTitle(section.title)
+            }
+            .searchable(text: $search, placement: .sidebar)
+            .frame(minWidth: 680, minHeight: 470)
+            .task { await settings.show() }
+            .onDisappear { Task { await settings.hide() } }
+            .onChange(of: router.route, initial: true) { _, _ in applyRoute(settings) }
+            .onChange(of: settings.action) { _, _ in applyRoute(settings) }
+            .sheet(item: $sheet) { sheet in
+                switch sheet {
+                case .enableTouchID:
+                    TouchIDSetupSheet(model: settings)
+                case .changePassphrase:
+                    ChangePassphraseSheet(model: settings)
+                case .backup(let path):
+                    BackupSheet(model: settings, session: session, path: path)
+                case .restore:
+                    RestoreSheet(model: settings, session: session, vaultName: session.session?.vault?.name)
+                }
+            }
+        }
+    }
+
+    private func applyRoute(_ settings: SettingsModel) {
+        guard settings.action == nil, case .settings(let value) = router.route else { return }
+        let target = SettingsSection(routerValue: value, last: section)
+        search = ""
+        section = available(target) ? target : .security
+        router.didHandle(.settings(value))
+    }
+
+    private func available(_ section: SettingsSection) -> Bool {
+        section != .devices || DevicesPane.isAvailable
+    }
+
+    @ViewBuilder
+    private func pane(_ section: SettingsSection, _ model: SettingsModel) -> some View {
+        if let settings = model.snapshot {
+            switch section {
+            case .general:
+                GeneralPane(notifications: settings.notifications, model: model)
+            case .security:
+                SecurityPane(security: settings.security, model: model, session: session) {
+                    model.clearFeedback()
+                    sheet = $0
+                }
+            case .approvals:
+                ApprovalsPane(approvals: settings.approvals, model: model)
+            case .devices:
+                DevicesPane()
+            case .vault:
+                VaultPane(vault: settings.vault, model: model) {
+                    model.clearFeedback()
+                    sheet = $0
+                }
+            }
+        } else if model.failure == nil {
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ContentUnavailableView {
+                Text("Settings are unavailable.")
+            } actions: {
+                Button("Try Again") { Task { await model.load() } }
+            }
+        }
+    }
+}
+
+private struct SettingsEnvironment: ViewModifier {
+    let model: SettingsModel?
+
+    func body(content: Content) -> some View { content.environment(model) }
+}
+
+enum SettingsSheet: Identifiable {
+    case enableTouchID, changePassphrase, backup(String), restore
+
+    var id: String {
+        switch self {
+        case .enableTouchID: "touch-id"
+        case .changePassphrase: "passphrase"
+        case .backup: "backup"
+        case .restore: "restore"
+        }
+    }
+}
+
+struct SettingsFeedback: View {
+    let model: SettingsModel
+
+    var body: some View {
+        if let text = model.failure?.message ?? model.message {
+            Text(text)
+                .font(.callout)
+                .foregroundStyle(model.failure == nil ? Color.secondary : Color.productionText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, DS.s2)
+                .onAppear { AccessibilityNotification.Announcement(text).post() }
+                .id(text)
+        }
+    }
+}
+
+struct SettingsOwnerCheck: View {
+    let check: OwnerCheck
+    let model: SettingsModel
+
+    private var simulated: Bool {
+        #if DEBUG
+        let arguments = ProcessInfo.processInfo.arguments
+        if let flag = arguments.firstIndex(of: "-ApassyFakeCore") {
+            return arguments.dropFirst(flag + 1).first == "YES"
+        }
+        #endif
+        return false
+    }
+
+    var body: some View {
+        switch check.method {
+        case .touchID:
+            HStack(spacing: DS.s3) {
+                TouchIDGlyph(check: check, model: model, label: check.title, simulated: simulated)
+                OwnerCheckStrip(check: check, model: model, title: check.title)
+            }
+        case .passphrase:
+            PassphraseRow(action: "Confirm", check: check, model: model).id(check.checkID)
+        case .unknown:
+            Button("Cancel", role: .cancel) { Task { await model.cancel(checkID: check.checkID) } }
+        }
+    }
 }

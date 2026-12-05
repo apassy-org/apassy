@@ -36,6 +36,8 @@ use crate::desktop::notify::{self, Delivery};
 use crate::desktop::owner_store::Ephemeral;
 use crate::desktop::unlock::{HELPER_MISSING_NOTE, UnlockMethod};
 use crate::desktop::{BrokerState, DesktopApp};
+#[cfg(test)]
+use crate::host::settings::local_day_bounds_with;
 
 #[path = "settings_rows.rs"]
 pub(crate) mod rows;
@@ -647,37 +649,6 @@ fn reason_rows(
     }
 }
 
-/// UTC bounds of the owner's calendar day. Resolve both boundaries in the system
-/// timezone: subtracting today's offset or adding 24 hours fails on DST days.
-fn local_day_bounds(now: u64) -> Option<(u64, u64)> {
-    local_day_bounds_with(now, |at| time::UtcOffset::local_offset_at(at).ok())
-}
-
-fn local_day_bounds_with(
-    now: u64,
-    offset_at: impl Fn(time::OffsetDateTime) -> Option<time::UtcOffset>,
-) -> Option<(u64, u64)> {
-    let now = time::OffsetDateTime::from_unix_timestamp(now.try_into().ok()?).ok()?;
-    let date = now.to_offset(offset_at(now)?).date();
-    let boundary = |date: time::Date| -> Option<u64> {
-        let nominal = date.midnight().assume_utc().unix_timestamp();
-        let (mut low, mut high) = (nominal - 172_800, nominal + 172_800);
-        // Search calendar dates rather than assuming that local midnight exists
-        // or has the same UTC offset as noon (some zones change at midnight).
-        while low < high {
-            let mid = low + (high - low) / 2;
-            let at = time::OffsetDateTime::from_unix_timestamp(mid).ok()?;
-            if at.to_offset(offset_at(at)?).date() < date {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        low.try_into().ok()
-    };
-    Some((boundary(date)?, boundary(date.next_day()?)?))
-}
-
 /// Settings > Bouncer: the model server (ADR 0024) in one row with its state and its
 /// action, how it starts, a broker that does not take agent requests, and calibration
 /// and learning.
@@ -712,7 +683,7 @@ fn broker_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(vault) = guard.as_ref().filter(|vault| !vault.is_locked()) {
-            let counts = local_day_bounds(crate::broker::learning::now())
+            let counts = crate::host::settings::local_day_bounds(crate::broker::learning::now())
                 .and_then(|(start, end)| vault.bouncer_counts(start, end).ok());
             today_row(g, counts);
         }
