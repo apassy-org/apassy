@@ -11,3 +11,6 @@
 | `unlock_touch_id` | None | Session, or `cancelled`, `unavailable`, or `needs_passphrase` |
 | `lock` | None | Session |
 | `activity` | None | `{}`. Resets the auto-lock idle timer. |
+
+`vault_create` requires at least 12 UTF-8 bytes in the passphrase
+(`MIN_PASSPHRASE_BYTES`). A passphrase below the minimum returns `invalid_input`.

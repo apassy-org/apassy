@@ -60,6 +60,16 @@ targets:
           - "$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/apassy-mcp"
           - "$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/apassy-hook"
           - "$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/apassy-sandbox"
+      - name: Install Debug clipboard helper and Bouncer scripts
+        script: |
+          set -eu
+          if [ "$CONFIGURATION" != Debug ]; then exit 0; fi
+          install -m 0755 "$APASSY_MAC_CORE_BUILD_DIR/apassy-helper" "$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/apassy-helper"
+          source="$SRCROOT/../tools/basemodel"
+          destination="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/tools/basemodel"
+          mkdir -p "$destination"
+          cp "$source"/*.sh "$source"/*.py "$source/requirements.txt" "$source/manifest.json" "$destination/"
+        basedOnDependencyAnalysis: false
     settings:
       groups: [MacCoreLink]
       base:

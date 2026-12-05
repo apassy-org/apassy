@@ -39,6 +39,31 @@ func decodesErrorEnvelope(_ code: String, _ expected: CoreError) async {
     await #expect(throws: expected) { try await core.session() }
 }
 
+@Test(arguments: [
+    ("The passphrase must have a minimum of 12 characters.", "The passphrase must have a minimum of 12 characters."),
+    ("invalid_input", "Check the information and try again."),
+    ("", "Check the information and try again."),
+])
+func displaysCoreSentencesAndKeepsErrorCodes(message: String, expected: String) async throws {
+    let envelope = CoreEnvelope<EmptyResult>(
+        ok: false, result: nil, error: CoreFailure(code: "invalid_input", message: message)
+    )
+    let reply = String(decoding: try JSONEncoder().encode(envelope), as: UTF8.self)
+    let core = MacCore(transport: ReplyTransport(reply: reply))
+    do {
+        _ = try await core.vaultCreate(name: "Test", passphrase: VaultPassphrase("test"), touchID: false)
+        Issue.record("Expected an invalid-input error")
+    } catch let error as CoreError {
+        #expect(error == .invalidInput)
+        #expect(error.userMessage == expected)
+    }
+}
+
+@Test(arguments: [("12345678901", false), ("123456789012", true), ("ééééé", false), ("éééééé", true)])
+func checksPassphraseLengthInUTF8Bytes(passphrase: String, valid: Bool) {
+    #expect(VaultPassphrase.meetsMinimumLength(passphrase) == valid)
+}
+
 @Test func rejectsMalformedEnvelope() async {
     let core = MacCore(transport: ReplyTransport(reply: #"{"ok":true,"result":[]}"#))
     await #expect(throws: CoreError.internal("Invalid core response.")) { try await core.session() }

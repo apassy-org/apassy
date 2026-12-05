@@ -85,7 +85,8 @@ struct MenuBarRoot: View, AppDomain {
             showQuickAccess: showQuickAccess, quickAccessShortcut: Self.quickHotKey == nil ? nil : "⌘⇧Space",
             quit: { NSApplication.shared.terminate(nil) }
         )
-        .task { await menu.load() }
+        .task { await menu.show() }
+        .onDisappear { menu.hide() }
     }
 
     private func summonQuestion(_ id: UInt64) {

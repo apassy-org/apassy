@@ -29,10 +29,70 @@ public extension CoreTransport {
     }
 }
 
-public enum CoreError: Error, Equatable, Sendable {
-    case invalidInput, noVault, locked, wrongPassphrase, notFound, exists
-    case notWaiting, changed, busy, notOffered
-    case cancelled, unavailable, needsPassphrase, transportFailed(String), `internal`(String)
+public struct CoreError: Error, Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case invalidInput, noVault, locked, wrongPassphrase, notFound, exists
+        case notWaiting, changed, busy, notOffered
+        case cancelled, unavailable, needsPassphrase, transportFailed(String), `internal`(String)
+    }
+
+    let kind: Kind
+    let message: String?
+
+    private init(_ kind: Kind, message: String? = nil) {
+        self.kind = kind
+        self.message = message
+    }
+
+    public static let invalidInput = Self(.invalidInput)
+    public static let noVault = Self(.noVault)
+    public static let locked = Self(.locked)
+    public static let wrongPassphrase = Self(.wrongPassphrase)
+    public static let notFound = Self(.notFound)
+    public static let exists = Self(.exists)
+    public static let notWaiting = Self(.notWaiting)
+    public static let changed = Self(.changed)
+    public static let busy = Self(.busy)
+    public static let notOffered = Self(.notOffered)
+    public static let cancelled = Self(.cancelled)
+    public static let unavailable = Self(.unavailable)
+    public static let needsPassphrase = Self(.needsPassphrase)
+    public static func transportFailed(_ detail: String) -> Self { Self(.transportFailed(detail)) }
+    public static func `internal`(_ detail: String) -> Self { Self(.internal(detail)) }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool { lhs.kind == rhs.kind }
+
+    public static func ~= (pattern: Self, error: any Error) -> Bool { pattern == error as? Self }
+
+    func reported(_ message: String) -> Self {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The FFI contract excludes secrets. Keep blanks, status tokens, and
+        // multiline diagnostics out of the UI.
+        guard let last = text.last, ".!?".contains(last),
+              text.rangeOfCharacter(from: .controlCharacters) == nil else { return self }
+        return Self(kind, message: text)
+    }
+
+    public var userMessage: String {
+        if let message { return message }
+        return switch kind {
+        case .invalidInput: "Check the information and try again."
+        case .noVault: "Open a vault first."
+        case .locked: "Unlock the vault."
+        case .wrongPassphrase: "The passphrase is incorrect."
+        case .notFound: "The vault or credential does not exist."
+        case .exists: "A vault with that name already exists."
+        case .cancelled: "The operation stopped."
+        case .unavailable: "This operation is not available."
+        case .transportFailed: "The Apassy core is unavailable."
+        case .needsPassphrase: "Enter your passphrase to unlock the vault."
+        case .notWaiting: "The request ended."
+        case .changed: "The request changed."
+        case .busy: "An owner check is active."
+        case .notOffered: "This answer is not available."
+        case .internal: "Apassy could not complete the operation."
+        }
+    }
 }
 
 struct CoreRequest: Codable, Sendable {
@@ -116,7 +176,7 @@ struct CoreFailure: Codable {
     let message: String
 
     var error: CoreError {
-        switch code {
+        let mapped: CoreError = switch code {
         case "invalid_input": .invalidInput
         case "no_vault": .noVault
         case "locked": .locked
@@ -132,6 +192,7 @@ struct CoreFailure: Codable {
         case "not_offered": .notOffered
         default: .internal(message)
         }
+        return mapped.reported(message)
     }
 }
 
@@ -297,9 +358,10 @@ public actor MacCore {
             throw CoreError.cancelled
         } catch CoreError.cancelled {
             throw CoreError.cancelled
-        } catch CoreError.transportFailed(let message) {
-            throw CoreError.transportFailed(message)
         } catch {
+            if let coreError = error as? CoreError, case .transportFailed = coreError.kind {
+                throw coreError
+            }
             throw CoreError.transportFailed(error.localizedDescription)
         }
         return reply

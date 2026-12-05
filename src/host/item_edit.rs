@@ -658,9 +658,9 @@ impl Host {
             ));
         }
         if matches!(action, ItemAction::Copy { .. } | ItemAction::CodeCopy(_))
-            && !clipboard::supported()
+            && let Err(note) = clipboard::availability()
         {
-            return Err(fail("clipboard_unavailable", clipboard::unsupported_note()));
+            return Err(fail("clipboard_unavailable", note));
         }
         Ok(())
     }
@@ -714,7 +714,7 @@ impl Host {
             archived: item.archived,
             copyable,
             codes,
-            clipboard_note: (!clipboard::supported()).then(clipboard::unsupported_note),
+            clipboard_note: clipboard::availability().err(),
         })
     }
 
@@ -906,6 +906,25 @@ mod tests {
         fn drop(&mut self) {
             self.desk.shutdown();
         }
+    }
+
+    #[test]
+    fn unavailable_clipboard_blocks_copy_before_an_owner_check() {
+        let fixture = Fixture::new();
+        let note = "The clipboard helper is unavailable.";
+        let _unavailable = clipboard::test_session::unavailable(note);
+        let actions = guard(&fixture.host).item_actions(fixture.item.id).unwrap();
+        assert_eq!(actions.clipboard_note, Some(note));
+        assert_eq!(actions.copyable, ["token"]);
+        let Err(error) = fixture.start(ItemAction::Copy {
+            field: "token".into(),
+            session: None,
+        }) else {
+            panic!("copy started with no clipboard");
+        };
+        assert_eq!(error.code, "clipboard_unavailable");
+        assert_eq!(error.message, note);
+        assert!(fixture.checks.try_recv().is_err());
     }
 
     #[test]

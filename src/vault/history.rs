@@ -481,6 +481,21 @@ impl Vault {
         Ok(found.is_some())
     }
 
+    /// Count active credentials without loading their metadata.
+    #[cfg(feature = "host")]
+    pub(crate) fn active_item_count(&self) -> VaultResult<usize> {
+        let count: i64 = self
+            .conn_ref()?
+            .query_row(
+                "SELECT COUNT(*) FROM item
+                 WHERE NOT EXISTS (SELECT 1 FROM item_archive WHERE item_id = item.id)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| err(VaultErrorKind::Storage))?;
+        usize::try_from(count).map_err(|_| err(VaultErrorKind::Storage))
+    }
+
     /// Archived items and the time of the archive.
     pub fn archived_items(&self) -> VaultResult<BTreeMap<u64, u64>> {
         let conn = self.conn_ref()?;

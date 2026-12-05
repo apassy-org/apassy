@@ -46,6 +46,7 @@ public final class QuickAccessModel {
     public var vault: String? { snapshot?.vault }
     public var results: [QuickResult] { snapshot?.results ?? [] }
     public var activeResult: QuickResult? { results.indices.contains(activeIndex) ? results[activeIndex] : nil }
+    public var clipboardNote: String? { snapshot?.clipboardNote }
 
     public var isCopying: Bool {
         switch state {
@@ -113,13 +114,19 @@ public final class QuickAccessModel {
     public func reload() { if isOpen { search(debounce: false) } }
 
     public func copyPrimary() async {
-        guard let result = activeResult, let snapshot, baseState != .searching, !isCopying else { return }
+        guard let result = activeResult, let snapshot, clipboardNote == nil,
+              baseState != .searching, !isCopying else { return }
         clearCopyStatus()
         let id = UUID()
         copyID = id
         baseState = .copying(nil)
         await itemEdit.select(id: result.id, revision: result.revision)
         guard copyID == id else { return }
+        if let note = itemEdit.actions?.clipboardNote {
+            copyID = nil
+            baseState = .failed(.unavailable.reported(note))
+            return
+        }
         guard let actions = itemEdit.actions, let field = result.primaryField(in: actions) else {
             copyID = nil
             baseState = .failed(.notOffered)

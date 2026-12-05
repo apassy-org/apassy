@@ -53,6 +53,8 @@ pub struct QuickSearch {
     vault: String,
     session: String,
     results: Vec<QuickResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clipboard_note: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -84,27 +86,24 @@ impl Host {
             });
         };
         let name = self.menu_vault_name(path);
-        if !session.is_locked() {
-            let count = session.search("").and_then(|rows| {
-                let archived = session.archived()?;
-                Ok(rows
-                    .iter()
-                    .filter(|row| !archived.contains_key(&row.id))
-                    .count())
+        if let Some(snapshot) = session
+            .with_vault(|vault| {
+                (!vault.is_locked()).then(|| {
+                    let count = vault.active_item_count().map_err(|_| read_failure())?;
+                    Ok::<_, ModelError>((count, recent(vault, since)))
+                })
+            })
+            .flatten()
+        {
+            let (count, today) = snapshot?;
+            return Ok(MenuSnapshot {
+                vault: Some(MenuVault {
+                    name,
+                    state: MenuVaultState::Unlocked,
+                }),
+                credentials: Some(count),
+                today,
             });
-            if let Some(today) = session
-                .with_vault(|vault| (!vault.is_locked()).then(|| recent(vault, since)))
-                .flatten()
-            {
-                return Ok(MenuSnapshot {
-                    vault: Some(MenuVault {
-                        name,
-                        state: MenuVaultState::Unlocked,
-                    }),
-                    credentials: Some(count?),
-                    today,
-                });
-            }
         }
         Ok(MenuSnapshot {
             vault: Some(MenuVault {
@@ -189,6 +188,7 @@ impl Host {
             vault: self.menu_vault_name(path),
             session: token,
             results,
+            clipboard_note: crate::clipboard::availability().err(),
         })
     }
 

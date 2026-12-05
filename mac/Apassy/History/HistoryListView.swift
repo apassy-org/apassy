@@ -44,18 +44,12 @@ struct HistoryListView: View {
                 .listStyle(.inset)
             }
         }
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 
     private var controls: some View {
         VStack(alignment: .leading, spacing: DS.s2) {
-            Picker("Decisions", selection: Binding(
-                get: { model.filter }, set: { value in Task { await model.setFilter(value) } }
-            )) {
-                ForEach(HistoryFilter.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
+            decisionFilters
             Menu(model.agentLabel) {
                 Button("All Agents") { Task { await model.setAgent(nil) } }
                 ForEach(model.agents, id: \.self) { agent in
@@ -66,7 +60,38 @@ struct HistoryListView: View {
             .fixedSize()
         }
         .padding(DS.s3)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .disabled(model.isChecking || model.isSending)
+    }
+
+    private var decisionFilters: some View {
+        ViewThatFits(in: .horizontal) {
+            Picker("Decisions", selection: Binding(
+                get: { model.filter }, set: { value in Task { await model.setFilter(value) } }
+            )) {
+                ForEach(HistoryFilter.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize(horizontal: true, vertical: false)
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: DS.s1), GridItem(.flexible())], spacing: DS.s1) {
+                ForEach(HistoryFilter.allCases, id: \.self) { filter in
+                    Toggle(isOn: Binding(
+                        get: { model.filter == filter },
+                        set: { selected in
+                            if selected { Task { await model.setFilter(filter) } }
+                        }
+                    )) {
+                        Text(filter.title).frame(maxWidth: .infinity)
+                    }
+                    .toggleStyle(.button)
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Decisions")
+        }
+        .controlSize(.small)
     }
 
     private func row(_ entry: HistoryEntry) -> some View {

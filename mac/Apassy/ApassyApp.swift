@@ -150,25 +150,3 @@ private struct UnavailableTransport: CoreTransport {
         throw CoreError.transportFailed("The Apassy core is unavailable.")
     }
 }
-
-extension CoreError {
-    var userMessage: String {
-        switch self {
-        case .invalidInput: "Check the information and try again."
-        case .noVault: "Open a vault first."
-        case .locked: "Unlock the vault."
-        case .wrongPassphrase: "The passphrase is incorrect."
-        case .notFound: "The vault or credential does not exist."
-        case .exists: "A vault with that name already exists."
-        case .cancelled: "The operation stopped."
-        case .unavailable: "This operation is not available."
-        case .transportFailed: "The Apassy core is unavailable."
-        case .needsPassphrase: "Enter your passphrase to unlock the vault."
-        case .notWaiting: "The request ended."
-        case .changed: "The request changed."
-        case .busy: "An owner check is active."
-        case .notOffered: "This answer is not available."
-        case .internal: "Apassy could not complete the operation."
-        }
-    }
-}

@@ -74,16 +74,32 @@ import Testing
 }
 
 @MainActor
-@Test func menuReloadsForItsTopics() async throws {
+@Test func menuReloadsForItsTopicsOnlyWhenVisible() async {
     let transport = RecordingMenuTransport()
     let core = MacCore(transport: transport)
     let model = MenuModel(core: core)
+    await model.receive(CoreEvent(topics: ["items"]))
+    await model.load()
+    #expect(await transport.operations.isEmpty)
+
+    await model.show()
     for topic in ["session", "items", "history", "questions", "settings"] {
-        await model.receive(try JSONDecoder().decode(CoreEvent.self, from: Data("{\"topics\":[\"\(topic)\"]}".utf8)))
+        await model.receive(CoreEvent(topics: [topic]))
     }
-    #expect(await transport.operations == ["menu", "menu", "menu", "menu"])
+    #expect(await transport.operations == Array(repeating: "menu", count: 5))
     #expect(model.snapshot?.vault?.state == .unlocked)
     #expect(model.snapshot?.credentials == 6)
+
+    model.hide()
+    await model.receive(CoreEvent(topics: ["history"]))
+    await model.load()
+    #expect(await transport.operations.count == 5)
+    #expect(model.snapshot == nil)
+
+    await model.show()
+    #expect(await transport.operations.count == 6)
+    #expect(model.snapshot?.credentials == 6)
+    #expect(model.snapshot?.today.contains { $0.id == 812 } == true)
 }
 
 @MainActor
@@ -96,7 +112,7 @@ import Testing
     calendar.timeZone = TimeZone(secondsFromGMT: 3600)!
     let nextMidnight = Date(timeIntervalSince1970: 86400 - 3600)
 
-    let older = Task { await model.load(now: nextMidnight.addingTimeInterval(-1), calendar: calendar) }
+    let older = Task { await model.show(now: nextMidnight.addingTimeInterval(-1), calendar: calendar) }
     #expect(await requests.next() == 0)
     await model.load(now: nextMidnight.addingTimeInterval(1), calendar: calendar)
     #expect(await requests.next() == 82800)

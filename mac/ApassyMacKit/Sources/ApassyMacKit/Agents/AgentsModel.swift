@@ -279,7 +279,9 @@ public final class AgentsModel: OwnerCheckHandling {
     }
 
     private func messageFor(_ error: any Error) -> String {
-        switch error as? CoreError {
+        let coreError = error as? CoreError
+        if let message = coreError?.message { return message }
+        return switch coreError?.kind {
         case .busy: "Another owner check or agent setup is active."
         case .unavailable: "Agent setup is not available."
         case .locked, .noVault: "Unlock the vault first."

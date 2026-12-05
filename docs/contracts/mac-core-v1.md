@@ -18,6 +18,7 @@ A call takes `{"op":"…",…}`. It returns `{"ok":true,"result":{…}}` or
 `{"ok":false,"error":{"code":"…","message":"…"}}`. The error codes are `invalid_input`,
 `no_vault`, `locked`, `wrong_passphrase`, `not_found`, `exists`, `cancelled`, `unavailable`,
 and `internal`. Touch ID can also return `needs_passphrase`. See [Questions](mac-core-v1/questions.md) for question errors.
+Error messages contain no secret values.
 A Rust panic during a call returns `internal`. The domain request type receives the complete
 input, including `op`. A type that uses `deny_unknown_fields` must declare `op`. Use
 `serde::de::IgnoredAny` if the type does not need its value.

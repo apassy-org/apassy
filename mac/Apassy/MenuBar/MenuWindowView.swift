@@ -200,7 +200,7 @@ private struct MenuWindowPreview: View {
         .task {
             await session.load()
             await questions.load()
-            await menu.load()
+            await menu.show()
         }
     }
 }

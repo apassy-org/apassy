@@ -917,6 +917,22 @@ impl NativeHelper {
         &self.helper
     }
 
+    /// A file check only. Signed builds check the child before its first request.
+    #[cfg(all(
+        feature = "host",
+        feature = "vault",
+        target_os = "macos",
+        not(test),
+        not(all(feature = "test-clipboard", debug_assertions))
+    ))]
+    pub(crate) fn clipboard_helper_available(&self) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+
+        self.helper
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+
     pub fn keychain_helper_path(&self) -> &Path {
         &self.keychain_helper
     }
@@ -1499,10 +1515,20 @@ impl NativeHelper {
         let mut line =
             line.map_err(|err| NativeError::Protocol(format!("cannot encode: {err}")))?;
         line.push(b'\n');
+        // The helper built by the Xcode Debug phase accepts only clipboard requests.
+        // Owner checks and Keychain operations keep their usual trust policy.
+        #[cfg(all(debug_assertions, target_os = "macos"))]
+        let trust = if bounded_exit && option_env!("APASSY_MAC_DEBUG_CLIPBOARD") == Some("1") {
+            &Trust::Unchecked
+        } else {
+            &self.trust
+        };
+        #[cfg(not(all(debug_assertions, target_os = "macos")))]
+        let trust = &self.trust;
         let target = Target {
             program: self.program(role),
             role,
-            trust: &self.trust,
+            trust,
         };
         let mut raw = exchange(target, line, timeout, cancel, bounded_exit)?;
         let parsed = serde_json::from_slice::<Value>(&raw);

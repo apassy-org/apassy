@@ -155,6 +155,7 @@ struct QuickAccessView: View {
                 HStack(spacing: DS.s4) {
                     if let result = model.activeResult {
                         Button(result.copyLabel) { copyPrimary() }
+                            .disabled(model.clipboardNote != nil)
                             .help("↩")
                         if result.kind == .login, result.username != nil {
                             Button("Copy Username") { copyUsername() }
@@ -162,6 +163,9 @@ struct QuickAccessView: View {
                         }
                         Button("Open in Apassy", action: openItem)
                             .help("⌘O")
+                    }
+                    if let note = model.clipboardNote, model.activeResult != nil {
+                        Text(note)
                     }
                     escapeButton
                     Spacer(minLength: 0)

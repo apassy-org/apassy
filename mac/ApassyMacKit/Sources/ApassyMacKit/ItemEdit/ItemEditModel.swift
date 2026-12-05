@@ -218,6 +218,7 @@ public final class ItemEditModel: OwnerCheckHandling {
     public static func displayMessage(_ error: any Error) -> String {
         if let failure = error as? ItemEditFailure { return failure.message }
         if let core = error as? CoreError {
+            if let message = core.message { return message }
             switch core {
             case .cancelled: return "The credential action stopped."
             case .locked: return "Unlock the vault first."

@@ -28,6 +28,8 @@ The result includes the vault name, an opaque `session` identifier, and
 `copy_label`, `variable`, and `username`. The variable and username can be
 `null`. Only a login with a visible username includes that value. The result
 contains no secret values.
+If the clipboard helper is unavailable, the result also includes a
+`clipboard_note`. The app shows the note and disables secret copy.
 
 For a secret copy, pass the session identifier, the credential ID and
 revision, and the primary field to [`item_copy`](item_edit.md). The core
