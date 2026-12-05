@@ -6,11 +6,12 @@ use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 use super::types::{MAX_SEARCH_RESULTS, VaultErrorKind, VaultResult, err};
-use super::{ItemSummary, Vault, kind_from_str, search_metadata, to_public_id, to_public_revision};
+use super::{
+    ItemSummary, Vault, kind_from_str, search_metadata, to_public_id, to_public_revision, to_sql_id,
+};
 
 impl Vault {
     /// Read the two owner list labels for matching items, in one query.
-    /// `items` is the ID-ordered result of `search_identities`.
     pub(crate) fn owner_list_labels(
         &self,
         items: &[ItemSummary],
@@ -20,19 +21,22 @@ impl Vault {
             return Ok(labels);
         }
         let storage = |_| err(VaultErrorKind::Storage);
-        let mut stmt = self
-            .conn_ref()?
-            .prepare(
-                "SELECT item_id, name, value FROM item_field
-                 WHERE name IN ('service', 'project')",
-            )
+        // The number of parameters is bounded by MAX_SEARCH_RESULTS.
+        let ids = items
+            .iter()
+            .map(|item| to_sql_id(item.id))
+            .collect::<VaultResult<Vec<_>>>()?;
+        let parameters = vec!["?"; ids.len()].join(", ");
+        let sql = format!(
+            "SELECT item_id, name, value FROM item_field
+             WHERE item_id IN ({parameters}) AND name IN ('service', 'project')"
+        );
+        let mut stmt = self.conn_ref()?.prepare(&sql).map_err(storage)?;
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(ids))
             .map_err(storage)?;
-        let mut rows = stmt.query([]).map_err(storage)?;
         while let Some(row) = rows.next().map_err(storage)? {
             let id = to_public_id(row.get(0).map_err(storage)?)?;
-            if items.binary_search_by_key(&id, |item| item.id).is_err() {
-                continue;
-            }
             let name: String = row.get(1).map_err(storage)?;
             let value: String = row.get(2).map_err(storage)?;
             let (service, project) = labels.entry(id).or_default();
