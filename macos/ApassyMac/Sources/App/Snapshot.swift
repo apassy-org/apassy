@@ -12,11 +12,12 @@ enum Snapshot {
     @MainActor
     static func scheduleIfAsked() {
         let arguments = CommandLine.arguments
-        guard let index = arguments.firstIndex(of: "-ApassySnapshot"), index + 1 < arguments.count else { return }
-        let path = arguments[index + 1]
+        // Also without a snapshot: the on-screen tour (UI tests) shows both appearances.
         if let name = value(after: "-ApassyAppearance") {
             NSApp.appearance = NSAppearance(named: name == "dark" ? .darkAqua : .aqua)
         }
+        guard let index = arguments.firstIndex(of: "-ApassySnapshot"), index + 1 < arguments.count else { return }
+        let path = arguments[index + 1]
         let size = value(after: "-ApassySnapshotSize")?.split(separator: "x").compactMap { Double($0) }
         // Off screen and without a Dock icon: a snapshot run never takes the owner's focus.
         NSApp.setActivationPolicy(.accessory)

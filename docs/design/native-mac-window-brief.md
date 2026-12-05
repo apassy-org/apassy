@@ -126,6 +126,12 @@ enabling automation mode" when nobody answers within a minute. Screenshots of ke
 are attachments of the result bundle, of the app's front window only (not the screen):
 `xcrun xcresulttool export attachments --path build/ui.xcresult --output-path <folder>`.
 
+`VisualTourUITests` checks nothing: it opens every screen, sheet, and state (search focus,
+menus, the context menu) in dark and light and keeps a screenshot of the app's window for
+each. Unlike `-ApassySnapshot`, these show materials, focus, and bars that appear only on
+input. Run it on its own (`-only-testing:ApassyMacUITests/VisualTourUITests`, about 18
+minutes) after a visual change and look at every image.
+
 Queries that hold on this SwiftUI (`UITests/Elements.swift`):
 
 - A `Text` has its words as the value; a section header or a sidebar row as the label.
