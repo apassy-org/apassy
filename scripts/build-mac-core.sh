@@ -33,6 +33,7 @@ fi
 
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
+# Both Cargo commands build apassy. Keep its compile-time environment the same.
 APASSY_MAC_DEBUG_CLIPBOARD="$debug_clipboard" cargo rustc --color never "${args[@]}" \
     -- --print native-static-libs 2>&1 | tee "$log"
 flags=$(sed -n 's/^note: native-static-libs: //p' "$log")
@@ -53,7 +54,7 @@ fi
 for helper in "${helpers[@]}"; do
     helper_args+=(--bin "$helper")
 done
-cargo build "${helper_args[@]}"
+APASSY_MAC_DEBUG_CLIPBOARD="$debug_clipboard" cargo build "${helper_args[@]}"
 for helper in "${helpers[@]}"; do
     install -m 0755 "$CARGO_TARGET_DIR/$target/$profile/$helper" "$output/$helper"
 done
