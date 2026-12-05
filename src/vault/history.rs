@@ -482,6 +482,7 @@ impl Vault {
     }
 
     /// Count active credentials without loading their metadata.
+    #[cfg(feature = "host")]
     pub(crate) fn active_item_count(&self) -> VaultResult<usize> {
         let count: i64 = self
             .conn_ref()?
