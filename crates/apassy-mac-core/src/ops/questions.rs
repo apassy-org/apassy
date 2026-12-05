@@ -3,11 +3,13 @@ use std::sync::{Arc, Mutex};
 use apassy::host::Host;
 use apassy::host::owner_prompt::{OwnerPrompt, PromptOutcome};
 use apassy::host::questions::{AnswerRequest, QuestionAnswer, QuestionDesk, QuestionError};
+use apassy::vault::SecretValue;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::lock_host;
 
+use super::item_edit::{HexSecret, take_secret};
 use super::{Error, Passphrase, Reply, Result, parse, required};
 
 pub(super) struct State {
@@ -23,7 +25,9 @@ impl State {
         }
     }
 
-    pub(super) fn tick(&self, _host: &Host) {}
+    pub(super) fn tick(&self, _host: &Host) {
+        self.desk.tick();
+    }
 
     pub(super) fn shutdown(&self) {
         self.desk.shutdown();
@@ -33,6 +37,7 @@ impl State {
 pub(super) const OPS: &[&str] = &[
     "questions",
     "question_answer",
+    "question_items",
     "question_later",
     "owner_check_finish",
 ];
@@ -48,6 +53,10 @@ struct Request {
     check_id: Option<String>,
     outcome: Option<CheckOutcome>,
     passphrase: Option<Passphrase>,
+    item: Option<u64>,
+    query: Option<String>,
+    #[serde(default)]
+    values: Vec<Option<HexSecret>>,
 }
 
 impl From<QuestionError> for Error {
@@ -103,26 +112,30 @@ fn dispatch(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<
             state.desk.later();
             Ok(json!({}))
         }
-        "questions" | "question_answer" => {
-            let (locked, gate) = {
-                let host = lock_host(host)?;
-                (host.session().is_locked(), host.owner_gate())
+        "questions" => Ok(state.desk.questions(&*lock_host(host)?)),
+        "question_items" => Ok(state.desk.items(
+            &*lock_host(host)?,
+            required(request.id)?,
+            &required(request.view)?,
+            request.query.as_deref().unwrap_or_default(),
+        )?),
+        "question_answer" => {
+            let shown = required(request.view)?;
+            let answer = AnswerRequest {
+                id: required(request.id)?,
+                view: &shown,
+                answer: required(request.answer)?,
+                scope: request.scope.as_deref(),
+                automatic: request.auto.unwrap_or(false),
+                values: request
+                    .values
+                    .into_iter()
+                    .map(|value| SecretValue::new(take_secret(value)))
+                    .collect(),
+                item: request.item,
             };
-            if op == "questions" {
-                Ok(state.desk.questions(locked, &gate))
-            } else {
-                Ok(state.desk.answer(
-                    gate,
-                    locked,
-                    AnswerRequest {
-                        id: required(request.id)?,
-                        view: &required(request.view)?,
-                        answer: required(request.answer)?,
-                        scope: request.scope.as_deref(),
-                        automatic: request.auto.unwrap_or(false),
-                    },
-                )?)
-            }
+            let host = lock_host(host)?;
+            Ok(state.desk.answer(&host, answer)?)
         }
         _ => Err(Error::invalid_input()),
     }

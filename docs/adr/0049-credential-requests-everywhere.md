@@ -62,3 +62,22 @@ the parts but could not say so.
 - The answer is sealed with the vault's question key, which every device of the vault holds; only
   the asking Mac reads the answers of its question from the relay, which deletes them after 24
   hours.
+
+## Amendment 2026-12-05 · Local requests in the Mac panel (ADR 0050)
+
+The Mac request panel has three answers for a local credential request.
+
+- **Save to &lt;vault&gt;** uses the existing vault transaction to save a new item, its
+  field variables, and its origin, and settle the request. This needs no owner check.
+  A new item gives no authority. The panel says “Saved to Personal · Apassy decides
+  each use.”
+- **Use Existing…** settles the request with an item in the open vault. The picker
+  excludes archived items and items that the agent's Never rules hide. If the agent
+  has an “only these items” list, this adds the item to the list. This needs an owner
+  check for `LinkCredentialRequest`, which binds the request, its view, and the item.
+  The ADR 0030 Touch ID window can cover this check. The agent gets `created:false`
+  and the item's existing variable names. Apassy decides each use.
+- **Deny** dismisses the request without an owner check. The agent reads “The owner
+  declined to add this credential.” The same text applies to Not Now in the earlier Mac app.
+
+The broker wire and vault format stay the same.

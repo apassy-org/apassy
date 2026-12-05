@@ -1,16 +1,17 @@
-//! Local run questions and their owner-check attempts.
+//! Local questions and their answer attempts.
+
+mod credential;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
 use super::{Host, Topic, Waker};
-use crate::broker::action_kind::ActionKind;
 #[cfg(test)]
 use crate::broker::approvals::OwnerCheck;
 use crate::broker::approvals::{
@@ -19,8 +20,9 @@ use crate::broker::approvals::{
     QuestionInfo, UNVERIFIED_AGENT, shell_words,
 };
 use crate::broker::route_diagnostics::ReasonKind;
+use crate::broker::{SharedVault, action_kind::ActionKind};
 use crate::native::AuthCancel;
-use crate::vault::answers::AnswerDuration;
+use crate::vault::{SecretValue, Vault, answers::AnswerDuration};
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +30,8 @@ pub enum QuestionAnswer {
     Deny,
     Once,
     InProject,
+    Save,
+    UseExisting,
 }
 
 pub struct AnswerRequest<'a> {
@@ -36,6 +40,8 @@ pub struct AnswerRequest<'a> {
     pub answer: QuestionAnswer,
     pub scope: Option<&'a str>,
     pub automatic: bool,
+    pub values: Vec<SecretValue>,
+    pub item: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +53,10 @@ pub enum QuestionError {
     Unavailable,
     Locked,
     InvalidInput,
+    MissingValues,
+    ShortSecret,
+    FolderGone,
+    Conflict,
 }
 
 impl QuestionError {
@@ -58,7 +68,9 @@ impl QuestionError {
             Self::NotOffered => "not_offered",
             Self::Unavailable => "unavailable",
             Self::Locked => "locked",
-            Self::InvalidInput => "invalid_input",
+            Self::InvalidInput | Self::MissingValues | Self::ShortSecret => "invalid_input",
+            Self::FolderGone => "not_found",
+            Self::Conflict => "conflict",
         }
     }
 
@@ -71,6 +83,10 @@ impl QuestionError {
             Self::Unavailable => "The question service is not available.",
             Self::Locked => "Unlock the vault first.",
             Self::InvalidInput => "The request is invalid or has a missing field.",
+            Self::MissingValues => "Fill every field. Nothing was saved.",
+            Self::ShortSecret => "A secret needs at least 4 characters. Nothing was saved.",
+            Self::FolderGone => "The folder is gone.",
+            Self::Conflict => "The request no longer waits. Nothing was saved.",
         }
     }
 }
@@ -123,6 +139,8 @@ struct State {
     arrivals: BTreeMap<u64, u64>,
     next_arrival: u64,
     auto_started: BTreeSet<u64>,
+    credentials: credential::Desk,
+    credential_tick: Option<Instant>,
 }
 
 impl State {
@@ -130,21 +148,52 @@ impl State {
         let mut pending = queue.pending_with_left();
         pending.retain(|(_, left)| !left.is_zero());
         let present: BTreeSet<_> = pending.iter().map(|(run, _)| run.id).collect();
-        self.arrivals.retain(|id, _| present.contains(id));
+        self.arrivals
+            .retain(|id, _| present.contains(id) || self.credentials.cards.contains_key(id));
         self.auto_started.retain(|id| present.contains(id));
         let batch = self.next_arrival;
         self.next_arrival += 1;
-        for (run, _) in &pending {
-            self.arrivals.entry(run.id).or_insert(batch);
+        for id in present
+            .into_iter()
+            .chain(self.credentials.cards.keys().copied())
+        {
+            self.arrivals.entry(id).or_insert(batch);
         }
         pending.sort_by_key(|(run, left)| (self.arrivals[&run.id], *left, run.id));
         // Fix the order within this batch as well as between batches. Deadlines are
         // absolute, so this also preserves the original time-left order.
         pending
     }
+
+    fn order(&self, id: u64, left: Duration) -> (u64, Duration, u64) {
+        (self.arrivals[&id], left, id)
+    }
+
+    fn credential_first(&self, run: &PendingRun, left: Duration) -> bool {
+        self.credentials.cards.iter().any(|(id, card)| {
+            let remaining = credential::remaining(card.until);
+            !remaining.is_zero() && self.order(*id, remaining) < self.order(run.id, left)
+        })
+    }
+
+    fn refresh_credentials(&mut self, vault: Option<&Vault>) -> bool {
+        let before = self.credentials.epoch;
+        let changed = self.credentials.refresh(vault);
+        if self.credentials.epoch != before
+            && self
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.view.question >= credential::BASE)
+            && let Some(attempt) = self.attempt.take()
+        {
+            attempt.cancel.cancel();
+        }
+        changed
+    }
 }
 
 pub struct QuestionDesk {
+    vault: SharedVault,
     queue: Option<Arc<ApprovalQueue>>,
     prompt: Arc<OwnerPrompt>,
     state: Arc<Mutex<State>>,
@@ -160,6 +209,7 @@ impl QuestionDesk {
             queue.watch(move || wake(Topic::Questions));
         }
         Self {
+            vault: host.session().shared_vault(),
             queue,
             prompt,
             state: Arc::new(Mutex::new(State::default())),
@@ -167,54 +217,203 @@ impl QuestionDesk {
         }
     }
 
-    pub fn questions(&self, locked: bool, gate: &OwnerGate) -> Value {
+    pub fn tick(&self) {
+        let vault = unlocked(&self.vault);
         let mut state = lock(&self.state);
-        let (questions, closed) = self.queue.as_ref().map_or_else(
-            || (Vec::new(), Vec::new()),
-            |queue| {
-                if locked {
-                    let crate::broker::approvals::LockedQuestions {
-                        waiting,
-                        closed: ends,
-                    } = queue.locked_questions();
-                    let count = waiting.len();
-                    let questions = waiting
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (id, left))| unlock_entry(id, index + 1, count, left))
-                        .collect();
-                    return (questions, ends.into_iter().map(closed).collect());
-                }
+        let live = vault.as_ref().filter(|v| !v.is_locked());
+        if live.map(Vault::epoch) == state.credentials.epoch
+            && state
+                .credential_tick
+                .is_some_and(|tick| tick.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        state.credential_tick = Some(Instant::now());
+        let changed = state.refresh_credentials(live);
+        drop(state);
+        drop(vault);
+        if changed {
+            (self.wake)(Topic::Questions);
+        }
+    }
+
+    pub fn questions(&self, host: &Host) -> Value {
+        let name = vault_name(host);
+        let gate = host.owner_gate();
+        let vault = unlocked(&self.vault);
+        let live = vault.as_ref().filter(|v| !v.is_locked());
+        let locked = live.is_none();
+        let mut state = lock(&self.state);
+        state.refresh_credentials(live);
+        let mut entries = Vec::new();
+        let mut ends = Vec::new();
+        if let Some(queue) = &self.queue {
+            if let Some(vault) = live {
                 let pending = state.ordered(queue);
-                let count = pending.len();
-                let questions = pending
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (run, left))| {
-                        let mut entry = entry(&run);
-                        entry["view"] = json!(view(&entry));
-                        entry["position"] = json!(index + 1);
-                        entry["count"] = json!(count);
-                        entry["seconds_left"] =
-                            json!(left.as_secs() + u64::from(left.subsec_nanos() != 0));
-                        entry["fresh"] = json!(!window_covers_once(gate, &run));
-                        entry
-                    })
-                    .collect();
-                let closed = queue.ends_since(0).0.into_iter().map(closed).collect();
-                (questions, closed)
-            },
-        );
+                entries.extend(pending.into_iter().map(|(run, left)| {
+                    let order = state.order(run.id, left);
+                    (order, entry(&run), Some(OwnerAction::ApproveRun(run)))
+                }));
+                entries.extend(state.credentials.cards.iter().map(|(&id, card)| {
+                    let left = credential::remaining(card.until);
+                    let entry = card.entry(vault, id, &name);
+                    // The window policy is the same for every item the picker can offer.
+                    let action = link_action(card, 0, String::new(), view(&entry));
+                    (state.order(id, left), entry, Some(action))
+                }));
+                entries.sort_by_key(|(order, _, _)| *order);
+                ends.extend(queue.ends_since(0).0.into_iter().map(closed));
+                ends.extend(state.credentials.closed.iter().cloned());
+                ends.sort_by_key(|end| end["at"].as_u64());
+                let extra = ends.len().saturating_sub(256);
+                ends.drain(..extra);
+            } else {
+                let crate::broker::approvals::LockedQuestions {
+                    waiting,
+                    closed: notes,
+                } = queue.locked_questions();
+                ends.extend(notes.into_iter().map(closed));
+                entries.extend(
+                    waiting
+                        .into_iter()
+                        .map(|(id, left)| ((0, left, id), unlock_entry(id), None)),
+                );
+            }
+        }
+        let attempt = state
+            .attempt
+            .as_ref()
+            .map(|attempt| serde_json::to_value(&attempt.view).expect("attempt view"));
+        drop(state);
+        drop(vault);
+        let count = entries.len();
+        let questions: Vec<_> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, ((_, left, _), mut entry, action))| {
+                entry["view"] = json!(view(&entry));
+                entry["position"] = json!(index + 1);
+                entry["count"] = json!(count);
+                entry["seconds_left"] = json!(left.as_secs() + u64::from(left.subsec_nanos() != 0));
+                entry["fresh"] = json!(action.is_some_and(|action| {
+                    let source = if matches!(action, OwnerAction::LinkCredentialRequest { .. }) {
+                        LocalWindowSource::LocalOwner
+                    } else {
+                        LocalWindowSource::AllowOnceClick
+                    };
+                    !gate.window_covers(&action, source)
+                }));
+                entry
+            })
+            .collect();
         json!({
             "broker": self.queue.is_some(),
             "vault": if locked { "locked" } else { "unlocked" },
             "questions": questions,
-            "closed": closed,
-            "attempt": state.attempt.as_ref().map(|attempt| &attempt.view),
+            "closed": ends,
+            "attempt": attempt,
         })
     }
 
-    pub fn answer(
+    pub fn items(
+        &self,
+        host: &Host,
+        id: u64,
+        shown: &str,
+        query: &str,
+    ) -> Result<Value, QuestionError> {
+        let name = vault_name(host);
+        let vault = unlocked(&self.vault);
+        let vault = vault
+            .as_ref()
+            .filter(|v| !v.is_locked())
+            .ok_or(QuestionError::Locked)?;
+        if id < credential::BASE {
+            return Err(QuestionError::NotOffered);
+        }
+        let mut state = lock(&self.state);
+        state.refresh_credentials(Some(vault));
+        state
+            .credentials
+            .shown(vault, id, shown, &name)?
+            .items(vault, query)
+    }
+
+    fn answer_credential(
+        &self,
+        host: &Host,
+        request: AnswerRequest<'_>,
+    ) -> Result<Value, QuestionError> {
+        let name = vault_name(host);
+        let gate = host.owner_gate();
+        let mut guard = unlocked(&self.vault);
+        let vault = guard
+            .as_mut()
+            .filter(|v| !v.is_locked())
+            .ok_or(QuestionError::Locked)?;
+        let mut state = lock(&self.state);
+        state.refresh_credentials(Some(vault));
+        let AnswerRequest {
+            id,
+            view: shown,
+            answer,
+            scope,
+            automatic,
+            values,
+            item,
+        } = request;
+        let card = state.credentials.shown(vault, id, shown, &name)?;
+        if automatic || scope.is_some() {
+            return Err(QuestionError::NotOffered);
+        }
+        let response = match (answer, item) {
+            (QuestionAnswer::Save, None) => {
+                card.validate_values(&values)?;
+                credential::Response::Save(values)
+            }
+            (QuestionAnswer::UseExisting, Some(item)) if values.is_empty() => {
+                let name = card.offered(vault, item)?;
+                credential::Response::Link { item, name }
+            }
+            (QuestionAnswer::UseExisting, None) => return Err(QuestionError::InvalidInput),
+            (QuestionAnswer::Deny, None) if values.is_empty() => credential::Response::Deny,
+            _ => return Err(QuestionError::NotOffered),
+        };
+        if answer == QuestionAnswer::Deny {
+            if let Some(attempt) = state.attempt.as_ref().filter(|attempt| {
+                attempt.checking()
+                    && !attempt.committing
+                    && (attempt.automatic || attempt.view.question == id)
+            }) {
+                attempt.cancel.cancel();
+            }
+            let outcome = response.settle(vault, &card)?;
+            state.credentials.answered(id, &card, outcome);
+            drop(state);
+            drop(guard);
+            (self.wake)(Topic::Questions);
+            (self.wake)(Topic::History);
+            return Ok(json!({"state": "done", "outcome": outcome}));
+        }
+        let epoch = vault.epoch();
+        let target = WorkTarget::Credential {
+            card: Box::new(card),
+            name,
+            epoch,
+            response,
+        };
+        self.start(state, gate, target, id, shown, answer, false)
+    }
+
+    pub fn answer(&self, host: &Host, request: AnswerRequest<'_>) -> Result<Value, QuestionError> {
+        if request.id >= credential::BASE {
+            self.answer_credential(host, request)
+        } else {
+            self.answer_run(host.owner_gate(), host.session().is_locked(), request)
+        }
+    }
+
+    fn answer_run(
         &self,
         gate: OwnerGate,
         locked: bool,
@@ -226,7 +425,18 @@ impl QuestionDesk {
             answer,
             scope,
             automatic,
+            values,
+            item,
         } = request;
+        if locked {
+            return Err(QuestionError::Locked);
+        }
+        if !values.is_empty()
+            || item.is_some()
+            || matches!(answer, QuestionAnswer::Save | QuestionAnswer::UseExisting)
+        {
+            return Err(QuestionError::NotOffered);
+        }
         if automatic && answer != QuestionAnswer::Once {
             return Err(QuestionError::InvalidInput);
         }
@@ -237,52 +447,92 @@ impl QuestionDesk {
             _ => return Err(QuestionError::NotOffered),
         };
         let queue = self.queue.as_ref().ok_or(QuestionError::Unavailable)?;
-        if locked {
+        // The vault lock always precedes the desk lock.
+        let window_covers = automatic
+            && queue
+                .pending()
+                .iter()
+                .find(|run| run.id == id)
+                .is_some_and(|run| window_covers_once(&gate, run));
+        let vault = unlocked(&self.vault);
+        let live = vault.as_ref().filter(|v| !v.is_locked());
+        if live.is_none() {
             return Err(QuestionError::Locked);
         }
         let mut state = lock(&self.state);
+        state.refresh_credentials(live);
         let pending = state.ordered(queue);
-        let run = pending
+        let (run, left) = pending
             .iter()
             .find(|(run, _)| run.id == id)
-            .map(|(run, _)| run)
             .ok_or(QuestionError::NotWaiting)?;
+        drop(vault);
         if view(&entry(run)) != shown {
             return Err(QuestionError::Changed);
         }
         if automatic
             && (pending.first().is_none_or(|(head, _)| head.id != id)
+                || state.credential_first(run, *left)
                 || state.auto_started.contains(&id)
                 || run.question.reason == ReasonKind::CloudAgent
                 || run.question.classifiable_item().is_some()
-                || window_covers_once(&gate, run))
+                || window_covers)
         {
             return Err(QuestionError::NotOffered);
         }
-        let previous = state.attempt.as_ref().filter(|attempt| attempt.checking());
-        let replace =
-            previous.is_some_and(|attempt| !automatic && attempt.automatic && !attempt.committing);
         if answer == QuestionAnswer::Deny {
-            if replace {
-                previous.unwrap().cancel.cancel();
+            if let Some(attempt) = state
+                .attempt
+                .as_ref()
+                .filter(|a| a.checking() && a.automatic && !a.committing)
+            {
+                attempt.cancel.cancel();
             }
             drop(state);
             queue.deny_shown(run)?;
             return Ok(json!({"state": "done", "outcome": "denied"}));
         }
         let action = action_for(run, answer, duration)?;
-        if !replace && (previous.is_some() || self.prompt.busy()) {
+        self.start(
+            state,
+            gate,
+            WorkTarget::Run(Box::new(action)),
+            id,
+            shown,
+            answer,
+            automatic,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        gate: OwnerGate,
+        target: WorkTarget,
+        id: u64,
+        shown: &str,
+        answer: QuestionAnswer,
+        automatic: bool,
+    ) -> Result<Value, QuestionError> {
+        let previous = state.attempt.as_ref().filter(|attempt| attempt.checking());
+        let replace =
+            previous.is_some_and(|attempt| !automatic && attempt.automatic && !attempt.committing);
+        if !replace
+            && (previous.is_some() || (answer != QuestionAnswer::Save && self.prompt.busy()))
+        {
             return Err(QuestionError::Busy);
         }
 
         let attempt = state.next_attempt + 1;
         let cancel = AuthCancel::new();
         let work = AnswerWork {
-            queue: Arc::clone(queue),
+            vault: Arc::clone(&self.vault),
+            queue: Arc::clone(self.queue.as_ref().ok_or(QuestionError::Unavailable)?),
             state: Arc::clone(&self.state),
             prompt: Arc::clone(&self.prompt),
             gate,
-            action,
+            target,
             question: id,
             attempt,
             view: shown.to_owned(),
@@ -308,6 +558,11 @@ impl QuestionDesk {
                     }
                 }
                 wake(Topic::Questions);
+                if matches!(work.target, WorkTarget::Credential { .. }) {
+                    wake(Topic::Items);
+                    wake(Topic::History);
+                    wake(Topic::Agents);
+                }
             })
             .map_err(|_| QuestionError::Unavailable)?;
         if replace {
@@ -359,12 +614,54 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn unlocked(vault: &SharedVault) -> MutexGuard<'_, Option<Vault>> {
+    vault.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn vault_name(host: &Host) -> String {
+    host.session().location().map_or_else(
+        || "Vault".to_owned(),
+        |path| {
+            host.registry().find_path(path).map_or_else(
+                || crate::vaults::name_from_path(path),
+                |entry| entry.name.clone(),
+            )
+        },
+    )
+}
+
+fn link_action(
+    card: &credential::Card,
+    item_id: u64,
+    item_name: String,
+    digest: String,
+) -> OwnerAction {
+    OwnerAction::LinkCredentialRequest {
+        request_id: card.request.id,
+        item_id,
+        digest,
+        agent: card.request.agent_name.clone(),
+        item_name,
+    }
+}
+
+enum WorkTarget {
+    Run(Box<OwnerAction>),
+    Credential {
+        card: Box<credential::Card>,
+        name: String,
+        epoch: [u8; 32],
+        response: credential::Response,
+    },
+}
+
 struct AnswerWork {
+    vault: SharedVault,
     queue: Arc<ApprovalQueue>,
     state: Arc<Mutex<State>>,
     prompt: Arc<OwnerPrompt>,
     gate: OwnerGate,
-    action: OwnerAction,
+    target: WorkTarget,
     question: u64,
     attempt: u64,
     view: String,
@@ -373,12 +670,27 @@ struct AnswerWork {
 
 impl AnswerWork {
     fn run(&self) -> Result<(), String> {
-        let proof = self.authorize().map_err(|error| error.message())?;
-        self.approve(proof)
-            .map_err(|error| error.message().to_owned())
+        match &self.target {
+            WorkTarget::Run(action) => {
+                let proof = self.authorize(action).map_err(|error| error.message())?;
+                self.approve(proof)
+                    .map_err(|error| error.message().to_owned())
+            }
+            WorkTarget::Credential { card, response, .. } => {
+                let authorization = if let credential::Response::Link { item, name } = response {
+                    let action = link_action(card, *item, name.clone(), self.view.clone());
+                    let proof = self.authorize(&action).map_err(|error| error.message())?;
+                    Some((action, proof))
+                } else {
+                    None
+                };
+                self.settle_credential(authorization)
+                    .map_err(|error| error.message().to_owned())
+            }
+        }
     }
 
-    fn authorize(&self) -> Result<OwnerProof, OwnerAuthError> {
+    fn authorize(&self, action: &OwnerAction) -> Result<OwnerProof, OwnerAuthError> {
         let automatic = {
             let state = lock(&self.state);
             let attempt = state
@@ -388,30 +700,15 @@ impl AnswerWork {
                 .ok_or(OwnerAuthError::Cancelled)?;
             attempt.automatic
         };
-        let source = if automatic {
-            LocalWindowSource::QuestionShown
-        } else {
-            LocalWindowSource::AllowOnceClick
-        };
-        if let Some(proof) = self.gate.reuse_local(self.action.clone(), source) {
+        let (source, context) = self.prompt_context(action, automatic)?;
+        if let Some(proof) = self.gate.reuse_local(action.clone(), source) {
             return Ok(proof);
         }
-
-        let queue = Arc::clone(&self.queue);
-        let expected = self.action.run().expect("an exact run").clone();
-        let context = Arc::new(PromptContext {
-            attempt: self.attempt,
-            subject: "question",
-            question: Some(self.question),
-            item: None,
-            deadline: self.prompt.deadline(),
-            still_shown: Box::new(move || queue.is_waiting(&expected)),
-        });
         authorize_prompted(
             &self.prompt,
             &self.gate,
-            &self.action,
-            context,
+            action,
+            Arc::new(context),
             automatic,
             &self.cancel,
             || {
@@ -429,6 +726,120 @@ impl AnswerWork {
         )
     }
 
+    fn prompt_context(
+        &self,
+        action: &OwnerAction,
+        automatic: bool,
+    ) -> Result<(LocalWindowSource, PromptContext), OwnerAuthError> {
+        let deadline = self.prompt.deadline();
+        let mut context = PromptContext {
+            attempt: self.attempt,
+            subject: "question",
+            question: Some(self.question),
+            item: None,
+            deadline,
+            still_shown: Box::new(|| false),
+        };
+        let source = match &self.target {
+            WorkTarget::Run(_) => {
+                let queue = Arc::clone(&self.queue);
+                let expected = action.run().expect("an exact run").clone();
+                context.still_shown = Box::new(move || queue.is_waiting(&expected));
+                if automatic {
+                    LocalWindowSource::QuestionShown
+                } else {
+                    LocalWindowSource::AllowOnceClick
+                }
+            }
+            WorkTarget::Credential {
+                card,
+                name,
+                epoch,
+                response:
+                    credential::Response::Link {
+                        item,
+                        name: item_name,
+                    },
+            } => {
+                let vault = Arc::clone(&self.vault);
+                let (card, name, epoch, item, item_name) =
+                    (card.clone(), name.clone(), *epoch, *item, item_name.clone());
+                let (id, shown) = (self.question, self.view.clone());
+                context.subject = "credential";
+                context.item = Some(item);
+                context.deadline = deadline.saturating_sub(
+                    Duration::from_secs(180).saturating_sub(credential::remaining(card.until)),
+                );
+                context.still_shown = Box::new(move || {
+                    unlocked(&vault)
+                        .as_ref()
+                        .filter(|v| !v.is_locked() && v.epoch() == epoch)
+                        .is_some_and(|v| {
+                            card.current(v).is_some_and(|current| {
+                                current.until == card.until
+                                    && view(&current.entry(v, id, &name)) == shown
+                                    && current
+                                        .offered(v, item)
+                                        .is_ok_and(|title| title == item_name)
+                            })
+                        })
+                });
+                LocalWindowSource::LocalOwner
+            }
+            WorkTarget::Credential { .. } => return Err(OwnerAuthError::Cancelled),
+        };
+        Ok((source, context))
+    }
+
+    fn settle_credential(
+        &self,
+        authorization: Option<(OwnerAction, OwnerProof)>,
+    ) -> Result<(), QuestionError> {
+        let WorkTarget::Credential {
+            card,
+            name,
+            epoch,
+            response,
+        } = &self.target
+        else {
+            unreachable!("credential answer target");
+        };
+        let mut guard = unlocked(&self.vault);
+        let vault = guard
+            .as_mut()
+            .filter(|v| !v.is_locked() && v.epoch() == *epoch)
+            .ok_or(QuestionError::Conflict)?;
+        let current = card
+            .current(vault)
+            .filter(|c| c.until == card.until)
+            .ok_or(QuestionError::Conflict)?;
+        if view(&current.entry(vault, self.question, name)) != self.view {
+            return Err(QuestionError::Changed);
+        }
+        let mut state = lock(&self.state);
+        let attempt = state
+            .attempt
+            .as_mut()
+            .filter(|a| a.view.id == self.attempt && !self.cancel.is_cancelled())
+            .ok_or(QuestionError::Conflict)?;
+        attempt.committing = true;
+        let mut seed = None;
+        if let Some((action, mut proof)) = authorization {
+            proof
+                .check(&action, epoch)
+                .map_err(|_| QuestionError::Changed)?;
+            seed = proof.take_window_seed();
+        }
+        let outcome = response.settle(vault, &current)?;
+        state.credentials.answered(self.question, &current, outcome);
+        drop(state);
+        drop(guard);
+        if let Some(seed) = seed {
+            seed.apply();
+        }
+        Ok(())
+    }
+
     fn approve(&self, mut proof: OwnerProof) -> Result<(), QuestionError> {
         let seed = proof.take_window_seed();
         {
@@ -438,13 +849,14 @@ impl AnswerWork {
                 .iter()
                 .find(|(run, _)| run.id == self.question)
                 .ok_or(QuestionError::NotWaiting)?;
+            let credential_first = state.credential_first(&current.0, current.1);
             let attempt = state
                 .attempt
                 .as_mut()
                 .filter(|attempt| attempt.view.id == self.attempt && !self.cancel.is_cancelled())
                 .ok_or(QuestionError::NotWaiting)?;
             if view(&entry(&current.0)) != self.view
-                || (attempt.automatic && pending.first() != Some(current))
+                || (attempt.automatic && (pending.first() != Some(current) || credential_first))
             {
                 return Err(QuestionError::Changed);
             }
@@ -557,6 +969,7 @@ fn entry(run: &PendingRun) -> Value {
     };
     json!({
         "id": run.id,
+        "kind": "run",
         "agent": run.agent,
         "credentials": credentials,
         "title": title,
@@ -584,9 +997,10 @@ fn entry(run: &PendingRun) -> Value {
     })
 }
 
-fn unlock_entry(id: u64, position: usize, count: usize, left: Duration) -> Value {
-    let mut entry = json!({
+fn unlock_entry(id: u64) -> Value {
+    json!({
         "id": id,
+        "kind": "run",
         "agent": UNVERIFIED_AGENT,
         "credentials": [],
         "title": "Unlock Apassy to continue.",
@@ -603,13 +1017,7 @@ fn unlock_entry(id: u64, position: usize, count: usize, left: Duration) -> Value
         "answers": {"once": false, "in_project": null},
         "default_once": false,
         "waiting_for_unlock": true,
-    });
-    entry["view"] = json!(view(&entry));
-    entry["position"] = json!(position);
-    entry["count"] = json!(count);
-    entry["seconds_left"] = json!(left.as_secs() + u64::from(left.subsec_nanos() != 0));
-    entry["fresh"] = json!(false);
-    entry
+    })
 }
 
 fn view(entry: &Value) -> String {
@@ -642,7 +1050,7 @@ fn closed(note: EndNote) -> Value {
         }
     };
     let mut entry = json!({
-        "id": note.id, "agent": note.agent, "kind": kind, "outcome": outcome,
+        "id": note.id, "agent": note.agent, "question_kind": "run", "kind": kind, "outcome": outcome,
         "at": note.at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
     });
     if kind == "answered_elsewhere"
@@ -658,7 +1066,6 @@ mod tests {
     use super::*;
     use crate::broker::approvals::{LocalAuthenticator, OwnerFrequency, owner_window::OwnerWindow};
     use crate::native::NativeError;
-    use crate::vault::Vault;
 
     struct Passed;
 
@@ -730,7 +1137,8 @@ mod tests {
         let passphrase = "Synthetic question passphrase";
         let mut vault = Vault::create(&dir.path().join("test.apassy"), passphrase).unwrap();
         vault.unlock(passphrase).unwrap();
-        let gate = OwnerGate::new(Arc::new(Mutex::new(Some(vault))), None);
+        let vault = Arc::new(Mutex::new(Some(vault)));
+        let gate = OwnerGate::new(Arc::clone(&vault), None);
         let queue = Arc::new(ApprovalQueue::new());
         let (first, waiter) = wait(&queue, "First", Duration::from_secs(10));
         let mut state = State::default();
@@ -743,6 +1151,7 @@ mod tests {
             },
         )));
         let desk = QuestionDesk {
+            vault,
             queue: Some(Arc::clone(&queue)),
             prompt: Arc::clone(&prompt),
             state: Arc::new(Mutex::new(state)),
@@ -754,8 +1163,10 @@ mod tests {
             answer: QuestionAnswer::Once,
             scope: None,
             automatic: true,
+            values: Vec::new(),
+            item: None,
         };
-        desk.answer(gate, false, request).unwrap();
+        desk.answer_run(gate, false, request).unwrap();
         let check = || events.recv_timeout(Duration::from_secs(2)).unwrap();
         let touch_id = check();
         assert!(prompt.finish(
@@ -789,12 +1200,14 @@ mod tests {
         let window = OwnerWindow::default();
         window.configure(OwnerFrequency::UntilLock);
         window.observe(true);
-        let gate = OwnerGate::new(Arc::new(Mutex::new(Some(vault))), Some(Arc::new(Passed)))
-            .with_window(window.clone());
+        let vault = Arc::new(Mutex::new(Some(vault)));
+        let gate =
+            OwnerGate::new(Arc::clone(&vault), Some(Arc::new(Passed))).with_window(window.clone());
         let queue = Arc::new(ApprovalQueue::new());
         let (pending, waiter) = wait(&queue, "Test agent", Duration::from_secs(10));
         let cancel = AuthCancel::new();
         let work = AnswerWork {
+            vault: Arc::clone(&vault),
             queue,
             state: Arc::new(Mutex::new(State {
                 attempt: Some(Attempt {
@@ -815,7 +1228,7 @@ mod tests {
                 None::<fn(super::super::owner_prompt::OwnerPromptEvent<'_>)>,
             )),
             gate,
-            action: OwnerAction::ApproveRun(pending.clone()),
+            target: WorkTarget::Run(Box::new(OwnerAction::ApproveRun(pending.clone()))),
             question: pending.id,
             attempt: 1,
             view: view(&entry(&pending)),
@@ -828,19 +1241,23 @@ mod tests {
         };
 
         // The card still matches but the queue refuses a proof for a different run.
-        let mut wrong = pending;
+        let mut wrong = pending.clone();
         wrong.id += 1;
         assert_eq!(
             work.approve(proof(OwnerAction::ApproveRun(wrong))),
             Err(QuestionError::NotWaiting)
         );
         assert!(!window.covers(epoch));
-        assert_eq!(work.approve(proof(work.action.clone())), Ok(()));
+        assert_eq!(
+            work.approve(proof(OwnerAction::ApproveRun(pending))),
+            Ok(())
+        );
         assert!(window.covers(epoch));
         assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Approved);
         let (next, waiter) = wait(&work.queue, "Next agent", Duration::from_secs(10));
         let next_view = view(&entry(&next));
         let desk = QuestionDesk {
+            vault,
             queue: Some(Arc::clone(&work.queue)),
             prompt: Arc::clone(&work.prompt),
             state: Arc::new(Mutex::new(State::default())),
@@ -852,9 +1269,11 @@ mod tests {
             answer: QuestionAnswer::Once,
             scope: None,
             automatic: true,
+            values: Vec::new(),
+            item: None,
         };
         assert_eq!(
-            desk.answer(work.gate.clone(), false, request),
+            desk.answer_run(work.gate.clone(), false, request),
             Err(QuestionError::NotOffered),
         );
         let explicit = AnswerRequest {
@@ -863,9 +1282,11 @@ mod tests {
             answer: QuestionAnswer::Once,
             scope: None,
             automatic: false,
+            values: Vec::new(),
+            item: None,
         };
         assert_eq!(
-            desk.answer(work.gate.clone(), false, explicit).unwrap()["state"],
+            desk.answer_run(work.gate.clone(), false, explicit).unwrap()["state"],
             "checking",
         );
         assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Approved);

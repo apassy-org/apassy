@@ -586,6 +586,22 @@ impl Vault {
         search_metadata(conn, query)
     }
 
+    pub(crate) fn item_title(&self, id: u64) -> VaultResult<String> {
+        self.conn_ref()?
+            .query_row(
+                "SELECT title FROM item WHERE id = ?1",
+                [to_sql_id(id)?],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| err(VaultErrorKind::Storage))?
+            .ok_or_else(|| err(VaultErrorKind::NotFound))
+    }
+
+    pub(crate) fn field_summaries(&self, id: u64) -> VaultResult<Vec<FieldSummary>> {
+        load_field_summaries(self.conn_ref()?, to_sql_id(id)?)
+    }
+
     pub fn details(&self, id: u64) -> VaultResult<ItemDetails> {
         let conn = self.conn_ref()?;
         let sql_id = to_sql_id(id)?;

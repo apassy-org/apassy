@@ -8,6 +8,7 @@
         "vault": "unlocked",
         "questions": [{
           "id": 42,
+          "kind": "run",
           "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
           "position": 1,
           "count": 1,
@@ -44,6 +45,7 @@
         "vault": "locked",
         "questions": [{
           "id": 41,
+          "kind": "run",
           "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
           "position": 1,
           "count": 1,
@@ -80,6 +82,7 @@
         "vault": "unlocked",
         "questions": [{
           "id": 42,
+          "kind": "run",
           "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
           "position": 1,
           "count": 1,
@@ -164,7 +167,7 @@
         "broker": true,
         "vault": "unlocked",
         "questions": [],
-        "closed": [{"id": 42, "agent": "Test agent", "kind": "answered_here", "outcome": "allowed", "at": 1796380000}],
+        "closed": [{"id": 42, "agent": "Test agent", "question_kind": "run", "kind": "answered_here", "outcome": "allowed", "at": 1796380000}],
         "attempt": {"id": 1, "question": 42, "answer": "once", "state": "success", "message": null}
       }
     }

@@ -170,7 +170,7 @@ New MCP tools:
 | `apassy_capture_credential` | Runs a command or reads a file and saves the output as a new item, for example `gh auth token` or a key that a provider CLI creates. Detection as in §4. | No |
 | `apassy_generate_credential` | Apassy makes a password or a token (length and alphabet), saves it and returns the item. The agent uses it with `apassy_run_with_secrets`, for example to create a database user. | No |
 | `apassy_save_credential` | Saves a value that the agent already has, for example from an API answer. The tool description says that the value is already in the transcript and that `capture` is better. | It had it before |
-| `apassy_ask_owner_for_credential` | Asks the owner to paste a credential. The agent gives a name, the purpose and where to get it. The owner gets the two-step add of §4. The agent gets the item when the owner saves. | No |
+| `apassy_ask_owner_for_credential` | Asks the owner to paste a credential. The agent gives a name, the purpose and where to get it. The owner can save a new item, choose an existing item, or deny the request (ADR 0049). | No |
 | `apassy_update_credential` | A new value for an item that this agent created, by capture or generation. For another item, it is a proposal that the owner approves. | No |
 | `apassy_describe_credential` | Changes the name, the notes, the variable and the hosts of an item that this agent created. | — |
 

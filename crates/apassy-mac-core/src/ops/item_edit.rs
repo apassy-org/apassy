@@ -163,11 +163,11 @@ impl Secrets {
     }
 }
 
-fn take_secret(secret: Option<HexSecret>) -> String {
+pub(super) fn take_secret(secret: Option<HexSecret>) -> String {
     secret.map_or_else(String::new, |mut value| std::mem::take(&mut *value.0))
 }
 
-struct HexSecret(Zeroizing<String>);
+pub(super) struct HexSecret(Zeroizing<String>);
 
 impl<'de> Deserialize<'de> for HexSecret {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
