@@ -1,3 +1,4 @@
+import AppKit
 import ApassyMacKit
 import SwiftUI
 
@@ -6,13 +7,17 @@ struct RequestPanelView: View {
     let vaultName: () -> String
     let simulatedTouchID: Bool
     var resize: ((CGSize) -> Void)?
+    var credentialPickerInitiallyOpen = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var displayedID: UInt64?
 
     var body: some View {
         ZStack(alignment: .top) {
             if let question = model.question {
-                RequestCard(model: model, question: question, vault: vaultName(), simulatedTouchID: simulatedTouchID)
+                RequestCard(
+                    model: model, question: question, vault: vaultName(),
+                    simulatedTouchID: simulatedTouchID, credentialPickerInitiallyOpen: credentialPickerInitiallyOpen
+                )
                     .id(question.id)
                     .transition(nextTransition)
             }
@@ -37,16 +42,20 @@ private struct RequestCard: View {
     let question: Question
     let vault: String
     let simulatedTouchID: Bool
+    let credentialPickerInitiallyOpen: Bool
     @State private var commandOpen = false
+    @State private var values: [Int: String] = [:]
+    @State private var pickingCredential = false
+    @State private var selectedCredential: QuestionItem?
 
-    private var showsLater: Bool { model.tray.state == .answers }
+    private var showsLater: Bool { model.tray.state == .answers && question.kind != .unknown }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: DS.s3) {
-                Tile(icon: "terminal", size: DS.lead)
+                Tile(icon: question.kind == .credential ? "key-round" : "terminal", size: DS.lead)
                 VStack(alignment: .leading, spacing: DS.s0_5) {
-                    Text(question.panelTitle)
+                    Text(question.kind == .unknown ? "Update Apassy" : question.panelTitle)
                         .font(.system(size: 15, weight: .semibold))
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
@@ -72,7 +81,7 @@ private struct RequestCard: View {
             .padding(.leading, DS.s4)
             .padding(.trailing, showsLater ? DS.s2 : DS.s4)
 
-            reasonBody
+            questionBody
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, DS.text)
                 .padding(.trailing, DS.s4)
@@ -85,7 +94,18 @@ private struct RequestCard: View {
                 .frame(height: DS.tray)
                 .background(.quaternary.opacity(0.6))
         }
-
+        .onAppear {
+            pickingCredential = credentialPickerInitiallyOpen && question.kind == .credential
+        }
+        .onChange(of: question.view) { _, _ in
+            values.removeAll()
+            pickingCredential = false
+            selectedCredential = nil
+        }
+        .onChange(of: isFinal) { _, final in
+            if final { values.removeAll() }
+        }
+        .onDisappear { values.removeAll() }
     }
 
     private var isFinal: Bool {
@@ -111,6 +131,25 @@ private struct RequestCard: View {
             return "This command reads live data."
         }
         return "This command changes live data."
+    }
+
+    @ViewBuilder private var questionBody: some View {
+        switch question.kind {
+        case .run:
+            reasonBody
+        case .credential:
+            if !isFinal {
+                if pickingCredential {
+                    UseExistingBody(model: model, question: question, selected: $selectedCredential)
+                        .disabled(model.tray.state != .answers || model.isSending)
+                } else {
+                    CredentialRequestBody(question: question, values: $values)
+                        .disabled(model.tray.state != .answers || model.isSending)
+                }
+            }
+        case .unknown:
+            Text("Update Apassy to answer this request.").font(.callout)
+        }
     }
 
     private var reasonBody: some View {
@@ -154,14 +193,22 @@ private struct RequestCard: View {
     @ViewBuilder private var tray: some View {
         switch model.tray.state {
         case .answers, .touch:
-            answerTray
+            switch question.kind {
+            case .run: answerTray
+            case .credential: credentialTray
+            case .unknown:
+                HStack {
+                    Spacer()
+                    Button("Later") { Task { await model.later(for: question) } }
+                }
+            }
         case .locked:
             locked
         case .unlockPassphrase:
             passphrase(action: "Unlock", error: model.message, checkID: nil)
         case .passphrase(let check):
             passphrase(
-                action: model.tray.answer == .inProject ? "Allow in Project" : "Allow Once",
+                action: passphraseAction,
                 error: check.error == .touchIDFailed ? "Touch ID failed. Enter the passphrase." : check.error?.message,
                 checkID: check.checkID
             )
@@ -169,19 +216,128 @@ private struct RequestCard: View {
         case .waitingCore:
             HStack(spacing: DS.s3) {
                 ProgressView().controlSize(.small).frame(width: DS.lead)
-                Text(model.message ?? "Apassy checks the answer.").font(.callout)
+                Text(model.message ?? (model.tray.answer == .save ? "Apassy saves the credential." : "Apassy checks the answer."))
+                    .font(.callout)
                 Spacer()
             }
         case .success(let answer):
-            result(
-                icon: answer == .deny ? "x" : "check",
-                title: answer == .deny ? "Denied" : (answer == .once ? "Allowed once" : "Allowed in project"),
-                subtitle: answer == .deny ? "The command will not run." : "The command can run now.",
-                tint: answer == .deny ? nil : .successText
-            )
+            if question.kind == .credential {
+                credentialResult(answer)
+            } else {
+                result(
+                    icon: answer == .deny ? "x" : "check",
+                    title: answer == .deny ? "Denied" : (answer == .once ? "Allowed once" : "Allowed in project"),
+                    subtitle: answer == .deny ? "The command will not run." : "The command can run now.",
+                    tint: answer == .deny ? nil : .successText
+                )
+            }
         case .closed(let closed):
             closedStrip(closed)
         }
+    }
+
+    private var passphraseAction: String {
+        switch model.tray.answer {
+        case .inProject: "Allow in Project"
+        case .useExisting: "Use This Credential"
+        default: "Allow Once"
+        }
+    }
+
+    @ViewBuilder private var credentialTray: some View {
+        if case .touch(let check) = model.tray.state {
+            HStack(spacing: DS.s3) {
+                TouchIDGlyph(
+                    check: check, model: model,
+                    label: "Touch ID to use this credential", simulated: simulatedTouchID
+                )
+                OwnerCheckStrip(check: check, model: model, title: "Touch ID to use this credential")
+            }
+        } else {
+            VStack(alignment: .trailing, spacing: DS.s0_5) {
+                if let message = model.message {
+                    Text(message).font(.caption).foregroundStyle(Color.warningText)
+                }
+                if pickingCredential {
+                    HStack(spacing: DS.s2) {
+                        Button("Back") {
+                            pickingCredential = false
+                            selectedCredential = nil
+                        }
+                        Spacer(minLength: 0)
+                        Button("Use This Credential") {
+                            guard let item = selectedCredential else { return }
+                            Task { await model.useExisting(question, item: item.id) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(selectedCredential == nil || model.isSending)
+                    }
+                } else {
+                    HStack(spacing: DS.s2) {
+                        if let queue = question.queueLabel {
+                            Text(queue).font(.callout).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                        }
+                        Spacer(minLength: 0)
+                        Button("Deny") { submitAnswer(.deny) }
+                            .help("Deny (⌘⌫)")
+                            .disabled(model.isSending)
+                        Button("Use Existing…") { pickingCredential = true }
+                            .disabled(question.answers.useExisting != true || model.isSending)
+                        Button("Save to \(question.saveTo ?? vault)") { saveCredential() }
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.return, modifiers: .command)
+                            .help("Save (⌘↩)")
+                            .lineLimit(1)
+                            .disabled(!canSave)
+                    }
+                }
+            }
+        }
+    }
+
+    private var canSave: Bool {
+        guard question.answers.save == true, !model.isSending,
+              let fields = question.fields, !fields.isEmpty else { return false }
+        return fields.indices.allSatisfy {
+            !values[$0, default: ""].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    private func saveCredential() {
+        guard canSave, let fields = question.fields else { return }
+        let inputs = fields.indices.map { SecretInput(values[$0, default: ""]) }
+        Task { await model.answerCredential(question, values: inputs) }
+    }
+
+    private func credentialResult(_ answer: QuestionAnswer) -> some View {
+        let project = question.project.map { " in \($0.label)" } ?? ""
+        switch answer {
+        case .save:
+            return announcedResult(
+                icon: "circle-check", title: "Saved to \(question.saveTo ?? vault) · Apassy decides each use.",
+                tint: .successText
+            )
+        case .useExisting:
+            let name = selectedCredential?.name ?? "this credential"
+            return announcedResult(
+                icon: "circle-check", title: "Credential chosen",
+                subtitle: "\(question.agent) can use \(name)\(project). Apassy decides each use.", tint: .successText
+            )
+        default:
+            return announcedResult(icon: "x", title: "Denied", subtitle: "\(question.agent) was told you declined.")
+        }
+    }
+
+    private func announcedResult(icon: String, title: String, subtitle: String? = nil, tint: Color? = nil) -> some View {
+        result(icon: icon, title: title, subtitle: subtitle, tint: tint)
+            .onAppear {
+                guard let panel = NSApp.windows.first(where: { $0.identifier == RequestPanelController.windowID })
+                else { return }
+                NSAccessibility.post(element: panel, notification: .announcementRequested, userInfo: [
+                    .announcement: subtitle.map { "\(title). \($0)" } ?? title,
+                    .priority: NSAccessibilityPriorityLevel.high.rawValue
+                ])
+            }
     }
 
     private var answerTray: some View {
@@ -284,12 +440,14 @@ private struct RequestCard: View {
         )
     }
 
-    private func result(icon: String, title: String, subtitle: String, tint: Color? = nil) -> some View {
+    private func result(icon: String, title: String, subtitle: String?, tint: Color? = nil) -> some View {
         HStack(spacing: DS.s3) {
             Tile(icon: icon, size: DS.lead, tint: tint)
             VStack(alignment: .leading, spacing: DS.s0_5) {
                 Text(title).font(.system(size: 13, weight: .semibold))
-                Text(subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                if let subtitle {
+                    Text(subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                }
             }
             Spacer(minLength: 0)
         }
@@ -300,14 +458,17 @@ private struct RequestCard: View {
         switch closed.kind {
         case .answeredElsewhere:
             let title = closed.device.map { "Answered on \($0)" } ?? "Answered on another device"
-            let message = closed.outcome == "denied" ? "The command will not run." : "The command can run now."
+            let message = closed.questionKind == .credential
+                ? "The credential was saved. Apassy decides each use."
+                : (closed.outcome == "denied" ? "The command will not run." : "The command can run now.")
             return result(icon: "check", title: title, subtitle: message)
         case .expired:
             return result(icon: "circle-alert", title: "Expired", subtitle: "\(closed.agent) can ask again.")
         case .vaultLocked:
             return result(icon: "lock", title: "Vault locked", subtitle: "\(closed.agent) can ask again.")
         case .withdrawn:
-            return result(icon: "x", title: "Request ended", subtitle: "\(closed.agent) stopped waiting.")
+            let message = closed.questionKind == .credential ? nil : "\(closed.agent) stopped waiting."
+            return result(icon: "x", title: "Request ended", subtitle: message)
         case .answeredHere:
             return result(icon: "check", title: "Answered", subtitle: "Apassy sent the answer.")
         }

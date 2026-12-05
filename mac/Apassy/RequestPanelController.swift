@@ -4,6 +4,8 @@ import SwiftUI
 
 @MainActor
 final class RequestPanelController: NSObject, NSWindowDelegate {
+    static let windowID = NSUserInterfaceItemIdentifier("apassy.request-panel")
+
     private final class Panel: NSPanel {
         override var canBecomeKey: Bool { true }
         override var canBecomeMain: Bool { false }
@@ -52,6 +54,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
         ))
         super.init()
 
+        panel.identifier = Self.windowID
         panel.isFloatingPanel = true
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
@@ -206,14 +209,15 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
             }
             return true
         }
-        guard model.tray.state == .answers, !model.isSending else { return false }
+        guard model.tray.state == .answers, !model.isSending, question.kind != .unknown else { return false }
         if event.keyCode == 51, modifiers == .command { // Delete
+            if question.kind == .credential, panel.firstResponder is NSText { return false }
             submitAnswer(.deny, for: question)
             return true
         }
         if event.keyCode == 36 || event.keyCode == 76 { // Return or keypad Enter
             if modifiers == .command {
-                return host.openProjectMenu()
+                return question.kind == .run && host.openProjectMenu()
             }
             if modifiers.isEmpty {
                 if question.allowsReturn { submitAnswer(.once, for: question) }
