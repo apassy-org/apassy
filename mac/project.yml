@@ -1,4 +1,4 @@
-# Generate with: cd mac && xcodegen generate --spec project.yml
+# Run scripts/mac-project.sh from the repository root.
 name: Apassy
 options:
   deploymentTarget:
