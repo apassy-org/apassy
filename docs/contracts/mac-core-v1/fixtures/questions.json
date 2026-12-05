@@ -89,7 +89,7 @@
       "item": 12,
       "method": "touch_id",
       "title": "Use a credential",
-      "reason": "let this agent use an existing credential",
+      "reason": "let \"Test agent\" use \"Test key\"",
       "fresh": true,
       "allow_passphrase": true,
       "error": null

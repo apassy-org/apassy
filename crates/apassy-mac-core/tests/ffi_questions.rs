@@ -867,6 +867,10 @@ fn in_project_24h_stores_an_expiry() {
 
 impl Fixture {
     fn ask(&self) -> JoinHandle<std::io::Result<WireResponse>> {
+        self.ask_named("a test credential")
+    }
+
+    fn ask_named(&self, name: &'static str) -> JoinHandle<std::io::Result<WireResponse>> {
         let socket = self.socket.clone();
         let token = zeroize::Zeroizing::new(self.token.expose().to_owned());
         let cwd = self.project.display().to_string();
@@ -875,7 +879,7 @@ impl Fixture {
                 &socket,
                 &token,
                 Action::AskOwnerForCredential {
-                    name: "a test credential".to_owned(),
+                    name: name.to_owned(),
                     purpose: "For the sign-in test.".to_owned(),
                     fields: Some(vec![
                         RequestFieldSpec {
@@ -1018,13 +1022,16 @@ fn credential_use_existing_checks_the_owner_and_adds_the_item_to_the_agents_list
     let client = &fixture.client;
     let agent = fixture.ask();
     let question = client.question();
-    let mut items = credential_fixtures()["items"]["request"].clone();
+    let examples = credential_fixtures();
+    let mut items = examples["items"]["request"].clone();
     show(&mut items, &question);
     items["query"] = json!("");
     let result = client.ok(items);
+    assert_shape(&result, &examples["items"]["response"]["result"], "items");
     assert_eq!(result["items"].as_array().unwrap().len(), 1);
     let item = &result["items"][0];
     assert_eq!(item["name"], "Existing credential");
+    assert_eq!(item["subtitle"], "API key · 1 field");
     assert_eq!(item["env_names"], json!(["EXISTING_TEST_TOKEN"]));
 
     let mut link = answer(&question, "use_existing", false);
@@ -1042,8 +1049,17 @@ fn credential_use_existing_checks_the_owner_and_adds_the_item_to_the_agents_list
     assert_eq!(check["question"], question["id"]);
     assert_eq!(check["item"], item["id"]);
     assert_eq!(check["subject"], "credential");
+    assert_eq!(
+        check["reason"],
+        "let \"Test agent\" use \"Existing credential\""
+    );
     assert_eq!(client.finish(&check, "passed")["ok"], true);
     let snapshot = client.attempt("success");
+    assert_shape(
+        &snapshot,
+        &examples["linked"]["response"]["result"],
+        "linked",
+    );
     assert_eq!(snapshot["closed"][0]["outcome"], "linked");
     let reply = agent.join().unwrap().unwrap().result.unwrap();
     assert_eq!(reply["item_id"], item["id"]);
@@ -1067,6 +1083,53 @@ fn credential_use_existing_checks_the_owner_and_adds_the_item_to_the_agents_list
 }
 
 #[test]
+fn credential_link_returns_existing_when_another_request_saved_the_item() {
+    let fixture = Fixture::new();
+    let client = &fixture.client;
+    let saving_agent = fixture.ask();
+    let saving = client.question();
+    let linking_agent = fixture.ask_named("a second test credential");
+    let linking = loop {
+        let snapshot = client.questions();
+        if let Some(question) = snapshot["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|q| q["name"] == "a second test credential")
+        {
+            break question.clone();
+        }
+        client.next_event(|event| {
+            event["topics"]
+                .as_array()
+                .is_some_and(|topics| topics.contains(&json!("questions")))
+        });
+    };
+
+    // Both requests opened before the item was created, with the same agent and
+    // project. Only the request that saved it gets a creation reply.
+    let mut save = answer(&saving, "save", false);
+    save["values"] = json!([hex("synthetic client"), hex(SECRET)]);
+    client.ok(save);
+    let saved = saving_agent.join().unwrap().unwrap().result.unwrap();
+    assert_eq!(saved["created"], true);
+    let mut link = answer(&linking, "use_existing", false);
+    link["item"] = saved["item_id"].clone();
+    client.ok(link);
+    let check = client.check();
+    assert_eq!(client.finish(&check, "passed")["ok"], true);
+    let reply = linking_agent.join().unwrap().unwrap().result.unwrap();
+    assert_eq!(reply["item_id"], saved["item_id"]);
+    assert_eq!(reply["created"], false);
+    assert!(
+        reply["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("The owner chose a credential that is already in Apassy.")
+    );
+}
+
+#[test]
 fn credential_deny_closes_the_request_without_an_owner_check() {
     let fixture = Fixture::new();
     let client = &fixture.client;
@@ -1077,10 +1140,9 @@ fn credential_deny_closes_the_request_without_an_owner_check() {
         "denied"
     );
     assert_eq!(client.questions()["closed"][0]["outcome"], "denied");
-    assert_eq!(
-        agent.join().unwrap().unwrap().error.unwrap().code,
-        "dismissed"
-    );
+    let error = agent.join().unwrap().unwrap().error.unwrap();
+    assert_eq!(error.code, "dismissed");
+    assert_eq!(error.message, "The owner declined to add this credential.");
 }
 
 #[test]

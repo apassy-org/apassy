@@ -24,7 +24,7 @@ A question snapshot has these fields.
 
 Use `auto:true` with `answer:"once"` for the first question. Rust starts at most one automatic check per waiting question. It skips the check if the owner window would cover an explicit Allow Once click, or if the question is a cloud run or offers a credential classification. A passed automatic check allows the exact, unchanged question once if it is still first. If Touch ID fails or the owner cancels it, the attempt reports `failed` and the question stays in the queue. An explicit answer cancels an active automatic check. If the owner selects Use Passphrase, the check becomes explicit. The question must still wait and match the original view, and it can be at any position in the queue. An in-project answer always needs a fresh check. A successful answer can start the owner window after the queue accepts the proof.
 
-The core returns `not_waiting` when a request no longer waits, `changed` when the view changes, `busy` when an owner check prevents a new attempt, and `not_offered` for an unavailable answer, scope, or automatic check. The `busy` code covers question checks. Touch ID vault unlock runs separately. The core can also return `locked`, `unavailable`, `invalid_input`, or `not_found`.
+The core returns `not_waiting` when a request no longer waits, `changed` when the view changes, `busy` when an owner check prevents a new attempt, and `not_offered` for an unavailable answer, scope, or automatic check. The `busy` code covers question checks. Touch ID vault unlock runs separately. The core can also return `locked`, `unavailable`, `invalid_input`, or `not_found`. A credential answer can fail with `conflict` if the request closes before the core can save it.
 
 ### Credential questions
 

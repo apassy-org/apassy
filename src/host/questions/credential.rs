@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::{QuestionError, Vault, view};
 use crate::vault::agent_items::{CredentialRequest, CredentialRequestState, RequestOutcome};
 use crate::vault::request_fields::{MIN_SECRET_BYTES, RequestField};
-use crate::vault::{SecretValue, VaultError, VaultErrorKind};
+use crate::vault::{ItemSummary, SecretValue, VaultError, VaultErrorKind};
 
 pub(super) const BASE: u64 = 1 << 52;
 const MAX_CLOSED: usize = 256;
@@ -103,25 +103,22 @@ impl Card {
         let items: Vec<_> = items
             .iter()
             .take(MAX_ITEMS)
-            .map(|item| item_entry(vault, item.id))
+            .map(|item| item_entry(vault, item))
             .collect::<Result<_, _>>()?;
         Ok(json!({"items": items}))
     }
 
-    pub fn offered(&self, vault: &Vault, item: u64) -> Result<(), QuestionError> {
+    pub fn offered(&self, vault: &Vault, item: u64) -> Result<String, QuestionError> {
         let agent = vault.agent_view(self.request.agent_id).map_err(error)?;
-        if agent.never.contains(&item)
-            || vault.is_archived(item).map_err(error)?
-            || vault.details(item).is_err()
-        {
+        if agent.never.contains(&item) || vault.is_archived(item).map_err(error)? {
             return Err(QuestionError::NotOffered);
         }
-        Ok(())
+        vault.item_title(item).map_err(error)
     }
 }
 
-fn item_entry(vault: &Vault, id: u64) -> Result<Value, QuestionError> {
-    let details = vault.details(id).map_err(error)?;
+fn item_entry(vault: &Vault, item: &ItemSummary) -> Result<Value, QuestionError> {
+    let id = item.id;
     let fields = vault.field_envs(id).map_err(error)?;
     let mut env_names: Vec<_> = fields.into_iter().map(|field| field.env_name).collect();
     if env_names.is_empty()
@@ -129,19 +126,19 @@ fn item_entry(vault: &Vault, id: u64) -> Result<Value, QuestionError> {
     {
         env_names.push(binding.env_name);
     }
-    let count = details.fields.len();
+    let count = vault.field_summaries(id).map_err(error)?.len();
     let unit = if count == 1 { "field" } else { "fields" };
     Ok(json!({
         "id": id,
-        "name": details.summary.title,
-        "subtitle": format!("{} · {count} {unit}", details.summary.kind.label()),
+        "name": item.title,
+        "subtitle": format!("{} · {count} {unit}", item.kind.label()),
         "env_names": env_names,
     }))
 }
 
 pub(super) enum Response {
     Save(Vec<SecretValue>),
-    Link(u64),
+    Link { item: u64, name: String },
     Deny,
 }
 
@@ -157,13 +154,20 @@ impl Response {
                         values,
                         card.request.folder.as_deref(),
                     )
-                    .map_err(error)?;
+                    .map_err(|e| match e.kind() {
+                        VaultErrorKind::NotFound if card.request.folder.is_some() => {
+                            QuestionError::FolderGone
+                        }
+                        _ => error(e),
+                    })?;
                 Ok("saved")
             }
-            Self::Link(item_id) => {
-                card.offered(vault, *item_id)?;
+            Self::Link { item, name } => {
+                if card.offered(vault, *item)? != *name {
+                    return Err(QuestionError::Changed);
+                }
                 vault
-                    .settle_credential_request(id, RequestOutcome::Saved { item_id: *item_id })
+                    .settle_credential_request(id, RequestOutcome::Saved { item_id: *item })
                     .map_err(error)?;
                 Ok("linked")
             }
