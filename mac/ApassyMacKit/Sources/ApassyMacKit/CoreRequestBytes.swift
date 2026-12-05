@@ -16,6 +16,36 @@ public final class CoreRequestBytes: Sendable {
         storage.withLock { Self.erase(&$0) }
     }
 
+    /// Read the operation name from the compact request without copying any payload.
+    public var operationName: String? {
+        storage.withLock { bytes in
+            let marker = #""op":""#.utf8
+            var depth = 0
+            var cursor = bytes.startIndex
+            while cursor < bytes.endIndex {
+                switch bytes[cursor] {
+                case 34: // Quote
+                    if depth == 1, bytes[cursor...].starts(with: marker) {
+                        let start = cursor + marker.count
+                        let name = bytes[start...].prefix { $0 == 95 || (97...122).contains($0) }
+                        guard !name.isEmpty, name.endIndex < bytes.endIndex,
+                              bytes[name.endIndex] == 34 else { return nil }
+                        return String(decoding: name, as: UTF8.self)
+                    }
+                    cursor += 1
+                    while cursor < bytes.endIndex, bytes[cursor] != 34 {
+                        cursor += bytes[cursor] == 92 ? 2 : 1 // Skip an escaped byte.
+                    }
+                case 123, 91: depth += 1 // Object or array start
+                case 125, 93: depth -= 1 // Object or array end
+                default: break
+                }
+                cursor += 1
+            }
+            return nil
+        }
+    }
+
     /// The buffer includes the trailing NUL.
     public func consume<Result: Sendable>(_ body: (UnsafeBufferPointer<UInt8>) throws -> Result) throws -> Result {
         try storage.withLock { bytes in

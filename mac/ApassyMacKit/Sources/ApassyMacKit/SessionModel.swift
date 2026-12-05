@@ -29,7 +29,7 @@ public final class SessionModel {
     @ObservationIgnored private var queryTask: Task<Void, Never>?
     @ObservationIgnored private var queryDebouncing = false
     @ObservationIgnored private var lastActivity: TimeInterval?
-    private static var searchGeneration: UInt64 = 0
+    @ObservationIgnored private var searchGeneration: UInt64 = 0
 
     public init(core: MacCore) {
         self.core = core
@@ -96,9 +96,10 @@ public final class SessionModel {
     public func search() async {
         guard !queryDebouncing, session?.state == .unlocked, !isWorking, !Task.isCancelled else { return }
         itemsRead += 1
-        Self.searchGeneration += 1
+        // A replacement model may reuse the same core.
+        searchGeneration = max(searchGeneration + 1, DispatchTime.now().uptimeNanoseconds)
         let read = itemsRead
-        let generation = Self.searchGeneration
+        let generation = searchGeneration
         let query = query
         let kind = kind
         let folder = folder

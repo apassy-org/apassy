@@ -17,6 +17,7 @@ public final class ItemEditModel: OwnerCheckHandling {
     @ObservationIgnored public var onOutcome: (@MainActor (ItemAttempt) -> Void)?
     @ObservationIgnored private let core: MacCore
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
+    @ObservationIgnored private let readRevealed: @Sendable (UInt64) async throws -> RevealedSecrets
     @ObservationIgnored private var ownerReader: Task<Void, Never>?
     @ObservationIgnored private var hideTask: Task<Void, Never>?
     @ObservationIgnored private var touchLease: TouchCheckLease?
@@ -27,6 +28,7 @@ public final class ItemEditModel: OwnerCheckHandling {
     @ObservationIgnored private var selectedVaultPath: String?
     @ObservationIgnored private var latestAttempt: UInt64?
     @ObservationIgnored private var sessionRead = 0
+    @ObservationIgnored private var sessionEvent = 0
     @ObservationIgnored private var actionsRead = 0
     @ObservationIgnored private let eventReload = CoreEventReload()
 
@@ -37,12 +39,21 @@ public final class ItemEditModel: OwnerCheckHandling {
         var attempt: UInt64?
     }
 
-    public init(
+    public convenience init(
         core: MacCore,
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
+        self.init(core: core, sleep: sleep, readRevealed: { try await core.itemRevealed($0) })
+    }
+
+    init(
+        core: MacCore,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        readRevealed: @escaping @Sendable (UInt64) async throws -> RevealedSecrets
+    ) {
         self.core = core
         self.sleep = sleep
+        self.readRevealed = readRevealed
     }
 
     public var isWorking: Bool {
@@ -115,7 +126,9 @@ public final class ItemEditModel: OwnerCheckHandling {
 
     @discardableResult
     public func receive(_ event: CoreEvent) async -> Task<Void, Never>? {
-        guard event.topics.contains("session") || event.topics.contains("items") else { return nil }
+        let sessionChanged = event.topics.contains("session")
+        guard sessionChanged || event.topics.contains("items") else { return nil }
+        if sessionChanged { sessionEvent += 1 }
         return eventReload.schedule(event) { [weak self] in await self?.reload($0) }
     }
 
@@ -326,8 +339,18 @@ public final class ItemEditModel: OwnerCheckHandling {
             if result.outcome == .revealed {
                 // Claim completion before calling the one-shot operation. Another
                 // items event must not use the same reveal twice.
-                let value = try await core.itemRevealed(number)
-                guard value.id == selectedID, value.id == operation.id,
+                let sessionBeforeReveal = sessionRead
+                let eventBeforeReveal = sessionEvent
+                let value = try await readRevealed(number)
+                if eventReload.hasPending("session") || sessionRead != sessionBeforeReveal
+                    || sessionEvent != eventBeforeReveal {
+                    let eventBeforeCheck = sessionEvent
+                    guard await refreshSession(), sessionEvent == eventBeforeCheck else {
+                        value.wipe()
+                        return
+                    }
+                }
+                guard !Task.isCancelled, value.id == selectedID, value.id == operation.id,
                       selectedRevision == operation.request.revision,
                       status == .checking(number) else {
                     value.wipe()

@@ -5,6 +5,10 @@ public final class CoreEventReload {
 
     public init() {}
 
+    func hasPending(_ topic: String) -> Bool {
+        pending.contains(topic)
+    }
+
     /// Keep one reload active. The same handler receives any topics that arrive
     /// before it completes.
     @discardableResult

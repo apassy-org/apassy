@@ -9,6 +9,7 @@ struct Smoke {
         case vaultNotEmpty
         case pairingDidNotAsk
         case sessionWaitedForOwnerCheck
+        case pairingCancellationDidNotReportBusy
     }
 
     private struct PairStart: Encodable, Sendable {
@@ -17,6 +18,11 @@ struct Smoke {
     }
 
     private struct PairReply: Decodable, Sendable {}
+
+    private struct PairCancel: Encodable, Sendable {
+        let op = "pair_cancel"
+        let pairing = "p-1"
+    }
 
     @MainActor
     static func main() async throws {
@@ -28,11 +34,12 @@ struct Smoke {
         )
         defer { try? FileManager.default.removeItem(at: directory) }
         do {
-            let transport = try FFITransport(configuration: .directory(directory))
+            // A single pairing request fills the work queue during the owner check.
+            let transport = try FFITransport(configuration: .directory(directory), workers: 1)
             defer { transport.close() }
             try await exerciseCore(MacCore(transport: transport))
         }
-        print("FFI smoke test passed. Session reads complete while the owner check is open.")
+        print("FFI smoke test passed. Session reads and pairing cancellation complete while the work queue is full.")
     }
 
     @MainActor
@@ -101,6 +108,12 @@ struct Smoke {
             return true
         }
         let session = try? await core.session()
+        let cancel: Result<PairReply, any Error>
+        do {
+            cancel = .success(try await core.send(PairCancel()))
+        } catch {
+            cancel = .failure(error)
+        }
         watchdog.cancel()
         if try await watchdog.value { throw Failure.sessionWaitedForOwnerCheck }
         try await core.ownerCheckFinish(check.checkID, outcome: .cancelled)
@@ -110,6 +123,9 @@ struct Smoke {
         } catch CoreError.cancelled {}
         let state = session?.state ?? .unknown
         guard state == .unlocked else { throw Failure.wrongSession(state) }
+        guard case .failure(let error) = cancel, (error as? CoreError) == .busy else {
+            throw Failure.pairingCancellationDidNotReportBusy
+        }
     }
 
     @MainActor

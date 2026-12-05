@@ -150,3 +150,60 @@ fn detail(session: &OwnerSession, id: u64) -> Result<Value> {
         "secret_fields": secret_fields, "details": details,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apassy::host::HostOptions;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn newer_search_supersedes_one_waiting_for_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let host = Host::start(
+            Arc::new(|_| {}),
+            HostOptions {
+                data_dir: root.to_path_buf(),
+                owner_socket: root.join("owner.sock"),
+                browser_socket: root.join("browser.sock"),
+                broker_socket: root.join("broker.sock"),
+                start_broker: false,
+                updates: false,
+                question_feed: false,
+                ..HostOptions::default()
+            },
+        )
+        .unwrap();
+        let host = Mutex::new(host);
+        let state = State::default();
+        let search = |generation| {
+            dispatch(
+                &state,
+                &host,
+                "items",
+                &json!({"query": "synthetic", "search_generation": generation}).to_string(),
+            )
+            .err()
+            .map(|error| error.code)
+        };
+        let wait_for = |generation| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state.latest_search.load(Ordering::Relaxed) != generation {
+                assert!(Instant::now() < deadline, "Search did not enter the core");
+                std::thread::yield_now();
+            }
+        };
+        std::thread::scope(|scope| {
+            let guard = host.lock().unwrap();
+            let first = scope.spawn(|| search(1));
+            wait_for(1);
+            let second = scope.spawn(|| search(2));
+            wait_for(2);
+            drop(guard);
+            assert_eq!(first.join().unwrap(), Some("cancelled"));
+            assert_eq!(second.join().unwrap(), Some("no_vault"));
+        });
+    }
+}

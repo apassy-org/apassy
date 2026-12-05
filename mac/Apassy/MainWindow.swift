@@ -71,16 +71,16 @@ struct MainWindow: View {
     @ViewBuilder private var columns: some View {
         switch route {
         case .credentials:
-            if model.session?.state == .unlocked {
-                credentialColumns.searchable(
+            credentialColumns
+                .searchable(
                     text: Binding(get: { model.query }, set: { query in
-                        if route == .credentials { model.setSearchQuery(query) }
+                        if route == .credentials, model.session?.state == .unlocked, !model.isWorking {
+                            model.setSearchQuery(query)
+                        }
                     }),
                     placement: .toolbar, prompt: "Search \(model.session?.vault?.name ?? "Personal")"
                 )
-            } else {
-                credentialColumns
-            }
+                .toolbar(removing: model.session?.state == .unlocked ? nil : .search)
         case .history:
             domainColumns(HistoryRoot(session: model, filter: historyFilter, routeSequence: historyRouteSequence))
         case .agents:

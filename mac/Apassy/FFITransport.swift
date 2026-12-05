@@ -23,29 +23,43 @@ private let onOwnerCheck: @convention(c) (UnsafeMutableRawPointer?, UnsafePointe
     Unmanaged<EventBox>.fromOpaque(context).takeUnretainedValue().checks.yield(String(cString: json))
 }
 
-/// Calls retain the transport until they leave their queues. Owner check replies have their own
-/// queue so that they can finish while another core call waits.
+/// Calls retain the transport until they leave their queues. Owner check replies can
+/// finish independently of requests that wait for an owner check.
 final class FFITransport: CoreTransport, @unchecked Sendable {
     let events: AsyncStream<String>
     let ownerChecks: AsyncStream<String>
 
-    private let queue: OperationQueue = {
+    // Reserve capacity for short reads and controls as other calls wait for I/O,
+    // an owner check, or passphrase processing. New operations use the work queue.
+    private static let interactiveOperations: Set<String> = [
+        "info", "session", "vaults", "lock", "activity",
+        "items", "item", "item_actions", "item_form", "item_attempt", "item_revealed", "item_cancel",
+        "menu", "quick_search", "panel_presence", "history", "history_entry", "agents", "agent",
+        "folders", "item_folders", "links", "link_attempt", "link_cancel",
+        "questions", "question_items", "question_later",
+        "devices", "pair_status", "pair_code", "pair_cancel", "sync", "settings", "settings_visibility",
+    ]
+
+    private static func makeQueue(_ suffix: String, workers: Int) -> OperationQueue {
         let queue = OperationQueue()
-        queue.name = "com.wydrox.apassy.mac-core"
+        queue.name = "com.wydrox.apassy.mac-core.\(suffix)"
         queue.qualityOfService = .userInitiated
-        queue.maxConcurrentOperationCount = 4
+        queue.maxConcurrentOperationCount = workers
         return queue
-    }()
+    }
+
+    private let interactiveQueue: OperationQueue
+    private let workQueue: OperationQueue
     private let checkQueue = DispatchQueue(label: "com.wydrox.apassy.mac-core.owner-check")
     private let admission = NSLock()
     private let closeLock = NSLock()
-    // Admission protects this flag. The handle is freed only after both queues drain.
+    // Admission protects this flag. The handle is freed only after all queues drain.
     private var closing = false
     private var handle: OpaquePointer?
     private let context: Unmanaged<EventBox>
 
     /// Transport failures throw CoreError.transportFailed. Operation errors come in JSON replies.
-    init(configuration: CoreConfiguration) throws(CoreError) {
+    init(configuration: CoreConfiguration, workers: Int = 4) throws(CoreError) {
         guard let data = try? JSONEncoder().encode(configuration) else {
             throw .transportFailed("Apassy could not prepare the core configuration.")
         }
@@ -65,6 +79,8 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
         self.ownerChecks = ownerChecks
         self.context = context
         self.handle = handle
+        self.interactiveQueue = Self.makeQueue("interactive", workers: workers)
+        self.workQueue = Self.makeQueue("work", workers: workers)
     }
 
     deinit {
@@ -75,7 +91,8 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
         closeLock.withLock {
             admission.withLock { closing = true }
             // Keep the check queue available until accepted calls finish.
-            queue.waitUntilAllOperationsAreFinished()
+            interactiveQueue.waitUntilAllOperationsAreFinished()
+            workQueue.waitUntilAllOperationsAreFinished()
             checkQueue.sync { freeHandle() }
         }
     }
@@ -146,6 +163,8 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
                 if ownerCheck {
                     checkQueue.async(execute: run)
                 } else {
+                    let isInteractive = request.operationName.map(Self.interactiveOperations.contains) ?? false
+                    let queue = isInteractive ? interactiveQueue : workQueue
                     admission.withLock {
                         if closing {
                             continuation.resume(throwing: CoreError.transportFailed("The Apassy core is unavailable."))

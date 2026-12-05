@@ -796,6 +796,14 @@ pub fn sync_now<'a, E: From<Error>>(
     lock_host: impl Fn() -> Result<MutexGuard<'a, Host>, E>,
     id: &str,
 ) -> Result<(), E> {
+    sync_now_with(lock_host, id, Clone::clone)
+}
+
+fn sync_now_with<'a, E: From<Error>>(
+    lock_host: impl Fn() -> Result<MutexGuard<'a, Host>, E>,
+    id: &str,
+    folder_sync: impl FnOnce(&crate::sync::FolderSync) -> crate::sync::FolderSync,
+) -> Result<(), E> {
     let (session, sync, op) = {
         let host = lock_host()?;
         let session = VaultSession::open(&host)?;
@@ -806,6 +814,7 @@ pub fn sync_now<'a, E: From<Error>>(
         return Err(Error::new("unavailable", "Sync Now is available for folder sync.").into());
     };
     let _guard = sync_lock(&op)?;
+    let folder = folder_sync(folder);
     if matches!(
         folder.status().map(|report| report.status),
         Ok(FileStatus::NotDownloaded)
@@ -936,4 +945,84 @@ fn apply_sync_status(host: &Host, id: &str, status: UiStatus) {
     host.sync.worker.reset();
     host.sync.worker.set_status(id, status);
     (host.waker)(Topic::Sync);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::{CloudFileStatus, CloudProbe, FolderSync, SyncConfig};
+    use crate::vaults::SyncLink;
+    use std::path::Path;
+    use std::sync::mpsc;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    #[derive(Debug)]
+    struct PausedCloud {
+        started: mpsc::Sender<()>,
+        resume: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl CloudProbe for PausedCloud {
+        fn status(&self, _path: &Path) -> Option<CloudFileStatus> {
+            if let Some(resume) = lock(&self.resume).take() {
+                self.started.send(()).unwrap();
+                resume.recv_timeout(WAIT).unwrap();
+            }
+            None
+        }
+
+        fn request_download(&self, _path: &Path) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn sync_now_reports_a_vault_switch_during_folder_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let local = root.join("first.apassy");
+        let other = root.join("second.apassy");
+        let folder = root.join("folder");
+        let passphrase = "synthetic passphrase";
+        drop(Vault::create(&local, passphrase).unwrap());
+        drop(Vault::create(&other, passphrase).unwrap());
+
+        let mut host = Host::idle();
+        host.load_vault_list(root.to_path_buf(), false);
+        host.open_vault(&local).unwrap();
+        host.unlock_vault(passphrase).unwrap();
+        let id = host.vault_list.current.clone().unwrap();
+        let sync = FolderSync::new(SyncConfig::in_data_dir(root, &local, &folder, &id));
+        let report = VaultSession::open(&host)
+            .unwrap()
+            .with(|vault| Ok(sync.enable(vault, "First")?))
+            .unwrap();
+        host.vault_list.registry.entry_mut(&id).unwrap().sync =
+            Some(SyncLink::new(&id, &folder, &report.file_name));
+        let host = Mutex::new(host);
+        let (started, waiting) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let round = scope.spawn(|| {
+                sync_now_with(
+                    || Ok::<_, Error>(lock(&host)),
+                    &id,
+                    |folder| {
+                        folder.clone().with_cloud(Arc::new(PausedCloud {
+                            started,
+                            resume: Mutex::new(Some(paused)),
+                        }))
+                    },
+                )
+            });
+            waiting.recv_timeout(WAIT).unwrap();
+            let mut active = host.try_lock().expect("Sync Now must release the host");
+            active.open_vault(&other).unwrap();
+            assert_ne!(active.vault_list.current.as_deref(), Some(id.as_str()));
+            drop(active);
+            resume.send(()).unwrap();
+            assert_eq!(round.join().unwrap().unwrap_err().code, "changed");
+        });
+    }
 }
