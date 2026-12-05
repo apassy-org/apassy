@@ -46,12 +46,7 @@ struct ItemListView: View {
         .overlay { emptyState }
         .safeAreaInset(edge: .top, spacing: 0) { filterBar }
         .searchable(text: $model.search, isPresented: $model.searchFocused, placement: .toolbar, prompt: "Search")
-        .searchScopes($model.searchScope, activation: .onSearchPresentation) {
-            if model.isFolderPlace {
-                Text("This Folder").tag(VaultModel.SearchScope.folder)
-                Text("All Credentials").tag(VaultModel.SearchScope.all)
-            }
-        }
+        .modifier(FolderSearchScopes(model: model))
         .task(id: model.search) {
             // A short pause, so a fast typist starts one search.
             try? await Task.sleep(for: .milliseconds(150))
@@ -302,5 +297,22 @@ private struct FolderPickerSheet: View {
         .padding(20)
         .frame(minWidth: 360, idealWidth: 400, minHeight: 320, idealHeight: 380)
         .presentationSizing(.fitted)
+    }
+}
+
+/// "This Folder" and "All Credentials" under the search field, in a folder only: scopes with
+/// no item still drew an empty gray bar under the toolbar while the field had the focus.
+private struct FolderSearchScopes: ViewModifier {
+    @Bindable var model: VaultModel
+
+    func body(content: Content) -> some View {
+        if model.isFolderPlace {
+            content.searchScopes($model.searchScope, activation: .onSearchPresentation) {
+                Text("This Folder").tag(VaultModel.SearchScope.folder)
+                Text("All Credentials").tag(VaultModel.SearchScope.all)
+            }
+        } else {
+            content
+        }
     }
 }
