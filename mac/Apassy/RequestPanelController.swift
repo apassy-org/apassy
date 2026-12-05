@@ -211,6 +211,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
         }
         guard model.tray.state == .answers, !model.isSending, question.kind != .unknown else { return false }
         if event.keyCode == 51, modifiers == .command { // Delete
+            if question.kind == .credential, panel.firstResponder is NSText { return false }
             submitAnswer(.deny, for: question)
             return true
         }

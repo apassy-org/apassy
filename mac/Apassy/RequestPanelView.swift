@@ -467,7 +467,8 @@ private struct RequestCard: View {
         case .vaultLocked:
             return result(icon: "lock", title: "Vault locked", subtitle: "\(closed.agent) can ask again.")
         case .withdrawn:
-            return result(icon: "x", title: "Request ended", subtitle: "\(closed.agent) stopped waiting.")
+            let message = closed.questionKind == .credential ? nil : "\(closed.agent) stopped waiting."
+            return result(icon: "x", title: "Request ended", subtitle: message)
         case .answeredHere:
             return result(icon: "check", title: "Answered", subtitle: "Apassy sent the answer.")
         }
