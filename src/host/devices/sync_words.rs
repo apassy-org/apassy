@@ -322,7 +322,8 @@ pub(crate) fn relay_error(error: SyncError) -> String {
     }
 }
 
-fn day(at: u64) -> String {
+/// The UTC day of `at`: "10 Dec 2026".
+pub(crate) fn day(at: u64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];

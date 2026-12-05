@@ -37,6 +37,9 @@ struct DevicesTests {
                 #expect(snapshot.devices[1].lastSeen == 1764875000)
                 #expect(snapshot.devices[2].parent == snapshot.devices[1].id)
                 #expect(snapshot.devices[2].answers == "Access requests: Allow Once and Deny.")
+                let linux = try #require(snapshot.devices.first { $0.kind == .linux })
+                #expect(linux.removable == false)
+                #expect(linux.answers == "Syncs a vault. Disconnect it in the existing Vault Sync settings.")
             case "pair_start", "pair_new_code":
                 let started = try #require(decoder.decode(CoreEnvelope<PairStarted>.self, from: data).result)
                 #expect(started.step == .code)

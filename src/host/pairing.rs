@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -15,9 +15,9 @@ use crate::broker::approvals::{
     LocalWindowSource, OwnerAction, OwnerAuthError, OwnerGate, OwnerProof,
 };
 use crate::native::AuthCancel;
-use crate::questions::QuestionsClient;
 use crate::questions::device_link::{LinkedDeviceKind, split_linked_device_name};
 use crate::questions::envelope::Sealed;
+use crate::questions::{QuestionsClient, QuestionsError};
 use crate::relay::connect::{self, ConnectError};
 use crate::relay::membership::{
     QuestionsAvailability, adopt_questions_team, enable_questions, on_hosted_relay,
@@ -28,6 +28,7 @@ use crate::sync::{DEFAULT_RELAY_URL, LinkCode, PendingLink, SyncError, device_na
 use crate::vault::{RelayMembership, Vault};
 
 const POLL: Duration = Duration::from_secs(1);
+const REFUSED_SEND_RETRY: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,7 +98,7 @@ enum Plan {
 fn hosted_url(url: &str) -> bool {
     on_hosted_relay(url)
         // The FFI integration tests use only an in-process relay on loopback.
-        || cfg!(feature = "insecure-test-kdf")
+        || cfg!(all(debug_assertions, feature = "insecure-test-kdf"))
             && url.strip_prefix("http://127.0.0.1:")
                 .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port != 0))
 }
@@ -407,6 +408,7 @@ struct Session {
     code: Option<Arc<Code>>,
     challenge: Option<Arc<Challenge>>,
     handoff: Option<Arc<Sealed>>,
+    send_after: Option<Instant>,
     committing: bool,
 }
 
@@ -441,7 +443,7 @@ pub struct Pairing {
     id: String,
     worker: Arc<Worker>,
     stop: mpsc::Sender<()>,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Pairing {
@@ -491,6 +493,7 @@ impl Pairing {
                 })),
                 challenge: None,
                 handoff: None,
+                send_after: None,
                 committing: false,
             }),
             cancel: AuthCancel::new(),
@@ -520,7 +523,7 @@ impl Pairing {
             id,
             worker,
             stop,
-            thread: Some(thread),
+            thread: Mutex::new(Some(thread)),
         })
     }
 
@@ -643,6 +646,19 @@ impl Pairing {
         Ok(())
     }
 
+    pub fn shutdown(&self) {
+        self.stop();
+        if let Some(thread) = lock(&self.thread).take() {
+            let _ = thread.join();
+        }
+    }
+
+    fn stop(&self) {
+        self.worker.cancel.cancel();
+        self.worker.client.close();
+        let _ = self.stop.send(());
+    }
+
     pub fn restart(&self, id: String) -> Result<Self> {
         let worker = &self.worker;
         // Closing the old session also closes its relay client. Read a fresh client.
@@ -664,12 +680,7 @@ impl Pairing {
 
 impl Drop for Pairing {
     fn drop(&mut self) {
-        self.worker.cancel.cancel();
-        self.worker.client.close();
-        let _ = self.stop.send(());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.stop();
     }
 }
 
@@ -719,7 +730,9 @@ impl Worker {
                 self.wake();
                 return;
             }
-            if state.status.step == Step::Confirming {
+            if state.status.step == Step::Confirming
+                || state.send_after.is_some_and(|at| Instant::now() < at)
+            {
                 return;
             }
             (state.code.clone(), state.handoff.clone())
@@ -739,6 +752,14 @@ impl Worker {
                 self.client.close();
                 (self.wake)(Topic::Questions);
                 self.wake();
+            } else if matches!(
+                result,
+                Err(QuestionsError::Relay {
+                    status: 400..=499,
+                    ..
+                })
+            ) {
+                state.send_after = Some(Instant::now() + REFUSED_SEND_RETRY);
             }
             return;
         }

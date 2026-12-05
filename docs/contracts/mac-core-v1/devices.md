@@ -7,9 +7,9 @@ An ID of the form `q:<team>:<number>` identifies a relay device. An ID of the fo
 `local:<uuid>` identifies a trusted device with no relay device number.
 `parent` is the ID of the only iPhone in the same team, when there is exactly one.
 It is `null` when the parent iPhone is unknown. Linux sync nodes have an ID that
-starts with `linux:`. Open and unlock that vault to disconnect it from the node.
-Account-only rows have an ID that starts with `account:`. Revoke their account keys
-in Apassy Connect settings.
+starts with `linux:` and `removable: false`. Disconnect them in the existing Vault
+Sync settings in egui. Account-only rows have an ID that starts with `account:`
+and `removable: false`. Revoke their account keys in Apassy Connect settings.
 
 | Operation | Request fields | Result |
 | --- | --- | --- |

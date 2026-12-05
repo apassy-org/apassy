@@ -7,12 +7,16 @@ use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use apassy::contracts::CredentialKind;
 use apassy::questions::QuestionsClient;
 use apassy::questions::device_link::{link_device_name, watch_link_device_name};
 use apassy::relay::connect::prepare_connect;
 use apassy::relay::pairing::PairingChannel;
-use apassy::sync::{self as relay_api, DeviceKey, FolderSync, PairedLink, PendingJoin, SyncConfig};
-use apassy::vault::Vault;
+use apassy::sync::{
+    self as relay_api, DeviceKey, FolderSync, PairedLink, PendingJoin, RelayConfig, RelaySync,
+    SyncConfig,
+};
+use apassy::vault::{Field, ItemDraft, SecretValue, Vault};
 use apassy::vaults::{Registry, SyncLink, now};
 use apassy_mac_core::{
     ApassyMac, apassy_mac_call, apassy_mac_free, apassy_mac_free_string, apassy_mac_new,
@@ -460,6 +464,93 @@ fn reports_folder_sync_and_accepts_a_new_sync_passphrase() {
         client.ok(json!({"op":"sync"}))["vaults"][0]["status"],
         "up_to_date"
     );
+    client.ok(json!({"op":"lock"}));
+    client.ok(json!({"op":"unlock","passphrase":NEW_PASS}));
+}
+
+#[test]
+fn relay_passphrase_recovery_leaves_other_ffi_calls_available() {
+    let relay = FakeRelay::start();
+    let remote_dir = tempfile::tempdir().unwrap();
+    let remote_path = remote_dir.path().join("Remote.apassy");
+    let mut remote = Vault::create(&remote_path, PASS).unwrap();
+    remote.unlock(PASS).unwrap();
+    let remote_sync = RelaySync::new(RelayConfig::in_data_dir(
+        remote_dir.path(),
+        &remote_path,
+        &relay.url,
+        "remote",
+    ));
+    remote_sync
+        .create_team(&mut remote, "Personal", &relay.team_code(), "Other Mac")
+        .unwrap();
+    let link = remote_sync.create_link(&remote).unwrap();
+    let pending = PendingJoin::request(&link.link, "", "Test Mac").unwrap();
+    let links = remote_sync.pending_links(&remote, Some(&link)).unwrap();
+    remote_sync.confirm_link(&remote, &links[0]).unwrap();
+    let joined = pending.poll().unwrap().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let local_path = dir.path().join("Personal.apassy");
+    let mut registry = Registry::new();
+    let id = registry.add("Personal", &local_path, now()).unwrap();
+    let local_sync = RelaySync::new(RelayConfig::in_data_dir(
+        dir.path(),
+        &local_path,
+        &relay.url,
+        &id,
+    ));
+    let download = joined.download(&dir.path().join("sync")).unwrap();
+    let (local, adopted) = local_sync.adopt(&joined, &download, PASS).unwrap();
+    drop(local);
+    registry.entry_mut(&id).unwrap().sync = Some(SyncLink::relay(&id, adopted.link));
+    registry.mark_opened(&id, now()).unwrap();
+    registry.save(dir.path()).unwrap();
+
+    remote.change_passphrase(PASS, NEW_PASS).unwrap();
+    remote
+        .add(ItemDraft {
+            title: "Change from the other Mac".to_owned(),
+            kind: CredentialKind::ApiKey,
+            notes: String::new(),
+            tags: Vec::new(),
+            fields: vec![Field {
+                name: "token".to_owned(),
+                value: SecretValue::new("Synthetic relay fixture token".to_owned()),
+                secret: true,
+            }],
+        })
+        .unwrap();
+    assert!(remote_sync.sync(&mut remote).unwrap().pushed);
+
+    let client = Client::new(dir.path());
+    client.ok(json!({"op":"unlock","passphrase":PASS}));
+    wait_for(|| {
+        let snapshot = client.ok(json!({"op":"sync"}));
+        (snapshot["vaults"][0]["status"] == "needs_passphrase").then_some(())
+    });
+    let hold = relay.hold("GET /v1/sync/snapshot", Duration::from_secs(10));
+    let address = client.core as usize;
+    std::thread::scope(|scope| {
+        let recovery = json!({"op":"sync_passphrase","vault":id,"passphrase":NEW_PASS});
+        let recover = scope.spawn(move || call(address as *mut ApassyMac, recovery, |_| {}));
+        hold.wait_entered();
+        let (send, receive) = mpsc::channel();
+        scope.spawn(move || {
+            let reply = call(address as *mut ApassyMac, json!({"op":"devices"}), |_| {});
+            let _ = send.send(reply);
+        });
+        let reply = receive.recv_timeout(Duration::from_secs(3));
+        let recovering = !recover.is_finished();
+        hold.release();
+        let result = recover.join().unwrap();
+        client.check_bytes(result.to_string().as_bytes());
+        assert_eq!(result["ok"], true, "Recovery failed: {}", result["error"]);
+        let reply = reply.expect("Devices can read while the relay holds its response.");
+        client.check_bytes(reply.to_string().as_bytes());
+        assert_eq!(reply["ok"], true);
+        assert!(recovering);
+    });
     client.ok(json!({"op":"lock"}));
     client.ok(json!({"op":"unlock","passphrase":NEW_PASS}));
 }

@@ -36,6 +36,16 @@
             "last_seen": null,
             "removable": true,
             "parent": "q:t_7k2m5q4x3c:7"
+          },
+          {
+            "id": "linux:personal:t_7k2m5q4x3c:11",
+            "name": "vault-node.example.test",
+            "kind": "linux",
+            "answers": "Syncs a vault. Disconnect it in the existing Vault Sync settings.",
+            "state": "offline",
+            "last_seen": null,
+            "removable": false,
+            "parent": null
           }
         ],
         "can_add": true,

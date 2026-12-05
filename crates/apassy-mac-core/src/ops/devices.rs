@@ -60,7 +60,10 @@ impl State {
     }
 
     pub(super) fn shutdown(&self) {
-        lock(&self.pair).take();
+        let pair = lock(&self.pair).take();
+        if let Some(pair) = pair {
+            pair.shutdown();
+        }
     }
 
     fn lookup(&self, id: &str) -> Result<Arc<Pairing>> {
@@ -208,7 +211,7 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
         "sync_passphrase" => {
             let request: SyncPassphrase = parse(input)?;
             devices::sync_passphrase(
-                &mut *crate::lock_host(host)?,
+                || crate::lock_host(host),
                 &request.vault,
                 &request.passphrase.0,
             )?;

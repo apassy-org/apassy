@@ -16,8 +16,7 @@ use crate::broker::SharedVault;
 use crate::connect::AccountSession;
 use crate::relay::membership::{questions_membership, signs_with_account_key};
 use crate::sync::{
-    FileStatus, KeySource, RelayMember, RelayRefusal, SyncError, SyncOutcome, VaultSync,
-    device_name,
+    FileStatus, RelayMember, RelayRefusal, SyncError, SyncOutcome, VaultSync, device_name,
 };
 use crate::vault::questions::PendingRelayRevocation;
 use crate::vault::{
@@ -363,16 +362,16 @@ impl Devices {
         }
         let node_origin = host.cloud_node().and_then(|node| node.pairing_origin());
         for entry in host.registry().entries() {
-            if let Some((id, url, _)) = linux_node(entry, node_origin.as_deref()) {
+            if let Some((id, url)) = linux_node(entry, node_origin.as_deref()) {
                 let name = url.split_once("://").map_or(url, |(_, host)| host);
                 devices.push(Row {
                     id,
                     name: name.to_owned(),
                     kind: "linux",
-                    answers: "Syncs a vault.",
+                    answers: "Syncs a vault. Disconnect it in the existing Vault Sync settings.",
                     state: DeviceState::Offline,
                     last_seen: None,
-                    removable: entry.id == session.id,
+                    removable: false,
                     parent: None,
                 });
             }
@@ -416,13 +415,10 @@ impl Devices {
     pub fn remove(&self, host: &mut Host, id: &str, watches: &[String]) -> Result<()> {
         let session = VaultSession::open(host)?;
         if id.starts_with("linux:") {
-            if !watches.is_empty() {
-                return Err(Error::new(
-                    "invalid_input",
-                    "Select a Linux node on its own.",
-                ));
-            }
-            return remove_linux_node(host, &session, id);
+            return Err(Error::new(
+                "unavailable",
+                "Disconnect this node in the existing Vault Sync settings.",
+            ));
         }
         if id.starts_with("account:") {
             return Err(Error::new(
@@ -697,10 +693,7 @@ fn discover(
     }
 }
 
-fn linux_node<'a>(
-    entry: &'a VaultEntry,
-    own_origin: Option<&str>,
-) -> Option<(String, &'a str, u64)> {
+fn linux_node<'a>(entry: &'a VaultEntry, own_origin: Option<&str>) -> Option<(String, &'a str)> {
     let link = entry.sync_relay()?;
     if link.pin.is_none() || own_origin == Some(link.url.as_str()) {
         return None;
@@ -708,53 +701,7 @@ fn linux_node<'a>(
     Some((
         format!("linux:{}:{}:{}", entry.id, link.team_id, link.device_id),
         &link.url,
-        link.device_id,
     ))
-}
-
-/// Disconnect this vault from a pinned Linux sync relay. Keep its remote vault copy.
-fn remove_linux_node(host: &mut Host, session: &VaultSession, id: &str) -> Result<()> {
-    let own_origin = host.cloud_node().and_then(|node| node.pairing_origin());
-    let entry = host
-        .registry()
-        .get(&session.id)
-        .ok_or_else(Error::changed)?;
-    let (shown, _, device) = linux_node(entry, own_origin.as_deref()).ok_or_else(Error::changed)?;
-    if shown != id {
-        return Err(Error::changed());
-    }
-    let relay = host.relay_of(&session.id).ok_or_else(Error::changed)?;
-    let op = host.sync.worker.op_lock();
-    let _op = sync_lock(&op)?;
-    let result = {
-        let _runs = relay.stop_runs();
-        (|| {
-            session.with(|vault| Ok(relay.session(vault).map(|_| ())?))?;
-            match relay.remove_device(KeySource::Memory, device) {
-                Ok(())
-                | Err(SyncError::RemovedFromRelay | SyncError::Relay(RelayRefusal::Conflict)) => {}
-                Err(error) => return Err(error.into()),
-            }
-            let mut registry = host.registry().clone();
-            registry
-                .entry_mut(&session.id)
-                .ok_or_else(Error::changed)?
-                .sync = None;
-            if host.vault_list.persist {
-                registry
-                    .save(&host.vault_list.data_dir)
-                    .map_err(|_| Error::new("io", "Apassy could not save the vault list."))?;
-            }
-            host.vault_list.registry = registry;
-            host.sync.worker.remove_status(&session.id);
-            lock(&host.sync.relay_cache).remove(&session.id);
-            session.with(|vault| Ok(relay.disable(Some(vault)).map(|_| ())?))
-        })()
-    };
-    host.sync_track_open_vault();
-    (host.waker)(Topic::Devices);
-    (host.waker)(Topic::Sync);
-    result
 }
 
 #[derive(Serialize)]
@@ -869,40 +816,68 @@ pub fn sync_now(host: &Host, id: &str) -> Result<()> {
     result.map(|_| ()).map_err(Into::into)
 }
 
-pub fn sync_passphrase(host: &mut Host, id: &str, passphrase: &str) -> Result<()> {
-    let session = VaultSession::open(host)?;
-    let sync = sync_target(host, &session, id)?;
-    let op = host.sync.worker.op_lock();
+pub fn sync_passphrase<'a, E: From<Error>>(
+    lock_host: impl Fn() -> Result<MutexGuard<'a, Host>, E>,
+    id: &str,
+    passphrase: &str,
+) -> Result<(), E> {
+    let op = lock_host()?.sync.worker.op_lock();
     let _guard = sync_lock(&op)?;
-    // A folder check can replace NeedsPassphrase with Syncing while the changed
-    // file still waits. The sync engine checks the key and ID of the actual copy.
-    let needs_passphrase = matches!(
-        host.sync.worker.statuses().get(id),
-        Some(UiStatus::NeedsPassphrase)
-    );
+    let (session, sync, needs_passphrase) = {
+        let host = lock_host()?;
+        let session = VaultSession::open(&host)?;
+        let sync = sync_target(&host, &session, id)?;
+        let needs_passphrase = matches!(
+            host.sync.worker.statuses().get(id),
+            Some(UiStatus::NeedsPassphrase)
+        );
+        (session, sync, needs_passphrase)
+    };
+    // The worker can replace NeedsPassphrase with Syncing during a folder check.
+    // The sync engine checks the key and ID of the actual copy.
     let folder_changed = matches!(&sync, VaultSync::Folder(folder)
         if folder.status().is_ok_and(|report| report.status == FileStatus::Changed));
     if !needs_passphrase && !folder_changed {
-        return Err(Error::changed());
+        return Err(Error::changed().into());
     }
     #[cfg(target_os = "macos")]
     let rekeys = !matches!(&sync, VaultSync::Relay(relay) if relay.keeps_passphrase());
-    let outcome = session.with(|vault| {
-        Ok(match &sync {
-            VaultSync::Folder(folder) => folder.take_new_passphrase(vault, passphrase).map(Ok),
-            VaultSync::Relay(relay) => relay.take_new_passphrase(vault, passphrase),
-        })
-    })??;
+    let outcome = match &sync {
+        VaultSync::Folder(folder) => Ok(session.with(|vault| {
+            folder
+                .take_new_passphrase(vault, passphrase)
+                .map_err(Into::into)
+        })?),
+        VaultSync::Relay(relay) => relay
+            .take_new_passphrase_shared(
+                &session.slot,
+                |vault| !vault.is_locked() && vault.epoch() == session.epoch,
+                passphrase,
+            )
+            .map_err(Error::from)?,
+    };
+    let host = lock_host()?;
     #[cfg(target_os = "macos")]
-    if rekeys
-        && let Some(entry) = host.registry().get(id)
-        && let Some(helper) = &host.helper
-    {
-        let _ = super::unlock::turn_off(helper, &entry.path);
+    let host = {
+        let mut host = host;
+        if rekeys
+            && let Some(entry) = host.registry().get(id)
+            && let Some(helper) = &host.helper
+        {
+            let _ = super::unlock::turn_off(helper, &entry.path);
+        }
+        host.refresh_touch_id_setting();
+        host
+    };
+    // A successful rekey ends the original epoch. The worker starts the next
+    // relay round with the new epoch, just as after a fresh unlock.
+    if matches!(outcome, Err(SyncError::Vault(VaultErrorKind::Locked))) {
+        host.sync.worker.set_status(id, UiStatus::Syncing);
+        host.sync.worker.reset();
+        (host.waker)(Topic::Sync);
+    } else {
+        sync_result(&host, id, &sync, &outcome);
     }
-    #[cfg(target_os = "macos")]
-    host.refresh_touch_id_setting();
-    sync_result(host, id, &sync, &outcome);
     (host.waker)(Topic::Session);
     Ok(())
 }
