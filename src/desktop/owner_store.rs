@@ -1249,7 +1249,7 @@ impl OwnerSession {
     }
 
     // The owner shells and their owner command line only (`owner.sock`).
-    #[cfg(feature = "host")]
+    #[cfg(all(feature = "host", any(feature = "desktop", target_os = "macos")))]
     pub(crate) fn backup_checked(
         &mut self,
         destination: &Path,
