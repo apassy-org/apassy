@@ -57,6 +57,10 @@ struct ItemActions: View, AppDomain {
                     .disabled(model.isWorking)
                 }
             }
+            if let actions = model.actions, actions.id == item.id, actions.revision == item.revision,
+               !actions.copyable.isEmpty || !actions.codes.isEmpty, let note = actions.clipboardNote {
+                Text(note).font(.callout).foregroundStyle(.secondary)
+            }
             if presentation?.sheet != .edit, let check = model.ownerCheck,
                check.item.flatMap(Int64.init(exactly:)) == item.id {
                 Section {
