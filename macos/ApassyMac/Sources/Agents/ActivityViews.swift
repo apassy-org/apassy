@@ -69,8 +69,7 @@ struct ActivityList: View {
                         ForEach(model.activityAgents, id: \.self) { Text($0).tag(String?.some($0)) }
                     }
                 } label: {
-                    Label("Filter", systemImage: model.activityFilter == .all && model.activityAgent == nil
-                          ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                    FilterLabel(active: model.activityFilter != .all || model.activityAgent != nil)
                 }
                 .help("Filter the events")
             }

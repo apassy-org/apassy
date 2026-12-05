@@ -321,7 +321,7 @@ private struct AgentMoreMenu: View {
                 }
             }
         } label: {
-            Label("More", systemImage: "ellipsis.circle")
+            Label("More", systemImage: "ellipsis")
         }
         .help("More actions for this agent")
         .disabled(detail == nil)

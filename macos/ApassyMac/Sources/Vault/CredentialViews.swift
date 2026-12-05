@@ -83,7 +83,7 @@ struct ItemListView: View {
                     }
                     .pickerStyle(.inline)
                 } label: {
-                    Label("View Options", systemImage: "line.3.horizontal.decrease.circle")
+                    Label("View Options", systemImage: "line.3.horizontal.decrease")
                 }
                 .help("Filter and sort the credentials")
                 // Folder actions are on the sidebar row, import and duplicates in the File menu.

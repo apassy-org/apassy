@@ -51,7 +51,7 @@ private struct DetailToolbar: ToolbarContent {
             Menu {
                 if let detail { menuItems(detail) }
             } label: {
-                Label("More", systemImage: "ellipsis.circle")
+                Label("More", systemImage: "ellipsis")
             }
             .help("More actions for this credential")
             .disabled(detail == nil)

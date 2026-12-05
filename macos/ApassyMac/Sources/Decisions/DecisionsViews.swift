@@ -269,7 +269,7 @@ private struct FilterMenu: View {
                     }
                 }
             } label: {
-                Label("Filter", systemImage: filtered(scope, history) ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                FilterLabel(active: filtered(scope, history))
             }
             .help(history == nil ? "Choose the environment and the project" : "Filter the decisions")
         }
@@ -385,7 +385,7 @@ private struct MoreAnswersMenu: View {
                 Button("Disconnect \(decision.agent)…", role: .destructive) { disconnecting = decision }
             }
         } label: {
-            Label("More Answers", systemImage: "ellipsis.circle")
+            Label("More Answers", systemImage: "ellipsis")
         }
         .help("Stricter answers for this agent")
     }

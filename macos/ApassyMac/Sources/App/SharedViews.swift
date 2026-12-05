@@ -109,3 +109,19 @@ extension View {
         }
     }
 }
+
+/// The label of a toolbar's Filter menu. The toolbar's glass is the button's border, so the
+/// symbol has no circle (HIG, Toolbars); an active filter tints the symbol.
+struct FilterLabel: View {
+    let active: Bool
+
+    var body: some View {
+        Label {
+            Text("Filter")
+        } icon: {
+            Image(systemName: "line.3.horizontal.decrease")
+                .foregroundStyle(active ? Color.accentColor : Color.primary)
+        }
+        .accessibilityValue(active ? "On" : "Off")
+    }
+}
