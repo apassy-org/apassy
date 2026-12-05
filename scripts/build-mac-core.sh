@@ -12,6 +12,19 @@ export MACOSX_DEPLOYMENT_TARGET=26.0
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 export APASSY_MAC_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
 target=aarch64-apple-darwin
+core=crates/apassy-mac-core
+output=${APASSY_MAC_CORE_BUILD_DIR:-"$core/build"}
+mkdir -p "$output"
+
+if [[ "$profile" == debug ]]; then
+    sdk=$(xcrun --sdk macosx --show-sdk-path)
+    xcrun --sdk macosx swiftc -sdk "$sdk" -O -swift-version 5 -warnings-as-errors \
+        -D APASSY_HELPER_DEBUG_CLIPBOARD -target "arm64-apple-macos$MACOSX_DEPLOYMENT_TARGET" \
+        -framework AppKit -framework LocalAuthenticationEmbeddedUI \
+        -o "$output/apassy-helper" native/ApassyHelper/*.swift
+    export APASSY_MAC_DEBUG_CLIPBOARD=1
+fi
+
 args=(--locked -p apassy-mac-core --lib --target "$target")
 if [[ "$profile" == release ]]; then
     args+=(--release)
@@ -26,9 +39,6 @@ if [[ -z "$flags" ]]; then
     exit 1
 fi
 
-core=crates/apassy-mac-core
-output=${APASSY_MAC_CORE_BUILD_DIR:-"$core/build"}
-mkdir -p "$output"
 cp "$CARGO_TARGET_DIR/$target/$profile/libapassy_mac_core.a" "$output/"
 cp "$core/include/apassy_mac_core.h" "$core/include/module.modulemap" "$output/"
 printf '%s\n' "$flags" > "$output/link-flags.txt"

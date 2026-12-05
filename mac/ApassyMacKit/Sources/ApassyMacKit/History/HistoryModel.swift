@@ -357,7 +357,9 @@ public final class HistoryModel: OwnerCheckHandling {
 }
 
 private func failureMessage(_ error: any Error, fallback: String) -> String {
-    switch error as? CoreError {
+    let coreError = error as? CoreError
+    if let message = coreError?.message { return message }
+    return switch coreError?.kind {
     case .locked: "Unlock the vault first."
     case .noVault: "No vault is open."
     case .changed: "The decision changed. Try again."

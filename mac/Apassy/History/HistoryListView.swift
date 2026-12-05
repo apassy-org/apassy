@@ -44,6 +44,7 @@ struct HistoryListView: View {
                 .listStyle(.inset)
             }
         }
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 
     private var controls: some View {

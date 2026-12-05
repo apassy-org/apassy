@@ -65,6 +65,19 @@ public struct QuickSearch: Codable, Equatable, Sendable {
     public let vault: String
     let session: String
     public let results: [QuickResult]
+    let clipboardNote: String?
+
+    enum CodingKeys: String, CodingKey {
+        case vault, session, results
+        case clipboardNote = "clipboard_note"
+    }
+
+    init(vault: String, session: String, results: [QuickResult], clipboardNote: String? = nil) {
+        self.vault = vault
+        self.session = session
+        self.results = results
+        self.clipboardNote = clipboardNote
+    }
 }
 
 public struct QuickResult: Codable, Equatable, Identifiable, Sendable {

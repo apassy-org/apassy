@@ -38,14 +38,23 @@ const OTHER_SYSTEM_NOTE: &str =
 
 /// `Ok` when this session can copy with exact ownership, or the precise reason why not.
 /// Cheap: the UI asks at every frame.
-fn availability() -> Result<(), &'static str> {
+pub(crate) fn availability() -> Result<(), &'static str> {
     #[cfg(test)]
     {
         test_session::availability()
     }
     #[cfg(all(not(test), target_os = "macos"))]
     {
-        Ok(())
+        #[cfg(all(feature = "test-clipboard", debug_assertions))]
+        return Ok(());
+        #[cfg(not(all(feature = "test-clipboard", debug_assertions)))]
+        if crate::native::NativeHelper::locate()
+            .is_ok_and(|helper| helper.clipboard_helper_available())
+        {
+            Ok(())
+        } else {
+            Err("The clipboard helper is unavailable. Use Show or browser fill.")
+        }
     }
     #[cfg(all(not(test), target_os = "linux", feature = "desktop"))]
     {
@@ -61,11 +70,13 @@ fn availability() -> Result<(), &'static str> {
 }
 
 /// True when Copy of a secret or code can be offered in this session.
+#[cfg(any(test, feature = "desktop"))]
 pub(crate) fn supported() -> bool {
     availability().is_ok()
 }
 
 /// Why Copy is unavailable in this session, for the disabled button and the errors.
+#[cfg(any(test, feature = "desktop"))]
 pub(crate) fn unsupported_note() -> &'static str {
     availability()
         .err()

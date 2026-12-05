@@ -129,6 +129,22 @@ fn private_temp_dir() -> tempfile::TempDir {
 }
 
 #[test]
+fn create_vault_reports_the_minimum_passphrase_length() {
+    let dir = private_temp_dir();
+    let client = Client::new(dir.path(), false);
+    let result = client.call(json!({
+        "op":"vault_create", "name":"Test", "passphrase":"12345678901", "touch_id":false
+    }));
+    assert_eq!(apassy::vault::MIN_PASSPHRASE_BYTES, 12);
+    assert_eq!(result["error"]["code"], "invalid_input");
+    assert_eq!(
+        result["error"]["message"],
+        "The passphrase must have a minimum of 12 characters."
+    );
+    assert_eq!(client.ok(json!({"op":"session"}))["state"], "no_vault");
+}
+
+#[test]
 fn vault_session_and_read_only_items() {
     let dir = private_temp_dir();
     let client = Client::new(dir.path(), true);

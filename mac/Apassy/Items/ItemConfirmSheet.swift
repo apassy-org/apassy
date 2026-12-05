@@ -17,7 +17,7 @@ struct ItemConfirmSheet: View {
                 .font(.system(size: 13, weight: .semibold))
             Text(kind == .delete
                 ? "Apassy removes the credential and its agent settings from the vault file. You cannot undo this."
-                : "Agents cannot use an archived credential. It stays in the vault with its history, and a search or the \"Archived\" filter finds it. You can restore it from Archived."
+                : "Agents cannot use an archived credential. The vault keeps the credential and its history. You can find it with search and restore it."
             )
             .font(.callout)
             .fixedSize(horizontal: false, vertical: true)

@@ -49,6 +49,13 @@ public struct SecretReply: Sendable {
 
 /// Copy the field's UTF-8 bytes before clearing its String binding.
 public struct VaultPassphrase: Sendable {
+    /// The minimum from the Mac core session contract (`MIN_PASSPHRASE_BYTES`).
+    public static let minimumBytes = 12
+
+    public static func meetsMinimumLength(_ text: String) -> Bool {
+        text.utf8.count >= minimumBytes
+    }
+
     private let storage: CoreRequestBytes
 
     public init(_ text: String) {

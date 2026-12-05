@@ -7,13 +7,27 @@ public final class MenuModel {
     public private(set) var panelPresenceError: CoreError?
 
     @ObservationIgnored private let core: MacCore
+    @ObservationIgnored private var isVisible = false
     @ObservationIgnored private var read = 0
 
     public init(core: MacCore) {
         self.core = core
     }
 
+    public func show(now: Date = .now, calendar: Calendar = .current) async {
+        guard !Task.isCancelled else { return }
+        isVisible = true
+        await load(now: now, calendar: calendar)
+    }
+
+    public func hide() {
+        isVisible = false
+        read += 1
+        snapshot = nil
+    }
+
     public func load(now: Date = .now, calendar: Calendar = .current) async {
+        guard isVisible, !Task.isCancelled else { return }
         read += 1
         let currentRead = read
         let midnight = calendar.startOfDay(for: now).timeIntervalSince1970

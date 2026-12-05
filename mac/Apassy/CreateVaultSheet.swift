@@ -17,13 +17,14 @@ struct CreateVaultSheet: View {
     }
 
     private var canCreate: Bool {
-        !vaultName.isEmpty && !passphrase.isEmpty && passphrase == repeatedPassphrase && !model.isWorking
+        !vaultName.isEmpty && VaultPassphrase.meetsMinimumLength(passphrase)
+            && passphrase.utf8.elementsEqual(repeatedPassphrase.utf8) && !model.isWorking
     }
 
     private var errorText: String? {
         if fileError { return "Apassy could not open the vault file." }
         if let error = model.error { return error.userMessage }
-        if !repeatedPassphrase.isEmpty && repeatedPassphrase != passphrase {
+        if !repeatedPassphrase.isEmpty && !passphrase.utf8.elementsEqual(repeatedPassphrase.utf8) {
             return "The passphrases do not match."
         }
         return nil
@@ -35,6 +36,9 @@ struct CreateVaultSheet: View {
                 Section {
                     TextField("Name", text: $name)
                     SecureField("Passphrase", text: $passphrase)
+                    Text("Use at least \(VaultPassphrase.minimumBytes) UTF-8 bytes.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                     SecureField("Repeat passphrase", text: $repeatedPassphrase)
                 } header: {
                     HStack(spacing: DS.s3) {
@@ -81,6 +85,7 @@ struct CreateVaultSheet: View {
                         .disabled(model.isWorking)
                 }
                 PrimaryButton(title: "Create Vault", enabled: canCreate) {
+                    guard canCreate else { return }
                     let input = VaultPassphrase(passphrase)
                     let name = vaultName
                     let enableTouchID = model.touchIDAvailable && touchID
