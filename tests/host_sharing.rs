@@ -1,5 +1,7 @@
 #![cfg(all(feature = "host", feature = "vault"))]
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -37,6 +39,8 @@ impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path();
+        #[cfg(unix)]
+        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700)).unwrap();
         let (send, events) = mpsc::channel();
         let mut host = Host::start(
             Arc::new(move |topic| {
