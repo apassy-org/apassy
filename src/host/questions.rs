@@ -394,7 +394,7 @@ impl QuestionDesk {
         }
         let epoch = vault.epoch();
         let target = WorkTarget::Credential {
-            card,
+            card: Box::new(card),
             name,
             epoch,
             response,
@@ -493,7 +493,7 @@ impl QuestionDesk {
         self.start(
             state,
             gate,
-            WorkTarget::Run(action),
+            WorkTarget::Run(Box::new(action)),
             id,
             shown,
             answer,
@@ -636,9 +636,9 @@ fn link_action(card: &credential::Card, item_id: u64, digest: String) -> OwnerAc
 }
 
 enum WorkTarget {
-    Run(OwnerAction),
+    Run(Box<OwnerAction>),
     Credential {
-        card: credential::Card,
+        card: Box<credential::Card>,
         name: String,
         epoch: [u8; 32],
         response: credential::Response,
@@ -1211,7 +1211,7 @@ mod tests {
                 None::<fn(super::super::owner_prompt::OwnerPromptEvent<'_>)>,
             )),
             gate,
-            target: WorkTarget::Run(OwnerAction::ApproveRun(pending.clone())),
+            target: WorkTarget::Run(Box::new(OwnerAction::ApproveRun(pending.clone()))),
             question: pending.id,
             attempt: 1,
             view: view(&entry(&pending)),

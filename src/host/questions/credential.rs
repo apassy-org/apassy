@@ -307,6 +307,15 @@ mod tests {
     use crate::vault::request_fields::{FieldKind, RequestFieldSpec, normalize_fields};
 
     #[test]
+    fn credential_dismissed_agent_message() {
+        let response = crate::agent::mcp::broker_error("dismissed");
+        assert_eq!(
+            response["content"][0]["text"],
+            "dismissed: The owner declined to add this credential.\nDo not ask again for the same credential now; tell the user."
+        );
+    }
+
+    #[test]
     fn only_a_live_wait_has_a_card_and_a_retry_gets_a_new_id() {
         let directory = tempfile::tempdir().unwrap();
         let mut vault =
