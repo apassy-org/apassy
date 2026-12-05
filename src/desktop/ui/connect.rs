@@ -458,7 +458,7 @@ pub(crate) fn money(currency: &str, cents: u64) -> String {
     }
 }
 
-pub(crate) use crate::host::devices::sync_words::day;
+pub(crate) use crate::host::date::day;
 
 // ---- The view. ----
 

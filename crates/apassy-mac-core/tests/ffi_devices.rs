@@ -37,6 +37,7 @@ const WAIT: Duration = Duration::from_secs(20);
 unsafe extern "C" fn event(context: *mut c_void, event: *const c_char) {
     // SAFETY: Client keeps the sender alive until the core has stopped.
     let send = unsafe { &*context.cast::<Sender<String>>() };
+    // SAFETY: The FFI callback supplies a NUL-terminated string for this call.
     let event = unsafe { CStr::from_ptr(event) };
     let _ = send.send(event.to_string_lossy().into_owned());
 }
@@ -97,6 +98,13 @@ impl Client {
         let response = call(self.core, request, |bytes| self.check_bytes(bytes));
         self.drain();
         response
+    }
+
+    fn call_when_sync_is_idle(&self, request: Value) -> Value {
+        wait_for(|| {
+            let reply = self.call(request.clone());
+            (reply["error"]["code"] != "busy").then_some(reply)
+        })
     }
 
     fn ok(&self, request: Value) -> Value {
@@ -436,7 +444,10 @@ fn reports_folder_sync_and_accepts_a_new_sync_passphrase() {
     assert_eq!(snapshot["vaults"][0]["kind"], "folder");
     assert_eq!(snapshot["vaults"][0]["can_sync_now"], false);
     client.ok(json!({"op":"unlock","passphrase":PASS}));
-    client.ok(json!({"op":"sync_now","vault":id}));
+    assert_eq!(
+        client.call_when_sync_is_idle(json!({"op":"sync_now","vault":id}))["ok"],
+        true
+    );
     let snapshot = client.ok(json!({"op":"sync"}));
     assert_eq!(snapshot["vaults"][0]["status"], "up_to_date");
     assert_eq!(snapshot["vaults"][0]["can_sync_now"], true);
@@ -450,20 +461,27 @@ fn reports_folder_sync_and_accepts_a_new_sync_passphrase() {
     remote.write_sync_copy(&push, "Test Mac B").unwrap();
     std::fs::rename(push, synced_path).unwrap();
     drop(remote);
-    assert_eq!(
-        client.call(json!({"op":"sync_now","vault":id}))["ok"],
-        false
+    wait_for(|| {
+        // A background folder check can replace this status while the file changes.
+        let reply = client.call(json!({"op":"sync_now","vault":id}));
+        assert_eq!(reply["ok"], false);
+        let snapshot = client.ok(json!({"op":"sync"}));
+        (snapshot["vaults"][0]["status"] == "needs_passphrase").then_some(())
+    });
+    let rejected = client.call_when_sync_is_idle(
+        json!({"op":"sync_passphrase","vault":id,"passphrase":"synthetic wrong value"}),
     );
-    let snapshot = client.ok(json!({"op":"sync"}));
-    assert_eq!(snapshot["vaults"][0]["status"], "needs_passphrase");
-    let rejected = client
-        .call(json!({"op":"sync_passphrase","vault":id,"passphrase":"synthetic wrong value"}));
     assert_eq!(rejected["error"]["code"], "wrong_passphrase");
-    client.ok(json!({"op":"sync_passphrase","vault":id,"passphrase":NEW_PASS}));
     assert_eq!(
-        client.ok(json!({"op":"sync"}))["vaults"][0]["status"],
-        "up_to_date"
+        client.call_when_sync_is_idle(
+            json!({"op":"sync_passphrase","vault":id,"passphrase":NEW_PASS}),
+        )["ok"],
+        true
     );
+    wait_for(|| {
+        let snapshot = client.ok(json!({"op":"sync"}));
+        (snapshot["vaults"][0]["status"] == "up_to_date").then_some(())
+    });
     client.ok(json!({"op":"lock"}));
     client.ok(json!({"op":"unlock","passphrase":NEW_PASS}));
 }
@@ -525,10 +543,21 @@ fn relay_passphrase_recovery_leaves_other_ffi_calls_available() {
 
     let client = Client::new(dir.path());
     client.ok(json!({"op":"unlock","passphrase":PASS}));
-    wait_for(|| {
+    // The sync worker can take its first look while the vault is still locked.
+    // Give its next periodic check (30 seconds) time to see the unlocked vault.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
         let snapshot = client.ok(json!({"op":"sync"}));
-        (snapshot["vaults"][0]["status"] == "needs_passphrase").then_some(())
-    });
+        let status = &snapshot["vaults"][0]["status"];
+        if status == "needs_passphrase" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Last relay sync status: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let hold = relay.hold("GET /v1/sync/snapshot", Duration::from_secs(10));
     let address = client.core as usize;
     std::thread::scope(|scope| {
@@ -550,6 +579,10 @@ fn relay_passphrase_recovery_leaves_other_ffi_calls_available() {
         client.check_bytes(reply.to_string().as_bytes());
         assert_eq!(reply["ok"], true);
         assert!(recovering);
+    });
+    wait_for(|| {
+        let snapshot = client.ok(json!({"op":"sync"}));
+        (snapshot["vaults"][0]["status"] == "up_to_date").then_some(())
     });
     client.ok(json!({"op":"lock"}));
     client.ok(json!({"op":"unlock","passphrase":NEW_PASS}));
