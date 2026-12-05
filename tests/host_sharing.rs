@@ -305,7 +305,10 @@ fn starts_the_owner_check_while_the_link_list_refreshes() {
     f.desk.refresh(&f.host).unwrap();
     assert_eq!(f.desk.refresh(&f.host).unwrap_err().code, "busy");
     let attempt = f.create();
-    f.pass(attempt);
+    let check = f.check(attempt);
+    assert!(f.links()["connect"].is_null());
+    f.wait(|| (!f.links()["connect"].is_null()).then_some(()));
+    assert!(f.prompt.finish(&check, PromptOutcome::Passed));
     assert_eq!(f.result(attempt)["outcome"], "created");
     assert_eq!(f.fake.count(POST), 1);
     assert_eq!(f.links()["connect"]["live"], 1);
