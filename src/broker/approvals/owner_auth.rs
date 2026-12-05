@@ -739,6 +739,8 @@ pub enum OwnerAction {
         request_id: u64,
         item_id: u64,
         digest: String,
+        agent: String,
+        item_name: String,
     },
 }
 
@@ -1248,7 +1250,11 @@ impl OwnerAction {
             Self::AnswerRemoteQuestion { asker, answer, .. } => {
                 format!("{} on {}", answer.reason(), short_device_name(asker))
             }
-            Self::LinkCredentialRequest { .. } => "let this agent use an existing credential".to_owned(),
+            Self::LinkCredentialRequest { agent, item_name, .. } => format!(
+                "let \"{}\" use \"{}\"",
+                short_device_name(agent),
+                short_device_name(item_name)
+            ),
             Self::SaveRemoteCredential { asker, name, .. } => format!(
                 "send \"{}\" to {}",
                 short_device_name(name),

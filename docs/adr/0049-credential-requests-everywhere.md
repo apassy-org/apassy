@@ -67,7 +67,7 @@ the parts but could not say so.
 
 The Mac request panel has three answers for a local credential request.
 
-- **Save to Personal** uses the existing vault transaction to save a new item, its
+- **Save to &lt;vault&gt;** uses the existing vault transaction to save a new item, its
   field variables, and its origin, and settle the request. This needs no owner check.
   A new item gives no authority. The panel says “Saved to Personal · Apassy decides
   each use.”

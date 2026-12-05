@@ -55,6 +55,7 @@ pub enum QuestionError {
     InvalidInput,
     MissingValues,
     ShortSecret,
+    FolderGone,
     Conflict,
 }
 
@@ -68,6 +69,7 @@ impl QuestionError {
             Self::Unavailable => "unavailable",
             Self::Locked => "locked",
             Self::InvalidInput | Self::MissingValues | Self::ShortSecret => "invalid_input",
+            Self::FolderGone => "not_found",
             Self::Conflict => "conflict",
         }
     }
@@ -83,6 +85,7 @@ impl QuestionError {
             Self::InvalidInput => "The request is invalid or has a missing field.",
             Self::MissingValues => "Fill every field. Nothing was saved.",
             Self::ShortSecret => "A secret needs at least 4 characters. Nothing was saved.",
+            Self::FolderGone => "The folder is gone.",
             Self::Conflict => "The request no longer waits. Nothing was saved.",
         }
     }
@@ -369,8 +372,8 @@ impl QuestionDesk {
                 credential::Response::Save(values)
             }
             (QuestionAnswer::UseExisting, Some(item)) if values.is_empty() => {
-                card.offered(vault, item)?;
-                credential::Response::Link(item)
+                let name = card.offered(vault, item)?;
+                credential::Response::Link { item, name }
             }
             (QuestionAnswer::UseExisting, None) => return Err(QuestionError::InvalidInput),
             (QuestionAnswer::Deny, None) if values.is_empty() => credential::Response::Deny,
@@ -627,11 +630,18 @@ fn vault_name(host: &Host) -> String {
     )
 }
 
-fn link_action(card: &credential::Card, item_id: u64, digest: String) -> OwnerAction {
+fn link_action(
+    card: &credential::Card,
+    item_id: u64,
+    item_name: String,
+    digest: String,
+) -> OwnerAction {
     OwnerAction::LinkCredentialRequest {
         request_id: card.request.id,
         item_id,
         digest,
+        agent: card.request.agent_name.clone(),
+        item_name,
     }
 }
 
@@ -667,8 +677,8 @@ impl AnswerWork {
                     .map_err(|error| error.message().to_owned())
             }
             WorkTarget::Credential { card, response, .. } => {
-                let authorization = if let credential::Response::Link(item) = response {
-                    let action = link_action(card, *item, self.view.clone());
+                let authorization = if let credential::Response::Link { item, name } = response {
+                    let action = link_action(card, *item, name.clone(), self.view.clone());
                     let proof = self.authorize(&action).map_err(|error| error.message())?;
                     Some((action, proof))
                 } else {
@@ -745,10 +755,15 @@ impl AnswerWork {
                 card,
                 name,
                 epoch,
-                response: credential::Response::Link(item),
+                response:
+                    credential::Response::Link {
+                        item,
+                        name: item_name,
+                    },
             } => {
                 let vault = Arc::clone(&self.vault);
-                let (card, name, epoch, item) = (card.clone(), name.clone(), *epoch, *item);
+                let (card, name, epoch, item, item_name) =
+                    (card.clone(), name.clone(), *epoch, *item, item_name.clone());
                 let (id, shown) = (self.question, self.view.clone());
                 context.subject = "credential";
                 context.item = Some(item);
@@ -763,7 +778,9 @@ impl AnswerWork {
                             card.current(v).is_some_and(|current| {
                                 current.until == card.until
                                     && view(&current.entry(v, id, &name)) == shown
-                                    && current.offered(v, item).is_ok()
+                                    && current
+                                        .offered(v, item)
+                                        .is_ok_and(|title| title == item_name)
                             })
                         })
                 });

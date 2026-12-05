@@ -679,7 +679,7 @@ fn waiting(request_id: u64) -> WireResponse {
 fn dismissed() -> WireResponse {
     WireResponse::failure(
         codes::DISMISSED,
-        "The owner dismissed this request. Do not ask again for the same credential now; tell the user.",
+        "The owner declined to add this credential.",
     )
 }
 
@@ -2525,10 +2525,7 @@ fn ask_first(
 
 /// The answer for an item. It has no secret value.
 fn item_answer(vault: &Vault, item_id: u64, created: bool, note: &str) -> Value {
-    let title = vault
-        .details(item_id)
-        .map(|details| details.summary.title)
-        .unwrap_or_default();
+    let title = vault.item_title(item_id).unwrap_or_default();
     let binding = vault.process_binding(item_id).ok().flatten();
     let environment = vault
         .declaration(item_id)
@@ -2572,7 +2569,16 @@ fn request_answer(
                 && item.origin.agent_id == request.agent_id
                 && item.origin.project_key == request.project_key
                 && item.created_at >= request.created_at
-        });
+        })
+        && vault
+            .agent_credential_requests(request.agent_id)
+            .is_ok_and(|requests| {
+                !requests.iter().any(|other| {
+                    other.id != request.id
+                        && other.state == CredentialRequestState::Saved
+                        && other.item_id == Some(item_id)
+                })
+            });
     let note = if created { NOTE_FIELDS } else { NOTE_LINKED };
     let mut answer = item_answer(vault, item_id, created, note);
     let mut fields: Vec<Value> = vault
@@ -2594,14 +2600,9 @@ fn request_answer(
         && let Ok(Some(binding)) = vault.process_binding(item_id)
     {
         let secret = vault
-            .details(item_id)
+            .field_summaries(item_id)
             .ok()
-            .and_then(|details| {
-                details
-                    .fields
-                    .into_iter()
-                    .find(|field| field.name == binding.field)
-            })
+            .and_then(|fields| fields.into_iter().find(|field| field.name == binding.field))
             .is_none_or(|field| field.secret);
         let label = crate::vault::custom_detail_label(&binding.field).unwrap_or(binding.field);
         fields.push(json!({"name": label, "env_name": binding.env_name, "secret": secret}));
