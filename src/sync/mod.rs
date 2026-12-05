@@ -722,6 +722,17 @@ impl FolderSync {
         self.sync_access(vault)
     }
 
+    /// Sync Now keeps the same vault session through the local steps. A lock or
+    /// switch can occur while the transport accesses the folder.
+    #[cfg(any(feature = "host", test))]
+    pub(crate) fn sync_shared(
+        &self,
+        slot: &Mutex<Option<Vault>>,
+        accept: impl Fn(&Vault) -> bool,
+    ) -> Result<SyncOutcome, SyncError> {
+        self.sync_access(&mut SharedSlot { slot, accept })
+    }
+
     fn sync_access(&self, vault: &mut impl VaultAccess) -> Result<SyncOutcome, SyncError> {
         let mut state = self.require_state()?;
         vault.with(|vault| self.require_unlocked_vault(vault, &state))?;
@@ -1117,16 +1128,23 @@ impl VaultSync {
         }
     }
 
-    /// Sync the vault in the shared slot of the app. Hold its mutex for local vault
-    /// steps only. `accept` identifies the vault session. A locked or other vault is
-    /// `Locked`.
+    /// Sync the vault in the shared slot of the app. A folder sync holds the slot's
+    /// mutex for the whole sync (its I/O is bounded); a relay sync holds it only for the
+    /// local steps ([`RelaySync::sync_shared`]). `accept` tells whether the vault in the
+    /// slot is the one of this sync. A locked or other vault is `Locked`.
     pub fn sync_shared(
         &self,
         slot: &std::sync::Mutex<Option<Vault>>,
         accept: impl Fn(&Vault) -> bool,
     ) -> Result<SyncOutcome, SyncError> {
         match self {
-            Self::Folder(sync) => sync.sync_access(&mut SharedSlot { slot, accept }),
+            Self::Folder(sync) => {
+                let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                match slot.as_mut() {
+                    Some(vault) if !vault.is_locked() && accept(vault) => sync.sync(vault),
+                    _ => Err(SyncError::Vault(VaultErrorKind::Locked)),
+                }
+            }
             Self::Relay(sync) => sync.sync_shared(slot, accept),
         }
     }
@@ -1336,10 +1354,10 @@ mod tests {
         let slot = Mutex::new(Some(vault));
         let (started, waiting) = mpsc::channel();
         let (resume, paused) = mpsc::channel();
-        let sync = VaultSync::from(sync.with_cloud(Arc::new(PausedCloud {
+        let sync = sync.with_cloud(Arc::new(PausedCloud {
             started,
             resume: Mutex::new(Some(paused)),
-        })));
+        }));
         std::thread::scope(|scope| {
             let round = scope.spawn(|| sync.sync_shared(&slot, |_| true));
             waiting.recv_timeout(Duration::from_secs(5)).unwrap();

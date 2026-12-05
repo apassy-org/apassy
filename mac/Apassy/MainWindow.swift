@@ -73,7 +73,9 @@ struct MainWindow: View {
         case .credentials:
             if model.session?.state == .unlocked {
                 credentialColumns.searchable(
-                    text: Binding(get: { model.query }, set: { model.setSearchQuery($0) }),
+                    text: Binding(get: { model.query }, set: { query in
+                        if route == .credentials { model.setSearchQuery(query) }
+                    }),
                     placement: .toolbar, prompt: "Search \(model.session?.vault?.name ?? "Personal")"
                 )
             } else {

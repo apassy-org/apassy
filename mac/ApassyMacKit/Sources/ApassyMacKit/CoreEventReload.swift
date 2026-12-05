@@ -5,7 +5,8 @@ public final class CoreEventReload {
 
     public init() {}
 
-    /// Keep one reload active. Combine the topics that arrive during that reload.
+    /// Keep one reload active. The same handler receives any topics that arrive
+    /// before it completes.
     @discardableResult
     public func schedule(
         _ event: CoreEvent, reload: @escaping @MainActor (CoreEvent) async -> Void

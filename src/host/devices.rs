@@ -812,7 +812,7 @@ pub fn sync_now<'a, E: From<Error>>(
     ) {
         let _ = folder.request_download();
     }
-    let result = sync.sync_shared(&session.slot, |vault| vault.epoch() == session.epoch);
+    let result = folder.sync_shared(&session.slot, |vault| vault.epoch() == session.epoch);
     let status = sync_status(&sync, &result);
     let record = {
         let host = lock_host()?;
