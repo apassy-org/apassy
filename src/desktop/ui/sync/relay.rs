@@ -998,6 +998,7 @@ fn connect_tag(state: ConnectState) -> (&'static str, Tone) {
     (tag, tone.into())
 }
 
+#[cfg(test)]
 pub(crate) fn tag(status: &UiStatus) -> (&'static str, Tone) {
     tag_of(status, false)
 }

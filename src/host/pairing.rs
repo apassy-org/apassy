@@ -89,9 +89,9 @@ pub struct Start {
 }
 
 enum Plan {
-    UseTeam,
-    EnableSyncTeam { team: String, relay: String },
-    NewTeam { relay: String },
+    Existing,
+    EnableSync { team: String, relay: String },
+    Create { relay: String },
 }
 
 fn hosted_url(url: &str) -> bool {
@@ -116,7 +116,7 @@ fn plan(vault: &mut Vault, kind: Kind) -> Result<Plan> {
     match questions_availability(vault)? {
         QuestionsAvailability::On { .. } => questions_membership(vault)?
             .filter(hosted_member)
-            .map(|_| Plan::UseTeam)
+            .map(|_| Plan::Existing)
             .ok_or_else(unavailable),
         QuestionsAvailability::CanTurnOn { team_id } if kind == Kind::Iphone => {
             let device = vault.relay_device()?.ok_or_else(unavailable)?;
@@ -128,14 +128,14 @@ fn plan(vault: &mut Vault, kind: Kind) -> Result<Plan> {
             {
                 return Err(unavailable());
             }
-            Ok(Plan::EnableSyncTeam {
+            Ok(Plan::EnableSync {
                 team: team_id,
                 relay: device.relay_url,
             })
         }
         QuestionsAvailability::NeedsTeam if kind == Kind::Iphone => {
             let relay = vault.pending_connect()?.map(|pending| pending.relay_url);
-            Ok(Plan::NewTeam {
+            Ok(Plan::Create {
                 relay: relay
                     .filter(|relay| hosted_url(relay))
                     .unwrap_or_else(|| DEFAULT_RELAY_URL.to_owned()),
@@ -193,10 +193,10 @@ impl Start {
         prompt: &Arc<OwnerPrompt>,
     ) -> Result<Pairing> {
         let device = device_name();
-        let changed_team = !matches!(self.plan, Plan::UseTeam);
+        let changed_team = !matches!(self.plan, Plan::Existing);
         match &self.plan {
-            Plan::UseTeam => {}
-            Plan::EnableSyncTeam { team, relay } => {
+            Plan::Existing => {}
+            Plan::EnableSync { team, relay } => {
                 let action = OwnerAction::EnableRelayQuestions {
                     relay_url: relay.clone(),
                     team_id: Some(team.clone()),
@@ -211,7 +211,7 @@ impl Start {
                     seed.apply();
                 }
             }
-            Plan::NewTeam { relay } => {
+            Plan::Create { relay } => {
                 let action = OwnerAction::EnableRelayQuestions {
                     relay_url: relay.clone(),
                     team_id: None,
