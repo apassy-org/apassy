@@ -31,7 +31,7 @@ pub(super) mod relay;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use eframe::egui::{self, Label};
 use zeroize::{Zeroize, Zeroizing};
@@ -48,11 +48,12 @@ use crate::desktop::owner_store::Ephemeral;
 pub(crate) use crate::desktop::sync_worker::UiStatus;
 use crate::desktop::sync_worker::{DOWNLOAD_EVERY, SyncEvent};
 use crate::desktop::{DesktopApp, Place};
+use crate::host::devices::sync_words::ago;
 use crate::sync::{
     FileStatus, FolderEntry, FolderSync, SYNC_FILE_EXTENSION, SyncConfig, SyncError, SyncFolder,
     SyncOutcome, VaultSync, list_folder_vaults,
 };
-use crate::vault::{ConflictCopy, VaultErrorKind, format_utc};
+use crate::vault::{ConflictCopy, VaultErrorKind};
 use crate::vaults::{self, SyncLink, VaultEntry};
 pub(crate) use relay::{Job, OpenSource, RelayUi};
 
@@ -108,61 +109,24 @@ pub(crate) struct SyncUiState {
 }
 
 impl UiStatus {
-    /// The short tag and its tone.
     pub(crate) fn tag(&self) -> (&'static str, Tone) {
-        match self {
-            Self::UpToDate(_) => ("Saved to sync folder", Tone::Good),
-            Self::Syncing => ("Sync pending", Tone::Accent),
-            Self::Waiting => ("Waiting for file", Tone::Neutral),
-            Self::NeedsPassphrase => ("Needs the new passphrase", Tone::Warning),
-            Self::FolderUnavailable => ("Folder not available", Tone::Warning),
-            Self::Damaged => ("Damaged copy", Tone::Warning),
-            Self::Problem(_) => ("Problem", Tone::Warning),
-            Self::Connect(state) => relay::connect_tag(*state),
-        }
+        let (tag, tone) = self.folder_tag();
+        (tag, tone.into())
     }
 
-    /// The status in a sentence.
     pub(crate) fn words(&self, icloud: bool) -> String {
-        match self {
-            Self::UpToDate(Some(at)) => format!(
-                concat!(
-                    "This ",
-                    crate::computer!(),
-                    " matches the local file in the sync folder. Last folder sync {}. Receipt on another ",
-                    crate::computer!(),
-                    " is not confirmed."
-                ),
-                ago(*at)
-            ),
-            Self::UpToDate(None) => concat!(
-                "This ",
-                crate::computer!(),
-                " matches the local file in the sync folder. Receipt on another ",
-                crate::computer!(),
-                " is not confirmed."
-            )
-            .to_owned(),
-            Self::Syncing => concat!(
-                "Saved on this ",
-                crate::computer!(),
-                ". A change waits for the sync folder."
-            )
-            .to_owned(),
-            Self::Waiting if icloud => "Waiting for iCloud to download the synced file.".to_owned(),
-            Self::Waiting => "Waiting for the synced file to download.".to_owned(),
-            Self::NeedsPassphrase => concat!(
-                "The passphrase changed on another ",
-                crate::computer!(),
-                ". Type the new passphrase."
-            )
-            .to_owned(),
-            Self::FolderUnavailable => {
-                "The synced folder is not available. Apassy syncs when it is back.".to_owned()
-            }
-            Self::Damaged => "The synced copy is damaged. Apassy did not use it.".to_owned(),
-            Self::Problem(text) => format!("Sync: {text}."),
-            Self::Connect(state) => relay::connect_words(*state),
+        self.folder_words(icloud)
+    }
+}
+
+impl From<crate::host::devices::sync_words::SyncTone> for Tone {
+    fn from(tone: crate::host::devices::sync_words::SyncTone) -> Self {
+        use crate::host::devices::sync_words::SyncTone;
+        match tone {
+            SyncTone::Good => Self::Good,
+            SyncTone::Accent => Self::Accent,
+            SyncTone::Neutral => Self::Neutral,
+            SyncTone::Warning => Self::Warning,
         }
     }
 }
@@ -243,22 +207,6 @@ impl SyncSheet {
         | Self::OpenSynced { id }
         | Self::OpenStore { id }) = self;
         id
-    }
-}
-
-/// "just now", "5 minutes ago", "2 hours ago", or "on 2026-09-28".
-fn ago(unix: u64) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let secs = now.saturating_sub(unix);
-    match secs {
-        0..=59 => "just now".to_owned(),
-        60..=119 => "1 minute ago".to_owned(),
-        120..=3599 => format!("{} minutes ago", secs / 60),
-        3600..=7199 => "1 hour ago".to_owned(),
-        7200..=86_399 => format!("{} hours ago", secs / 3600),
-        _ => format!("on {}", &format_utc(unix)[..10]),
     }
 }
 

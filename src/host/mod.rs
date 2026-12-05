@@ -31,6 +31,10 @@ mod brain_host;
 pub(crate) mod browser;
 #[cfg(feature = "vault")]
 pub(crate) mod companion;
+#[cfg(any(feature = "desktop", feature = "vault"))]
+pub(crate) mod date;
+#[cfg(feature = "vault")]
+pub mod devices;
 #[cfg(feature = "vault")]
 mod engine;
 #[cfg(all(test, feature = "vault"))]
@@ -54,6 +58,8 @@ pub mod notify;
 pub(crate) mod owner_cli;
 #[cfg(feature = "vault")]
 pub mod owner_prompt;
+#[cfg(feature = "vault")]
+pub mod pairing;
 #[cfg(feature = "vault")]
 pub(crate) mod passkey_socket;
 #[cfg(feature = "vault")]

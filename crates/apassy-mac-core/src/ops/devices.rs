@@ -1,16 +1,243 @@
-use std::sync::Mutex;
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use apassy::host::Host;
+use apassy::host::devices::{self, Devices};
+use apassy::host::owner_prompt::OwnerPrompt;
+use apassy::host::pairing::{Kind, Pairing, Start};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use super::{Error, Reply, Result};
+use super::{Context, Error, Passphrase, Reply, Result, SecretReply, parse};
 
-stateless_domain!();
+pub(super) const OPS: &[&str] = &[
+    "devices",
+    "device_remove",
+    "pair_start",
+    "pair_code",
+    "pair_status",
+    "pair_confirm",
+    "pair_refuse",
+    "pair_cancel",
+    "pair_new_code",
+    "sync",
+    "sync_now",
+    "sync_passphrase",
+];
 
-pub(super) const OPS: &[&str] = &[];
+pub(super) struct State {
+    devices: Devices,
+    prompt: Arc<OwnerPrompt>,
+    sequence: AtomicU64,
+    change: Mutex<()>,
+    pair: Mutex<Option<Arc<Pairing>>>,
+}
 
-pub(super) fn call(_state: &State, _host: &Mutex<Host>, _op: &str, _input: &str) -> Result<Reply> {
-    Err(Error::new(
-        "unavailable",
-        "This operation is not available.",
-    ))
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl State {
+    pub(super) fn new(context: &Context<'_>) -> Self {
+        Self {
+            devices: Devices::default(),
+            prompt: context.owner_prompt.clone(),
+            sequence: AtomicU64::new(1),
+            change: Mutex::new(()),
+            pair: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn tick(&self, host: &Host) {
+        self.devices.tick(host);
+        let mut pair = lock(&self.pair);
+        if pair.as_ref().is_some_and(|pair| !pair.is_current()) {
+            pair.take();
+        }
+    }
+
+    pub(super) fn shutdown(&self) {
+        let pair = lock(&self.pair).take();
+        if let Some(pair) = pair {
+            pair.shutdown();
+        }
+    }
+
+    fn lookup(&self, id: &str) -> Result<Arc<Pairing>> {
+        lock(&self.pair)
+            .as_ref()
+            .filter(|pair| pair.id() == id && pair.is_current())
+            .cloned()
+            .ok_or_else(|| Error::new("changed", "The pairing session is closed or was replaced."))
+    }
+
+    fn next(&self) -> u64 {
+        self.sequence.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn change(&self) -> Result<MutexGuard<'_, ()>> {
+        match self.change.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => Err(Error::new(
+                "busy",
+                "Another pairing operation is in progress.",
+            )),
+        }
+    }
+
+    fn install(&self, pair: Pairing) -> Result<Reply> {
+        if !pair.is_current() {
+            return Err(Error::new("changed", "The open vault changed."));
+        }
+        let reply = wire(pair.started())?;
+        *lock(&self.pair) = Some(Arc::new(pair));
+        Ok(reply)
+    }
+}
+
+impl From<devices::Error> for Error {
+    fn from(error: devices::Error) -> Self {
+        Self::new(error.code, error.message)
+    }
+}
+
+#[derive(Deserialize)]
+struct Begin {
+    kind: Kind,
+}
+
+#[derive(Deserialize)]
+struct Session {
+    pairing: String,
+}
+
+#[derive(Deserialize)]
+struct Remove {
+    id: String,
+    #[serde(default)]
+    watches: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SyncNow {
+    vault: String,
+}
+
+#[derive(Deserialize)]
+struct SyncPassphrase {
+    vault: String,
+    passphrase: Passphrase,
+}
+
+fn wire(value: impl Serialize) -> Result<Reply> {
+    serde_json::to_value(value)
+        .map(Reply::Json)
+        .map_err(|_| Error::internal())
+}
+
+fn empty() -> Reply {
+    Reply::Json(json!({}))
+}
+
+pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
+    match op {
+        "devices" => wire(state.devices.snapshot(&*crate::lock_host(host)?)?),
+        "device_remove" => {
+            let request: Remove = parse(input)?;
+            state
+                .devices
+                .remove(&mut *crate::lock_host(host)?, &request.id, &request.watches)?;
+            Ok(empty())
+        }
+        "pair_start" => {
+            let request: Begin = parse(input)?;
+            let _change = state.change()?;
+            if lock(&state.pair)
+                .as_ref()
+                .is_some_and(|pair| pair.is_current() && !pair.terminal())
+            {
+                return Err(Error::new("busy", "A pairing session is already open."));
+            }
+            let start = Start::prepare(&*crate::lock_host(host)?, request.kind)?;
+            let attempt = state.next();
+            state.install(start.run(
+                format!("p-{attempt}"),
+                attempt,
+                request.kind,
+                &state.prompt,
+            )?)
+        }
+        "pair_code" | "pair_status" | "pair_confirm" | "pair_refuse" | "pair_cancel"
+        | "pair_new_code" => {
+            let session: Session = parse(input)?;
+            let pair = state.lookup(&session.pairing)?;
+            match op {
+                "pair_code" => secret(&pair.code()?),
+                "pair_status" => wire(pair.status()?),
+                "pair_confirm" => {
+                    let gate = crate::lock_host(host)?.owner_gate();
+                    pair.confirm(&state.prompt, &gate, state.next())?;
+                    Ok(empty())
+                }
+                "pair_refuse" => {
+                    pair.refuse()?;
+                    Ok(empty())
+                }
+                "pair_cancel" | "pair_new_code" => {
+                    let _change = state.change()?;
+                    // Resolve again under the mutation lock.
+                    let pair = state.lookup(&session.pairing)?;
+                    if op == "pair_cancel" {
+                        pair.cancel()?;
+                        lock(&state.pair).take();
+                        Ok(empty())
+                    } else {
+                        state.install(pair.restart(format!("p-{}", state.next()))?)
+                    }
+                }
+                _ => Err(Error::invalid_input()),
+            }
+        }
+        "sync" => wire(devices::sync(&*crate::lock_host(host)?)),
+        "sync_now" => {
+            let request: SyncNow = parse(input)?;
+            devices::sync_now(&*crate::lock_host(host)?, &request.vault)?;
+            Ok(empty())
+        }
+        "sync_passphrase" => {
+            let request: SyncPassphrase = parse(input)?;
+            devices::sync_passphrase(
+                || crate::lock_host(host),
+                &request.vault,
+                &request.passphrase.0,
+            )?;
+            Ok(empty())
+        }
+        _ => Err(Error::invalid_input()),
+    }
+}
+
+fn secret(link: &str) -> Result<Reply> {
+    const PREFIX: &[u8] = b"{\"ok\":true,\"result\":{\"link\":\"";
+    const SUFFIX: &[u8] = br#""}}"#;
+    // PairingChannel returns a URL with base64url and URI delimiters. Reject
+    // characters that would need JSON escaping before writing to the fixed buffer.
+    if !link
+        .bytes()
+        .all(|byte| matches!(byte, b' '..=b'~') && !matches!(byte, b'"' | b'\\'))
+    {
+        return Err(Error::internal());
+    }
+    let mut reply = SecretReply::new(PREFIX.len() + link.len() + SUFFIX.len());
+    let mut bytes = reply.json_mut();
+    bytes.write_all(PREFIX).map_err(|_| Error::internal())?;
+    bytes
+        .write_all(link.as_bytes())
+        .map_err(|_| Error::internal())?;
+    bytes.write_all(SUFFIX).map_err(|_| Error::internal())?;
+    Ok(Reply::Secret(reply))
 }

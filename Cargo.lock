@@ -245,6 +245,8 @@ name = "apassy-mac-core"
 version = "0.5.23"
 dependencies = [
  "apassy",
+ "getrandom 0.4.3",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
