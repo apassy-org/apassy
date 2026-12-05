@@ -101,7 +101,7 @@ public final class QuestionsModel: OwnerCheckHandling {
     private func startAutomaticCheck() -> Task<Void, Never>? {
         guard panelShown, !autoStarted, automaticSend == nil, !projectMenuOpen,
               !isSending, tray.state == .answers, tray.attempt == nil,
-              let question, question.answers.once else { return nil }
+              let question, question.kind == .run, question.answers.once else { return nil }
         autoStarted = true
         let task = Task {
             await send(.once, question: question, scope: nil, automatic: true)
@@ -126,11 +126,43 @@ public final class QuestionsModel: OwnerCheckHandling {
     }
 
     public func answer(_ answer: QuestionAnswer, scope: AnswerScope? = nil, for target: Question? = nil) async {
-        if let target, !current(target) { return }
-        guard !isSending, tray.state == .answers, let question else { return }
-        guard answer != .once || question.answers.once else { return }
-        guard answer != .inProject || scope.map(scopes.contains) == true else { return }
+        guard let question = target ?? question, question.kind != .unknown else { return }
+        switch answer {
+        case .deny: break
+        case .once: guard question.kind == .run, question.answers.once else { return }
+        case .inProject: guard question.kind == .run, scope.map(scopes.contains) == true else { return }
+        case .save, .useExisting: return
+        }
+        await submitAnswer(answer, question: question, scope: scope)
+    }
 
+    public func answerCredential(_ question: Question, values: [SecretInput]) async {
+        guard question.kind == .credential, question.answers.save == true else { return }
+        await submitAnswer(.save, question: question, credential: .save(values))
+    }
+
+    public func useExisting(_ question: Question, item: UInt64) async {
+        guard question.kind == .credential, question.answers.useExisting == true else { return }
+        await submitAnswer(.useExisting, question: question, credential: .link(item))
+    }
+
+    public func items(for question: Question, query: String) async throws -> [QuestionItem] {
+        guard current(question), question.kind == .credential else { throw CoreError.notWaiting }
+        let items = try await core.credentialItems(for: question, query: query)
+        guard current(question) else { throw CoreError.notWaiting }
+        return items
+    }
+
+    private enum CredentialSubmission {
+        case save([SecretInput])
+        case link(UInt64)
+    }
+
+    private func submitAnswer(
+        _ answer: QuestionAnswer, question: Question, scope: AnswerScope? = nil,
+        credential: CredentialSubmission? = nil
+    ) async {
+        guard current(question), !isSending, tray.state == .answers else { return }
         isSending = true
         projectMenuOpen = false
         if automaticSend != nil {
@@ -139,7 +171,7 @@ public final class QuestionsModel: OwnerCheckHandling {
             await automaticSend?.value
         }
         if current(question), tray.state == .answers {
-            await send(answer, question: question, scope: scope, automatic: false)
+            await send(answer, question: question, scope: scope, automatic: false, credential: credential)
         }
         isSending = false
         await startAutomaticCheck()?.value
@@ -174,7 +206,14 @@ public final class QuestionsModel: OwnerCheckHandling {
     public func handle(_ event: OwnerCheckEvent) {
         switch event {
         case .check(let check):
-            guard check.subject == "question" else { return }
+            guard check.subject == "question" || check.subject == "credential" else { return }
+            if let question, check.question == question.id {
+                let subject = question.kind == .credential ? "credential" : "question"
+                guard check.subject == subject else {
+                    queueCancellation(check)
+                    return
+                }
+            }
             guard let questionID = check.question, check.attempt != replacedAttempt else {
                 queueCancellation(check)
                 return
@@ -275,7 +314,8 @@ public final class QuestionsModel: OwnerCheckHandling {
     }
 
     private func send(
-        _ answer: QuestionAnswer, question: Question, scope: AnswerScope?, automatic: Bool
+        _ answer: QuestionAnswer, question: Question, scope: AnswerScope?, automatic: Bool,
+        credential: CredentialSubmission? = nil
     ) async {
         guard current(question), !automatic || (!isSending && !projectMenuOpen) else { return }
         cancelCurrentCheck()
@@ -288,7 +328,7 @@ public final class QuestionsModel: OwnerCheckHandling {
             startingAnswer = true
             let reply = try await sendAnswer(
                 answer, question: question, scope: scope, automatic: automatic,
-                replacingAttempt: replacingAttempt
+                replacingAttempt: replacingAttempt, credential: credential
             )
             startingAnswer = false
             let early = earlyCheck
@@ -312,7 +352,9 @@ public final class QuestionsModel: OwnerCheckHandling {
             earlyCheck = nil
             if current(question), tray.answer == answer {
                 tray.reset()
-                if !automatic {
+                if let inputError = error as? CredentialQuestionInputError {
+                    message = inputError.message
+                } else if !automatic {
                     switch error as? CoreError {
                     case .notWaiting, .changed, .locked: break
                     case .busy: message = "An owner check is still active. Try again."
@@ -327,7 +369,7 @@ public final class QuestionsModel: OwnerCheckHandling {
 
     private func sendAnswer(
         _ answer: QuestionAnswer, question: Question, scope: AnswerScope?, automatic: Bool,
-        replacingAttempt: Bool
+        replacingAttempt: Bool, credential: CredentialSubmission?
     ) async throws -> QuestionAnswerReply {
         defer { replacedAttempt = nil }
         // Rust clears the previous attempt on its worker after accepting cancellation.
@@ -339,8 +381,12 @@ public final class QuestionsModel: OwnerCheckHandling {
             }
             guard current(question), tray.answer == answer else { throw CoreError.notWaiting }
             do {
-                return try await core.questionAnswer(question, answer: answer, scope: scope, auto: automatic)
-            } catch CoreError.busy where (replacingAttempt || automatic) && delay < 400 {
+                switch credential {
+                case .save(let values): return try await core.saveCredential(for: question, values: values)
+                case .link(let item): return try await core.linkCredential(for: question, item: item)
+                case nil: return try await core.questionAnswer(question, answer: answer, scope: scope, auto: automatic)
+                }
+            } catch CoreError.busy where answer != .save && (replacingAttempt || automatic) && delay < 400 {
                 continue
             }
         }
@@ -426,7 +472,7 @@ public final class QuestionsModel: OwnerCheckHandling {
         cancelCurrentCheck()
         // The core clears closed records when the vault locks.
         let kind: ClosedQuestion.Kind = value.vault == .locked ? .vaultLocked : .withdrawn
-        tray.close(closed ?? ClosedQuestion(id: shown.id, agent: shown.agent, kind: kind))
+        tray.close(closed ?? ClosedQuestion(id: shown.id, agent: shown.agent, kind: kind, questionKind: shown.kind))
         holdResult()
     }
 

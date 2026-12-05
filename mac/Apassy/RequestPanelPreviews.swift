@@ -70,4 +70,56 @@ private struct RequestPanelPreviewPair: View {
 #Preview("Unlock with passphrase · Light and Dark") { RequestPanelPreviewPair(script: .unlockPassphrase) }
 #Preview("Production · Light and Dark") { RequestPanelPreviewPair(script: .production) }
 #Preview("Queue · Light and Dark") { RequestPanelPreviewPair(script: .queue) }
+private struct CredentialPanelPreview: View {
+    var picker = false
+    var saved = false
+    @State private var model: QuestionsModel?
+
+    var body: some View {
+        Group {
+            if let model {
+                RequestPanelView(
+                    model: model, vaultName: { "Personal" }, simulatedTouchID: true,
+                    credentialPickerInitiallyOpen: picker
+                )
+            } else {
+                ProgressView()
+            }
+        }
+        .padding(16)
+        .task {
+            let transport = FakeTransport(state: .unlocked)
+            await transport.installCredentialQuestions()
+            let preview = QuestionsModel(core: MacCore(transport: transport), resultHold: .seconds(300))
+            preview.start()
+            await preview.load()
+            if saved, let question = preview.question {
+                await preview.answerCredential(question, values: [
+                    SecretInput("synthetic-public-field"), SecretInput("synthetic-secret-field"),
+                ])
+            }
+            model = preview
+        }
+        .onDisappear { model?.stop() }
+    }
+}
+
+#Preview("Credential request · Light and Dark") {
+    VStack(spacing: 0) {
+        CredentialPanelPreview().environment(\.colorScheme, .light)
+        CredentialPanelPreview().environment(\.colorScheme, .dark)
+    }
+}
+#Preview("Choose a credential · Light and Dark") {
+    VStack(spacing: 0) {
+        CredentialPanelPreview(picker: true).environment(\.colorScheme, .light)
+        CredentialPanelPreview(picker: true).environment(\.colorScheme, .dark)
+    }
+}
+#Preview("Saved credential · Light and Dark") {
+    VStack(spacing: 0) {
+        CredentialPanelPreview(saved: true).environment(\.colorScheme, .light)
+        CredentialPanelPreview(saved: true).environment(\.colorScheme, .dark)
+    }
+}
 #endif

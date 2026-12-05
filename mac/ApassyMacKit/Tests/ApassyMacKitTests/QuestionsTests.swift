@@ -937,3 +937,95 @@ private enum QuestionChange: CaseIterable {
         Issue.record("The request must show its closed state.")
     }
 }
+
+@Test @MainActor func credentialSaveKeepsTheSuccessStripWithoutAnOwnerCheck() async throws {
+    let transport = FakeTransport(state: .unlocked)
+    await transport.installCredentialQuestions()
+    let core = MacCore(transport: transport)
+    let model = QuestionsModel(core: core, resultHold: .seconds(60))
+    model.start()
+    defer { model.stop() }
+    await model.load()
+    let question = try #require(model.question)
+    await model.panelDidShow(for: question)
+    #expect(model.ownerCheck == nil)
+    #expect(try await core.questions().attempt == nil)
+
+    await model.answerCredential(question, values: [SecretInput("test-id"), SecretInput("test-secret")])
+    #expect(model.tray.state == .success(.save))
+    #expect(model.waiting.isEmpty)
+    #expect(model.ownerCheck == nil)
+    #expect(try await core.questions().closed.first?.outcome == "saved")
+}
+
+@Test @MainActor func credentialLinkUsesItsOwnOwnerCheckAndCanRetry() async throws {
+    let transport = FakeTransport(state: .unlocked)
+    await transport.installCredentialQuestions()
+    let model = QuestionsModel(core: MacCore(transport: transport), resultHold: .seconds(60))
+    model.start()
+    defer { model.stop() }
+    await model.load()
+    let question = try #require(model.question)
+    let item = try #require(try await model.items(for: question, query: "staging").first)
+
+    await model.useExisting(question, item: item.id)
+    try await until { model.ownerCheck != nil }
+    let check = try #require(model.ownerCheck)
+    #expect(check.subject == "credential")
+    #expect(check.item == item.id)
+    #expect(check.question == question.id)
+    #expect(model.tray.state == .touch(check))
+
+    await model.finishTouch(check.checkID, outcome: .cancelled)
+    #expect(model.tray.state == .answers)
+    #expect(model.question?.id == question.id)
+    #expect(model.message == "The owner check ended.")
+
+    await model.useExisting(question, item: item.id)
+    try await until { model.ownerCheck != nil }
+    let retry = try #require(model.ownerCheck)
+    #expect(retry.checkID != check.checkID)
+    await model.usePassphrase(checkID: retry.checkID)
+    try await until { model.ownerCheck?.method == .passphrase }
+    let passphraseCheck = try #require(model.ownerCheck)
+    await model.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: passphraseCheck.checkID)
+    #expect(model.tray.state == .success(.useExisting))
+    #expect(model.waiting.isEmpty)
+}
+
+@Test @MainActor func credentialLockClearsThePickerAttempt() async throws {
+    let transport = FakeTransport(state: .unlocked)
+    await transport.installCredentialQuestions()
+    let core = MacCore(transport: transport)
+    let model = QuestionsModel(core: core, resultHold: .seconds(60))
+    model.start()
+    defer { model.stop() }
+    await model.load()
+    let question = try #require(model.question)
+    await model.useExisting(question, item: 12)
+    try await until { model.ownerCheck != nil }
+    _ = try await core.lock()
+    await model.load()
+    #expect(model.ownerCheck == nil)
+    #expect(model.waiting.isEmpty)
+    #expect(model.tray.state == .closed(ClosedQuestion(
+        id: question.id, agent: question.agent, kind: .vaultLocked, questionKind: .credential
+    )))
+}
+
+@Test func credentialSaveSendsHexBytesInFieldOrder() async throws {
+    let fake = FakeTransport(state: .unlocked)
+    await fake.installCredentialQuestions()
+    let core = MacCore(transport: fake)
+    let question = try #require(try await core.questions().questions.first)
+    await fake.register(op: "question_answer") { fake, data in
+        let request = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(request["view"] as? String == question.view)
+        #expect(request["answer"] as? String == "save")
+        // The text contains a quote and a multibyte character.
+        #expect(request["values"] as? [String] == ["2231", "c3b36263"])
+        return try fake.success(QuestionAnswerReply(state: .checking, attempt: 1))
+    }
+    let result = try await core.saveCredential(for: question, values: [SecretInput("\"1"), SecretInput("óbc")])
+    #expect(result.attempt == 1)
+}
