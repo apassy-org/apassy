@@ -74,3 +74,128 @@ struct DevicesTests {
         }
     }
 }
+
+@Test func pairingDeadlineAndReplacement() {
+    var pair = PairingMachine(kind: .iphone)
+    #expect(pair.step == nil)
+    pair.begin(.init(pairing: "first", step: .code, expiresAt: 600))
+    #expect(pair.step(at: Date(timeIntervalSince1970: 599)) == .code)
+    #expect(pair.step(at: Date(timeIntervalSince1970: 600)) == .expired)
+    pair.update(.init(step: .words, words: [], device: nil, expiresAt: 600, error: nil), for: "first")
+    #expect(pair.step(at: Date(timeIntervalSince1970: 600)) == .expired)
+    pair.update(.init(step: .sending, words: [], device: nil, expiresAt: 600, error: nil), for: "first")
+    #expect(pair.step(at: Date(timeIntervalSince1970: 600)) == .sending)
+
+    pair.begin(.init(pairing: "second", step: .code, expiresAt: 1_200))
+    pair.update(.init(step: .done, words: [], device: nil, expiresAt: 600, error: nil), for: "first")
+    #expect(pair.step == .code)
+    #expect(pair.expiresAt == 1_200)
+}
+
+@MainActor
+@Test(.timeLimit(.minutes(1))) func fakePairingUsesTheSecretPathAndTheDevicesOwnerCheck() async throws {
+    let fake = FakeTransport(state: .unlocked)
+    let core = MacCore(transport: fake)
+    let model = DevicesModel(core: core)
+    model.start()
+    defer { model.stop() }
+    await model.showDevices()
+    await model.startPairing(.watch)
+    let first = try #require(model.pairing?.started?.pairing)
+
+    do {
+        let _: EmptyResult = try await core.devicesReply(.init(op: "pair_code", pairing: first))
+        Issue.record("The ordinary call must not return a pairing link.")
+    } catch let failure as DevicesFailure {
+        #expect(failure.code == "invalid_input")
+    }
+    let validCode = await model.pairingCode(first) { $0.elementsEqual("apassy-pair-demo".utf8) }
+    #expect(validCode == true)
+    try await waitForWords(model)
+    await model.refusePairing()
+    #expect(model.pairing?.step == .refused)
+    await model.newPairingCode()
+    let second = try #require(model.pairing?.started?.pairing)
+    #expect(first != second)
+    #expect(await model.pairingCode(second) { !$0.isEmpty } == true)
+    try await waitForWords(model)
+
+    let confirmation = Task { await model.confirmPairing() }
+    defer { confirmation.cancel() }
+    let check = try await waitForCheck(model)
+    #expect(check.subject == "devices")
+    #expect(try await core.session().state == .unlocked)
+    let other = OwnerCheck(
+        checkID: "settings-check", attempt: 0, question: nil, method: .touchID, title: "Test", reason: "Test",
+        fresh: false, allowPassphrase: true, error: nil, subject: "settings"
+    )
+    await fake.emitOwnerCheck(.check(other))
+    await fake.emitOwnerCheck(.cancel(other.checkID))
+    await model.finishTouch(check.checkID, outcome: .passed)
+    await confirmation.value
+    #expect(model.pairing?.step == .done)
+    #expect(model.pairing?.status?.device?.kind == .watch)
+    await model.closePairing()
+    await model.loadDevices()
+    #expect(model.pairing == nil)
+    #expect(model.devices?.devices.contains { $0.name == "Apple Watch SE" } == true)
+}
+
+@MainActor
+@Test func fakeRemovalAndSyncUseTheNormalModelCalls() async throws {
+    let core = MacCore(transport: FakeTransport(state: .unlocked))
+    let model = DevicesModel(core: core)
+    await model.showDevices()
+    let phone = try #require(model.devices?.devices.first { $0.id == "q:fake:7" })
+    let watch = try #require(model.devices?.devices.first { $0.parent == phone.id })
+    await model.remove([phone], watches: [watch])
+    #expect(model.devices?.devices.contains { $0.id == phone.id || $0.id == watch.id } == false)
+    #expect(model.devices?.devices.contains { $0.state == .thisMac } == true)
+    #expect(model.ownerCheck == nil)
+
+    await model.showSync()
+    #expect(model.sync?.vaults.first?.status == .needsPassphrase)
+    #expect(await model.syncPassphrase("personal", passphrase: VaultPassphrase("wrong")) == false)
+    #expect(model.syncFailure?.code == "wrong_passphrase")
+    #expect(await model.syncPassphrase("personal", passphrase: VaultPassphrase(FakeTransport.fixturePassphrase)))
+    await model.syncNow("personal")
+    #expect(model.sync?.vaults.first?.status == .upToDate)
+    #expect(model.syncFailure == nil)
+}
+
+@Test func syncPassphraseBytesRoundTripAndCanOnlyBeConsumedOnce() throws {
+    struct Wire: Decodable, Sendable {
+        let op: String
+        let vault: String
+        let passphrase: String
+    }
+    let sample = "test \"\\\n\u{0000} µ"
+    let request = try DevicesRequest(op: "sync_passphrase", vault: "test").bytes(passphrase: VaultPassphrase(sample))
+    let decoded = try request.consume { bytes in
+        #expect(bytes.last == 0)
+        return try JSONDecoder().decode(Wire.self, from: Data(bytes.dropLast()))
+    }
+    #expect(decoded.op == "sync_passphrase")
+    #expect(decoded.vault == "test")
+    #expect(decoded.passphrase == sample)
+    #expect(throws: CoreError.self) { try request.consume { _ in true } }
+}
+
+@MainActor
+private func waitForWords(_ model: DevicesModel) async throws {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+    while model.pairing?.step != .words, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(50))
+        await model.refreshPairing()
+    }
+    #expect(model.pairing?.status?.words.count == 6)
+}
+
+@MainActor
+private func waitForCheck(_ model: DevicesModel) async throws -> OwnerCheck {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+    while model.ownerCheck == nil, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    return try #require(model.ownerCheck)
+}
