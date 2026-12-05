@@ -17,13 +17,13 @@ private struct AgentsSheets: ViewModifier {
         @Bindable var model = model
         content
             .sheet(isPresented: $model.showingConnect, onDismiss: { Task { await model.runPending() } }) {
-                ConnectAgentSheet().ownerCheckSheet(window: "sheet")
+                ConnectAgentSheet().ownerCheckSheet(window: "sheet").scrollContentBackground(.hidden)
             }
             .sheet(isPresented: $model.showingToken) {
-                AgentTokenSheet().ownerCheckSheet(window: "sheet")
+                AgentTokenSheet().ownerCheckSheet(window: "sheet").scrollContentBackground(.hidden)
             }
             .sheet(item: $model.choosing, onDismiss: { Task { await model.runPending() } }) { target in
-                ChooseCredentialsSheet(target: target).ownerCheckSheet(window: "sheet")
+                ChooseCredentialsSheet(target: target).ownerCheckSheet(window: "sheet").scrollContentBackground(.hidden)
             }
             .confirmationDialog(
                 "Disconnect “\(model.disconnecting?.name ?? "")”?",

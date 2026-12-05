@@ -29,7 +29,7 @@ struct MainView: View {
             }
         }
         .sheet(isPresented: $vault.showingNew) {
-            NewCredentialView().ownerCheckSheet(window: "sheet")
+            NewCredentialView().ownerCheckSheet(window: "sheet").scrollContentBackground(.hidden)
         }
         .agentsSheets()
         .organizeSheets()

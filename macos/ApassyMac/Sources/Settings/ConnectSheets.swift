@@ -44,7 +44,7 @@ private struct ConnectSheets: ViewModifier {
                 }
             })) { _ in
                 if let sheet {
-                    ConnectSheetView(connect: connect, sheet: sheet, error: error, busy: busy, plans: plans)
+                    ConnectSheetView(connect: connect, sheet: sheet, error: error, busy: busy, plans: plans).scrollContentBackground(.hidden)
                 }
             }
             .confirmationDialog(dialogTitle, isPresented: dialogShown, titleVisibility: .visible) {
@@ -931,7 +931,7 @@ private struct ShareSheets: ViewModifier {
                 }
             })) { _ in
                 if let sheet {
-                    ShareSheetView(connect: connect, sheet: sheet, busy: busy, error: error)
+                    ShareSheetView(connect: connect, sheet: sheet, busy: busy, error: error).scrollContentBackground(.hidden)
                 }
             }
             .confirmationDialog(endTitle, isPresented: Binding(get: { sheet?.kind == "end" }, set: { _ in }), titleVisibility: .visible) {

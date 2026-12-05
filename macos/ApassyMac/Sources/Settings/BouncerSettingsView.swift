@@ -42,7 +42,7 @@ struct BouncerSettingsView: View {
             }
         }
         .sheet(item: $model.hosting, onDismiss: { Task { await model.hostingClosed() } }) { _ in
-            BouncerHostingSheet(model: model)
+            BouncerHostingSheet(model: model).scrollContentBackground(.hidden)
         }
         .confirmationDialog(
             "Remove This Pattern?",

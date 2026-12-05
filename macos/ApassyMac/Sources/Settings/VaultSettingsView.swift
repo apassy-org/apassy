@@ -67,10 +67,10 @@ struct VaultSettingsView: View {
             Text("No Mac can merge the damaged copy. Apassy writes the vault of this Mac in its place. Changes that only the damaged copy had are lost; a change that another Mac still has comes back when it syncs.")
         }
         .sheet(isPresented: $typingPassphrase) {
-            SyncPassphraseSheet(vault: current?.name ?? "")
+            SyncPassphraseSheet(vault: current?.name ?? "").scrollContentBackground(.hidden)
         }
         .sheet(isPresented: $restoring) {
-            RestoreSheet()
+            RestoreSheet().scrollContentBackground(.hidden)
         }
         .onAppear {
             // Demo snapshots of the sheets: `-ApassyDemoVaultSheet restore|passphrase`.

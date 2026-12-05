@@ -21,7 +21,7 @@ struct ItemDetailView: View {
         // Always there, off without one credential: the list's buttons stay over the list.
         .toolbar { DetailToolbar(model: model, detail: model.detail.flatMap { model.selection == [$0.id] ? $0 : nil }) }
         .sheet(item: $model.editing) { form in
-            CredentialEditView(form: form).ownerCheckSheet(window: "sheet")
+            CredentialEditView(form: form).ownerCheckSheet(window: "sheet").scrollContentBackground(.hidden)
         }
         .confirmationDialog(
             model.confirmingPasskey?.passkey?.hasPassword == false ? "Delete This Login?" : "Remove This Passkey?",

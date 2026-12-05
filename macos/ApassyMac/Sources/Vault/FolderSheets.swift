@@ -125,11 +125,11 @@ private struct OrganizeSheets: ViewModifier {
                     case .move(let uuid): MoveFolderSheet(uuid: uuid)
                     }
                 }
-                .ownerCheckSheet(window: "sheet")
+                .ownerCheckSheet(window: "sheet").scrollContentBackground(.hidden)
             }
-            .sheet(isPresented: $model.showingImport) { ImportSheet().ownerCheckSheet(window: "sheet") }
-            .sheet(isPresented: $model.showingDuplicates) { DuplicatesSheet().ownerCheckSheet(window: "sheet") }
-            .sheet(item: $model.hostsSheet) { sheet in HostsAndRiskSheet(sheet: sheet).ownerCheckSheet(window: "sheet") }
+            .sheet(isPresented: $model.showingImport) { ImportSheet().ownerCheckSheet(window: "sheet").scrollContentBackground(.hidden) }
+            .sheet(isPresented: $model.showingDuplicates) { DuplicatesSheet().ownerCheckSheet(window: "sheet").scrollContentBackground(.hidden) }
+            .sheet(item: $model.hostsSheet) { sheet in HostsAndRiskSheet(sheet: sheet).ownerCheckSheet(window: "sheet").scrollContentBackground(.hidden) }
             .confirmationDialog(
                 "Delete “\(model.deletingFolder.flatMap(model.folderName) ?? "")”?",
                 isPresented: Binding(get: { model.deletingFolder != nil }, set: { if !$0 { model.deletingFolder = nil } }),

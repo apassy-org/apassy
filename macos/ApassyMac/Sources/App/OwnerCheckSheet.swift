@@ -41,7 +41,7 @@ private struct OwnerCheckPresenter: ViewModifier {
                 }
             )) {
                 if let check {
-                    OwnerCheckView(check: check)
+                    OwnerCheckView(check: check).scrollContentBackground(.hidden)
                 }
             }
     }

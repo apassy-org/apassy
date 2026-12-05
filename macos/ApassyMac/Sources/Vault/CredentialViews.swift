@@ -98,7 +98,7 @@ struct ItemListView: View {
             }
         }
         .sheet(item: $model.folderAction) { action in
-            FolderPickerSheet(action: action).ownerCheckSheet(window: "sheet")
+            FolderPickerSheet(action: action).ownerCheckSheet(window: "sheet").scrollContentBackground(.hidden)
         }
         .sheet(item: $model.sharing) { target in
             ShareSheet(target: target)

@@ -65,7 +65,7 @@ private struct DevicesForm: View {
             get: { data.sheet != nil && app.state?.ownerCheck == nil },
             set: { _ in }
         )) {
-            DevicesSheetView(model: model)
+            DevicesSheetView(model: model).scrollContentBackground(.hidden)
         }
         .confirmationDialog("Reset Pairing?", isPresented: $resetting) {
             Button("Reset Pairing", role: .destructive) { Task { await model.act("devices_wifi", ["action": "reset"]) } }

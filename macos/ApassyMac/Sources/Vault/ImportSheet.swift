@@ -86,7 +86,7 @@ struct ImportSheet: View {
         .fileImporter(isPresented: $choosing, allowedContentTypes: Self.types) { result in
             if case .success(let url) = result { read(url) }
         }
-        .sheet(isPresented: $showingDuplicates) { DuplicatesSheet().ownerCheckSheet(window: "sheet") }
+        .sheet(isPresented: $showingDuplicates) { DuplicatesSheet().ownerCheckSheet(window: "sheet").scrollContentBackground(.hidden) }
     }
 
     // MARK: Step 1: the export file

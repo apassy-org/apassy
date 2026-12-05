@@ -43,8 +43,8 @@ struct SecuritySettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .sheet(isPresented: $settingUpTouchID) { TouchIDSetupSheet() }
-        .sheet(isPresented: $changingPassphrase) { ChangePassphraseSheet() }
+        .sheet(isPresented: $settingUpTouchID) { TouchIDSetupSheet().scrollContentBackground(.hidden) }
+        .sheet(isPresented: $changingPassphrase) { ChangePassphraseSheet().scrollContentBackground(.hidden) }
         .onAppear {
             if CommandLine.arguments.contains("-ApassyDemoChangePassphrase") { changingPassphrase = true }
             if CommandLine.arguments.contains("-ApassyDemoTouchIDSetup") { settingUpTouchID = true }
