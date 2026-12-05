@@ -69,73 +69,109 @@ private struct QuestionWindowContent: View {
     let check: OwnerCheckState?
 
     @State private var comment = ""
+    @State private var commenting = false
+    @FocusState private var commentFocused: Bool
 
+    /// Laid out as a macOS alert: the agent's icon beside a bold title and its reason, the
+    /// facts in one box, the answers in one row. No field takes the focus at first: Escape
+    /// is Deny, and a comment opens with Add Comment.
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                AgentMark(name: decision.agent, remote: decision.isRemoteAgent, size: 22)
-                Text(decision.subtitle)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 6)
-                if count > 1 {
-                    Text("1 of \(count)").font(.callout).foregroundStyle(.secondary)
-                }
-                if let deadline = model.deadline(of: decision) {
-                    DecisionCountdown(deadline: deadline, suffix: " left")
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 14) {
+                AgentMark(name: decision.agent, remote: decision.isRemoteAgent, size: 48)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(question.headline)
+                        .font(.headline)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(question.why ?? question.wants)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 4) {
+                        Text(decision.subtitle).lineLimit(1).truncationMode(.middle)
+                        if let deadline = model.deadline(of: decision) {
+                            Text("·")
+                            DecisionCountdown(deadline: deadline, suffix: " left")
+                        }
+                        if count > 1 { Text("· 1 of \(count)") }
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                 }
             }
-            Text(question.headline)
-                .font(.headline)
-                .fixedSize(horizontal: false, vertical: true)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    if let why = question.why { Text(why).foregroundStyle(.secondary) }
-                    if let every = question.everyTime { Text(every).foregroundStyle(.secondary) }
-                    ForEach(question.items, id: \.self) { item in
+            GroupBox {
+                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 7) {
+                    GridRow {
+                        fact("Credential")
                         HStack(spacing: 6) {
-                            Text(item.name)
-                            if item.production { ProductionLabel() }
-                            else if item.unconfirmed { TagLabel(text: "Environment Unknown") }
+                            ForEach(question.items, id: \.self) { item in
+                                Text(item.name)
+                                if item.production { ProductionLabel() }
+                                else if item.unconfirmed { TagLabel(text: "Environment Unknown") }
+                            }
                         }
                     }
-                    if let request = question.userRequest {
-                        Text("“\(request)” (\(question.requestSource))")
+                    if !question.action.isEmpty {
+                        GridRow { fact("Action"); Text(question.action) }
                     }
-                    if let other = question.agentRequest {
-                        DecisionNote(text: "The agent sent a different request: “\(other)”", tone: "warning")
+                    if !question.sendsTo.isEmpty {
+                        GridRow { fact("Sends to"); Text(question.sendsTo.joined(separator: ", ")) }
+                    }
+                    if let request = question.userRequest {
+                        GridRow {
+                            fact("You asked")
+                            Text("“\(request)” (\(question.requestSource))")
+                        }
                     }
                     if !question.purpose.isEmpty {
-                        Text(question.purpose).foregroundStyle(.secondary)
+                        GridRow { fact("Purpose"); Text(question.purpose) }
                     }
-                    Text(question.command)
-                        .font(.callout.monospaced())
-                        .textSelection(.enabled)
-                        .lineLimit(4)
-                        .help(question.command)
+                    GridRow {
+                        fact("Command")
+                        Text(question.command)
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                            .lineLimit(4)
+                            .help(question.command)
+                    }
                 }
                 .font(.callout)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(4)
             }
-            .frame(maxHeight: 160)
-            Divider()
+            if let other = question.agentRequest {
+                DecisionNote(text: "The agent sent a different request: “\(other)”", tone: "warning")
+            }
+            if let every = question.everyTime {
+                Text(every).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if let check {
                 WindowCheck(decision: decision, check: check, action: checkAction ?? check.action, comment: $comment)
             } else {
                 if !question.cloud {
-                    TextField("Comment for the agent", text: $comment, prompt: Text("Comment, sent with Deny"))
-                        .textFieldStyle(.roundedBorder)
+                    if commenting {
+                        TextField("Comment", text: $comment, prompt: Text("Sent to the agent with Deny"))
+                            .textFieldStyle(.roundedBorder)
+                            .focused($commentFocused)
+                    } else {
+                        Button("Add Comment…") {
+                            commenting = true
+                            commentFocused = true
+                        }
+                        .buttonStyle(.link)
+                        .font(.callout)
+                    }
                 }
-                HStack(spacing: 8) {
-                    QuestionAnswers(decision: decision, question: question, comment: comment, window: true)
-                }
-                .controlSize(.regular)
+                QuestionAnswers(decision: decision, question: question, comment: comment, window: true)
+                    .controlSize(.regular)
             }
         }
-        .padding(16)
-        .frame(width: 480)
+        .padding(20)
+        .frame(width: 500)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func fact(_ label: String) -> some View {
+        Text(label).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
     }
 }
 

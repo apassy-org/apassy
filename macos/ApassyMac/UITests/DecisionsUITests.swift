@@ -61,6 +61,14 @@ final class DecisionsUITests: UITestCase {
         mainWindow.click()
         XCTAssertTrue(questionWindow.isHittable, "the question window floats above the main window")
 
+        // No field takes the focus at first; Add Comment opens one and focuses it.
+        XCTAssertFalse(questionWindow.textFields.firstMatch.exists, "no comment field at first")
+        questionWindow.links["Add Comment…"].click()
+        let comment = questionWindow.textFields.firstMatch
+        XCTAssertTrue(comment.waitForExistence(timeout: 3), "Add Comment opens the field")
+        until("the comment field has the focus") { hasFocus(comment) }
+        shot("question window: comment")
+
         questionWindow.buttons["Allow Once"].firstMatch.click()
         let field = questionWindow.secureTextFields.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 3), "the check shows in the question window")
