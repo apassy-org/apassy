@@ -121,11 +121,6 @@ struct ApprovalsPane: View {
                     if approvals.canStop {
                         Button("Stop…") { confirmStop = true }
                             .disabled(model.action != nil)
-                            .confirmationDialog("Stop automatic approvals?", isPresented: $confirmStop, titleVisibility: .visible) {
-                                Button("Stop", role: .destructive) { Task { await model.setBouncer(false) } }
-                            } message: {
-                                Text("Requests that need the model will ask you until the model starts again.")
-                            }
                     } else if approvals.canStart {
                         Button("Start") { Task { await model.setBouncer(true) } }
                             .disabled(model.action != nil)
@@ -169,6 +164,11 @@ struct ApprovalsPane: View {
             }
         }
         .formStyle(.grouped)
+        .confirmationDialog("Stop automatic approvals?", isPresented: $confirmStop, titleVisibility: .visible) {
+            Button("Stop", role: .destructive) { Task { await model.setBouncer(false) } }
+        } message: {
+            Text("Requests that need the model will ask you until the model starts again.")
+        }
     }
 
     private func metric(_ label: String, _ count: Int) -> some View {
