@@ -95,7 +95,8 @@ private struct OpenSections: View {
                     .foregroundStyle(.secondary)
                     .selectionDisabled()
             }
-            section("Waiting", list.waiting)
+            // Not "Waiting": the Waiting | History control above already says it.
+            section("Questions", list.waiting)
             section("Access Requests", list.access)
             section("Credential Requests", list.requests)
             section("Legacy Access Notes", list.legacy)

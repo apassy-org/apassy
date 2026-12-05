@@ -381,10 +381,10 @@ struct CreateVaultForm: View {
                     TextField("Name", text: $name, prompt: Text(summary?.nameHint ?? "For example Work"))
                         .focused($focused, equals: .name)
                         .onSubmit { focused = .passphrase }
-                    SecureField("Passphrase", text: $passphrase)
+                    SecureField("Passphrase", text: $passphrase, prompt: Text("12 or more characters"))
                         .focused($focused, equals: .passphrase)
                         .onSubmit { focused = .repeated }
-                    SecureField("Verify", text: $repeated)
+                    SecureField("Verify", text: $repeated, prompt: Text("Required"))
                         .focused($focused, equals: .repeated)
                         .onSubmit(submit)
                 } footer: {
@@ -562,7 +562,7 @@ struct RestoreForm: View {
                 }
                 .help(source?.path ?? "")
                 TextField("Name", text: $name, prompt: Text("Restored"))
-                SecureField("Passphrase", text: $passphrase)
+                SecureField("Passphrase", text: $passphrase, prompt: Text("Required"))
                     .onSubmit(submit)
             } footer: {
                 Text("The passphrase of the backup. Touch ID unlock stays off for the restored file.")

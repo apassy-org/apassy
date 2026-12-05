@@ -453,6 +453,7 @@ private struct AgentPageView: View {
             Section {
                 if detail.editable, let id = detail.id {
                     TextEditor(text: $note)
+                        .scrollContentBackground(.hidden)
                         .font(.body)
                         .frame(minHeight: 54)
                         .accessibilityLabel("Note for the bouncer")

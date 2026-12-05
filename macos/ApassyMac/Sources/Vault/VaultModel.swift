@@ -135,6 +135,8 @@ final class VaultModel {
         }
         if let found: SearchResult = await app.run("search", ["query": .string(query)]) {
             hits = Set(found.ids)
+            // A credential the search hides leaves the detail too, as in Mail.
+            keepVisibleSelection()
         }
     }
 

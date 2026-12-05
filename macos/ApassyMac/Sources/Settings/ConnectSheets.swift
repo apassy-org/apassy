@@ -343,7 +343,7 @@ private struct CreateAccountForm: View {
         SheetHead(title: "Create an Apassy Connect Account", lead: "No password or email needed. You choose a plan later.")
         Form {
             Section {
-                TextField("Your name", text: $name, prompt: Text("Your name"))
+                TextField("Your name", text: $name, prompt: Text("Required"))
                     .textContentType(.name)
                     .focused($focused)
                 TextField("This Mac", text: $device, prompt: Text("MacBook Pro"))
@@ -445,6 +445,7 @@ private struct RecoverForm: View {
                 }
                 LabeledContent("Recovery code") {
                     TextEditor(text: $code)
+                        .scrollContentBackground(.hidden)
                         .font(.body.monospaced())
                         .frame(height: 60)
                         .accessibilityLabel("Recovery code, the 16 words")

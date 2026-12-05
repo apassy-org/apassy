@@ -151,7 +151,7 @@ private struct ChangePassphraseSheet: View {
                     SecureField("Current passphrase", text: $current, prompt: Text("Required"))
                         .focused($focused)
                     SecureField("New passphrase", text: $new, prompt: Text("12 or more characters"))
-                    SecureField("Repeat", text: $repeated, prompt: Text("Required"))
+                    SecureField("Verify", text: $repeated, prompt: Text("Required"))
                         .onSubmit(submit)
                 } footer: {
                     VStack(alignment: .leading, spacing: 4) {

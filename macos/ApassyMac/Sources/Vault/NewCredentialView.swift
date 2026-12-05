@@ -231,6 +231,7 @@ struct NewCredentialView: View {
             }
             Section("Notes") {
                 TextEditor(text: $notes)
+                    .scrollContentBackground(.hidden)
                     .frame(minHeight: 44)
                     .accessibilityLabel("Notes")
             }
