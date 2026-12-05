@@ -258,7 +258,7 @@ impl QuestionDesk {
                     let left = credential::remaining(card.until);
                     let entry = card.entry(vault, id, &name);
                     // The window policy is the same for every item the picker can offer.
-                    let action = link_action(card, 0, view(&entry));
+                    let action = link_action(card, 0, String::new(), view(&entry));
                     (state.order(id, left), entry, Some(action))
                 }));
                 entries.sort_by_key(|(order, _, _)| *order);
