@@ -705,6 +705,11 @@ impl Vault {
         }
         // Check the current passphrase on a second, read-only connection first.
         validate_encrypted_source(&self.path, current)?;
+        self.rekey_verified(current, new)
+    }
+
+    /// The caller verified the current passphrase for this unchanged vault epoch.
+    pub(crate) fn rekey_verified(&mut self, current: &str, new: &str) -> VaultResult<()> {
         self.lock()?;
         let conn = open_working_conn(&self.path, current)?;
         let rekeyed = rekey(&conn, &self.path, new);

@@ -28,6 +28,7 @@ use common::assert_shape;
 const PASS: &str = "synthetic-settings-original-passphrase";
 const NEW: &str = "synthetic-settings-new-passphrase";
 const WRONG: &str = "synthetic-settings-wrong-passphrase";
+const CANARY: &str = "synthetic-settings-plaintext-canary";
 const WAIT: Duration = Duration::from_secs(8);
 const FIXTURE_ENV: &str = "APASSY_SETTINGS_FIXTURE_DIRECTORY";
 
@@ -35,10 +36,17 @@ const HELPER: &str = r#"#!/usr/bin/python3
 import json
 from pathlib import Path
 import sys
+import time
 
 root = Path(__file__).parent
 request = json.loads(sys.stdin.readline())
 command = request["cmd"]
+
+if (root / ("pause-" + command)).exists():
+    (root / ("entered-" + command)).touch()
+    deadline = time.monotonic() + 6
+    while not (root / ("release-" + command)).exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
 
 def emit(**fields):
     print(json.dumps({"ok": True, **fields}), flush=True)
@@ -53,6 +61,10 @@ if command == "owner_lifecycle":
 elif command == "ping":
     emit(protocol=1, helper_version="test", biometry="available",
          keychain_access_group="synthetic.settings")
+elif command in ("notify_status", "notify"):
+    emit(authorization="authorized", alert="enabled", alert_style="banner",
+         notification_center="enabled", lock_screen="disabled", sound="disabled",
+         delivered=False)
 elif command in ("owner_policy_read", "owner_policy_write", "auto_lock_read", "auto_lock_write"):
     path = root / command.rsplit("_", 1)[0]
     if command.endswith("write"):
@@ -168,6 +180,25 @@ impl Client {
             parse_reply(&event);
         }
     }
+
+    fn while_helper_waits(&self, dir: &Path, command: &str, request: Value) {
+        std::fs::write(dir.join(format!("pause-{command}")), []).unwrap();
+        let settings = Handle(self.handle);
+        let probe = Handle(self.handle);
+        thread::scope(|scope| {
+            let settings = scope.spawn(move || settings.call(request));
+            wait_for(|| dir.join(format!("entered-{command}")).exists());
+            let (send, receive) = mpsc::channel();
+            scope.spawn(move || send.send(probe.call(json!({"op":"session"}))).unwrap());
+            let session = receive.recv_timeout(Duration::from_secs(2));
+            std::fs::write(dir.join(format!("release-{command}")), []).unwrap();
+            ok(settings.join().unwrap());
+            assert_eq!(
+                ok(session.expect("session must respond before helper release"))["state"],
+                "unlocked"
+            );
+        });
+    }
 }
 
 impl Drop for Client {
@@ -247,7 +278,7 @@ fn settings_round_trip() {
             .env(FIXTURE_ENV, dir.path())
             .env("APASSY_NATIVE_HELPER", &helper)
             .env_remove("APASSY_NATIVE_KEYCHAIN_HELPER")
-            .env_remove("APASSY_NATIVE_NOTIFIER")
+            .env("APASSY_NATIVE_NOTIFIER", &helper)
             .status()
             .unwrap();
         assert!(status.success());
@@ -274,7 +305,7 @@ fn settings_round_trip() {
             tags: Vec::new(),
             fields: vec![Field {
                 name: "token".into(),
-                value: SecretValue::new("synthetic-value".into()),
+                value: SecretValue::new(CANARY.into()),
                 secret: true,
             }],
         })
@@ -302,24 +333,32 @@ fn settings_round_trip() {
     let mac = Client::new(dir);
     assert_eq!(mac.ok(json!({"op":"questions"}))["broker"], true);
     mac.ok(json!({"op":"vault_open","path":source}));
-    let locked = mac.snapshot();
-    for field in ["today", "reasons", "learning"] {
-        assert!(locked["approvals"][field].is_null());
-    }
-    assert!(locked["vault"].is_null());
-    assert!(locked["security"].is_object());
-    mac.ok(json!({"op":"unlock","passphrase":PASS}));
-    wait_for(|| mac.snapshot()["security"]["touch_id_unlock"]["available"] == true);
-    let unlocked = mac.snapshot();
+    wait_for(|| mac.snapshot()["notifications"]["text"] == "On");
     let fixtures: Value = serde_json::from_str(include_str!(
         "../../../docs/contracts/mac-core-v1/fixtures/settings.json"
     ))
     .unwrap();
+    let locked = mac.snapshot();
     assert_shape(
-        &unlocked["approvals"]["today"],
-        &fixtures["settings_unlocked"]["response"]["result"]["approvals"]["today"],
-        "today",
+        &locked,
+        &fixtures["settings_locked"]["response"]["result"],
+        "settings",
     );
+    mac.ok(json!({"op":"unlock","passphrase":PASS}));
+    wait_for(|| mac.snapshot()["security"]["touch_id_unlock"]["available"] == true);
+    let unlocked = mac.snapshot();
+    let mut expected = fixtures["settings_unlocked"]["response"]["result"].clone();
+    let mut actual = unlocked.clone();
+    for snapshot in [&mut expected, &mut actual] {
+        assert!(
+            snapshot["approvals"]
+                .as_object_mut()
+                .unwrap()
+                .remove("reasons")
+                .is_some()
+        );
+    }
+    assert_shape(&actual, &expected, "settings");
     assert_eq!(
         unlocked["approvals"]["learning"],
         json!({"active":0,"learning":0})
@@ -366,14 +405,22 @@ fn settings_round_trip() {
         mac.ok(json!({"op":"set_lock_after","value":code}));
         assert_eq!(&mac.snapshot()["security"]["lock_after"]["value"], code);
     }
-    mac.ok(json!({"op":"set_lock_after","value":"15m"}));
+    mac.while_helper_waits(
+        dir,
+        "auto_lock_write",
+        json!({"op":"set_lock_after","value":"15m"}),
+    );
     ok(mac.protected(ask("every_time", "until_lock"), &["passed"]));
 
     mac.error(
         json!({"op":"touch_id_unlock_on","passphrase":WRONG}),
         "wrong_passphrase",
     );
-    mac.ok(json!({"op":"touch_id_unlock_on","passphrase":PASS}));
+    mac.while_helper_waits(
+        dir,
+        "keychain_store",
+        json!({"op":"touch_id_unlock_on","passphrase":PASS}),
+    );
     assert_eq!(mac.snapshot()["security"]["touch_id_unlock"]["on"], true);
     mac.error(
         json!({"op":"change_passphrase","current":PASS,"new":NEW,"repeat":WRONG}),
@@ -431,6 +478,12 @@ fn settings_round_trip() {
     assert_eq!(
         std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
         0o600
+    );
+    assert!(
+        !std::fs::read(&backup)
+            .unwrap()
+            .windows(CANARY.len())
+            .any(|bytes| bytes == CANARY.as_bytes())
     );
     assert!(!run.join().unwrap().unwrap().ok);
     let garbage = dir.join("invalid.backup");

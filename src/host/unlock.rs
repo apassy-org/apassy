@@ -306,7 +306,22 @@ pub(crate) fn turn_on_after_verification(
             _ => return Err(SetupError::VaultLocked),
         }
     };
-    match Vault::verify_passphrase_at(&path, &passphrase) {
+    turn_on_at(helper, &path, passphrase, || {
+        verified();
+        Ok(())
+    })
+}
+
+pub(crate) fn turn_on_at(
+    helper: &NativeHelper,
+    path: &Path,
+    passphrase: Zeroizing<String>,
+    verified: impl FnOnce() -> Result<(), SetupError>,
+) -> Result<(), SetupError> {
+    if passphrase.is_empty() {
+        return Err(SetupError::EmptyPassphrase);
+    }
+    match Vault::verify_passphrase_at(path, &passphrase) {
         Ok(()) => {}
         Err(err)
             if matches!(
@@ -318,12 +333,12 @@ pub(crate) fn turn_on_after_verification(
         }
         Err(err) => return Err(SetupError::Failed(err.to_string())),
     }
-    verified();
+    verified()?;
     let secret = KeychainSecret::new(passphrase.as_bytes().to_vec())
         .map_err(|err| SetupError::Failed(err.to_string()))?;
     drop(passphrase);
     helper
-        .keychain_store(&vault_unlock_account(&path), &secret)
+        .keychain_store(&vault_unlock_account(path), &secret)
         .map_err(|err| match err.code() {
             Some(HelperErrorCode::KeychainUnavailable) => SetupError::KeychainUnavailable,
             Some(

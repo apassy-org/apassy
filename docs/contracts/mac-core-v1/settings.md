@@ -43,6 +43,12 @@ Restore uses that passphrase as proof. It can start with any vault state and
 registers a new locked vault. It revokes backed up agent authority. Changing a
 passphrase ends waiting requests and removes the old Touch ID unlock key.
 
+The host releases its lock during helper calls and read-only passphrase checks.
+Restore also checks and prepares the backup before it takes the lock to register
+and install the new vault. Passphrase change holds the lock for SQLCipher rekey
+and the reopen checks that confirm which passphrase works. This keeps the vault
+session stable until the change finishes.
+
 Passphrases are accepted only in the listed requests. Rust uses typed, zeroizing
 fields. Replies and events contain no passphrases. The `settings` topic tells
 the app to read the snapshot again. A vault change also emits `session`.

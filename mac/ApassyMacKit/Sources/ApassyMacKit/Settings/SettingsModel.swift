@@ -22,6 +22,7 @@ public final class SettingsModel: OwnerCheckHandling {
 
     @ObservationIgnored private let core: MacCore
     @ObservationIgnored private var checkReader: Task<Void, Never>?
+    @ObservationIgnored private var metricsReload: Task<Void, Never>?
     @ObservationIgnored private var touchLease: TouchCheckLease?
     @ObservationIgnored private var visible = false
     @ObservationIgnored private var read = 0
@@ -45,6 +46,7 @@ public final class SettingsModel: OwnerCheckHandling {
     public func stop() {
         visible = false
         read += 1
+        metricsReload?.cancel()
         checkReader?.cancel()
         checkReader = nil
         clearCheck()
@@ -60,6 +62,7 @@ public final class SettingsModel: OwnerCheckHandling {
     public func hide() async {
         visible = false
         read += 1
+        metricsReload?.cancel()
         await cancel(checkID: ownerCheck?.checkID)
         if !visible {
             let _: EmptyResult? = try? await core.settingsReply(SettingsRequest(op: "settings_visibility", visible: false))
@@ -67,10 +70,22 @@ public final class SettingsModel: OwnerCheckHandling {
     }
 
     public func receive(_ event: CoreEvent) async {
-        guard visible, action == nil,
-              event.topics.contains(where: { ["settings", "session", "history", "questions"].contains($0) })
-        else { return }
-        await load()
+        guard visible, action == nil else { return }
+        if event.topics.contains("settings") || event.topics.contains("session") {
+            metricsReload?.cancel()
+            await load()
+        } else if event.topics.contains("history") || event.topics.contains("questions") {
+            metricsReload?.cancel()
+            metricsReload = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(150))
+                } catch {
+                    return
+                }
+                guard let self, self.visible, self.action == nil else { return }
+                await self.load()
+            }
+        }
     }
 
     public func load() async {
@@ -156,6 +171,7 @@ public final class SettingsModel: OwnerCheckHandling {
     private func run(_ action: Action, _ operation: () async throws -> Void) async -> Bool {
         guard self.action == nil else { return false }
         self.action = action
+        metricsReload?.cancel()
         clearFeedback()
         read += 1
         var succeeded = false

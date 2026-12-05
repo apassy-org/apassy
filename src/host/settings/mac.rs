@@ -1,13 +1,13 @@
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::broker::approvals::{
-    LocalWindowSource, OwnerAction, OwnerAuthError, OwnerFrequency, OwnerProof,
+    CheckMethod, LocalWindowSource, OwnerAction, OwnerAuthError, OwnerFrequency, OwnerProof,
 };
 use crate::broker::model_server::{ServerState, Status};
 use crate::broker::{learning, route_diagnostics};
@@ -16,7 +16,10 @@ use crate::host::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
 use crate::host::unlock::{self, SetupError};
 use crate::host::{Host, Topic};
 use crate::native::{AuthCancel, NativeError, NativeHelper};
-use crate::owner::model::{ModelError, ModelResult};
+use crate::owner::{
+    model::{ModelError, ModelResult},
+    owner_store::OwnerSession,
+};
 use crate::vault::PatternState;
 use crate::vaults::{self, RegistryError};
 
@@ -33,6 +36,7 @@ struct Watch {
 pub struct SettingsDesk {
     prompt: Arc<OwnerPrompt>,
     watch: Mutex<Watch>,
+    mutation: Mutex<()>,
 }
 
 impl SettingsDesk {
@@ -40,17 +44,18 @@ impl SettingsDesk {
         Self {
             prompt,
             watch: Mutex::default(),
+            mutation: Mutex::new(()),
         }
     }
 
     pub fn set_visible(&self, visible: bool) {
-        let mut watch = self.watch.lock().unwrap();
+        let mut watch = self.watch.lock().unwrap_or_else(PoisonError::into_inner);
         watch.next = visible.then(Instant::now);
         watch.status = None;
     }
 
     pub fn tick(&self, host: &Host) {
-        let mut watch = self.watch.lock().unwrap();
+        let mut watch = self.watch.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         if watch.next.is_some_and(|next| now >= next) {
             watch.next = Some(now + Duration::from_secs(2));
@@ -132,18 +137,40 @@ impl SettingsDesk {
         })
     }
 
-    pub fn set_lock_after(&self, host: &mut Host, value: &str) -> ModelResult<()> {
-        let policy = LockPolicy::parse(value).ok_or_else(invalid_policy)?;
-        let helper = policy_helper(host)?;
-        if host.auto_lock.busy() {
-            return Err(busy());
+    // Keep settings writes ordered without blocking snapshots or other Host callers.
+    fn begin_mutation(&self) -> ModelResult<MutexGuard<'_, ()>> {
+        match self.mutation.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::Poisoned(err)) => Ok(err.into_inner()),
+            Err(TryLockError::WouldBlock) => Err(busy()),
         }
+    }
+
+    pub fn set_lock_after(&self, host: &Mutex<Host>, value: &str) -> ModelResult<()> {
+        let policy = LockPolicy::parse(value).ok_or_else(invalid_policy)?;
+        let _mutation = self.begin_mutation()?;
+        let (helper, old) = {
+            let host = lock(host)?;
+            if host.auto_lock.busy() {
+                return Err(busy());
+            }
+            (policy_helper(&host)?.clone(), host.auto_lock.policy)
+        };
         helper.auto_lock_write(policy).map_err(|_| {
             error(
                 "unavailable",
                 "Apassy could not save the auto-lock setting.",
             )
         })?;
+        let mut host = lock(host)?;
+        if host.auto_lock.policy != old {
+            let current = host.auto_lock.policy;
+            drop(host);
+            if helper.auto_lock_write(current).is_err() {
+                tracing::warn!("Could not restore the previous auto-lock policy.");
+            }
+            return Err(changed());
+        }
         host.auto_lock.policy = policy;
         (host.waker)(Topic::Settings);
         Ok(())
@@ -157,6 +184,7 @@ impl SettingsDesk {
     ) -> ModelResult<&'static str> {
         let old = OwnerFrequency::parse(old).ok_or_else(invalid_policy)?;
         let new = OwnerFrequency::parse(value).ok_or_else(invalid_policy)?;
+        let _mutation = self.begin_mutation()?;
         {
             let host = lock(host)?;
             if host.frequency_read.is_some() {
@@ -178,16 +206,28 @@ impl SettingsDesk {
         }
         let action = OwnerAction::ChangeOwnerFrequency { old, new };
         let (epoch, mut proof) = self.authorize(host, &action)?;
+        let helper = {
+            let host = lock(host)?;
+            if host.session.epoch() != Some(epoch) || host.session.owner_window.policy() != old {
+                return Err(changed());
+            }
+            policy_helper(&host)?.clone()
+        };
+        let seed = proof.take_window_seed();
+        proof.check(&action, &epoch).map_err(|_| changed())?;
+        helper
+            .owner_policy_write(new)
+            .map_err(|_| owner_policy_unavailable())?;
         let host = lock(host)?;
         let window = &host.session.owner_window;
         if host.session.epoch() != Some(epoch) || window.policy() != old {
+            let current = window.policy();
+            drop(host);
+            if helper.owner_policy_write(current).is_err() {
+                tracing::warn!("Could not restore the previous owner-check policy.");
+            }
             return Err(changed());
         }
-        let seed = proof.take_window_seed();
-        proof.check(&action, &epoch).map_err(|_| changed())?;
-        policy_helper(&host)?
-            .owner_policy_write(new)
-            .map_err(|_| owner_policy_unavailable())?;
         window.configure(new);
         if let Some(seed) = seed {
             seed.apply();
@@ -250,6 +290,7 @@ impl SettingsDesk {
 
     pub fn backup(&self, host: &Mutex<Host>, path: &Path) -> ModelResult<()> {
         require_absolute(path)?;
+        let _mutation = self.begin_mutation()?;
         let action = OwnerAction::BackupVault { path: path.into() };
         let (epoch, proof) = self.authorize(host, &action)?;
         let mut host = lock(host)?;
@@ -258,48 +299,80 @@ impl SettingsDesk {
         }
         let result = host.complete_checked_backup(path, proof);
         if host.session.is_locked() {
-            let locked = host.lock();
+            if let Err(err) = host.lock() {
+                tracing::warn!(code = err.code, "Could not finish the lock after a backup.");
+            }
             (host.waker)(Topic::Settings);
-            locked?;
         }
         result
     }
 
     pub fn restore(
         &self,
-        host: &mut Host,
+        host: &Mutex<Host>,
         backup: &Path,
         name: &str,
         passphrase: &str,
     ) -> ModelResult<Value> {
         require_absolute(backup)?;
-        let mut registry = host.registry().clone();
-        let data_dir = &host.vault_list.data_dir;
-        let path = registry.new_vault_path(data_dir, name);
+        let _mutation = self.begin_mutation()?;
+        let (data_dir, registry, old_path, epoch) = {
+            let host = lock(host)?;
+            (
+                host.vault_list.data_dir.clone(),
+                host.registry().clone(),
+                host.session.vault_path(),
+                host.session.epoch(),
+            )
+        };
+        let path = registry.new_vault_path(&data_dir, name);
+        registry.check_new(name, &path).map_err(registry_error)?;
         let now = vaults::now();
-        let id = registry.add(name, &path, now).map_err(registry_error)?;
-        registry.mark_opened(&id, now).map_err(registry_error)?;
         std::fs::DirBuilder::new()
             .mode(0o700)
             .recursive(true)
-            .create(vaults::vaults_dir(data_dir))
+            .create(vaults::vaults_dir(&data_dir))
             .map_err(|_| error("io", "Apassy could not create the vault folder."))?;
-        host.session
-            .restore_registering(backup, &path, passphrase, || {
-                registry.save(data_dir).map_err(registry_error)
-            })
-            .map_err(|err| match err.code {
+        let vault = OwnerSession::prepare_restore(backup, &path, passphrase).map_err(|err| {
+            match err.code {
                 "damaged" | "unsupported_schema" => {
                     error("not_a_backup", "Select an Apassy backup file.")
                 }
                 _ => err,
-            })?;
-        // Restore installs a new locked vault. End the services of the prior session.
-        host.lock()?;
+            }
+        })?;
+        let register = || {
+            let host = lock(host)?;
+            if host.session.vault_path() != old_path || host.session.epoch() != epoch {
+                return Err(changed());
+            }
+            let mut registry = host.registry().clone();
+            let id = registry.add(name, &path, now).map_err(registry_error)?;
+            registry.mark_opened(&id, now).map_err(registry_error)?;
+            registry.save(&data_dir).map_err(registry_error)?;
+            Ok((host, registry, id))
+        };
+        let (mut host, registry, id) = match register() {
+            Ok(registered) => registered,
+            Err(err) => {
+                // This restore created the destination and still holds its file lock.
+                if std::fs::remove_file(vault.path()).is_err() {
+                    tracing::warn!("Could not remove the unregistered restore file.");
+                }
+                return Err(err);
+            }
+        };
+        host.session.install_restored(vault, path);
         host.cli.sessions.clear();
         host.vault_list.registry = registry;
         host.vault_list.current = Some(id.clone());
         host.vault_list.missing = None;
+        if let Err(err) = host.lock() {
+            tracing::warn!(
+                code = err.code,
+                "Could not finish the lock after a restore."
+            );
+        }
         host.refresh_touch_id_setting();
         host.sync_track_open_vault();
         (host.waker)(Topic::Settings);
@@ -307,17 +380,45 @@ impl SettingsDesk {
         Ok(json!({"vault": {"id": id, "name": name}, "state": "locked"}))
     }
 
-    pub fn touch_id_on(&self, host: &mut Host, passphrase: Zeroizing<String>) -> ModelResult<()> {
-        unlocked_epoch(host)?;
-        if !host.touch_id_available() {
-            return Err(error("unavailable", "Touch ID unlock is unavailable."));
-        }
-        let helper = host.helper.as_ref().ok_or_else(helper_unavailable)?;
-        unlock::turn_on(helper, &host.session.shared_vault(), passphrase).map_err(|err| {
+    pub fn touch_id_on(
+        &self,
+        host: &Mutex<Host>,
+        passphrase: Zeroizing<String>,
+    ) -> ModelResult<()> {
+        let _mutation = self.begin_mutation()?;
+        let (helper, path, vault, epoch, window, generation) = {
+            let host = lock(host)?;
+            let epoch = unlocked_epoch(&host)?;
+            if !host.touch_id_available() {
+                return Err(error("unavailable", "Touch ID unlock is unavailable."));
+            }
+            let window = host.session.owner_window.clone();
+            let generation = window.generation();
+            (
+                host.helper.clone().ok_or_else(helper_unavailable)?,
+                host.session.vault_path().ok_or_else(no_vault)?,
+                host.session.shared_vault(),
+                epoch,
+                window,
+                generation,
+            )
+        };
+        unlock::turn_on_at(&helper, &path, passphrase, || {
+            let slot = vault.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot
+                .as_ref()
+                .is_none_or(|vault| vault.is_locked() || vault.epoch() != epoch)
+            {
+                return Err(SetupError::VaultLocked);
+            }
+            window.seed(epoch, CheckMethod::Passphrase, generation);
+            Ok(())
+        })
+        .map_err(|err| {
             let code = match err {
+                SetupError::VaultLocked => return changed(),
                 SetupError::WrongPassphrase => "wrong_key",
                 SetupError::EmptyPassphrase => "invalid_input",
-                SetupError::VaultLocked => "vault_locked",
                 _ => "unavailable",
             };
             let message = if matches!(err, SetupError::Failed(_)) {
@@ -327,45 +428,71 @@ impl SettingsDesk {
             };
             error(code, message)
         })?;
-        host.note_touch_id_setting(true);
-        (host.waker)(Topic::Settings);
-        Ok(())
+        publish_touch_id(host, &path, Some(epoch), true)
     }
 
-    pub fn touch_id_off(&self, host: &mut Host) -> ModelResult<()> {
-        let path = host.session.vault_path().ok_or_else(no_vault)?;
-        let helper = host.helper.as_ref().ok_or_else(helper_unavailable)?;
-        remove_touch_id_key(helper, &path).map_err(|message| error("unavailable", message))?;
-        host.note_touch_id_setting(false);
-        (host.waker)(Topic::Settings);
-        Ok(())
+    pub fn touch_id_off(&self, host: &Mutex<Host>) -> ModelResult<()> {
+        let _mutation = self.begin_mutation()?;
+        let (helper, path, epoch) = {
+            let host = lock(host)?;
+            (
+                host.helper.clone().ok_or_else(helper_unavailable)?,
+                host.session.vault_path().ok_or_else(no_vault)?,
+                host.session.epoch(),
+            )
+        };
+        remove_touch_id_key(&helper, &path).map_err(|message| error("unavailable", message))?;
+        publish_touch_id(host, &path, epoch, false)
     }
 
     pub fn change_passphrase(
         &self,
-        host: &mut Host,
+        host: &Mutex<Host>,
         current: &str,
         new: &str,
         repeat: &str,
     ) -> ModelResult<()> {
-        let path = host.session.vault_path().ok_or_else(no_vault)?;
-        let was_unlocked = host.session.epoch().is_some();
-        let result = host.session.change_passphrase(current, new, repeat);
-        if was_unlocked && host.session.is_locked() {
-            host.lock()?;
-        }
-        result?;
-        host.finish_passphrase_change();
-        if let Some(helper) = &host.helper
-            && (host.touch_id_unlock_enabled()
-                || unlock::read_setting(helper, &path).method == unlock::UnlockMethod::TouchId)
+        let _mutation = self.begin_mutation()?;
+        let (path, epoch) = {
+            let host = lock(host)?;
+            let path = host.session.vault_path().ok_or_else(no_vault)?;
+            host.session.owner_window.invalidate();
+            OwnerSession::validate_passphrase_change(current, new, repeat)?;
+            (path, unlocked_epoch(&host)?)
+        };
+        OwnerSession::verify_change_passphrase(&path, current)?;
+        let (helper, enabled, new_epoch) = {
+            let mut host = lock(host)?;
+            if host.session.epoch() != Some(epoch) {
+                return Err(changed());
+            }
+            host.session.owner_window.invalidate();
+            let result = host.session.rekey_verified(current, new);
+            if host.session.is_locked() {
+                host.lock()?;
+            }
+            result?;
+            host.finish_passphrase_change();
+            (
+                host.helper.clone(),
+                host.touch_id_unlock_enabled(),
+                host.session.epoch(),
+            )
+        };
+        if let Some(helper) = helper
+            && (enabled
+                || unlock::read_setting(&helper, &path).method == unlock::UnlockMethod::TouchId)
         {
-            self.touch_id_off(host).map_err(|err| {
+            remove_touch_id_key(&helper, &path).map_err(|_| {
                 error(
-                    err.code,
+                    "unavailable",
                     "The passphrase changed. Apassy could not remove the old Touch ID unlock key.",
                 )
             })?;
+            match publish_touch_id(host, &path, new_epoch, false) {
+                Err(err) if err.code == "changed" => {}
+                result => result?,
+            }
         }
         Ok(())
     }
@@ -425,6 +552,22 @@ impl SettingsDesk {
 fn lock(host: &Mutex<Host>) -> ModelResult<MutexGuard<'_, Host>> {
     host.lock()
         .map_err(|_| error("internal", "The Mac core failed."))
+}
+
+fn publish_touch_id(
+    host: &Mutex<Host>,
+    path: &Path,
+    epoch: Option<[u8; 32]>,
+    enabled: bool,
+) -> ModelResult<()> {
+    let mut host = lock(host)?;
+    if host.session.vault_path().as_deref() != Some(path) || host.session.epoch() != epoch {
+        host.refresh_touch_id_setting();
+        return Err(changed());
+    }
+    host.note_touch_id_setting(enabled);
+    (host.waker)(Topic::Settings);
+    Ok(())
 }
 
 fn unlocked_epoch(host: &Host) -> ModelResult<[u8; 32]> {

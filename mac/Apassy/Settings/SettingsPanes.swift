@@ -193,7 +193,7 @@ struct VaultPane: View {
                     LabeledContent("Vault", value: vault.name)
                 }
                 LabeledContent("Backup") {
-                    Button("Backup…", action: selectBackupDestination)
+                    Button("Backup…") { selectBackupDestination() }
                         .disabled(model.action != nil || vault?.canBackUp != true)
                 }
                 LabeledContent("Restore") {

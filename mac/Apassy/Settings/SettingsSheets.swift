@@ -59,7 +59,7 @@ struct TouchIDSetupSheet: View {
         SettingsFormSheet(
             title: "Unlock with Touch ID", icon: "lock", action: "Turn On",
             working: model.action != nil, enabled: !passphrase.isEmpty,
-            cancel: { dismiss() }, submit: submit
+            cancel: { dismiss() }, submit: { submit() }
         ) {
             Section {
                 SecureField("Vault passphrase", text: $passphrase).focused($focused)
@@ -93,7 +93,7 @@ struct ChangePassphraseSheet: View {
         SettingsFormSheet(
             title: "Change Passphrase", icon: "lock", action: "Change Passphrase",
             working: model.action != nil, enabled: !current.isEmpty && !new.isEmpty && new == repeated,
-            cancel: { dismiss() }, submit: submit
+            cancel: { dismiss() }, submit: { submit() }
         ) {
             Section {
                 SecureField("Current passphrase", text: $current).focused($focused)
@@ -108,7 +108,7 @@ struct ChangePassphraseSheet: View {
             SettingsFeedback(model: model)
         }
         .onAppear { focused = true }
-        .onDisappear(perform: clear)
+        .onDisappear { clear() }
     }
 
     private func clear() {
@@ -149,11 +149,11 @@ struct RestoreSheet: View {
             title: "Restore Backup", icon: "hard-drive", action: "Restore",
             working: model.action != nil,
             enabled: source != nil && !passphrase.isEmpty && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            cancel: closeSheet, submit: restore
+            cancel: { closeSheet() }, submit: { restore() }
         ) {
             Section {
                 LabeledContent("Backup file") {
-                    Button(source?.lastPathComponent ?? "Choose Backup…", action: choose).lineLimit(1)
+                    Button(source?.lastPathComponent ?? "Choose Backup…") { choose() }.lineLimit(1)
                 }
                 TextField("Vault name", text: $name)
                 SecureField("Backup passphrase", text: $passphrase).focused($focused)

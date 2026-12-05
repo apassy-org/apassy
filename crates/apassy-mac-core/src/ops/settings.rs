@@ -109,9 +109,7 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
         "settings_visibility" => desk.set_visible(parse::<Visibility>(input)?.visible),
         "set_lock_after" => {
             let args = parse::<Policy>(input)?;
-            let mut host = lock_host(host)?;
-            desk.set_lock_after(&mut host, &args.value)
-                .map_err(failure)?;
+            desk.set_lock_after(host, &args.value).map_err(failure)?;
         }
         "set_ask_touch_id" => {
             let args = parse::<Policy>(input)?;
@@ -123,18 +121,14 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
         }
         "touch_id_unlock_on" => {
             let args = parse::<TouchIdOn>(input)?;
-            let mut host = lock_host(host)?;
-            desk.touch_id_on(&mut host, args.passphrase.0)
-                .map_err(failure)?;
+            desk.touch_id_on(host, args.passphrase.0).map_err(failure)?;
         }
         "touch_id_unlock_off" => {
-            let mut host = lock_host(host)?;
-            desk.touch_id_off(&mut host).map_err(failure)?;
+            desk.touch_id_off(host).map_err(failure)?;
         }
         "change_passphrase" => {
             let args = parse::<ChangePassphrase>(input)?;
-            let mut host = lock_host(host)?;
-            desk.change_passphrase(&mut host, &args.current.0, &args.new.0, &args.repeat.0)
+            desk.change_passphrase(host, &args.current.0, &args.new.0, &args.repeat.0)
                 .map_err(failure)?;
         }
         "bouncer_stop" | "bouncer_start" => {
@@ -149,9 +143,8 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
         }
         "restore" => {
             let args = parse::<Restore>(input)?;
-            let mut host = lock_host(host)?;
             let result = desk
-                .restore(&mut host, &args.backup, &args.name, &args.passphrase.0)
+                .restore(host, &args.backup, &args.name, &args.passphrase.0)
                 .map_err(failure)?;
             return Ok(Reply::Json(result));
         }
