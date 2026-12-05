@@ -867,10 +867,6 @@ fn in_project_24h_stores_an_expiry() {
 
 impl Fixture {
     fn ask(&self) -> JoinHandle<std::io::Result<WireResponse>> {
-        self.ask_named("a test credential")
-    }
-
-    fn ask_named(&self, name: &'static str) -> JoinHandle<std::io::Result<WireResponse>> {
         let socket = self.socket.clone();
         let token = zeroize::Zeroizing::new(self.token.expose().to_owned());
         let cwd = self.project.display().to_string();
@@ -879,7 +875,7 @@ impl Fixture {
                 &socket,
                 &token,
                 Action::AskOwnerForCredential {
-                    name: name.to_owned(),
+                    name: "a test credential".to_owned(),
                     purpose: "For the sign-in test.".to_owned(),
                     fields: Some(vec![
                         RequestFieldSpec {
@@ -1080,53 +1076,6 @@ fn credential_use_existing_checks_the_owner_and_adds_the_item_to_the_agents_list
     let agent_view = vault.agent_view(agent.id).unwrap();
     assert!(agent_view.restricted);
     assert!(agent_view.listed.contains(&item["id"].as_u64().unwrap()));
-}
-
-#[test]
-fn credential_link_returns_existing_when_another_request_saved_the_item() {
-    let fixture = Fixture::new();
-    let client = &fixture.client;
-    let saving_agent = fixture.ask();
-    let saving = client.question();
-    let linking_agent = fixture.ask_named("a second test credential");
-    let linking = loop {
-        let snapshot = client.questions();
-        if let Some(question) = snapshot["questions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|q| q["name"] == "a second test credential")
-        {
-            break question.clone();
-        }
-        client.next_event(|event| {
-            event["topics"]
-                .as_array()
-                .is_some_and(|topics| topics.contains(&json!("questions")))
-        });
-    };
-
-    // Both requests opened before the item was created, with the same agent and
-    // project. Only the request that saved it gets a creation reply.
-    let mut save = answer(&saving, "save", false);
-    save["values"] = json!([hex("synthetic client"), hex(SECRET)]);
-    client.ok(save);
-    let saved = saving_agent.join().unwrap().unwrap().result.unwrap();
-    assert_eq!(saved["created"], true);
-    let mut link = answer(&linking, "use_existing", false);
-    link["item"] = saved["item_id"].clone();
-    client.ok(link);
-    let check = client.check();
-    assert_eq!(client.finish(&check, "passed")["ok"], true);
-    let reply = linking_agent.join().unwrap().unwrap().result.unwrap();
-    assert_eq!(reply["item_id"], saved["item_id"]);
-    assert_eq!(reply["created"], false);
-    assert!(
-        reply["note"]
-            .as_str()
-            .unwrap()
-            .starts_with("The owner chose a credential that is already in Apassy.")
-    );
 }
 
 #[test]

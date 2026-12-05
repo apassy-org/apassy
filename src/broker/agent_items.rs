@@ -3507,6 +3507,63 @@ pub(super) fn describe(
 mod tests {
     use super::*;
 
+    #[test]
+    fn credential_link_returns_existing_when_another_request_saved_the_item() {
+        use crate::vault::agent_items::RequestOutcome;
+        use crate::vault::request_fields::{RequestFieldSpec, normalize_fields};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut vault =
+            Vault::create(&directory.path().join("test.apassy"), "Test passphrase").unwrap();
+        vault.unlock("Test passphrase").unwrap();
+        let (agent, _) = vault.register_agent("Test agent").unwrap();
+        let mut request = NewCredentialRequest {
+            agent_id: agent.id,
+            agent_name: agent.name,
+            project_key: "test-project".to_owned(),
+            project_label: "Test project".to_owned(),
+            name: "First test credential".to_owned(),
+            purpose: "For a test.".to_owned(),
+            where_to_get: String::new(),
+            folder: None,
+        };
+        // Set up both rows directly. The broker allows only one waiting call per agent.
+        let saving = vault.open_credential_request(&request).unwrap();
+        request.name = "Second test credential".to_owned();
+        let linking = vault.open_credential_request(&request).unwrap();
+        let fields = normalize_fields(&[RequestFieldSpec {
+            name: "Token".to_owned(),
+            env_name: Some("SYNTHETIC_TOKEN".to_owned()),
+            secret: true,
+            kind: None,
+        }])
+        .unwrap();
+        let item_id = vault
+            .save_fields_for_request(
+                saving,
+                &fields,
+                &[SecretValue::new("synthetic-value".into())],
+                None,
+            )
+            .unwrap()
+            .item
+            .id;
+        let saved = vault.credential_request(saving).unwrap();
+        assert_eq!(
+            request_answer(&vault, item_id, &saved, &fields)["created"],
+            true
+        );
+
+        vault
+            .settle_credential_request(linking, RequestOutcome::Saved { item_id })
+            .unwrap();
+        let linked = vault.credential_request(linking).unwrap();
+        let reply = request_answer(&vault, item_id, &linked, &fields);
+        assert_eq!(reply["item_id"], item_id);
+        assert_eq!(reply["created"], false);
+        assert_eq!(reply["note"], NOTE_LINKED);
+    }
+
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|p| (*p).to_owned()).collect()
     }
