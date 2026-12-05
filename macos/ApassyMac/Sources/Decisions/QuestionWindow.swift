@@ -72,81 +72,76 @@ private struct QuestionWindowContent: View {
     @State private var commenting = false
     @FocusState private var commentFocused: Bool
 
-    /// Laid out as a macOS alert: the agent's icon beside a bold title and its reason, the
-    /// facts in one box, the answers in one row. No field takes the focus at first: Escape
-    /// is Deny, and a comment opens with Add Comment.
+    /// Laid out as a macOS permission prompt: the agent's icon, a sentence of who wants
+    /// what, why it asks, the command to review, and the answers stacked with the default
+    /// on top and Deny (Escape) at the bottom. No field takes the focus at first: a comment
+    /// opens with Add Comment.
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 14) {
-                AgentMark(name: decision.agent, remote: decision.isRemoteAgent, size: 48)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(question.headline)
-                        .font(.headline)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(question.why ?? question.wants)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 4) {
-                        Text(decision.subtitle).lineLimit(1).truncationMode(.middle)
-                        if let deadline = model.deadline(of: decision) {
-                            Text("·")
-                            DecisionCountdown(deadline: deadline, suffix: " left")
-                        }
-                        if count > 1 { Text("· 1 of \(count)") }
-                    }
+        VStack(spacing: 14) {
+            AgentMark(name: decision.agent, remote: decision.isRemoteAgent, size: 56)
+            VStack(spacing: 5) {
+                Text(question.wants)
+                    .font(.headline)
+                Text(question.why ?? question.headline)
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                // The agent is in the title: the project, the time left, and the queue.
+                HStack(spacing: 4) {
+                    if !question.project.isEmpty {
+                        Text(question.project).lineLimit(1).truncationMode(.middle)
+                        Text("·")
+                    }
+                    if let deadline = model.deadline(of: decision) {
+                        DecisionCountdown(deadline: deadline, suffix: " left")
+                    }
+                    if count > 1 { Text("· 1 of \(count)") }
                 }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
-            GroupBox {
-                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 7) {
-                    GridRow {
-                        fact("Credential")
-                        HStack(spacing: 6) {
-                            ForEach(question.items, id: \.self) { item in
-                                Text(item.name)
-                                if item.production { ProductionLabel() }
-                                else if item.unconfirmed { TagLabel(text: "Environment Unknown") }
-                            }
-                        }
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    ForEach(question.items, id: \.self) { item in
+                        Text(item.name).fontWeight(.medium)
+                        if item.production { ProductionLabel() }
+                        else if item.unconfirmed { TagLabel(text: "Environment Unknown") }
                     }
-                    if !question.action.isEmpty {
-                        GridRow { fact("Action"); Text(question.action) }
-                    }
-                    if !question.sendsTo.isEmpty {
-                        GridRow { fact("Sends to"); Text(question.sendsTo.joined(separator: ", ")) }
-                    }
-                    if let request = question.userRequest {
-                        GridRow {
-                            fact("You asked")
-                            Text("“\(request)” (\(question.requestSource))")
-                        }
-                    }
-                    if !question.purpose.isEmpty {
-                        GridRow { fact("Purpose"); Text(question.purpose) }
-                    }
-                    GridRow {
-                        fact("Command")
-                        Text(question.command)
-                            .font(.callout.monospaced())
-                            .textSelection(.enabled)
-                            .lineLimit(4)
-                            .help(question.command)
-                    }
+                    Spacer(minLength: 0)
+                    Text(facts).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 }
                 .font(.callout)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(4)
+                Text(question.command)
+                    .font(.callout.monospaced())
+                    .textSelection(.enabled)
+                    .lineLimit(5)
+                    .help(question.command)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                if let request = question.userRequest {
+                    Text("You asked: “\(request)” (\(question.requestSource))")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if !question.purpose.isEmpty {
+                    Text(question.purpose)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let other = question.agentRequest {
+                    DecisionNote(text: "The agent sent a different request: “\(other)”", tone: "warning")
+                        .font(.callout)
+                }
             }
-            if let other = question.agentRequest {
-                DecisionNote(text: "The agent sent a different request: “\(other)”", tone: "warning")
-            }
-            if let every = question.everyTime {
-                Text(every).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
+
             if let check {
                 WindowCheck(decision: decision, check: check, action: checkAction ?? check.action, comment: $comment)
             } else {
+                QuestionAnswers(decision: decision, question: question, comment: comment, window: true)
                 if !question.cloud {
                     if commenting {
                         TextField("Comment", text: $comment, prompt: Text("Sent to the agent with Deny"))
@@ -161,17 +156,26 @@ private struct QuestionWindowContent: View {
                         .font(.callout)
                     }
                 }
-                QuestionAnswers(decision: decision, question: question, comment: comment, window: true)
-                    .controlSize(.regular)
+            }
+            if let every = question.everyTime {
+                Text(every)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(20)
-        .frame(width: 500)
+        // The hidden title bar keeps its height above: no more padding on top.
+        .padding(.horizontal, 22)
+        .padding(.top, 2)
+        .padding(.bottom, 20)
+        .frame(width: 400)
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func fact(_ label: String) -> some View {
-        Text(label).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+    /// The action and the hosts, beside the credential.
+    private var facts: String {
+        ([question.action] + question.sendsTo).filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 
@@ -255,7 +259,14 @@ private struct AllSpaces: NSViewRepresentable {
     private final class Probe: NSView {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            window?.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            guard let window else { return }
+            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            // A prompt, not a document window: no window buttons (Escape is Deny), and it
+            // moves by its background.
+            for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                window.standardWindowButton(kind)?.isHidden = true
+            }
+            window.isMovableByWindowBackground = true
         }
     }
 }

@@ -538,7 +538,7 @@ struct DecisionsScenes: Scene {
         }
         .windowLevel(.floating)
         .windowResizability(.contentSize)
-        .windowStyle(.titleBar)
+        .windowStyle(.hiddenTitleBar)
         .defaultPosition(.top)
         .restorationBehavior(.disabled)
         .defaultLaunchBehavior(.suppressed)

@@ -135,8 +135,23 @@ struct QuestionAnswers: View {
     let window: Bool
 
     var body: some View {
-        // A narrow window puts the other answers on a row of their own: the label of the
-        // answer that remembers (its scope) must never be cut.
+        if window {
+            // The floating window stacks its answers as a macOS alert does: the default one
+            // on top, Deny (Escape) at the bottom, each as wide as the window.
+            VStack(spacing: 8) {
+                trailing
+                others
+                leading
+            }
+            .controlSize(.large)
+        } else {
+            row
+        }
+    }
+
+    /// A narrow window puts the other answers on a row of their own: the label of the
+    /// answer that remembers (its scope) must never be cut.
+    private var row: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
                 leading
@@ -156,7 +171,7 @@ struct QuestionAnswers: View {
     }
 
     @ViewBuilder private var leading: some View {
-        Button("Deny") { send("deny") }
+        answer("Deny") { send("deny") }
             .keyboardShortcut(window ? .cancelAction : nil)
             .help(comment.isEmpty ? "Deny this run" : "Deny this run and send the comment")
         if let classify = question.answers.classify, !window, let note = classify.note {
@@ -168,13 +183,13 @@ struct QuestionAnswers: View {
     @ViewBuilder private var others: some View {
         let answers = question.answers
         if let classify = answers.classify {
-            if classify.others > 0 { Button("Allow Once") { send("once") } }
-            Button("Allow as Prod") { send("mark_production") }
+            if classify.others > 0 { answer("Allow Once") { send("once") } }
+            answer("Allow as Prod") { send("mark_production") }
                 .help("Label \(classify.name) as production and allow this run")
         } else if answers.program {
-            Button("Allow Once") { send("once") }
+            answer("Allow Once") { send("once") }
         } else if let primary = answers.primary {
-            Button(primary.label) { send(primary.answer) }
+            answer(primary.label) { send(primary.answer) }
                 .lineLimit(1)
         }
     }
@@ -184,10 +199,10 @@ struct QuestionAnswers: View {
     @ViewBuilder private var trailing: some View {
         let answers = question.answers
         if let classify = answers.classify {
-            Button("Allow as Dev") { send("development") }
+            answer("Allow as Dev") { send("development") }
                 .help("Label \(classify.name) as development and allow this run")
         } else if answers.program {
-            Button("Allow This Program") { send("program") }
+            answer("Allow This Program") { send("program") }
         } else {
             allowOnce
         }
@@ -196,14 +211,21 @@ struct QuestionAnswers: View {
     @ViewBuilder private var allowOnce: some View {
         let safe = !decision.isProduction && answersHaveNoProduction
         if safe {
-            Button("Allow Once") { send("once") }.keyboardShortcut(.defaultAction)
+            answer("Allow Once") { send("once") }.keyboardShortcut(.defaultAction)
         } else {
-            Button("Allow Once") { send("once") }
+            answer("Allow Once") { send("once") }
         }
     }
 
     private var answersHaveNoProduction: Bool {
         !(question.answers.primary?.production ?? false) && !question.items.contains { $0.production }
+    }
+
+    /// A button of one answer; in the window it fills the width.
+    private func answer(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).frame(maxWidth: window ? .infinity : nil)
+        }
     }
 
     private func send(_ answer: String) {
