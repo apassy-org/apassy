@@ -199,3 +199,37 @@ private func waitForCheck(_ model: DevicesModel) async throws -> OwnerCheck {
     }
     return try #require(model.ownerCheck)
 }
+
+@MainActor
+@Test(.timeLimit(.minutes(1)), arguments: ["devices", "sync"])
+func sessionEventReturnsWhileDeviceReloadWaits(_ op: String) async throws {
+    let fake = FakeTransport(state: .unlocked)
+    let core = MacCore(transport: fake)
+    let model = DevicesModel(core: core)
+    if op == "devices" {
+        await model.showDevices()
+        #expect(model.devices != nil)
+    } else {
+        await model.showSync()
+        #expect(model.sync != nil)
+    }
+
+    let (reads, didRead) = AsyncStream<String>.makeStream()
+    let (release, allowReply) = AsyncStream<Void>.makeStream()
+    defer {
+        allowReply.finish()
+        model.stop()
+    }
+    await fake.registerCallGate(op: op) { _, _ in
+        didRead.yield(op)
+        var wait = release.makeAsyncIterator()
+        _ = await wait.next()
+        return nil
+    }
+
+    model.receive(CoreEvent(topics: ["session"]))
+    #expect(model.devices == nil && model.sync == nil)
+    var pending = reads.makeAsyncIterator()
+    #expect(await pending.next() == op)
+    #expect(try await core.session().state == .unlocked)
+}

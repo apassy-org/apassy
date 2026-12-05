@@ -98,8 +98,8 @@ struct PairSheet: View {
                     GridRow { ForEach(3..<6) { wordChip(words[$0]) } }
                 }
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Safety words, \(words.joined(separator: ", "))")
-                Text("If the words are different, choose They Don't Match.")
+                .accessibilityLabel("Safety words: \(words.joined(separator: ", "))")
+                Text("If the words are different, choose They Don’t Match.")
                     .font(.callout).foregroundStyle(.secondary)
             }
         case .sending:
@@ -143,7 +143,7 @@ struct PairSheet: View {
                 switch step {
                 case .words:
                     closeButton("Cancel")
-                    Button("They Don't Match") { Task { await model.refusePairing() } }
+                    Button("They Don’t Match") { Task { await model.refusePairing() } }
                         .disabled(model.pairBusy || model.pairing?.status?.words.count != 6)
                     PrimaryButton(title: "They Match", enabled: !model.pairBusy && model.pairing?.status?.words.count == 6) {
                         Task { await model.confirmPairing() }
@@ -220,6 +220,8 @@ private struct PairQRView: View {
         }
     }
 
+    private nonisolated static let qrContext = CIContext(options: [.cacheIntermediates: false])
+
     private nonisolated static func render(_ bytes: UnsafeBufferPointer<UInt8>) throws -> CGImage {
         let storage = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: bytes.count)
         _ = storage.initialize(from: bytes)
@@ -237,7 +239,7 @@ private struct PairQRView: View {
         filter.message = data
         filter.correctionLevel = "M"
         if let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)),
-           let image = CIContext().createCGImage(output, from: output.extent) {
+           let image = qrContext.createCGImage(output, from: output.extent) {
             return image
         }
         throw QRFailure.render

@@ -188,11 +188,4 @@ extension MacCore {
         }
         throw DevicesFailure(code: "internal", message: "Invalid Devices response.")
     }
-
-    func renderPairCode<Result: Sendable>(
-        pairing: String, render: @Sendable (UnsafeBufferPointer<UInt8>) throws -> Result
-    ) async throws -> Result {
-        let reply = try await callSecret(PairCodeRequest(pairing: pairing).bytes())
-        return try PairCodeWire.withLinkBytes(reply, render)
-    }
 }

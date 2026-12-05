@@ -126,9 +126,7 @@ private struct SettingsDeviceRow: View {
     }
 
     private var detail: String {
-        if row.id.hasPrefix("linux:") { return "Disconnect this node in Vault Sync in the other Apassy app." }
-        if row.id.hasPrefix("account:") { return "Remove this device from Apassy Connect in the other Apassy app." }
-        if row.state == .offline, let lastSeen = row.lastSeen {
+        if row.removable, row.state == .offline, let lastSeen = row.lastSeen {
             let relative = Date(timeIntervalSince1970: Double(lastSeen)).formatted(.relative(presentation: .named))
             return "Last seen \(relative)."
         }

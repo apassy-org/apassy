@@ -32,7 +32,7 @@ struct SettingsRoot: View, AppDomain {
     }
 
     static func receive(_ event: CoreEvent) async {
-        await devicesModel?.receive(event)
+        devicesModel?.receive(event)
         await model?.receive(event)
     }
 

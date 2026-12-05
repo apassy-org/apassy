@@ -18,6 +18,8 @@ public final class DevicesModel: OwnerCheckHandling {
 
     @ObservationIgnored private let core: MacCore
     @ObservationIgnored private var checkReader: Task<Void, Never>?
+    @ObservationIgnored private var devicesReload: Task<Void, Never>?
+    @ObservationIgnored private var syncReload: Task<Void, Never>?
     @ObservationIgnored private var touchLease: TouchCheckLease?
     @ObservationIgnored private var devicesVisible = false
     @ObservationIgnored private var syncVisible = false
@@ -44,23 +46,44 @@ public final class DevicesModel: OwnerCheckHandling {
     }
 
     public func stop() {
+        devicesReload?.cancel()
+        syncReload?.cancel()
         checkReader?.cancel()
         checkReader = nil
         clearCheck()
     }
 
-    public func receive(_ event: CoreEvent) async {
+    public func receive(_ event: CoreEvent) {
         let sessionChanged = event.topics.contains("session")
-        let devicesChanged = sessionChanged || event.topics.contains("devices")
-        if devicesChanged, closeRequested, !pairBusy { await closePairing() }
-        if devicesVisible, devicesChanged {
-            if sessionChanged { devices = nil }
-            await refreshPairing()
-            await loadDevices()
+        if sessionChanged || event.topics.contains("devices") {
+            if closeRequested, !pairBusy {
+                // A close changes core state and must finish even if another event arrives.
+                Task { [weak self] in await self?.closePairing() }
+            }
+            if devicesVisible {
+                if sessionChanged {
+                    devices = nil
+                    deviceRead += 1
+                }
+                devicesReload?.cancel()
+                devicesReload = Task { [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    await self.refreshPairing()
+                    guard self.devicesVisible, !Task.isCancelled else { return }
+                    await self.loadDevices()
+                }
+            }
         }
         if syncVisible, sessionChanged || event.topics.contains("sync") {
-            if sessionChanged { sync = nil }
-            await loadSync()
+            if sessionChanged {
+                sync = nil
+                syncRead += 1
+            }
+            syncReload?.cancel()
+            syncReload = Task { [weak self] in
+                guard !Task.isCancelled else { return }
+                await self?.loadSync()
+            }
         }
     }
 
@@ -71,6 +94,7 @@ public final class DevicesModel: OwnerCheckHandling {
 
     public func hideDevices() async {
         devicesVisible = false
+        devicesReload?.cancel()
         deviceRead += 1
         await closePairing()
     }
@@ -81,9 +105,9 @@ public final class DevicesModel: OwnerCheckHandling {
         let read = deviceRead
         do {
             let result: DevicesSnapshot = try await core.devicesReply(.init(op: "devices"))
-            if read == deviceRead { devices = result }
+            if read == deviceRead, !Task.isCancelled { devices = result }
         } catch {
-            if read == deviceRead, let failure = Self.failure(error) {
+            if read == deviceRead, !Task.isCancelled, let failure = Self.failure(error) {
                 devices = nil
                 devicesFailure = failure
             }
@@ -97,6 +121,7 @@ public final class DevicesModel: OwnerCheckHandling {
 
     public func hideSync() {
         syncVisible = false
+        syncReload?.cancel()
         syncRead += 1
     }
 
@@ -106,9 +131,9 @@ public final class DevicesModel: OwnerCheckHandling {
         let read = syncRead
         do {
             let result: VaultSyncSnapshot = try await core.devicesReply(.init(op: "sync"))
-            if read == syncRead { sync = result }
+            if read == syncRead, !Task.isCancelled { sync = result }
         } catch {
-            if read == syncRead, let failure = Self.failure(error) {
+            if read == syncRead, !Task.isCancelled, let failure = Self.failure(error) {
                 sync = nil
                 syncFailure = failure
             }
@@ -198,9 +223,9 @@ public final class DevicesModel: OwnerCheckHandling {
         let read = pairRead
         do {
             let status: PairStatus = try await core.devicesReply(.init(op: "pair_status", pairing: id))
-            if read == pairRead { pairing?.update(status, for: id) }
+            if read == pairRead, !Task.isCancelled { pairing?.update(status, for: id) }
         } catch {
-            guard read == pairRead, let failure = Self.failure(error) else { return }
+            guard read == pairRead, !Task.isCancelled, let failure = Self.failure(error) else { return }
             if failure.code == "changed" || failure.code == "locked" || failure.code == "no_vault" {
                 if let kind = pairing?.kind { pairing = PairingMachine(kind: kind) }
             }
@@ -209,12 +234,25 @@ public final class DevicesModel: OwnerCheckHandling {
     }
 
     public func pairingCode<Result: Sendable>(
-        _ id: String, render: @Sendable (UnsafeBufferPointer<UInt8>) throws -> Result
+        _ id: String, render: @escaping @Sendable (UnsafeBufferPointer<UInt8>) throws -> Result
     ) async -> Result? {
-        guard pairing?.started?.pairing == id, pairing?.step == .code else { return nil }
+        guard pairing?.started?.pairing == id, pairing?.step(at: .now) == .code else { return nil }
         do {
-            let result = try await core.renderPairCode(pairing: id, render: render)
-            return pairing?.started?.pairing == id && pairing?.step == .code ? result : nil
+            let reply = try await core.callSecret(PairCodeRequest(pairing: id).bytes())
+            let worker = Task.detached(priority: .userInitiated) {
+                try PairCodeWire.withLinkBytes(reply) { bytes in
+                    try Task.checkCancellation()
+                    return try render(bytes)
+                }
+            }
+            let result = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, pairing?.started?.pairing == id,
+                  pairing?.step(at: .now) == .code else { return nil }
+            return result
         } catch {
             guard let failure = Self.failure(error) else { return nil }
             await refreshPairing()

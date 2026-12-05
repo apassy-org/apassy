@@ -8,16 +8,17 @@ extension FakeTransport {
             "devices", "device_remove", "pair_start", "pair_status", "pair_confirm", "pair_refuse",
             "pair_cancel", "pair_new_code", "sync", "sync_now", "sync_passphrase",
         ]
-        return Dictionary(uniqueKeysWithValues: ops.map { op in
-            let handler: Handler = { fake, data in
+        var handlers: [String: Handler] = [:]
+        for op in ops {
+            handlers[op] = { fake, data in
                 let request = try JSONDecoder().decode(DevicesRequest.self, from: data)
                 if op == "pair_start" {
                     installPairHandlers(fake, state: state)
                 }
                 return try state.value.withLock { try $0.respond(fake, request, data: data) }
             }
-            return (op, handler)
-        })
+        }
+        return handlers
     }
 
     private static func installPairHandlers(_ fake: isolated FakeTransport, state: FakeDevicesStorage) {
