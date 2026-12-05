@@ -10,13 +10,16 @@ system linker flags from `crates/apassy-mac-core/build/<configuration>/link-flag
 ## Build and test
 
 Use an Apple silicon Mac with Xcode and the macOS 26 SDK or later. Install Rust 1.97.0 with rustup.
+Install XcodeGen with `brew install xcodegen`.
 Set `DEVELOPER_DIR` to your Xcode developer directory.
 The Mac owner must accept the full Xcode license once with `sudo xcodebuild -license accept`.
+Run `scripts/mac-project.sh` before you open `mac/Apassy.xcodeproj` in Xcode. Git ignores the generated project.
 Run the commands below from the repository root.
 
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 apassy_build=$(mktemp -d)
+scripts/mac-project.sh
 swift test --package-path mac/ApassyMacKit --scratch-path "$apassy_build/swiftpm"
 xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -destination 'platform=macOS' \
   -derivedDataPath "$apassy_build/xcode" CODE_SIGNING_ALLOWED=NO build
@@ -28,15 +31,8 @@ xcodebuild -project mac/Apassy.xcodeproj -scheme ApassyCoreSmoke -destination 'p
 The smoke test uses a temporary data directory. It creates, locks, and unlocks a vault. It checks
 that Rust events update the model and that the unlocked vault has an empty credential list.
 
-If you change `project.yml` or the list of app source files, generate the project again with XcodeGen 2.49.0.
-
-```sh
-(cd mac && xcodegen generate --spec project.yml)
-```
-
-Commit the generated project and the change to its source.
-
-project.pbxproj is generated: never hand-edit; run xcodegen; on a merge conflict take either side and regenerate.
+Edit `mac/project.yml` to change the project settings.
+If you change `mac/project.yml` or the list of app source files, run `scripts/mac-project.sh` again.
 
 ## Use a temporary vault
 
