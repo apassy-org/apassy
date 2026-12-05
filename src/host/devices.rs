@@ -396,7 +396,7 @@ impl Devices {
                     id: format!("account:{}", account.id),
                     name: account.name.clone(),
                     kind: account.kind,
-                    answers: "Uses the Apassy Connect account.",
+                    answers: "Remove this device in Apassy Connect settings.",
                     state: presence(account.last_seen, now),
                     last_seen: account.last_seen,
                     removable: false,

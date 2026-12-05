@@ -156,3 +156,36 @@ public enum PairCodeWire {
         }
     }
 }
+
+public struct DevicesFailure: Error, Equatable, Sendable {
+    public let code: String
+    public let message: String
+}
+
+struct DevicesRequest: Codable, Sendable {
+    let op: String
+    var kind: PairKind? = nil
+    var pairing: String? = nil
+    var id: String? = nil
+    var watches: [String]? = nil
+    var vault: String? = nil
+
+    func bytes(passphrase: VaultPassphrase? = nil) throws -> CoreRequestBytes {
+        let data = try JSONEncoder().encode(self)
+        return try passphrase?.append(to: data) ?? CoreRequestBytes(Array(data) + [0])
+    }
+}
+
+extension MacCore {
+    func devicesReply<Result: Decodable & Sendable>(
+        _ request: DevicesRequest, passphrase: VaultPassphrase? = nil
+    ) async throws -> Result {
+        let json = try await call(raw: request.bytes(passphrase: passphrase))
+        let envelope = try JSONDecoder().decode(CoreEnvelope<Result>.self, from: Data(json.utf8))
+        if envelope.ok, let result = envelope.result { return result }
+        if !envelope.ok, let error = envelope.error {
+            throw DevicesFailure(code: error.code, message: error.message)
+        }
+        throw DevicesFailure(code: "internal", message: "Invalid Devices response.")
+    }
+}
