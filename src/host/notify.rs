@@ -1580,13 +1580,37 @@ fn failure_text(err: &NativeError) -> String {
         NativeError::Timeout(limit) => {
             format!("the notifier did not answer in {} s.", limit.as_secs())
         }
-        other => format!("{other}."),
+        other => {
+            let mut text = other.to_string();
+            if !text.ends_with(['.', '!', '?']) {
+                text.push('.');
+            }
+            text
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_failure_adds_only_missing_sentence_punctuation() {
+        for message in [
+            "Unavailable in the test helper",
+            "Unavailable in the test helper.",
+        ] {
+            let error = NativeError::Helper {
+                code: HelperErrorCode::NotAvailable,
+                message: message.to_owned(),
+            };
+            let channel = ChannelState::Problem(failure_text(&error));
+            assert_eq!(
+                channel.summary(),
+                "Notifications do not work: not_available: Unavailable in the test helper. Questions still wait in Decisions."
+            );
+        }
+    }
 
     #[test]
     fn a_held_local_reminder_keeps_the_delivered_banner() {

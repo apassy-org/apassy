@@ -59,6 +59,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let domains: [any AppDomain.Type] = [
         HistoryRoot.self, AgentsRoot.self, ItemActions.self, SettingsRoot.self, MenuBarRoot.self, SharingRoot.self,
     ]
+    private let domainEvents = domains.map { _ in CoreEventReload() }
+    private let questionEvents = CoreEventReload()
     let questions: QuestionsModel
     let usesTemporaryData: Bool
     private let panel: RequestPanelController
@@ -81,12 +83,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        model.startEventReader { [weak questions] json in
-            Task { await questions?.receiveEvent(json) }
-            if let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(json.utf8)) {
-                Task {
-                    for domain in Self.domains { await domain.receive(event) }
-                }
+        model.startEventReader { [weak self, weak questions] json in
+            guard let self,
+                  let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(json.utf8)) else { return }
+            if event.topics.contains("questions") || event.topics.contains("session") {
+                self.questionEvents.schedule(event) { _ in await questions?.load() }
+            }
+            for (domain, events) in zip(Self.domains, self.domainEvents) {
+                events.schedule(event) { await domain.receive($0) }
             }
         }
         for domain in Self.domains { domain.start(domainContext) }
@@ -108,6 +112,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        model.stopEventReader()
+        questionEvents.cancel()
+        for events in domainEvents { events.cancel() }
         for domain in Self.domains.reversed() { domain.stop() }
         router.present = nil
         hotKey?.stop()

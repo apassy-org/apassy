@@ -30,6 +30,7 @@ public final class SharingModel: OwnerCheckHandling {
     @ObservationIgnored private var sheetRead = 0
     @ObservationIgnored private var itemRead = 0
     @ObservationIgnored private var sessionRead = 0
+    @ObservationIgnored private let eventReload = CoreEventReload()
 
     private struct WeakUndoManager { weak var manager: UndoManager? }
 
@@ -50,13 +51,20 @@ public final class SharingModel: OwnerCheckHandling {
     }
 
     public func stop() {
+        eventReload.cancel()
         ownerReader?.cancel()
         ownerReader = nil
         sessionRead += 1
         reset()
     }
 
-    public func receive(_ event: CoreEvent) async {
+    @discardableResult
+    public func receive(_ event: CoreEvent) async -> Task<Void, Never>? {
+        guard event.topics.contains(where: { ["session", "items", "settings", "sync"].contains($0) }) else { return nil }
+        return eventReload.schedule(event) { [weak self] in await self?.reload($0) }
+    }
+
+    private func reload(_ event: CoreEvent) async {
         if event.topics.contains("session") {
             sessionRead += 1
             let read = sessionRead
@@ -66,9 +74,8 @@ public final class SharingModel: OwnerCheckHandling {
                 vaultPath = session.state == .unlocked ? session.vault?.path : nil
             }
             guard session.state == .unlocked else { return }
-        } else if !event.topics.contains("items") && !event.topics.contains("settings") && !event.topics.contains("sync") {
-            return
         }
+        guard !Task.isCancelled else { return }
         membershipRevision += 1
         await refreshAttempt()
         await reloadFolders()

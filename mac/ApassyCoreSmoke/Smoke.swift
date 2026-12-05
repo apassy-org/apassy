@@ -7,6 +7,21 @@ struct Smoke {
         case wrongSession(Session.State)
         case missingEvent(Session.State)
         case vaultNotEmpty
+        case pairingDidNotAsk
+        case sessionWaitedForOwnerCheck
+        case pairingCancellationDidNotReportBusy
+    }
+
+    private struct PairStart: Encodable, Sendable {
+        let op = "pair_start"
+        let kind = "iphone"
+    }
+
+    private struct PairReply: Decodable, Sendable {}
+
+    private struct PairCancel: Encodable, Sendable {
+        let op = "pair_cancel"
+        let pairing = "p-1"
     }
 
     @MainActor
@@ -19,11 +34,12 @@ struct Smoke {
         )
         defer { try? FileManager.default.removeItem(at: directory) }
         do {
-            let transport = try FFITransport(configuration: .directory(directory))
+            // A single pairing request fills the work queue during the owner check.
+            let transport = try FFITransport(configuration: .directory(directory), workers: 1)
             defer { transport.close() }
             try await exerciseCore(MacCore(transport: transport))
         }
-        print("FFI smoke test passed. The core created, locked, and unlocked a vault, and returned an empty list.")
+        print("FFI smoke test passed. Session reads and pairing cancellation complete while the work queue is full.")
     }
 
     @MainActor
@@ -61,6 +77,55 @@ struct Smoke {
         try await waitForEvent(.unlocked, in: model)
 
         guard try await core.items().isEmpty else { throw Failure.vaultNotEmpty }
+        try await exerciseConcurrentCall(core)
+    }
+
+    @MainActor
+    private static func exerciseConcurrentCall(_ core: MacCore) async throws {
+        let checks = core.ownerChecks
+        let pairing = Task { () -> PairReply in try await core.send(PairStart()) }
+        let check = try await withThrowingTaskGroup(of: OwnerCheck.self) { group in
+            group.addTask {
+                for await json in checks {
+                    if case .check(let check) = try JSONDecoder().decode(OwnerCheckEvent.self, from: Data(json.utf8)) {
+                        return check
+                    }
+                }
+                throw Failure.pairingDidNotAsk
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(5))
+                throw Failure.pairingDidNotAsk
+            }
+            defer { group.cancelAll() }
+            guard let check = try await group.next() else { throw Failure.pairingDidNotAsk }
+            return check
+        }
+        let watchdog = Task {
+            do { try await Task.sleep(for: .seconds(2)) }
+            catch { return false }
+            try await core.ownerCheckFinish(check.checkID, outcome: .cancelled)
+            return true
+        }
+        let session = try? await core.session()
+        let cancel: Result<PairReply, any Error>
+        do {
+            cancel = .success(try await core.send(PairCancel()))
+        } catch {
+            cancel = .failure(error)
+        }
+        watchdog.cancel()
+        if try await watchdog.value { throw Failure.sessionWaitedForOwnerCheck }
+        try await core.ownerCheckFinish(check.checkID, outcome: .cancelled)
+        do {
+            _ = try await pairing.value
+            throw Failure.pairingDidNotAsk
+        } catch CoreError.cancelled {}
+        let state = session?.state ?? .unknown
+        guard state == .unlocked else { throw Failure.wrongSession(state) }
+        guard case .failure(let error) = cancel, (error as? CoreError) == .busy else {
+            throw Failure.pairingCancellationDidNotReportBusy
+        }
     }
 
     @MainActor

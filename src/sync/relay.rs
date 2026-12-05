@@ -70,7 +70,10 @@ use super::relay_crypto::{
 use super::relay_http::{self, Answer, Body, Cancel, HttpError, RelayUrl, Request, TlsTrust};
 use super::state::{self, ApprovedHead, SyncState, TransportKind};
 use super::transport::{Precondition, Remote, RemoteHead, SyncTransport};
-use super::{RelayRefusal, SyncError, SyncOutcome, TempFile, copy_error, device_name, unix_now};
+use super::{
+    RelayRefusal, SharedSlot, SyncError, SyncOutcome, TempFile, VaultAccess, copy_error,
+    device_name, unix_now,
+};
 use crate::vault::{
     MergeReport, RelayDevice, SyncIdentity, SyncScope, Vault, VaultErrorKind, to_hex,
 };
@@ -2051,46 +2054,6 @@ impl SyncTransport for RelayTransport {
     fn wait_for_change(&self, since: u64, timeout: Duration) -> Result<bool, SyncError> {
         let view = self.head_view(since, timeout).map_err(sync_error)?;
         Ok(view.version != since)
-    }
-}
-
-// ---- How the engine reaches the vault. ----
-
-/// The vault of a sync. The engine takes it only for a local step (read the vault,
-/// merge, write the sync copy) and never across a relay call.
-trait VaultAccess {
-    fn with<T>(
-        &mut self,
-        step: impl FnOnce(&mut Vault) -> Result<T, SyncError>,
-    ) -> Result<T, SyncError>;
-}
-
-impl VaultAccess for Vault {
-    fn with<T>(
-        &mut self,
-        step: impl FnOnce(&mut Vault) -> Result<T, SyncError>,
-    ) -> Result<T, SyncError> {
-        step(self)
-    }
-}
-
-/// The shared vault slot of the app, locked for one local step at a time. A vault that
-/// was locked or switched in between ends the sync with `Locked`.
-struct SharedSlot<'a, F> {
-    slot: &'a Mutex<Option<Vault>>,
-    accept: F,
-}
-
-impl<F: Fn(&Vault) -> bool> VaultAccess for SharedSlot<'_, F> {
-    fn with<T>(
-        &mut self,
-        step: impl FnOnce(&mut Vault) -> Result<T, SyncError>,
-    ) -> Result<T, SyncError> {
-        let mut slot = lock(self.slot);
-        match slot.as_mut() {
-            Some(vault) if !vault.is_locked() && (self.accept)(vault) => step(vault),
-            _ => Err(SyncError::Vault(VaultErrorKind::Locked)),
-        }
     }
 }
 

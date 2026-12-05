@@ -31,6 +31,16 @@ import Testing
     #expect(bytes.allSatisfy { $0 == 0 })
 }
 
+@Test func findsTheTopLevelOperationInAnErasableRequest() throws {
+    let json = #"{"details":{"op":"item"},"query":"a \"quoted\" value","op":"sync_now"}"#
+    let request = CoreRequestBytes(Array(json.utf8) + [0])
+    #expect(request.operationName == "sync_now")
+    try request.consume { bytes in
+        #expect(bytes.elementsEqual(Array(json.utf8) + [0]))
+    }
+    #expect(request.operationName == nil)
+}
+
 @Test func deleteConfirmationHasNoReturnAction() {
     #expect(!ItemConfirmation.delete.allowsDefaultAction)
     #expect(ItemConfirmation.archive.allowsDefaultAction)
@@ -51,7 +61,7 @@ import Testing
     #expect(check.subject == "item")
     #expect(check.item == 12)
     #expect(model.status == .checking(check.attempt))
-    await model.receive(CoreEvent(topics: ["session"]))
+    await model.receive(CoreEvent(topics: ["session"]))?.value
     #expect(model.ownerCheck == check)
     #expect(model.status == .checking(check.attempt))
     let passphrase = VaultPassphrase(FakeTransport.fixturePassphrase)
@@ -61,7 +71,7 @@ import Testing
     }
     let first = try #require(model.revealed)
     #expect(first.hasValue("secret"))
-    await model.receive(CoreEvent(topics: ["session"]))
+    await model.receive(CoreEvent(topics: ["session"]))?.value
     #expect(model.revealed === first)
     #expect(first.withValue("secret") { $0.elementsEqual("synthetic-only".utf8) } == true)
     #expect(await clock.advance() == .seconds(30))
@@ -73,10 +83,67 @@ import Testing
     await model.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: secondCheck.checkID)
     let second = try #require(model.revealed)
     await transport.simulateAutoLock()
-    await model.receive(CoreEvent(topics: ["session"]))
+    await model.receive(CoreEvent(topics: ["session"]))?.value
     #expect(model.revealed == nil)
     #expect(!second.hasValue("secret"))
     _ = await clock.advance()
+}
+
+@MainActor
+@Test func wipesRevealWhenLockArrivesDuringTheRead() async throws {
+    let fake = FakeTransport(state: .unlocked)
+    let core = MacCore(transport: fake)
+    let gate = RevealGate()
+    let model = ItemEditModel(core: core, readRevealed: { attempt in
+        let value = try await core.itemRevealed(attempt)
+        await gate.pause(value)
+        return value
+    })
+    var outcomes = 0
+    model.onOutcome = { _ in outcomes += 1 }
+    model.start()
+    defer {
+        gate.resume()
+        model.stop()
+    }
+
+    await model.select(id: 12, revision: 3)
+    await model.reveal(id: 12, revision: 3)
+    let check = try await waitForCheck(model)
+    try await core.ownerCheckFinish(
+        check.checkID, outcome: .passphrase, passphrase: VaultPassphrase(FakeTransport.fixturePassphrase)
+    )
+    let reading = await model.receive(CoreEvent(topics: ["items"]))
+    try await waitUntil { gate.value != nil }
+    let value = try #require(gate.value)
+    #expect(value.hasValue("secret"))
+
+    await fake.simulateAutoLock()
+    await model.receive(CoreEvent(topics: ["session"]))
+    gate.resume()
+    await reading?.value
+
+    #expect(model.revealed == nil)
+    #expect(!value.hasValue("secret"))
+    #expect(outcomes == 0)
+}
+
+@MainActor
+private final class RevealGate {
+    private(set) var value: RevealedSecrets?
+    private var waiting: CheckedContinuation<Void, Never>?
+
+    func pause(_ value: RevealedSecrets) async {
+        await withCheckedContinuation {
+            self.value = value
+            waiting = $0
+        }
+    }
+
+    func resume() {
+        waiting?.resume()
+        waiting = nil
+    }
 }
 
 @MainActor
@@ -102,7 +169,7 @@ import Testing
     await fake.register(op: "item_attempt") { fake, _ in
         try fake.failure("not_found", "The credential action ended.")
     }
-    await model.receive(CoreEvent(topics: ["session"]))
+    await model.receive(CoreEvent(topics: ["session"]))?.value
     #expect(model.status == .idle)
 }
 

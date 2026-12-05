@@ -67,14 +67,14 @@ import Testing
     await model.load()
 
     model.query = "Resend"
-    await model.receiveEvent(#"{"topics":["items"]}"#)
+    await model.receiveEvent(#"{"topics":["items"]}"#)?.value
     #expect(model.items.map(\.name) == ["Resend"])
     #expect(model.selectedItem?.name == "Resend")
 
     await transport.simulateAutoLock()
     let lockEvent = try #require(await events.next())
     #expect(lockEvent == #"{"topics":["session"]}"#)
-    await model.receiveEvent(lockEvent)
+    await model.receiveEvent(lockEvent)?.value
     #expect(model.session?.state == .locked)
     #expect(model.items.isEmpty)
     #expect(model.selectedItem == nil)
@@ -116,6 +116,64 @@ import Testing
 }
 
 @MainActor
+@Test func typedSearchSkipsSupersededPrefixes() async throws {
+    let queries = SearchQueries()
+    let transport = FakeTransport(state: .unlocked)
+    let model = SessionModel(core: MacCore(transport: TestTransport(events: transport.events) { json in
+        let request = try JSONDecoder().decode(CoreRequest.self, from: Data(json.utf8))
+        if request.op == "items", let query = request.query { await queries.record(query) }
+        return try await transport.call(CoreRequestBytes(Array(json.utf8) + [0]))
+    }))
+    await model.load()
+    model.setSearchQuery("S")
+    model.setSearchQuery("St")
+    model.setSearchQuery("Stripe")
+    #expect(await queries.values == [""])
+    let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+    while model.items.count != 2 && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(await queries.values == ["", "Stripe"])
+    #expect(model.items.map(\.name) == ["Stripe test", "Stripe live"])
+}
+
+private actor SearchQueries {
+    private(set) var values: [String] = []
+
+    func record(_ query: String) {
+        values.append(query)
+    }
+}
+
+@MainActor
+@Test func reloadsProceedIndependentlyAndCombinePendingTopics() async {
+    let gate = CallGate()
+    let slow = CoreEventReload()
+    let fast = CoreEventReload()
+    var slowBatches: [[String]] = []
+    let slowTask = slow.schedule(CoreEvent(topics: ["session"])) { event in
+        slowBatches.append(event.topics)
+        if event.topics == ["session"] { await gate.pause() }
+    }
+    await gate.waitUntilPaused()
+
+    slow.schedule(CoreEvent(topics: ["settings", "items"])) { _ in
+        Issue.record("A second reload started while the first reload was active.")
+    }
+    slow.schedule(CoreEvent(topics: ["items"])) { _ in
+        Issue.record("A second reload started while the first reload was active.")
+    }
+    var fastFinished = false
+    await fast.schedule(CoreEvent(topics: ["agents"])) { _ in fastFinished = true }.value
+    #expect(fastFinished)
+    #expect(slowBatches == [["session"]])
+
+    gate.resume()
+    await slowTask.value
+    #expect(slowBatches == [["session"], ["items", "settings"]])
+}
+
+@MainActor
 @Test func sessionEventDuringUnlockRefreshesAfterOperation() async throws {
     let gate = CallGate()
     let transport = FakeTransport(state: .locked)
@@ -134,7 +192,7 @@ import Testing
     #expect(model.isWorking)
     await transport.simulateAutoLock()
     let event = try #require(await events.next())
-    await model.receiveEvent(event)
+    await model.receiveEvent(event)?.value
 
     gate.resume()
     await unlock.value
@@ -255,7 +313,7 @@ private struct CallGate: Sendable {
     await model.load()
     #expect(!model.touchIDAvailable)
     await probe.complete()
-    await model.receiveEvent(#"{"topics":["settings"]}"#)
+    await model.receiveEvent(#"{"topics":["settings"]}"#)?.value
     #expect(model.touchIDAvailable)
 }
 

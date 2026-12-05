@@ -43,7 +43,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub use crate::net::pin::{PIN_TEXT_CHARS, Pin, parse as parse_pin};
@@ -84,6 +84,44 @@ use crate::vault::{
 };
 use folder::Probe;
 use transport::RemoteHead as Head;
+
+/// The vault of a sync. The engine takes it only for a local step (read the vault,
+/// merge, write the sync copy) and never across a transport call.
+trait VaultAccess {
+    fn with<T>(
+        &mut self,
+        step: impl FnOnce(&mut Vault) -> Result<T, SyncError>,
+    ) -> Result<T, SyncError>;
+}
+
+impl VaultAccess for Vault {
+    fn with<T>(
+        &mut self,
+        step: impl FnOnce(&mut Vault) -> Result<T, SyncError>,
+    ) -> Result<T, SyncError> {
+        step(self)
+    }
+}
+
+/// The shared vault slot of the app, locked for one local step at a time. A vault that
+/// was locked or switched in between ends the sync with `Locked`.
+struct SharedSlot<'a, F> {
+    slot: &'a Mutex<Option<Vault>>,
+    accept: F,
+}
+
+impl<F: Fn(&Vault) -> bool> VaultAccess for SharedSlot<'_, F> {
+    fn with<T>(
+        &mut self,
+        step: impl FnOnce(&mut Vault) -> Result<T, SyncError>,
+    ) -> Result<T, SyncError> {
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        match slot.as_mut() {
+            Some(vault) if !vault.is_locked() && (self.accept)(vault) => step(vault),
+            _ => Err(SyncError::Vault(VaultErrorKind::Locked)),
+        }
+    }
+}
 
 /// Enable tries at most this many file names (`Personal.apassy`, `Personal-2.apassy`,
 /// ...).
@@ -681,9 +719,24 @@ impl FolderSync {
     /// the vault has content that the file does not have. A missing file is written
     /// again. The vault stays unlocked.
     pub fn sync(&self, vault: &mut Vault) -> Result<SyncOutcome, SyncError> {
+        self.sync_access(vault)
+    }
+
+    /// Sync Now keeps the same vault session through the local steps. A lock or
+    /// switch can occur while the transport accesses the folder.
+    #[cfg(any(feature = "host", test))]
+    pub(crate) fn sync_shared(
+        &self,
+        slot: &Mutex<Option<Vault>>,
+        accept: impl Fn(&Vault) -> bool,
+    ) -> Result<SyncOutcome, SyncError> {
+        self.sync_access(&mut SharedSlot { slot, accept })
+    }
+
+    fn sync_access(&self, vault: &mut impl VaultAccess) -> Result<SyncOutcome, SyncError> {
         let mut state = self.require_state()?;
-        self.require_unlocked_vault(vault, &state)?;
-        self.sync_with(vault, &mut state)
+        vault.with(|vault| self.require_unlocked_vault(vault, &state))?;
+        self.sync_with_directory_sync(vault, &mut state, directory::sync)
     }
 
     fn sync_with(
@@ -696,7 +749,7 @@ impl FolderSync {
 
     fn sync_with_directory_sync(
         &self,
-        vault: &mut Vault,
+        vault: &mut impl VaultAccess,
         state: &mut SyncState,
         flush_directory: impl FnOnce(&Path) -> Result<(), SyncError>,
     ) -> Result<SyncOutcome, SyncError> {
@@ -713,7 +766,7 @@ impl FolderSync {
         let head = match transport.head()? {
             Remote::Head(head) => head,
             Remote::Empty => {
-                self.push(vault, state)?;
+                self.push_with_directory_sync(vault, state, flush_directory)?;
                 self.write_state(state)?;
                 return Ok(SyncOutcome {
                     file_name: name,
@@ -730,20 +783,22 @@ impl FolderSync {
         if Some(to_hex(&head.sha256)) != state.last_file_sha256 {
             let work = TempFile::new(self.work_path(&name, "merge")?)?;
             let (_held, hash) = transport.fetch(&head, &work.path)?;
-            let report = vault
-                .merge_from(&work.path, &self.scope)
-                .map_err(copy_error)?;
+            let report = vault.with(|vault| {
+                vault
+                    .merge_from(&work.path, &self.scope)
+                    .map_err(copy_error)
+            })?;
             file_content = Some(to_hex(&report.remote_content));
             outdated = report.remote_outdated();
             state.last_file_sha256 = Some(hash);
             merge = Some(report);
         }
-        let content = to_hex(&vault.sync_content(&self.scope)?);
+        let content = vault.with(|vault| Ok(to_hex(&vault.sync_content(&self.scope)?)))?;
         // A file of an earlier schema gets a copy of the current schema, also with the
         // same content.
         let pushed = outdated || file_content.as_deref() != Some(content.as_str());
         if pushed {
-            self.push(vault, state)?;
+            self.push_with_directory_sync(vault, state, flush_directory)?;
         } else {
             // A prior push may have renamed the file but timed out before the
             // directory flush. Reading that file does not confirm its durability.
@@ -792,13 +847,14 @@ impl FolderSync {
 
     fn push_with_directory_sync(
         &self,
-        vault: &mut Vault,
+        vault: &mut impl VaultAccess,
         state: &mut SyncState,
         flush_directory: impl FnOnce(&Path) -> Result<(), SyncError>,
     ) -> Result<(), SyncError> {
         let name = state.file_name.clone();
         let work = TempFile::new(self.work_path(&name, "push")?)?;
-        let copy = vault.write_sync_copy(&work.path, &device_name())?;
+        let device = device_name();
+        let copy = vault.with(|vault| Ok(vault.write_sync_copy(&work.path, &device)?))?;
         let Head { sha256, .. } =
             self.transport(&name)
                 .put_with(&work.path, &copy.sha256, flush_directory)?;
@@ -1083,9 +1139,7 @@ impl VaultSync {
     ) -> Result<SyncOutcome, SyncError> {
         match self {
             Self::Folder(sync) => {
-                let mut slot = slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
                 match slot.as_mut() {
                     Some(vault) if !vault.is_locked() && accept(vault) => sync.sync(vault),
                     _ => Err(SyncError::Vault(VaultErrorKind::Locked)),
@@ -1267,6 +1321,55 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn shared_folder_sync_releases_vault_during_cloud_io() {
+        #[derive(Debug)]
+        struct PausedCloud {
+            started: mpsc::Sender<()>,
+            resume: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl CloudProbe for PausedCloud {
+            fn status(&self, _path: &Path) -> Option<CloudFileStatus> {
+                if let Some(resume) = self.resume.lock().unwrap().take() {
+                    let _ = self.started.send(());
+                    let _ = resume.recv_timeout(Duration::from_secs(5));
+                }
+                None
+            }
+
+            fn request_download(&self, _path: &Path) -> bool {
+                false
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.apassy");
+        let folder = dir.path().join("folder");
+        let mut vault = Vault::create(&path, "synthetic passphrase").unwrap();
+        vault.unlock("synthetic passphrase").unwrap();
+        let sync = FolderSync::new(SyncConfig::in_data_dir(dir.path(), &path, &folder, "test"));
+        sync.enable(&mut vault, "Test").unwrap();
+        let slot = Mutex::new(Some(vault));
+        let (started, waiting) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let sync = sync.with_cloud(Arc::new(PausedCloud {
+            started,
+            resume: Mutex::new(Some(paused)),
+        }));
+        std::thread::scope(|scope| {
+            let round = scope.spawn(|| sync.sync_shared(&slot, |_| true));
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            let vault = slot.try_lock().map(|mut slot| slot.take());
+            resume.send(()).unwrap();
+            assert!(vault.unwrap().is_some());
+            assert!(matches!(
+                round.join().unwrap(),
+                Err(SyncError::Vault(VaultErrorKind::Locked))
+            ));
+        });
+    }
 
     #[test]
     fn adopt_timeout_creates_no_vault_or_state_and_can_retry() {

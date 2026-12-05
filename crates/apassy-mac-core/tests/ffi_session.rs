@@ -234,6 +234,21 @@ fn vault_session_and_read_only_items() {
         client.ok(json!({"op":"items", "query":"Stripe", "kind":"login"}))["items"],
         json!([])
     );
+    assert_eq!(
+        client.ok(json!({"op":"items", "query":"Stripe", "search_generation":2}))["items"][0]["id"],
+        id
+    );
+    assert_eq!(
+        client.call(json!({"op":"items", "query":"", "search_generation":1}))["error"]["code"],
+        "cancelled"
+    );
+    assert_eq!(
+        client.ok(json!({"op":"items", "query":""}))["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     let request = CString::new(json!({"op":"item", "id":id}).to_string()).unwrap();
     let text = client.raw(&request);

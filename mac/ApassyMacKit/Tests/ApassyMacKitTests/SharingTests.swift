@@ -34,7 +34,7 @@ struct SharingTests {
         let model = SharingModel(core: core)
         model.start()
         defer { model.stop() }
-        await model.receive(CoreEvent(topics: ["session"]))
+        await model.receive(CoreEvent(topics: ["session"]))?.value
         let item = try #require(try await core.items().first)
         await model.openSheet(target: .item(item.id))
         await model.createLink(target: .item(item.id), options: LinkOptions())
@@ -52,7 +52,7 @@ struct SharingTests {
         #expect(model.attempt?.outcome == .created)
         #expect(model.attempt?.link != nil)
         #expect(model.ownerCheck == nil)
-        await model.receive(CoreEvent(topics: ["items"]))
+        await model.receive(CoreEvent(topics: ["items"]))?.value
         let link = try #require(model.sheetLinks?.links.first)
         #expect(link.state == .live)
         let copied = try await core.copyLink(link.uuid)

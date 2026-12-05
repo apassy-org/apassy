@@ -884,15 +884,23 @@ impl OwnerSession {
             return Ok(rows);
         }
         let added = vault.added_times().map_err(map_err)?;
-        let rows = vault
-            .search_identities(query)
-            .map_err(map_err)?
+        let summaries = vault.search_identities(query).map_err(map_err)?;
+        let mut labels = vault.owner_list_labels(&summaries).map_err(map_err)?;
+        let rows: Vec<_> = summaries
             .into_iter()
             .map(|summary| {
-                let created_at = added.get(&summary.id).copied();
-                row_in(&vault, summary, created_at)
+                let (service, project) = labels.remove(&summary.id).unwrap_or_default();
+                OwnerSummary {
+                    id: summary.id,
+                    created_at: added.get(&summary.id).copied(),
+                    service,
+                    project,
+                    name: summary.title,
+                    kind: summary.kind,
+                    revision: summary.revision,
+                }
             })
-            .collect::<ModelResult<Vec<_>>>()?;
+            .collect();
         drop(vault);
         if let Some(state) = state {
             self.searches().put(state, query, &rows);

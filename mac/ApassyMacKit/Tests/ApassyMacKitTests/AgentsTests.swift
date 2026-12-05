@@ -115,7 +115,7 @@ private struct AgentFixtureTransport: CoreTransport {
     let eventTask = Task {
         for await event in core.events {
             if let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(event.utf8)) {
-                await model.receive(event)
+                await model.receive(event)?.value
             }
         }
     }

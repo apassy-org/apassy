@@ -171,8 +171,19 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
                 &state.prompt,
             )?)
         }
-        "pair_code" | "pair_status" | "pair_confirm" | "pair_refuse" | "pair_cancel"
-        | "pair_new_code" => {
+        "pair_cancel" | "pair_new_code" => {
+            let session: Session = parse(input)?;
+            let _change = state.change()?;
+            let pair = state.lookup(&session.pairing)?;
+            if op == "pair_cancel" {
+                pair.cancel()?;
+                lock(&state.pair).take();
+                Ok(empty())
+            } else {
+                state.install(pair.restart(format!("p-{}", state.next()))?)
+            }
+        }
+        "pair_code" | "pair_status" | "pair_confirm" | "pair_refuse" => {
             let session: Session = parse(input)?;
             let pair = state.lookup(&session.pairing)?;
             match op {
@@ -187,25 +198,13 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
                     pair.refuse()?;
                     Ok(empty())
                 }
-                "pair_cancel" | "pair_new_code" => {
-                    let _change = state.change()?;
-                    // Resolve again under the mutation lock.
-                    let pair = state.lookup(&session.pairing)?;
-                    if op == "pair_cancel" {
-                        pair.cancel()?;
-                        lock(&state.pair).take();
-                        Ok(empty())
-                    } else {
-                        state.install(pair.restart(format!("p-{}", state.next()))?)
-                    }
-                }
                 _ => Err(Error::invalid_input()),
             }
         }
         "sync" => wire(devices::sync(&*crate::lock_host(host)?)),
         "sync_now" => {
             let request: SyncNow = parse(input)?;
-            devices::sync_now(&*crate::lock_host(host)?, &request.vault)?;
+            devices::sync_now(|| crate::lock_host(host), &request.vault)?;
             Ok(empty())
         }
         "sync_passphrase" => {
