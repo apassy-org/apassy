@@ -273,5 +273,21 @@
       "ok": true,
       "result": {}
     }
+  },
+  "copy_changed_session": {
+    "request": {
+      "op": "item_copy",
+      "id": 12,
+      "revision": 3,
+      "field": "token",
+      "session": "synthetic-expired-session"
+    },
+    "response": {
+      "ok": false,
+      "error": {
+        "code": "conflict",
+        "message": "The vault session changed. Search again."
+      }
+    }
   }
 }

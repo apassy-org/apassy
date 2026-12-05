@@ -325,7 +325,17 @@ fn edits_and_discloses_only_through_the_correct_channel() {
         revision
     );
 
-    let copy = client.ok(json!({"op":"item_copy","id":id,"revision":revision,"field":"token"}));
+    let mut stale_session = fixtures["copy_changed_session"]["request"].clone();
+    stale_session["id"] = json!(id);
+    stale_session["revision"] = json!(revision);
+    assert_eq!(
+        client.call(stale_session),
+        fixtures["copy_changed_session"]["response"],
+    );
+    let quick = client.ok(json!({"op":"quick_search","query":"S6 credential"}));
+    let copy = client.ok(json!({
+        "op":"item_copy","id":id,"revision":revision,"field":"token","session":quick["session"],
+    }));
     shape(&copy, "copy");
     client.finish(&client.check(&copy, id), "passed", None);
     let copied = client.attempt(&copy, "done");

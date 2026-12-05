@@ -205,6 +205,7 @@ struct ItemRequest: Encodable, Sendable {
     var environment: ItemEnvironment?
     var field: String?
     var attempt: UInt64?
+    var session: String?
 
     func bytes(
         secrets: [ItemSecretField: SecretInput] = [:], detailSecrets: [SecretInput?] = []

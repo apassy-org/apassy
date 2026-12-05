@@ -96,7 +96,10 @@ impl Attempt {
 pub enum ItemAction {
     Environment(Environment),
     Reveal,
-    Copy(String),
+    Copy {
+        field: String,
+        session: Option<String>,
+    },
     CodeCopy(String),
     Unarchive,
     Delete,
@@ -107,7 +110,7 @@ impl ItemAction {
         match self {
             Self::Environment(_) => "environment",
             Self::Reveal => "reveal",
-            Self::Copy(_) => "copy",
+            Self::Copy { .. } => "copy",
             Self::CodeCopy(_) => "code_copy",
             Self::Unarchive => "unarchive",
             Self::Delete => "delete",
@@ -118,7 +121,7 @@ impl ItemAction {
         match self {
             Self::Environment(_) | Self::Unarchive => OwnerAction::ChangeItemRules { item_id },
             Self::Reveal => OwnerAction::Reveal { item_id },
-            Self::Copy(field) => OwnerAction::CopyField {
+            Self::Copy { field, .. } => OwnerAction::CopyField {
                 item_id,
                 field: field.clone(),
                 revision,
@@ -192,6 +195,14 @@ impl ItemDesk {
             let mut locked = host.lock().map_err(|_| internal())?;
             let details = locked.edit_item(item, revision)?;
             let epoch = locked.session.epoch().ok_or_else(locked_error)?;
+            if let ItemAction::Copy {
+                session: Some(expected),
+                ..
+            } = &action
+                && *expected != crate::companion::crypto::sha256_hex(&epoch)
+            {
+                return Err(fail("conflict", "The vault session changed. Search again."));
+            }
             let gate = locked.owner_gate();
             locked.check_item_action(&details, &action)?;
             let tightening = matches!(action, ItemAction::Environment(Environment::Production));
@@ -491,7 +502,7 @@ impl ItemWork {
                 attempt.reveal_until = Some(until);
                 ("revealed", None)
             }
-            ItemAction::Copy(field) => {
+            ItemAction::Copy { field, .. } => {
                 let secret = host
                     .session
                     .copy_field(self.id, field, self.revision, proof)?;
@@ -629,7 +640,7 @@ impl Host {
         let copyable = |field: &str| self.session.can_copy_field(item.id, field, item.revision);
         let offered = match action {
             ItemAction::Reveal => item.secret_lines.iter().any(|line| copyable(&line.name)),
-            ItemAction::Copy(field) => !item.archived && copyable(field),
+            ItemAction::Copy { field, .. } => !item.archived && copyable(field),
             ItemAction::CodeCopy(field) => {
                 !item.archived
                     && item
@@ -646,7 +657,7 @@ impl Host {
                 "This credential action is not available.",
             ));
         }
-        if matches!(action, ItemAction::Copy(_) | ItemAction::CodeCopy(_))
+        if matches!(action, ItemAction::Copy { .. } | ItemAction::CodeCopy(_))
             && !clipboard::supported()
         {
             return Err(fail("clipboard_unavailable", clipboard::unsupported_note()));
