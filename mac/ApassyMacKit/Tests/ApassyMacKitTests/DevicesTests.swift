@@ -135,9 +135,23 @@ struct DevicesTests {
     await confirmation.value
     #expect(model.pairing?.step == .done)
     #expect(model.pairing?.status?.device?.kind == .watch)
+
+    let busyMessage = "Another pairing operation is in progress."
+    await fake.registerCallGate(op: "pair_cancel") { fake, _ in
+        try fake.failure("busy", busyMessage)
+    }
+    await model.closePairing()
+    #expect(model.pairing?.step == .done)
+    #expect(model.pairFailure == DevicesFailure(code: "busy", message: busyMessage))
+    #expect(!model.pairBusy)
+    #expect(model.isClosingPairing)
+
+    await fake.registerCallGate(op: "pair_cancel", gate: nil)
     await model.closePairing()
     await model.loadDevices()
     #expect(model.pairing == nil)
+    #expect(model.pairFailure == nil)
+    #expect(!model.isClosingPairing)
     #expect(model.devices?.devices.contains { $0.name == "Apple Watch SE" } == true)
 }
 

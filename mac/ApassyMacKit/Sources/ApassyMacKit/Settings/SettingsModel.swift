@@ -22,7 +22,9 @@ public final class SettingsModel: OwnerCheckHandling {
 
     @ObservationIgnored private let core: MacCore
     @ObservationIgnored private var checkReader: Task<Void, Never>?
-    @ObservationIgnored private var metricsReload: Task<Void, Never>?
+    @ObservationIgnored private let eventReload = CoreEventReload()
+    @ObservationIgnored private var waitingForMetrics = false
+    @ObservationIgnored private var sessionReloadAfterAction = false
     @ObservationIgnored private var touchLease: TouchCheckLease?
     @ObservationIgnored private var visible = false
     @ObservationIgnored private var read = 0
@@ -46,7 +48,7 @@ public final class SettingsModel: OwnerCheckHandling {
     public func stop() {
         visible = false
         read += 1
-        metricsReload?.cancel()
+        cancelEventReload()
         checkReader?.cancel()
         checkReader = nil
         clearCheck()
@@ -62,30 +64,44 @@ public final class SettingsModel: OwnerCheckHandling {
     public func hide() async {
         visible = false
         read += 1
-        metricsReload?.cancel()
+        cancelEventReload()
         await cancel(checkID: ownerCheck?.checkID)
         if !visible {
             let _: EmptyResult? = try? await core.settingsReply(SettingsRequest(op: "settings_visibility", visible: false))
         }
     }
 
-    public func receive(_ event: CoreEvent) async {
-        guard visible, action == nil else { return }
-        if event.topics.contains("settings") || event.topics.contains("session") {
-            metricsReload?.cancel()
-            await load()
-        } else if event.topics.contains("history") || event.topics.contains("questions") {
-            metricsReload?.cancel()
-            metricsReload = Task { [weak self] in
-                do {
-                    try await Task.sleep(for: .milliseconds(150))
-                } catch {
-                    return
-                }
-                guard let self, self.visible, self.action == nil else { return }
-                await self.load()
-            }
+    @discardableResult
+    public func receive(_ event: CoreEvent) -> Task<Void, Never>? {
+        let sessionChanged = event.topics.contains("session")
+        if sessionChanged {
+            read += 1
+            snapshot = nil
+            if action != nil { sessionReloadAfterAction = true }
         }
+        let topics: Set<String> = ["session", "settings", "history", "questions"]
+        guard visible, action == nil, !topics.isDisjoint(with: event.topics) else { return nil }
+        // Restart the debounce, or cut it short for a Settings or session event.
+        // An active read completes and the helper combines any pending topics.
+        if waitingForMetrics { cancelEventReload() }
+        return eventReload.schedule(event) { [weak self] pending in
+            await self?.reload(pending)
+        }
+    }
+
+    private func reload(_ event: CoreEvent) async {
+        if !event.topics.contains("settings"), !event.topics.contains("session") {
+            waitingForMetrics = true
+            do { try await Task.sleep(for: .milliseconds(150)) }
+            catch { return }
+            waitingForMetrics = false
+        }
+        await load()
+    }
+
+    private func cancelEventReload() {
+        eventReload.cancel()
+        waitingForMetrics = false
     }
 
     public func load() async {
@@ -171,7 +187,7 @@ public final class SettingsModel: OwnerCheckHandling {
     private func run(_ action: Action, _ operation: () async throws -> Void) async -> Bool {
         guard self.action == nil else { return false }
         self.action = action
-        metricsReload?.cancel()
+        cancelEventReload()
         clearFeedback()
         read += 1
         var succeeded = false
@@ -182,8 +198,13 @@ public final class SettingsModel: OwnerCheckHandling {
             record(error)
         }
         clearCheck()
+        sessionReloadAfterAction = false
         if visible { await load() }
         self.action = nil
+        if sessionReloadAfterAction {
+            sessionReloadAfterAction = false
+            receive(CoreEvent(topics: ["session"]))
+        }
         return succeeded
     }
 

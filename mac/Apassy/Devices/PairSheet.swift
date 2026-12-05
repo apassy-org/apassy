@@ -14,7 +14,7 @@ struct PairSheet: View {
                     header(pair, step: step)
                     VStack(alignment: .leading, spacing: DS.s2) {
                         detail(pair, step: step, now: context.date)
-                        if let failure = model.pairFailure, step != .done {
+                        if let failure = model.pairFailure, step != .done || failure.code == "busy" {
                             DeviceFeedback(text: failure.message)
                         }
                     }
@@ -157,7 +157,7 @@ struct PairSheet: View {
                     ProgressView().controlSize(.small)
                 case .code:
                     closeButton("Cancel")
-                    if model.pairFailure != nil {
+                    if model.pairFailure != nil, !model.isClosingPairing {
                         PrimaryButton(title: "New Code", enabled: !model.pairBusy) { Task { await model.newPairingCode() } }
                     }
                 case nil:

@@ -24,7 +24,7 @@ struct HistoryRoot: View, AppDomain {
     }
 
     static func receive(_ event: CoreEvent) async {
-        await model?.receive(event)
+        model?.receive(event)
     }
 
     static func inject(_ context: DomainContext) -> some ViewModifier {

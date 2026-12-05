@@ -40,7 +40,7 @@ struct MenuBarRoot: View, AppDomain {
 
     static func receive(_ event: CoreEvent) async {
         await quickAccess?.receive(event)
-        await menu?.receive(event)
+        menu?.receive(event)
     }
 
     static func stop() {
@@ -55,6 +55,7 @@ struct MenuBarRoot: View, AppDomain {
         screen = nil
         if let midnightObserver { NotificationCenter.default.removeObserver(midnightObserver) }
         midnightObserver = nil
+        menu?.hide()
         menu = nil
     }
 

@@ -33,7 +33,7 @@ struct SettingsRoot: View, AppDomain {
 
     static func receive(_ event: CoreEvent) async {
         devicesModel?.receive(event)
-        await model?.receive(event)
+        model?.receive(event)
     }
 
     static func inject(_ context: DomainContext) -> some ViewModifier {

@@ -15,6 +15,7 @@ public final class DevicesModel: OwnerCheckHandling {
     public private(set) var ownerCheck: OwnerCheck?
     public private(set) var isSending = false
     public var message: String? { pairFailure?.message }
+    public var isClosingPairing: Bool { closeRequested }
 
     @ObservationIgnored private let core: MacCore
     @ObservationIgnored private var checkReader: Task<Void, Never>?
@@ -289,7 +290,10 @@ public final class DevicesModel: OwnerCheckHandling {
             do {
                 let _: EmptyResult = try await core.devicesReply(.init(op: "pair_cancel", pairing: id))
             } catch {
-                if Self.failure(error)?.code == "busy" { return }
+                if let failure = Self.failure(error), failure.code == "busy" {
+                    pairFailure = failure
+                    return
+                }
             }
         }
         pairRead += 1

@@ -78,20 +78,20 @@ import Testing
     let transport = RecordingMenuTransport()
     let core = MacCore(transport: transport)
     let model = MenuModel(core: core)
-    await model.receive(CoreEvent(topics: ["items"]))
+    #expect(model.receive(CoreEvent(topics: ["items"])) == nil)
     await model.load()
     #expect(await transport.operations.isEmpty)
 
     await model.show()
     for topic in ["session", "items", "history", "questions", "settings"] {
-        await model.receive(CoreEvent(topics: [topic]))
+        await model.receive(CoreEvent(topics: [topic]))?.value
     }
     #expect(await transport.operations == Array(repeating: "menu", count: 5))
     #expect(model.snapshot?.vault?.state == .unlocked)
     #expect(model.snapshot?.credentials == 6)
 
     model.hide()
-    await model.receive(CoreEvent(topics: ["history"]))
+    #expect(model.receive(CoreEvent(topics: ["history"])) == nil)
     await model.load()
     #expect(await transport.operations.count == 5)
     #expect(model.snapshot == nil)
@@ -100,6 +100,45 @@ import Testing
     #expect(await transport.operations.count == 6)
     #expect(model.snapshot?.credentials == 6)
     #expect(model.snapshot?.today.contains { $0.id == 812 } == true)
+}
+
+@MainActor
+@Test(.timeLimit(.minutes(1)))
+func menuCombinesPendingEventsAndClearsOnSessionChange() async throws {
+    let transport = FakeTransport(state: .unlocked)
+    let model = MenuModel(core: MacCore(transport: transport))
+    await model.show()
+    #expect(model.snapshot?.vault?.state == .unlocked)
+
+    let (reads, didRead) = AsyncStream<Void>.makeStream()
+    let (release, allowReply) = AsyncStream<Void>.makeStream()
+    defer {
+        allowReply.finish()
+        model.hide()
+    }
+    await transport.registerCallGate(op: "menu") { _, _ in
+        didRead.yield(())
+        var wait = release.makeAsyncIterator()
+        _ = await wait.next()
+        return nil
+    }
+
+    var requests = reads.makeAsyncIterator()
+    let reload = try #require(model.receive(CoreEvent(topics: ["items"])))
+    _ = await requests.next()
+
+    await transport.simulateAutoLock()
+    model.receive(CoreEvent(topics: ["session"]))
+    model.receive(CoreEvent(topics: ["history"]))
+    model.receive(CoreEvent(topics: ["questions"]))
+    #expect(model.snapshot == nil)
+
+    allowReply.finish()
+    await reload.value
+    didRead.finish()
+    #expect(await requests.next() != nil)
+    #expect(await requests.next() == nil)
+    #expect(model.snapshot?.vault?.state == .locked)
 }
 
 @MainActor

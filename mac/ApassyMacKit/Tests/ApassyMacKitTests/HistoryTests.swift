@@ -148,9 +148,50 @@ struct HistoryTests {
             #expect(request.stamp == nil)
             return try fake.success(expected)
         }
-        await model.receive(CoreEvent(topics: [topic]))
+        await model.receive(CoreEvent(topics: [topic]))?.value
         #expect(model.agents == ["Updated Name"])
         model.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func historyCombinesPendingEventsAndClearsOnSessionChange() async throws {
+        let transport = FakeTransport(state: .unlocked)
+        let model = HistoryModel(core: MacCore(transport: transport))
+        await model.show()
+        #expect(!model.entries.isEmpty)
+        #expect(model.detail != nil)
+
+        let (reads, didRead) = AsyncStream<Bool>.makeStream()
+        let (release, allowReply) = AsyncStream<Void>.makeStream()
+        defer {
+            allowReply.finish()
+            model.stop()
+        }
+        await transport.registerCallGate(op: "history") { _, data in
+            let request = try JSONDecoder().decode(HistoryRequest.self, from: data)
+            didRead.yield(request.stamp != nil)
+            var wait = release.makeAsyncIterator()
+            _ = await wait.next()
+            return nil
+        }
+
+        var requests = reads.makeAsyncIterator()
+        let reload = try #require(model.receive(CoreEvent(topics: ["history"])))
+        #expect(await requests.next() == true)
+
+        await transport.simulateAutoLock()
+        model.receive(CoreEvent(topics: ["items"]))
+        model.receive(CoreEvent(topics: ["session"]))
+        model.receive(CoreEvent(topics: ["agents"]))
+        #expect(model.entries.isEmpty)
+        #expect(model.detail == nil)
+
+        allowReply.finish()
+        await reload.value
+        didRead.finish()
+        #expect(await requests.next() == false)
+        #expect(await requests.next() == nil)
+        #expect(model.error == "Unlock the vault first.")
     }
 
     @Test func ownerCheckHandlesOnlyHistoryAndUpdatesTheRule() async throws {
@@ -183,9 +224,10 @@ struct HistoryTests {
         #expect(model.actionMessage?.text == "Saved. Safety rules can still ask.")
         #expect(model.actionMessage?.tone == .success)
         await transport.simulateAutoLock()
-        await model.receive(CoreEvent(topics: ["session"]))
+        let reload = model.receive(CoreEvent(topics: ["session"]))
         #expect(model.detail == nil)
         #expect(model.entries.isEmpty)
+        await reload?.value
         #expect(model.error == "Unlock the vault first.")
         model.stop()
     }
