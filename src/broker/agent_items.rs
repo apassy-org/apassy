@@ -3207,6 +3207,7 @@ pub(super) fn ask_owner(
             }
         }
     };
+    ctx.approvals.notify_watchers();
     if created {
         ctx.approvals.notify_owner();
     }
@@ -3231,6 +3232,8 @@ pub(super) fn ask_owner(
                     crate::vault::agent_items::RequestOutcome::Dismissed,
                 );
             }
+            drop(guard);
+            ctx.approvals.notify_watchers();
             ctx.approvals.notify_owner();
             return super::operations::cancelled_response();
         }
