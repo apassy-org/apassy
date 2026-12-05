@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsRoot: View, AppDomain {
     static let isAvailable = true
     private static var model: SettingsModel?
+    private static var devicesModel: DevicesModel?
 
     let session: SessionModel
 
@@ -18,20 +19,26 @@ struct SettingsRoot: View, AppDomain {
         let model = SettingsModel(core: context.core)
         self.model = model
         model.start()
+        let devices = DevicesModel(core: context.core)
+        self.devicesModel = devices
+        devices.start()
     }
 
     static func stop() {
         model?.stop()
         model = nil
+        devicesModel?.stop()
+        devicesModel = nil
     }
 
     static func receive(_ event: CoreEvent) async {
+        devicesModel?.receive(event)
         await model?.receive(event)
     }
 
     static func inject(_ context: DomainContext) -> some ViewModifier {
         start(context)
-        return SettingsEnvironment(model: model)
+        return SettingsEnvironment(model: model, devices: devicesModel)
     }
 
     var body: some View {
@@ -127,7 +134,9 @@ struct SettingsRoot: View, AppDomain {
 private struct SettingsEnvironment: ViewModifier {
     let model: SettingsModel?
 
-    func body(content: Content) -> some View { content.environment(model) }
+    let devices: DevicesModel?
+
+    func body(content: Content) -> some View { content.environment(model).environment(devices) }
 }
 
 enum SettingsSheet: Identifiable {
