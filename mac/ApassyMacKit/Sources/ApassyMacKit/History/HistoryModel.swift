@@ -30,6 +30,7 @@ public final class HistoryModel: OwnerCheckHandling {
     @ObservationIgnored private let calendar: Calendar
     @ObservationIgnored private let now: () -> Date
     @ObservationIgnored private let resultHold: Duration
+    @ObservationIgnored private let eventReload = CoreEventReload()
     @ObservationIgnored private var visible = false
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var listRead = 0
@@ -114,16 +115,20 @@ public final class HistoryModel: OwnerCheckHandling {
 
     public func hide() {
         visible = false
+        eventReload.cancel()
         invalidate()
     }
 
-    public func receive(_ event: CoreEvent) async {
-        if event.topics.contains("session") {
-            invalidate()
+    @discardableResult
+    public func receive(_ event: CoreEvent) -> Task<Void, Never>? {
+        let sessionChanged = event.topics.contains("session")
+        if sessionChanged { invalidate() }
+        let forceTopics: Set<String> = ["questions", "items", "agents"]
+        guard visible, sessionChanged || event.topics.contains("history") || !forceTopics.isDisjoint(with: event.topics)
+        else { return nil }
+        return eventReload.schedule(event) { [weak self] pending in
+            await self?.load(force: !forceTopics.isDisjoint(with: pending.topics))
         }
-        let force = event.topics.contains { ["questions", "items", "agents"].contains($0) }
-        guard visible, force || event.topics.contains("session") || event.topics.contains("history") else { return }
-        await load(force: force)
     }
 
     public func setFilter(_ filter: HistoryFilter) async {

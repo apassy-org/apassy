@@ -7,6 +7,7 @@ public final class MenuModel {
     public private(set) var panelPresenceError: CoreError?
 
     @ObservationIgnored private let core: MacCore
+    @ObservationIgnored private let eventReload = CoreEventReload()
     @ObservationIgnored private var isVisible = false
     @ObservationIgnored private var read = 0
 
@@ -22,6 +23,7 @@ public final class MenuModel {
 
     public func hide() {
         isVisible = false
+        eventReload.cancel()
         read += 1
         snapshot = nil
     }
@@ -36,9 +38,15 @@ public final class MenuModel {
         snapshot = value
     }
 
-    public func receive(_ event: CoreEvent) async {
-        guard !Set(event.topics).isDisjoint(with: ["session", "items", "history", "questions"]) else { return }
-        await load()
+    @discardableResult
+    public func receive(_ event: CoreEvent) -> Task<Void, Never>? {
+        guard isVisible, event.topics.contains(where: { ["session", "items", "history", "questions"].contains($0) })
+        else { return nil }
+        if event.topics.contains("session") {
+            read += 1
+            snapshot = nil
+        }
+        return eventReload.schedule(event) { [weak self] _ in await self?.load() }
     }
 
     public func reportPanelPresence(_ state: MenuPanelState) async {

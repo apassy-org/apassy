@@ -128,6 +128,90 @@ import Testing
 }
 
 @MainActor
+@Test(.timeLimit(.minutes(1)))
+func settingsCombinesPendingEventsAndClearsOnSessionChange() async throws {
+    let transport = FakeTransport(state: .unlocked)
+    let model = SettingsModel(core: MacCore(transport: transport))
+    #expect(model.receive(CoreEvent(topics: ["settings"])) == nil)
+    await model.show()
+    #expect(model.snapshot?.vault?.name == "Personal")
+
+    let (reads, didRead) = AsyncStream<Void>.makeStream()
+    let (release, allowReply) = AsyncStream<Void>.makeStream()
+    defer {
+        allowReply.finish()
+        model.stop()
+    }
+    await transport.registerCallGate(op: "settings") { _, _ in
+        didRead.yield(())
+        var wait = release.makeAsyncIterator()
+        _ = await wait.next()
+        return nil
+    }
+
+    var requests = reads.makeAsyncIterator()
+    let reload = try #require(model.receive(CoreEvent(topics: ["settings"])))
+    _ = await requests.next()
+
+    await transport.simulateAutoLock()
+    model.receive(CoreEvent(topics: ["session"]))
+    model.receive(CoreEvent(topics: ["history"]))
+    model.receive(CoreEvent(topics: ["questions"]))
+    #expect(model.snapshot == nil)
+
+    allowReply.finish()
+    await reload.value
+    didRead.finish()
+    #expect(await requests.next() != nil)
+    #expect(await requests.next() == nil)
+    #expect(model.snapshot != nil)
+    #expect(model.snapshot?.vault == nil)
+    #expect(model.snapshot?.approvals.today == nil)
+}
+
+@MainActor
+@Test(.timeLimit(.minutes(1)))
+func settingsReloadsAfterSessionChangeDuringAnActionRead() async throws {
+    let transport = FakeTransport(state: .unlocked)
+    let model = SettingsModel(core: MacCore(transport: transport))
+    await model.show()
+    let unlocked = try #require(model.snapshot)
+
+    let (reads, didRead) = AsyncStream<Void>.makeStream()
+    let (releaseOld, allowOldReply) = AsyncStream<Void>.makeStream()
+    let (releaseNew, allowNewReply) = AsyncStream<Void>.makeStream()
+    defer {
+        allowOldReply.finish()
+        allowNewReply.finish()
+        model.stop()
+    }
+    await transport.registerCallGate(op: "settings") { fake, _ in
+        let reply = try fake.success(unlocked)
+        didRead.yield(())
+        var wait = releaseOld.makeAsyncIterator()
+        _ = await wait.next()
+        return reply
+    }
+    var requests = reads.makeAsyncIterator()
+    let action = Task { await model.setLockAfter("1h") }
+    _ = await requests.next()
+
+    await transport.simulateAutoLock()
+    #expect(model.receive(CoreEvent(topics: ["session"])) == nil)
+    #expect(model.snapshot == nil)
+    await transport.registerCallGate(op: "settings") { _, _ in
+        didRead.yield(())
+        var wait = releaseNew.makeAsyncIterator()
+        _ = await wait.next()
+        return nil
+    }
+    allowOldReply.finish()
+    await action.value
+    _ = await requests.next()
+    #expect(model.snapshot == nil)
+}
+
+@MainActor
 @Test func settingsCancelsACheckWhenItsWindowCloses() async throws {
     let model = SettingsModel(core: MacCore(transport: FakeTransport(state: .unlocked)))
     await model.show()
