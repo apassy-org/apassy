@@ -46,6 +46,7 @@ use crate::connect::link::{
 use crate::connect::{ConnectAccount, ConnectError};
 use crate::desktop::DesktopApp;
 use crate::desktop::owner_check::{OwnerRequest, Task, TaskPoll};
+use crate::host::sharing::write_row;
 use crate::vault::{LinkRoot, PublicLink};
 
 // ---- Texts. ----
@@ -1187,22 +1188,6 @@ fn keep(
     account
         .keep_or_revoke(created, |created| write_row(vault, epoch, created))
         .map_err(|error| (error, None))
-}
-
-/// The row of `created` in the vault of the session `epoch`: refused when that vault is
-/// locked or another one is open now.
-pub(crate) fn write_row(
-    vault: &SharedVault,
-    epoch: &[u8; 32],
-    created: &LinkCreated,
-) -> Result<crate::vault::PublicLink, LinkError> {
-    let mut slot = vault
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match slot.as_mut() {
-        Some(open) if !open.is_locked() && open.epoch() == *epoch => created.apply(open),
-        _ => Err(LinkError::Vault),
-    }
 }
 
 fn revoke(app: &mut DesktopApp, ctx: &egui::Context, uuid: String, link_id: String) {

@@ -65,6 +65,8 @@ mod session;
 #[cfg(feature = "vault")]
 pub(crate) mod session_watch;
 #[cfg(feature = "vault")]
+pub mod sharing;
+#[cfg(feature = "vault")]
 mod sync;
 #[cfg(feature = "vault")]
 pub(crate) mod sync_health;

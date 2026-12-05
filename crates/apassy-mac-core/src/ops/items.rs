@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use apassy::contracts::CredentialKind;
@@ -19,6 +20,7 @@ struct Request {
     query: Option<String>,
     kind: Option<CredentialKind>,
     id: Option<u64>,
+    folder: Option<String>,
 }
 
 pub(super) fn call(_state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
@@ -29,7 +31,19 @@ fn dispatch(host: &Mutex<Host>, op: &str, input: &str) -> Result<Value> {
     let request: Request = parse(input)?;
     let host = lock_host(host)?;
     match op {
-        "items" => list(host.session(), &required(request.query)?, request.kind),
+        "items" => {
+            require_unlocked(host.session())?;
+            let members = request
+                .folder
+                .as_deref()
+                .map(|uuid| host.folder_members(uuid));
+            list(
+                host.session(),
+                &required(request.query)?,
+                request.kind,
+                members,
+            )
+        }
         "item" => detail(host.session(), required(request.id)?),
         _ => Err(Error::invalid_input()),
     }
@@ -45,12 +59,21 @@ fn require_unlocked(session: &OwnerSession) -> Result<()> {
     Ok(())
 }
 
-fn list(session: &OwnerSession, query: &str, kind: Option<CredentialKind>) -> Result<Value> {
-    require_unlocked(session)?;
+fn list(
+    session: &OwnerSession,
+    query: &str,
+    kind: Option<CredentialKind>,
+    members: Option<BTreeSet<u64>>,
+) -> Result<Value> {
     let rows: Vec<_> = session
         .search(query)?
         .into_iter()
         .filter(|row| kind.is_none_or(|kind| row.kind == kind))
+        .filter(|row| {
+            members
+                .as_ref()
+                .is_none_or(|members| members.contains(&row.id))
+        })
         .map(|row| {
             json!({
                 "id": row.id, "name": row.name, "kind": row.kind,

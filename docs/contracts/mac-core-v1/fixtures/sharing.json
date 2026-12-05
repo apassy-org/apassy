@@ -1,0 +1,290 @@
+{
+  "folders": {
+    "request": {
+      "op": "folders"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "folders": [
+          {
+            "uuid": "f1",
+            "parent": null,
+            "name": "Work",
+            "position": 0,
+            "count": 12,
+            "link": true
+          }
+        ],
+        "max_depth": 4,
+        "max_name_bytes": 64
+      }
+    }
+  },
+  "folder_create": {
+    "request": {
+      "op": "folder_create",
+      "name": "Work",
+      "parent": null
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "uuid": "f1"
+      }
+    }
+  },
+  "folder_rename": {
+    "request": {
+      "op": "folder_rename",
+      "uuid": "f1",
+      "name": "Ops"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "folder_move": {
+    "request": {
+      "op": "folder_move",
+      "uuid": "f2",
+      "parent": "f1"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "folder_delete": {
+    "request": {
+      "op": "folder_delete",
+      "uuid": "f1"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "moved": 3
+      }
+    }
+  },
+  "item_folders": {
+    "request": {
+      "op": "item_folders",
+      "id": 12
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 12,
+        "folders": [
+          {
+            "uuid": "f2",
+            "path": [
+              "Work",
+              "Billing"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "folder_items_change": {
+    "request": {
+      "op": "folder_items_change",
+      "changes": [
+        {
+          "id": 12,
+          "move": {
+            "from": "f1",
+            "to": "f2"
+          }
+        }
+      ]
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "changed": 1,
+        "undo": 3
+      }
+    }
+  },
+  "folder_undo": {
+    "request": {
+      "op": "folder_undo",
+      "undo": 3
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "links": {
+    "request": {
+      "op": "links",
+      "target": null
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "account": "open",
+        "connect": {
+          "live": 3,
+          "limit": 25,
+          "mail": true,
+          "no_links": false,
+          "asked_at": 1764900000
+        },
+        "links": [
+          {
+            "uuid": "l1",
+            "root": {
+              "kind": "folder",
+              "uuid": "f1"
+            },
+            "name": "Work",
+            "created_at": 1764900000,
+            "expires_at": 1765504800,
+            "one_time": false,
+            "access": "emails",
+            "addresses": [
+              "ada@example.com"
+            ],
+            "mine": true,
+            "state": "live",
+            "opens": 2,
+            "last_opened_at": null
+          }
+        ],
+        "unknown": [
+          {
+            "created_at": 1764900000,
+            "expires_at": 1765504800,
+            "one_time": false,
+            "access": "emails",
+            "addresses": 1,
+            "state": "live",
+            "opens": 2,
+            "last_opened_at": null,
+            "link_id": "0123456789abcdef0123456789abcdef"
+          }
+        ]
+      }
+    }
+  },
+  "links_refresh": {
+    "request": {
+      "op": "links_refresh"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "checking"
+      }
+    }
+  },
+  "link_create": {
+    "request": {
+      "op": "link_create",
+      "target": {
+        "item": 12
+      },
+      "expires_in": 604800,
+      "one_time": false,
+      "emails": null
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "attempt": 4,
+        "action": "create",
+        "state": "checking",
+        "outcome": null,
+        "link": null,
+        "retry": false,
+        "code": null,
+        "message": null
+      }
+    }
+  },
+  "link_retry": {
+    "request": {
+      "op": "link_retry",
+      "attempt": 4
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "attempt": 4,
+        "action": "create",
+        "state": "sending",
+        "outcome": null,
+        "link": null,
+        "retry": false,
+        "code": null,
+        "message": null
+      }
+    }
+  },
+  "link_cancel": {
+    "request": {
+      "op": "link_cancel",
+      "attempt": 4
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "link_revoke": {
+    "request": {
+      "op": "link_revoke",
+      "uuid": "l1"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "attempt": 4,
+        "action": "revoke",
+        "state": "sending",
+        "outcome": null,
+        "link": null,
+        "retry": false,
+        "code": null,
+        "message": null
+      }
+    }
+  },
+  "link_attempt": {
+    "request": {
+      "op": "link_attempt",
+      "attempt": 4
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "attempt": 4,
+        "action": "create",
+        "state": "done",
+        "outcome": "created",
+        "link": "l1",
+        "retry": false,
+        "code": null,
+        "message": null
+      }
+    }
+  },
+  "link_copy": {
+    "request": {
+      "op": "link_copy",
+      "uuid": "l1"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "clear_in": 120
+      }
+    }
+  }
+}
