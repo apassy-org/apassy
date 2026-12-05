@@ -65,6 +65,10 @@ elif command in ("notify_status", "notify"):
     emit(authorization="authorized", alert="enabled", alert_style="banner",
          notification_center="enabled", lock_screen="disabled", sound="disabled",
          delivered=False)
+elif command in ("notify_remove", "notify_reconcile"):
+    emit()
+elif command == "notify_activations":
+    emit(routes=[])
 elif command in ("owner_policy_read", "owner_policy_write", "auto_lock_read", "auto_lock_write"):
     path = root / command.rsplit("_", 1)[0]
     if command.endswith("write"):

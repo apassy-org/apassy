@@ -990,9 +990,12 @@ mod tests {
 
         let mut host = Host::idle();
         host.load_vault_list(root.to_path_buf(), false);
-        host.open_vault(&local).unwrap();
-        host.unlock_vault(passphrase).unwrap();
-        let id = host.vault_list.current.clone().unwrap();
+        let registry = &mut host.vault_list.registry;
+        let id = registry.add("First", &local, 1).unwrap();
+        let other_id = registry.add("Second", &other, 2).unwrap();
+        host.session.open_file(&local).unwrap();
+        host.mark_vault_opened(&id);
+        host.session.unlock(passphrase).unwrap();
         let sync = FolderSync::new(SyncConfig::in_data_dir(root, &local, &folder, &id));
         let report = VaultSession::open(&host)
             .unwrap()
@@ -1018,8 +1021,12 @@ mod tests {
             });
             waiting.recv_timeout(WAIT).unwrap();
             let mut active = host.try_lock().expect("Sync Now must release the host");
-            active.open_vault(&other).unwrap();
-            assert_ne!(active.vault_list.current.as_deref(), Some(id.as_str()));
+            active.session.open_file(&other).unwrap();
+            active.mark_vault_opened(&other_id);
+            assert_eq!(
+                active.vault_list.current.as_deref(),
+                Some(other_id.as_str())
+            );
             drop(active);
             resume.send(()).unwrap();
             assert_eq!(round.join().unwrap().unwrap_err().code, "changed");
