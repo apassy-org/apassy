@@ -297,3 +297,16 @@ fn revokes_a_link_if_the_vault_locks_during_send() {
     );
     assert!(f.fake.link_bodies().is_empty());
 }
+
+#[test]
+fn starts_the_owner_check_while_the_link_list_refreshes() {
+    let f = Fixture::new();
+    f.fake.slow_next_answers(LIST, 1, Duration::from_secs(2));
+    f.desk.refresh(&f.host).unwrap();
+    assert_eq!(f.desk.refresh(&f.host).unwrap_err().code, "busy");
+    let attempt = f.create();
+    f.pass(attempt);
+    assert_eq!(f.result(attempt)["outcome"], "created");
+    assert_eq!(f.fake.count(POST), 1);
+    assert_eq!(f.links()["connect"]["live"], 1);
+}
