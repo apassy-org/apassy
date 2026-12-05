@@ -28,6 +28,7 @@ public final class ItemEditModel: OwnerCheckHandling {
     @ObservationIgnored private var latestAttempt: UInt64?
     @ObservationIgnored private var sessionRead = 0
     @ObservationIgnored private var actionsRead = 0
+    @ObservationIgnored private let eventReload = CoreEventReload()
 
     private struct Pending {
         let token = UUID()
@@ -63,6 +64,7 @@ public final class ItemEditModel: OwnerCheckHandling {
     }
 
     public func stop() {
+        eventReload.cancel()
         ownerReader?.cancel()
         ownerReader = nil
         deselect()
@@ -111,10 +113,16 @@ public final class ItemEditModel: OwnerCheckHandling {
         }
     }
 
-    public func receive(_ event: CoreEvent) async {
+    @discardableResult
+    public func receive(_ event: CoreEvent) async -> Task<Void, Never>? {
+        guard event.topics.contains("session") || event.topics.contains("items") else { return nil }
+        return eventReload.schedule(event) { [weak self] in await self?.reload($0) }
+    }
+
+    private func reload(_ event: CoreEvent) async {
         let sessionChanged = event.topics.contains("session")
-        guard sessionChanged || event.topics.contains("items") else { return }
         if sessionChanged, !(await refreshSession()) { return }
+        guard !Task.isCancelled else { return }
         await refreshAttempt()
         await refreshActions()
     }

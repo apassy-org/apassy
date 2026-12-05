@@ -24,6 +24,7 @@ public final class AgentsModel: OwnerCheckHandling {
     @ObservationIgnored private var pollActive = false
     @ObservationIgnored private var pollAgain = false
     @ObservationIgnored private var reloadNumber = 0
+    @ObservationIgnored private let eventReload = CoreEventReload()
 
     public init(core: MacCore, simulated: Bool = false) {
         self.core = core
@@ -45,7 +46,18 @@ public final class AgentsModel: OwnerCheckHandling {
         }
     }
 
-    public func receive(_ event: CoreEvent) async {
+    public func stop() {
+        eventReload.cancel()
+        ownerReader?.cancel()
+    }
+
+    @discardableResult
+    public func receive(_ event: CoreEvent) async -> Task<Void, Never>? {
+        guard event.topics.contains("session") || event.topics.contains("agents") else { return nil }
+        return eventReload.schedule(event) { [weak self] in await self?.reloadForEvent($0) }
+    }
+
+    private func reloadForEvent(_ event: CoreEvent) async {
         if event.topics.contains("session") {
             if let session = try? await core.session(), session.state != .unlocked {
                 await dismissAdd()
@@ -53,11 +65,9 @@ public final class AgentsModel: OwnerCheckHandling {
                 detail = nil
                 selection = nil
             }
-            await reload()
-        } else if event.topics.contains("agents") {
-            await pollSetup()
-            await reload()
         }
+        if event.topics.contains("agents") { await pollSetup() }
+        await reload()
     }
 
     public func reload() async {
@@ -65,7 +75,7 @@ public final class AgentsModel: OwnerCheckHandling {
         let number = reloadNumber
         do {
             let list = try await core.agents()
-            guard number == reloadNumber else { return }
+            guard number == reloadNumber, !Task.isCancelled else { return }
             agents = list.agents
             hosts = list.hosts
             loaded = true
@@ -76,7 +86,7 @@ public final class AgentsModel: OwnerCheckHandling {
             }
             if let selection { await loadDetail(selection) }
         } catch {
-            guard number == reloadNumber else { return }
+            guard number == reloadNumber, !Task.isCancelled else { return }
             loaded = true
             agents = []
             hosts = []

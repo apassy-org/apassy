@@ -205,7 +205,7 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
         "sync" => wire(devices::sync(&*crate::lock_host(host)?)),
         "sync_now" => {
             let request: SyncNow = parse(input)?;
-            devices::sync_now(&*crate::lock_host(host)?, &request.vault)?;
+            devices::sync_now(|| crate::lock_host(host), &request.vault)?;
             Ok(empty())
         }
         "sync_passphrase" => {

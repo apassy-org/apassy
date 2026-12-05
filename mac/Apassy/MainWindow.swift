@@ -17,8 +17,7 @@ struct MainWindow: View {
     @FocusState private var credentialListFocused: Bool
     @State private var didFocusCredentialList = false
 
-    private struct SearchFilter: Hashable {
-        let query: String
+    private struct CredentialFilter: Equatable {
         let kind: CredentialKind?
         let folder: FolderFilter?
     }
@@ -27,12 +26,8 @@ struct MainWindow: View {
         columns
         .defaultFocus($credentialListFocused, true)
         .frame(minWidth: 700, minHeight: 450)
-        .searchable(
-            text: $model.query, placement: .toolbar,
-            prompt: "Search \(model.session?.vault?.name ?? "Personal")"
-        )
-        .task(id: SearchFilter(query: model.query, kind: model.kind, folder: model.folder)) {
-            await model.search()
+        .onChange(of: CredentialFilter(kind: model.kind, folder: model.folder)) {
+            Task { await model.search() }
         }
         .onChange(of: model.session?.state, initial: true) { _, state in
             showCreateVault = state == .noVault
@@ -76,22 +71,13 @@ struct MainWindow: View {
     @ViewBuilder private var columns: some View {
         switch route {
         case .credentials:
-            NavigationSplitView {
-                sidebar
-            } content: {
-                credentials
-                    .navigationTitle(model.folder?.name ?? Sidebar.categoryTitle(model.kind))
-                    #if DEBUG
-                    .navigationSubtitle(usesTemporaryData ? "Temporary data" : "")
-                    #endif
-                    .navigationSplitViewColumnWidth(DS.list)
-                    .toolbarBackgroundVisibility(hideToolbarBackground ? .hidden : .automatic, for: .windowToolbar)
-            } detail: {
-                if let item = model.selectedItem {
-                    DetailView(item: item, session: model)
-                } else {
-                    Color.clear
-                }
+            if model.session?.state == .unlocked {
+                credentialColumns.searchable(
+                    text: Binding(get: { model.query }, set: { model.setSearchQuery($0) }),
+                    placement: .toolbar, prompt: "Search \(model.session?.vault?.name ?? "Personal")"
+                )
+            } else {
+                credentialColumns
             }
         case .history:
             domainColumns(HistoryRoot(session: model, filter: historyFilter, routeSequence: historyRouteSequence))
@@ -99,6 +85,26 @@ struct MainWindow: View {
             domainColumns(AgentsRoot(session: model))
         case .sharing:
             domainColumns(SharingRoot(session: model))
+        }
+    }
+
+    private var credentialColumns: some View {
+        NavigationSplitView {
+            sidebar
+        } content: {
+            credentials
+                .navigationTitle(model.folder?.name ?? Sidebar.categoryTitle(model.kind))
+                #if DEBUG
+                .navigationSubtitle(usesTemporaryData ? "Temporary data" : "")
+                #endif
+                .navigationSplitViewColumnWidth(DS.list)
+                .toolbarBackgroundVisibility(hideToolbarBackground ? .hidden : .automatic, for: .windowToolbar)
+        } detail: {
+            if let item = model.selectedItem {
+                DetailView(item: item, session: model)
+            } else {
+                Color.clear
+            }
         }
     }
 

@@ -51,7 +51,7 @@ import Testing
     #expect(check.subject == "item")
     #expect(check.item == 12)
     #expect(model.status == .checking(check.attempt))
-    await model.receive(CoreEvent(topics: ["session"]))
+    await model.receive(CoreEvent(topics: ["session"]))?.value
     #expect(model.ownerCheck == check)
     #expect(model.status == .checking(check.attempt))
     let passphrase = VaultPassphrase(FakeTransport.fixturePassphrase)
@@ -61,7 +61,7 @@ import Testing
     }
     let first = try #require(model.revealed)
     #expect(first.hasValue("secret"))
-    await model.receive(CoreEvent(topics: ["session"]))
+    await model.receive(CoreEvent(topics: ["session"]))?.value
     #expect(model.revealed === first)
     #expect(first.withValue("secret") { $0.elementsEqual("synthetic-only".utf8) } == true)
     #expect(await clock.advance() == .seconds(30))
@@ -73,7 +73,7 @@ import Testing
     await model.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: secondCheck.checkID)
     let second = try #require(model.revealed)
     await transport.simulateAutoLock()
-    await model.receive(CoreEvent(topics: ["session"]))
+    await model.receive(CoreEvent(topics: ["session"]))?.value
     #expect(model.revealed == nil)
     #expect(!second.hasValue("secret"))
     _ = await clock.advance()
@@ -102,7 +102,7 @@ import Testing
     await fake.register(op: "item_attempt") { fake, _ in
         try fake.failure("not_found", "The credential action ended.")
     }
-    await model.receive(CoreEvent(topics: ["session"]))
+    await model.receive(CoreEvent(topics: ["session"]))?.value
     #expect(model.status == .idle)
 }
 

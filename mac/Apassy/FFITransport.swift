@@ -1,6 +1,7 @@
 import ApassyMacCoreFFI
 import ApassyMacKit
 import Foundation
+import os
 
 private final class EventBox: Sendable {
     let events: AsyncStream<String>.Continuation
@@ -28,8 +29,18 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
     let events: AsyncStream<String>
     let ownerChecks: AsyncStream<String>
 
-    private let queue = DispatchQueue(label: "com.wydrox.apassy.mac-core")
+    private let queue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.wydrox.apassy.mac-core"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 4
+        return queue
+    }()
     private let checkQueue = DispatchQueue(label: "com.wydrox.apassy.mac-core.owner-check")
+    private let admission = NSLock()
+    private let closeLock = NSLock()
+    // Admission protects this flag. The handle is freed only after both queues drain.
+    private var closing = false
     private var handle: OpaquePointer?
     private let context: Unmanaged<EventBox>
 
@@ -61,8 +72,10 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
     }
 
     func close() {
-        // Keep the check queue available until calls on the main queue finish.
-        queue.sync {
+        closeLock.withLock {
+            admission.withLock { closing = true }
+            // Keep the check queue available until accepted calls finish.
+            queue.waitUntilAllOperationsAreFinished()
             checkQueue.sync { freeHandle() }
         }
     }
@@ -78,15 +91,15 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
     }
 
     func call(_ request: CoreRequestBytes) async throws -> String {
-        try await call(request, on: queue, copy: Self.copyString)
+        try await call(request, copy: Self.copyString)
     }
 
     func finishOwnerCheck(_ request: CoreRequestBytes) async throws -> String {
-        try await call(request, on: checkQueue, copy: Self.copyString)
+        try await call(request, ownerCheck: true, copy: Self.copyString)
     }
 
     func callSecret(_ request: CoreRequestBytes) async throws -> SecretReply {
-        try await call(request, on: queue) { response in
+        try await call(request) { response in
             let bytes = UnsafeRawPointer(response).assumingMemoryBound(to: UInt8.self)
             return SecretReply(Array(UnsafeBufferPointer(start: bytes, count: strlen(response))))
         }
@@ -100,30 +113,50 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
     }
 
     private func call<Result: Sendable>(
-        _ request: CoreRequestBytes, on queue: DispatchQueue,
+        _ request: CoreRequestBytes, ownerCheck: Bool = false,
         copy: @escaping @Sendable (UnsafePointer<CChar>) throws -> Result
     ) async throws -> Result {
-        try await withCheckedThrowingContinuation { continuation in
-            queue.async { [self] in
-                do {
-                    guard let handle else {
-                        throw CoreError.transportFailed("The Apassy core is unavailable.")
-                    }
-                    let reply = try request.consume { buffer in
-                        let response = buffer.withMemoryRebound(to: CChar.self) {
-                            apassy_mac_call(handle, $0.baseAddress)
+        let discardIfCancelled = CoreRequestBytes.discardQueuedOnCancellation
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let run: @Sendable () -> Void = { [self] in
+                    do {
+                        if discardIfCancelled && cancelled.withLock({ $0 }) {
+                            throw CancellationError()
                         }
-                        guard let response else {
-                            throw CoreError.transportFailed("The core did not return a response.")
+                        guard let handle else {
+                            throw CoreError.transportFailed("The Apassy core is unavailable.")
                         }
-                        defer { apassy_mac_free_string(response) }
-                        return try copy(response)
+                        let reply = try request.consume { buffer in
+                            let response = buffer.withMemoryRebound(to: CChar.self) {
+                                apassy_mac_call(handle, $0.baseAddress)
+                            }
+                            guard let response else {
+                                throw CoreError.transportFailed("The core did not return a response.")
+                            }
+                            defer { apassy_mac_free_string(response) }
+                            return try copy(response)
+                        }
+                        continuation.resume(returning: reply)
+                    } catch {
+                        continuation.resume(throwing: error)
                     }
-                    continuation.resume(returning: reply)
-                } catch {
-                    continuation.resume(throwing: error)
+                }
+                if ownerCheck {
+                    checkQueue.async(execute: run)
+                } else {
+                    admission.withLock {
+                        if closing {
+                            continuation.resume(throwing: CoreError.transportFailed("The Apassy core is unavailable."))
+                        } else {
+                            queue.addOperation(run)
+                        }
+                    }
                 }
             }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
         }
     }
 }

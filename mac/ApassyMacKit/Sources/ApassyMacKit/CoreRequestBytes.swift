@@ -4,6 +4,8 @@ import Synchronization
 
 /// One request in a NUL-terminated buffer. Read it once and erase it after use.
 public final class CoreRequestBytes: Sendable {
+    @TaskLocal public static var discardQueuedOnCancellation = false
+
     private let storage: Mutex<[UInt8]>
 
     init(_ bytes: consuming [UInt8]) {

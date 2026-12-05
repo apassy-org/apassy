@@ -1528,6 +1528,13 @@ impl SyncWorker {
         self.shared.record(Instant::now(), id, sync, result);
     }
 
+    pub(crate) fn result_recorder(
+        &self,
+    ) -> impl FnOnce(&str, &VaultSync, &Result<SyncOutcome, SyncError>) + use<> {
+        let shared = Arc::clone(&self.shared);
+        move |id, sync, result| shared.record(Instant::now(), id, sync, result)
+    }
+
     /// A copy of the statuses.
     // moves into Host in S1
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]

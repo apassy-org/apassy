@@ -25,7 +25,11 @@ public final class SessionModel {
     @ObservationIgnored private var detailRead = 0
     @ObservationIgnored private var pendingSessionEvent = false
     @ObservationIgnored private var eventReader: Task<Void, Never>?
+    @ObservationIgnored private let eventReload = CoreEventReload()
+    @ObservationIgnored private var queryTask: Task<Void, Never>?
+    @ObservationIgnored private var queryDebouncing = false
     @ObservationIgnored private var lastActivity: TimeInterval?
+    private static var searchGeneration: UInt64 = 0
 
     public init(core: MacCore) {
         self.core = core
@@ -74,10 +78,27 @@ public final class SessionModel {
         Task { [core] in try? await core.activity() }
     }
 
+    public func setSearchQuery(_ query: String) {
+        guard query != self.query else { return }
+        self.query = query
+        queryTask?.cancel()
+        queryDebouncing = true
+        queryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(120)) }
+            catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.queryDebouncing = false
+            await self.search()
+            if !Task.isCancelled { self.queryTask = nil }
+        }
+    }
+
     public func search() async {
-        guard session?.state == .unlocked, !isWorking else { return }
+        guard !queryDebouncing, session?.state == .unlocked, !isWorking, !Task.isCancelled else { return }
         itemsRead += 1
+        Self.searchGeneration += 1
         let read = itemsRead
+        let generation = Self.searchGeneration
         let query = query
         let kind = kind
         let folder = folder
@@ -86,11 +107,13 @@ public final class SessionModel {
             if read == itemsRead { isLoadingItems = false }
         }
         do {
-            let results = try await core.items(query: query, kind: kind, folder: folder)
+            let results = try await core.items(query: query, kind: kind, folder: folder, generation: generation)
             guard read == itemsRead, self.query == query, self.kind == kind, self.folder == folder, !Task.isCancelled else { return }
             items = results
-            let current = results.first { $0.id == selection }
-            await select(current?.id ?? results.first?.id)
+            let current = results.first { $0.id == selection } ?? results.first
+            if selectedItem?.id != current?.id || selectedItem?.revision != current?.revision || selection != current?.id {
+                await select(current?.id)
+            }
         } catch {
             guard read == itemsRead, self.query == query, self.kind == kind, self.folder == folder, !Task.isCancelled else { return }
             await handleReadError(error)
@@ -123,16 +146,32 @@ public final class SessionModel {
             for await event in events {
                 guard let self, !Task.isCancelled else { return }
                 onEvent(event)
-                await receiveEvent(event)
+                receiveEvent(event)
             }
         }
         eventReader = reader
         return reader
     }
 
-    public func receiveEvent(_ json: String) async {
-        struct Event: Decodable { let topics: [String] }
-        guard let event = try? JSONDecoder().decode(Event.self, from: Data(json.utf8)) else { return }
+    public func stopEventReader() {
+        eventReader?.cancel()
+        eventReader = nil
+        eventReload.cancel()
+        cancelQuery()
+    }
+
+    @discardableResult
+    public func receiveEvent(_ json: String) -> Task<Void, Never>? {
+        guard let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(json.utf8)),
+              event.topics.contains(where: { ["session", "settings", "items"].contains($0) }) else { return nil }
+        if event.topics.contains("session"), isWorking {
+            pendingSessionEvent = true
+            return nil
+        }
+        return eventReload.schedule(event) { [weak self] in await self?.reload($0) }
+    }
+
+    private func reload(_ event: CoreEvent) async {
         if event.topics.contains("session") {
             if isWorking {
                 pendingSessionEvent = true
@@ -227,9 +266,16 @@ public final class SessionModel {
     }
 
     private func invalidateCredentialReads() {
+        cancelQuery()
         itemsRead += 1
         detailRead += 1
         isLoadingItems = false
+    }
+
+    private func cancelQuery() {
+        queryTask?.cancel()
+        queryTask = nil
+        queryDebouncing = false
     }
 
     private func handleReadError(_ error: any Error) async {

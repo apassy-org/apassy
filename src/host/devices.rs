@@ -792,28 +792,45 @@ pub fn sync(host: &Host) -> SyncSnapshot {
     SyncSnapshot { vaults }
 }
 
-pub fn sync_now(host: &Host, id: &str) -> Result<()> {
-    let session = VaultSession::open(host)?;
-    let sync = sync_target(host, &session, id)?;
-    let VaultSync::Folder(folder) = &sync else {
-        return Err(Error::new(
-            "unavailable",
-            "Sync Now is available for folder sync.",
-        ));
+pub fn sync_now<'a, E: From<Error>>(
+    lock_host: impl Fn() -> Result<MutexGuard<'a, Host>, E>,
+    id: &str,
+) -> Result<(), E> {
+    let (session, sync, op) = {
+        let host = lock_host()?;
+        let session = VaultSession::open(&host)?;
+        let sync = sync_target(&host, &session, id)?;
+        (session, sync, host.sync.worker.op_lock())
     };
-    let op = host.sync.worker.op_lock();
+    let VaultSync::Folder(folder) = &sync else {
+        return Err(Error::new("unavailable", "Sync Now is available for folder sync.").into());
+    };
     let _guard = sync_lock(&op)?;
-    let result = session.with(|vault| {
-        if matches!(
-            folder.status().map(|report| report.status),
-            Ok(FileStatus::NotDownloaded)
-        ) {
-            let _ = folder.request_download();
+    if matches!(
+        folder.status().map(|report| report.status),
+        Ok(FileStatus::NotDownloaded)
+    ) {
+        let _ = folder.request_download();
+    }
+    let result = sync.sync_shared(&session.slot, |vault| vault.epoch() == session.epoch);
+    let status = sync_status(&sync, &result);
+    let record = {
+        let host = lock_host()?;
+        if host.vault_list.current.as_deref() != Some(id)
+            || host.session.epoch() != Some(session.epoch)
+            || !host
+                .vault_sync_of(id)
+                .is_some_and(|target| target.same_as(&sync))
+        {
+            return Err(Error::changed().into());
         }
-        Ok(sync.sync(vault))
-    })?;
-    sync_result(host, id, &sync, &result);
-    result.map(|_| ()).map_err(Into::into)
+        apply_sync_status(&host, id, status);
+        host.sync.worker.result_recorder()
+    };
+    record(id, &sync, &result);
+    result
+        .map(|_| ())
+        .map_err(|error| Error::from(error).into())
 }
 
 pub fn sync_passphrase<'a, E: From<Error>>(
@@ -899,20 +916,24 @@ fn sync_lock(op: &Mutex<()>) -> Result<MutexGuard<'_, ()>> {
 }
 
 fn sync_result(host: &Host, id: &str, sync: &VaultSync, result: &Result<SyncOutcome, SyncError>) {
-    let worker = &host.sync.worker;
-    worker.record(id, sync, result);
-    worker.reset();
-    worker.set_status(
-        id,
-        match result {
-            Ok(_) => UiStatus::UpToDate(
-                sync.state()
-                    .ok()
-                    .flatten()
-                    .and_then(|state| state.last_sync_at),
-            ),
-            Err(error) => UiStatus::from_error(*error),
-        },
-    );
+    host.sync.worker.record(id, sync, result);
+    apply_sync_status(host, id, sync_status(sync, result));
+}
+
+fn sync_status(sync: &VaultSync, result: &Result<SyncOutcome, SyncError>) -> UiStatus {
+    match result {
+        Ok(_) => UiStatus::UpToDate(
+            sync.state()
+                .ok()
+                .flatten()
+                .and_then(|state| state.last_sync_at),
+        ),
+        Err(error) => UiStatus::from_error(*error),
+    }
+}
+
+fn apply_sync_status(host: &Host, id: &str, status: UiStatus) {
+    host.sync.worker.reset();
+    host.sync.worker.set_status(id, status);
     (host.waker)(Topic::Sync);
 }

@@ -98,9 +98,10 @@ extension MacCore {
         try await sharingCall(SharingRequest(op: "link_copy", uuid: uuid))
     }
 
-    func items(query: String, kind: CredentialKind?, folder: FolderFilter?) async throws -> [ItemSummary] {
-        guard let folder else { return try await items(query: query, kind: kind) }
-        let reply: ItemList = try await send(FolderItemsRequest(query: query, kind: kind, folder: folder.uuid))
+    func items(query: String, kind: CredentialKind?, folder: FolderFilter?, generation: UInt64) async throws -> [ItemSummary] {
+        let reply: ItemList = try await CoreRequestBytes.$discardQueuedOnCancellation.withValue(true) {
+            try await send(FolderItemsRequest(query: query, kind: kind, folder: folder?.uuid, searchGeneration: generation))
+        }
         return reply.items
     }
 
@@ -119,4 +120,10 @@ struct FolderItemsRequest: Codable, Sendable {
     let query: String
     let kind: CredentialKind?
     let folder: String?
+    let searchGeneration: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case op, query, kind, folder
+        case searchGeneration = "search_generation"
+    }
 }

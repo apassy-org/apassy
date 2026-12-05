@@ -21,7 +21,10 @@ struct AgentsRoot: View, AppDomain {
         await domain.model?.receive(event)
     }
 
-    static func stop() { domain.model = nil }
+    static func stop() {
+        domain.model?.stop()
+        domain.model = nil
+    }
 
     static func inject(_ context: DomainContext) -> some ViewModifier {
         AgentsEnvironment()
