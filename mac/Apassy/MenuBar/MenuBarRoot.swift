@@ -1,9 +1,12 @@
 import AppKit
 import ApassyMacKit
+import Carbon
 import SwiftUI
 
 struct MenuBarRoot: View, AppDomain {
     private static var menu: MenuModel?
+    private static var quickAccess: QuickAccessController?
+    private static var quickHotKey: GlobalHotKey?
     private static var midnightObserver: NSObjectProtocol?
     private static var screen: ScreenLockObserver?
     private static var panelReader: Task<Void, Never>?
@@ -11,6 +14,14 @@ struct MenuBarRoot: View, AppDomain {
     static func start(_ context: DomainContext) {
         let model = MenuModel(core: context.core)
         menu = model
+        let quick = QuickAccessController(session: context.session, core: context.core, router: context.router) {
+            MenuMainWindow.open?()
+        }
+        quickAccess = quick
+        quick.start()
+        quickHotKey = GlobalHotKey(keyCode: UInt32(kVK_Space), modifiers: UInt32(cmdKey | shiftKey), id: 2) {
+            [weak quick] in quick?.toggle()
+        }
         midnightObserver = NotificationCenter.default.addObserver(
             forName: .NSCalendarDayChanged, object: nil, queue: .main
         ) { [weak model] _ in
@@ -28,10 +39,16 @@ struct MenuBarRoot: View, AppDomain {
     }
 
     static func receive(_ event: CoreEvent) async {
+        await quickAccess?.receive(event)
         await menu?.receive(event)
     }
 
     static func stop() {
+        quickHotKey?.stop()
+        quickHotKey = nil
+        quickAccess?.stop()
+        quickAccess = nil
+        MenuMainWindow.open = nil
         panelReader?.cancel()
         panelReader = nil
         screen?.stop()
@@ -42,7 +59,7 @@ struct MenuBarRoot: View, AppDomain {
     }
 
     static func inject(_ context: DomainContext) -> some ViewModifier {
-        EmptyDomainModifier()
+        MenuMainWindow()
     }
 
     let session: SessionModel
@@ -64,7 +81,9 @@ struct MenuBarRoot: View, AppDomain {
         MenuWindowView(
             session: session, questions: questions, menu: menu,
             openMain: openMainWindow, openSettings: showSettings, settingsAvailable: SettingsRoot.isAvailable,
-            summon: summonQuestion, quit: { NSApplication.shared.terminate(nil) }
+            summon: summonQuestion, openDecision: openDecision,
+            showQuickAccess: showQuickAccess, quickAccessShortcut: Self.quickHotKey == nil ? nil : "⌘⇧Space",
+            quit: { NSApplication.shared.terminate(nil) }
         )
         .task { await menu.load() }
     }
@@ -80,8 +99,33 @@ struct MenuBarRoot: View, AppDomain {
         NSApplication.shared.activate()
     }
 
+    private func showQuickAccess() {
+        dismiss()
+        Task { Self.quickAccess?.show() }
+    }
+
+    private func openDecision(_ id: UInt64) {
+        dismiss()
+        router?.openHistory("entry=\(id)")
+    }
+
     private func showSettings() {
         dismiss()
         router?.openSettings(section: "")
+    }
+}
+
+private struct MenuMainWindow: ViewModifier {
+    static var open: (() -> Void)?
+    @Environment(\.openWindow) private var openWindow
+
+    func body(content: Content) -> some View {
+        content.onAppear {
+            let openWindow = openWindow
+            Self.open = {
+                openWindow(id: "main")
+                NSApplication.shared.activate()
+            }
+        }
     }
 }

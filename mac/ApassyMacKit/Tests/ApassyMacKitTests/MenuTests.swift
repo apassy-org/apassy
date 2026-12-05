@@ -8,11 +8,13 @@ import Testing
     }.appending(path: "docs/contracts/mac-core-v1/fixtures/menu.json")
     let fixtures = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: [String: Any]])
     let expectedSnapshots: [String: MenuSnapshot] = [
-        "menu_no_vault": MenuSnapshot(vault: nil, credentials: nil),
-        "menu_locked": MenuSnapshot(vault: .init(name: "Personal", state: .locked), credentials: nil),
-        "menu_unlocked": MenuSnapshot(vault: .init(name: "Personal", state: .unlocked), credentials: 1),
+        "menu_no_vault": MenuSnapshot(vault: nil, credentials: nil, today: []),
+        "menu_locked": MenuSnapshot(vault: .init(name: "Personal", state: .locked), credentials: nil, today: []),
+        "menu_unlocked": MenuSnapshot(vault: .init(name: "Personal", state: .unlocked), credentials: 1, today: []),
     ]
     var states: Set<MenuPanelState> = []
+    var checkedToday = false
+    var checkedSearch = false
     var snapshots: Set<String> = []
     for (name, fixture) in fixtures {
         let request = try #require(fixture["request"] as? [String: Any])
@@ -26,6 +28,22 @@ import Testing
             let state = try #require(MenuPanelState(rawValue: raw))
             try await core.panelPresence(state)
             states.insert(state)
+        } else if name == "quick_search_production" {
+            let query = try #require(request["query"] as? String)
+            let limit = try #require(request["limit"] as? Int)
+            let search = try await core.quickSearch(query: query, limit: limit)
+            #expect(search.vault == "Personal")
+            #expect(search.results.first?.production == true)
+            #expect(search.results.first?.copyLabel == "Copy Secret")
+            checkedSearch = true
+        } else if name == "menu_today" {
+            let since = try #require(request["since"] as? UInt64)
+            let snapshot = try await core.menu(since: since)
+            let entry = try #require(snapshot.today.first)
+            #expect(entry.id == 1)
+            #expect(entry.status.label == "Allowed automatically")
+            #expect(entry.credentials == ["Active key"])
+            checkedToday = true
         } else {
             let since = try #require(request["since"] as? UInt64)
             let expectation = try #require(expectedSnapshots[name])
@@ -33,6 +51,7 @@ import Testing
             snapshots.insert(name)
         }
     }
+    #expect(checkedToday && checkedSearch)
     #expect(snapshots == Set(expectedSnapshots.keys))
     #expect(states == Set(MenuPanelState.allCases))
 }
@@ -154,14 +173,201 @@ private actor DelayedMenuTransport: CoreTransport {
                 firstRead = continuation
                 record.yield(request.since)
             }
-            return #"{"ok":true,"result":{"vault":{"name":"Personal","state":"unlocked"},"credentials":6}}"#
+            return #"{"ok":true,"result":{"vault":{"name":"Personal","state":"unlocked"},"credentials":6,"today":[]}}"#
         }
         record.yield(request.since)
-        return #"{"ok":true,"result":{"vault":{"name":"Personal","state":"locked"},"credentials":null}}"#
+        return #"{"ok":true,"result":{"vault":{"name":"Personal","state":"locked"},"credentials":null,"today":[]}}"#
     }
 
     func finishFirstRead() {
         firstRead?.resume()
         firstRead = nil
+    }
+}
+
+@MainActor
+@Test func quickAccessDebouncesAndClampsSelection() async throws {
+    let transport = RecordingMenuTransport()
+    let model = QuickAccessModel(core: MacCore(transport: transport))
+    model.open()
+    await model.searchTask?.value
+    #expect(model.state == .results)
+    model.moveSelection(by: -1)
+    #expect(model.activeIndex == 0)
+    model.moveSelection(by: 100)
+    #expect(model.activeIndex == model.results.count - 1)
+
+    model.setQuery("absent")
+    model.setQuery("stri")
+    #expect(model.state == .searching)
+    await model.searchTask?.value
+    #expect(await transport.operations == ["quick_search", "quick_search"])
+    #expect(model.activeIndex == 0)
+    #expect(model.results.map(\.name) == ["Stripe test", "Stripe live"])
+    #expect(model.results.last?.production == true)
+
+    model.setQuery("absent")
+    await model.searchTask?.value
+    model.moveSelection(by: 1)
+    #expect(model.results.isEmpty && model.activeIndex == 0)
+    model.close()
+    #expect(model.state == .idle)
+}
+
+@MainActor
+@Test(arguments: [
+    (Session.State.locked, QuickAccessModel.State.locked),
+    (.noVault, .noVault),
+])
+func quickAccessShowsVaultState(state: Session.State, expected: QuickAccessModel.State) async {
+    let model = QuickAccessModel(core: MacCore(transport: FakeTransport(state: state)))
+    model.open()
+    await model.searchTask?.value
+    #expect(model.state == expected)
+    #expect(model.results.isEmpty)
+}
+
+@MainActor
+@Test func quickAccessCopiesOnlyTheVisibleLoginUsername() async {
+    let model = QuickAccessModel(core: MacCore(transport: FakeTransport(state: .unlocked)))
+    model.open()
+    model.setQuery("GitHub")
+    await model.searchTask?.value
+    var wroteUsername = false
+    await model.copyUsername { username in
+        wroteUsername = username == model.activeResult?.username && !username.isEmpty
+        return wroteUsername
+    }
+    #expect(wroteUsername)
+    #expect(model.state == .copied(nil))
+}
+
+@MainActor
+@Test func quickAccessUsesItemCopyAndCancelsTheCheckOnClose() async throws {
+    let transport = FakeTransport(state: .unlocked)
+    let core = MacCore(transport: transport)
+    let model = QuickAccessModel(core: core)
+    let observer = core.ownerChecks
+    var events = observer.makeAsyncIterator()
+    model.start()
+    defer { model.stop() }
+    model.open()
+    model.setQuery("Stripe test")
+    await model.searchTask?.value
+    await model.copyPrimary()
+    let first = try await nextItemCheck(&events)
+    for _ in 0..<100 where model.itemEdit.ownerCheck == nil { await Task.yield() }
+    #expect(model.state == .checking(first))
+    await model.receive(CoreEvent(topics: ["session"]))
+    await model.searchTask?.value
+    #expect(model.state == .checking(first))
+    #expect(model.activeResult?.name == "Stripe test")
+    await model.itemEdit.submitOwnerCheck(
+        passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: first.checkID
+    )
+    #expect(model.state == .copied(30))
+
+    await model.copyPrimary()
+    let second = try await nextItemCheck(&events)
+    for _ in 0..<100 where model.itemEdit.ownerCheck == nil { await Task.yield() }
+    #expect(model.state == .checking(second))
+    await model.itemEdit.cancel(checkID: second.checkID)
+    #expect(model.state == .results)
+    #expect(model.isOpen)
+
+    await model.copyPrimary()
+    let third = try await nextItemCheck(&events)
+    for _ in 0..<100 where model.itemEdit.ownerCheck == nil { await Task.yield() }
+    #expect(model.state == .checking(third))
+    model.close()
+    #expect(model.state == .idle)
+    var attempt = try await core.itemAttempt(third.attempt)
+    for _ in 0..<100 where attempt.state == .checking { attempt = try await core.itemAttempt(third.attempt) }
+    #expect(attempt.state == .failed)
+    #expect(attempt.clearIn == nil)
+}
+
+@MainActor
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+func quickAccessDropsPendingCopyWhenTheVaultSessionEnds(locked: Bool) async throws {
+    let transport = FakeTransport(state: .unlocked)
+    let core = MacCore(transport: transport)
+    let model = QuickAccessModel(core: core)
+    var events = core.ownerChecks.makeAsyncIterator()
+    model.start()
+    defer { model.stop() }
+    model.open()
+    model.setQuery("Stripe test")
+    await model.searchTask?.value
+    await model.copyPrimary()
+    let check = try await nextItemCheck(&events)
+    for _ in 0..<100 where model.itemEdit.ownerCheck == nil { await Task.yield() }
+    #expect(model.state == .checking(check))
+
+    await transport.register(op: "quick_search") { fake, _ in
+        if locked { return try fake.failure("locked", "Unlock the vault first.") }
+        return try fake.success(QuickSearch(vault: "Personal", session: "new-session", results: []))
+    }
+    await model.receive(CoreEvent(topics: ["session"]))
+    await model.searchTask?.value
+    #expect(model.state == (locked ? .locked : .results))
+    #expect(model.itemEdit.ownerCheck == nil)
+    #expect(model.results.isEmpty)
+    var attempt = try await core.itemAttempt(check.attempt)
+    for _ in 0..<100 where attempt.state == .checking { attempt = try await core.itemAttempt(check.attempt) }
+    #expect(attempt.state == .failed)
+}
+
+private func nextItemCheck(_ events: inout AsyncStream<String>.Iterator) async throws -> OwnerCheck {
+    while let json = await events.next() {
+        let event = try JSONDecoder().decode(OwnerCheckEvent.self, from: Data(json.utf8))
+        if case .check(let check) = event, check.subject == "item" { return check }
+    }
+    throw CoreError.notFound
+}
+
+@MainActor
+@Test(.timeLimit(.minutes(1)))
+func quickAccessDropsAnInFlightSearchReply() async {
+    let transport = DelayedQuickSearchTransport()
+    var delayed = transport.started.makeAsyncIterator()
+    let model = QuickAccessModel(core: MacCore(transport: transport), waitForDebounce: {})
+    model.open()
+    await model.searchTask?.value
+
+    model.setQuery("Stripe test")
+    _ = await delayed.next()
+    let older = model.searchTask
+    model.setQuery("Stripe live")
+    await model.searchTask?.value
+    await transport.finishFirstSearch()
+    await older?.value
+    #expect(model.results.map(\.name) == ["Stripe live"])
+}
+
+private actor DelayedQuickSearchTransport: CoreTransport {
+    let events = AsyncStream<String> { $0.finish() }
+    let started: AsyncStream<Void>
+    private let signal: AsyncStream<Void>.Continuation
+    private let fake = FakeTransport(state: .unlocked)
+    private var firstSearch: CheckedContinuation<Void, Never>?
+
+    init() { (started, signal) = AsyncStream.makeStream() }
+
+    func call(_ bytes: CoreRequestBytes) async throws -> String {
+        let data = try bytes.consume { Data($0.dropLast()) }
+        let request = try JSONDecoder().decode(QuickSearchRequest.self, from: data)
+        if request.query == "Stripe test" {
+            await withCheckedContinuation { continuation in
+                firstSearch = continuation
+                signal.yield()
+            }
+        }
+        return try await fake.call(CoreRequestBytes(Array(data) + [0]))
+    }
+
+    func finishFirstSearch() {
+        firstSearch?.resume()
+        firstSearch = nil
     }
 }

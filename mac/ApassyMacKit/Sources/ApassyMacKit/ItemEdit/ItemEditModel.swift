@@ -105,8 +105,7 @@ public final class ItemEditModel: OwnerCheckHandling {
                 if pending?.token == token { await cancel(checkID: nil) }
             }
         } else {
-            let attempt = reset()
-            if let attempt {
+            if let attempt = reset() {
                 Task { [core] in try? await core.itemCancel(attempt) }
             }
         }
@@ -183,7 +182,11 @@ public final class ItemEditModel: OwnerCheckHandling {
     }
 
     public func copy(id: Int64, revision: UInt64, field: String) async {
-        await perform(ItemRequest(op: "item_copy", id: id, revision: revision, field: field))
+        await copy(id: id, revision: revision, field: field, session: nil)
+    }
+
+    func copy(id: Int64, revision: UInt64, field: String, session: String?) async {
+        await perform(ItemRequest(op: "item_copy", id: id, revision: revision, field: field, session: session))
     }
 
     public func copyCode(id: Int64, field: String) async {

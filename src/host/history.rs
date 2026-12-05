@@ -488,7 +488,7 @@ fn matches_epoch(slot: &SharedVault, epoch: [u8; 32]) -> bool {
         .is_some_and(|vault| vault.epoch() == epoch && !vault.is_locked())
 }
 
-fn local_outcome(outcome: LogOutcome) -> LogOutcome {
+pub(crate) fn local_outcome(outcome: LogOutcome) -> LogOutcome {
     let this_mac = concat!("this ", crate::computer!());
     match &outcome {
         LogOutcome::AllowedOn(device) if device.eq_ignore_ascii_case(this_mac) => {

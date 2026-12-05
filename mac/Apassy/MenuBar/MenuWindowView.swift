@@ -9,6 +9,9 @@ struct MenuWindowView: View {
     let openSettings: () -> Void
     let settingsAvailable: Bool
     let summon: (UInt64) -> Void
+    let openDecision: (UInt64) -> Void
+    let showQuickAccess: () -> Void
+    let quickAccessShortcut: String?
     let quit: () -> Void
 
     var body: some View {
@@ -17,13 +20,7 @@ struct MenuWindowView: View {
                 vaultRow(vault.name)
             }
             if !questions.waiting.isEmpty {
-                Text("Waiting")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, DS.s2)
-                    .padding(.top, DS.s2)
-                    .padding(.bottom, DS.s0_5)
-                    .accessibilityAddTraits(.isHeader)
+                heading("Waiting")
                 ScrollView {
                     VStack(spacing: 0) {
                         ForEach(questions.waiting) { question in requestRow(question) }
@@ -32,9 +29,16 @@ struct MenuWindowView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxHeight: 240)
             }
+            if session.session?.state == .unlocked,
+               let snapshot = menu.snapshot, snapshot.vault?.name == session.session?.vault?.name,
+               !snapshot.today.isEmpty {
+                heading("Today")
+                ForEach(snapshot.today) { decisionRow($0) }
+            }
             if session.session?.vault != nil || !questions.waiting.isEmpty {
                 divider
             }
+            actionRow("Quick Access", shortcut: quickAccessShortcut, action: showQuickAccess)
             actionRow("Open Apassy", action: openMain)
             actionRow("Settings…", shortcut: "⌘,", action: openSettings)
                 .disabled(!settingsAvailable)
@@ -119,6 +123,46 @@ struct MenuWindowView: View {
         .accessibilityElement(children: .combine)
     }
 
+    private func heading(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, DS.s2)
+            .padding(.top, DS.s2)
+            .padding(.bottom, DS.s0_5)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func decisionRow(_ decision: TodayEntry) -> some View {
+        let identity = ([decision.agent].compactMap { $0 } + decision.credentials).filter { !$0.isEmpty }
+        let title = identity.isEmpty ? "Decision" : identity.joined(separator: " · ")
+        let status = decision.status
+        let time = Date(timeIntervalSince1970: decision.at).formatted(.dateTime.hour().minute())
+        let dot: Color = switch status.tone {
+        case .success: .green
+        case .warning: .orange
+        case .neutral: .secondary
+        case .production: .red
+        }
+        return MenuRow(action: { openDecision(decision.id) }) {
+            HStack(spacing: DS.s3) {
+                Tile(icon: "terminal", size: 28)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(title).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                    HStack(spacing: DS.s1_5) {
+                        Circle().fill(dot).frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                        Text("\(status.label) · \(time)").foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .font(.callout)
+                }
+            }
+            .padding(.vertical, DS.s1)
+        }
+        .accessibilityLabel([title, status.label, time].joined(separator: ", "))
+    }
+
     private var divider: some View {
         Divider().padding(.vertical, DS.s1_5).padding(.horizontal, DS.s2)
     }
@@ -150,7 +194,8 @@ private struct MenuWindowPreview: View {
     var body: some View {
         MenuWindowView(
             session: session, questions: questions, menu: menu,
-            openMain: {}, openSettings: {}, settingsAvailable: false, summon: { _ in }, quit: {}
+            openMain: {}, openSettings: {}, settingsAvailable: false, summon: { _ in },
+            openDecision: { _ in }, showQuickAccess: {}, quickAccessShortcut: "⌘⇧Space", quit: {}
         )
         .task {
             await session.load()

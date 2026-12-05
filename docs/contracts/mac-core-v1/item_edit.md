@@ -13,7 +13,7 @@ the active vault session.
 | `item_environment` | `id`, `revision`, `environment` | Attempt |
 | `item_reveal` | `id`, `revision` | Owner-check attempt |
 | `item_revealed` | `attempt` | `id`, `seconds`, `values` |
-| `item_copy` | `id`, `revision`, `field` | Owner-check attempt |
+| `item_copy` | `id`, `revision`, `field`, optional `session` | Owner-check attempt |
 | `item_code_copy` | `id`, `field` | Owner-check attempt |
 | `item_archive` | `id`, `revision` | Empty object |
 | `item_unarchive` | `id` | Owner-check attempt |
@@ -62,6 +62,9 @@ number of seconds before the scheduled clipboard clear in `clear_in`.
 operation can return secret values. Read the reply with `callSecret`.
 The core discards the reveal after the take. The client clears its display
 when the time expires, the item changes, or the vault session ends.
+
+Quick Access sends the session identifier from [`quick_search`](menu.md)
+with the copy request. The core returns `conflict` if the vault session changed.
 
 Copy Secret clears its exact write after 30 seconds. Copy Code clears its
 write when the code changes, with a minimum of 10 seconds and a maximum of

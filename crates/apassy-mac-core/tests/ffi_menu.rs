@@ -15,8 +15,9 @@ use apassy::broker::model_server::{BouncerSettings, SETTINGS_FILE, StartMode};
 use apassy::contracts::CredentialKind;
 use apassy::owner::owner_store::ENDED_BY_SWITCH;
 use apassy::vault::{
-    ActivityDecision, AgentToken, Declaration, Environment, ExecMode, Field, ItemDraft,
-    Reversibility, RiskLevel, Scope, SecretValue, Vault,
+    ActivityDecision, AgentToken, DecidedBy, DecisionEntry, Declaration, Environment, ExecMode,
+    Field, ItemDraft, LoggedDecision, RequestSource, Reversibility, RiskLevel, Scope, SecretValue,
+    Vault,
 };
 use apassy_mac_core::{
     ApassyMac, apassy_mac_call, apassy_mac_free, apassy_mac_free_string, apassy_mac_new,
@@ -296,6 +297,145 @@ fn menu_counts_only_active_credentials_when_unlocked() {
     check("menu_locked");
     client.ok(json!({"op":"unlock","passphrase":PASS}));
     check("menu_unlocked");
+}
+
+#[test]
+fn today_uses_the_timestamp_and_returns_at_most_five_decisions() {
+    let dir = test_directory();
+    let path = dir.path().join("Personal.apassy");
+    let mut vault = Vault::create(&path, PASS).unwrap();
+    vault.unlock(PASS).unwrap();
+    let active = add_key(&mut vault, "Active key");
+    let (agent, _) = vault.register_agent("Test agent").unwrap();
+    let since = 1764802800;
+    let mut entry = DecisionEntry {
+        at: since,
+        agent_id: agent.id,
+        agent_name: agent.name,
+        project_dir: String::new(),
+        cwd_rel: String::new(),
+        items: vec![active],
+        user_request: String::new(),
+        user_request_source: RequestSource::Host,
+        command: Vec::new(),
+        purpose: String::new(),
+        env_names: Vec::new(),
+        declarations: Vec::new(),
+        rule_flags: Vec::new(),
+        known_safe: false,
+        model_facts: Vec::new(),
+        pattern: String::new(),
+        grant_asks: false,
+        asked: false,
+        decision: LoggedDecision::Allow,
+        decided_by: DecidedBy::Rule,
+        remembered: false,
+        policy: String::new(),
+        note: String::new(),
+        instruction: String::new(),
+    };
+    vault.record_decision(&entry).unwrap();
+    for offset in [-2, -1, -7, -3, -6, -5, -4] {
+        entry.at = since.checked_add_signed(offset).unwrap();
+        vault.record_decision(&entry).unwrap();
+    }
+    drop(vault);
+    let client = Client::new(dir.path(), false);
+    let fixtures = fixtures();
+    let check = |name| {
+        let fixture: &Value = &fixtures[name];
+        assert_eq!(
+            client.call(&fixture["request"]),
+            fixture["response"],
+            "{name}"
+        );
+    };
+    client.ok(json!({"op":"vault_open","path":path}));
+    check("menu_locked");
+    client.ok(json!({"op":"unlock","passphrase":PASS}));
+    check("menu_today");
+
+    let today = client.ok(json!({"op":"menu","since":since - 7}));
+    let times: Vec<_> = today["today"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["at"].as_u64().unwrap())
+        .collect();
+    assert_eq!(times, [0, 1, 2, 3, 4].map(|offset| since - offset));
+    let today = client.ok(json!({"op":"menu","since":since - 1}));
+    assert_eq!(today["today"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn quick_search_returns_only_active_metadata() {
+    let dir = test_directory();
+    let path = dir.path().join("Personal.apassy");
+    let mut vault = Vault::create(&path, PASS).unwrap();
+    vault.unlock(PASS).unwrap();
+    let key = add_key(&mut vault, "Production key");
+    vault.set_env_binding(key, "TEST_KEY", "token").unwrap();
+    vault
+        .set_declaration_environment(key, Environment::Production)
+        .unwrap();
+    let archived = add_key(&mut vault, "Archived key");
+    vault.set_archived(archived, true).unwrap();
+    for (title, username, hidden) in [
+        ("Public login", "test@example.test", false),
+        ("Hidden username login", SECRET, true),
+    ] {
+        vault
+            .add(ItemDraft {
+                title: title.into(),
+                kind: CredentialKind::Login,
+                notes: String::new(),
+                tags: Vec::new(),
+                fields: vec![
+                    Field {
+                        name: "username".into(),
+                        value: SecretValue::new(username.into()),
+                        secret: hidden,
+                    },
+                    Field {
+                        name: "password".into(),
+                        value: SecretValue::new(SECRET.into()),
+                        secret: true,
+                    },
+                ],
+            })
+            .unwrap();
+    }
+    drop(vault);
+
+    let client = Client::new(dir.path(), false);
+    let cases = fixtures();
+    let case = &cases["quick_search_production"];
+    assert_eq!(client.call(&case["request"])["error"]["code"], "no_vault");
+    client.ok(json!({"op":"vault_open","path":path}));
+    assert_eq!(client.call(&case["request"])["error"]["code"], "locked");
+    client.ok(json!({"op":"unlock","passphrase":PASS}));
+
+    let mut reply = client.call(&case["request"]);
+    let session = reply["result"]["session"].as_str().unwrap();
+    assert_eq!(session.len(), 64);
+    reply["result"]["session"] = json!("synthetic-session");
+    assert_eq!(reply, case["response"]);
+
+    let results = client.ok(json!({"op":"quick_search","query":""}));
+    let rows = results["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1]["username"], "test@example.test");
+    assert_eq!(rows[1]["copy_label"], "Copy Password");
+    assert_eq!(rows[2]["username"], Value::Null);
+
+    for request in [
+        json!({"op":"quick_search","query":"","limit":0}),
+        json!({"op":"quick_search","query":"","limit":21}),
+        json!({"op":"quick_search","query":"","limit":null}),
+        json!({"op":"quick_search","query":"","passphrase":"synthetic-only"}),
+    ] {
+        assert_eq!(client.call(&request)["error"]["code"], "invalid_input");
+    }
 }
 
 #[test]
