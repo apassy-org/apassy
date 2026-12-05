@@ -17,6 +17,7 @@ public final class SharingModel: OwnerCheckHandling {
     public private(set) var isSending = false
     public private(set) var isStarting = false
     public private(set) var inspectedItem: Int64?
+    public private(set) var membershipRevision = 0
 
     @ObservationIgnored private let core: MacCore
     @ObservationIgnored private var ownerReader: Task<Void, Never>?
@@ -68,6 +69,7 @@ public final class SharingModel: OwnerCheckHandling {
         } else if !event.topics.contains("items") && !event.topics.contains("settings") && !event.topics.contains("sync") {
             return
         }
+        membershipRevision += 1
         await refreshAttempt()
         await reloadFolders()
         await reloadSheet()
@@ -177,16 +179,30 @@ public final class SharingModel: OwnerCheckHandling {
         }
     }
 
+    public func moveSource(id: Int64, within folder: String?) async throws -> String? {
+        guard let folder else { return nil }
+        let before = generation
+        let folders = try await core.itemFolders(id)
+        guard generation == before, !Task.isCancelled else { throw CoreError.cancelled }
+        if folders.contains(where: { $0.uuid == folder }) { return folder }
+        if let source = folders.first(where: { membership in
+            tree?.path(to: membership.uuid).contains { $0.uuid == folder } == true
+        }) {
+            return source.uuid
+        }
+        throw SharingFailure(code: "conflict", message: "The folders changed elsewhere. Try again.")
+    }
+
+    public func reportFolderError(_ error: any Error) {
+        if (error as? CoreError) != .cancelled { self.error = error.localizedDescription }
+    }
+
     public func moveItems(_ ids: [Int64], from: String?, to: String, undoManager: UndoManager?) async {
         let before = generation
         var changes: [FolderChange] = []
         do {
             for id in ids {
-                let folders = try await core.itemFolders(id)
-                let source = from.flatMap { uuid in
-                    folders.first(where: { $0.uuid == uuid })?.uuid
-                        ?? folders.first { folder in tree?.path(to: folder.uuid).contains { $0.uuid == uuid } == true }?.uuid
-                }
+                let source = try await moveSource(id: id, within: from)
                 changes.append(.move(id: id, from: source, to: to))
             }
             guard before == generation else { return }

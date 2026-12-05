@@ -11,7 +11,7 @@ struct ShareSheet: View {
     @State private var addresses = ""
     @State private var expiry: LinkOptions.Expiry = .week
     @State private var oneTime = false
-    @State private var copied = false
+    @State private var copyFeedback = LinkCopyFeedback()
 
     private var title: String { "Share \(subject.name)" }
 
@@ -60,7 +60,7 @@ struct ShareSheet: View {
                 if let created {
                     Section {
                         Label {
-                            Text(copied ? "Link copied. Clears in 2 minutes." : "Link ready")
+                            Text(copyFeedback.isVisible ? "Link copied. Clears in 2 minutes." : "Link ready")
                         } icon: {
                             Icon(name: "circle-check").foregroundStyle(Color.successText)
                         }
@@ -113,6 +113,7 @@ struct ShareSheet: View {
         }
         .frame(width: DS.sheet, height: 480)
         .interactiveDismissDisabled(model.isWorking)
+        .task(id: copyFeedback.expiresAt) { await copyFeedback.clearAfterExpiry() }
         .task(id: subject.id) { await model.openSheet(target: subject.target) }
         .onExitCommand {
             if model.attempt?.state == .checking {
@@ -165,7 +166,7 @@ struct ShareSheet: View {
                 Spacer()
                 if let created {
                     Button("Copy Link") {
-                        Task { copied = await copyPublicLink(created, model: model) }
+                        Task { await copyFeedback.copy(created, model: model) }
                     }
                     PrimaryButton(title: "Done") { dismiss() }
                 } else if model.attempt?.state == .checking {

@@ -85,6 +85,40 @@ struct SharingTests {
         #expect(session.items.isEmpty)
     }
 
+    @Test func movesFromTheFilteredSubtreeAndKeepsOtherMemberships() async throws {
+        let core = MacCore(transport: FakeTransport(state: .unlocked))
+        let model = SharingModel(core: core)
+        let item = try #require(try await core.items().first)
+        let work = try await model.createFolder(name: "Work", parent: nil)
+        let billing = try await model.createFolder(name: "Billing", parent: work)
+        let destination = try await model.createFolder(name: "Ops", parent: nil)
+        let personal = try await model.createFolder(name: "Personal", parent: nil)
+        _ = try await core.changeItemFolders([.add(id: item.id, to: billing)])
+        _ = try await core.changeItemFolders([.add(id: item.id, to: personal)])
+
+        let source = try await model.moveSource(id: item.id, within: work)
+        #expect(source == billing)
+        let before = try await core.itemFolders(item.id)
+        #expect(!before.contains { $0.uuid == work })
+
+        await model.moveItems([item.id], from: work, to: destination, undoManager: nil)
+        #expect(Set(try await core.itemFolders(item.id).map(\.uuid)) == [destination, personal])
+        await model.moveItems([item.id], from: work, to: billing, undoManager: nil)
+        #expect(model.error == "The folders changed elsewhere. Try again.")
+        #expect(Set(try await core.itemFolders(item.id).map(\.uuid)) == [destination, personal])
+    }
+
+    @Test func usesDirectMembershipBeforeAChildFolder() async throws {
+        let core = MacCore(transport: FakeTransport(state: .unlocked))
+        let model = SharingModel(core: core)
+        let item = try #require(try await core.items().first)
+        let work = try await model.createFolder(name: "Work", parent: nil)
+        let billing = try await model.createFolder(name: "Billing", parent: work)
+        _ = try await core.changeItemFolders([.add(id: item.id, to: billing)])
+        _ = try await core.changeItemFolders([.add(id: item.id, to: work)])
+        #expect(try await model.moveSource(id: item.id, within: work) == work)
+    }
+
     private func wait(_ condition: () async throws -> Bool) async throws {
         for _ in 0..<100 {
             if try await condition() { return }

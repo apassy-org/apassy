@@ -17,6 +17,7 @@ struct ApassyApp: App {
         }
         .defaultSize(width: 840, height: 560)
         .commands {
+            NewCredentialCommands()
             CommandGroup(after: .newItem) {
                 Button("Lock Vault") {
                     Task { await model.lock() }

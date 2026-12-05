@@ -4,6 +4,7 @@ import SwiftUI
 struct ItemFolderMenu: View {
     let id: Int64
     var folder: FolderFilter?
+    var isDirectMember: Bool?
 
     @Environment(SharingModel.self) private var model: SharingModel?
     @Environment(SharingPresentation.self) private var presentation: SharingPresentation?
@@ -12,10 +13,17 @@ struct ItemFolderMenu: View {
     var body: some View {
         if let model, let presentation, model.tree?.folders.isEmpty == false {
             Button("Move to Folder…") {
-                presentation.sheet = .folder(.moveItem(id, from: folder?.uuid))
+                Task {
+                    do {
+                        let source = try await model.moveSource(id: id, within: folder?.uuid)
+                        presentation.sheet = .folder(.moveItem(id, from: source))
+                    } catch {
+                        model.reportFolderError(error)
+                    }
+                }
             }
             Button("Add to Folder…") { presentation.sheet = .folder(.addItem(id)) }
-            if let folder {
+            if let folder, isDirectMember ?? (model.inspectedItem == id && model.itemFolders.contains { $0.uuid == folder.uuid }) {
                 Button("Remove from This Folder") {
                     Task { await model.change([.remove(id: id, from: folder.uuid)], undoManager: undoManager) }
                 }

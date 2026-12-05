@@ -36,7 +36,7 @@ struct AccessSection: View {
 struct PublicLinkAccessRow: View {
     let row: LinkRow
     let model: SharingModel
-    @State private var copied = false
+    @State private var copyFeedback = LinkCopyFeedback()
 
     private var expiryDate: String {
         EffectSentence.date(Date(timeIntervalSince1970: TimeInterval(row.expiresAt)))
@@ -55,13 +55,13 @@ struct PublicLinkAccessRow: View {
             Tile(icon: "link").accessibilityHidden(true)
             VStack(alignment: .leading, spacing: DS.s0_5) {
                 Text(audience).lineLimit(1).help(audience)
-                Text(copied ? "Link copied. Clears in 2 minutes." : "Until \(expiryDate) · \(opens)")
+                Text(copyFeedback.isVisible ? "Link copied. Clears in 2 minutes." : "Until \(expiryDate) · \(opens)")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: DS.s1)
             IconButton(icon: "copy", label: "Copy link") {
-                Task { copied = await copyPublicLink(row.uuid, model: model) }
+                Task { await copyFeedback.copy(row.uuid, model: model) }
             }
             if row.mine {
                 Button("Revoke Link", role: .destructive) {
@@ -71,14 +71,31 @@ struct PublicLinkAccessRow: View {
             }
         }
         .disabled(model.isWorking)
+        .task(id: copyFeedback.expiresAt) { await copyFeedback.clearAfterExpiry() }
     }
 }
 
-@MainActor
-func copyPublicLink(_ uuid: String, model: SharingModel) async -> Bool {
-    guard await model.copy(uuid) else { return false }
-    AccessibilityNotification.Announcement("Link copied. Clears in 2 minutes.").post()
-    return true
+@MainActor @Observable
+final class LinkCopyFeedback {
+    private(set) var expiresAt: ContinuousClock.Instant?
+
+    var isVisible: Bool { expiresAt != nil }
+
+    func copy(_ uuid: String, model: SharingModel) async {
+        guard await model.copy(uuid) else { return }
+        expiresAt = .now.advanced(by: .seconds(120))
+        AccessibilityNotification.Announcement("Link copied. Clears in 2 minutes.").post()
+    }
+
+    func clearAfterExpiry() async {
+        guard let deadline = expiresAt else { return }
+        do {
+            try await Task.sleep(until: deadline, clock: .continuous)
+            if !Task.isCancelled, expiresAt == deadline { expiresAt = nil }
+        } catch {
+            // A new copy or a closed view cancels this timer.
+        }
+    }
 }
 
 #if DEBUG

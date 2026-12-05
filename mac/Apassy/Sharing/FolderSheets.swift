@@ -10,6 +10,11 @@ struct FolderSheet: View {
         case moveItem(Int64, from: String?)
         case addItem(Int64)
 
+        var icon: String {
+            if case .create = self { return "folder-plus" }
+            return "folder"
+        }
+
         var title: String {
             switch self {
             case .create: "New Folder"
@@ -58,7 +63,7 @@ struct FolderSheet: View {
                     Label {
                         Text(action.title).font(.system(size: 16, weight: .semibold))
                     } icon: {
-                        Tile(icon: "folder-plus", size: DS.lead)
+                        Tile(icon: action.icon, size: DS.lead)
                     }
                     .textCase(nil)
                 }

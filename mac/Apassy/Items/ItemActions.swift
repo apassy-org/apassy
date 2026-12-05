@@ -81,6 +81,22 @@ extension EnvironmentValues {
     @Entry var newCredential: Binding<Bool>? = nil
 }
 
+extension FocusedValues {
+    @Entry var newCredentialCommand: Binding<Bool>? = nil
+}
+
+struct NewCredentialCommands: Commands {
+    @FocusedValue(\.newCredentialCommand) private var showsSheet
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("New Credential…") { showsSheet?.wrappedValue = true }
+                .keyboardShortcut("n")
+                .disabled(showsSheet == nil)
+        }
+    }
+}
+
 struct NewCredentialControl: ViewModifier {
     let session: SessionModel
 
@@ -95,12 +111,12 @@ struct NewCredentialControl: ViewModifier {
     func body(content: Content) -> some View {
         content
             .environment(\.newCredential, canCreate ? $showsSheet : nil)
+            .focusedSceneValue(\.newCredentialCommand, canCreate ? $showsSheet : nil)
             .toolbar {
                 if model != nil {
                     ToolbarItem {
                         Menu {
                             Button("New Credential…") { showsSheet = true }
-                                .keyboardShortcut("n")
                             if let sharing {
                                 Button("New Folder…") { sharing.sheet = .folder(.create(parent: nil)) }
                             }
