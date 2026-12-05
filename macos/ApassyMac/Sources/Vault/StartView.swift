@@ -600,9 +600,7 @@ struct VaultSwitcherMenu: View {
 
     var body: some View {
         let vaults = model.state?.start?.vaults ?? []
-        VStack(alignment: .leading, spacing: 0) {
-            menu(vaults)
-        }
+        menu(vaults)
     }
 
     @ViewBuilder
@@ -626,13 +624,25 @@ struct VaultSwitcherMenu: View {
             Divider()
             Button("Lock “\(model.state?.vaultName ?? "Vault")”") { Task { await model.runState("lock") } }
         } label: {
-            Text(model.state?.vaultName ?? "Vault").font(.callout.weight(.medium)).lineLimit(1)
+            // Name and place in one label: both lines start at the same edge, and the whole
+            // block opens the menu (a borderless menu indented only its own title).
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 3) {
+                    Text(model.state?.vaultName ?? "Vault").font(.callout.weight(.medium)).lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                Text("On this Mac").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.visible)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         // Not `fixedSize`: a long vault name widened the sidebar past its column.
         .fixedSize(horizontal: false, vertical: true)
         .help("Switch vaults or lock. The open vault locks first.")
-        Text("On this Mac").font(.caption).foregroundStyle(.secondary).fixedSize()
     }
 }
