@@ -4,6 +4,7 @@ import SwiftUI
 struct DetailView: View {
     let item: ItemDetails
     let session: SessionModel
+    @Environment(SharingModel.self) private var sharing: SharingModel?
 
     private var hiddenDetails: [Detail] { item.details.filter { $0.hidden || $0.totp } }
     private var visibleDetails: [Detail] { item.details.filter { !$0.hidden && !$0.totp } }
@@ -22,10 +23,10 @@ struct DetailView: View {
                     Tile(icon: item.kind.icon, size: DS.lead)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(item.name).font(.system(size: 20, weight: .bold)).foregroundStyle(.primary)
-                        Text(item.kind.title).font(.body).foregroundStyle(.secondary)
+                        ItemSubtitle(item: item)
                     }
                     Spacer()
-                    ItemHeaderActions(item: item)
+                    ItemHeaderActions(item: item, folder: session.folder)
                 }
                 .padding(.bottom, DS.s2)
                 .textCase(nil)
@@ -41,9 +42,11 @@ struct DetailView: View {
                 ItemProductionRow(item: item)
                 if item.archived { LabeledContent("Status", value: "Archived") }
             }
+            AccessSection(item: item)
             ItemActions(session: session, item: item)
         }
         .formStyle(.grouped)
+        .task(id: item.id) { await sharing?.inspect(item.id) }
         .modifier(ItemActionsSheets(item: item))
     }
 

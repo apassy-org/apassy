@@ -81,10 +81,27 @@ extension EnvironmentValues {
     @Entry var newCredential: Binding<Bool>? = nil
 }
 
+extension FocusedValues {
+    @Entry var newCredentialCommand: Binding<Bool>? = nil
+}
+
+struct NewCredentialCommands: Commands {
+    @FocusedValue(\.newCredentialCommand) private var showsSheet
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("New Credential…") { showsSheet?.wrappedValue = true }
+                .keyboardShortcut("n")
+                .disabled(showsSheet == nil)
+        }
+    }
+}
+
 struct NewCredentialControl: ViewModifier {
     let session: SessionModel
 
     @Environment(ItemEditModel.self) private var model: ItemEditModel?
+    @Environment(SharingPresentation.self) private var sharing: SharingPresentation?
     @State private var showsSheet = false
 
     private var canCreate: Bool {
@@ -94,14 +111,23 @@ struct NewCredentialControl: ViewModifier {
     func body(content: Content) -> some View {
         content
             .environment(\.newCredential, canCreate ? $showsSheet : nil)
+            .focusedSceneValue(\.newCredentialCommand, canCreate ? $showsSheet : nil)
             .toolbar {
                 if model != nil {
                     ToolbarItem {
-                        Button { showsSheet = true } label: { Icon(name: "plus") }
-                            .accessibilityLabel("New Credential")
-                            .help("New Credential")
-                            .keyboardShortcut("n")
-                            .disabled(!canCreate)
+                        Menu {
+                            Button("New Credential…") { showsSheet = true }
+                            if let sharing {
+                                Button("New Folder…") { sharing.sheet = .folder(.create(parent: nil)) }
+                            }
+                        } label: {
+                            Icon(name: "plus")
+                        } primaryAction: {
+                            showsSheet = true
+                        }
+                        .accessibilityLabel("New Credential or Folder")
+                        .help("New Credential or Folder")
+                        .disabled(!canCreate)
                     }
                 }
             }
@@ -127,12 +153,14 @@ private final class ItemSheetState {
 
 struct ItemHeaderActions: View {
     let item: ItemDetails
+    var folder: FolderFilter?
 
     @Environment(ItemEditModel.self) private var model: ItemEditModel?
     @Environment(ItemSheetState.self) private var presentation: ItemSheetState?
 
     var body: some View {
         if let model, let presentation {
+            ShareButton(item: item)
             Button("Edit") {
                 model.hide()
                 model.dismissStatus()
@@ -140,6 +168,8 @@ struct ItemHeaderActions: View {
             }
             .disabled(model.isWorking)
             Menu {
+                ItemFolderMenu(id: item.id, folder: folder)
+                Divider()
                 if !item.archived {
                     Button("Archive…") { presentation.sheet = .archive }
                 }

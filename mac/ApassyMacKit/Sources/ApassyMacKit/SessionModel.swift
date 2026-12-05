@@ -15,6 +15,7 @@ public final class SessionModel {
     public private(set) var isLoadingItems = false
     public var query = ""
     public var kind: CredentialKind?
+    public var folder: FolderFilter?
 
     @ObservationIgnored public let core: MacCore
     // Each counter invalidates older replies from the same type of read.
@@ -79,18 +80,19 @@ public final class SessionModel {
         let read = itemsRead
         let query = query
         let kind = kind
+        let folder = folder
         isLoadingItems = true
         defer {
             if read == itemsRead { isLoadingItems = false }
         }
         do {
-            let results = try await core.items(query: query, kind: kind)
-            guard read == itemsRead, self.query == query, self.kind == kind, !Task.isCancelled else { return }
+            let results = try await core.items(query: query, kind: kind, folder: folder)
+            guard read == itemsRead, self.query == query, self.kind == kind, self.folder == folder, !Task.isCancelled else { return }
             items = results
             let current = results.first { $0.id == selection }
             await select(current?.id ?? results.first?.id)
         } catch {
-            guard read == itemsRead, self.query == query, self.kind == kind, !Task.isCancelled else { return }
+            guard read == itemsRead, self.query == query, self.kind == kind, self.folder == folder, !Task.isCancelled else { return }
             await handleReadError(error)
         }
     }
@@ -209,6 +211,7 @@ public final class SessionModel {
         if value.vault != session?.vault {
             query = ""
             kind = nil
+            folder = nil
         }
         if value.state != .unlocked || value.vault != session?.vault {
             resetCredentials()

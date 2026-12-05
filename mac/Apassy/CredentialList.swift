@@ -7,7 +7,8 @@ struct CredentialList: View {
     var body: some View {
         List(selection: selection) {
             ForEach(model.items) { item in
-                CredRow(item: item).tag(item.id)
+                CredentialListRow(item: item, folder: model.folder, core: model.core)
+                    .tag(item.id)
             }
         }
     }
@@ -19,6 +20,34 @@ struct CredentialList: View {
             guard id != model.selection else { return }
             Task { await model.select(id) }
         }
+    }
+}
+
+private struct CredentialListRow: View {
+    let item: ItemSummary
+    let folder: FolderFilter?
+    let core: MacCore
+
+    @Environment(SharingModel.self) private var sharing: SharingModel?
+    @State private var directFolder: String?
+
+    private struct MembershipRead: Hashable {
+        let folder: String?
+        let revision: Int
+    }
+
+    var body: some View {
+        CredRow(item: item)
+            .draggable("apassy-item:\(item.id)")
+            .contextMenu {
+                ItemFolderMenu(id: item.id, folder: folder, isDirectMember: directFolder != nil && directFolder == folder?.uuid)
+                ShareButton(item: item)
+            }
+            .task(id: MembershipRead(folder: folder?.uuid, revision: sharing?.membershipRevision ?? 0)) {
+                directFolder = nil
+                guard let folder, let memberships = try? await core.itemFolders(item.id), !Task.isCancelled else { return }
+                if memberships.contains(where: { $0.uuid == folder.uuid }) { directFolder = folder.uuid }
+            }
     }
 }
 
