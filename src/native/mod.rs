@@ -919,6 +919,7 @@ impl NativeHelper {
 
     /// A file check only. Signed builds check the child before its first request.
     #[cfg(all(
+        feature = "host",
         feature = "vault",
         target_os = "macos",
         not(test),
