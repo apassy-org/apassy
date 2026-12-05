@@ -16,13 +16,14 @@ core=crates/apassy-mac-core
 output=${APASSY_MAC_CORE_BUILD_DIR:-"$core/build"}
 mkdir -p "$output"
 
+debug_clipboard=0
 if [[ "$profile" == debug ]]; then
     sdk=$(xcrun --sdk macosx --show-sdk-path)
     xcrun --sdk macosx swiftc -sdk "$sdk" -O -swift-version 5 -warnings-as-errors \
         -D APASSY_HELPER_DEBUG_CLIPBOARD -target "arm64-apple-macos$MACOSX_DEPLOYMENT_TARGET" \
         -framework AppKit -framework LocalAuthenticationEmbeddedUI \
         -o "$output/apassy-helper" native/ApassyHelper/*.swift
-    export APASSY_MAC_DEBUG_CLIPBOARD=1
+    debug_clipboard=1
 fi
 
 args=(--locked -p apassy-mac-core --lib --target "$target")
@@ -32,7 +33,8 @@ fi
 
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-cargo rustc --color never "${args[@]}" -- --print native-static-libs 2>&1 | tee "$log"
+APASSY_MAC_DEBUG_CLIPBOARD="$debug_clipboard" cargo rustc --color never "${args[@]}" \
+    -- --print native-static-libs 2>&1 | tee "$log"
 flags=$(sed -n 's/^note: native-static-libs: //p' "$log")
 if [[ -z "$flags" ]]; then
     echo "Rust did not report native-static-libs." >&2

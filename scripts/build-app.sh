@@ -414,6 +414,9 @@ xcrun --sdk macosx swiftc -sdk "$SDK" -O -swift-version 5 -warnings-as-errors \
 if LC_ALL=C grep -aq "APASSY_HELPER_DEV_ANY_CALLER" "$NATIVE_OUT/apassy-helper"; then
   fail "the helper contains the development caller override"
 fi
+if LC_ALL=C grep -aFq "The Debug helper can only use the clipboard." "$NATIVE_OUT/apassy-helper"; then
+  fail "the helper contains the Debug clipboard mode"
+fi
 echo "ok: the helper has no development caller override"
 # The notifier shares the protocol and the caller check with the helper.
 xcrun --sdk macosx swiftc -sdk "$SDK" -O -swift-version 5 -warnings-as-errors \

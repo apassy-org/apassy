@@ -98,6 +98,8 @@ import Testing
 
     await model.show()
     #expect(await transport.operations.count == 6)
+    #expect(model.snapshot?.credentials == 6)
+    #expect(model.snapshot?.today.contains { $0.id == 812 } == true)
 }
 
 @MainActor

@@ -67,7 +67,7 @@ struct HistoryContent: View {
     var body: some View {
         HSplitView {
             HistoryListView(model: model)
-                .frame(minWidth: 225, idealWidth: DS.list, maxWidth: 360)
+                .frame(minWidth: 225, idealWidth: 288, maxWidth: 360)
             Group {
                 if let detail = model.detail {
                     HistoryDetailView(detail: detail, model: model, simulatedTouchID: simulatedTouchID).id(detail.id)

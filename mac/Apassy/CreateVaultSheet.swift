@@ -36,7 +36,7 @@ struct CreateVaultSheet: View {
                 Section {
                     TextField("Name", text: $name)
                     SecureField("Passphrase", text: $passphrase)
-                    Text("Use at least \(VaultPassphrase.minimumBytes) UTF-8 bytes.")
+                    Text("Use at least \(VaultPassphrase.minimumBytes) characters.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     SecureField("Repeat passphrase", text: $repeatedPassphrase)
