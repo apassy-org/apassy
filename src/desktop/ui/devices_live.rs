@@ -15,6 +15,7 @@ use super::{
 use crate::broker::approvals::{OwnerAction, OwnerProof};
 use crate::desktop::DesktopApp;
 use crate::desktop::owner_check::{OwnerRequest, Task, TaskPoll};
+pub use crate::host::service_request::RevokeRequest;
 use crate::node::NodeStatus;
 use crate::node::funnel::Tailscale;
 use crate::relay::membership::{
@@ -245,20 +246,6 @@ impl DesktopApp {
             Ok(format!("{name} revoked"))
         }));
     }
-}
-
-/// A removal as the owner check names it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RevokeRequest {
-    pub team_id: String,
-    /// Each device: its relay number (0 when unknown) and its trusted device UUID
-    /// (empty for none).
-    pub devices: Vec<(u64, String)>,
-    pub device_name: String,
-    /// The devices are on this Mac's node.
-    pub node: bool,
-    /// A Linux node that the vault with this list ID syncs through.
-    pub linux_vault: Option<String>,
 }
 
 impl RevokeRequest {
