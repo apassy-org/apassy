@@ -144,6 +144,7 @@ impl Host {
     fn leave_vault(&mut self) -> ModelResult<()> {
         if self.session.has_file() {
             // The node records the end of its sessions while the vault is open.
+            self.record_remote_sessions_before_lock();
             self.stop_node();
         }
         self.lock_ending_runs(ENDED_BY_SWITCH)
