@@ -75,11 +75,14 @@ final class UpdateActivity {
     }
 
     private func sampleBusy() -> Bool? {
-        let windows = NSApp.windows.filter(\.isVisible)
-        editedWindows.formIntersection(NSApp.windows.map(\.windowNumber))
+        let windows = NSApp.windows
+        editedWindows.formIntersection(windows.map(\.windowNumber))
         if session.session?.state == .unlocked { editedWindows.removeAll() }
         guard let state = session.session?.state, state != .unknown else { return nil }
+        let hasSheetOrPanel = windows.contains { window in
+            window.attachedSheet != nil || (window.isVisible && (window.isSheet || window is NSPanel))
+        }
         return state != .locked || session.isWorking || panelOpen || !editedWindows.isEmpty
-            || NSApp.modalWindow != nil || windows.contains { $0.attachedSheet != nil || $0.isSheet || $0 is NSPanel }
+            || NSApp.modalWindow != nil || hasSheetOrPanel
     }
 }
