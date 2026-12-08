@@ -8,8 +8,10 @@ struct ApprovalCardView: View {
     let simulatedTouchID: Bool
     @State private var reviewedMail = false
     @State private var factsHeight: CGFloat = 0
+    @State private var selectedChoice: Int?
 
-    private let maxFactsHeight: CGFloat = 236
+    private var needsChoice: Bool { card.choices.count > 1 }
+    private var maxFactsHeight: CGFloat { needsChoice ? 88 : 236 }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -42,6 +44,9 @@ struct ApprovalCardView: View {
             if !ended {
                 ScrollView {
                     VStack(alignment: .leading, spacing: DS.s2) {
+                        if card.choices.count == 1, let choice = card.choices.first {
+                            accountText(choice)
+                        }
                         ForEach(Array(card.facts.enumerated()), id: \.offset) { _, fact in
                             Text(verbatim: fact)
                                 .font(.callout)
@@ -64,6 +69,9 @@ struct ApprovalCardView: View {
                 .padding(.leading, DS.text)
                 .padding(.trailing, DS.s3)
                 .padding(.bottom, DS.s3)
+                if needsChoice {
+                    accountList
+                }
             }
 
             tray
@@ -71,6 +79,29 @@ struct ApprovalCardView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: DS.tray)
                 .background(.quaternary.opacity(0.6))
+        }
+    }
+
+    private var accountList: some View {
+        List(selection: $selectedChoice) {
+            ForEach(card.choices.indices, id: \.self) { index in
+                accountText(card.choices[index]).tag(index)
+            }
+        }
+        .listStyle(.inset)
+        .accessibilityLabel("Accounts")
+        .frame(height: min(CGFloat(card.choices.count) * 48 + 8, 156))
+        .padding(.horizontal, DS.s3)
+        .padding(.bottom, DS.s2)
+        .disabled(model.tray.state != .answers || model.tray.answer != nil || model.isSending)
+    }
+
+    private func accountText(_ choice: CardChoice) -> some View {
+        VStack(alignment: .leading, spacing: DS.s0_5) {
+            Text(verbatim: choice.label).font(.callout.weight(.medium)).lineLimit(1)
+            if !choice.detail.isEmpty {
+                Text(verbatim: choice.detail).font(.caption).lineLimit(2)
+            }
         }
     }
 
@@ -96,6 +127,9 @@ struct ApprovalCardView: View {
                     if let queue = question.queueLabel {
                         Text(queue).font(.callout).monospacedDigit().foregroundStyle(.secondary)
                     }
+                    if let check = model.tray.check, check.method == .touchID {
+                        TouchIDGlyph(check: check, model: model, label: check.title, simulated: simulatedTouchID)
+                    }
                     Spacer()
                     if card.readOnly {
                         Button("Close") { Task { await model.later(for: question) } }
@@ -103,10 +137,14 @@ struct ApprovalCardView: View {
                         Button("Deny") { Task { await model.answer(.deny, for: question) } }
                             .disabled(model.isSending)
                         Button(card.source == .access ? "Allow Once" : "Allow") {
-                            Task { await model.answer(.once, for: question) }
+                            let choice = selectedChoice
+                            Task { await model.answer(.once, choice: choice, for: question) }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(model.isSending || !card.canAllow || (card.source == .mail && !canAllowMail))
+                        .disabled(
+                            model.isSending || !card.canAllow || (needsChoice && selectedChoice == nil) ||
+                            (card.source == .mail && !canAllowMail)
+                        )
                         .help(card.source == .mail ? "Read the full task before you allow it." : "")
                     }
                 }

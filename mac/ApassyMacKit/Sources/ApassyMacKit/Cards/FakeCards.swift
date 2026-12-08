@@ -17,7 +17,7 @@ extension FakeTransport {
 }
 
 extension CardRequest {
-    public static func fixture(_ source: CardSource, long: Bool = false) -> Self {
+    public static func fixture(_ source: CardSource, long: Bool = false, accounts: Bool = false) -> Self {
         let paragraph = long
             ? String(repeating: "A sample request uses https://example.test/ and **literal text**.\n", count: 100)
             : "A sample request uses https://example.test/ and **literal text**."
@@ -34,7 +34,10 @@ extension CardRequest {
         return Self(
             id: 1 << 53, title: details.0, source: source, facts: details.1,
             secondsLeft: 120, readOnly: source == .remote, canAllow: source != .remote,
-            device: source == .remote ? "Office Mac" : nil, notificationKey: nil
+            device: source == .remote ? "Office Mac" : nil, notificationKey: nil,
+            choices: accounts ? (1...(long ? 20 : 2)).map { index in
+                CardChoice(label: "Test account", detail: "Passkey \(index) · example.test")
+            } : []
         )
     }
 }

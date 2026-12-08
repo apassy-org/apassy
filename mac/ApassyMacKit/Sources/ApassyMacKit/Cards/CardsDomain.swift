@@ -22,6 +22,11 @@ public enum CardSource: String, Codable, Equatable, Sendable {
     }
 }
 
+public struct CardChoice: Codable, Equatable, Sendable {
+    public let label: String
+    public let detail: String
+}
+
 public struct CardRequest: Codable, Equatable, Sendable {
     public let id: UInt64
     public let title: String
@@ -32,13 +37,33 @@ public struct CardRequest: Codable, Equatable, Sendable {
     public let canAllow: Bool
     public let device: String?
     public let notificationKey: UInt64?
+    public var choices: [CardChoice] = []
+    public var autoStart = false
 
     enum CodingKeys: String, CodingKey {
-        case id, title, source, facts, device
+        case id, title, source, facts, device, choices
+        case autoStart = "auto_start"
         case secondsLeft = "seconds_left"
         case readOnly = "read_only"
         case canAllow = "can_allow"
         case notificationKey = "notification_key"
+    }
+}
+
+extension CardRequest {
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(UInt64.self, forKey: .id)
+        title = try fields.decode(String.self, forKey: .title)
+        source = try fields.decode(CardSource.self, forKey: .source)
+        facts = try fields.decode([String].self, forKey: .facts)
+        secondsLeft = try fields.decode(Int.self, forKey: .secondsLeft)
+        readOnly = try fields.decode(Bool.self, forKey: .readOnly)
+        canAllow = try fields.decode(Bool.self, forKey: .canAllow)
+        device = try fields.decodeIfPresent(String.self, forKey: .device)
+        notificationKey = try fields.decodeIfPresent(UInt64.self, forKey: .notificationKey)
+        choices = try fields.decodeIfPresent([CardChoice].self, forKey: .choices) ?? []
+        autoStart = try fields.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
     }
 }
 
@@ -64,6 +89,8 @@ private struct CardOperation: Encodable, Sendable {
     let op: String
     var id: UInt64?
     var answer: String?
+    var choice: Int?
+    var auto: Bool?
 }
 
 extension MacCore {
@@ -71,8 +98,13 @@ extension MacCore {
         try await send(CardOperation(op: "cards"))
     }
 
-    func answerCard(id: UInt64, answer: QuestionAnswer) async throws -> QuestionAnswerReply {
-        try await send(CardOperation(op: "card_answer", id: id, answer: answer == .deny ? "deny" : "allow"))
+    func answerCard(
+        id: UInt64, answer: QuestionAnswer, choice: Int?, automatic: Bool
+    ) async throws -> QuestionAnswerReply {
+        try await send(CardOperation(
+            op: "card_answer", id: id, answer: answer == .deny ? "deny" : "allow",
+            choice: choice, auto: automatic
+        ))
     }
 
     public func pollNotificationActivation() async throws -> RequestActivation? {

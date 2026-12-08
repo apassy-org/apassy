@@ -228,6 +228,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
             submitAnswer(.deny, for: question)
             return true
         }
+        if question.kind == .card { return false }
         if event.keyCode == 36 || event.keyCode == 76 { // Return or keypad Enter
             if modifiers == .command {
                 return question.kind == .run && host.openProjectMenu()

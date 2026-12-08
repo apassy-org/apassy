@@ -106,7 +106,10 @@ public final class QuestionsModel: OwnerCheckHandling {
     private func startAutomaticCheck() -> Task<Void, Never>? {
         guard panelShown, !autoStarted, automaticSend == nil, !projectMenuOpen,
               !isSending, tray.state == .answers, tray.attempt == nil,
-              let question, question.kind == .run, question.answers.once else { return nil }
+              let question, question.answers.once else { return nil }
+        if question.kind != .run {
+            guard let card = question.card, card.autoStart, !card.readOnly, card.choices.count < 2 else { return nil }
+        }
         autoStarted = true
         let task = Task {
             await send(.once, question: question, scope: nil, automatic: true)
@@ -151,16 +154,26 @@ public final class QuestionsModel: OwnerCheckHandling {
         return true
     }
 
-    public func answer(_ answer: QuestionAnswer, scope: AnswerScope? = nil, for target: Question? = nil) async {
+    public func answer(
+        _ answer: QuestionAnswer, scope: AnswerScope? = nil, choice: Int? = nil, for target: Question? = nil
+    ) async {
         guard let question = target ?? question, question.kind != .unknown,
               question.card?.readOnly != true else { return }
         switch answer {
         case .deny: break
-        case .once: guard question.kind == .run || question.kind == .card, question.answers.once else { return }
+        case .once:
+            guard question.kind == .run || question.kind == .card, question.answers.once else { return }
+            if let card = question.card {
+                if let choice {
+                    guard card.choices.indices.contains(choice) else { return }
+                } else if card.choices.count > 1 {
+                    return
+                }
+            }
         case .inProject: guard question.kind == .run, scope.map(scopes.contains) == true else { return }
         case .save, .useExisting: return
         }
-        await submitAnswer(answer, question: question, scope: scope)
+        await submitAnswer(answer, question: question, scope: scope, choice: choice)
     }
 
     public func answerCredential(_ question: Question, values: [SecretInput]) async {
@@ -186,7 +199,7 @@ public final class QuestionsModel: OwnerCheckHandling {
     }
 
     private func submitAnswer(
-        _ answer: QuestionAnswer, question: Question, scope: AnswerScope? = nil,
+        _ answer: QuestionAnswer, question: Question, scope: AnswerScope? = nil, choice: Int? = nil,
         credential: CredentialSubmission? = nil
     ) async {
         guard current(question), !isSending, tray.state == .answers else { return }
@@ -198,7 +211,7 @@ public final class QuestionsModel: OwnerCheckHandling {
             await automaticSend?.value
         }
         if current(question), tray.state == .answers {
-            await send(answer, question: question, scope: scope, automatic: false, credential: credential)
+            await send(answer, question: question, scope: scope, automatic: false, choice: choice, credential: credential)
         }
         isSending = false
         await startAutomaticCheck()?.value
@@ -341,7 +354,7 @@ public final class QuestionsModel: OwnerCheckHandling {
 
     private func send(
         _ answer: QuestionAnswer, question: Question, scope: AnswerScope?, automatic: Bool,
-        credential: CredentialSubmission? = nil
+        choice: Int? = nil, credential: CredentialSubmission? = nil
     ) async {
         guard current(question), !automatic || (!isSending && !projectMenuOpen) else { return }
         cancelCurrentCheck()
@@ -354,7 +367,7 @@ public final class QuestionsModel: OwnerCheckHandling {
             startingAnswer = true
             let reply = try await sendAnswer(
                 answer, question: question, scope: scope, automatic: automatic,
-                replacingAttempt: replacingAttempt, credential: credential
+                replacingAttempt: replacingAttempt, choice: choice, credential: credential
             )
             startingAnswer = false
             let early = earlyCheck
@@ -395,7 +408,7 @@ public final class QuestionsModel: OwnerCheckHandling {
 
     private func sendAnswer(
         _ answer: QuestionAnswer, question: Question, scope: AnswerScope?, automatic: Bool,
-        replacingAttempt: Bool, credential: CredentialSubmission?
+        replacingAttempt: Bool, choice: Int?, credential: CredentialSubmission?
     ) async throws -> QuestionAnswerReply {
         defer { replacedAttempt = nil }
         // Rust clears the previous attempt on its worker after accepting cancellation.
@@ -412,7 +425,7 @@ public final class QuestionsModel: OwnerCheckHandling {
                 case .link(let item): return try await core.linkCredential(for: question, item: item)
                 case nil:
                     if question.kind == .card {
-                        return try await core.answerCard(id: question.id, answer: answer)
+                        return try await core.answerCard(id: question.id, answer: answer, choice: choice, automatic: automatic)
                     }
                     return try await core.questionAnswer(question, answer: answer, scope: scope, auto: automatic)
                 }
