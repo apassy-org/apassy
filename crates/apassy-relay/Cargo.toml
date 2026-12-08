@@ -14,7 +14,7 @@ description = "The team relay of Apassy: a team vault, a decision per run, and a
 apassy = { path = "../..", default-features = false, features = ["vault"] }
 # The same pins as the core, so there is one copy of each crate.
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 zeroize = "=1.9.0"
 # Exactly the core version and features: libsqlite3-sys is a `links` crate.
 rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "backup"] }
