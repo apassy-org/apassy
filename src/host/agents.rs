@@ -1289,18 +1289,17 @@ impl SetupWork {
                 return Err(cancelled());
             }
             let vault_id = vault.sync_identity()?.vault_id;
-            if let Some(connection) = &current {
-                if connection
+            if let Some(connection) = &current
+                && (connection
                     .vault_id
                     .as_deref()
                     .is_some_and(|id| id != vault_id)
                     || vault
                         .list_agents()?
                         .iter()
-                        .any(|agent| agent.id == connection.id && !agent.revoked)
-                {
-                    return Err(config_failure("config_conflict"));
-                }
+                        .any(|agent| agent.id == connection.id && !agent.revoked))
+            {
+                return Err(config_failure("config_conflict"));
             }
             if current
                 .as_ref()
