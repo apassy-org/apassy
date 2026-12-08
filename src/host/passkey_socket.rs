@@ -381,10 +381,11 @@ impl PlatformHost {
         self.retry_after = Some(Instant::now() + RESTART_PAUSE);
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn update_busy(&self) -> bool {
         self.completion.is_some()
             || self.filled.is_some()
+            || self.finishing.is_some()
             || self.running.as_ref().is_some_and(|bridge| {
                 !bridge
                     .waiting
