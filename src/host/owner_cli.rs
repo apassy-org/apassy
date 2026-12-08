@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use super::{Host, Topic, Waker, service_inbox::ServiceInbox};
 use crate::owner::socket::{self as owner_socket, Envelope, OwnerSocket};
-use crate::owner::wire::{AgentRow, BindingRow, SecretText};
+use crate::owner::wire::{AgentRow, BindingRow, Response, SecretText};
 
 /// The owner socket, the requests that wait, and the open sessions.
 #[derive(Default)]
@@ -100,7 +100,15 @@ pub(crate) struct CliSession {
     pub(crate) used: Instant,
 }
 
-/// The host service receives its own inbox. The scaffold leaves requests queued.
+/// The host service receives its own inbox. Refuse requests until the service has a handler.
 pub(super) fn service_tick(host: &mut Host) {
-    let _inbox = host.cli.inbox.as_ref().and_then(ServiceInbox::for_host);
+    if let Some(inbox) = host.cli.inbox.as_ref().and_then(ServiceInbox::for_host) {
+        for envelope in inbox.try_iter() {
+            drop(envelope.request);
+            let _ = envelope.reply.send(Response::error(
+                "stopped",
+                "The owner service is unavailable. Nothing changed.",
+            ));
+        }
+    }
 }

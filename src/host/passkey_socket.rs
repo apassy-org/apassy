@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{Host, Topic, Waker, service_inbox::ServiceInbox};
 use crate::browser::webauthn;
@@ -289,8 +289,17 @@ impl PlatformHost {
     // moves into Host in S1
     #[cfg(feature = "desktop")]
     pub(crate) fn events(&self) -> impl Iterator<Item = PlatformMessage> + use<> {
+        self.messages(ServiceInbox::for_window)
+    }
+
+    fn messages(
+        &self,
+        inbox: fn(
+            &ServiceInbox<PlatformEvent>,
+        ) -> Option<&std::sync::mpsc::Receiver<PlatformEvent>>,
+    ) -> impl Iterator<Item = PlatformMessage> + use<> {
         let batch = self.running.as_ref().and_then(|bridge| {
-            let events = bridge.events.for_window()?.try_iter().collect::<Vec<_>>();
+            let events = inbox(&bridge.events)?.try_iter().collect::<Vec<_>>();
             Some((events, bridge.out.clone(), Arc::clone(&bridge.waiting)))
         });
         batch.into_iter().flat_map(|(events, out, waiting)| {
@@ -354,13 +363,33 @@ impl PlatformHost {
     }
 }
 
-/// The host service receives its own inbox. The scaffold leaves events queued.
+/// Refuse requests until the native AutoFill service has a handler.
 pub(super) fn service_tick(host: &mut Host) {
-    let _events = host
-        .platform
-        .running
-        .as_ref()
-        .and_then(|bridge| bridge.events.for_host());
+    for event in host.platform.messages(ServiceInbox::for_host) {
+        match event {
+            PlatformMessage::Ready(socket) => host.platform.socket = Some(socket),
+            PlatformMessage::Request {
+                mut args, ticket, ..
+            } => {
+                erase_arguments(&mut args);
+                drop(args);
+                ticket.fail(
+                    "stopped",
+                    "The AutoFill service is unavailable. Nothing was filled or signed.",
+                );
+            }
+            PlatformMessage::Closed(why) => host.platform.closed(why),
+        }
+    }
+}
+
+fn erase_arguments(args: &mut Value) {
+    match args {
+        Value::String(value) => value.zeroize(),
+        Value::Array(values) => values.iter_mut().for_each(erase_arguments),
+        Value::Object(values) => values.values_mut().for_each(erase_arguments),
+        _ => {}
+    }
 }
 
 impl Bridge {

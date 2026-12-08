@@ -462,7 +462,46 @@ impl Drop for BrowserTicket {
     }
 }
 
-/// The host service receives its own inbox. The scaffold leaves requests queued.
+/// The host service receives its own inbox. Refuse requests until the service has a handler.
 pub(super) fn service_tick(host: &mut Host) {
-    let _inbox = host.browser.inbox.as_ref().and_then(ServiceInbox::for_host);
+    if let Some(inbox) = host.browser.inbox.as_ref().and_then(ServiceInbox::for_host) {
+        for envelope in inbox.try_iter() {
+            drop(envelope.request);
+            let _ = envelope.reply.send(Response::error(
+                "stopped",
+                "The browser service is unavailable. Nothing was filled.",
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn unavailable_browser_service_drops_a_queued_password() {
+        let (send, receive) = mpsc::channel();
+        let (reply, result) = mpsc::channel();
+        let mut host = Host::idle();
+        host.browser.inbox = Some(ServiceInbox::new(receive, true));
+        let request = BrowserWire::parse(
+            br#"{"v":1,"cmd":"save","url":"https://example.test","title":"Test","username":"user","password":"synthetic-browser-password"}"#,
+        )
+        .unwrap();
+        send.send(owner_socket::Envelope { request, reply })
+            .unwrap();
+
+        service_tick(&mut host);
+        let response = result.try_recv().unwrap();
+        assert_eq!(response.code, "stopped");
+        assert!(
+            !serde_json::to_string(&response)
+                .unwrap()
+                .contains("synthetic-browser-password")
+        );
+        let inbox = host.browser.inbox.as_ref().unwrap().for_host().unwrap();
+        assert!(matches!(inbox.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
 }
