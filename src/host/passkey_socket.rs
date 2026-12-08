@@ -211,6 +211,15 @@ pub(crate) enum SystemFilled {
     },
 }
 
+/// A passkey that the vault signed or made after the owner check, on its way to the
+/// ticket.
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) enum PasskeyDone {
+    Signed(crate::vault::PasskeyAssertion),
+    Created(crate::vault::PasskeyCreated),
+}
+
 /// The cancel state of each request that waits, by request ID. The reader thread sets it.
 type Waiting = Arc<Mutex<HashMap<String, PeerGone>>>;
 
@@ -228,6 +237,9 @@ pub(crate) struct PlatformHost {
     // moves into Host in S1
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) socket: Option<String>,
+    /// The result of the passkey check that passed, for the browser or the macOS
+    /// passkey sheet.
+    pub(crate) completion: Option<Result<PasskeyDone, ModelError>>,
     /// The password or code of the AutoFill check that passed.
     pub(crate) filled: Option<Result<SystemFilled, ModelError>>,
     retry_after: Option<Instant>,
@@ -315,7 +327,8 @@ impl PlatformHost {
     // moves into Host in S1
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn update_busy(&self) -> bool {
-        self.filled.is_some()
+        self.completion.is_some()
+            || self.filled.is_some()
             || self.running.as_ref().is_some_and(|bridge| {
                 !bridge
                     .waiting

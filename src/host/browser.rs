@@ -46,7 +46,6 @@ use crate::owner::socket::{
     self as owner_socket, LineWire, OwnerSocket, PeerGone, PeerSeen, WireEnvelope,
 };
 use crate::owner::wire::SecretText;
-use crate::vault::{PasskeyAssertion, PasskeyCreated};
 
 /// A fill dialog closes this long before the socket stops waiting, so the extension
 /// gets `cancelled`, and a late check fills nothing. The deadline starts when the UI
@@ -223,9 +222,6 @@ pub(crate) struct BrowserHost {
     pub(crate) failure: Option<ModelError>,
     /// The code of the fill that the last owner check passed.
     pub(crate) code: Option<FilledCode>,
-    /// The result of the passkey check that passed, for the browser or for the macOS
-    /// passkey sheet ([`super::passkey_socket`]).
-    pub(crate) passkey: Option<Result<PasskeyDone, ModelError>>,
     /// When the extension last sent a request. Settings shows it.
     pub(crate) last_seen: Option<Instant>,
     /// macOS: the Chromium manifest of an older Apassy that Settings found and deleted,
@@ -258,7 +254,6 @@ impl BrowserHost {
         self.filled = None;
         self.pending = None;
         self.code = None;
-        self.passkey = None;
     }
 
     pub(crate) fn start(&mut self, socket: &Path, waker: &Waker, services: bool) {
@@ -297,7 +292,6 @@ impl BrowserHost {
             || self.saved.is_some()
             || self.updated.is_some()
             || self.code.is_some()
-            || self.passkey.is_some()
     }
     #[cfg(all(test, feature = "desktop"))]
     pub(crate) fn socket_path(&self) -> Option<&Path> {
@@ -318,15 +312,6 @@ impl BrowserHost {
         self.updated = None;
         self.failure = None;
     }
-}
-
-/// A passkey that the vault signed or made after the owner check, on its way to the
-/// ticket.
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
-pub(crate) enum PasskeyDone {
-    Signed(PasskeyAssertion),
-    Created(PasskeyCreated),
 }
 
 /// One code for the browser. The digits are erased on drop.

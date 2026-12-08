@@ -12,6 +12,7 @@ use super::owner_check::{
 };
 use super::owner_cli::bring_to_front;
 use super::owner_socket::{Envelope, PeerGone, WireEnvelope};
+use super::passkey_socket::{PasskeyDone, blob_written};
 use crate::broker::approvals::{OwnerAction, OwnerProof};
 use crate::browser::site::Page;
 use crate::browser::webauthn;
@@ -23,7 +24,7 @@ use crate::desktop::model::ModelError;
 #[cfg(test)]
 pub(crate) use crate::host::browser::{BrowserHost, REMOTE_CONTROL_NOTE};
 use crate::host::browser::{BrowserRequest, Filled, FilledCode, PasskeyEcho, needs_peer};
-pub(crate) use crate::host::browser::{BrowserTicket, BrowserWire, PasskeyDone};
+pub(crate) use crate::host::browser::{BrowserTicket, BrowserWire};
 use crate::owner::wire::SecretText;
 use crate::vault::{
     LargeBlobOp, LargeBlobResult, PasskeyAssertion, PasskeyPrfInput, PasskeyTarget,
@@ -70,12 +71,6 @@ fn browser_extensions(request: &PasskeyGetRequest) -> PasskeyRequestExtensions {
             }
         }),
     }
-}
-
-/// True when the assertion wrote a large blob into the vault. The write is committed
-/// before the answer goes, so a lost answer leaves the blob stored.
-pub(crate) fn blob_written(assertion: &PasskeyAssertion) -> bool {
-    matches!(assertion.large_blob, Some(LargeBlobResult::Written(true)))
 }
 
 /// The PRF outputs and the largeBlob result of an assertion, for the browser. A read
@@ -954,24 +949,6 @@ impl DesktopApp {
         );
     }
 
-    /// Sign or make the passkey of a passed check. The result waits for the ticket of
-    /// the browser or of the macOS passkey sheet. The ticket was live just before.
-    pub(crate) fn complete_passkey(&mut self, action: &OwnerAction, proof: OwnerProof) {
-        let session = &mut self.host.session;
-        let result = match action {
-            OwnerAction::SignPasskey { .. } => {
-                session.sign_passkey(action, proof).map(PasskeyDone::Signed)
-            }
-            _ => session
-                .create_passkey(action, proof)
-                .map(PasskeyDone::Created),
-        };
-        if let Err(err) = &result {
-            self.set_err(err.message.clone());
-        }
-        self.host.browser.passkey = Some(result);
-    }
-
     /// Make the code of a passed check. It waits for the ticket.
     pub(crate) fn complete_fill_code(
         &mut self,
@@ -1201,7 +1178,7 @@ impl DesktopApp {
             }
             return;
         }
-        if let Some(result) = self.host.browser.passkey.take() {
+        if let Some(result) = self.host.platform.completion.take() {
             return self.answer_browser_passkey(ticket, result);
         }
         if let Some(code) = self.host.browser.code.take() {
@@ -1381,7 +1358,7 @@ impl DesktopApp {
     /// True when no code and no passkey result wait for a ticket.
     #[cfg(test)]
     pub(crate) fn browser_results_are_empty(&self) -> bool {
-        self.host.browser.code.is_none() && self.host.browser.passkey.is_none()
+        self.host.browser.code.is_none() && self.host.platform.completion.is_none()
     }
 }
 

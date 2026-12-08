@@ -537,6 +537,7 @@ impl Host {
         let approvals = self.approvals();
         let result = self.session.lock_ending_runs(approvals.as_deref(), reason);
         self.browser.forget_session();
+        self.platform.completion = None;
         self.stop_companion();
         if let Some(questions) = &self.questions {
             questions.forget();
@@ -557,6 +558,7 @@ impl Host {
     pub(crate) fn stop_request_services(&mut self) {
         self.cli.stop();
         self.browser.stop();
+        self.platform.completion = None;
         self.platform.stop();
         self.stop_node();
     }
