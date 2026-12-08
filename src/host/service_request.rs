@@ -10,6 +10,78 @@ use crate::questions::Choice;
 use crate::vault::bouncer_scopes::EvaluationConfirmation;
 use crate::vault::{EnvDelivery, ExecMode, ExecRule, GrantPlace};
 
+/// The decision of a process grant, for the owner check dialog.
+/// What a process grant does since ADR 0025: it adds the item to the list of an agent
+/// with "Only these items", and it approves no run. Its mode has no effect.
+const GRANT_EFFECT: &str = "It adds the credential to the list of an agent with \"Only these items\". It approves no run: the bouncer decides each use.";
+
+/// Whether `field` is a custom detail with the label of a one-time password. The value
+/// can also show a setup key: the desktop owner check reads it before the dialog.
+pub(crate) fn labelled_setup_key(field: &str) -> bool {
+    crate::owner::owner_store::detail_label(field)
+        .is_some_and(|label| crate::otp::is_otp_label(&label))
+}
+
+/// The action that binds one variable. It names the exact field and the variable.
+fn bind_action(
+    item_id: u64,
+    env_name: &str,
+    field: &str,
+    delivery: &EnvDelivery,
+    setup_key: bool,
+) -> OwnerAction {
+    OwnerAction::BindVariable {
+        item_id,
+        field: field.to_owned(),
+        env_name: env_name.trim().to_owned(),
+        delivery: delivery.clone(),
+        setup_key,
+    }
+}
+
+/// The dialog text that binds one variable, or saves the automatic command settings
+/// (an empty name, or the name Apassy derives from the item ID). It names the field by
+/// its label and never shows a value.
+fn describe_variable(
+    item_id: u64,
+    env_name: &str,
+    field: &str,
+    delivery: &EnvDelivery,
+    setup_key: bool,
+) -> String {
+    let label = page_text(&crate::owner::owner_store::field_label(field));
+    let automatic =
+        env_name.trim().is_empty() || env_name.trim() == format!("APASSY_ITEM_{item_id}");
+    let bind = match (automatic, setup_key) {
+        (true, false) => {
+            format!("Save automatic command settings with the {label} field of this item.")
+        }
+        (true, true) => format!(
+            "Save automatic command settings with the one-time password setup key \"{label}\" of this item."
+        ),
+        (false, false) => format!(
+            "Bind the field \"{label}\" of this item to the environment variable {env_name}."
+        ),
+        (false, true) => format!(
+            "Bind the one-time password setup key \"{label}\" of this item to the environment variable {env_name}."
+        ),
+    };
+    match (delivery, setup_key) {
+        (EnvDelivery::Value, false) => format!("{bind} Programs get the real value."),
+        (EnvDelivery::Value, true) => format!(
+            "{bind} Programs get the setup key, not a password. They can make one-time codes for this account at any time."
+        ),
+        (EnvDelivery::Placeholder(hosts), false) => format!(
+            "{bind} Programs get a placeholder, and Apassy sends the real value only to {}.",
+            hosts.join(", ")
+        ),
+        (EnvDelivery::Placeholder(hosts), true) => format!(
+            "{bind} Programs get a placeholder, and Apassy sends the real setup key only to {}. These hosts can make one-time codes for this account at any time.",
+            hosts.join(", ")
+        ),
+    }
+}
+
 /// A removal as the owner check names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokeRequest {
@@ -925,6 +997,116 @@ impl OwnerRequest {
                 length: *length,
                 symbols: *symbols,
             },
+            Self::BackupVault { path } => OwnerAction::BackupVault { path: path.clone() },
+            Self::ExportDecisions => OwnerAction::ExportDecisions,
+            Self::RegisterAgent { name } => OwnerAction::RegisterAgent { name: name.clone() },
+            Self::RegisterSetupAgent { name } => {
+                OwnerAction::RegisterSetupAgent { name: name.clone() }
+            }
+            Self::ApproveRun(run) => OwnerAction::ApproveRun(run.clone()),
+            Self::ApproveAndRemember(run) => OwnerAction::ApproveAndRemember(run.clone()),
+            Self::AllowOperation {
+                agent_id, item_id, ..
+            }
+            | Self::SetProcessAccess {
+                agent_id, item_id, ..
+            } => OwnerAction::ChangeGrant {
+                agent_id: *agent_id,
+                item_id: *item_id,
+            },
+            Self::GrantRequest {
+                request_id,
+                agent_id,
+                item_id,
+                place,
+                mode,
+                ..
+            } => OwnerAction::GrantAccessRequest {
+                request_id: *request_id,
+                agent_id: *agent_id,
+                item_id: *item_id,
+                place: place.clone(),
+                mode: *mode,
+            },
+            Self::GrantMany {
+                agent_id, item_ids, ..
+            } => OwnerAction::ChangeGrants {
+                agent_id: *agent_id,
+                item_ids: item_ids.clone(),
+            },
+            Self::ShowAllCredentials { agent_id, .. } => OwnerAction::ShowAllCredentials {
+                agent_id: *agent_id,
+            },
+            Self::SaveRule {
+                agent_id, item_id, ..
+            } => OwnerAction::ChangeRule {
+                agent_id: *agent_id,
+                item_id: *item_id,
+            },
+            Self::SaveVariable {
+                item_id,
+                env_name,
+                field,
+                delivery,
+            } => bind_action(
+                *item_id,
+                env_name,
+                field,
+                delivery,
+                labelled_setup_key(field),
+            ),
+            Self::ConfirmVariable {
+                item_id,
+                env_name,
+                field,
+                delivery,
+                setup_key,
+            } => bind_action(*item_id, env_name, field, delivery, *setup_key),
+            Self::SaveDeclaration { item_id, .. }
+            | Self::SaveConnector { item_id, .. }
+            | Self::ConfirmReview { item_id }
+            | Self::Unarchive { item_id, .. }
+            | Self::SetEnvironment { item_id, .. }
+            | Self::AnswerSuggestion { item_id, .. } => {
+                OwnerAction::ChangeItemRules { item_id: *item_id }
+            }
+            Self::ConnectAgent {
+                agent_id, show_all, ..
+            } => OwnerAction::ConnectAgent {
+                agent_id: *agent_id,
+                show_all: *show_all,
+            },
+            Self::RotateToken { agent_id, .. } => OwnerAction::RotateToken {
+                agent_id: *agent_id,
+            },
+            Self::SetTokenLifetime { .. } => OwnerAction::ChangeTokenLifetime,
+            Self::OpenCliSession => OwnerAction::OpenCliSession,
+            Self::BindVariables { variables } => OwnerAction::BindVariables {
+                variables: variables
+                    .iter()
+                    .map(|binding| (binding.item_id, binding.env_name.clone()))
+                    .collect(),
+            },
+            Self::AllowConnect {
+                id,
+                client_name,
+                code,
+                redirect_host,
+            } => OwnerAction::AllowConnect {
+                id: id.clone(),
+                client_name: client_name.clone(),
+                code: code.clone(),
+                redirect_host: redirect_host.clone(),
+            },
+            Self::AddRemoteAgent { name, days } => OwnerAction::AddRemoteAgent {
+                name: name.clone(),
+                days: *days,
+            },
+            Self::TurnOnRemoteAccess => OwnerAction::TurnOnRemoteAccess,
+            Self::ChooseAgentItems { agent_id, add, .. } => OwnerAction::ChangeGrants {
+                agent_id: *agent_id,
+                item_ids: add.clone(),
+            },
             _ => return None,
         })
     }
@@ -1036,6 +1218,153 @@ impl OwnerRequest {
                     ),
                 }
             }
+            Self::BackupVault { path } => format!("Write an encrypted vault backup to {}? The vault locks afterwards.",page_text(&path.display().to_string())),
+            Self::ExportDecisions => "Export the decision log to the command line.".to_owned(),
+            Self::RegisterSetupAgent { name } => format!("Connect {} and let it see all credential names without values? Its token goes to the command line; the bouncer decides each use.", page_text(name)),
+            Self::RegisterAgent { name } => format!("Register {} and issue its agent token to the command line?",page_text(name)),
+            Self::ApproveRun(run) => format!(
+                "Approve one run of agent \"{}\": {}",
+                run.agent,
+                run.command.join(" ")
+            ),
+            Self::ApproveAndRemember(run) => format!(
+                "Approve one run of agent \"{}\" and remember its pattern{}: {}. This adds one command-line teaching approval. Repeated approvals can activate this pattern in the bouncer gate; this is separate from a project allowance or evaluation permission. Hard checks still apply.",
+                run.agent,
+                run.remember
+                    .as_ref()
+                    .map_or_else(String::new, |offer| format!(
+                        " {} (approval {} of {})",
+                        offer.pattern,
+                        offer.approvals + 1,
+                        offer.needed
+                    )),
+                run.command.join(" ")
+            ),
+            Self::AllowOperation { operation, .. } => {
+                format!("Let the agent use the operation {operation}.")
+            }
+            Self::SetProcessAccess { place, .. } => format!(
+                "Save a process grant in {}. {GRANT_EFFECT}",
+                place.describe()
+            ),
+            Self::GrantMany {
+                item_ids, place, ..
+            } => format!(
+                "Save process grants for {} credentials in {}. {GRANT_EFFECT}",
+                item_ids.len(),
+                place.describe()
+            ),
+            Self::ShowAllCredentials { agent_name, .. } => format!(
+                "Remove \"Only these items\" from {agent_name}. It sees all your credentials without values: names, usernames, hosts, and visible details. The bouncer decides each use."
+            ),
+            Self::GrantRequest {
+                agent_name,
+                item_name,
+                place,
+                ..
+            } => format!(
+                "Save a process grant for {agent_name} to {item_name} in {}. {GRANT_EFFECT}",
+                place.describe()
+            ),
+            Self::SaveRule { .. } => "Save the rule of this process grant.".to_owned(),
+            Self::SaveDeclaration { form, .. } => format!(
+                "Save the declaration: {}, {} risk, provider {}.",
+                form.environment.as_str(),
+                form.risk.as_str(),
+                form.provider
+                    .as_deref()
+                    .and_then(crate::vault::providers::find)
+                    .map_or("none", |provider| provider.label.as_str())
+            ),
+            Self::SaveVariable {
+                item_id,
+                env_name,
+                field,
+                delivery,
+            } => describe_variable(
+                *item_id,
+                env_name,
+                field,
+                delivery,
+                labelled_setup_key(field),
+            ),
+            Self::ConfirmVariable {
+                item_id,
+                env_name,
+                field,
+                delivery,
+                setup_key,
+            } => describe_variable(*item_id, env_name, field, delivery, *setup_key),
+            Self::SaveConnector { base_url, .. } => {
+                format!("Send the token of this item to {base_url}.")
+            }
+            Self::ConfirmReview { .. } => {
+                "Confirm the agent settings of this restored item.".to_owned()
+            }
+            Self::Unarchive { name, .. } => format!(
+                "Bring \"{name}\" back from the archive. Agents can use it again; the bouncer decides each use."
+            ),
+            Self::RotateToken { agent_name, .. } => {
+                format!("Give {agent_name} a new token. The old token stops working.")
+            }
+            Self::ConnectAgent {
+                agent_name,
+                show_all: true,
+                ..
+            } => format!(
+                "Give {agent_name} a new token, and let it see the names of your credentials without values. The old token stops working."
+            ),
+            Self::ConnectAgent { agent_name, .. } => {
+                format!("Give {agent_name} a new token. The old token stops working.")
+            }
+            Self::SetTokenLifetime { days } => {
+                format!("Set the token lifetime to {} days.", days.trim())
+            }
+            Self::OpenCliSession => "Start a command-line session. apassy commands in your terminal can then list, add, and change credentials and agents for 30 idle minutes. Owner actions, including showing one-time codes, follow your \"How often to ask\" setting.".to_owned(),
+            Self::BindVariables { variables } => match variables.len() {
+                1 => "Bind 1 credential to the environment variable below. Programs get the real value.".to_owned(),
+                count => format!(
+                    "Bind {count} credentials to the environment variables below. Programs get the real values."
+                ),
+            },
+            Self::AllowConnect {
+                client_name,
+                code,
+                redirect_host,
+                ..
+            } => {
+                // Where the code goes back; a loopback address can be any program of this
+                // Mac, as the node's listener is on the loopback (review 0.5.16).
+                let local = redirect_host.is_empty()
+                    || crate::questions::envelope::is_local_redirect_host(redirect_host);
+                format!(
+                    concat!("Connect {} to this ", crate::computer!(), " as a new agent? {}.{} Allow only if the page in your browser shows this code: {}. The name comes from the agent and is not verified. It sees no credential until you choose some, and every run asks you."),
+                    page_text(client_name),
+                    page_text(&crate::questions::envelope::connect_returns_to(redirect_host)),
+                    if local {
+                        format!(" {}", crate::questions::envelope::LOCAL_CONNECT_WARNING)
+                    } else {
+                        String::new()
+                    },
+                    page_text(code)
+                )
+            }
+            Self::AddRemoteAgent { name, days } => format!(
+                "Add the remote agent {} and issue its token to the command line? The token works for {days} days. The agent sees no credential until you choose some, and every run asks you.",
+                page_text(name)
+            ),
+            Self::TurnOnRemoteAccess => concat!("Turn on remote access? Remote agents can then reach this ", crate::computer!(), " through Tailscale Funnel while it is awake and the vault is unlocked. The name of this ", crate::computer!(), " appears in public certificate logs. Every remote run still asks you.").to_owned(),
+            Self::ChooseAgentItems {
+                agent_name, add, ..
+            } => format!(
+                "Let {} use {}? It sees their names, never their values. The bouncer still decides each use.",
+                page_text(agent_name),
+                if add.len() == 1 {
+                    "1 more credential".to_owned()
+                } else {
+                    format!("{} more credentials", add.len())
+                }
+            ),
             _ => return None,
         })
     }
@@ -1134,4 +1463,57 @@ fn describe_sign(
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+
+    #[test]
+    fn cli_and_connect_service_requests_preserve_the_owner_actions_and_text() {
+        let request = OwnerRequest::OpenCliSession;
+        assert!(matches!(
+            request.service_action(),
+            Some(OwnerAction::OpenCliSession)
+        ));
+        assert_eq!(
+            request.service_reason().as_deref(),
+            Some(
+                "Start a command-line session. apassy commands in your terminal can then list, add, and change credentials and agents for 30 idle minutes. Owner actions, including showing one-time codes, follow your \"How often to ask\" setting."
+            )
+        );
+        let request = OwnerRequest::RegisterAgent {
+            name: "Test Agent".into(),
+        };
+        assert!(
+            matches!(request.service_action(), Some(OwnerAction::RegisterAgent { name }) if name == "Test Agent")
+        );
+        assert_eq!(
+            request.service_reason().as_deref(),
+            Some("Register Test Agent and issue its agent token to the command line?")
+        );
+        let request = OwnerRequest::ConfirmReview { item_id: 7 };
+        assert!(matches!(
+            request.service_action(),
+            Some(OwnerAction::ChangeItemRules { item_id: 7 })
+        ));
+        assert_eq!(
+            request.service_reason().as_deref(),
+            Some("Confirm the agent settings of this restored item.")
+        );
+        let request = OwnerRequest::AllowConnect {
+            id: "request".into(),
+            client_name: "Test Agent".into(),
+            code: "123456".into(),
+            redirect_host: "localhost".into(),
+        };
+        assert!(
+            matches!(request.service_action(), Some(OwnerAction::AllowConnect { id, client_name, code, redirect_host })
+            if id == "request" && client_name == "Test Agent" && code == "123456" && redirect_host == "localhost")
+        );
+        let reason = request.service_reason().unwrap();
+        assert!(reason.contains("Test Agent"));
+        assert!(reason.contains("123456"));
+        assert!(reason.contains(crate::questions::envelope::LOCAL_CONNECT_WARNING));
+    }
 }

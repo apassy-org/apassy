@@ -47,9 +47,9 @@ use crate::broker::approvals::{
 };
 use crate::broker::profile::REPORTING_API_V0;
 pub use crate::host::NativeState;
+use crate::host::service_request::labelled_setup_key;
 use crate::native::{AuthCancel, Biometry, CancelOnDrop};
 use crate::questions::{Choice, RemoteEnvironment};
-use crate::vault::EnvDelivery;
 use crate::vault::answers::AnswerDuration;
 
 use crate::host::service_request::dialog_cut;
@@ -264,77 +264,6 @@ fn question_items(run: &PendingRun) -> String {
     }
 }
 
-/// The decision of a process grant, for the owner check dialog.
-/// What a process grant does since ADR 0025: it adds the item to the list of an agent
-/// with "Only these items", and it approves no run. Its mode has no effect.
-const GRANT_EFFECT: &str = "It adds the credential to the list of an agent with \"Only these items\". It approves no run: the bouncer decides each use.";
-
-/// Whether `field` is a custom detail with the label of a one-time password. The value
-/// can also show a setup key: [`DesktopApp::ask_owner`] reads it before the dialog.
-fn labelled_setup_key(field: &str) -> bool {
-    super::owner_store::detail_label(field).is_some_and(|label| crate::otp::is_otp_label(&label))
-}
-
-/// The action that binds one variable. It names the exact field and the variable.
-fn bind_action(
-    item_id: u64,
-    env_name: &str,
-    field: &str,
-    delivery: &EnvDelivery,
-    setup_key: bool,
-) -> OwnerAction {
-    OwnerAction::BindVariable {
-        item_id,
-        field: field.to_owned(),
-        env_name: env_name.trim().to_owned(),
-        delivery: delivery.clone(),
-        setup_key,
-    }
-}
-
-/// The dialog text that binds one variable, or saves the automatic command settings
-/// (an empty name, or the name Apassy derives from the item ID). It names the field by
-/// its label and never shows a value.
-fn describe_variable(
-    item_id: u64,
-    env_name: &str,
-    field: &str,
-    delivery: &EnvDelivery,
-    setup_key: bool,
-) -> String {
-    let label = page_text(&super::owner_store::field_label(field));
-    let automatic =
-        env_name.trim().is_empty() || env_name.trim() == format!("APASSY_ITEM_{item_id}");
-    let bind = match (automatic, setup_key) {
-        (true, false) => {
-            format!("Save automatic command settings with the {label} field of this item.")
-        }
-        (true, true) => format!(
-            "Save automatic command settings with the one-time password setup key \"{label}\" of this item."
-        ),
-        (false, false) => format!(
-            "Bind the field \"{label}\" of this item to the environment variable {env_name}."
-        ),
-        (false, true) => format!(
-            "Bind the one-time password setup key \"{label}\" of this item to the environment variable {env_name}."
-        ),
-    };
-    match (delivery, setup_key) {
-        (EnvDelivery::Value, false) => format!("{bind} Programs get the real value."),
-        (EnvDelivery::Value, true) => format!(
-            "{bind} Programs get the setup key, not a password. They can make one-time codes for this account at any time."
-        ),
-        (EnvDelivery::Placeholder(hosts), false) => format!(
-            "{bind} Programs get a placeholder, and Apassy sends the real value only to {}.",
-            hosts.join(", ")
-        ),
-        (EnvDelivery::Placeholder(hosts), true) => format!(
-            "{bind} Programs get a placeholder, and Apassy sends the real setup key only to {}. These hosts can make one-time codes for this account at any time.",
-            hosts.join(", ")
-        ),
-    }
-}
-
 impl From<crate::history::act::Loosen> for OwnerRequest {
     fn from(request: crate::history::act::Loosen) -> Self {
         use crate::history::act::Loosen;
@@ -544,12 +473,6 @@ impl OwnerRequest {
                 device: device.clone(),
                 team: team.clone(),
             },
-            Self::BackupVault { path } => OwnerAction::BackupVault { path: path.clone() },
-            Self::ExportDecisions => OwnerAction::ExportDecisions,
-            Self::RegisterAgent { name } => OwnerAction::RegisterAgent { name: name.clone() },
-            Self::RegisterSetupAgent { name } => {
-                OwnerAction::RegisterSetupAgent { name: name.clone() }
-            }
             Self::ChangeOwnerFrequency { old, new } => OwnerAction::ChangeOwnerFrequency {
                 old: *old,
                 new: *new,
@@ -584,8 +507,6 @@ impl OwnerRequest {
                 field: field.clone(),
                 revision: *revision,
             },
-            Self::ApproveRun(run) => OwnerAction::ApproveRun(run.clone()),
-            Self::ApproveAndRemember(run) => OwnerAction::ApproveAndRemember(run.clone()),
             Self::ApproveProgram(run) => OwnerAction::ApproveProgram(run.clone()),
             Self::ApproveAndEvaluate {
                 run,
@@ -642,97 +563,15 @@ impl OwnerRequest {
                 kind: *kind,
                 on: *on,
             },
-            Self::AllowOperation {
-                agent_id, item_id, ..
-            }
-            | Self::SetProcessAccess {
-                agent_id, item_id, ..
-            } => OwnerAction::ChangeGrant {
-                agent_id: *agent_id,
-                item_id: *item_id,
-            },
-            Self::GrantRequest {
-                request_id,
-                agent_id,
-                item_id,
-                place,
-                mode,
-                ..
-            } => OwnerAction::GrantAccessRequest {
-                request_id: *request_id,
-                agent_id: *agent_id,
-                item_id: *item_id,
-                place: place.clone(),
-                mode: *mode,
-            },
-            Self::GrantMany {
-                agent_id, item_ids, ..
-            } => OwnerAction::ChangeGrants {
-                agent_id: *agent_id,
-                item_ids: item_ids.clone(),
-            },
-            Self::ShowAllCredentials { agent_id, .. } => OwnerAction::ShowAllCredentials {
-                agent_id: *agent_id,
-            },
-            Self::SaveRule {
-                agent_id, item_id, ..
-            } => OwnerAction::ChangeRule {
-                agent_id: *agent_id,
-                item_id: *item_id,
-            },
-            Self::SaveVariable {
-                item_id,
-                env_name,
-                field,
-                delivery,
-            } => bind_action(
-                *item_id,
-                env_name,
-                field,
-                delivery,
-                labelled_setup_key(field),
-            ),
-            Self::ConfirmVariable {
-                item_id,
-                env_name,
-                field,
-                delivery,
-                setup_key,
-            } => bind_action(*item_id, env_name, field, delivery, *setup_key),
             Self::CorrectEnvironment { run, item_id, .. } => OwnerAction::QuestionDevelopment {
                 run_id: run.id,
                 item_id: *item_id,
             },
-            Self::SaveDeclaration { item_id, .. }
-            | Self::SaveConnector { item_id, .. }
-            | Self::ConfirmReview { item_id }
-            | Self::Unarchive { item_id, .. }
-            | Self::SetEnvironment { item_id, .. }
-            | Self::AnswerSuggestion { item_id, .. } => {
-                OwnerAction::ChangeItemRules { item_id: *item_id }
-            }
             request @ (Self::AlwaysAskOff { .. }
             | Self::RememberAnswer { .. }
             | Self::RemoveAgentException { .. }) => {
                 crate::history::act::Loosen::from(request.clone()).action()
             }
-            Self::ConnectAgent {
-                agent_id, show_all, ..
-            } => OwnerAction::ConnectAgent {
-                agent_id: *agent_id,
-                show_all: *show_all,
-            },
-            Self::RotateToken { agent_id, .. } => OwnerAction::RotateToken {
-                agent_id: *agent_id,
-            },
-            Self::SetTokenLifetime { .. } => OwnerAction::ChangeTokenLifetime,
-            Self::OpenCliSession => OwnerAction::OpenCliSession,
-            Self::BindVariables { variables } => OwnerAction::BindVariables {
-                variables: variables
-                    .iter()
-                    .map(|binding| (binding.item_id, binding.env_name.clone()))
-                    .collect(),
-            },
             Self::PairCompanion {
                 device_id,
                 device_name,
@@ -882,27 +721,36 @@ impl OwnerRequest {
             | Self::ClaimConnectStore { .. }) => share_request_action(share.clone()),
             Self::SetTailnetRoute { on } => OwnerAction::SetTailnetRoute { on: *on },
             Self::RevokeNodeDevice(request) => request.action(),
-            Self::AllowConnect {
-                id,
-                client_name,
-                code,
-                redirect_host,
-            } => OwnerAction::AllowConnect {
-                id: id.clone(),
-                client_name: client_name.clone(),
-                code: code.clone(),
-                redirect_host: redirect_host.clone(),
-            },
-            Self::AddRemoteAgent { name, days } => OwnerAction::AddRemoteAgent {
-                name: name.clone(),
-                days: *days,
-            },
-            Self::TurnOnRemoteAccess => OwnerAction::TurnOnRemoteAccess,
-            Self::ChooseAgentItems { agent_id, add, .. } => OwnerAction::ChangeGrants {
-                agent_id: *agent_id,
-                item_ids: add.clone(),
-            },
-            Self::ActivateMailTask { .. }
+            Self::AddRemoteAgent { .. }
+            | Self::AllowConnect { .. }
+            | Self::AllowOperation { .. }
+            | Self::AnswerSuggestion { .. }
+            | Self::ApproveAndRemember(..)
+            | Self::ApproveRun(..)
+            | Self::BackupVault { .. }
+            | Self::BindVariables { .. }
+            | Self::ChooseAgentItems { .. }
+            | Self::ConfirmReview { .. }
+            | Self::ConfirmVariable { .. }
+            | Self::ConnectAgent { .. }
+            | Self::ExportDecisions
+            | Self::GrantMany { .. }
+            | Self::GrantRequest { .. }
+            | Self::OpenCliSession
+            | Self::RegisterAgent { .. }
+            | Self::RegisterSetupAgent { .. }
+            | Self::RotateToken { .. }
+            | Self::SaveConnector { .. }
+            | Self::SaveDeclaration { .. }
+            | Self::SaveRule { .. }
+            | Self::SaveVariable { .. }
+            | Self::SetEnvironment { .. }
+            | Self::SetProcessAccess { .. }
+            | Self::SetTokenLifetime { .. }
+            | Self::ShowAllCredentials { .. }
+            | Self::TurnOnRemoteAccess
+            | Self::Unarchive { .. }
+            | Self::ActivateMailTask { .. }
             | Self::BrowserDebugging { .. }
             | Self::AllowAccessOnce { .. }
             | Self::CliCode { .. }
@@ -922,10 +770,6 @@ impl OwnerRequest {
     pub fn describe(&self) -> String {
         match self {
             Self::RemoveOlderIphone { device, .. } => format!("Remove the older paired {} '{}'? It will no longer receive or answer this vault's requests.", if device.kind == crate::vault::TrustedDeviceKind::Watch { "Apple Watch" } else { "iPhone" }, page_text(&device.name)),
-            Self::BackupVault { path } => format!("Write an encrypted vault backup to {}? The vault locks afterwards.",page_text(&path.display().to_string())),
-            Self::ExportDecisions => "Export the decision log to the command line.".to_owned(),
-            Self::RegisterSetupAgent { name } => format!("Connect {} and let it see all credential names without values? Its token goes to the command line; the bouncer decides each use.", page_text(name)),
-            Self::RegisterAgent { name } => format!("Register {} and issue its agent token to the command line?",page_text(name)),
             Self::ChangeOwnerFrequency { new, .. } if cfg!(target_os = "linux") => format!("Change how often Apassy asks for the owner check to {} on this computer?", new.label()),
             Self::ChangeOwnerFrequency { new, .. } => format!(
                 concat!(
@@ -962,11 +806,6 @@ impl OwnerRequest {
             ),
             Self::RemovePasskey { name, .. } => format!(
                 "Remove the passkey from the login \"{name}\". The login keeps its password and its other fields. The site still has the passkey in its list: remove it there too."
-            ),
-            Self::ApproveRun(run) => format!(
-                "Approve one run of agent \"{}\": {}",
-                run.agent,
-                run.command.join(" ")
             ),
             Self::ApproveAndEvaluate { run, offer, confirmations } => {
                 let items = offer.items.iter().zip(confirmations).map(|(item, confirmation)| {
@@ -1015,19 +854,6 @@ impl OwnerRequest {
                 run.agent,
                 run.command.join(" ")
             ),
-            Self::ApproveAndRemember(run) => format!(
-                "Approve one run of agent \"{}\" and remember its pattern{}: {}. This adds one command-line teaching approval. Repeated approvals can activate this pattern in the bouncer gate; this is separate from a project allowance or evaluation permission. Hard checks still apply.",
-                run.agent,
-                run.remember
-                    .as_ref()
-                    .map_or_else(String::new, |offer| format!(
-                        " {} (approval {} of {})",
-                        offer.pattern,
-                        offer.approvals + 1,
-                        offer.needed
-                    )),
-                run.command.join(" ")
-            ),
             Self::ApplyCalibration { level } => format!(
                 "Set the task_match level of the bouncer gate to {level}%. Apassy replays all past decisions again first."
             ),
@@ -1042,70 +868,6 @@ impl OwnerRequest {
             Self::ChangeDelivery {
                 name, kind, on, ..
             } => delivery_words(name, *kind, *on),
-            Self::AllowOperation { operation, .. } => {
-                format!("Let the agent use the operation {operation}.")
-            }
-            Self::SetProcessAccess { place, .. } => format!(
-                "Save a process grant in {}. {GRANT_EFFECT}",
-                place.describe()
-            ),
-            Self::GrantMany {
-                item_ids, place, ..
-            } => format!(
-                "Save process grants for {} credentials in {}. {GRANT_EFFECT}",
-                item_ids.len(),
-                place.describe()
-            ),
-            Self::ShowAllCredentials { agent_name, .. } => format!(
-                "Remove \"Only these items\" from {agent_name}. It sees all your credentials without values: names, usernames, hosts, and visible details. The bouncer decides each use."
-            ),
-            Self::GrantRequest {
-                agent_name,
-                item_name,
-                place,
-                ..
-            } => format!(
-                "Save a process grant for {agent_name} to {item_name} in {}. {GRANT_EFFECT}",
-                place.describe()
-            ),
-            Self::SaveRule { .. } => "Save the rule of this process grant.".to_owned(),
-            Self::SaveDeclaration { form, .. } => format!(
-                "Save the declaration: {}, {} risk, provider {}.",
-                form.environment.as_str(),
-                form.risk.as_str(),
-                form.provider
-                    .as_deref()
-                    .and_then(crate::vault::providers::find)
-                    .map_or("none", |provider| provider.label.as_str())
-            ),
-            Self::SaveVariable {
-                item_id,
-                env_name,
-                field,
-                delivery,
-            } => describe_variable(
-                *item_id,
-                env_name,
-                field,
-                delivery,
-                labelled_setup_key(field),
-            ),
-            Self::ConfirmVariable {
-                item_id,
-                env_name,
-                field,
-                delivery,
-                setup_key,
-            } => describe_variable(*item_id, env_name, field, delivery, *setup_key),
-            Self::SaveConnector { base_url, .. } => {
-                format!("Send the token of this item to {base_url}.")
-            }
-            Self::ConfirmReview { .. } => {
-                "Confirm the agent settings of this restored item.".to_owned()
-            }
-            Self::Unarchive { name, .. } => format!(
-                "Bring \"{name}\" back from the archive. Agents can use it again; the bouncer decides each use."
-            ),
             Self::SetEnvironment {
                 name, environment, ..
             } => format!(
@@ -1164,29 +926,6 @@ impl OwnerRequest {
                 ),
                 crate::vault::exceptions::ExceptionKind::Only => format!(
                     "Remove this item from the items that {agent_name} may use."
-                ),
-            },
-            Self::RotateToken { agent_name, .. } => {
-                format!("Give {agent_name} a new token. The old token stops working.")
-            }
-            Self::ConnectAgent {
-                agent_name,
-                show_all: true,
-                ..
-            } => format!(
-                "Give {agent_name} a new token, and let it see the names of your credentials without values. The old token stops working."
-            ),
-            Self::ConnectAgent { agent_name, .. } => {
-                format!("Give {agent_name} a new token. The old token stops working.")
-            }
-            Self::SetTokenLifetime { days } => {
-                format!("Set the token lifetime to {} days.", days.trim())
-            }
-            Self::OpenCliSession => "Start a command-line session. apassy commands in your terminal can then list, add, and change credentials and agents for 30 idle minutes. Owner actions, including showing one-time codes, follow your \"How often to ask\" setting.".to_owned(),
-            Self::BindVariables { variables } => match variables.len() {
-                1 => "Bind 1 credential to the environment variable below. Programs get the real value.".to_owned(),
-                count => format!(
-                    "Bind {count} credentials to the environment variables below. Programs get the real values."
                 ),
             },
             Self::PairCompanion { device_name, .. } => format!(
@@ -1572,45 +1311,34 @@ impl OwnerRequest {
                 "Remove \"{}\". It can no longer see or answer requests. To use it again, add it again.",
                 page_text(&request.device_name)
             ),
-            Self::AllowConnect {
-                client_name,
-                code,
-                redirect_host,
-                ..
-            } => {
-                // Where the code goes back; a loopback address can be any program of this
-                // Mac, as the node's listener is on the loopback (review 0.5.16).
-                let local = redirect_host.is_empty()
-                    || crate::questions::envelope::is_local_redirect_host(redirect_host);
-                format!(
-                    concat!("Connect {} to this ", crate::computer!(), " as a new agent? {}.{} Allow only if the page in your browser shows this code: {}. The name comes from the agent and is not verified. It sees no credential until you choose some, and every run asks you."),
-                    page_text(client_name),
-                    page_text(&crate::questions::envelope::connect_returns_to(redirect_host)),
-                    if local {
-                        format!(" {}", crate::questions::envelope::LOCAL_CONNECT_WARNING)
-                    } else {
-                        String::new()
-                    },
-                    page_text(code)
-                )
-            }
-            Self::AddRemoteAgent { name, days } => format!(
-                "Add the remote agent {} and issue its token to the command line? The token works for {days} days. The agent sees no credential until you choose some, and every run asks you.",
-                page_text(name)
-            ),
-            Self::TurnOnRemoteAccess => concat!("Turn on remote access? Remote agents can then reach this ", crate::computer!(), " through Tailscale Funnel while it is awake and the vault is unlocked. The name of this ", crate::computer!(), " appears in public certificate logs. Every remote run still asks you.").to_owned(),
-            Self::ChooseAgentItems {
-                agent_name, add, ..
-            } => format!(
-                "Let {} use {}? It sees their names, never their values. The bouncer still decides each use.",
-                page_text(agent_name),
-                if add.len() == 1 {
-                    "1 more credential".to_owned()
-                } else {
-                    format!("{} more credentials", add.len())
-                }
-            ),
-            Self::ActivateMailTask { .. }
+            Self::AddRemoteAgent { .. }
+            | Self::AllowConnect { .. }
+            | Self::AllowOperation { .. }
+            | Self::ApproveAndRemember(..)
+            | Self::ApproveRun(..)
+            | Self::BackupVault { .. }
+            | Self::BindVariables { .. }
+            | Self::ChooseAgentItems { .. }
+            | Self::ConfirmReview { .. }
+            | Self::ConfirmVariable { .. }
+            | Self::ConnectAgent { .. }
+            | Self::ExportDecisions
+            | Self::GrantMany { .. }
+            | Self::GrantRequest { .. }
+            | Self::OpenCliSession
+            | Self::RegisterAgent { .. }
+            | Self::RegisterSetupAgent { .. }
+            | Self::RotateToken { .. }
+            | Self::SaveConnector { .. }
+            | Self::SaveDeclaration { .. }
+            | Self::SaveRule { .. }
+            | Self::SaveVariable { .. }
+            | Self::SetProcessAccess { .. }
+            | Self::SetTokenLifetime { .. }
+            | Self::ShowAllCredentials { .. }
+            | Self::TurnOnRemoteAccess
+            | Self::Unarchive { .. }
+            | Self::ActivateMailTask { .. }
             | Self::BrowserDebugging { .. }
             | Self::AllowAccessOnce { .. }
             | Self::CliCode { .. }
