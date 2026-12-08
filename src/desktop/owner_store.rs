@@ -36,6 +36,19 @@ use crate::vault::{
     VaultError, VaultErrorKind, checked_env_name, parse_placeholder_host,
 };
 
+// Above the submodules, so `browser.rs` can use it too.
+#[cfg(feature = "host")]
+macro_rules! worker_methods {
+    ($receiver:tt $this:ident; $(fn $name:ident($($arg:ident: $arg_type:ty),*) -> $output:ty;)*) => {
+        $(worker_methods!(@method $receiver $this; fn $name($($arg: $arg_type),*) -> $output);)*
+    };
+    (@method [$($receiver:tt)+] $this:ident; fn $name:ident($($arg:ident: $arg_type:ty),*) -> $output:ty) => {
+        pub fn $name($($receiver)+ $this, $($arg: $arg_type),*) -> ModelResult<$output> {
+            $this.0.$name($($arg),*)
+        }
+    };
+}
+
 // The file is loaded from `crate::owner` (shared with the headless owner service), so
 // its submodules name their files.
 #[path = "owner_store/add.rs"]
@@ -583,18 +596,6 @@ pub struct OwnerSession {
 pub struct OwnerWorker(OwnerSession);
 
 #[cfg(feature = "host")]
-macro_rules! worker_methods {
-    ($receiver:tt $this:ident; $(fn $name:ident($($arg:ident: $arg_type:ty),*) -> $output:ty;)*) => {
-        $(worker_methods!(@method $receiver $this; fn $name($($arg: $arg_type),*) -> $output);)*
-    };
-    (@method [$($receiver:tt)+] $this:ident; fn $name:ident($($arg:ident: $arg_type:ty),*) -> $output:ty) => {
-        pub fn $name($($receiver)+ $this, $($arg: $arg_type),*) -> ModelResult<$output> {
-            $this.0.$name($($arg),*)
-        }
-    };
-}
-
-#[cfg(feature = "host")]
 impl OwnerWorker {
     /// Run one read while the captured vault epoch is still unlocked.
     pub fn with_vault<T>(&self, read: impl FnOnce(&Vault) -> T) -> ModelResult<T> {
@@ -706,6 +707,13 @@ impl OwnerSession {
             worker_epoch: Some(epoch),
             ..Self::new()
         }))
+    }
+
+    /// A worker changed or removed item `id`. Forget the values of the item that this
+    /// session shows: the worker has its own reveal state.
+    #[cfg(feature = "host")]
+    pub fn item_changed_by_worker(&mut self, id: u64) {
+        self.forget_item_reveals(id);
     }
 
     /// Set the step that runs before each lock ([`BeforeLock`]). `None` removes it.
@@ -3269,6 +3277,8 @@ mod tests {
             .create_file(&path, "synthetic worker passphrase")
             .unwrap();
         session.unlock("synthetic worker passphrase").unwrap();
+        let mut secrets = SecretForm::default();
+        secrets.token.push_str("synthetic-worker-key");
         let item = session
             .add(
                 &ItemDraft {
@@ -3276,10 +3286,7 @@ mod tests {
                     kind: CredentialKind::ApiKey,
                     ..ItemDraft::default()
                 },
-                &SecretForm {
-                    token: "synthetic-worker-key".into(),
-                    ..SecretForm::default()
-                },
+                &secrets,
             )
             .unwrap();
         (session, item)
@@ -3361,6 +3368,8 @@ mod tests {
         worker.search("").unwrap();
         drop(worker);
         assert!(session.revealed_value(item.id, "token").is_some());
+        session.item_changed_by_worker(item.id);
+        assert!(session.revealed_value(item.id, "token").is_none());
     }
 
     /// ADR 0031, 2026-11-03: development chosen for a credential without a declaration
