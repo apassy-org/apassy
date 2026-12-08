@@ -11,6 +11,9 @@ extension EnvironmentValues {
 }
 
 struct MainWindow: View {
+    private static let minimumContentHeight: CGFloat = 450
+    private static let minimumDomainWidth = DS.listMin + DS.detailMin + 1
+
     @Bindable var model: SessionModel
     var usesTemporaryData = false
     @Environment(AppRouter.self) private var router: AppRouter?
@@ -19,7 +22,7 @@ struct MainWindow: View {
     @State private var showCreateVault = false
     @State private var route: SidebarRoute = .credentials
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @State private var contentHeight: CGFloat = 450
+    @State private var contentSize = CGSize(width: 960, height: MainWindow.minimumContentHeight)
     @FocusState private var credentialListFocused: Bool
     @State private var didFocusCredentialList = false
 
@@ -31,8 +34,8 @@ struct MainWindow: View {
     var body: some View {
         columns
         .defaultFocus($credentialListFocused, true)
-        .frame(minWidth: DS.sidebarMin + DS.listMin + DS.detailMin + 2, minHeight: 450)
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+        .frame(minWidth: DS.sidebarMin + DS.listMin + DS.detailMin + 2, minHeight: Self.minimumContentHeight)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { contentSize = $0 }
         .onChange(of: CredentialFilter(kind: model.kind, folder: model.folder)) {
             Task { await model.search() }
         }
@@ -73,14 +76,14 @@ struct MainWindow: View {
         } message: {
             Text(model.error?.userMessage ?? "")
         }
-        .environment(\.mainWindowContentHeight, contentHeight)
+        .environment(\.mainWindowContentHeight, contentSize.height)
     }
 
     @ViewBuilder private var columns: some View {
         switch route {
         case .credentials:
             if model.session?.state == .locked {
-                domainColumns(LockedView(model: model))
+                domainColumns(LockedView(model: model), minDetailWidth: DS.detailMin)
             } else {
                 credentialColumns
                     .searchable(
@@ -104,7 +107,7 @@ struct MainWindow: View {
 
     private var credentialColumns: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            sidebar
+            sidebar()
         } content: {
             credentials
                 .navigationTitle(model.folder?.name ?? Sidebar.categoryTitle(model.kind))
@@ -122,16 +125,17 @@ struct MainWindow: View {
         }
     }
 
-    private var sidebar: some View {
+    private func sidebar(maxWidth: CGFloat = DS.sidebarMax) -> some View {
         Sidebar(model: model, route: $route)
-            .navigationSplitViewColumnWidth(min: DS.sidebarMin, ideal: DS.sidebar, max: DS.sidebarMax)
+            .navigationSplitViewColumnWidth(min: DS.sidebarMin, ideal: min(DS.sidebar, maxWidth), max: maxWidth)
     }
 
-    private func domainColumns(_ root: some View) -> some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            sidebar
+    private func domainColumns(_ root: some View, minDetailWidth: CGFloat = MainWindow.minimumDomainWidth) -> some View {
+        let sidebarMax = max(DS.sidebarMin, min(DS.sidebarMax, contentSize.width - minDetailWidth - 1))
+        return NavigationSplitView(columnVisibility: $columnVisibility) {
+            sidebar(maxWidth: sidebarMax)
         } detail: {
-            root
+            root.navigationSplitViewColumnWidth(min: minDetailWidth, ideal: minDetailWidth)
         }
     }
 

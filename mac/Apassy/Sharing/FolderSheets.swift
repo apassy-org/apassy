@@ -85,6 +85,7 @@ struct FolderSheet: View {
             }
             .padding(.horizontal, DS.s5)
             .frame(height: DS.tray)
+            .background(.background)
         }
         .frame(width: DS.sheet, height: 245)
         .interactiveDismissDisabled(working)

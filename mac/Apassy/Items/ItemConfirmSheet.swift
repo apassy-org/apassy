@@ -48,6 +48,7 @@ struct ItemConfirmSheet: View {
         }
         .padding(DS.s5)
         .frame(width: 280)
+        .background(.background)
         .onKeyPress(.return) { kind.allowsDefaultAction ? .ignored : .handled }
         .interactiveDismissDisabled(isWorking)
     }

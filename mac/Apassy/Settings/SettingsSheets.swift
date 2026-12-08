@@ -233,6 +233,7 @@ private struct SettingsFormSheet<Content: View>: View {
             }
             .padding(.horizontal, DS.s5)
             .frame(height: DS.tray)
+            .background(.background)
         }
         .frame(width: DS.sheet)
         .interactiveDismissDisabled(working)
