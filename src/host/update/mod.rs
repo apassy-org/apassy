@@ -714,10 +714,16 @@ impl Updater {
             staged.kind == StagedKind::App && pipeline::staged_present(&paths.dir, staged)
         })?;
         #[cfg(target_os = "macos")]
-        if self.shared.lock().native.started {
-            return None;
-        }
-        if self.installer_started || !auto_install {
+        let manual_at_quit = {
+            let state = self.shared.lock();
+            if state.native.started {
+                return None;
+            }
+            state.native.manual_at_quit.as_ref() == Some(&staged)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let manual_at_quit = false;
+        if self.installer_started || (!auto_install && !manual_at_quit) {
             return None;
         }
         // Without the running app's team, or a passed check of the stage in this
@@ -725,7 +731,7 @@ impl Updater {
         // later one could not run), the install does not start, and nothing is proven
         // wrong: no failure is written, so the next start checks the stage again and
         // offers it.
-        let result = if self.automatic_install_ready(&staged) {
+        let result = if manual_at_quit || self.automatic_install_ready(&staged) {
             self.prepare_install(false)
                 .and_then(|job| self.start_install(&job).map_err(NoJob::Refused))
         } else {

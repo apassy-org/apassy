@@ -49,4 +49,5 @@ fails, or the installer exits while Apassy still runs, Settings and the banner
 show a failure. The vault stays locked. The owner can unlock it and continue, or
 select **Restart Now** to try again. A simultaneous quit does not start another
 installer. An ordinary quit installs only a checked stage with automatic
-install enabled, and leaves Apassy closed.
+install enabled and leaves Apassy closed. If quit closes admission after a
+manual restart prepares, it uses that request even if automatic install is off.

@@ -61,7 +61,10 @@ impl State {
     }
 
     pub(super) fn shutdown(&self) {
-        self.input().prepared = None;
+        let prepared = self.input().prepared.take();
+        if let Some(prepared) = prepared.filter(|job| job.at.elapsed() < PREPARED_LIFETIME) {
+            prepared.restart.finish_at_quit();
+        }
     }
 }
 

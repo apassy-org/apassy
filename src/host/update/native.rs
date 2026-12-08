@@ -13,6 +13,7 @@ const BUSY_MAX_AGE: Duration = Duration::from_secs(2);
 pub(super) struct Handoff {
     pub(super) reserved: bool,
     pub(super) started: bool,
+    pub(super) manual_at_quit: Option<Staged>,
     quit_requested: bool,
     hidden: Option<String>,
     problem: Option<String>,
@@ -368,6 +369,16 @@ impl Restart {
             path,
             wake,
         })
+    }
+
+    /// If AppKit closes admission after a manual request, preserve that request
+    /// through the ordinary quit path. That path still revalidates the stage.
+    pub fn finish_at_quit(self) {
+        if self.mode == RestartMode::Manual {
+            let updater = &self.reservation.updater;
+            updater.shared.lock().native.manual_at_quit = Some(self.reservation.stage.clone());
+            updater.stop();
+        }
     }
 
     fn validate<E: From<String>>(

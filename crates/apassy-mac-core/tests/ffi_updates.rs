@@ -328,8 +328,22 @@ fn ordinary_quit_installs_the_checked_stage_once_without_relaunch() {
     let (client, fake) = clients(dir.path());
     client.lock_vault();
     client.ready();
-    // A verified Restart Now ticket also must not start a second installer.
+    drop(client);
+    let mut installs = fake.installs.lock().unwrap();
+    assert_eq!(installs.len(), 1);
+    let (relaunch, _) = installs.pop().unwrap();
+    assert!(!relaunch);
+}
+
+#[test]
+fn explicit_restart_is_honored_if_quit_seals_admission_after_preparation() {
+    let dir = temp_dir();
+    let (client, fake) = clients(dir.path());
+    client.lock_vault();
+    client.ready();
+    client.ok(json!({"op":"updates_set", "auto_install":false}));
     client.prepare(false);
+    client.ok(json!({"op":"prepare_shutdown"}));
     drop(client);
     let mut installs = fake.installs.lock().unwrap();
     assert_eq!(installs.len(), 1);
