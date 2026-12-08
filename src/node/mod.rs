@@ -609,6 +609,13 @@ struct VaultState {
     node_questions: bool,
 }
 
+fn remote_request_ended() -> NodeError {
+    error(
+        "request_ended",
+        "The remote agent request ended or the vault changed. No agent was made.",
+    )
+}
+
 impl Node {
     pub fn new(options: NodeOptions) -> Self {
         let funnel = Funnel::new(Arc::clone(&options.cli));
@@ -854,8 +861,21 @@ impl Node {
     /// Start the node for the open vault, unless it runs. See the module text. One start
     /// runs at a time. On an error nothing runs, and [`Node::status`] says why.
     pub fn start(&self, vault: &SharedVault, broker: BrokerContext) -> Result<(), NodeError> {
+        self.start_for_epoch(vault, broker, None, || true)
+    }
+
+    fn start_for_epoch(
+        &self,
+        vault: &SharedVault,
+        broker: BrokerContext,
+        epoch: Option<[u8; 32]>,
+        live: impl Fn() -> bool,
+    ) -> Result<(), NodeError> {
         let _one = lock(&self.start_lock);
-        let result = self.start_inner(vault, broker);
+        if !live() {
+            return Err(remote_request_ended());
+        }
+        let result = self.start_inner(vault, broker, epoch);
         let port = self.funnel.port();
         let problem = result
             .as_ref()
@@ -880,13 +900,25 @@ impl Node {
         }
     }
 
-    fn start_inner(&self, vault: &SharedVault, broker: BrokerContext) -> Result<(), NodeError> {
-        if self.is_running() {
-            return Ok(());
+    fn start_inner(
+        &self,
+        vault: &SharedVault,
+        broker: BrokerContext,
+        expected: Option<[u8; 32]>,
+    ) -> Result<(), NodeError> {
+        if let Some(running) = self.serves() {
+            return if expected.is_none_or(|epoch| epoch == running) {
+                Ok(())
+            } else {
+                Err(remote_request_ended())
+            };
         }
         self.check_not_stopping()?;
         let connect = self.connect_wanted();
         let state = Self::vault_state(vault, connect.is_some())?;
+        if expected.is_some_and(|epoch| epoch != state.epoch) {
+            return Err(remote_request_ended());
+        }
         lock(&self.notes).tailnet_notes.clear();
         // The Funnel route needs the MagicDNS name; the tailnet route its address.
         let dns_name = if state.route_on {
@@ -1435,12 +1467,25 @@ impl Node {
 
     /// Stop the running node; with `only`, only when it is the start of that number.
     fn stop_running(&self, only: Option<u64>) {
+        self.stop_running_for_epoch(only, None, || true);
+    }
+
+    fn stop_running_for_epoch(
+        &self,
+        only: Option<u64>,
+        epoch: Option<[u8; 32]>,
+        live: impl Fn() -> bool,
+    ) {
         self.stops_waiting.fetch_add(1, Ordering::SeqCst);
         let one = lock(&self.start_lock);
         self.stops_waiting.fetch_sub(1, Ordering::SeqCst);
         let running = {
             let mut running = lock(&self.running);
-            if only.is_some_and(|serial| running.as_ref().map(|r| r.serial) != Some(serial)) {
+            if !live()
+                || only.is_some_and(|serial| running.as_ref().map(|r| r.serial) != Some(serial))
+                || epoch
+                    .is_some_and(|epoch| running.as_ref().map(|r| r.shared.epoch()) != Some(epoch))
+            {
                 return;
             }
             running.take()
@@ -2577,6 +2622,20 @@ impl Node {
         name: &str,
         days: u32,
     ) -> Result<AddedAgent, NodeError> {
+        self.add_remote_agent_fenced(vault, broker, name, days, None, || true)
+    }
+
+    /// Keep a socket request bound to the unlocked epoch from its owner check.
+    /// The egui dialog uses the epoch of the vault at entry.
+    pub(crate) fn add_remote_agent_fenced(
+        &self,
+        vault: &SharedVault,
+        broker: BrokerContext,
+        name: &str,
+        days: u32,
+        expected: Option<[u8; 32]>,
+        live: impl Fn() -> bool,
+    ) -> Result<AddedAgent, NodeError> {
         if !REMOTE_TOKEN_DAYS.contains(&days) {
             return Err(error(
                 "invalid_request",
@@ -2586,42 +2645,55 @@ impl Node {
         if clean_name(name).is_empty() {
             return Err(error("invalid_request", "Name the remote agent."));
         }
-        let route_on = {
+        let (epoch, route_on) = {
             let guard = lock(vault);
-            guard
+            let vault = guard
                 .as_ref()
                 .filter(|vault| !vault.is_locked())
-                .map(|vault| {
-                    vault
-                        .cloud_node_setting()
-                        .is_ok_and(|setting| setting.route_on)
-                })
+                .ok_or_else(|| error("vault_locked", "The vault is locked."))?;
+            let epoch = vault.epoch();
+            if expected.is_some_and(|expected| expected != epoch) || !live() {
+                return Err(remote_request_ended());
+            }
+            (
+                epoch,
+                vault
+                    .cloud_node_setting()
+                    .is_ok_and(|setting| setting.route_on),
+            )
         };
-        if route_on.is_none() {
-            return Err(error("vault_locked", "The vault is locked."));
-        }
-        if route_on == Some(false) {
+        if !route_on {
             return Err(error(
                 "route_off",
                 "Remote access is off (Bouncer > Agents).",
             ));
         }
-        if self.is_running() && !self.funnel_running() {
-            // A node of the tailnet route only: start it again with Funnel.
-            self.stop();
+        let running = lock(&self.running)
+            .as_ref()
+            .map(|r| (r.serial, r.shared.epoch(), r.funnel_on));
+        if let Some((serial, running_epoch, funnel_on)) = running {
+            if running_epoch != epoch {
+                return Err(remote_request_ended());
+            }
+            if !funnel_on {
+                // Restart only the tailnet instance that serves the checked epoch.
+                self.stop_running_for_epoch(Some(serial), Some(epoch), &live);
+            }
         }
         if !self.is_running() {
-            self.start(vault, broker)?;
+            self.start_for_epoch(vault, broker, Some(epoch), &live)?;
         }
         let shared = self
             .shared()
             .ok_or_else(|| error("node_stopped", "The node is not running."))?;
-        let (agent_id, name, created) = shared.add_agent(
+        let (agent_id, name, created) = shared.add_agent_fenced(
             name,
             TokenIssue::Now {
                 lifetime_days: days,
             },
             None,
+            Some(epoch),
+            live,
         )?;
         let token = created
             .token

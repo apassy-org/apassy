@@ -284,24 +284,48 @@ impl Shared {
         token: TokenIssue,
         client_id: Option<&str>,
     ) -> Result<(u64, String, CreatedAgent), NodeError> {
+        self.add_agent_fenced(name, token, client_id, None, || true)
+    }
+
+    pub(super) fn add_agent_fenced(
+        &self,
+        name: &str,
+        token: TokenIssue,
+        client_id: Option<&str>,
+        epoch: Option<[u8; 32]>,
+        live: impl Fn() -> bool,
+    ) -> Result<(u64, String, CreatedAgent), NodeError> {
+        let current = |vault: &Vault| epoch.is_none_or(|epoch| vault.epoch() == epoch) && live();
         let guard = self.node.read().unwrap_or_else(PoisonError::into_inner);
         let node: &dyn RunningNode = guard
             .as_deref()
             .ok_or_else(|| NodeError::new("node_stopped", "The node is not running."))?;
         let mut state = lock(&self.catalog);
+        if epoch.is_some() && self.with_vault(|vault| current(vault)) != Some(true) {
+            return Err(super::remote_request_ended());
+        }
         self.refresh_with(node, &mut state, &[])?;
         let name = self
             .with_vault(|vault| {
-                let taken: Vec<String> = vault
-                    .list_agents()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|agent| !agent.revoked)
-                    .map(|agent| agent.name)
-                    .collect();
-                super::unique_name(&taken, name)
+                current(vault).then(|| {
+                    let taken: Vec<String> = vault
+                        .list_agents()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|agent| !agent.revoked)
+                        .map(|agent| agent.name)
+                        .collect();
+                    super::unique_name(&taken, name)
+                })
             })
-            .ok_or_else(|| NodeError::new("vault_locked", "The vault is locked."))?;
+            .flatten()
+            .ok_or_else(|| match epoch {
+                Some(_) => super::remote_request_ended(),
+                None => NodeError::new("vault_locked", "The vault is locked."),
+            })?;
+        if !live() {
+            return Err(super::remote_request_ended());
+        }
         let created = node.create_agent(
             &self.team,
             &NewCloudAgent {
@@ -315,16 +339,22 @@ impl Shared {
             // The node refreshes the tokens of the flow: the vault keeps no end.
             TokenIssue::Later => super::NO_TOKEN_EXPIRY,
         };
-        let saved = self.with_vault(|vault| {
-            vault.add_remote_agent(&name, created.agent_id.0, expires_at, client_id)
-        });
+        let saved = self
+            .with_vault(|vault| {
+                current(vault).then(|| {
+                    vault.add_remote_agent(&name, created.agent_id.0, expires_at, client_id)
+                })
+            })
+            .flatten();
         match saved {
             Some(Ok(agent_id)) => {
                 state.lists.insert(created.agent_id, Vec::new());
                 Ok((agent_id, name, created))
             }
             _ => {
-                let _ = node.revoke_agent(&self.team, created.agent_id);
+                let created_id = created.agent_id;
+                drop(created);
+                let _ = node.revoke_agent(&self.team, created_id);
                 let _ = self.refresh_with(node, &mut state, &[]);
                 Err(NodeError::new(
                     AGENT_NOT_SAVED,
