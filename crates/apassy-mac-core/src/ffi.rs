@@ -267,6 +267,7 @@ mod tests {
         ));
         let session: serde_json::Value = serde_json::from_slice(session.as_bytes()).unwrap();
         assert_eq!(session["result"]["state"], "unlocked");
+        let path = std::path::Path::new(session["result"]["vault"]["path"].as_str().unwrap());
         let shared_host = std::sync::Arc::clone(&core.host);
         let slot = shared_host.lock().unwrap().session().shared_vault();
         let sockets =
@@ -288,6 +289,7 @@ mod tests {
         unsafe { apassy_mac_free(Box::into_raw(Box::new(ApassyMac(core)))) };
         assert!(is_locked());
         assert!(shared_host.lock().unwrap().session().is_locked());
+        assert!(apassy::vault::Vault::open(path).unwrap().is_locked());
         for socket in &sockets {
             assert!(!socket.exists(), "{socket:?}");
         }

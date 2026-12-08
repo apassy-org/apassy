@@ -580,6 +580,13 @@ impl Host {
         let _ = self.lock_ending_runs(ENDED_BY_QUIT);
         self.stop_native();
         self.finish_shutdown();
+        // Background workers can retain the vault slot beyond shutdown. Close
+        // the locked file here so those references cannot keep its file lock.
+        self.session
+            .shared_vault()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 
     pub(crate) fn finish_shutdown(&mut self) {
