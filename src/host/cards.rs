@@ -31,6 +31,8 @@ impl Card {
     }
 }
 
+// A successful ticket transfers its proof by value. There is only one active check.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum CardEnd {
     Passed(OwnerProof),
@@ -45,6 +47,7 @@ pub enum CardEnd {
 #[must_use]
 pub struct CardTicket(Ticket);
 
+#[allow(clippy::large_enum_variant)]
 enum Ticket {
     Immediate(Option<CardEnd>),
     Pending(Arc<Pending>),
@@ -80,6 +83,7 @@ impl Drop for CardTicket {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Status {
     Waiting,
     Ready(CardEnd),

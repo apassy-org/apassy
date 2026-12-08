@@ -87,9 +87,39 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
         freeHandle()
     }
 
+    func prepareToClose() async {
+        await withCheckedContinuation { continuation in
+            checkQueue.async {
+                self.seal()
+                continuation.resume()
+            }
+        }
+    }
+
+    /// The check queue serializes this with owner-check replies.
+    private func seal() {
+        let first = admission.withLock {
+            guard !closing else { return false }
+            closing = true
+            return true
+        }
+        guard first, let handle else { return }
+        let reply = #"{"op":"prepare_shutdown"}"#.withCString { apassy_mac_call(handle, $0) }
+        apassy_mac_free_string(reply)
+    }
+
+    func closeForTermination() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                self.close()
+                continuation.resume()
+            }
+        }
+    }
+
     func close() {
         closeLock.withLock {
-            admission.withLock { closing = true }
+            checkQueue.sync { seal() }
             // Keep the check queue available until accepted calls finish.
             interactiveQueue.waitUntilAllOperationsAreFinished()
             workQueue.waitUntilAllOperationsAreFinished()

@@ -1115,3 +1115,54 @@ fn credential_owner_check_cancels_at_vault_lock() {
         "waiting"
     );
 }
+
+#[test]
+fn free_stops_the_sockets_and_records_the_waiting_run_as_ended_by_quit() {
+    use std::os::unix::net::UnixStream;
+
+    use apassy::host::inbox::{self, InboxKind};
+    use apassy::owner::owner_store::{ENDED_BY_QUIT, OwnerSession};
+
+    let fixture = Fixture::new();
+    let run = fixture.run();
+    let question = fixture.client.question();
+    assert_eq!(
+        fixture.client.ok(answer(&question, "once", false))["state"],
+        "checking"
+    );
+    let check = fixture.client.check();
+    let Fixture { client, dir, .. } = fixture;
+    for name in ["broker.sock", "owner.sock", "browser.sock"] {
+        assert!(UnixStream::connect(dir.path().join(name)).is_ok(), "{name}");
+    }
+
+    client.ok(json!({"op":"prepare_shutdown"}));
+    assert_eq!(
+        client.finish(&check, "passed")["error"]["code"],
+        "not_found"
+    );
+    drop(client); // Calls apassy_mac_free with a run still waiting for a decision.
+    assert!(!run.join().unwrap().unwrap().ok);
+    for name in ["broker.sock", "owner.sock", "browser.sock"] {
+        assert!(
+            UnixStream::connect(dir.path().join(name)).is_err(),
+            "{name}"
+        );
+    }
+
+    let mut session = OwnerSession::new();
+    session.open_file(&dir.path().join("test.apassy")).unwrap();
+    assert!(session.is_locked());
+    session.unlock(PASS).unwrap();
+    let events = inbox::collect(&session, &[]).unwrap();
+    let ended = events
+        .iter()
+        .filter(|event| event.kind == InboxKind::ApprovalEnded { approved: false })
+        .collect::<Vec<_>>();
+    assert_eq!(ended.len(), 1);
+    assert!(
+        ended[0].detail.starts_with(ENDED_BY_QUIT),
+        "{}",
+        ended[0].detail
+    );
+}

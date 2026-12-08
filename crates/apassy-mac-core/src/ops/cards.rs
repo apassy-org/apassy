@@ -14,6 +14,10 @@ impl State {
     pub(super) fn tick(&self, _host: &Host) {}
 
     pub(super) fn shutdown(&self) {
+        self.cancel();
+    }
+
+    pub(super) fn cancel(&self) {
         self.0.shutdown();
     }
 }

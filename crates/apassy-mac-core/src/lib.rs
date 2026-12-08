@@ -69,6 +69,7 @@ impl Config {
 struct MacCore {
     host: Arc<Mutex<Host>>,
     domains: Arc<ops::State>,
+    owner_prompt: Arc<OwnerPrompt>,
     messages: mpsc::Sender<Msg>,
     poller: Option<JoinHandle<()>>,
 }
@@ -125,9 +126,15 @@ impl MacCore {
         Some(Self {
             host,
             domains,
+            owner_prompt,
             messages,
             poller: Some(poller),
         })
+    }
+
+    fn prepare_shutdown(&self) {
+        self.domains.cancel_cards();
+        self.owner_prompt.shutdown();
     }
 
     fn wake_after_panic(&self) {
@@ -137,13 +144,17 @@ impl MacCore {
 
 impl Drop for MacCore {
     fn drop(&mut self) {
+        self.prepare_shutdown();
         self.domains.shutdown();
         let _ = self.messages.send(Msg::Stop);
         if let Some(poller) = self.poller.take() {
             let _ = poller.join();
         }
-        self.host
-            .lock()
+        // The FFI caller drained its calls. The domain workers and the poller
+        // have joined. Shut down the host with exclusive access and no mutex guard.
+        Arc::get_mut(&mut self.host)
+            .expect("all Host users have stopped")
+            .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .shutdown();
     }

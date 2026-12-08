@@ -187,6 +187,28 @@ mod tests {
     }
 
     #[test]
+    fn free_locks_the_active_vault() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let core = MacCore::new(
+            &json!({"data_dir":dir.path(),"start_broker":false,"log_decisions":false}).to_string(),
+            |_| {},
+            None::<fn(OwnerPromptEvent<'_>)>,
+        )
+        .unwrap();
+        let session = ops::reply(ops::call(
+            &core,
+            r#"{"op":"vault_create","name":"Test","passphrase":"test-passphrase","touch_id":false}"#,
+        ));
+        let session: serde_json::Value = serde_json::from_slice(session.as_bytes()).unwrap();
+        assert_eq!(session["result"]["state"], "unlocked");
+        let slot = core.host.lock().unwrap().session().shared_vault();
+        assert!(slot.lock().unwrap().is_some());
+        // SAFETY: this test owns the handle. All calls on the handle have ended.
+        unsafe { apassy_mac_free(Box::into_raw(Box::new(ApassyMac(core)))) };
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn an_operation_panic_locks_the_vault_and_the_poller_keeps_running() {
         let dir = tempfile::tempdir_in("/private/tmp").unwrap();
         let (send, events) = std::sync::mpsc::channel();

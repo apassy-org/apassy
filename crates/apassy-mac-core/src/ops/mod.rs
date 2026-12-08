@@ -164,6 +164,10 @@ macro_rules! domains {
             pub(super) fn shutdown(&self) {
                 $(self.$name.shutdown();)+
             }
+
+            pub(super) fn cancel_cards(&self) {
+                self.cards.cancel();
+            }
         }
 
         const DOMAINS: &[Domain] = &[
@@ -183,6 +187,10 @@ domains!(
 
 pub(super) fn call(core: &MacCore, input: &str) -> Result<Reply> {
     let OperationName { op } = parse(input)?;
+    if op == "prepare_shutdown" {
+        core.prepare_shutdown();
+        return Ok(Reply::Json(json!({})));
+    }
     let domain = DOMAINS
         .iter()
         .find(|domain| domain.ops.contains(&op.as_str()))

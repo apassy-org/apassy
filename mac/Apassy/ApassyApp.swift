@@ -61,6 +61,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     ]
     private let domainEvents = domains.map { _ in CoreEventReload() }
     private let questionEvents = CoreEventReload()
+    private let termination = CoreTermination()
     let questions: QuestionsModel
     let usesTemporaryData: Bool
     private let panel: RequestPanelController
@@ -111,7 +112,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await panel.summon(id: id) }
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        termination.begin(core: model.core, stop: { stopModels() }, reply: {
+            sender.reply(toApplicationShouldTerminate: true)
+        })
+        return .terminateLater
+    }
+
+    private func stopModels() {
         model.stopEventReader()
         questionEvents.cancel()
         for events in domainEvents { events.cancel() }
