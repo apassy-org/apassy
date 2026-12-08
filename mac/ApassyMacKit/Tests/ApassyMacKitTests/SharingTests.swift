@@ -45,6 +45,9 @@ struct SharingTests {
         let emails = LinkOptions(emails: [address, "lin@example.com", "ada@example.com"])
         #expect(EffectSentence.make(name: name, options: emails, now: start, locale: format, timeZone: utc)
                 == "Only \(shortened) and 2 more can open the link, until Dec 11.")
+        let longDomain = LinkOptions(emails: ["anna.development.environment.administration@accounts.example.test"])
+        #expect(EffectSentence.make(name: name, options: longDomain, now: start, locale: format, timeZone: utc)
+                == "Only anna.development.…@accounts.example.test can open the link, until Dec 11.")
         let exactLimit = prefix + "b" + suffix
         #expect(EffectSentence.make(name: exactLimit, options: LinkOptions(), now: start, locale: format, timeZone: utc)
                 == "Anyone with the link can open \(exactLimit) until Dec 11.")

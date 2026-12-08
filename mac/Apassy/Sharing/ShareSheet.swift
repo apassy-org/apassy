@@ -96,9 +96,12 @@ struct ShareSheet: View {
                     } header: {
                         Text("Link")
                     } footer: {
-                        Text("Later changes do not reach it. " + EffectSentence.make(name: subject.name, count: subject.count, options: options))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: DS.s1) {
+                            Text("Later changes do not reach it.")
+                            Text(EffectSentence.make(name: subject.name, count: subject.count, options: options))
+                        }
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                     }
                 }
             }
