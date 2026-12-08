@@ -41,7 +41,11 @@
 //!   Allow) decides the request on the node ([`answer_connect`]).
 //!
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -49,6 +53,13 @@ use super::{
     task::{Task, TaskPoll},
 };
 use crate::broker::SharedVault;
+use crate::broker::approvals::{OwnerAction, OwnerAuthError, OwnerGate};
+use crate::native::AuthCancel;
+use crate::node::backend::NodeError;
+use crate::vault::{ActivityDecision, NewActivity, Vault};
+
+use super::Waker;
+use super::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
 use crate::node::backend::NodeBackend;
 use crate::node::{CloudAgentView, Node, NodeOptions, NodeStatus, connect_name};
 use crate::questions::{
@@ -125,6 +136,7 @@ pub(crate) struct NodeFlows {
     connects_wake: bool,
     /// The remote access block, read on a worker thread.
     pub(crate) access: AccessCache,
+    native: OnceLock<NativeNode>,
 }
 
 impl NodeFlows {
@@ -136,6 +148,17 @@ impl NodeFlows {
         connect: Arc<crate::connect::AccountSession>,
         data_dir: &std::path::Path,
     ) -> Self {
+        #[cfg(debug_assertions)]
+        if let Some(options) = test_nodes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(data_dir)
+        {
+            return Self {
+                node: Some(Arc::new(Node::new(options))),
+                ..Self::default()
+            };
+        }
         let node = backend.map(|backend| {
             let mut options = NodeOptions::platform(backend);
             options.data_dir = data_dir.join("node");
@@ -186,6 +209,9 @@ impl Host {
     /// The owner changed something of the cloud agents (the route, an agent): compare
     /// at the next frame, which this asks for, and try a failed start again.
     pub fn node_changed(&mut self) {
+        if let Some(native) = self.node.native.get() {
+            native.control.refresh();
+        }
         self.node.synced_at = None;
         self.node.failed = None;
         self.node.retry_at = None;
@@ -218,6 +244,10 @@ impl Host {
         let Some(node) = self.node.node.clone() else {
             return;
         };
+        if self.node.native.get().is_some() {
+            self.sync_native_node(&node, schedule);
+            return;
+        }
         if let Some(Starting { epoch, task }) = &self.node.starting {
             let epoch = *epoch;
             match task.poll() {
@@ -345,6 +375,12 @@ impl Host {
 
     /// Stop the node now. See the module text. A start on its way gives up.
     pub(crate) fn stop_node(&mut self) {
+        if let Some(native) = self.node.native.get_mut() {
+            native.control.route_revision.fetch_add(1, Ordering::SeqCst);
+            native.control.refresh();
+            native.stop(&self.waker);
+            return;
+        }
         self.node.starting = None;
         self.node.running_for = None;
         self.node.failed = None;
@@ -455,4 +491,573 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+type Epoch = [u8; 32];
+
+/// The native shell gets a copy of the last worker result. A new vault session
+/// never uses a copy from the previous session.
+#[derive(Default)]
+pub struct RemoteSnapshot {
+    pub available: bool,
+    pub unlocked: bool,
+    pub route_on: bool,
+    pub starting: bool,
+    pub running: bool,
+    pub status: Option<NodeStatus>,
+    pub failure: Option<String>,
+    pub agents: Vec<RemoteAgent>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct RemoteAgent {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Target {
+    epoch: Epoch,
+    route_on: bool,
+    tailnet_on: bool,
+}
+
+/// The native lifecycle uses one start or stop at a time. A stop can cancel a
+/// start, but the next start waits for both tasks to finish.
+struct NativeNode {
+    control: Arc<RemoteControl>,
+    target: Option<Target>,
+    revision: u64,
+    starting: Option<(u64, Task<Result<(), String>>)>,
+    stopping: Option<Task<()>>,
+    maintaining: Option<Task<bool>>,
+    maintained_at: Option<Instant>,
+    failed: Option<(String, Option<Instant>)>,
+    access: Option<(NodeStatus, Vec<RemoteAgent>)>,
+    reading: Option<Task<(NodeStatus, Vec<RemoteAgent>)>>,
+    read_at: Option<Instant>,
+    read_revision: u64,
+    retry_revision: u64,
+}
+
+impl NativeNode {
+    fn new(node: Option<Arc<Node>>, waker: Waker) -> Self {
+        Self {
+            control: Arc::new(RemoteControl {
+                node,
+                waker,
+                route_revision: AtomicU64::new(0),
+                read_revision: AtomicU64::new(0),
+                retry_revision: AtomicU64::new(0),
+                closing: AtomicBool::new(false),
+                attempt: AtomicU64::new(1),
+            }),
+            target: None,
+            revision: 0,
+            starting: None,
+            stopping: None,
+            maintaining: None,
+            maintained_at: None,
+            failed: None,
+            access: None,
+            reading: None,
+            read_at: None,
+            read_revision: 0,
+            retry_revision: 0,
+        }
+    }
+
+    fn stop(&mut self, waker: &Waker) {
+        self.failed = None;
+        self.access = None;
+        self.read_at = None;
+        self.maintained_at = None;
+        if let Some(node) = self.control.node.clone()
+            && self.stopping.is_none()
+            && (self.starting.is_some() || node.is_running())
+        {
+            self.stopping = Some(Task::spawn_waking(waker, Topic::Remote, move || {
+                node.stop()
+            }));
+        }
+    }
+
+    fn read(&mut self, vault: &SharedVault, waker: &Waker) {
+        let revision = self.control.read_revision.load(Ordering::SeqCst);
+        if let Some(task) = &self.reading {
+            match task.poll() {
+                TaskPoll::Waiting => return,
+                TaskPoll::Done(snapshot) if self.read_revision == revision => {
+                    let changed = self.access.as_ref() != Some(&snapshot);
+                    self.access = Some(snapshot);
+                    if changed {
+                        waker(Topic::Remote);
+                    }
+                }
+                TaskPoll::Done(_) | TaskPoll::Lost => {}
+            }
+            self.reading = None;
+            self.read_at = Some(Instant::now());
+        }
+        if self.read_revision != revision
+            || self
+                .read_at
+                .is_none_or(|at| at.elapsed() >= ACCESS_READ_INTERVAL)
+        {
+            let Some(node) = self.control.node.clone() else {
+                return;
+            };
+            let vault = Arc::clone(vault);
+            self.read_revision = revision;
+            self.reading = Some(Task::spawn_waking(waker, Topic::Remote, move || {
+                let status = node.status(&vault);
+                let agents = vault
+                    .lock()
+                    .ok()
+                    .and_then(|vault| vault.as_ref()?.cloud_agents().ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|agent| RemoteAgent {
+                        id: agent.agent_id,
+                        name: agent.name,
+                    })
+                    .collect();
+                (status, agents)
+            }));
+        }
+    }
+}
+
+/// Work shared between the native host poller and its remote operations.
+pub struct RemoteControl {
+    node: Option<Arc<Node>>,
+    waker: Waker,
+    route_revision: AtomicU64,
+    read_revision: AtomicU64,
+    retry_revision: AtomicU64,
+    closing: AtomicBool,
+    attempt: AtomicU64,
+}
+
+impl RemoteControl {
+    fn refresh(&self) {
+        self.read_revision.fetch_add(1, Ordering::SeqCst);
+        (self.waker)(Topic::Remote);
+    }
+
+    fn current(&self, revision: u64) -> bool {
+        !self.closing.load(Ordering::SeqCst)
+            && self.route_revision.load(Ordering::SeqCst) == revision
+    }
+
+    /// Cancel pending starts before the poller stops. Give an active node the
+    /// existing Tailscale command timeout to finish its stop, off the Host lock.
+    pub fn shutdown(&self) {
+        if self.closing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(node) = self.node.clone() else {
+            return;
+        };
+        let running = node.is_running();
+        let (done, completion) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("apassy-node-shutdown".to_owned())
+            .spawn(move || {
+                node.stop();
+                let _ = done.send(());
+            });
+        if running && worker.is_ok() {
+            let _ = completion.recv_timeout(Duration::from_secs(10));
+        }
+    }
+}
+
+impl Host {
+    /// Enable native lifecycle handling before the Mac core starts its poller.
+    pub fn remote_control(&self) -> Arc<RemoteControl> {
+        Arc::clone(
+            &self
+                .node
+                .native
+                .get_or_init(|| NativeNode::new(self.cloud_node(), self.waker.clone()))
+                .control,
+        )
+    }
+
+    pub fn remote_snapshot(&self) -> RemoteSnapshot {
+        let epoch = self.session.epoch();
+        let available = self.node.node.is_some();
+        let Some(native) = self.node.native.get() else {
+            return RemoteSnapshot {
+                available,
+                ..RemoteSnapshot::default()
+            };
+        };
+        let Some(target) = native.target.filter(|target| Some(target.epoch) == epoch) else {
+            return RemoteSnapshot {
+                available,
+                unlocked: epoch.is_some(),
+                ..RemoteSnapshot::default()
+            };
+        };
+        let (status, agents) = native.access.clone().unzip();
+        RemoteSnapshot {
+            available,
+            unlocked: true,
+            route_on: target.route_on,
+            starting: native.starting.is_some() && native.stopping.is_none(),
+            running: target.route_on
+                && native.starting.is_none()
+                && native.stopping.is_none()
+                && self
+                    .node
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| node.serves() == epoch),
+            status,
+            failure: native.failed.as_ref().map(|(message, _)| message.clone()),
+            agents: agents.unwrap_or_default(),
+        }
+    }
+
+    fn sync_native_node(&mut self, node: &Arc<Node>, schedule: &mut impl FnMut(Duration)) {
+        let control = self.remote_control();
+        if control.closing.load(Ordering::SeqCst) {
+            return;
+        }
+        self.sync_connects(node);
+        let vault = self.session.shared_vault();
+        let (target, revision) = self
+            .session
+            .with_vault(|vault| {
+                let setting = (!vault.is_locked())
+                    .then(|| vault.cloud_node_setting().ok())
+                    .flatten();
+                let target = setting.map(|setting| Target {
+                    epoch: vault.epoch(),
+                    route_on: setting.route_on,
+                    tailnet_on: setting.tailnet_on,
+                });
+                (target, control.route_revision.load(Ordering::SeqCst))
+            })
+            .unwrap_or_default();
+        let native = self.node.native.get_mut().expect("native lifecycle");
+        if native.target != target || native.revision != revision {
+            native.stop(&self.waker);
+            control.refresh();
+            native.target = target;
+            native.revision = revision;
+        }
+        if let Some(task) = &native.stopping
+            && !matches!(task.poll(), TaskPoll::Waiting)
+        {
+            native.stopping = None;
+            control.refresh();
+        }
+        if let Some((started_revision, task)) = &native.starting {
+            let error = match task.poll() {
+                TaskPoll::Waiting => return schedule(Duration::from_millis(200)),
+                TaskPoll::Done(result) => result.err(),
+                TaskPoll::Lost => Some("The node did not start.".to_owned()),
+            };
+            let accept =
+                *started_revision == revision && native.stopping.is_none() && target.is_some();
+            native.starting = None;
+            if accept && let Some(message) = error {
+                native.failed = Some((
+                    message,
+                    node.retry_soon().then(|| Instant::now() + RETRY_INTERVAL),
+                ));
+            }
+            control.refresh();
+        }
+        if native.stopping.is_some() {
+            return schedule(Duration::from_millis(200));
+        }
+        let Some(target) = target else { return };
+        let retry_revision = control.retry_revision.load(Ordering::SeqCst);
+        if native.retry_revision != retry_revision {
+            native.failed = None;
+            native.retry_revision = retry_revision;
+        }
+        if let Some(task) = &native.maintaining {
+            if matches!(task.poll(), TaskPoll::Waiting) {
+                return schedule(Duration::from_millis(200));
+            }
+            native.maintaining = None;
+            control.refresh();
+        }
+        native.read(&vault, &self.waker);
+        schedule(ACCESS_READ_INTERVAL);
+        if node.is_running() {
+            if native
+                .maintained_at
+                .is_none_or(|at| at.elapsed() >= MAINTAIN_INTERVAL)
+            {
+                native.maintained_at = Some(Instant::now());
+                let node = node.clone();
+                native.maintaining =
+                    Some(Task::spawn_waking(&self.waker, Topic::Remote, move || {
+                        node.maintain()
+                    }));
+            }
+            return;
+        }
+        let connect_wanted = native
+            .access
+            .as_ref()
+            .is_some_and(|(status, _)| status.connect.on && status.connect.available);
+        if !target.route_on && !target.tailnet_on && !connect_wanted {
+            return;
+        }
+        if let Some((_, retry)) = &native.failed {
+            if retry.is_none_or(|at| at > Instant::now()) {
+                return;
+            }
+            native.failed = None;
+        }
+        let BrokerState::Running(broker) = &self.broker else {
+            native.failed = Some((
+                "The agent broker is off. The node cannot start.".to_owned(),
+                None,
+            ));
+            control.refresh();
+            return;
+        };
+        let context = broker.context();
+        let node = node.clone();
+        native.starting = Some((
+            revision,
+            Task::spawn_waking(&self.waker, Topic::Remote, move || {
+                let current = || {
+                    control.current(revision)
+                        && with_epoch(&vault, target.epoch, |vault| {
+                            vault.cloud_node_setting().is_ok_and(|setting| {
+                                setting.route_on == target.route_on
+                                    && setting.tailnet_on == target.tailnet_on
+                            })
+                        })
+                        .unwrap_or(false)
+                };
+                if !current() {
+                    return Ok(());
+                }
+                let result = node.start(&vault, context);
+                if !current() {
+                    node.stop();
+                    return Ok(());
+                }
+                result.map_err(|error| error.message)
+            }),
+        ));
+        (self.waker)(Topic::Remote);
+    }
+
+    pub fn remote_request(&self) -> Result<RemoteRequest, NodeError> {
+        let control = self.remote_control();
+        if control.node.is_none() {
+            return Err(NodeError::new(
+                "unavailable",
+                "Remote access is unavailable.",
+            ));
+        }
+        let epoch = self
+            .session
+            .epoch()
+            .ok_or_else(|| NodeError::new("vault_locked", "Unlock the vault first."))?;
+        let revision = control.route_revision.load(Ordering::SeqCst);
+        Ok(RemoteRequest {
+            control,
+            gate: self.owner_gate(),
+            vault: self.session.shared_vault(),
+            epoch,
+            revision,
+            changing_node: self
+                .node
+                .native
+                .get()
+                .is_some_and(|native| native.starting.is_some() || native.stopping.is_some()),
+        })
+    }
+}
+
+/// Operations carry the original vault epoch across the owner check and worker calls.
+pub struct RemoteRequest {
+    control: Arc<RemoteControl>,
+    gate: OwnerGate,
+    vault: SharedVault,
+    epoch: Epoch,
+    revision: u64,
+    changing_node: bool,
+}
+
+fn changed() -> NodeError {
+    NodeError::new("changed", "The vault or the remote access setting changed.")
+}
+
+fn with_epoch<T>(
+    slot: &SharedVault,
+    epoch: Epoch,
+    action: impl FnOnce(&mut Vault) -> T,
+) -> Option<T> {
+    let mut slot = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.as_mut()
+        .filter(|vault| !vault.is_locked() && vault.epoch() == epoch)
+        .map(action)
+}
+
+impl RemoteRequest {
+    fn is_current(&self) -> bool {
+        self.control.current(self.revision) && with_epoch(&self.vault, self.epoch, |_| ()).is_some()
+    }
+
+    pub fn on(self, prompt: &Arc<OwnerPrompt>) -> Result<(), NodeError> {
+        let action = OwnerAction::TurnOnRemoteAccess;
+        if prompt.busy() {
+            return Err(NodeError::new("busy", "An owner check is active."));
+        }
+        let control = self.control.clone();
+        let vault = self.vault.clone();
+        let epoch = self.epoch;
+        let revision = self.revision;
+        let context = Arc::new(PromptContext {
+            attempt: control.attempt.fetch_add(1, Ordering::Relaxed),
+            subject: "remote",
+            question: None,
+            item: None,
+            deadline: prompt.deadline(),
+            still_shown: Box::new(move || {
+                control.current(revision) && with_epoch(&vault, epoch, |_| ()).is_some()
+            }),
+        });
+        let mut proof = authorize_prompted(
+            prompt,
+            &self.gate,
+            &action,
+            context,
+            false,
+            &AuthCancel::default(),
+            || Ok(()),
+        )
+        .map_err(|error| match error {
+            _ if !self.is_current() => changed(),
+            OwnerAuthError::Cancelled | OwnerAuthError::TouchIdCancelled => {
+                NodeError::new("cancelled", error.message())
+            }
+            _ => NodeError::new("owner_check_failed", error.message()),
+        })?;
+        self.set_route(true, |vault| {
+            proof
+                .check(&action, &vault.epoch())
+                .map_err(|refusal| NodeError::new("changed", refusal.message()))
+        })?;
+        if let Some(seed) = proof.take_window_seed() {
+            seed.apply();
+        }
+        Ok(())
+    }
+
+    pub fn off(self) -> Result<(), NodeError> {
+        self.set_route(false, |_| Ok(()))
+    }
+
+    fn set_route(
+        &self,
+        on: bool,
+        check: impl FnOnce(&Vault) -> Result<(), NodeError>,
+    ) -> Result<(), NodeError> {
+        with_epoch(&self.vault, self.epoch, |vault| {
+            if self.control.closing.load(Ordering::SeqCst) || (on && !self.control.current(self.revision)) {
+                return Err(changed());
+            }
+            check(vault)?;
+            let setting = vault.cloud_node_setting().map_err(|_| NodeError::new("vault_error", "Apassy cannot read the route setting."))?;
+            vault.set_cloud_route_on(on).map_err(|_| NodeError::new("vault_error", "Apassy cannot save the route setting."))?;
+            if setting.route_on != on {
+                let (operation, reason) = if on {
+                    (crate::node::ACTIVITY_ROUTE_ON, "Remote access is on through Tailscale Funnel. Each remote run requires your approval.")
+                } else {
+                    (crate::node::ACTIVITY_ROUTE_OFF, "Remote access is off. Remote agents cannot reach this Mac.")
+                };
+                let _ = vault.record_activity(&NewActivity {
+                    agent_id: None, agent_name: String::new(), item_id: None,
+                    operation: operation.to_owned(), decision: ActivityDecision::Allow, reason: reason.to_owned(),
+                });
+            }
+            // Off invalidates an owner check even if the setting was already off.
+            self.control.route_revision.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }).ok_or_else(changed)??;
+        self.control.refresh();
+        Ok(())
+    }
+
+    pub fn remove(&self, id: u64) -> Result<(), NodeError> {
+        with_epoch(&self.vault, self.epoch, |vault| {
+            let agents = vault.cloud_agents().map_err(|_| NodeError::new("vault_error", "Apassy cannot read the remote agents."))?;
+            let agent = agents.into_iter().find(|agent| agent.agent_id == id)
+                .ok_or_else(|| NodeError::new("not_found", "Apassy cannot find this remote agent."))?;
+            vault.revoke_agent(id).map_err(|_| NodeError::new("vault_error", "Apassy cannot remove this remote agent."))?;
+            let _ = vault.record_activity(&NewActivity {
+                agent_id: Some(id), agent_name: agent.name.clone(), item_id: None,
+                operation: crate::node::ACTIVITY_DISCONNECTED.to_owned(), decision: ActivityDecision::Allow,
+                reason: format!("You disconnected {}. Its token stops working, and it must connect again and be allowed.", agent.name),
+            });
+            Ok(())
+        }).ok_or_else(changed)??;
+        if let Some(node) = &self.control.node
+            && node.serves() == Some(self.epoch)
+        {
+            // The same catalog refresh handles the revocation after an offline removal.
+            let _ = node.sync_catalog();
+        }
+        self.control.refresh();
+        Ok(())
+    }
+
+    pub fn retry(&self, port: Option<u16>) -> Result<(), NodeError> {
+        if !self.is_current() {
+            return Err(changed());
+        }
+        if let Some(port) = port {
+            if self.changing_node {
+                return Err(NodeError::new(
+                    "busy",
+                    "The node still changes state. Try again.",
+                ));
+            }
+            // Node checks the permitted ports and refuses while it runs.
+            self.control
+                .node
+                .as_ref()
+                .expect("request has a node")
+                .use_funnel_port(port)?;
+        }
+        self.control.retry_revision.fetch_add(1, Ordering::SeqCst);
+        self.control.refresh();
+        Ok(())
+    }
+}
+
+#[cfg(debug_assertions)]
+fn test_nodes() -> &'static std::sync::Mutex<BTreeMap<std::path::PathBuf, NodeOptions>> {
+    static NODES: OnceLock<std::sync::Mutex<BTreeMap<std::path::PathBuf, NodeOptions>>> =
+        OnceLock::new();
+    NODES.get_or_init(Default::default)
+}
+
+/// Supply local fakes to the next core opened at the given test data directory.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn register_test_remote_node(data_dir: &std::path::Path, options: NodeOptions) {
+    assert!(data_dir.is_absolute());
+    assert_eq!(options.data_dir, data_dir.join("node"));
+    let old = test_nodes()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(data_dir.to_owned(), options);
+    assert!(old.is_none(), "test data directories must be unique");
 }
