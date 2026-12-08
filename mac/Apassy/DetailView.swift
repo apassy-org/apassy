@@ -1,3 +1,4 @@
+import AppKit
 import ApassyMacKit
 import SwiftUI
 
@@ -19,17 +20,9 @@ struct DetailView: View {
                 visibleRow("Username", item.username)
                 visibleRow("Website", item.website)
             } header: {
-                HStack(spacing: DS.s3) {
-                    Tile(icon: item.kind.icon, size: DS.lead)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(item.name).font(.system(size: 20, weight: .bold)).foregroundStyle(.primary)
-                        ItemSubtitle(item: item)
-                    }
-                    Spacer()
-                    ItemHeaderActions(item: item, folder: session.folder)
-                }
-                .padding(.bottom, DS.s2)
-                .textCase(nil)
+                CredentialHeader(item: item, folder: session.folder)
+                    .padding(.bottom, DS.s2)
+                    .textCase(nil)
             }
             Section {
                 ForEach(visibleDetails) { detail in
@@ -38,7 +31,7 @@ struct DetailView: View {
                 visibleRow("Hosts", item.host)
                 if item.service != item.host { visibleRow("Service", item.service) }
                 visibleRow("Project", item.project)
-                visibleRow("Notes", item.notes)
+                visibleRow("Notes", item.notes, multiline: true)
                 ItemProductionRow(item: item)
                 if item.archived { LabeledContent("Status", value: "Archived") }
             }
@@ -46,6 +39,8 @@ struct DetailView: View {
             ItemActions(session: session, item: item)
         }
         .formStyle(.grouped)
+        .frame(minWidth: DS.detailMin)
+        .navigationSplitViewColumnWidth(min: DS.detailMin, ideal: DS.detailMin)
         .task(id: item.id) { await sharing?.inspect(item.id) }
         .modifier(ItemActionsSheets(item: item))
     }
@@ -54,18 +49,102 @@ struct DetailView: View {
         ItemSecretRow(item: item, field: name, label: label)
     }
 
-    @ViewBuilder private func visibleRow(_ label: String, _ value: String) -> some View {
-        if !value.isEmpty { fieldRow(label, value) }
+    @ViewBuilder private func visibleRow(_ label: String, _ value: String, multiline: Bool = false) -> some View {
+        if !value.isEmpty { fieldRow(label, value, multiline: multiline) }
     }
 
-    private func fieldRow(_ label: String, _ value: String, mono: Bool = false) -> some View {
+    private func fieldRow(_ label: String, _ value: String, mono: Bool = false, multiline: Bool = false) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: DS.s0_5) {
                 Text(label).font(.callout).foregroundStyle(.secondary)
                 Text(value).font(mono ? .system(size: 12, design: .monospaced) : .body)
+                    .lineLimit(multiline ? nil : 1)
+                    .help(value)
+                    .textSelection(.enabled)
             }
             Spacer()
         }
+    }
+}
+
+private struct CredentialHeader: View {
+    let item: ItemDetails
+    let folder: FolderFilter?
+    @State private var titleWidth: CGFloat = 0
+
+    private static let titleSize: CGFloat = 20
+    private static let titleFont = NSFont.systemFont(ofSize: titleSize, weight: .bold)
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: DS.s3) {
+                identity(titleLine(item.name).fixedSize(horizontal: true, vertical: false))
+                Spacer(minLength: 0)
+                actions
+            }
+            VStack(alignment: .trailing, spacing: DS.s2) {
+                identity(wrappedTitle)
+                actions
+            }
+        }
+    }
+
+    private func identity(_ title: some View) -> some View {
+        HStack(alignment: .top, spacing: DS.s3) {
+            Tile(icon: item.kind.icon, size: DS.lead)
+            VStack(alignment: .leading, spacing: 1) {
+                title
+                ItemSubtitle(item: item).lineLimit(1)
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private var actions: some View {
+        HStack(spacing: DS.s2) {
+            ItemHeaderActions(item: item, folder: folder)
+        }
+        .fixedSize()
+    }
+
+    private var wrappedTitle: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let split = titleBreak {
+                titleLine(String(item.name[..<split]))
+                titleLine(String(item.name[split...].drop(while: \.isWhitespace)))
+            } else {
+                titleLine(item.name)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityLabel(item.name)
+        .help(item.name)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { titleWidth = $0 }
+    }
+
+    // Measure the first line at word boundaries. Each rendered line uses native
+    // tail truncation, including when a single word is wider than the column.
+    private var titleBreak: String.Index? {
+        guard titleWidth > 0, width(of: item.name[...]) > titleWidth else { return nil }
+        var lastFit: String.Index?
+        for index in item.name.indices where index != item.name.startIndex && item.name[index].isWhitespace {
+            guard width(of: item.name[..<index]) <= titleWidth else { break }
+            lastFit = index
+        }
+        return lastFit
+    }
+
+    private func width(of text: Substring) -> CGFloat {
+        ceil(String(text).size(withAttributes: [.font: Self.titleFont]).width)
+    }
+
+    private func titleLine(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(.system(size: Self.titleSize, weight: .bold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .help(item.name)
     }
 }
 

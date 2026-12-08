@@ -67,7 +67,7 @@ struct HistoryContent: View {
     var body: some View {
         HSplitView {
             HistoryListView(model: model)
-                .frame(minWidth: 225, idealWidth: 288, maxWidth: 360)
+                .frame(minWidth: DS.listMin, idealWidth: DS.list, maxWidth: DS.listMax)
             Group {
                 if let detail = model.detail {
                     HistoryDetailView(detail: detail, model: model, simulatedTouchID: simulatedTouchID).id(detail.id)
@@ -89,7 +89,7 @@ struct HistoryContent: View {
                     Color.clear
                 }
             }
-            .frame(minWidth: 285, maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: DS.detailMin, maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle("History")
         .onChange(of: model.message) { _, message in

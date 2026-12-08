@@ -69,7 +69,7 @@ struct AgentsContent: View {
             } else {
                 HSplitView {
                     AgentsList(model: model, remove: requestRemoval)
-                        .frame(minWidth: 200, idealWidth: DS.list, maxWidth: DS.list + DS.s6)
+                        .frame(minWidth: DS.listMin, idealWidth: DS.list, maxWidth: DS.listMax)
                     Group {
                         if let detail = model.detail {
                             AgentDetailView(detail: detail) {
@@ -83,7 +83,7 @@ struct AgentsContent: View {
                             }
                         }
                     }
-                    .frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: DS.detailMin, maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }

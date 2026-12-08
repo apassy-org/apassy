@@ -15,7 +15,7 @@ struct ApassyApp: App {
                 .environment(delegate.questions)
                 .modifier(DomainEnvironment(context: delegate.domainContext))
         }
-        .defaultSize(width: 840, height: 560)
+        .defaultSize(width: 960, height: 620)
         .commands {
             NewCredentialCommands()
             CommandGroup(after: .newItem) {

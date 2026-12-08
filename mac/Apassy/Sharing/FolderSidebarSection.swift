@@ -45,7 +45,7 @@ private struct FolderBranch: View {
     private var row: some View {
         HStack(spacing: DS.s2) {
             Icon(name: "folder")
-            Text(folder.name).lineLimit(1)
+            Text(folder.name).lineLimit(1).help(folder.name)
             Spacer(minLength: DS.s1)
             if folder.link {
                 Icon(name: "link", size: DS.signifier)

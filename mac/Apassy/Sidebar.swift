@@ -78,14 +78,14 @@ struct Sidebar: View {
                 ForEach(Self.categories, id: \.self) { kind in
                     categoryLabel(kind).tag(kind.rawValue)
                 }
-                if HistoryRoot.isAvailable {
-                    Label("History", systemImage: "clock").tag(SidebarRoute.history.rawValue)
-                }
                 if AgentsRoot.isAvailable {
-                    Label("Agents", systemImage: "person.2").tag(SidebarRoute.agents.rawValue)
+                    sidebarLabel("Agents", icon: "bot").tag(SidebarRoute.agents.rawValue)
+                }
+                if HistoryRoot.isAvailable {
+                    sidebarLabel("History", icon: "history").tag(SidebarRoute.history.rawValue)
                 }
                 if SharingRoot.isAvailable {
-                    Label("Sharing", systemImage: "folder").tag(SidebarRoute.sharing.rawValue)
+                    sidebarLabel("Sharing", icon: "folder").tag(SidebarRoute.sharing.rawValue)
                 }
             }
             .disabled(model.session?.state != .unlocked || model.isWorking)
@@ -102,10 +102,14 @@ struct Sidebar: View {
     }
 
     private func categoryLabel(_ kind: CredentialKind?) -> some View {
+        sidebarLabel(Self.categoryTitle(kind), icon: kind?.icon ?? "layout-grid")
+    }
+
+    private func sidebarLabel(_ title: String, icon: String) -> some View {
         Label {
-            Text(Self.categoryTitle(kind))
+            Text(title)
         } icon: {
-            Icon(name: kind?.icon ?? "layout-grid")
+            Icon(name: icon)
         }
     }
 }

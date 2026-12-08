@@ -6,6 +6,7 @@ struct NewCredentialSheet: View {
     let session: SessionModel
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.mainWindowContentHeight) private var contentHeight
     @State private var editor = ItemEditorDraft()
     @State private var error: String?
     @State private var isSaving = false
@@ -31,8 +32,9 @@ struct NewCredentialSheet: View {
                     .disabled(editor.draft.name.isEmpty || isSaving)
             }
             .padding(DS.s4)
+            .background(.background)
         }
-        .frame(width: DS.sheet, height: 520)
+        .frame(width: DS.sheet, height: min(520, contentHeight))
         .navigationTitle("New Credential")
         .interactiveDismissDisabled(isSaving)
         .onDisappear { editor.wipeInputs() }

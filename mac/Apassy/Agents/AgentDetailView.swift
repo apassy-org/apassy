@@ -19,9 +19,11 @@ struct AgentDetailView: View {
                     Tile(icon: "square-terminal", size: DS.lead)
                     VStack(alignment: .leading, spacing: DS.s0_5) {
                         Text(detail.name).font(.system(size: 20, weight: .bold)).foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .help(detail.name)
                         Text(detail.state.title).font(.body).foregroundStyle(.secondary)
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
                 .textCase(nil)
                 .padding(.bottom, DS.s2)
@@ -57,8 +59,9 @@ struct AgentDetailView: View {
             Section {
                 LabeledContent {
                     Button("Remove Agent…", role: .destructive, action: remove)
+                        .fixedSize()
                 } label: {
-                    Text("Remove \(detail.name)")
+                    Text("Remove \(detail.name)").lineLimit(1).help(detail.name)
                     Text("Its token stops working at once. Answers in projects stay.")
                 }
             }
@@ -100,6 +103,7 @@ struct AgentDetailView: View {
                         router.openHistory("agent=\(detail.id)")
                     }
                     .buttonStyle(.link)
+                    .fixedSize()
                 } else if step.state != .done {
                     Button(copied ? "Copied" : "Copy Prompt") {
                         NSPasteboard.general.clearContents()
@@ -107,6 +111,7 @@ struct AgentDetailView: View {
                         copied = true
                     }
                     .accessibilityLabel("Copy Prompt")
+                    .fixedSize()
                 }
             }
         }

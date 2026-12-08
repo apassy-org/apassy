@@ -6,6 +6,10 @@ enum SidebarRoute: String {
     case history, agents, sharing
 }
 
+extension EnvironmentValues {
+    @Entry var mainWindowContentHeight: CGFloat = .infinity
+}
+
 struct MainWindow: View {
     @Bindable var model: SessionModel
     var usesTemporaryData = false
@@ -14,6 +18,8 @@ struct MainWindow: View {
     @State private var historyRouteSequence: UInt64 = 0
     @State private var showCreateVault = false
     @State private var route: SidebarRoute = .credentials
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var contentHeight: CGFloat = 450
     @FocusState private var credentialListFocused: Bool
     @State private var didFocusCredentialList = false
 
@@ -25,7 +31,8 @@ struct MainWindow: View {
     var body: some View {
         columns
         .defaultFocus($credentialListFocused, true)
-        .frame(minWidth: 700, minHeight: 450)
+        .frame(minWidth: DS.sidebarMin + DS.listMin + DS.detailMin + 2, minHeight: 450)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
         .onChange(of: CredentialFilter(kind: model.kind, folder: model.folder)) {
             Task { await model.search() }
         }
@@ -66,21 +73,26 @@ struct MainWindow: View {
         } message: {
             Text(model.error?.userMessage ?? "")
         }
+        .environment(\.mainWindowContentHeight, contentHeight)
     }
 
     @ViewBuilder private var columns: some View {
         switch route {
         case .credentials:
-            credentialColumns
-                .searchable(
-                    text: Binding(get: { model.query }, set: { query in
-                        if route == .credentials, model.session?.state == .unlocked, !model.isWorking {
-                            model.setSearchQuery(query)
-                        }
-                    }),
-                    placement: .toolbar, prompt: "Search \(model.session?.vault?.name ?? "Personal")"
-                )
-                .toolbar(removing: model.session?.state == .unlocked ? nil : .search)
+            if model.session?.state == .locked {
+                domainColumns(LockedView(model: model))
+            } else {
+                credentialColumns
+                    .searchable(
+                        text: Binding(get: { model.query }, set: { query in
+                            if route == .credentials, model.session?.state == .unlocked, !model.isWorking {
+                                model.setSearchQuery(query)
+                            }
+                        }),
+                        placement: .toolbar, prompt: "Search \(model.session?.vault?.name ?? "Personal")"
+                    )
+                    .toolbar(removing: model.session?.state == .unlocked ? nil : .search)
+            }
         case .history:
             domainColumns(HistoryRoot(session: model, filter: historyFilter, routeSequence: historyRouteSequence))
         case .agents:
@@ -91,7 +103,7 @@ struct MainWindow: View {
     }
 
     private var credentialColumns: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar
         } content: {
             credentials
@@ -99,7 +111,7 @@ struct MainWindow: View {
                 #if DEBUG
                 .navigationSubtitle(usesTemporaryData ? "Temporary data" : "")
                 #endif
-                .navigationSplitViewColumnWidth(DS.list)
+                .navigationSplitViewColumnWidth(min: DS.listMin, ideal: DS.list, max: DS.listMax)
                 .toolbarBackgroundVisibility(hideToolbarBackground ? .hidden : .automatic, for: .windowToolbar)
         } detail: {
             if let item = model.selectedItem {
@@ -112,11 +124,11 @@ struct MainWindow: View {
 
     private var sidebar: some View {
         Sidebar(model: model, route: $route)
-            .navigationSplitViewColumnWidth(min: DS.sidebar, ideal: DS.sidebar)
+            .navigationSplitViewColumnWidth(min: DS.sidebarMin, ideal: DS.sidebar, max: DS.sidebarMax)
     }
 
     private func domainColumns(_ root: some View) -> some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar
         } detail: {
             root
@@ -137,9 +149,7 @@ struct MainWindow: View {
 
     @ViewBuilder private var credentials: some View {
         switch model.session?.state {
-        case .locked:
-            LockedView(model: model)
-        case .noVault:
+        case .locked, .noVault:
             Color.clear
         case .unlocked:
             if model.items.isEmpty && model.isLoadingItems {
@@ -183,13 +193,13 @@ struct MainWindow: View {
 #if DEBUG
 #Preview("Main window · Light") {
     FixturePreview { MainWindow(model: $0) }
-        .frame(width: 840, height: 560)
+        .frame(width: 960, height: 620)
         .preferredColorScheme(.light)
 }
 
 #Preview("Main window · Dark") {
     FixturePreview { MainWindow(model: $0) }
-        .frame(width: 840, height: 560)
+        .frame(width: 960, height: 620)
         .preferredColorScheme(.dark)
 }
 #endif

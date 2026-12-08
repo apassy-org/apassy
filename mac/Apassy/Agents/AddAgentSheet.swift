@@ -39,8 +39,11 @@ struct AddAgentSheet: View {
                 .frame(maxWidth: .infinity, minHeight: DS.tray)
                 .frame(height: model.ownerCheck?.method == .touchID ? DS.tray : nil)
                 .background {
-                    if model.ownerCheck != nil { Rectangle().fill(.quaternary) }
+                    if model.ownerCheck != nil {
+                        Rectangle().fill(.quaternary)
+                    }
                 }
+                .background(.background)
         }
         .frame(width: DS.sheet, height: 430)
         .onExitCommand { Task { await model.dismissAdd() } }

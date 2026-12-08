@@ -7,6 +7,7 @@ struct ShareSheet: View {
     let vaultName: String
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.mainWindowContentHeight) private var contentHeight
     @State private var access: LinkAccess = .anyone
     @State private var addresses = ""
     @State private var expiry: LinkOptions.Expiry = .week
@@ -111,7 +112,7 @@ struct ShareSheet: View {
                 .frame(maxWidth: .infinity, minHeight: DS.tray)
                 .background(model.ownerCheck == nil ? AnyShapeStyle(.background) : AnyShapeStyle(.quaternary))
         }
-        .frame(width: DS.sheet, height: 480)
+        .frame(width: DS.sheet, height: min(480, contentHeight))
         .interactiveDismissDisabled(model.isWorking)
         .task(id: copyFeedback.expiresAt) { await copyFeedback.clearAfterExpiry() }
         .task(id: subject.id) { await model.openSheet(target: subject.target) }
@@ -129,10 +130,10 @@ struct ShareSheet: View {
             HStack(spacing: DS.s3) {
                 Tile(icon: subject.icon, size: DS.lead)
                 VStack(alignment: .leading, spacing: DS.s0_5) {
-                    Text(title).font(.system(size: 17, weight: .semibold))
-                    Text(subtitle).font(.callout).foregroundStyle(.secondary)
+                    Text(title).font(.system(size: 17, weight: .semibold)).lineLimit(1).help(title)
+                    Text(subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1).help(subtitle)
                 }
-                Spacer()
+                Spacer(minLength: 0)
             }
             .accessibilityElement(children: .combine)
         }
@@ -153,7 +154,7 @@ struct ShareSheet: View {
                     OwnerCheckStrip(check: check, model: model, title: title)
                 }
             case .passphrase:
-                PassphraseRow(action: title, check: check, model: model)
+                PassphraseRow(action: "Share", check: check, model: model)
             case .unknown:
                 Button("Cancel") { Task { await model.cancel(checkID: check.checkID) } }
             }
@@ -177,10 +178,11 @@ struct ShareSheet: View {
                     if model.attempt?.retry == true {
                         PrimaryButton(title: "Try Again") { Task { await model.retry() } }
                     } else {
-                        PrimaryButton(title: title, enabled: block == nil) {
+                        PrimaryButton(title: "Share", enabled: block == nil) {
                             Task { await model.createLink(target: subject.target, options: options) }
                         }
                         .help(block ?? title)
+                        .fixedSize()
                     }
                 }
             }
