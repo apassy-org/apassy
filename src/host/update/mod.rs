@@ -693,7 +693,7 @@ impl Updater {
             return Ok(());
         }
         self.stop();
-        self.sys.start_installer(job, Box::new(|| {}))?;
+        self.sys.start_installer(job, None)?;
         self.installer_started = true;
         Ok(())
     }

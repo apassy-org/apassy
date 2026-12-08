@@ -75,14 +75,18 @@ pub enum Location {
 
 /// The system calls of a check, a download, and the checks of an image.
 pub trait UpdateSystem: Send + Sync {
-    /// GET `url` over HTTPS. At most [`MAX_MANIFEST_BYTES`].
+    /// Start the installer. Notify the native shell if the process exits.
     fn start_installer(
         &self,
         job: &super::install::Job,
-        exited: Box<dyn FnOnce() + Send>,
+        exited: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<(), String> {
-        super::install::spawn(job, exited)
+        match exited {
+            Some(exited) => super::install::spawn_waking(job, exited),
+            None => super::install::spawn(job),
+        }
     }
+    /// GET `url` over HTTPS. At most [`MAX_MANIFEST_BYTES`].
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String>;
     /// GET `url` over HTTPS into `dest`. Stop after `max_bytes`. `progress` gets
     /// the bytes so far, and returns false to stop the download.

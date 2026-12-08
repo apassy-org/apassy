@@ -426,7 +426,7 @@ impl Restart {
         }
         let callback_state = shared.clone();
         let callback_wake = wake.clone();
-        let launched = sys.start_installer(&job, Box::new(move || {
+        let launched = sys.start_installer(&job, Some(Box::new(move || {
             {
                 let mut state = callback_state.lock();
                 state.native.quit_requested = false;
@@ -436,7 +436,7 @@ impl Restart {
             }
             drop(reservation);
             callback_wake(Topic::Updates);
-        }));
+        })));
         if let Err(ref error) = launched {
             let mut state = shared.lock();
             state.native.quit_requested = false;

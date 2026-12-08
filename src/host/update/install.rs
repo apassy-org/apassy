@@ -166,7 +166,15 @@ impl Job {
 
 /// Start the installer in its own process group, so it outlives the app. A new
 /// log replaces the old one.
-pub(crate) fn spawn(job: &Job, exited: Box<dyn FnOnce() + Send>) -> Result<(), String> {
+pub(crate) fn spawn(job: &Job) -> Result<(), String> {
+    spawn_waking(job, || {})
+}
+
+/// Return control to the native updater if the installer ends before Apassy exits.
+pub(crate) fn spawn_waking(
+    job: &Job,
+    exited: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
 
     job.check()?;

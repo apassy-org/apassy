@@ -121,7 +121,12 @@ impl UpdateSystem for FakeSystem {
         Ok(())
     }
 
-    fn start_installer(&self, job: &TestInstallJob, exited: ExitCallback) -> Result<(), String> {
+    fn start_installer(
+        &self,
+        job: &TestInstallJob,
+        exited: Option<ExitCallback>,
+    ) -> Result<(), String> {
+        let exited = exited.unwrap_or_else(|| Box::new(|| {}));
         self.installs.lock().unwrap().push((job.relaunch, exited));
         Ok(())
     }
