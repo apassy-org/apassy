@@ -373,7 +373,7 @@ pub(crate) fn intake(
     deadline: Instant,
 ) -> Intake {
     let request = match command {
-        Command::Show => Prepared::Reply(Response::ok(
+        Command::Show => Prepared::reply(Response::ok(
             "Apassy runs in a terminal (apassy owner serve). Look there.",
             Data::None,
         )),
@@ -382,7 +382,7 @@ pub(crate) fn intake(
         | Command::AgentBlocked { .. }
         | Command::BypassStatus
         | Command::BypassRequest(_)
-        | Command::BypassEnd => Prepared::Reply(Response::error(
+        | Command::BypassEnd => Prepared::reply(Response::error(
             "unsupported",
             "apassy owner serve does not fill the browser for agents or allow browser debugging. Use the desktop app for that.",
         )),
@@ -395,7 +395,7 @@ pub(crate) fn intake(
     };
     match request {
         Prepared::Reply(response) => {
-            let _ = reply.send(response);
+            let _ = reply.send(*response);
             Intake::Answered
         }
         Prepared::Confirm(op) => Intake::Card(Box::new(BrowserCard {
@@ -408,8 +408,14 @@ pub(crate) fn intake(
 }
 
 pub(crate) enum Prepared {
-    Reply(Response),
+    Reply(Box<Response>),
     Confirm(Box<BrowserOp>),
+}
+
+impl Prepared {
+    fn reply(response: Response) -> Self {
+        Self::Reply(Box::new(response))
+    }
 }
 
 // Browser model calls share their implementation in OwnerSession. The Mac worker
@@ -475,7 +481,7 @@ pub(crate) fn prepare(
     command: Command,
     client: BrowserClient,
 ) -> Prepared {
-    let answer = Prepared::Reply;
+    let answer = Prepared::reply;
     let op = match command {
         Command::Status => return answer(status(state)),
         Command::Logins { url } => return answer(logins(client, session, state, &url, None)),
@@ -1334,6 +1340,72 @@ pub(crate) fn finish_operation(
     }
 }
 
+/// Process-local input for Debug Rust tests. The socket always runs its platform
+/// peer check. Only this in-process sender can inject an already checked envelope.
+#[cfg(all(feature = "host", debug_assertions))]
+pub struct BrowserFixture {
+    socket: std::path::PathBuf,
+    send: Sender<crate::owner::socket::WireEnvelope<crate::host::browser::BrowserWire>>,
+}
+
+#[cfg(all(feature = "host", debug_assertions))]
+type FixtureInbox = std::sync::mpsc::Receiver<
+    crate::owner::socket::WireEnvelope<crate::host::browser::BrowserWire>,
+>;
+
+#[cfg(all(feature = "host", debug_assertions))]
+static FIXTURES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, FixtureInbox>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(all(feature = "host", debug_assertions))]
+pub(crate) fn take_fixture(socket: &std::path::Path) -> Option<FixtureInbox> {
+    FIXTURES.lock().ok()?.remove(socket)
+}
+
+#[cfg(all(feature = "host", debug_assertions))]
+impl BrowserFixture {
+    pub fn new(dir: &tempfile::TempDir) -> Option<Self> {
+        let socket = dir.path().join("browser.sock");
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut fixtures = FIXTURES.lock().ok()?;
+        let std::collections::btree_map::Entry::Vacant(slot) = fixtures.entry(socket.clone())
+        else {
+            return None;
+        };
+        slot.insert(receive);
+        Some(Self { socket, send })
+    }
+
+    pub fn ask(
+        &self,
+        line: &[u8],
+    ) -> Result<(PeerGone, std::sync::mpsc::Receiver<Response>), Box<Response>> {
+        use crate::host::browser::BrowserWire;
+        let request = BrowserWire::parse(line).map_err(Box::new)?;
+        request
+            .peer_checked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let gone = request.gone.clone();
+        let (reply, result) = std::sync::mpsc::channel();
+        self.send
+            .send(crate::owner::socket::Envelope { request, reply })
+            .map_err(|_| {
+                Box::new(Response::error(
+                    "stopped",
+                    "The test browser inbox is closed.",
+                ))
+            })?;
+        Ok((gone, result))
+    }
+}
+
+#[cfg(all(feature = "host", debug_assertions))]
+impl Drop for BrowserFixture {
+    fn drop(&mut self) {
+        let _ = take_fixture(&self.socket);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
@@ -1532,66 +1604,5 @@ mod tests {
             assert!(inbox.try_recv().is_err(), "{name} reached the service");
         }
         drop(handle);
-    }
-}
-
-/// Process-local input for Debug Rust tests. The socket always runs its platform
-/// peer check. Only this in-process sender can inject an already checked envelope.
-#[cfg(all(feature = "host", debug_assertions))]
-pub struct BrowserFixture {
-    socket: std::path::PathBuf,
-    send: Sender<crate::owner::socket::WireEnvelope<crate::host::browser::BrowserWire>>,
-}
-
-#[cfg(all(feature = "host", debug_assertions))]
-type FixtureInbox = std::sync::mpsc::Receiver<
-    crate::owner::socket::WireEnvelope<crate::host::browser::BrowserWire>,
->;
-
-#[cfg(all(feature = "host", debug_assertions))]
-static FIXTURES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, FixtureInbox>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-#[cfg(all(feature = "host", debug_assertions))]
-pub(crate) fn take_fixture(socket: &std::path::Path) -> Option<FixtureInbox> {
-    FIXTURES.lock().ok()?.remove(socket)
-}
-
-#[cfg(all(feature = "host", debug_assertions))]
-impl BrowserFixture {
-    pub fn new(dir: &tempfile::TempDir) -> Option<Self> {
-        let socket = dir.path().join("browser.sock");
-        let (send, receive) = std::sync::mpsc::channel();
-        let mut fixtures = FIXTURES.lock().ok()?;
-        let std::collections::btree_map::Entry::Vacant(slot) = fixtures.entry(socket.clone())
-        else {
-            return None;
-        };
-        slot.insert(receive);
-        Some(Self { socket, send })
-    }
-
-    pub fn ask(
-        &self,
-        line: &[u8],
-    ) -> Result<(PeerGone, std::sync::mpsc::Receiver<Response>), Response> {
-        use crate::host::browser::BrowserWire;
-        let request = BrowserWire::parse(line)?;
-        request
-            .peer_checked
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let gone = request.gone.clone();
-        let (reply, result) = std::sync::mpsc::channel();
-        self.send
-            .send(crate::owner::socket::Envelope { request, reply })
-            .map_err(|_| Response::error("stopped", "The test browser inbox is closed."))?;
-        Ok((gone, result))
-    }
-}
-
-#[cfg(all(feature = "host", debug_assertions))]
-impl Drop for BrowserFixture {
-    fn drop(&mut self) {
-        let _ = take_fixture(&self.socket);
     }
 }

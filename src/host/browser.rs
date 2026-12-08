@@ -1316,7 +1316,7 @@ struct BrowserCheck {
 
 enum CheckState {
     Reuse(Task<Option<OwnerProof>>),
-    Card(CardTicket),
+    Card(Box<CardTicket>),
     ValidateDebugging(Task<Option<OwnerProof>>),
 }
 
@@ -1335,7 +1335,7 @@ fn post(host: &Host, card: &Card, choices: Vec<CardChoice>) -> CheckState {
         desk.post_choice(card.clone(), choices)
     };
     (host.waker)(Topic::Cards);
-    CheckState::Card(ticket)
+    CheckState::Card(Box::new(ticket))
 }
 
 fn card_choices(op: &CheckedOp, request: &OwnerRequest) -> Vec<CardChoice> {
@@ -1422,7 +1422,7 @@ fn start_check(
         title: action.touch_id_title().to_owned(),
         facts,
         action: action.clone(),
-        fresh: !debugging && !(reuse_gesture && !choices.is_empty()),
+        fresh: !debugging && (!reuse_gesture || choices.is_empty()),
         deadline: ticket.deadline,
         peer_gone: ticket.gone.clone(),
     };
@@ -1721,7 +1721,7 @@ fn dispatch_native(host: &mut Host, dispatch: Dispatch) {
                     command,
                     BrowserClient::App,
                 ) {
-                    ticket.send(response);
+                    ticket.send(*response);
                 }
                 return;
             };
@@ -1872,7 +1872,7 @@ pub(super) fn service_tick(host: &mut Host) {
         }
         match result {
             Prepared::Reply(response) => {
-                ticket.send(response);
+                ticket.send(*response);
             }
             Prepared::Confirm(op) => {
                 let request = owner_request(&op);
