@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use apassy::agent_hosts::AgentHost;
 use apassy::host::{
     Host,
-    agents::{AgentDesk, AgentError, SetupStatus},
+    agents::{AgentDesk, AgentError, HostHome, SetupStatus},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -18,7 +18,11 @@ impl State {
         Self(AgentDesk::new(
             context.host,
             Arc::clone(context.owner_prompt),
-            context.host_home,
+            match context.host_home {
+                Some(path) => HostHome::Under(path.to_path_buf()),
+                None if context.real_host_home => HostHome::Real,
+                None => HostHome::Temporary,
+            },
         ))
     }
 

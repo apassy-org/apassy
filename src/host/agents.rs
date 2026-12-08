@@ -27,7 +27,7 @@ use crate::native::AuthCancel;
 use crate::owner::{owner_store::OwnerSession, wire::SecretText};
 use crate::vault::{
     AgentSummary, Declaration, Environment, Field, ItemDraft, Reversibility, RiskLevel, Scope,
-    SecretValue, Vault, VaultError, VaultErrorKind, exceptions::ExceptionKind, stats,
+    SecretValue, Vault, VaultError, VaultErrorKind, stats,
 };
 
 const SANDBOX: &str = "apassy-sandbox";
@@ -171,6 +171,8 @@ struct ProjectRow {
 #[derive(Serialize)]
 struct ExceptionRow {
     credential: String,
+    item_id: u64,
+    revision: u64,
     rule: &'static str,
 }
 
@@ -306,6 +308,36 @@ struct PollChanges {
     receipts: [Option<SystemTime>; 2],
 }
 
+/// The installed app explicitly selects Real. All other callers use a temporary home.
+pub enum HostHome {
+    Temporary,
+    Under(PathBuf),
+    Real,
+}
+
+impl HostHome {
+    fn resolve(self, temporary: Option<&Path>) -> Option<PathBuf> {
+        match self {
+            Self::Temporary => temporary.and_then(temporary_path),
+            Self::Under(path) => temporary_path(&path),
+            Self::Real => {
+                #[cfg(any(test, feature = "insecure-test-kdf"))]
+                panic!("Agent setup tests cannot use the real home.");
+                #[cfg(not(any(test, feature = "insecure-test-kdf")))]
+                {
+                    let home = PathBuf::from(std::env::var_os("HOME")?);
+                    if !home.is_absolute() {
+                        return None;
+                    }
+                    fs::canonicalize(home)
+                        .ok()
+                        .filter(|home| home.is_dir() && home.parent().is_some())
+                }
+            }
+        }
+    }
+}
+
 /// Uses its own vault reference, so checks and file writes never lock the host.
 pub struct AgentDesk {
     log_cache: Mutex<DecisionLogCache>,
@@ -315,6 +347,7 @@ pub struct AgentDesk {
     gate: OwnerGate,
     approvals: Option<Arc<ApprovalQueue>>,
     paths: Option<SetupPaths>,
+    confined_home: bool,
     sandbox: PathBuf,
     socket: Option<PathBuf>,
     waker: Waker,
@@ -323,9 +356,9 @@ pub struct AgentDesk {
 }
 
 impl AgentDesk {
-    pub fn new(host: &Host, prompt: Arc<OwnerPrompt>, host_home: Option<&Path>) -> Self {
-        let temporary_home = host_home
-            .is_none()
+    pub fn new(host: &Host, prompt: Arc<OwnerPrompt>, host_home: HostHome) -> Self {
+        let confined_home = !matches!(host_home, HostHome::Real);
+        let temporary_home = matches!(host_home, HostHome::Temporary)
             .then(|| {
                 tempfile::Builder::new()
                     .prefix("apassy-host-")
@@ -334,8 +367,8 @@ impl AgentDesk {
                     .ok()
             })
             .flatten();
-        let home = host_home.or_else(|| temporary_home.as_ref().map(tempfile::TempDir::path));
-        let paths = home.and_then(temporary_path).and_then(|home| {
+        let home = host_home.resolve(temporary_home.as_ref().map(tempfile::TempDir::path));
+        let paths = home.and_then(|home| {
             let program = program_directory()?;
             Some(SetupPaths::in_home(home, program))
         });
@@ -357,6 +390,7 @@ impl AgentDesk {
             gate: host.owner_gate(),
             approvals,
             paths,
+            confined_home,
             sandbox: host.vault_list.data_dir.join(SANDBOX),
             socket,
             waker,
@@ -375,9 +409,9 @@ impl AgentDesk {
         let agents: Vec<_> = agents
             .into_iter()
             .map(|agent| {
-                let host = connections.host(&agent);
+                let (host, legacy) = connections.host(&agent);
                 let activity = activity.remove(&agent.id).unwrap_or_default();
-                let checklist = self.checklist(&agent, host, activity.first.as_ref());
+                let checklist = self.checklist(&agent, host, legacy, activity.first.as_ref());
                 AgentRow {
                     state: state(&agent, &checklist),
                     id: agent.id,
@@ -424,9 +458,9 @@ impl AgentDesk {
             .into_iter()
             .next()
             .ok_or_else(AgentError::not_found)?;
-        let host = Connections::read(self.paths.as_ref()).host(&agent);
+        let (host, legacy) = Connections::read(self.paths.as_ref()).host(&agent);
         let mut activity = activity.remove(&id).unwrap_or_default();
-        let checklist = self.checklist(&agent, host, activity.first.as_ref());
+        let checklist = self.checklist(&agent, host, legacy, activity.first.as_ref());
         if let Some(first) = &mut activity.first {
             first.log_at = lock(&self.log_cache)
                 .contains_run(id, first.at)
@@ -440,10 +474,12 @@ impl AgentDesk {
             vault
                 .agent_exceptions(id)?
                 .into_iter()
-                .filter(|exception| exception.kind != ExceptionKind::Only)
                 .map(|exception| {
+                    let item = vault.details(exception.item_id)?.summary;
                     Ok(ExceptionRow {
-                        credential: vault.details(exception.item_id)?.summary.title,
+                        credential: item.title,
+                        item_id: item.id,
+                        revision: item.revision,
                         rule: exception.kind.as_str(),
                     })
                 })
@@ -557,6 +593,7 @@ impl AgentDesk {
             prompt: Arc::clone(&self.prompt),
             vault: Arc::clone(&self.vault),
             paths: self.paths.clone(),
+            confined_home: self.confined_home,
             sandbox: self.sandbox.clone(),
             socket: self.socket.clone(),
             setups: Arc::clone(&self.setups),
@@ -763,9 +800,11 @@ impl AgentDesk {
         &self,
         agent: &AgentSummary,
         host: AgentHost,
+        legacy: bool,
         first: Option<&FirstRequest>,
     ) -> Vec<Check> {
         let mut checks = Vec::new();
+        let mut legacy_ready = false;
         if let Some((host, paths)) = host.setup().zip(self.paths.as_ref()) {
             let health = host_health(&HostDirs::from(paths), host);
             checks.push(Check::required(
@@ -773,12 +812,18 @@ impl AgentDesk {
                 health.mcp && health.mcp_executable,
                 "mcp_missing",
             ));
+            legacy_ready = legacy
+                && health.mcp
+                && health.mcp_executable
+                && health.hook
+                && health.hook_executable
+                && !health.hooks_disabled;
             let at = health.broker_ack_at.filter(|at| *at >= agent.created_at);
             let (state, reason) = if health.hooks_disabled {
                 (CheckState::Failed, Some("hooks_disabled"))
             } else if !health.hook || !health.hook_executable {
                 (CheckState::Failed, Some("hook_missing"))
-            } else if at.is_some() {
+            } else if at.is_some() || legacy_ready {
                 (CheckState::Done, None)
             } else if host == SetupHost::Codex {
                 (CheckState::Waiting, Some("hook_untrusted"))
@@ -798,6 +843,10 @@ impl AgentDesk {
                 reason: None,
                 at: Some(agent.token_issued_at),
             });
+        }
+        if legacy_ready {
+            // The previous app did not require a recorded sandbox request.
+            return checks;
         }
         let (state, at) = match first {
             None => (CheckState::Waiting, None),
@@ -904,19 +953,40 @@ impl Poll {
     }
 }
 
+struct Connection {
+    id: u64,
+    host: AgentHost,
+    legacy: bool,
+}
+
 struct Connections {
-    claude: Option<u64>,
-    codex: Option<u64>,
+    claude: Option<Connection>,
+    codex: Option<Connection>,
 }
 
 impl Connections {
     fn read(paths: Option<&SetupPaths>) -> Self {
-        let read = |host| {
+        let read = |host: SetupHost| {
             let raw = fs::read(paths?.connection(host)).ok()?;
             let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-            value["agent_id"]
+            if value["host"] != host.id() {
+                return None;
+            }
+            let id = value["agent_id"]
                 .as_u64()
-                .or_else(|| value["agent_id"].as_str()?.parse().ok())
+                .or_else(|| value["agent_id"].as_str()?.parse().ok())?;
+            let native_host = serde_json::from_value::<AgentHost>(value["native_host"].clone())
+                .ok()
+                .filter(|native| native.setup() == Some(host));
+            let default = match host {
+                SetupHost::Claude => AgentHost::ClaudeCode,
+                SetupHost::Codex => AgentHost::Codex,
+            };
+            Some(Connection {
+                id,
+                host: native_host.unwrap_or(default),
+                legacy: native_host.is_none() && value["version"] == "0.5.23",
+            })
         };
         Self {
             claude: read(SetupHost::Claude),
@@ -924,18 +994,24 @@ impl Connections {
         }
     }
 
-    fn host(&self, agent: &AgentSummary) -> AgentHost {
-        if self.codex == Some(agent.id) {
-            AgentHost::Codex
-        } else if self.claude == Some(agent.id) {
-            if AgentHost::guess(&agent.name) == AgentHost::T3Code {
-                AgentHost::T3Code
-            } else {
-                AgentHost::ClaudeCode
+    fn host(&self, agent: &AgentSummary) -> (AgentHost, bool) {
+        for connection in [self.codex.as_ref(), self.claude.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if connection.id == agent.id {
+                let host = if connection.legacy
+                    && connection.host == AgentHost::ClaudeCode
+                    && AgentHost::guess(&agent.name) == AgentHost::T3Code
+                {
+                    AgentHost::T3Code
+                } else {
+                    connection.host
+                };
+                return (host, connection.legacy);
             }
-        } else {
-            AgentHost::Other
         }
+        (AgentHost::Other, false)
     }
 }
 
@@ -1003,6 +1079,7 @@ struct SetupWork {
     prompt: Arc<OwnerPrompt>,
     vault: SharedVault,
     paths: Option<SetupPaths>,
+    confined_home: bool,
     sandbox: PathBuf,
     socket: Option<PathBuf>,
     setups: Arc<Mutex<Setups>>,
@@ -1042,9 +1119,13 @@ impl SetupWork {
 
     fn perform(&self) -> Result<(u64, Option<Zeroizing<String>>)> {
         let managed = self.host.setup().zip(self.paths.as_ref());
-        if let Some((host, paths)) = managed {
-            with_vault(&self.vault, |vault| self.check_conflict(vault, host, paths))?;
-        }
+        let settings = managed
+            .map(|(host, paths)| {
+                self.check_conflict(host, paths)?;
+                write::plan_settings(paths, host, self.confined_home)
+                    .map_err(|error| config_failure(error.code.unwrap_or("failed")))
+            })
+            .transpose()?;
         let action = OwnerAction::RegisterSetupAgent {
             name: self.name.clone(),
         };
@@ -1094,29 +1175,39 @@ impl SetupWork {
         }
         (self.waker)(Topic::Agents);
 
+        let prepared = settings
+            .map(|settings| {
+                settings
+                    .prepare()
+                    .map_err(|error| config_failure(error.code.unwrap_or("failed")))
+            })
+            .transpose()?;
+        if let Some((host, paths)) = managed {
+            self.check_conflict(host, paths)?;
+        }
+        prepare_sandbox_folder(&self.sandbox)?;
+
         // Keeping this vault session open through commit makes rollback independent of
         // a lock or vault switch. The host mutex is not needed for this work.
         with_vault(&self.vault, |vault| {
             if vault.epoch() != self.epoch {
                 return Err(cancelled());
             }
-            if let Some((host, paths)) = managed {
-                self.check_conflict(vault, host, paths)?;
-            }
             let (agent, token) =
                 OwnerSession::register_setup_agent_in(vault, &self.name, true, proof)
                     .map_err(|error| AgentError::new("setup_failed", error.message))?;
-            let result = if let Some((host, paths)) = managed {
+            let result = if let Some(((_, paths), prepared)) = managed.zip(prepared) {
                 let token = SecretText::new(token.expose().to_owned());
                 let mut sandbox_error = None;
                 write::stage_native(
                     paths,
-                    host,
+                    self.host,
                     self.socket.as_deref(),
+                    prepared,
                     &token,
                     &agent.id.to_string(),
                     || {
-                        ensure_sandbox(vault, &self.sandbox).map_err(|error| {
+                        ensure_sandbox(vault).map_err(|error| {
                             sandbox_error = Some(error);
                             crate::agent_hosts::SetupError::new("Cannot prepare the sandbox.")
                                 .at_stage("sandbox_failed")
@@ -1133,8 +1224,7 @@ impl SetupWork {
                     }
                 })
             } else {
-                ensure_sandbox(vault, &self.sandbox)
-                    .map(|()| Some(Zeroizing::new(token.expose().to_owned())))
+                ensure_sandbox(vault).map(|()| Some(Zeroizing::new(token.expose().to_owned())))
             };
             match result {
                 Ok(token) => Ok((agent.id, token)),
@@ -1146,33 +1236,26 @@ impl SetupWork {
         })
     }
 
-    fn check_conflict(&self, vault: &Vault, host: SetupHost, paths: &SetupPaths) -> Result<()> {
-        if vault.epoch() != self.epoch {
-            return Err(cancelled());
-        }
+    fn check_conflict(&self, host: SetupHost, paths: &SetupPaths) -> Result<()> {
         let connections = Connections::read(Some(paths));
         let current = match host {
             SetupHost::Claude => connections.claude,
             SetupHost::Codex => connections.codex,
         };
-        if let Some(id) = current
-            && vault
-                .list_agents()?
-                .iter()
-                .any(|agent| agent.id == id && !agent.revoked)
-        {
-            return Err(config_failure("config_conflict"));
-        }
-        let (config, _) = paths.config_files(host);
-        let wrapper = paths.wrapper(host, "mcp");
-        let existing = match host {
-            SetupHost::Claude => write::claude_server_present(&config, &wrapper),
-            SetupHost::Codex => write::read_optional_config(&config).and_then(|current| {
-                write::codex_section_present(&current, &write::codex_section(&wrapper))
-            }),
-        };
-        existing.map_err(|error| config_failure(error.code.unwrap_or("failed")))?;
-        Ok(())
+        with_vault(&self.vault, |vault| {
+            if vault.epoch() != self.epoch {
+                return Err(cancelled());
+            }
+            if let Some(Connection { id, .. }) = current
+                && vault
+                    .list_agents()?
+                    .iter()
+                    .any(|agent| agent.id == id && !agent.revoked)
+            {
+                return Err(config_failure("config_conflict"));
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1188,7 +1271,7 @@ fn config_failure(reason: &'static str) -> AgentError {
     }
 }
 
-fn ensure_sandbox(vault: &mut Vault, folder: &Path) -> Result<()> {
+fn prepare_sandbox_folder(folder: &Path) -> Result<()> {
     let bad = |_| AgentError::sandbox_failure();
     match fs::DirBuilder::new().mode(0o700).create(folder) {
         Ok(()) => {}
@@ -1202,6 +1285,10 @@ fn ensure_sandbox(vault: &mut Vault, folder: &Path) -> Result<()> {
     if folder_metadata.permissions().mode() & 0o777 != 0o700 {
         fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).map_err(bad)?;
     }
+    Ok(())
+}
+
+fn ensure_sandbox(vault: &mut Vault) -> Result<()> {
     let mut existing = vault
         .search(SANDBOX_TITLE)?
         .into_iter()
@@ -1269,7 +1356,7 @@ fn ensure_sandbox(vault: &mut Vault, folder: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Until S10, managed writes are confined to an existing temporary directory.
+/// Test writes are confined to an existing temporary directory.
 /// Canonicalization rejects a symlink that redirects the selected home out of it.
 fn temporary_path(home: &Path) -> Option<PathBuf> {
     let home = fs::canonicalize(home).ok()?;
@@ -1292,6 +1379,12 @@ fn program_directory() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "Agent setup tests cannot use the real home.")]
+    fn real_home_is_unavailable_in_tests() {
+        HostHome::Real.resolve(None);
+    }
 
     #[test]
     fn cancelled_write_and_expired_other_token_revoke_the_agent() {
