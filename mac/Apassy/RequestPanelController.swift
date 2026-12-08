@@ -114,7 +114,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
         entryAnimation = nil
         Task {
             await model.panelClosed()
-            presence?.post(.hidden)
+            if model.question == nil { presence?.post(.hidden) }
         }
     }
 

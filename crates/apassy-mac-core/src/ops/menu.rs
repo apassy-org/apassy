@@ -80,7 +80,7 @@ pub(super) fn call(_state: &State, host: &Mutex<Host>, op: &str, input: &str) ->
                         EventKey::Run(id) => json!({"kind": "run", "id": id}),
                         EventKey::Request(id) => json!({"kind": "credential", "id": id}),
                         EventKey::Remote(id) => json!({"kind": "remote", "id": id}),
-                        EventKey::Activity(id) => json!({"kind": "history", "id": id}),
+                        EventKey::Activity(id) => json!({"kind": "history_activity", "id": id}),
                         EventKey::Correction(_) => json!({"kind": "requests"}),
                     },
                     NotificationDestination::Update(_) => json!({"kind": "updates"}),

@@ -1263,7 +1263,7 @@ fn record_connector_use(vault: &mut Vault, mut used: NewItemUse, code: &str) {
 
 /// Audit the owner's review of a scope, separately from actual credential use.
 /// Call after the registry accepted the review, under the same vault lock.
-#[cfg(any(feature = "desktop", test))]
+#[cfg(any(feature = "desktop", feature = "host", test))]
 pub(crate) fn record_mail_task_review(
     vault: &mut Vault,
     task: &super::mail_tasks::MailTaskSnapshot,
