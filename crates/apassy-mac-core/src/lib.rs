@@ -189,6 +189,9 @@ fn poll_host_until_stop(
         };
         for msg in first.into_iter().chain(messages.try_iter()) {
             let Msg::Topic(topic) = msg else { return };
+            if topic == Topic::ShowMain && !changed.contains(&"session") {
+                changed.push("session");
+            }
             let name = topic_name(topic);
             if !changed.contains(&name) {
                 changed.push(name);
@@ -224,6 +227,12 @@ fn topic_name(topic: Topic) -> &'static str {
         Topic::Sync => "sync",
         Topic::Updates => "updates",
         Topic::Settings => "settings",
+        Topic::Cards => "cards",
+        Topic::Remote => "remote",
+        Topic::Tools => "tools",
+        Topic::Review => "review",
+        Topic::Connect => "connect",
+        Topic::ShowMain => "show_main",
     }
 }
 

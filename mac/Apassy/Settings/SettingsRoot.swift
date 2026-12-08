@@ -41,11 +41,13 @@ struct SettingsRoot: View, AppDomain {
         return SettingsEnvironment(model: model, devices: devicesModel)
     }
 
+    private var activeSection: SettingsSection { available(section) ? section : .security }
+
     var body: some View {
         if let settings {
             NavigationSplitView {
                 List(selection: Binding<SettingsSection?>(
-                    get: { section },
+                    get: { activeSection },
                     set: { if let value = $0 { section = value } }
                 )) {
                     ForEach(SettingsSection.allCases.filter { available($0) && $0.matches(search) }) { section in
@@ -57,13 +59,13 @@ struct SettingsRoot: View, AppDomain {
                 .disabled(settings.action != nil)
             } detail: {
                 VStack(spacing: 0) {
-                    pane(section, settings)
+                    pane(activeSection, settings)
                     if sheet == nil {
                         SettingsFeedback(model: settings)
                             .padding(.horizontal, DS.s5)
                     }
                 }
-                .navigationTitle(section.title)
+                .navigationTitle(activeSection.title)
             }
             .searchable(text: $search, placement: .sidebar)
             .frame(minWidth: 680, minHeight: 470)
@@ -95,7 +97,13 @@ struct SettingsRoot: View, AppDomain {
     }
 
     private func available(_ section: SettingsSection) -> Bool {
-        section != .devices || DevicesPane.isAvailable
+        switch section {
+        case .devices: DevicesPane.isAvailable
+        case .updates: UpdatesRoot.isAvailable
+        case .tools: ToolsRoot.isAvailable
+        case .connect: ConnectRoot.isAvailable
+        default: true
+        }
     }
 
     @ViewBuilder
@@ -113,6 +121,12 @@ struct SettingsRoot: View, AppDomain {
                 ApprovalsPane(approvals: settings.approvals, model: model)
             case .devices:
                 DevicesPane()
+            case .updates:
+                UpdatesRoot()
+            case .tools:
+                ToolsRoot()
+            case .connect:
+                ConnectRoot()
             case .vault:
                 VaultPane(vault: settings.vault, model: model) {
                     model.clearFeedback()

@@ -58,6 +58,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private static let domains: [any AppDomain.Type] = [
         HistoryRoot.self, AgentsRoot.self, ItemActions.self, SettingsRoot.self, MenuBarRoot.self, SharingRoot.self,
+        CardsRoot.self, UpdatesRoot.self, ToolsRoot.self, ReviewRoot.self, RemoteRoot.self, ConnectRoot.self,
     ]
     private let domainEvents = domains.map { _ in CoreEventReload() }
     private let questionEvents = CoreEventReload()
@@ -87,6 +88,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         model.startEventReader { [weak self, weak questions] json in
             guard let self,
                   let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(json.utf8)) else { return }
+            if event.topics.contains("show_main") { self.router.showMain() }
             if event.topics.contains("questions") || event.topics.contains("session") {
                 self.questionEvents.schedule(event) { _ in await questions?.load() }
             }
@@ -125,6 +127,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         for events in domainEvents { events.cancel() }
         for domain in Self.domains.reversed() { domain.stop() }
         router.present = nil
+        router.presentMain = nil
         hotKey?.stop()
         hotKey = nil
         questions.stop()

@@ -19,6 +19,13 @@ pub enum Topic {
     Sync,
     Updates,
     Settings,
+    Cards,
+    Remote,
+    Tools,
+    Review,
+    Connect,
+    /// The owner CLI asked the Mac app to show the main window.
+    ShowMain,
 }
 
 #[cfg(feature = "vault")]

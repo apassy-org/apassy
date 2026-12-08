@@ -1,7 +1,7 @@
 import Foundation
 
 public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
-    case general, security, approvals, devices, vault
+    case general, security, approvals, devices, vault, updates, tools, connect
 
     public var id: String { rawValue }
 
@@ -16,6 +16,9 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .approvals: "Approvals"
         case .devices: "Devices"
         case .vault: "Vault"
+        case .updates: "Updates"
+        case .tools: "Tools"
+        case .connect: "Connect"
         }
     }
 
@@ -26,6 +29,9 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .approvals: "badge-check"
         case .devices: "smartphone"
         case .vault: "hard-drive"
+        case .updates: "badge-check"
+        case .tools: "square-terminal"
+        case .connect: "link"
         }
     }
 
@@ -36,6 +42,9 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .approvals: "decisions requests history learning"
         case .devices: "pair iPhone Watch"
         case .vault: "backup restore sync passphrase"
+        case .updates: "version download install"
+        case .tools: "command line browser AutoFill"
+        case .connect: "account plan sync"
         }
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty || ("\(title) \(terms)").localizedCaseInsensitiveContains(text)

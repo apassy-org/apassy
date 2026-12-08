@@ -18,6 +18,8 @@ public actor FakeTransport: CoreTransport {
         FakeTransport.historyHandlers, FakeTransport.agentsHandlers, FakeTransport.itemsHandlers,
         FakeTransport.devicesHandlers,
         FakeTransport.menuBarHandlers, FakeTransport.sharingHandlers,
+        FakeTransport.cardsHandlers, FakeTransport.updatesHandlers, FakeTransport.toolsHandlers,
+        FakeTransport.reviewHandlers, FakeTransport.remoteHandlers, FakeTransport.connectHandlers,
     ].reduce(into: [:]) { handlers, domain in
         for (op, handler) in domain {
             precondition(handlers[op] == nil, "Duplicate fake operation: \(op)")
