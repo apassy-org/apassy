@@ -3261,6 +3261,11 @@ mod tests {
                 crate::owner::client::send(&socket, session.as_deref(), command).unwrap()
             })
         };
+        let visible_card = |host: &mut Host| {
+            tick_until(host, || desk.is_busy());
+            let snapshot = serde_json::to_value(desk.snapshot()).unwrap();
+            snapshot["questions"][0].clone()
+        };
         let a = send(
             Some(session.clone()),
             Command::AgentAdd {
@@ -3269,13 +3274,13 @@ mod tests {
         );
         tick_until(&mut host, || a.is_finished());
         assert!(matches!(a.join().unwrap().data, Data::Token { .. }));
-        assert!(desk.snapshot().questions.is_empty());
+        assert!(!desk.is_busy());
 
         let login = send(None, Command::Login);
-        tick_until(&mut host, || !desk.snapshot().questions.is_empty());
-        let shown = desk.snapshot().questions.pop().unwrap();
-        assert_eq!(shown.title, OwnerAction::OpenCliSession.touch_id_title());
-        desk.answer(host.owner_gate(), shown.id, CardAnswer::Deny)
+        let shown = visible_card(&mut host);
+        assert_eq!(shown["title"], OwnerAction::OpenCliSession.touch_id_title());
+        let id = shown["id"].as_u64().unwrap();
+        desk.answer(host.owner_gate(), id, CardAnswer::Deny)
             .unwrap();
         tick_until(&mut host, || login.is_finished());
         assert_eq!(login.join().unwrap().code, "cancelled");
@@ -3287,11 +3292,11 @@ mod tests {
                 name: "Without a window".into(),
             },
         );
-        tick_until(&mut host, || !desk.snapshot().questions.is_empty());
+        let shown = visible_card(&mut host);
         assert!(!b.is_finished());
-        let shown = desk.snapshot().questions.pop().unwrap();
-        assert_eq!(shown.source, "cli");
-        desk.answer(host.owner_gate(), shown.id, CardAnswer::Deny)
+        assert_eq!(shown["source"], "cli");
+        let id = shown["id"].as_u64().unwrap();
+        desk.answer(host.owner_gate(), id, CardAnswer::Deny)
             .unwrap();
         tick_until(&mut host, || b.is_finished());
         assert_eq!(b.join().unwrap().code, "cancelled");
