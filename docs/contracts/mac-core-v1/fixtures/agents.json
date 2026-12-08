@@ -166,8 +166,10 @@
         ],
         "exceptions": [
           {
-            "credential": "Work key",
-            "rule": "never"
+            "credential": "Stripe live",
+            "rule": "never",
+            "item_id": 13,
+            "revision": 3
           }
         ]
       }

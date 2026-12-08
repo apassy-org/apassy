@@ -74,9 +74,10 @@ struct AgentsContent: View {
                     AgentsList(model: model, remove: requestRemoval)
                 } detail: {
                     if let detail = model.detail {
-                        AgentDetailView(detail: detail) {
+                        AgentDetailView(detail: detail, exceptionEditor: model.exceptionEditor) {
                             removal = Removal(id: detail.id, name: detail.name)
                         }
+                        .id(detail.id)
                     } else {
                         ContentUnavailableView {
                             Label { Text("Select an agent") } icon: {

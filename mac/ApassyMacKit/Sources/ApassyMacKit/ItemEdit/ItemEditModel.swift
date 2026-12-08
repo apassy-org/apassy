@@ -197,6 +197,28 @@ public final class ItemEditModel: OwnerCheckHandling {
         await perform(ItemRequest(op: "item_environment", id: id, revision: revision, environment: environment))
     }
 
+    public func removeAnswer(id: Int64, revision: UInt64, answer: UInt64) async {
+        await perform(ItemRequest(op: "item_answer_remove", id: id, revision: revision, answer: answer))
+    }
+
+    public func setAlwaysAsk(id: Int64, revision: UInt64, on: Bool) async {
+        await perform(ItemRequest(op: "item_always_ask", id: id, revision: revision, always_ask: on))
+    }
+
+    public func confirmReview(id: Int64, revision: UInt64) async {
+        await perform(ItemRequest(op: "item_confirm_review", id: id, revision: revision))
+    }
+
+    public func removeException(agent: UInt64, exception: AgentDetails.Exception) async {
+        guard let id = Int64(exactly: exception.itemID), !isWorking else { return }
+        await select(id: id, revision: exception.revision)
+        guard !Task.isCancelled else { return }
+        await perform(ItemRequest(
+            op: "item_exception_remove", id: id, revision: exception.revision,
+            agent: agent, kind: exception.rule.rawValue
+        ))
+    }
+
     public func reveal(id: Int64, revision: UInt64) async {
         hide()
         await perform(ItemRequest(op: "item_reveal", id: id, revision: revision))
@@ -360,6 +382,7 @@ public final class ItemEditModel: OwnerCheckHandling {
                 show(value)
             }
             status = .done(result)
+            if result.outcome == .saved { await refreshActions() }
             onOutcome?(result)
         } catch let error as ItemEditFailure where pending?.token == operation.token
             && (error.code == "not_found" || error.code == "locked") {

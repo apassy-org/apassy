@@ -189,3 +189,21 @@ private struct AgentFixtureTransport: CoreTransport {
     }
     #expect(predicate())
 }
+
+@MainActor
+@Test func removesAgentExceptionOnlyAfterTheOwnerCheck() async throws {
+    let transport = await FakeAgents.transport(.ready)
+    let model = AgentsModel(core: MacCore(transport: transport))
+    defer { model.stop() }
+    await model.reload()
+    await model.select(7)
+    let exception = try #require(model.detail?.exceptions.first)
+    let editor = model.exceptionEditor
+    await editor.removeException(agent: 7, exception: exception)
+    for _ in 0..<100 where editor.ownerCheck == nil { try await Task.sleep(for: .milliseconds(5)) }
+    let check = try #require(editor.ownerCheck)
+    #expect(model.detail?.exceptions == [exception])
+    await editor.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: check.checkID)
+    await model.reload()
+    #expect(model.detail?.exceptions == [])
+}

@@ -8,6 +8,9 @@ final class FakeItemEdit: Sendable {
         var active: Attempt?
         var drafts: [String: [Int64: ItemDraft]] = [:]
         var environments: [String: [Int64: ItemEnvironment]] = [:]
+        var alwaysAsk: [String: Set<Int64>] = [:]
+        var removedAnswers: [String: Set<UInt64>] = [:]
+        var confirmed: Set<String> = []
     }
 
     private struct Attempt: Sendable {
@@ -41,15 +44,25 @@ final class FakeItemEdit: Sendable {
         let environment: ItemEnvironment?
         let field: String?
         let attempt: UInt64?
+        let answer: UInt64?
+        let always_ask: Bool?
+        let agent: UInt64?
+        let kind: String?
     }
 
     private let store = Mutex(Store())
+    private let removeException: (@Sendable (UInt64, UInt64, String) -> Bool)?
+
+    init(removeException: (@Sendable (UInt64, UInt64, String) -> Bool)? = nil) {
+        self.removeException = removeException
+    }
 
     var handlers: [String: FakeTransport.Handler] {
         let ops = [
             "item_actions", "item_form", "item_create", "item_update", "item_environment",
             "item_reveal", "item_copy", "item_code_copy", "item_archive", "item_unarchive",
-            "item_delete", "item_attempt", "item_cancel",
+            "item_delete", "item_attempt", "item_cancel", "item_answer_remove", "item_always_ask",
+            "item_exception_remove", "item_confirm_review", "review_items",
         ]
         let handle: FakeTransport.Handler = { [self] fake, data in try respond(fake, data) }
         return Dictionary(uniqueKeysWithValues: ops.map { ($0, handle) })
@@ -78,6 +91,12 @@ final class FakeItemEdit: Sendable {
         }
         guard let path = session.vault?.path else { return try fake.failure("no_vault", "Open a vault first.") }
         guard session.state == .unlocked else { return try fake.failure("locked", "Unlock the vault first.") }
+        if request.op == "review_items" {
+            let count = store.withLock { state in
+                fake.activeItems.contains(where: { $0.id == 13 }) && !state.confirmed.contains(path) ? 1 : 0
+            }
+            return try fake.success(ReviewCount(count: count))
+        }
         if request.op == "item_attempt" {
             guard let attempt = store.withLock({ $0.active }), attempt.path == path,
                   attempt.check.attempt == request.attempt else {
@@ -123,12 +142,20 @@ final class FakeItemEdit: Sendable {
             ?? (item.name == "Stripe live" ? .production : .development)
         let fields = Self.revealFields(item)
         let codes = item.details.filter(\.totp).map { ItemActions.Code(field: $0.name, label: $0.label) }
+        let alwaysAsk = store.withLock { $0.alwaysAsk[path, default: []].contains(item.id) }
+        let answers = store.withLock { state in
+            item.id == 12 ? Self.sampleAnswers.filter { !state.removedAnswers[path, default: []].contains($0.id) } : []
+        }
+        let review = store.withLock { state in
+            item.id == 13 && !state.confirmed.contains(path) ? Self.sampleReview : nil
+        }
         switch request.op {
         case "item_actions":
             return try fake.success(ItemActions(
                 id: item.id, revision: item.revision, production: environment == .production, archived: item.archived,
                 copyable: item.archived ? [] : fields.map(\.name),
-                codes: item.archived ? [] : codes, clipboard: true, clipboardNote: nil
+                codes: item.archived ? [] : codes, clipboard: true, clipboardNote: nil,
+                alwaysAsk: alwaysAsk, answers: answers, review: review
             ))
         case "item_form":
             var draft = store.withLock { $0.drafts[path]?[item.id] } ?? Self.formDraft(item)
@@ -160,6 +187,14 @@ final class FakeItemEdit: Sendable {
                     return try fake.failure("invalid_input", "The Production setting is unchanged.")
                 }
                 (action, offered) = (.environment, true)
+            case "item_answer_remove":
+                (action, offered) = (.removeAnswer, answers.contains { $0.id == request.answer })
+            case "item_always_ask":
+                (action, offered) = (.alwaysAsk, request.always_ask == !alwaysAsk)
+            case "item_confirm_review":
+                (action, offered) = (.confirmReview, review != nil)
+            case "item_exception_remove":
+                (action, offered) = (.removeException, request.agent != nil && request.kind != nil)
             case "item_reveal": (action, offered) = (.reveal, !fields.isEmpty)
             case "item_copy":
                 (action, offered) = (.copy, !item.archived && fields.contains { $0.name == request.field })
@@ -177,7 +212,9 @@ final class FakeItemEdit: Sendable {
     private func start(
         _ fake: isolated FakeTransport, _ request: Request, item: ItemDetails, action: ItemAttempt.Action, path: String
     ) throws -> String {
-        let tightening = action == .environment && request.environment == .production
+        let tightening = (action == .environment && request.environment == .production)
+            || action == .removeAnswer || (action == .alwaysAsk && request.always_ask == true)
+            || (action == .removeException && request.kind == "only")
         let check = store.withLock { state -> OwnerCheck? in
             if state.active?.path == path, state.active?.state == .checking { return nil }
             state.nextAttempt += 1
@@ -189,7 +226,15 @@ final class FakeItemEdit: Sendable {
             )
             var attempt = Attempt(path: path, request: request, check: check, item: item.id, revision: item.revision, action: action)
             if tightening {
-                state.environments[path, default: [:]][item.id] = .production
+                switch action {
+                case .environment: state.environments[path, default: [:]][item.id] = .production
+                case .alwaysAsk: state.alwaysAsk[path, default: []].insert(item.id)
+                case .removeAnswer:
+                    if let id = request.answer { state.removedAnswers[path, default: []].insert(id) }
+                case .removeException:
+                    if let agent = request.agent { _ = removeException?(agent, UInt64(item.id), "only") }
+                default: break
+                }
                 attempt.state = .done
                 attempt.outcome = .saved
             }
@@ -200,7 +245,7 @@ final class FakeItemEdit: Sendable {
         fake.registerOwnerCheckFinish(subject: "item") { [self] fake, data in try finish(fake, data) }
         fake.registerSecret(op: "item_revealed") { [self] fake, data in try takeReveal(fake, data) }
         if !tightening { fake.emitOwnerCheck(.check(check)) }
-        fake.emit(topics: ["items"])
+        fake.emit(topics: action == .removeException ? ["items", "agents"] : ["items"])
         return try fake.success(ItemStarted(state: tightening ? .done : .checking, attempt: check.attempt))
     }
 
@@ -246,15 +291,41 @@ final class FakeItemEdit: Sendable {
             case .environment:
                 store.withLock { $0.environments[attempt.path, default: [:]][item.id] = attempt.request.environment }
                 attempt.outcome = .saved
+            case .alwaysAsk:
+                _ = store.withLock { $0.alwaysAsk[attempt.path, default: []].remove(item.id) }
+                attempt.outcome = .saved
+            case .confirmReview:
+                _ = store.withLock { $0.confirmed.insert(attempt.path) }
+                attempt.outcome = .saved
+            case .removeException:
+                if let agent = attempt.request.agent, let kind = attempt.request.kind,
+                   removeException?(agent, UInt64(item.id), kind) == true {
+                    attempt.outcome = .saved
+                } else {
+                    attempt.state = .failed
+                    attempt.message = "The exception is no longer available."
+                }
+            case .removeAnswer:
+                attempt.state = .failed
             }
         } else {
             attempt.state = .failed
             attempt.message = item == nil ? "The credential changed. Open it again." : "The credential action stopped."
         }
         store.withLock { $0.active = attempt }
-        fake.emit(topics: ["items"])
+        fake.emit(topics: ["items", "agents", "review"])
         return try fake.success(EmptyResult())
     }
+
+    private static let sampleAnswers = [
+        ItemAnswer(id: 1, project: "Payments", duration: .for24Hours, scope: "production", action: "read"),
+        ItemAnswer(id: 2, project: "Test", duration: .untilLock, scope: "project", action: "read"),
+    ]
+    private static let sampleReview = ItemReviewSettings(
+        declaration: "Production · Read only · Payments",
+        variable: "STRIPE_SECRET_KEY = token",
+        connector: "https://api.stripe.com"
+    )
 
     private func takeReveal(_ fake: isolated FakeTransport, _ data: Data) throws -> SecretReply {
         let request = try JSONDecoder().decode(Request.self, from: data)

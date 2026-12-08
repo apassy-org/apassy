@@ -112,6 +112,34 @@ public struct ItemForm: Codable, Equatable, Sendable {
     }
 }
 
+public struct ItemAnswer: Codable, Equatable, Identifiable, Sendable {
+    public enum Duration: String, Codable, Sendable {
+        case untilLock = "until_lock"
+        case for24Hours = "for_24_hours"
+        case always
+
+        public var title: String {
+            switch self {
+            case .untilLock: "Until Apassy locks"
+            case .for24Hours: "For 24 hours"
+            case .always: "Always"
+            }
+        }
+    }
+
+    public let id: UInt64
+    public let project: String
+    public let duration: Duration
+    public let scope: String
+    public let action: String
+}
+
+public struct ItemReviewSettings: Codable, Equatable, Sendable {
+    public let declaration: String?
+    public let variable: String?
+    public let connector: String?
+}
+
 public struct ItemActions: Codable, Equatable, Sendable {
     public struct Code: Codable, Equatable, Identifiable, Sendable {
         public let field: String
@@ -128,16 +156,26 @@ public struct ItemActions: Codable, Equatable, Sendable {
     public let codes: [Code]
     public let clipboard: Bool
     public let clipboardNote: String?
+    public let alwaysAsk: Bool
+    public let answers: [ItemAnswer]
+    public let review: ItemReviewSettings?
 
     enum CodingKeys: String, CodingKey {
-        case id, revision, production, archived, copyable, codes, clipboard
+        case id, revision, production, archived, copyable, codes, clipboard, answers, review
+        case alwaysAsk = "always_ask"
         case clipboardNote = "clipboard_note"
     }
 }
 
 public struct ItemAttempt: Codable, Equatable, Sendable {
     public enum State: String, Codable, Sendable { case checking, done, failed }
-    public enum Action: String, Codable, Sendable { case environment, reveal, copy, codeCopy = "code_copy", unarchive, delete }
+    public enum Action: String, Codable, Sendable {
+        case environment, reveal, copy, codeCopy = "code_copy", unarchive, delete
+        case removeAnswer = "remove_answer"
+        case alwaysAsk = "always_ask"
+        case removeException = "remove_exception"
+        case confirmReview = "confirm_review"
+    }
     public enum Outcome: String, Codable, Sendable { case revealed, copied, deleted, restored, saved }
 
     public let attempt: UInt64
@@ -206,6 +244,10 @@ struct ItemRequest: Encodable, Sendable {
     var field: String?
     var attempt: UInt64?
     var session: String?
+    var answer: UInt64?
+    var always_ask: Bool?
+    var agent: UInt64?
+    var kind: String?
 
     func bytes(
         secrets: [ItemSecretField: SecretInput] = [:], detailSecrets: [SecretInput?] = []

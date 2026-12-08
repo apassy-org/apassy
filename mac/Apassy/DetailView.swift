@@ -6,6 +6,12 @@ struct DetailView: View {
     let item: ItemDetails
     let session: SessionModel
     @Environment(SharingModel.self) private var sharing: SharingModel?
+    @Environment(ItemEditModel.self) private var edit: ItemEditModel?
+
+    private var actions: ApassyMacKit.ItemActions? {
+        guard let actions = edit?.actions, actions.id == item.id, actions.revision == item.revision else { return nil }
+        return actions
+    }
 
     private var hiddenDetails: [Detail] { item.details.filter { $0.hidden || $0.totp } }
     private var visibleDetails: [Detail] { item.details.filter { !$0.hidden && !$0.totp } }
@@ -24,6 +30,9 @@ struct DetailView: View {
                     .padding(.bottom, DS.s2)
                     .textCase(nil)
             }
+            if let actions, let review = actions.review, let edit {
+                ItemReviewSection(actions: actions, settings: review, model: edit)
+            }
             Section {
                 ForEach(visibleDetails) { detail in
                     if let value = detail.value { fieldRow(detail.label, value, mono: detail.name == "var") }
@@ -35,6 +44,7 @@ struct DetailView: View {
                 ItemProductionRow(item: item)
                 if item.archived { LabeledContent("Status", value: "Archived") }
             }
+            if let actions, let edit { ItemAnswersSection(actions: actions, model: edit) }
             AccessSection(item: item)
             ItemActions(session: session, item: item)
         }
@@ -147,19 +157,53 @@ private struct CredentialHeader: View {
 }
 
 #if DEBUG
-#Preview("Credential detail · Light") {
-    FixturePreview { model in
-        if let item = model.selectedItem { DetailView(item: item, session: model) }
+private struct ItemRulesPreview: View {
+    let session: SessionModel
+    let id: Int64
+    @State private var edit: ItemEditModel?
+
+    var body: some View {
+        Group {
+            if let item = session.selectedItem, let edit {
+                DetailView(item: item, session: session).environment(edit)
+            }
+        }
+        .task(id: session.session?.state) {
+            guard session.session?.state == .unlocked else { return }
+            let model = ItemEditModel(core: session.core)
+            model.start()
+            edit = model
+            await session.select(id)
+            for await event in session.core.events {
+                if let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(event.utf8)) {
+                    await model.receive(event)
+                }
+            }
+        }
     }
-    .frame(width: 386, height: 360)
-    .preferredColorScheme(.light)
 }
 
-#Preview("Credential detail · Dark") {
-    FixturePreview { model in
-        if let item = model.selectedItem { DetailView(item: item, session: model) }
-    }
-    .frame(width: 386, height: 360)
-    .preferredColorScheme(.dark)
+#Preview("Answers · Light") {
+    FixturePreview { ItemRulesPreview(session: $0, id: 12) }
+        .frame(width: DS.detailMin, height: 640)
+        .preferredColorScheme(.light)
+}
+
+#Preview("Answers · Dark") {
+    FixturePreview { ItemRulesPreview(session: $0, id: 12) }
+        .frame(width: DS.detailMin, height: 640)
+        .preferredColorScheme(.dark)
+}
+
+#Preview("Review · Light") {
+    FixturePreview { ItemRulesPreview(session: $0, id: 13) }
+        .frame(width: DS.detailMin, height: 640)
+        .preferredColorScheme(.light)
+}
+
+#Preview("Review · Dark") {
+    FixturePreview { ItemRulesPreview(session: $0, id: 13) }
+        .frame(width: DS.detailMin, height: 640)
+        .preferredColorScheme(.dark)
 }
 #endif

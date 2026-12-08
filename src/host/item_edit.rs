@@ -9,12 +9,17 @@ use crate::broker::approvals::{
     LocalWindowSource, OwnerAction, OwnerAuthError, OwnerGate, OwnerProof,
 };
 use crate::clipboard::{self, CodeClipboard};
+use crate::history::act::{self, Loosen};
 use crate::native::{AuthCancel, NativeError};
 use crate::owner::model::{ItemDraft, ModelError, ModelResult};
 use crate::owner::owner_store::{
     OwnerDetails, OwnerSession, OwnerSummary, REVEAL_TIME, SecretForm, field_label, is_setup_key,
 };
-use crate::vault::{DeclarationSource, Environment};
+use crate::vault::{
+    DeclarationSource, Environment, Vault, VaultErrorKind, VaultResult,
+    answers::{AnswerExpiry, OwnerAnswer},
+    exceptions::{AgentException, ExceptionKind},
+};
 use zeroize::Zeroize;
 
 use super::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
@@ -103,6 +108,13 @@ pub enum ItemAction {
     CodeCopy(String),
     Unarchive,
     Delete,
+    RemoveAnswer(u64),
+    AlwaysAsk(bool),
+    RemoveException {
+        agent: u64,
+        kind: ExceptionKind,
+    },
+    ConfirmReview,
 }
 
 impl ItemAction {
@@ -114,6 +126,10 @@ impl ItemAction {
             Self::CodeCopy(_) => "code_copy",
             Self::Unarchive => "unarchive",
             Self::Delete => "delete",
+            Self::RemoveAnswer(_) => "remove_answer",
+            Self::AlwaysAsk(_) => "always_ask",
+            Self::RemoveException { .. } => "remove_exception",
+            Self::ConfirmReview => "confirm_review",
         }
     }
 
@@ -131,6 +147,39 @@ impl ItemAction {
                 field: field.clone(),
             },
             Self::Delete => OwnerAction::DeleteItem { item_id, revision },
+            Self::AlwaysAsk(false) | Self::ConfirmReview => {
+                OwnerAction::ChangeItemRules { item_id }
+            }
+            Self::RemoveException { agent, kind } => OwnerAction::RemoveAgentException {
+                agent_id: *agent,
+                item_id,
+                kind: *kind,
+            },
+            Self::AlwaysAsk(true) | Self::RemoveAnswer(_) => {
+                unreachable!("tightening needs no proof")
+            }
+        }
+    }
+
+    fn tightening(&self) -> bool {
+        matches!(
+            self,
+            Self::Environment(Environment::Production)
+                | Self::AlwaysAsk(true)
+                | Self::RemoveAnswer(_)
+                | Self::RemoveException {
+                    kind: ExceptionKind::Only,
+                    ..
+                }
+        )
+    }
+
+    fn announce(&self, wake: &Waker) {
+        wake(Topic::Items);
+        match self {
+            Self::RemoveException { .. } => wake(Topic::Agents),
+            Self::ConfirmReview => wake(Topic::Review),
+            _ => {}
         }
     }
 }
@@ -205,20 +254,8 @@ impl ItemDesk {
             }
             let gate = locked.owner_gate();
             locked.check_item_action(&details, &action)?;
-            let tightening = matches!(action, ItemAction::Environment(Environment::Production));
-            let environment = if let ItemAction::Environment(environment) = &action {
-                let current = locked.item_edit_environment(item)?;
-                if (current == Environment::Production) == (*environment == Environment::Production)
-                {
-                    return Err(fail(
-                        "invalid_input",
-                        "The Production setting is unchanged.",
-                    ));
-                }
-                locked.session.declaration(item)?
-            } else {
-                None
-            };
+            let tightening = action.tightening();
+            let original = locked.item_action_state(&details, &action)?;
 
             let mut state = guard(&self.state);
             if state.stopped {
@@ -247,13 +284,13 @@ impl ItemDesk {
                 reveal_until: None,
             };
             if tightening {
-                locked.item_set_environment(item, Environment::Production, None)?;
+                locked.tighten_item(item, &action)?;
                 attempt.result = Some(Ok(Completed {
                     outcome: "saved",
                     clear_in: None,
                 }));
                 state.current = Some(attempt);
-                (self.wake)(Topic::Items);
+                action.announce(&self.wake);
                 return Ok(Started {
                     attempt: number,
                     state: "done",
@@ -264,7 +301,7 @@ impl ItemDesk {
                 number,
                 id: item,
                 revision: details.revision,
-                environment,
+                original,
                 epoch,
                 action,
                 cancel,
@@ -379,7 +416,7 @@ struct ItemWork {
     number: u64,
     id: u64,
     revision: u64,
-    environment: Option<crate::vault::Declaration>,
+    original: ActionState,
     epoch: [u8; 32],
     action: ItemAction,
     cancel: AuthCancel,
@@ -396,9 +433,10 @@ impl ItemWork {
         let mut reported = false;
         let result = catch_unwind(AssertUnwindSafe(|| {
             let action = self.action.owner_action(self.id, self.revision);
-            let proof = if let Some(proof) = self
-                .gate
-                .reuse_local(action.clone(), LocalWindowSource::LocalOwner)
+            let proof = if !matches!(self.action, ItemAction::ConfirmReview)
+                && let Some(proof) = self
+                    .gate
+                    .reuse_local(action.clone(), LocalWindowSource::LocalOwner)
             {
                 proof
             } else {
@@ -422,7 +460,7 @@ impl ItemWork {
                 attempt.result = Some(Err(error));
             }
         }
-        (self.wake)(Topic::Items);
+        self.action.announce(&self.wake);
         if !reported {
             let _ = start.send(status);
         }
@@ -479,15 +517,15 @@ impl ItemWork {
         }
         let details = host.edit_item(self.id, Some(self.revision))?;
         host.check_item_action(&details, &self.action)?;
+        if host.item_action_state(&details, &self.action)? != self.original {
+            return Err(fail(
+                "conflict",
+                "The agent settings changed. Open the credential again.",
+            ));
+        }
         let seed = proof.take_window_seed();
         let (outcome, clear_in) = match &self.action {
             ItemAction::Environment(environment) => {
-                if host.session.declaration(self.id)? != self.environment {
-                    return Err(fail(
-                        "conflict",
-                        "The Production setting changed. Open the credential again.",
-                    ));
-                }
                 host.item_set_environment(self.id, *environment, Some(proof))?;
                 ("saved", None)
             }
@@ -526,6 +564,36 @@ impl ItemWork {
                 host.session.delete_checked(self.id, self.revision, proof)?;
                 ("deleted", None)
             }
+            ItemAction::AlwaysAsk(false) => {
+                host.loosen_rule(
+                    Loosen::AlwaysAskOff {
+                        item_id: self.id,
+                        name: details.name,
+                    },
+                    proof,
+                )?;
+                ("saved", None)
+            }
+            ItemAction::RemoveException { agent, kind } => {
+                let ActionState::Exception(agent_name, _) = &self.original else {
+                    return Err(internal());
+                };
+                host.loosen_rule(
+                    Loosen::RemoveAgentException {
+                        agent_id: *agent,
+                        agent_name: agent_name.clone(),
+                        item_id: self.id,
+                        kind: *kind,
+                    },
+                    proof,
+                )?;
+                ("saved", None)
+            }
+            ItemAction::ConfirmReview => {
+                host.session.confirm_review(self.id, proof)?;
+                ("saved", None)
+            }
+            ItemAction::AlwaysAsk(true) | ItemAction::RemoveAnswer(_) => return Err(internal()),
         };
         if let Some(seed) = seed {
             seed.apply();
@@ -594,6 +662,22 @@ pub struct ItemActions {
     pub clipboard_note: Option<&'static str>,
 }
 
+#[derive(PartialEq, Eq)]
+enum ActionState {
+    None,
+    Environment(Option<crate::vault::Declaration>),
+    Exception(String, AgentException),
+    Review(super::review::ReviewSettings),
+}
+
+pub fn answer_duration(expiry: AnswerExpiry) -> &'static str {
+    match expiry {
+        AnswerExpiry::UntilLock => "until_lock",
+        AnswerExpiry::At(_) => "for_24_hours",
+        AnswerExpiry::Always => "always",
+    }
+}
+
 impl Host {
     fn edit_item(&self, id: u64, revision: Option<u64>) -> ModelResult<OwnerDetails> {
         unlocked(&self.session)?;
@@ -650,6 +734,10 @@ impl Host {
             }
             ItemAction::Unarchive => item.archived,
             ItemAction::Environment(_) | ItemAction::Delete => true,
+            ItemAction::RemoveAnswer(_)
+            | ItemAction::AlwaysAsk(_)
+            | ItemAction::RemoveException { .. }
+            | ItemAction::ConfirmReview => true,
         };
         if !offered {
             return Err(fail(
@@ -663,6 +751,131 @@ impl Host {
             return Err(fail("clipboard_unavailable", note));
         }
         Ok(())
+    }
+
+    pub fn item_rules(&self, id: u64) -> ModelResult<(bool, Vec<OwnerAnswer>)> {
+        self.edit_item(id, None)?;
+        self.vault_rule(|vault| Ok((vault.always_ask(id)?, vault.answers_for_item(id)?)))
+    }
+
+    pub(super) fn vault_rule<T>(
+        &self,
+        edit: impl FnOnce(&mut Vault) -> VaultResult<T>,
+    ) -> ModelResult<T> {
+        unlocked(&self.session)?;
+        self.session
+            .with_vault(edit)
+            .ok_or_else(locked_error)?
+            .map_err(|error| match error.kind() {
+                VaultErrorKind::Locked => locked_error(),
+                VaultErrorKind::NotFound => fail(
+                    "not_found",
+                    "The credential or agent is no longer available.",
+                ),
+                VaultErrorKind::InvalidInput => {
+                    fail("invalid_input", "The agent setting is not valid.")
+                }
+                VaultErrorKind::Busy => fail("busy", "The vault is busy. Try again."),
+                _ => fail(
+                    "internal",
+                    "Apassy could not read or change the agent settings.",
+                ),
+            })
+    }
+
+    fn item_action_state(
+        &self,
+        item: &OwnerDetails,
+        action: &ItemAction,
+    ) -> ModelResult<ActionState> {
+        let id = item.id;
+        let unavailable = || fail("not_found", "The agent setting is no longer available.");
+        Ok(match *action {
+            ItemAction::Environment(environment) => {
+                let current = self.item_edit_environment(id)?;
+                if (current == Environment::Production) == (environment == Environment::Production)
+                {
+                    return Err(fail(
+                        "invalid_input",
+                        "The Production setting is unchanged.",
+                    ));
+                }
+                ActionState::Environment(self.session.declaration(id)?)
+            }
+            ItemAction::AlwaysAsk(on) => {
+                if self.vault_rule(|vault| vault.always_ask(id))? == on {
+                    return Err(unavailable());
+                }
+                ActionState::None
+            }
+            ItemAction::RemoveException { agent, kind } => {
+                let (name, exception) = self.vault_rule(|vault| {
+                    let name = vault
+                        .list_agents()?
+                        .into_iter()
+                        .find(|row| row.id == agent && !row.revoked)
+                        .map(|row| row.name);
+                    let exception = vault
+                        .agent_exceptions(agent)?
+                        .into_iter()
+                        .find(|row| row.item_id == id && row.kind == kind);
+                    Ok((name, exception))
+                })?;
+                let (name, exception) = name.zip(exception).ok_or_else(unavailable)?;
+                ActionState::Exception(name, exception)
+            }
+            ItemAction::ConfirmReview => {
+                ActionState::Review(self.review_settings(id)?.ok_or_else(unavailable)?)
+            }
+            _ => ActionState::None,
+        })
+    }
+
+    fn tighten_item(&mut self, id: u64, action: &ItemAction) -> ModelResult<()> {
+        match *action {
+            ItemAction::Environment(Environment::Production) => {
+                self.item_set_environment(id, Environment::Production, None)
+            }
+            ItemAction::AlwaysAsk(true) => self.vault_rule(|vault| vault.set_always_ask(id, true)),
+            ItemAction::RemoveAnswer(answer) => {
+                let removed = self.vault_rule(|vault| {
+                    if vault
+                        .answers_for_item(id)?
+                        .iter()
+                        .any(|row| row.id == answer)
+                    {
+                        vault.remove_answer(answer)
+                    } else {
+                        Ok(false)
+                    }
+                })?;
+                if !removed {
+                    return Err(fail("not_found", "The answer is no longer available."));
+                }
+                Ok(())
+            }
+            ItemAction::RemoveException {
+                agent,
+                kind: ExceptionKind::Only,
+            } => {
+                self.vault_rule(|vault| {
+                    vault.remove_agent_exception(agent, id, ExceptionKind::Only)
+                })?;
+                Ok(())
+            }
+            _ => Err(internal()),
+        }
+    }
+
+    fn loosen_rule(&mut self, rule: Loosen, proof: OwnerProof) -> ModelResult<()> {
+        self.session
+            .with_vault(|vault| act::apply(vault, &rule, proof))
+            .ok_or_else(locked_error)?
+            .map(|_| ())
+            .map_err(|message| ModelError {
+                code: "conflict",
+                message,
+            })
     }
 
     fn item_set_environment(

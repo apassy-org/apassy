@@ -6,6 +6,7 @@ struct Sidebar: View {
     @Binding var route: SidebarRoute
     @Environment(SharingModel.self) private var sharing: SharingModel?
     @Environment(QuestionsModel.self) private var questions: QuestionsModel?
+    @Environment(ReviewModel.self) private var review: ReviewModel?
     @State private var showVaults = false
     @State private var showNewVault = false
 
@@ -74,7 +75,9 @@ struct Sidebar: View {
                 }
             }
             Group {
-                categoryLabel(nil).tag(SidebarRoute.credentials.rawValue)
+                categoryLabel(nil)
+                    .badge(model.session?.state == .unlocked ? review?.count ?? 0 : 0)
+                    .tag(SidebarRoute.credentials.rawValue)
                 ForEach(Self.categories, id: \.self) { kind in
                     categoryLabel(kind).tag(kind.rawValue)
                 }

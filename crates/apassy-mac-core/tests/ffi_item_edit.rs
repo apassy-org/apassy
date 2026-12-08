@@ -65,8 +65,12 @@ struct Client {
 
 impl Client {
     fn new(dir: &Path, secret: &str, hidden: &str) -> Self {
+        Self::with_broker(dir, secret, hidden, false)
+    }
+
+    fn with_broker(dir: &Path, secret: &str, hidden: &str, start_broker: bool) -> Self {
         let config = CString::new(
-            json!({"data_dir":dir,"start_broker":false,"log_decisions":true}).to_string(),
+            json!({"data_dir":dir,"start_broker":start_broker,"log_decisions":false}).to_string(),
         )
         .unwrap();
         let (send, events) = mpsc::channel();
@@ -420,4 +424,236 @@ fn edits_and_discloses_only_through_the_correct_channel() {
 
 fn expected_detail() -> Value {
     json!({"label":"Private detail","value":"","hidden":true,"stored":"field"})
+}
+
+#[test]
+fn removes_saved_answers_and_asks_only_when_a_rule_gives_access_back() {
+    use apassy::agent::client;
+    use apassy::agent::wire::Action;
+    use apassy::broker::model_server::{BouncerSettings, SETTINGS_FILE, StartMode};
+    use apassy::contracts::CredentialKind;
+    use apassy::vault::{
+        Declaration, Environment, ExecMode, Field, ItemDraft, Reversibility, RiskLevel, Scope,
+        SecretValue, Vault, exceptions::ExceptionKind,
+    };
+
+    let dir = tempfile::Builder::new()
+        .prefix("s10-rules-")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let data = dir.path();
+    let project = data.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let bouncer = AnswerTestBouncer::new();
+    BouncerSettings {
+        start: StartMode::External,
+        url: Some(format!("http://{}", bouncer.address)),
+        ..BouncerSettings::default()
+    }
+    .save(&data.join(SETTINGS_FILE))
+    .unwrap();
+    let path = data.join("test.apassy");
+    let mut vault = Vault::create(&path, PASS).unwrap();
+    vault.unlock(PASS).unwrap();
+    let add = |vault: &mut Vault, title: &str| {
+        vault
+            .add(ItemDraft {
+                title: title.into(),
+                kind: CredentialKind::ApiKey,
+                notes: String::new(),
+                tags: Vec::new(),
+                fields: vec![Field {
+                    name: "token".into(),
+                    secret: true,
+                    value: SecretValue::new("synthetic-answer-key".into()),
+                }],
+            })
+            .unwrap()
+            .id
+    };
+    let item = add(&mut vault, "Test key");
+    let unrelated = add(&mut vault, "Unrelated key");
+    vault.set_env_binding(item, "TEST_KEY", "token").unwrap();
+    vault
+        .set_declaration(
+            item,
+            &Declaration {
+                project: "project".into(),
+                environment: Environment::Development,
+                risk: RiskLevel::Low,
+                scope: Scope::ReadOnly,
+                reversibility: Reversibility::Reversible,
+            },
+        )
+        .unwrap();
+    let (agent, token) = vault.register_agent("Test agent").unwrap();
+    vault
+        .set_exec_grant(agent.id, item, project.to_str().unwrap(), ExecMode::Ask)
+        .unwrap();
+    vault
+        .add_agent_exception(agent.id, unrelated, ExceptionKind::Never)
+        .unwrap();
+    drop(vault);
+
+    let mac = Client::with_broker(data, "synthetic-answer-key", "unused-canary", true);
+    mac.ok(json!({"op":"vault_open","path":path}));
+    mac.ok(json!({"op":"unlock","passphrase":PASS}));
+    let actions = |id| mac.ok(json!({"op":"item_actions","id":id}));
+    let revision = actions(item)["revision"].clone();
+    assert_eq!(actions(item)["answers"], json!([]));
+    let token = zeroize::Zeroizing::new(token.expose().to_owned());
+    let socket = data.join("broker.sock");
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            client::send_with(
+                &socket,
+                &token,
+                Action::Run {
+                    access_request_id: None,
+                    codes: Default::default(),
+                    items: vec![item],
+                    command: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "test -n \"$TEST_KEY\" && echo ok".into(),
+                    ],
+                    cwd: project.display().to_string(),
+                    purpose: "Print ok.".into(),
+                    path: Some("/usr/bin:/bin".into()),
+                    user_request: Some("Print ok.".into()),
+                },
+                client::SendOptions {
+                    timeout: Some(WAIT),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        });
+        let deadline = Instant::now() + WAIT;
+        let question = loop {
+            let response = mac.ok(json!({"op":"questions"}));
+            if let Some(question) = response["questions"].as_array().unwrap().first() {
+                break question.clone();
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        mac.ok(json!({
+            "op":"question_answer","id":question["id"],"view":question["view"],
+            "answer":"in_project","scope":"24h","auto":false
+        }));
+        let check = loop {
+            let event = mac.events.recv_timeout(WAIT).unwrap();
+            if event["type"] == "check" && event["subject"] == "question" {
+                break event;
+            }
+        };
+        mac.finish(&check, "passed", None);
+        assert!(run.join().unwrap().ok);
+    });
+
+    let saved = actions(item)["answers"][0].clone();
+    assert_eq!(saved["project"], "project");
+    assert_eq!(saved["duration"], "for_24_hours");
+    assert_eq!(mac.call(json!({
+        "op":"item_answer_remove","id":unrelated,"revision":actions(unrelated)["revision"],"answer":saved["id"]
+    }))["error"]["code"], "not_found");
+    assert_eq!(
+        mac.ok(json!({
+            "op":"item_answer_remove","id":item,"revision":revision,"answer":saved["id"]
+        }))["state"],
+        "done"
+    );
+    assert_eq!(actions(item)["answers"], json!([]));
+    assert_eq!(
+        mac.ok(json!({
+            "op":"item_always_ask","id":item,"revision":revision,"always_ask":true
+        }))["state"],
+        "done"
+    );
+    assert_eq!(actions(item)["always_ask"], true);
+    let loosen = json!({"op":"item_always_ask","id":item,"revision":revision,"always_ask":false});
+    let started = mac.ok(loosen.clone());
+    mac.finish(&mac.check(&started, item), "cancelled", None);
+    mac.attempt(&started, "failed");
+    assert_eq!(actions(item)["always_ask"], true);
+    mac.approve(loosen, item);
+    assert_eq!(actions(item)["always_ask"], false);
+
+    let detail = || mac.ok(json!({"op":"agent","id":agent.id}));
+    let exception = detail()["exceptions"][0].clone();
+    assert_eq!(exception["item_id"], unrelated);
+    let remove = json!({
+        "op":"item_exception_remove","agent":agent.id,"id":unrelated,
+        "revision":exception["revision"],"kind":exception["rule"]
+    });
+    let started = mac.ok(remove.clone());
+    mac.finish(&mac.check(&started, unrelated), "cancelled", None);
+    mac.attempt(&started, "failed");
+    assert_eq!(detail()["exceptions"][0], exception);
+    mac.approve(remove, unrelated);
+    assert_eq!(detail()["exceptions"], json!([]));
+}
+
+struct AnswerTestBouncer {
+    address: std::net::SocketAddr,
+    listener: std::net::TcpListener,
+    stop: std::sync::Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AnswerTestBouncer {
+    fn new() -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let reader = listener.try_clone().unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let worker = std::thread::spawn(move || {
+            for stream in reader.incoming() {
+                if stopping.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Ok(mut stream) = stream else { return };
+                let _ = stream.set_read_timeout(Some(WAIT));
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let health = line.starts_with("GET /health ");
+                while !line.is_empty() && line != "\r\n" {
+                    line.clear();
+                    if reader.read_line(&mut line).is_err() {
+                        break;
+                    }
+                }
+                let response = if health {
+                    r#"{"status":"ok"}"#
+                } else {
+                    r#"{"model":"test-bouncer","answers":{"ready":{"type":"noul","noul":0.5}}}"#
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+            }
+        });
+        Self {
+            address,
+            listener,
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for AnswerTestBouncer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(self.listener.local_addr().unwrap());
+        self.worker.take().unwrap().join().unwrap();
+    }
 }

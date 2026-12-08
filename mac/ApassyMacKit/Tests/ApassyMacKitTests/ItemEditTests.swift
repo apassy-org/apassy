@@ -227,3 +227,47 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     }
     try #require(condition())
 }
+
+@MainActor
+@Test func answersTightenWithoutACheckAndAlwaysAskNeedsACheckToTurnOff() async throws {
+    let core = MacCore(transport: FakeTransport(state: .unlocked))
+    let model = ItemEditModel(core: core)
+    model.start()
+    defer { model.stop() }
+    await model.select(id: 12, revision: 3)
+
+    let answer = try #require(model.actions?.answers.first)
+    await model.removeAnswer(id: 12, revision: 3, answer: answer.id)
+    #expect(model.actions?.answers.contains(answer) == false)
+    #expect(model.ownerCheck == nil)
+
+    await model.setAlwaysAsk(id: 12, revision: 3, on: true)
+    #expect(model.actions?.alwaysAsk == true)
+    #expect(model.ownerCheck == nil)
+    await model.setAlwaysAsk(id: 12, revision: 3, on: false)
+    let check = try await waitForCheck(model)
+    #expect(model.actions?.alwaysAsk == true)
+    await model.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: check.checkID)
+    #expect(model.actions?.alwaysAsk == false)
+}
+
+@MainActor
+@Test func reviewCountChangesOnlyAfterConfirmation() async throws {
+    let transport = FakeTransport(state: .unlocked)
+    let core = MacCore(transport: transport)
+    let review = ReviewModel(core: core)
+    let model = ItemEditModel(core: core)
+    model.start()
+    defer { model.stop(); review.stop() }
+    await review.receive(CoreEvent(topics: ["session"]))?.value
+    #expect(review.count == 1)
+    await model.select(id: 13, revision: 3)
+    #expect(model.actions?.review?.connector == "https://api.stripe.com")
+    await model.confirmReview(id: 13, revision: 3)
+    let check = try await waitForCheck(model)
+    #expect(review.count == 1)
+    await model.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: check.checkID)
+    await review.receive(CoreEvent(topics: ["review"]))?.value
+    #expect(model.actions?.review == nil)
+    #expect(review.count == 0)
+}
