@@ -243,7 +243,7 @@ pub(crate) struct PlatformHost {
     path: Option<PathBuf>,
     services: bool,
     running: Option<Bridge>,
-    starting: Option<([u8; 32], Task<Result<Bridge, String>>)>,
+    starting: Option<BridgeStart>,
     intake: Option<Intake>,
     check: Option<PendingCheck>,
     finishing: Option<Task<()>>,
@@ -257,6 +257,11 @@ pub(crate) struct PlatformHost {
     /// The password or code of the AutoFill check that passed.
     pub(crate) filled: Option<Result<SystemFilled, ModelError>>,
     retry_after: Option<Instant>,
+}
+
+struct BridgeStart {
+    epoch: [u8; 32],
+    task: Task<Result<Bridge, String>>,
 }
 
 struct Bridge {
@@ -284,13 +289,13 @@ impl PlatformHost {
             }
             self.stop();
         }
-        if let Some((started_epoch, task)) = &self.starting {
-            let result = match task.poll() {
+        if let Some(starting) = &self.starting {
+            let result = match starting.task.poll() {
                 TaskPoll::Waiting => return,
                 TaskPoll::Done(result) => result,
                 TaskPoll::Lost => Err("The credential bridge did not start.".into()),
             };
-            let current = Some(*started_epoch) == epoch;
+            let current = Some(starting.epoch) == epoch;
             self.starting = None;
             if current {
                 self.bridge_started(result);
@@ -305,7 +310,7 @@ impl PlatformHost {
                 let task = Task::spawn_waking(waker, Topic::Questions, move || {
                     start_bridge(&path, epoch, true, move || repaint(Topic::Questions))
                 });
-                self.starting = Some((epoch, task));
+                self.starting = Some(BridgeStart { epoch, task });
             } else {
                 self.bridge_started(start_bridge(&path, epoch, false, move || {
                     repaint(Topic::Questions)
@@ -546,7 +551,7 @@ fn prf_in(prf: &PrfArgs<'_>) -> Result<crate::vault::PasskeyPrfInput, Refusal> {
 /// An empty write or a write of more than 64 KiB is not refused here: the vault answers
 /// `written: false` and stores nothing.
 fn large_blob_in(blob: &LargeBlobArgs<'_>) -> Result<crate::vault::LargeBlobOp, Refusal> {
-    match (blob.read, &blob.write) {
+    match (blob.read, blob.write) {
         (true, None) => Ok(crate::vault::LargeBlobOp::Read),
         (false, Some(text)) => bytes_in(text, 0, MAX_LINE_BYTES, "large blob")
             .map(|blob| crate::vault::LargeBlobOp::Write(Zeroizing::new(blob))),
@@ -575,13 +580,13 @@ impl Host {
     pub(crate) fn handle_platform(
         &self,
         op: &str,
-        args: &Value,
+        args: RequestArgs,
         ticket: PlatformTicket,
     ) -> Option<(OwnerRequest, PlatformTicket)> {
         if !ticket.is_live() {
             return None;
         }
-        match PlatformRequest(self.platform_worker()).read(op, &ticket.rid, args) {
+        match PlatformRequest(self.platform_worker()).read(op, &ticket.rid, args.value()) {
             Ok(PlatformReply::Metadata(value)) => {
                 ticket.ok(&value);
                 None

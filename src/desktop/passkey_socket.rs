@@ -22,9 +22,7 @@ impl DesktopApp {
             match event {
                 PlatformMessage::Ready(socket) => self.host.platform.socket = Some(socket),
                 PlatformMessage::Request { op, args, ticket } => {
-                    if let Some((request, ticket)) =
-                        self.host.handle_platform(&op, args.value(), *ticket)
-                    {
+                    if let Some((request, ticket)) = self.host.handle_platform(&op, args, *ticket) {
                         self.ask_owner_for_platform(request, ticket, ctx);
                     }
                 }
@@ -43,7 +41,7 @@ impl DesktopApp {
         ctx: &egui::Context,
     ) {
         let args = RequestArgs::new(args);
-        if let Some((request, ticket)) = self.host.handle_platform(op, args.value(), ticket) {
+        if let Some((request, ticket)) = self.host.handle_platform(op, args, ticket) {
             self.ask_owner_for_platform(request, ticket, ctx);
         }
     }

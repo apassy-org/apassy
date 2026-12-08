@@ -98,6 +98,7 @@ impl Bridge {
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => None,
             Err(err) => panic!("The test bridge could not connect: {err}"),
         });
+        stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
         stream.set_write_timeout(Some(WAIT)).unwrap();
         let mut bridge = Self(BufReader::new(stream));
@@ -450,5 +451,10 @@ fn run_platform(dir: &Path) {
         "Only the passed registration saved a passkey."
     );
     assert!(keys.iter().any(|key| key["id"] == created["result"]["id"]));
+    bridge.request(
+        15,
+        json!({"op":"autofill_credential","id":existing.item_id}),
+    );
+    assert_eq!(bridge.reply(15)["error"]["code"], "not_found");
     assert!(cards.pending().is_none());
 }
