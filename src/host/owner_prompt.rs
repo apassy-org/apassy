@@ -53,6 +53,7 @@ type Emit = Arc<dyn Fn(OwnerPromptEvent<'_>) + Send + Sync>;
 struct Pending {
     id: String,
     passphrase: bool,
+    automatic: bool,
     reply: Option<mpsc::Sender<PromptOutcome>>,
 }
 
@@ -86,6 +87,13 @@ impl OwnerPrompt {
 
     pub(crate) fn busy(&self) -> bool {
         self.state().pending.is_some()
+    }
+
+    pub(crate) fn busy_after_click(&self) -> bool {
+        self.state()
+            .pending
+            .as_ref()
+            .is_some_and(|check| !check.automatic)
     }
 
     /// Take the reply channel once. A reply for another check or method cannot use it.
@@ -167,6 +175,7 @@ impl OwnerPrompt {
                 state.pending = Some(Pending {
                     id: id.clone(),
                     passphrase: presentation.passphrase,
+                    automatic: presentation.automatic,
                     reply: Some(reply),
                 });
                 emit
@@ -218,6 +227,7 @@ impl OwnerPrompt {
         title: &str,
         reason: &str,
         error: Option<&'static str>,
+        automatic: bool,
         cancel: &AuthCancel,
     ) -> Result<Zeroizing<String>, NativeError> {
         match self.request(
@@ -227,6 +237,7 @@ impl OwnerPrompt {
                 reason,
                 error,
                 passphrase: true,
+                automatic,
             },
             cancel,
         )? {
@@ -273,6 +284,7 @@ struct Presentation<'a> {
     reason: &'a str,
     error: Option<&'static str>,
     passphrase: bool,
+    automatic: bool,
 }
 
 pub(crate) struct PromptContext {
@@ -291,14 +303,18 @@ pub(crate) fn authorize_prompted(
     gate: &OwnerGate,
     action: &OwnerAction,
     context: Arc<PromptContext>,
-    automatic: bool,
+    mut automatic: bool,
     cancel: &AuthCancel,
     passphrase_requested: impl FnOnce() -> Result<(), OwnerAuthError>,
 ) -> Result<OwnerProof, OwnerAuthError> {
     let mut error = None;
     for failures in 0..3 {
-        let authenticator =
-            PromptAuthenticator::for_attempt(Arc::clone(prompt), Arc::clone(&context), error);
+        let authenticator = PromptAuthenticator::for_attempt(
+            Arc::clone(prompt),
+            Arc::clone(&context),
+            error,
+            automatic,
+        );
         let gate = gate
             .clone()
             .with_local_authenticator(Arc::new(authenticator));
@@ -312,6 +328,7 @@ pub(crate) fn authorize_prompted(
             }
             Err(OwnerAuthError::PassphraseRequested) => {
                 passphrase_requested()?;
+                automatic = false;
                 break;
             }
             Err(OwnerAuthError::TouchIdUnavailable { .. }) => break,
@@ -326,6 +343,7 @@ pub(crate) fn authorize_prompted(
                 action.touch_id_title(),
                 &action.touch_id_reason(),
                 error,
+                automatic,
                 cancel,
             )
             .map_err(|error| match error {
@@ -345,6 +363,7 @@ struct PromptAuthenticator {
     prompt: Arc<OwnerPrompt>,
     context: Arc<PromptContext>,
     error: Option<&'static str>,
+    automatic: bool,
 }
 
 impl PromptAuthenticator {
@@ -352,11 +371,13 @@ impl PromptAuthenticator {
         prompt: Arc<OwnerPrompt>,
         context: Arc<PromptContext>,
         error: Option<&'static str>,
+        automatic: bool,
     ) -> Self {
         Self {
             prompt,
             context,
             error,
+            automatic,
         }
     }
 }
@@ -375,6 +396,7 @@ impl LocalAuthenticator for PromptAuthenticator {
                 reason,
                 error: self.error,
                 passphrase: false,
+                automatic: self.automatic,
             },
             cancel,
         )?;
@@ -421,7 +443,8 @@ mod tests {
             deadline: prompt.deadline(),
             still_shown: Box::new(|| true),
         });
-        let authenticator = PromptAuthenticator::for_attempt(Arc::clone(&prompt), context, None);
+        let authenticator =
+            PromptAuthenticator::for_attempt(Arc::clone(&prompt), context, None, false);
         let worker = thread::spawn(move || {
             authenticator.authenticate("Test reason", "Test title", &AuthCancel::new())
         });
@@ -457,7 +480,7 @@ mod tests {
                 still_shown: Box::new(|| true),
             });
             let authenticator =
-                PromptAuthenticator::for_attempt(Arc::clone(&prompt), context, None);
+                PromptAuthenticator::for_attempt(Arc::clone(&prompt), context, None, false);
             let cancel = AuthCancel::new();
             let worker_cancel = cancel.clone();
             let worker = thread::spawn(move || {

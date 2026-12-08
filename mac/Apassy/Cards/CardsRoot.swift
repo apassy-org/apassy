@@ -46,8 +46,8 @@ struct CardsRoot: AppDomain {
         switch activation.kind {
         case .run, .credential, .remote:
             if await panel?.summon(activation: activation) != true { router.showMain() }
-        case .history:
-            router.openHistory(activation.id.map { "entry=\($0)" })
+        case .history, .historyActivity:
+            router.openHistory(activation.historyFilter)
         case .updates:
             router.openSettings(section: "updates")
         case .unlock, .requests:

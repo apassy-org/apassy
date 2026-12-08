@@ -13,6 +13,7 @@ public final class QuestionsModel: OwnerCheckHandling {
     private var deadlines: [UInt64: Date] = [:]
     @ObservationIgnored private let core: MacCore
     @ObservationIgnored private let resultHold: Duration
+    @ObservationIgnored private let automaticDelay: Duration
     @ObservationIgnored private let presence: PanelPresenceEvents?
     @ObservationIgnored private var read = 0
     @ObservationIgnored private var supportsQuestions = true
@@ -21,6 +22,7 @@ public final class QuestionsModel: OwnerCheckHandling {
     @ObservationIgnored private var panelShown = false
     @ObservationIgnored private var autoStarted = false
     @ObservationIgnored private var automaticSend: Task<Void, Never>?
+    @ObservationIgnored private var automaticDelayPending = false
     @ObservationIgnored private var projectMenuOpen = false
     @ObservationIgnored private var earlyCheck: OwnerCheck?
     @ObservationIgnored private var startingAnswer = false
@@ -32,11 +34,12 @@ public final class QuestionsModel: OwnerCheckHandling {
 
     public init(
         core: MacCore, hasInlineTouchIDUnlock: Bool = false, resultHold: Duration = .milliseconds(900),
-        presence: PanelPresenceEvents? = nil
+        presence: PanelPresenceEvents? = nil, automaticDelay: Duration = .seconds(1)
     ) {
         self.core = core
         self.hasInlineTouchIDUnlock = hasInlineTouchIDUnlock
         self.resultHold = resultHold
+        self.automaticDelay = automaticDelay
         self.presence = presence
     }
 
@@ -63,6 +66,7 @@ public final class QuestionsModel: OwnerCheckHandling {
         checkReader?.cancel()
         checkReader = nil
         hold?.cancel()
+        if automaticDelayPending { automaticSend?.cancel() }
         touchLease?.invalidate()
         touchLease = nil
     }
@@ -111,11 +115,20 @@ public final class QuestionsModel: OwnerCheckHandling {
             guard let card = question.card, card.autoStart, !card.readOnly, card.choices.count < 2 else { return nil }
         }
         autoStarted = true
+        let delay = question.kind == .card ? automaticDelay : .zero
+        automaticDelayPending = delay > .zero
         let task = Task {
+            defer {
+                automaticDelayPending = false
+                automaticSend = nil
+                startAutomaticCheck()
+            }
+            if delay > .zero {
+                do { try await Task.sleep(for: delay) } catch { return }
+            }
+            automaticDelayPending = false
+            guard panelShown else { return }
             await send(.once, question: question, scope: nil, automatic: true)
-            automaticSend = nil
-            // The panel or menu can change while the automatic call returns.
-            startAutomaticCheck()
         }
         automaticSend = task
         return task
@@ -126,7 +139,7 @@ public final class QuestionsModel: OwnerCheckHandling {
         guard let target = waiting.first(where: { $0.id == id })
             ?? (id == nil ? question.flatMap { displayed in waiting.first { $0.id == displayed.id } }
                 ?? waiting.first : nil) else { return }
-        hidden.removeAll()
+        hidden.remove(target.id)
         if question?.id != target.id {
             show(target)
             await pendingCancellation?.value
@@ -146,7 +159,7 @@ public final class QuestionsModel: OwnerCheckHandling {
             }
         }
         guard let target else { return false }
-        hidden.removeAll()
+        hidden.remove(target.id)
         if question?.id != target.id {
             show(target)
             await pendingCancellation?.value
@@ -206,6 +219,7 @@ public final class QuestionsModel: OwnerCheckHandling {
         isSending = true
         projectMenuOpen = false
         if automaticSend != nil {
+            if automaticDelayPending { automaticSend?.cancel() }
             cancelCurrentCheck()
             tray.reset()
             await automaticSend?.value
@@ -234,13 +248,7 @@ public final class QuestionsModel: OwnerCheckHandling {
     public func later(for target: Question? = nil) async {
         if let target, !current(target) { return }
         guard let question, tray.state == .answers || tray.state == .locked else { return }
-        hidden.formUnion(waiting.map(\.id))
-        hidden.insert(question.id)
-        presence?.post(.later)
-        show(nil)
-        await pendingCancellation?.value
-        try? await core.questionLater()
-        await load()
+        await dismiss(question)
     }
 
     public func handle(_ event: OwnerCheckEvent) {
@@ -344,12 +352,24 @@ public final class QuestionsModel: OwnerCheckHandling {
     }
 
     public func panelClosed() async {
-        guard question != nil else { return }
-        hidden.formUnion(waiting.map(\.id))
-        presence?.post(.later)
-        show(nil)
-        await pendingCancellation?.value
-        try? await core.questionLater()
+        if let question { await dismiss(question) }
+    }
+
+    private func dismiss(_ question: Question) async {
+        hidden.insert(question.id)
+        if question.kind == .card {
+            let next = waiting.first { !hidden.contains($0.id) }
+            if next == nil { presence?.post(.later) }
+            show(next)
+            await pendingCancellation?.value
+        } else {
+            hidden.formUnion(waiting.map(\.id))
+            presence?.post(.later)
+            show(nil)
+            await pendingCancellation?.value
+            try? await core.questionLater()
+        }
+        await load()
     }
 
     private func send(
@@ -429,7 +449,8 @@ public final class QuestionsModel: OwnerCheckHandling {
                     }
                     return try await core.questionAnswer(question, answer: answer, scope: scope, auto: automatic)
                 }
-            } catch CoreError.busy where answer != .save && (replacingAttempt || automatic) && delay < 400 {
+            } catch CoreError.busy where answer != .save && delay < 400 &&
+                    (automatic ? question.kind != .card : replacingAttempt) {
                 continue
             }
         }
@@ -471,7 +492,8 @@ public final class QuestionsModel: OwnerCheckHandling {
     private func apply(_ value: QuestionSnapshot) {
         let previousIDs = Set(waiting.map(\.id))
         let cards = (cardSnapshot?.questions ?? []).map { Question(card: $0) }
-        let queue = value.questions + cards
+        let priority = cards.filter { $0.card?.priority == true }
+        let queue = priority + value.questions + cards.filter { $0.card?.priority != true }
         waiting = queue.enumerated().map { index, entry in
             var question = entry
             question.position = index + 1
@@ -486,6 +508,11 @@ public final class QuestionsModel: OwnerCheckHandling {
         hidden.formIntersection(waiting.map(\.id))
         let hasArrival = waiting.contains { !previousIDs.contains($0.id) }
 
+        if let shown = question, shown.kind == .run, shown.id == cardSnapshot?.interruptedRun,
+           let next = waiting.first(where: { $0.card?.priority == true && !hidden.contains($0.id) }) {
+            show(next)
+            return
+        }
         if let attempt = displayedAttempt, tray.update(attempt) {
             releaseTouch(nil)
             if attempt.state == .success {
@@ -497,7 +524,7 @@ public final class QuestionsModel: OwnerCheckHandling {
         if hold != nil { return }
 
         guard let shown = question else {
-            if hasArrival { hidden.removeAll() }
+            if hasArrival { hidden.subtract(waiting.filter { $0.kind != .card }.map(\.id)) }
             show(waiting.first(where: { !hidden.contains($0.id) }))
             return
         }
@@ -532,6 +559,7 @@ public final class QuestionsModel: OwnerCheckHandling {
     }
 
     private func show(_ question: Question?) {
+        if automaticDelayPending { automaticSend?.cancel() }
         cancelCurrentCheck()
         hold?.cancel()
         hold = nil

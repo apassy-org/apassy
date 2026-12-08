@@ -1,12 +1,14 @@
 //! Owner checks for requests from host services.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 use super::owner_prompt::{OwnerPrompt, PromptContext, PromptOutcome, authorize_prompted};
+use super::questions::RunChecks;
 use super::{Host, Topic, Waker};
 use crate::broker::approvals::{LocalWindowSource, OwnerGate};
 use crate::native::AuthCancel;
@@ -117,10 +119,12 @@ enum Status {
     Taken,
 }
 
-struct Pending {
+pub(super) struct Pending {
     card: Card,
     choices: Vec<CardChoice>,
     local: Option<local::Target>,
+    content: CardContent,
+    auto_started: AtomicBool,
     epoch: [u8; 32],
     status: Mutex<Status>,
 }
@@ -190,8 +194,13 @@ impl Pending {
         true
     }
 
+    fn can_interrupt_run(&self) -> bool {
+        self.local.is_none() && matches!(self.card.source, "browser" | "autofill" | "platform")
+    }
+
     fn auto_start(&self) -> bool {
         self.local.is_none()
+            && !self.auto_started.load(Ordering::Relaxed)
             && self.choices.len() < 2
             && !matches!(self.card.action, OwnerAction::BrowserDebugging { .. })
     }
@@ -222,6 +231,8 @@ struct State {
     attempt: Option<Attempt>,
     local_read: Option<Instant>,
     local_read_pending: bool,
+    run_checks: Option<RunChecks>,
+    interrupted_run: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -233,6 +244,7 @@ struct Panel {
 struct Attempt {
     view: AttemptView,
     passphrases: u8,
+    automatic: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -248,6 +260,7 @@ struct AttemptView {
 pub struct CardSnapshot {
     questions: Vec<CardView>,
     attempt: Option<AttemptView>,
+    interrupted_run: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -256,13 +269,49 @@ struct CardView {
     title: String,
     source: &'static str,
     facts: Vec<String>,
+    #[serde(flatten)]
+    content: CardContent,
     seconds_left: u64,
     read_only: bool,
     can_allow: bool,
     auto_start: bool,
+    priority: bool,
     choices: Vec<ChoiceView>,
     device: Option<String>,
     notification_key: Option<u64>,
+}
+
+#[derive(Clone, Default, Serialize)]
+struct CardContent {
+    rows: Vec<CardRow>,
+    warnings: Vec<String>,
+    mail_body: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct CardRow {
+    label: &'static str,
+    value: String,
+    kind: RowKind,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RowKind {
+    Value,
+    Delete,
+    Production,
+    Destinations,
+    Origin,
+    Recipient,
+    Detail,
+}
+
+impl CardRow {
+    fn new(label: &'static str, value: impl Into<String>, kind: RowKind) -> Self {
+        let value = value.into();
+        Self { label, value, kind }
+    }
 }
 
 #[derive(Serialize)]
@@ -311,8 +360,23 @@ impl State {
         for (_, pending) in std::mem::take(&mut self.waiting) {
             pending.lock();
         }
+        self.interrupted_run = None;
         self.local_read = None;
         self.local_read_pending = false;
+    }
+}
+
+struct LocalRead {
+    desk: CardDesk,
+    read: Instant,
+}
+
+impl Drop for LocalRead {
+    fn drop(&mut self) {
+        let mut state = self.desk.state();
+        if state.local_read == Some(self.read) {
+            state.local_read_pending = false;
+        }
     }
 }
 
@@ -328,6 +392,10 @@ impl CardDesk {
             wake: Arc::clone(&host.waker),
         });
         desk
+    }
+
+    pub(super) fn set_run_checks(&self, checks: RunChecks) {
+        self.state().run_checks = Some(checks);
     }
 
     pub fn post(&self, card: Card) -> CardTicket {
@@ -351,12 +419,13 @@ impl CardDesk {
             .values()
             .any(|pending| pending.local.is_none() && pending.showing())
             || state.attempt.as_ref().is_some_and(|active| {
-                active.view.state == "checking" && active.view.answer == "once"
+                active.view.state == "checking" && active.view.answer == "once" && !active.automatic
             })
+            || state.run_checks.as_ref().is_some_and(RunChecks::busy)
             || state
                 .panel
                 .as_ref()
-                .is_some_and(|panel| panel.prompt.busy())
+                .is_some_and(|panel| panel.prompt.busy_after_click())
     }
 
     fn post_inner(&self, card: Card, choices: Vec<CardChoice>) -> CardTicket {
@@ -376,14 +445,34 @@ impl CardDesk {
         if panel.is_none() && !state.waiting.is_empty() {
             return immediate(CardEnd::Busy);
         }
+        if state.interrupted_run.is_some()
+            && !state
+                .waiting
+                .values()
+                .any(|pending| pending.can_interrupt_run() && pending.showing())
+        {
+            state.interrupted_run = None;
+        }
         let pending = state.insert(Pending {
             card,
             choices,
             local: None,
+            content: CardContent::default(),
+            auto_started: AtomicBool::new(false),
             epoch,
             status: Mutex::new(Status::Waiting),
         });
+        let interruption = pending
+            .can_interrupt_run()
+            .then(|| state.run_checks.as_ref()?.post_priority_card(&pending))
+            .flatten();
+        if let Some((id, _)) = &interruption {
+            state.interrupted_run = Some(*id);
+        }
         drop(state);
+        if let Some((_, cancel)) = interruption {
+            cancel.cancel();
+        }
         if let Some(panel) = panel {
             (panel.wake)(Topic::Cards);
         }
@@ -422,6 +511,15 @@ impl CardDesk {
         (desk, fake)
     }
 
+    #[cfg(test)]
+    pub(super) fn attach_test_prompt(&self, epoch: [u8; 32], prompt: Arc<OwnerPrompt>) {
+        self.set_epoch(Some(epoch));
+        self.state().panel = Some(Panel {
+            prompt,
+            wake: Arc::new(|_| {}),
+        });
+    }
+
     pub fn tick(&self, host: &Host) {
         let mut state = self.state();
         let changed = state.prune();
@@ -446,18 +544,21 @@ impl CardDesk {
             (panel.wake)(Topic::Cards);
         }
         if let Some((epoch, read)) = refresh {
+            let read_guard = LocalRead {
+                desk: self.clone(),
+                read,
+            };
             let inputs = local::Inputs::new(host);
-            let desk = self.clone();
-            let reader = std::thread::Builder::new()
+            let _reader = std::thread::Builder::new()
                 .name("apassy-card-list".into())
                 .spawn(move || {
+                    let read_guard = read_guard;
                     let fresh = inputs.collect(epoch);
-                    let mut state = desk.state();
+                    let mut state = read_guard.desk.state();
                     if state.stopped || state.epoch != Some(epoch) || state.local_read != Some(read)
                     {
                         return;
                     }
-                    state.local_read_pending = false;
                     let mut changed = false;
                     let existing: Vec<_> = state
                         .waiting
@@ -469,13 +570,13 @@ impl CardDesk {
                     let mut removed = Vec::new();
                     let mut added = Vec::new();
                     for (id, target) in &existing {
-                        if !fresh.iter().any(|(_, incoming)| incoming.same(target)) {
+                        if !fresh.iter().any(|(_, incoming, _)| incoming.same(target)) {
                             removed.push(*id);
                         }
                     }
-                    for (card, target) in fresh {
+                    for (card, target, content) in fresh {
                         if !existing.iter().any(|(_, current)| current.same(&target)) {
-                            added.push((card, target));
+                            added.push((card, target, content));
                         }
                     }
                     for id in removed {
@@ -484,11 +585,13 @@ impl CardDesk {
                             changed = true;
                         }
                     }
-                    for (card, target) in added {
+                    for (card, target, content) in added {
                         state.insert(Pending {
                             card,
                             choices: Vec::new(),
                             local: Some(target),
+                            content,
+                            auto_started: AtomicBool::new(false),
                             epoch,
                             status: Mutex::new(Status::Waiting),
                         });
@@ -499,14 +602,11 @@ impl CardDesk {
                         (panel.wake)(Topic::Cards);
                     }
                 });
-            if reader.is_err() {
-                self.state().local_read_pending = false;
-            }
         }
     }
 
     pub fn snapshot(&self) -> CardSnapshot {
-        let (waiting, attempt) = {
+        let (waiting, attempt, interrupted_run, prompt_busy) = {
             let state = self.state();
             let waiting: Vec<_> = state
                 .waiting
@@ -516,39 +616,82 @@ impl CardDesk {
             (
                 waiting,
                 state.attempt.as_ref().map(|active| active.view.clone()),
+                state.interrupted_run,
+                state
+                    .panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.prompt.busy()),
             )
         };
-        let questions = waiting.into_iter().filter_map(|(id, pending)| {
-            if !pending.showing() {
-                return None;
-            }
-            let card = &pending.card;
-            let left = card.deadline.saturating_duration_since(Instant::now());
-            let literal = card.source == "mail";
-            let mut facts: Vec<_> = card.facts.iter().take(if literal { usize::MAX } else { 64 })
-                .map(|fact| display(fact, literal)).collect();
-            if card.source == "browser" {
-                facts.push("Your browser asked for this (the Apassy extension). If you did not ask for it in your browser just now, click Deny.".into());
-            }
-            let device = pending.local.as_ref().and_then(local::Target::device);
-            Some(CardView {
-                id,
-                title: display(&card.title, false),
-                source: card.source,
-                facts,
-                seconds_left: left.as_secs() + u64::from(left.subsec_nanos() != 0),
-                read_only: device.is_some(),
-                can_allow: pending.local.as_ref().is_none_or(local::Target::can_allow),
-                auto_start: pending.auto_start(),
-                choices: pending.choices.iter().map(|choice| ChoiceView {
-                    label: display(&choice.label, false),
-                    detail: display(&choice.detail, false),
-                }).collect(),
-                device: device.map(|name| display(name, false)),
-                notification_key: pending.local.as_ref().and_then(local::Target::notification_key),
+        let questions: Vec<_> = waiting
+            .into_iter()
+            .filter_map(|(id, pending)| {
+                if !pending.showing() {
+                    return None;
+                }
+                let card = &pending.card;
+                let left = card.deadline.saturating_duration_since(Instant::now());
+                let mut content = pending.content.clone();
+                let remote_warning = crate::host::browser::REMOTE_CONTROL_NOTE;
+                let facts = card
+                    .facts
+                    .iter()
+                    .take(64)
+                    .filter(|fact| card.source != "browser" || fact.as_str() != remote_warning)
+                    .map(|fact| display(fact))
+                    .collect();
+                if card.source == "browser" {
+                    if card.facts.iter().any(|fact| fact == remote_warning) {
+                        content.warnings.push(remote_warning.into());
+                    }
+                    content.warnings.push(
+                        "If you did not ask for it in your browser just now, click Deny.".into(),
+                    );
+                }
+                if let Some(origin) = action_origin(&card.action) {
+                    content
+                        .rows
+                        .insert(0, CardRow::new("Origin", origin, RowKind::Origin));
+                }
+                for row in &mut content.rows {
+                    row.value = display(&row.value);
+                }
+                let device = pending.local.as_ref().and_then(local::Target::device);
+                let priority = interrupted_run.is_some() && pending.can_interrupt_run();
+                Some(CardView {
+                    id,
+                    title: display(&card.title),
+                    source: card.source,
+                    facts,
+                    content,
+                    seconds_left: left.as_secs() + u64::from(left.subsec_nanos() != 0),
+                    read_only: device.is_some(),
+                    can_allow: pending.local.as_ref().is_none_or(local::Target::can_allow),
+                    auto_start: pending.auto_start() && !(priority && prompt_busy),
+                    priority,
+                    choices: pending
+                        .choices
+                        .iter()
+                        .map(|choice| ChoiceView {
+                            label: display(&choice.label),
+                            detail: display(&choice.detail),
+                        })
+                        .collect(),
+                    device: device.map(display),
+                    notification_key: pending
+                        .local
+                        .as_ref()
+                        .and_then(local::Target::notification_key),
+                })
             })
-        }).collect();
-        CardSnapshot { questions, attempt }
+            .collect();
+        let interrupted_run =
+            interrupted_run.filter(|_| questions.iter().any(|card| card.priority));
+        CardSnapshot {
+            questions,
+            attempt,
+            interrupted_run,
+        }
     }
 
     pub fn answer(
@@ -594,9 +737,13 @@ impl CardDesk {
             .attempt
             .as_ref()
             .is_some_and(|attempt| attempt.view.state == "checking")
-            || (answer == CardAnswer::Allow && panel.prompt.busy())
+            || (answer == CardAnswer::Allow
+                && (panel.prompt.busy() || state.run_checks.as_ref().is_some_and(RunChecks::busy)))
         {
             return Err(QuestionError::Busy);
+        }
+        if automatic {
+            pending.auto_started.store(true, Ordering::Relaxed);
         }
         state.next_attempt += 1;
         let attempt = BASE + state.next_attempt;
@@ -613,6 +760,7 @@ impl CardDesk {
                 message: None,
             },
             passphrases: 0,
+            automatic,
         });
         drop(state);
         let desk = self.clone();
@@ -684,7 +832,7 @@ impl CardDesk {
 }
 
 impl Pending {
-    fn showing(&self) -> bool {
+    pub(super) fn showing(&self) -> bool {
         let mut status = self.status();
         self.expire(&mut status);
         matches!(*status, Status::Waiting)
@@ -725,7 +873,7 @@ impl Pending {
             }
             if proof.is_none() {
                 let pending = Arc::clone(self);
-                let desk = desk.clone();
+                let active_desk = desk.clone();
                 let active_prompt = Arc::clone(prompt);
                 let deadline = crate::broker::approvals::owner_window::sleep_inclusive_now()
                     .unwrap_or_default()
@@ -737,7 +885,7 @@ impl Pending {
                     item: None,
                     deadline: deadline.min(prompt.deadline()),
                     still_shown: Box::new(move || {
-                        pending.showing() && desk.can_prompt(attempt, &active_prompt)
+                        pending.showing() && active_desk.can_prompt(attempt, &active_prompt)
                     }),
                 };
                 match authorize_prompted(
@@ -749,6 +897,14 @@ impl Pending {
                     &AuthCancel::new(),
                     || {
                         automatic = false;
+                        if let Some(active) = desk
+                            .state()
+                            .attempt
+                            .as_mut()
+                            .filter(|a| a.view.id == attempt)
+                        {
+                            active.automatic = false;
+                        }
                         Ok(())
                     },
                 ) {
@@ -771,33 +927,48 @@ impl Pending {
         if !self.showing() {
             return Err(no_longer_waiting);
         }
+        let seed = proof.as_mut().and_then(OwnerProof::take_window_seed);
         if let Some(target) = &self.local {
             target.apply(&self.card.action, self.epoch, proof)?;
+            if let Some(seed) = seed {
+                seed.apply();
+            }
             self.finish(CardEnd::Denied, None);
             Ok(())
-        } else if self.finish(proof.map_or(CardEnd::Denied, CardEnd::Passed), choice) {
-            Ok(())
         } else {
-            Err(no_longer_waiting)
+            if let Some(seed) = seed {
+                seed.apply();
+            }
+            self.finish(proof.map_or(CardEnd::Denied, CardEnd::Passed), choice)
+                .then_some(())
+                .ok_or(no_longer_waiting)
         }
     }
 }
 
-fn display(value: &str, full: bool) -> String {
-    use std::fmt::Write;
-    let mut result = String::new();
-    for (index, ch) in value.chars().enumerate() {
-        if !full && index == 2_000 {
-            result.push('…');
-            break;
+fn action_origin(action: &OwnerAction) -> Option<&str> {
+    match action {
+        OwnerAction::FillLogin { origin, .. }
+        | OwnerAction::FillCode { origin, .. }
+        | OwnerAction::SaveLogin { origin, .. }
+        | OwnerAction::UpdateLogin { origin, .. }
+        | OwnerAction::CreateLogin { origin, .. } => Some(origin),
+        OwnerAction::SignPasskey { origin, rp_id, .. }
+        | OwnerAction::CreatePasskey { origin, rp_id, .. } => {
+            Some(origin.as_deref().unwrap_or(rp_id))
         }
-        if crate::browser::wire::hides_text(ch) && ch != '\n' && ch != '\t' {
-            let _ = write!(result, "\\u{{{:04x}}}", ch as u32);
-        } else {
-            result.push(ch);
-        }
+        _ => None,
     }
-    result
+}
+
+fn display(value: &str) -> String {
+    let mut chars = value.chars();
+    let text: String = chars.by_ref().take(2_000).collect();
+    let mut text = crate::questions::access_request::display_text(&text);
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
 }
 
 /// A Rust test driver. It cannot issue proofs.
@@ -931,6 +1102,122 @@ mod tests {
         desk.set_epoch(None);
         assert!(!reply.finish(proof(&card)));
         assert!(matches!(ticket.try_take(), Some(CardEnd::Locked)));
+    }
+
+    #[test]
+    fn facts_escape_forged_lines_and_warnings_stay_separate() {
+        let (desk, _) = CardDesk::fake();
+        desk.set_epoch(Some(EPOCH));
+        let spoof = "demo\nAction: Read\t\u{202e}\u{2028}host:443";
+        let _ticket = desk.post(Card {
+            source: "browser",
+            title: spoof.into(),
+            facts: vec![
+                spoof.into(),
+                crate::host::browser::REMOTE_CONTROL_NOTE.into(),
+            ],
+            ..card()
+        });
+        let snapshot = serde_json::to_value(desk.snapshot()).unwrap();
+        let card = &snapshot["questions"][0];
+        let literal = r"demo\u{a}Action: Read\u{9}\u{202e}\u{2028}host:443";
+        assert_eq!(card["facts"][0], literal);
+        assert_eq!(card["title"], literal);
+        assert_eq!(card["facts"].as_array().unwrap().len(), 1);
+        assert_eq!(card["warnings"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_panicking_reader_releases_its_refresh_slot() {
+        let (desk, _) = CardDesk::fake();
+        let read = Instant::now();
+        {
+            let mut state = desk.state();
+            state.local_read = Some(read);
+            state.local_read_pending = true;
+        }
+        let guard = LocalRead {
+            desk: desk.clone(),
+            read,
+        };
+        assert!(
+            thread::spawn(move || {
+                let _guard = guard;
+                panic!("synthetic reader panic");
+            })
+            .join()
+            .is_err()
+        );
+        assert!(!desk.state().local_read_pending);
+    }
+
+    #[test]
+    fn touch_id_on_a_service_card_seeds_the_owner_window_for_the_next_click() {
+        use crate::broker::approvals::owner_window::{OwnerFrequency, OwnerWindow};
+        use crate::vault::Vault;
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let passphrase = "Synthetic owner window test passphrase";
+        let mut vault = Vault::create(&dir.path().join("card.apassy"), passphrase).unwrap();
+        vault.unlock(passphrase).unwrap();
+        let epoch = vault.epoch();
+        let window = OwnerWindow::default();
+        window.configure(OwnerFrequency::FiveMinutes);
+        window.observe(true);
+        let gate =
+            OwnerGate::new(Arc::new(Mutex::new(Some(vault))), None).with_window(window.clone());
+        let (send, receive) = mpsc::channel();
+        let prompt = Arc::new(OwnerPrompt::new(Some(
+            move |event: super::super::owner_prompt::OwnerPromptEvent<'_>| {
+                send.send(serde_json::to_value(event).unwrap()).unwrap();
+            },
+        )));
+        let (desk, _) = CardDesk::fake();
+        desk.attach_test_prompt(epoch, Arc::clone(&prompt));
+        let first = Card {
+            source: "browser",
+            action: OwnerAction::FillLogin {
+                item_id: 7,
+                login: "Test login".into(),
+                origin: "https://example.test".into(),
+            },
+            fresh: false,
+            ..card()
+        };
+        let mut ticket = desk.post(first.clone());
+        assert!(!window.covers(epoch));
+        let id = desk.snapshot().questions[0].id;
+        desk.answer_with_choice(gate.clone(), id, CardAnswer::Allow, None, true)
+            .unwrap();
+        let check = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(check["method"], "touch_id");
+        assert!(prompt.finish(check["check_id"].as_str().unwrap(), PromptOutcome::Passed));
+        let wait_for = |ticket: &mut CardTicket| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(end) = ticket.try_take() {
+                    return end;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(matches!(wait_for(&mut ticket), CardEnd::Passed(_)));
+        assert!(window.covers(epoch));
+        let mut ticket = desk.post(first);
+        let id = desk.snapshot().questions[0].id;
+        while desk
+            .state()
+            .attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.view.state == "checking")
+        {
+            thread::yield_now();
+        }
+        desk.answer(gate, id, CardAnswer::Allow).unwrap();
+        assert!(matches!(wait_for(&mut ticket), CardEnd::Passed(_)));
+        assert!(receive.try_recv().is_err());
     }
 
     #[test]
