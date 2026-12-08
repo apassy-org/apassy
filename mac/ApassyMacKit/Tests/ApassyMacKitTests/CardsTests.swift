@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import Synchronization
 @testable import ApassyMacKit
 
 @Suite struct CardsTests {
@@ -89,6 +90,159 @@ import Testing
         let foundEnded = await model.summon(activation: ended)
         #expect(!foundEnded)
         #expect(model.question?.id == remote.id)
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor func onlyAnEligibleFrontCardStartsTouchID(automatic: Bool) async throws {
+        let fake = FakeTransport(state: .unlocked)
+        let model = QuestionsModel(core: MacCore(transport: fake))
+        let card = CardRequest(
+            id: 1 << 53, title: automatic ? "Fill a password" : "Confirm browser debugging",
+            source: .browser, facts: [], secondsLeft: 120, readOnly: false, canAllow: true,
+            device: nil, notificationKey: nil, autoStart: automatic
+        )
+        let attempt = QuestionAttempt(id: 1, question: card.id, answer: .once, state: .checking, message: nil)
+        let check = OwnerCheck(
+            checkID: "test-card-check", attempt: attempt.id, question: card.id,
+            method: .touchID, title: card.title, reason: "", fresh: true,
+            allowPassphrase: true, error: nil, subject: "card"
+        )
+        await fake.showCards([card])
+        await fake.register(op: "card_answer") { transport, data in
+            let request = try JSONDecoder().decode(CardAnswerRequest.self, from: data)
+            #expect(request.auto == automatic)
+            #expect(request.choice == nil)
+            transport.register(op: "cards") { _, _ in
+                let snapshot = try JSONEncoder().encode(CardSnapshot(questions: [card], attempt: attempt))
+                return #"{"ok":true,"result":"# + String(decoding: snapshot, as: UTF8.self) + "}"
+            }
+            transport.emitOwnerCheck(.check(check))
+            return #"{"ok":true,"result":{"state":"checking","attempt":1}}"#
+        }
+        model.start()
+        defer { model.stop() }
+        await model.load()
+        #expect(model.ownerCheck == nil)
+        await model.panelDidShow()
+        if !automatic {
+            #expect(model.tray.state == .answers)
+            #expect(model.tray.attempt == nil)
+            await model.answer(.once)
+        }
+        let limit = ContinuousClock.now.advanced(by: .seconds(2))
+        while model.ownerCheck == nil, ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(model.ownerCheck == check)
+        #expect(model.tray.state == (automatic ? .answers : .touch(check)))
+    }
+
+    @Test @MainActor func choiceCardSendsOnlyAValidSelectedIndex() async {
+        let fake = FakeTransport(state: .unlocked)
+        let model = QuestionsModel(core: MacCore(transport: fake))
+        let card = CardRequest.fixture(.browser, accounts: true)
+        await fake.showCards([card])
+        await fake.register(op: "card_answer") { _, data in
+            let request = try JSONDecoder().decode(CardAnswerRequest.self, from: data)
+            #expect(!request.auto)
+            #expect(request.choice == 1)
+            return #"{"ok":true,"result":{"state":"done"}}"#
+        }
+        await model.load()
+        await model.panelDidShow()
+        await model.answer(.once)
+        await model.answer(.once, choice: 2)
+        #expect(model.tray.state == .answers)
+        await model.answer(.once, choice: 1)
+        #expect(model.tray.state == .success(.once))
+    }
+
+    private struct CardAnswerRequest: Decodable {
+        let auto: Bool
+        let choice: Int?
+    }
+
+    @Test @MainActor func aPriorityCardTakesThePlaceOfTheInterruptedRun() async throws {
+        let fake = FakeTransport(questions: .queue)
+        let model = QuestionsModel(core: MacCore(transport: fake))
+        await model.load()
+        let run = try #require(model.question)
+        var card = CardRequest.fixture(.browser)
+        card.priority = true
+        let snapshot = CardSnapshot(questions: [card], attempt: nil, interruptedRun: run.id)
+        let payload = String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self)
+        await fake.register(op: "cards") { _, _ in #"{"ok":true,"result":"# + payload + "}" }
+        await model.load()
+        #expect(model.question?.id == card.id)
+        #expect(model.waiting.map(\.id).contains(run.id))
+    }
+
+    @Test @MainActor func laterAndCloseHideOnlyTheCurrentCard() async {
+        let fake = FakeTransport(state: .unlocked)
+        let model = QuestionsModel(core: MacCore(transport: fake))
+        let first = CardRequest.fixture(.remote)
+        let second = CardRequest(
+            id: first.id + 1, title: "Second card", source: .cli, facts: [],
+            secondsLeft: 120, readOnly: false, canAllow: true, device: nil, notificationKey: nil
+        )
+        let third = CardRequest(
+            id: first.id + 2, title: "Third card", source: .browser, facts: [],
+            secondsLeft: 120, readOnly: false, canAllow: true, device: nil, notificationKey: nil
+        )
+        await fake.showCards([first, second, third])
+        await model.load()
+        #expect(model.question?.id == first.id)
+        await model.later()
+        #expect(model.question?.id == second.id)
+        await model.panelClosed()
+        #expect(model.question?.id == third.id)
+        await model.later()
+        #expect(model.question == nil)
+    }
+
+    @Test @MainActor func automaticCheckWaitsForVisibilityAndDoesNotRetryWhenBusy() async throws {
+        let calls = Mutex(0)
+        let fake = FakeTransport(state: .unlocked)
+        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .milliseconds(80))
+        var card = CardRequest.fixture(.browser)
+        card.autoStart = true
+        await fake.showCards([card])
+        await fake.register(op: "card_answer") { _, data in
+            let answer = try JSONDecoder().decode(CardAnswerRequest.self, from: data)
+            #expect(answer.auto == true)
+            calls.withLock { $0 += 1 }
+            return #"{"ok":false,"error":{"code":"busy","message":"A check is active."}}"#
+        }
+        await model.load()
+        let shown = Task { await model.panelDidShow() }
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(calls.withLock { $0 } == 0)
+        await shown.value
+        await model.load()
+        await model.panelDidShow()
+        #expect(calls.withLock { $0 } == 1)
+    }
+
+    @Test func longMailKeepsAllowOffUntilTheEndWasVisible() {
+        let mail = CardRequest.fixture(.mail, long: true)
+        #expect(mail.rows.filter { $0.kind == .recipient }.count == 8)
+        #expect(mail.mailBody?.hasSuffix("Line 140 of the body.") == true)
+        var review = MailReviewProgress()
+        review.observe(visibleBottom: 236, contentHeight: 2_500)
+        #expect(!review.endWasVisible)
+        review.observe(visibleBottom: 2_450, contentHeight: 2_500)
+        #expect(!review.endWasVisible)
+        review.observe(visibleBottom: 2_500, contentHeight: 2_500)
+        #expect(review.endWasVisible)
+    }
+
+    @Test func anActivityIdIsNeverUsedAsADecisionId() throws {
+        let decoder = JSONDecoder()
+        let activity = try decoder.decode(RequestActivation.self, from: Data(#"{"kind":"history_activity","id":57}"#.utf8))
+        let decision = try decoder.decode(RequestActivation.self, from: Data(#"{"kind":"history","id":12}"#.utf8))
+        #expect(activity.id == 57)
+        #expect(activity.historyFilter == nil)
+        #expect(decision.historyFilter == "entry=12")
     }
 
     @Test func trayAcceptsOnlyTheCardSubjectAndCurrentAttempt() {

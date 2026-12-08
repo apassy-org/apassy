@@ -259,7 +259,7 @@ pub enum NotificationDestination {
         vault_path: PathBuf,
         session_epoch: [u8; 32],
     },
-    /// Unknown, settled, locked, or another vault: show the list, select nothing.
+    /// Unknown, settled, or another vault: show the list, select nothing.
     Requests,
     /// "N questions expired": Decisions, with nothing chosen.
     Missed,
@@ -799,6 +799,12 @@ impl NotificationCenter {
             .vault
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if vault
+            .as_ref()
+            .is_some_and(|open| open.path() == vault_path && open.is_locked())
+        {
+            return NotificationDestination::Unlock;
+        }
         let live = vault.as_ref().filter(|open| {
             !open.is_locked() && open.path() == vault_path && open.epoch() == *session_epoch
         });
@@ -1691,6 +1697,64 @@ mod tests {
         assert!(routes.active.values().any(|(_, token)| token == &activity));
         routes.removals.remove(&a);
         assert!(routes.settled(&path, &live).is_empty());
+    }
+
+    #[test]
+    fn click_revalidates_finished_requests_and_locked_vaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let passphrase = "Synthetic click test passphrase";
+        let mut vault =
+            crate::vault::Vault::create(&dir.path().join("test.apassy"), passphrase).unwrap();
+        vault.unlock(passphrase).unwrap();
+        let path = vault.path().to_path_buf();
+        let epoch = vault.epoch();
+        let vault = Arc::new(Mutex::new(Some(vault)));
+        let approvals = Arc::new(ApprovalQueue::new());
+        let center = NotificationCenter {
+            shared: Arc::new(Shared {
+                approval_changed: AtomicBool::new(false),
+                view: Mutex::new(CenterView {
+                    channel: ChannelState::Unknown,
+                    deliveries: BTreeMap::new(),
+                }),
+                stop: AtomicBool::new(false),
+                wake: Mutex::new(false),
+                woken: Condvar::new(),
+                on_change: Box::new(|| {}),
+                routing: Mutex::new(RoutingState::default()),
+                vault: Arc::clone(&vault),
+                approvals: Arc::downgrade(&approvals),
+                run_epoch: "test".into(),
+                question_hook: Mutex::new(None),
+                alerts: Mutex::new(QuestionAlerts::default()),
+                remote_source: Mutex::new(None),
+                question_wait: AtomicU64::new(30),
+                expired_route: None,
+                locked_route: None,
+                activation: Mutex::new(ActivationPolls::default()),
+            }),
+            jobs: Arc::new(Mutex::new(None)),
+            watcher: None,
+            approvals,
+        };
+        let finished = NotificationDestination::Event {
+            key: EventKey::Run(57),
+            vault_path: path,
+            session_epoch: epoch,
+        };
+        assert_eq!(
+            center.revalidate_destination(&finished),
+            NotificationDestination::Requests
+        );
+        vault.lock().unwrap().as_mut().unwrap().lock().unwrap();
+        assert_eq!(
+            center.revalidate_destination(&finished),
+            NotificationDestination::Unlock
+        );
+        assert_eq!(
+            center.revalidate_destination(&NotificationDestination::Missed),
+            NotificationDestination::Missed
+        );
     }
 
     /// The watcher asks the notifier for clicks once at start, at once when Apassy

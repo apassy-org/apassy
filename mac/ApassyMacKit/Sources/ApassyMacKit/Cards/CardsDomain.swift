@@ -22,6 +22,31 @@ public enum CardSource: String, Codable, Equatable, Sendable {
     }
 }
 
+public struct CardChoice: Codable, Equatable, Sendable {
+    public let label: String
+    public let detail: String
+}
+
+public struct CardRow: Codable, Equatable, Sendable {
+    public enum Kind: String, Codable, Equatable, Sendable {
+        case value, delete, production, destinations, origin, recipient, detail
+    }
+
+    public let label: String
+    public let value: String
+    public let kind: Kind
+}
+
+public struct MailReviewProgress: Equatable, Sendable {
+    public private(set) var endWasVisible = false
+
+    public init() {}
+
+    public mutating func observe(visibleBottom: Double, contentHeight: Double) {
+        if contentHeight > 0, visibleBottom >= contentHeight - 2 { endWasVisible = true }
+    }
+}
+
 public struct CardRequest: Codable, Equatable, Sendable {
     public let id: UInt64
     public let title: String
@@ -32,9 +57,17 @@ public struct CardRequest: Codable, Equatable, Sendable {
     public let canAllow: Bool
     public let device: String?
     public let notificationKey: UInt64?
+    public var choices: [CardChoice] = []
+    public var autoStart = false
+    public var rows: [CardRow] = []
+    public var warnings: [String] = []
+    public var mailBody: String?
+    public var priority = false
 
     enum CodingKeys: String, CodingKey {
-        case id, title, source, facts, device
+        case id, title, source, facts, device, choices, rows, warnings, priority
+        case mailBody = "mail_body"
+        case autoStart = "auto_start"
         case secondsLeft = "seconds_left"
         case readOnly = "read_only"
         case canAllow = "can_allow"
@@ -42,18 +75,51 @@ public struct CardRequest: Codable, Equatable, Sendable {
     }
 }
 
+extension CardRequest {
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(UInt64.self, forKey: .id)
+        title = try fields.decode(String.self, forKey: .title)
+        source = try fields.decode(CardSource.self, forKey: .source)
+        facts = try fields.decode([String].self, forKey: .facts)
+        secondsLeft = try fields.decode(Int.self, forKey: .secondsLeft)
+        readOnly = try fields.decode(Bool.self, forKey: .readOnly)
+        canAllow = try fields.decode(Bool.self, forKey: .canAllow)
+        device = try fields.decodeIfPresent(String.self, forKey: .device)
+        notificationKey = try fields.decodeIfPresent(UInt64.self, forKey: .notificationKey)
+        choices = try fields.decodeIfPresent([CardChoice].self, forKey: .choices) ?? []
+        autoStart = try fields.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
+        rows = try fields.decodeIfPresent([CardRow].self, forKey: .rows) ?? []
+        warnings = try fields.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        mailBody = try fields.decodeIfPresent(String.self, forKey: .mailBody)
+        priority = try fields.decodeIfPresent(Bool.self, forKey: .priority) ?? false
+    }
+}
+
 struct CardSnapshot: Codable, Sendable {
     let questions: [CardRequest]
     let attempt: QuestionAttempt?
+    var interruptedRun: UInt64? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case questions, attempt
+        case interruptedRun = "interrupted_run"
+    }
 }
 
 public struct RequestActivation: Decodable, Sendable {
     public enum Kind: String, Decodable, Sendable {
         case run, credential, remote, history, updates, requests, unlock
+        case historyActivity = "history_activity"
     }
 
     public let kind: Kind
     public let id: UInt64?
+
+    public var historyFilter: String? {
+        guard kind == .history, let id else { return nil }
+        return "entry=\(id)"
+    }
 }
 
 private struct ActivationReply: Decodable, Sendable {
@@ -64,6 +130,8 @@ private struct CardOperation: Encodable, Sendable {
     let op: String
     var id: UInt64?
     var answer: String?
+    var choice: Int?
+    var auto: Bool?
 }
 
 extension MacCore {
@@ -71,8 +139,13 @@ extension MacCore {
         try await send(CardOperation(op: "cards"))
     }
 
-    func answerCard(id: UInt64, answer: QuestionAnswer) async throws -> QuestionAnswerReply {
-        try await send(CardOperation(op: "card_answer", id: id, answer: answer == .deny ? "deny" : "allow"))
+    func answerCard(
+        id: UInt64, answer: QuestionAnswer, choice: Int?, automatic: Bool
+    ) async throws -> QuestionAnswerReply {
+        try await send(CardOperation(
+            op: "card_answer", id: id, answer: answer == .deny ? "deny" : "allow",
+            choice: choice, auto: automatic
+        ))
     }
 
     public func pollNotificationActivation() async throws -> RequestActivation? {

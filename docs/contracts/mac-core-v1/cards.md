@@ -10,12 +10,19 @@ credential questions. See [the service interfaces](README.md) for `CardDesk`,
   `facts`, and `seconds_left`. `read_only` marks a request from another Mac.
   `can_allow` says whether the owner can allow the request. `device` names the
   other Mac. `notification_key` identifies the remote request to open after a click.
-  `choices` lists the plain-text `label` and `detail` of each account. The position
-  in this list identifies the account. `auto_start` gives the panel permission to start
-  a fresh owner check when it shows the card.
+  `rows` supplies plain-text `label` and `value` fields with a `kind` for each
+  row. The kinds are `value`, `delete`, `production`, `destinations`, `origin`,
+  `recipient`, and `detail`. The panel keeps `detail` rows in Details. It places
+  `warnings` outside the scroll area and shows `mail_body` in a separate box.
+  `choices` lists the plain-text `label` and `detail` of each account. Its index
+  identifies the account. `auto_start` gives the panel permission to start one
+  automatic check when the card is visible.
 - `attempt`. The current or last answer attempt, or null. It uses the
   [questions attempt fields](questions.md). The card answer `allow` appears as
   `once` in the attempt.
+- `interrupted_run`. The run ID whose automatic check ended for a service card,
+  or null. Cards with `priority: true` go in front of this run. The run stays
+  in the queue.
 
 `{"op":"card_answer","id":9007199254740993,"answer":"allow"}` starts an attempt.
 The reply contains `state: "checking"` and the numeric `attempt` ID. The
@@ -33,8 +40,9 @@ Use `post_choice(card, choices)` to post an account list. An empty list returns
 `Denied`. A single account behaves like `post` for that account. After
 `try_take` returns `Passed`, `chosen()` gives the index for a choice card.
 Other results leave `chosen()` empty. `is_busy()` reports a waiting service
-card or active owner check. A local list entry that only waits does not make
-the desk busy.
+card, a check that the owner started with a click, or a run answer that started
+its commit. An automatic check and a local list entry that only waits do not
+make the desk busy.
 
 The panel sends `auto: true` only for an eligible service card at the front
 of the queue. Browser debugging and cards with several accounts require an
@@ -42,24 +50,35 @@ explicit answer. An automatic check cannot use an open owner window. If the
 window covers an explicit click, the panel waits for the click. After an
 explicit Allow, Rust can reuse the window for `fresh: false`. Rust applies the
 existing browser gesture, AutoFill, browser debugging, or local owner policy
-to the exact action.
+to the exact action. A successful fresh card check can open the owner window
+under the existing policy. Mail task approvals always need a fresh check.
+
+The panel waits about one second after a service card becomes visible before
+it requests an automatic check. It does not retry `busy`. An accepted automatic
+start can only occur once for each card, including if the owner opens it again
+after Later. A busy reply before a check starts does not use this one start.
 
 The owner check uses `subject: "card"` and puts the card ID in `question`.
 Use the existing `owner_check_finish` operation. Three incorrect passphrases
 end the check. A reply for a closed check cannot authorize anything.
 
-A service card waits behind the displayed request. If the peer disconnects,
-the deadline passes, or the vault session changes, Rust removes the card and
-discards later proof. The service checks its own request again before it uses a
-proof. A card contains display facts only. Its service keeps the secret values.
+A service card usually waits behind the displayed request. A browser or AutoFill
+card ends an automatic run check that has not started its commit. The run keeps
+its place and stays unanswered. The panel shows the service card first and can start its
+check when the shared prompt is free. Later hides only the current card.
 
-A mail task presents the complete recipient list, subject, and body. The panel
-allows the owner to scroll through the task before the Allow button becomes
-available. Allow lets Bouncer decide individual sends.
+If the peer disconnects, the deadline passes, or the vault session changes,
+Rust removes the card and discards later proof. The service checks its own
+request again before it uses a proof. Its service keeps the secret values.
+
+A mail task presents From, all recipients, Subject, Purpose, and the complete
+body. Allow stays off until the end of the body is visible. Allow lets Bouncer
+decide individual sends.
 
 `{"op":"notification_activation"}` reads one pending notification click. The
 result contains `route: null` or a route with `kind` and an optional `id`.
-The kinds are `run`, `credential`, `remote`, `history`, `updates`,
-`requests`, and `unlock`. A notification click opens a view and grants no
+The kinds are `run`, `credential`, `remote`, `history`, `history_activity`,
+`updates`, `requests`, and `unlock`. A `history_activity` ID identifies an
+activity, so the panel opens History without a decision ID. A click grants no
 authority. `notification_activated` asks the notification watcher to check
 for new clicks when the app becomes active.

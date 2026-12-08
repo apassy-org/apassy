@@ -125,6 +125,7 @@ private struct CredentialPanelPreview: View {
 private struct ApprovalCardPreview: View {
     let source: CardSource
     let long: Bool
+    var accounts = false
     @State private var model: QuestionsModel?
 
     var body: some View {
@@ -137,7 +138,7 @@ private struct ApprovalCardPreview: View {
         }
         .task {
             let fake = FakeTransport(state: .unlocked)
-            await fake.showCards([.fixture(source, long: long)])
+            await fake.showCards([.fixture(source, long: long, accounts: accounts)])
             let preview = QuestionsModel(core: MacCore(transport: fake))
             preview.start()
             await preview.load()
@@ -149,17 +150,18 @@ private struct ApprovalCardPreview: View {
 
 private struct ApprovalCardPreviewGroup: View {
     let source: CardSource
+    var accounts = false
 
     var body: some View {
         HStack(alignment: .top, spacing: DS.s4) {
             VStack {
-                ApprovalCardPreview(source: source, long: false)
-                ApprovalCardPreview(source: source, long: true)
+                ApprovalCardPreview(source: source, long: false, accounts: accounts)
+                ApprovalCardPreview(source: source, long: true, accounts: accounts)
             }
             .environment(\.colorScheme, .light)
             VStack {
-                ApprovalCardPreview(source: source, long: false)
-                ApprovalCardPreview(source: source, long: true)
+                ApprovalCardPreview(source: source, long: false, accounts: accounts)
+                ApprovalCardPreview(source: source, long: true, accounts: accounts)
             }
             .environment(\.colorScheme, .dark)
         }
@@ -169,6 +171,7 @@ private struct ApprovalCardPreviewGroup: View {
 
 #Preview("CLI card") { ApprovalCardPreviewGroup(source: .cli) }
 #Preview("Browser card") { ApprovalCardPreviewGroup(source: .browser) }
+#Preview("Passkey account choices") { ApprovalCardPreviewGroup(source: .browser, accounts: true) }
 #Preview("AutoFill card") { ApprovalCardPreviewGroup(source: .autofill) }
 #Preview("Access card") { ApprovalCardPreviewGroup(source: .access) }
 #Preview("Mail task") { ApprovalCardPreviewGroup(source: .mail) }
