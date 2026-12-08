@@ -86,8 +86,8 @@ pub(crate) fn needs_peer(command: &Command) -> bool {
     !matches!(command, Command::Status | Command::Show)
 }
 
-/// The commands that end when the peer hangs up, as in the window.
-fn guarded(command: &Command) -> bool {
+/// Commands whose pending operation ends on a socket hang-up.
+pub(crate) fn watches_peer(command: &Command) -> bool {
     matches!(
         command,
         Command::AgentWait { .. }
@@ -95,6 +95,10 @@ fn guarded(command: &Command) -> bool {
             | Command::PasskeyGet(_)
             | Command::PasskeyCreate(_)
             | Command::FillCode { .. }
+            | Command::Fill { .. }
+            | Command::Update { .. }
+            | Command::Save { .. }
+            | Command::Create { .. }
     )
 }
 
@@ -154,22 +158,14 @@ impl<P: PeerCheck> LineWire for HeadlessWire<P> {
     }
 
     fn watch(request: &HeadlessRequest) -> Option<PeerGone> {
-        (guarded(&request.command)
-            || matches!(
-                request.command,
-                Command::Fill { .. }
-                    | Command::Update { .. }
-                    | Command::Save { .. }
-                    | Command::Create { .. }
-            ))
-        .then(|| request.gone.clone())
+        watches_peer(&request.command).then(|| request.gone.clone())
     }
 }
 
 /// The request ID and the client data of a passkey request, for the answer.
 pub(crate) struct Echo {
-    rid: String,
-    client_data_json: String,
+    pub(crate) rid: String,
+    pub(crate) client_data_json: String,
 }
 
 /// A browser request that waits for the owner in the terminal.
@@ -279,23 +275,69 @@ pub(crate) fn vault_state(session: &OwnerSession) -> VaultState {
     }
 }
 
-fn unlocked(session: &OwnerSession) -> Result<(), WireError> {
-    match vault_state(session) {
-        VaultState::None => Err(WireError::new(
-            "none_open",
-            "No vault is open. Start apassy owner serve with a vault.",
-        )),
-        VaultState::Locked => Err(WireError::new(
-            "vault_locked",
-            "Apassy is locked. Unlock it in the terminal.",
-        )),
-        VaultState::Unlocked => Ok(()),
+#[derive(Clone, Copy)]
+pub(crate) enum BrowserClient {
+    Terminal,
+    #[cfg(feature = "host")]
+    App,
+}
+
+impl BrowserClient {
+    fn unlocked(self, state: VaultState, _passkey: bool) -> Result<(), WireError> {
+        match (state, self) {
+            (VaultState::Unlocked, _) => Ok(()),
+            (VaultState::None, Self::Terminal) => Err(WireError::new(
+                "none_open",
+                "No vault is open. Start apassy owner serve with a vault.",
+            )),
+            (VaultState::Locked, Self::Terminal) => Err(WireError::new(
+                "vault_locked",
+                "Apassy is locked. Unlock it in the terminal.",
+            )),
+            #[cfg(feature = "host")]
+            (VaultState::None, Self::App) => Err(WireError::new(
+                "none_open",
+                "No vault is open. Open and unlock a vault in Apassy.",
+            )),
+            #[cfg(feature = "host")]
+            (VaultState::Locked, Self::App) => Err(WireError::new(
+                "vault_locked",
+                if _passkey {
+                    "Apassy is locked. Unlock it to use passkeys."
+                } else {
+                    "Apassy is locked. Unlock it to fill logins."
+                },
+            )),
+        }
+    }
+
+    fn page(self, state: VaultState, url: &str) -> Result<Page, WireError> {
+        self.unlocked(state, false)?;
+        Page::parse(url).map_err(|err| WireError::new("unsupported_page", err.message()))
+    }
+
+    fn page_text(self, text: &str) -> String {
+        match self {
+            Self::Terminal => page_text(text),
+            #[cfg(feature = "host")]
+            Self::App => crate::host::service_request::page_text(text),
+        }
     }
 }
 
-fn page_of(session: &OwnerSession, url: &str) -> Result<Page, WireError> {
-    unlocked(session)?;
-    Page::parse(url).map_err(|err| WireError::new("unsupported_page", err.message()))
+pub(crate) fn status(vault: VaultState) -> Response {
+    let message = match vault {
+        VaultState::None => "No vault is open in Apassy.",
+        VaultState::Locked => "Apassy is locked.",
+        VaultState::Unlocked => "Apassy is unlocked.",
+    };
+    Response::ok(
+        message,
+        Data::Status {
+            vault,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        },
+    )
 }
 
 /// Text from a page for the terminal and the vault: no control, format or bidi
@@ -330,48 +372,117 @@ pub(crate) fn intake(
     gone: PeerGone,
     deadline: Instant,
 ) -> Intake {
-    let answer = |response: Response| {
-        let _ = reply.send(response);
-        Intake::Answered
-    };
-    let op = match command {
-        Command::Status => {
-            let vault = vault_state(session);
-            let message = match vault {
-                VaultState::None => "No vault is open in Apassy.",
-                VaultState::Locked => "Apassy is locked.",
-                VaultState::Unlocked => "Apassy is unlocked.",
-            };
-            return answer(Response::ok(
-                message,
-                Data::Status {
-                    vault,
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                },
-            ));
-        }
-        Command::Show => {
-            return answer(Response::ok(
-                "Apassy runs in a terminal (apassy owner serve). Look there.",
-                Data::None,
-            ));
-        }
-        Command::Logins { url } => return answer(logins(session, &url, None)),
-        Command::Suggestions { url, username } => {
-            return answer(logins(session, &url, Some(&username)));
-        }
+    let request = match command {
+        Command::Show => Prepared::Reply(Response::ok(
+            "Apassy runs in a terminal (apassy owner serve). Look there.",
+            Data::None,
+        )),
         Command::AgentWait { .. }
         | Command::AgentPoll { .. }
         | Command::AgentBlocked { .. }
         | Command::BypassStatus
         | Command::BypassRequest(_)
-        | Command::BypassEnd => {
-            return answer(Response::error(
-                "unsupported",
-                "apassy owner serve does not fill the browser for agents or allow browser debugging. Use the desktop app for that.",
-            ));
+        | Command::BypassEnd => Prepared::Reply(Response::error(
+            "unsupported",
+            "apassy owner serve does not fill the browser for agents or allow browser debugging. Use the desktop app for that.",
+        )),
+        command => prepare(
+            session,
+            vault_state(session),
+            command,
+            BrowserClient::Terminal,
+        ),
+    };
+    match request {
+        Prepared::Reply(response) => {
+            let _ = reply.send(response);
+            Intake::Answered
         }
-        Command::Fill { url, item } => match page_of(session, &url).and_then(|page| {
+        Prepared::Confirm(op) => Intake::Card(Box::new(BrowserCard {
+            op: *op,
+            reply: Some(reply),
+            gone,
+            deadline,
+        })),
+    }
+}
+
+pub(crate) enum Prepared {
+    Reply(Response),
+    Confirm(Box<BrowserOp>),
+}
+
+// Browser model calls share their implementation in OwnerSession. The Mac worker
+// delegates to the same calls with an epoch bound to its capture.
+macro_rules! browser_model_method {
+    ([$($borrow:tt)+] $this:ident; fn $name:ident($($arg:ident: $arg_type:ty),*) -> $output:ty;) => {
+        fn $name($($borrow)+ $this, $($arg: $arg_type),*) -> crate::owner::model::ModelResult<$output>;
+    };
+    ([$($borrow:tt)+] $this:ident; fn $name:ident($($arg:ident: $arg_type:ty),*) -> $output:ty; forward) => {
+        fn $name($($borrow)+ $this, $($arg: $arg_type),*) -> crate::owner::model::ModelResult<$output> {
+            Self::$name($this, $($arg),*)
+        }
+    };
+}
+
+macro_rules! browser_models {
+    ($trait_name:ident, $borrow:tt $this:ident; $(fn $name:ident $args:tt -> $output:ty;)*) => {
+        pub(crate) trait $trait_name {
+            $(browser_model_method!($borrow $this; fn $name $args -> $output;);)*
+        }
+
+        impl $trait_name for OwnerSession {
+            $(browser_model_method!($borrow $this; fn $name $args -> $output; forward);)*
+        }
+
+        #[cfg(feature = "host")]
+        impl $trait_name for crate::owner::owner_store::OwnerWorker {
+            $(browser_model_method!($borrow $this; fn $name $args -> $output; forward);)*
+        }
+    };
+}
+
+use crate::broker::approvals::OwnerProof;
+use crate::owner::owner_store::{FillValues, OtpCode, PageCode, PageLogin};
+use crate::vault::PasskeyCreated;
+
+browser_models! { BrowserRead, [&] self;
+    fn logins_for_page(page: &Page) -> Vec<PageLogin>;
+    fn suggestions_for_page(page: &Page, username: &str) -> Vec<PageLogin>;
+    fn page_login(id: u64, page: &Page) -> PageLogin;
+    fn page_login_update_target(id: u64, page: &Page, username: &str) -> (PageLogin, u64);
+    fn login_with_username(page: &Page, username: &str) -> Option<PageLogin>;
+    fn page_code(id: u64, page: &Page, field: Option<&str>) -> PageCode;
+    fn passkeys_for(rp_id: &str, allowed: &[Vec<u8>]) -> Vec<PasskeyInfo>;
+    fn passkey_attach_target(page: &Page, username: &str) -> Option<(PageLogin, u64)>;
+}
+
+browser_models! { BrowserWrite, [&mut] self;
+    fn fill_login(id: u64, page: &Page, proof: OwnerProof) -> FillValues;
+    fn update_page_login(id: u64, revision: u64, username: &str, password: SecretText, page: &Page, proof: OwnerProof) -> u64;
+    fn save_login(title: &str, username: &str, password: SecretText, page: &Page, proof: OwnerProof) -> u64;
+    fn create_login(title: &str, username: &str, page: &Page, length: u32, symbols: bool, proof: OwnerProof) -> (u64, FillValues);
+    fn fill_code(id: u64, field: &str, page: &Page, proof: OwnerProof) -> OtpCode;
+    fn sign_passkey(action: &OwnerAction, proof: OwnerProof) -> PasskeyAssertion;
+    fn create_passkey(action: &OwnerAction, proof: OwnerProof) -> PasskeyCreated;
+    fn record_fill(id: u64, origin: &str) -> ();
+}
+
+/// Validate the page, vault target and WebAuthn client data before an owner check.
+pub(crate) fn prepare(
+    session: &impl BrowserRead,
+    state: VaultState,
+    command: Command,
+    client: BrowserClient,
+) -> Prepared {
+    let answer = Prepared::Reply;
+    let op = match command {
+        Command::Status => return answer(status(state)),
+        Command::Logins { url } => return answer(logins(client, session, state, &url, None)),
+        Command::Suggestions { url, username } => {
+            return answer(logins(client, session, state, &url, Some(&username)));
+        }
+        Command::Fill { url, item } => match client.page(state, &url).and_then(|page| {
             session
                 .page_login(item, &page)
                 .map(|login| (page, login))
@@ -390,7 +501,7 @@ pub(crate) fn intake(
             item,
             username,
             password,
-        } => match page_of(session, &url).and_then(|page| {
+        } => match client.page(state, &url).and_then(|page| {
             session
                 .page_login_update_target(item, &page, &username)
                 .map(|(login, revision)| (page, login, revision))
@@ -411,7 +522,7 @@ pub(crate) fn intake(
             title,
             username,
             password,
-        } => match new_login(session, &url, &username) {
+        } => match new_login(client, session, state, &url, &username) {
             Ok(page) => BrowserOp::Save {
                 title,
                 username,
@@ -426,7 +537,7 @@ pub(crate) fn intake(
             username,
             length,
             symbols,
-        } => match new_login(session, &url, &username) {
+        } => match new_login(client, session, state, &url, &username) {
             Ok(page) => BrowserOp::Create {
                 title,
                 username,
@@ -436,7 +547,7 @@ pub(crate) fn intake(
             },
             Err(error) => return answer(error.into()),
         },
-        Command::FillCode { url, item, field } => match page_of(session, &url).and_then(|page| {
+        Command::FillCode { url, item, field } => match client.page(state, &url).and_then(|page| {
             session
                 .page_code(item, &page, field.as_deref())
                 .map(|code| (page, code))
@@ -450,25 +561,27 @@ pub(crate) fn intake(
             },
             Err(error) => return answer(error.into()),
         },
-        Command::PasskeyGet(request) => match passkey_get(session, &request) {
+        Command::PasskeyGet(request) => match passkey_get(client, session, state, &request) {
             Ok(op) => op,
             Err(error) => return answer(error.into()),
         },
-        Command::PasskeyCreate(request) => match passkey_create(session, &request) {
+        Command::PasskeyCreate(request) => match passkey_create(client, session, state, &request) {
             Ok(op) => op,
             Err(error) => return answer(error.into()),
         },
+        _ => unreachable!("only vault commands reach browser preparation"),
     };
-    Intake::Card(Box::new(BrowserCard {
-        op,
-        reply: Some(reply),
-        gone,
-        deadline,
-    }))
+    Prepared::Confirm(Box::new(op))
 }
 
-fn logins(session: &OwnerSession, url: &str, username: Option<&str>) -> Response {
-    let page = match page_of(session, url) {
+fn logins(
+    client: BrowserClient,
+    session: &impl BrowserRead,
+    state: VaultState,
+    url: &str,
+    username: Option<&str>,
+) -> Response {
+    let page = match client.page(state, url) {
         Ok(page) => page,
         Err(error) => return error.into(),
     };
@@ -506,8 +619,14 @@ fn logins(session: &OwnerSession, url: &str, username: Option<&str>) -> Response
 
 /// The page of a new login. A login with the same username for the page answers
 /// `exists` before any card, as in the window.
-fn new_login(session: &OwnerSession, url: &str, username: &str) -> Result<Page, WireError> {
-    let page = page_of(session, url)?;
+fn new_login(
+    client: BrowserClient,
+    session: &impl BrowserRead,
+    state: VaultState,
+    url: &str,
+    username: &str,
+) -> Result<Page, WireError> {
+    let page = client.page(state, url)?;
     match session.login_with_username(&page, username) {
         Ok(None) => Ok(page),
         Ok(Some(existing)) => Err(WireError::new(
@@ -532,10 +651,12 @@ fn prf_input(values: &PasskeyPrfValues) -> PasskeyPrfInput {
 /// One assertion: the client data is checked and hashed first. No passkey for the
 /// relying party answers `no_match` without a card.
 fn passkey_get(
-    session: &OwnerSession,
+    client: BrowserClient,
+    session: &impl BrowserRead,
+    state: VaultState,
     request: &PasskeyGetRequest,
 ) -> Result<BrowserOp, WireError> {
-    unlocked(session)?;
+    client.unlocked(state, true)?;
     let client = webauthn::client_data(
         &request.rid,
         &request.origin,
@@ -586,10 +707,12 @@ fn passkey_get(
 /// ES256 answers `unsupported` without a card. An excluded credential answers
 /// `excluded` only after the owner check, as in the window.
 fn passkey_create(
-    session: &OwnerSession,
+    client_kind: BrowserClient,
+    session: &impl BrowserRead,
+    state: VaultState,
     request: &PasskeyCreateRequest,
 ) -> Result<BrowserOp, WireError> {
-    unlocked(session)?;
+    client_kind.unlocked(state, true)?;
     let client = webauthn::client_data(
         &request.rid,
         &request.origin,
@@ -605,15 +728,15 @@ fn passkey_create(
             "The site asks for a passkey type that Apassy does not make.",
         ));
     }
-    let user_name = page_text(&request.user_name);
-    let user_display_name = page_text(&request.user_display_name);
+    let user_name = client_kind.page_text(&request.user_name);
+    let user_display_name = client_kind.page_text(&request.user_display_name);
     if user_name.is_empty() {
         return Err(WireError::new(
             "bad_request",
             "A new passkey needs the name of the account.",
         ));
     }
-    let title = match page_text(&request.title) {
+    let title = match client_kind.page_text(&request.title) {
         title if title.is_empty() => client.rp_id.clone(),
         title => title,
     };
@@ -929,7 +1052,7 @@ impl BrowserOp {
 
 /// The PRF outputs and the largeBlob result of an assertion, for the browser. A read
 /// without a stored blob has no entry.
-pub(crate) fn extension_results(
+fn extension_results(
     assertion: &PasskeyAssertion,
 ) -> (Option<PasskeyPrfResults>, Option<PasskeyLargeBlobResult>) {
     let prf = assertion.prf.as_ref().map(|output| PasskeyPrfResults {
@@ -951,6 +1074,40 @@ pub(crate) fn extension_results(
     (prf, large_blob)
 }
 
+pub(crate) fn passkey_signed(echo: &Echo, assertion: &PasskeyAssertion) -> Response {
+    let (prf, large_blob) = extension_results(assertion);
+    Response::ok(
+        "Signed.",
+        Data::Passkey {
+            rid: echo.rid.clone(),
+            credential_id: webauthn::encode_bytes(&assertion.credential_id),
+            user_handle: webauthn::encode_bytes(&assertion.user_handle),
+            authenticator_data: webauthn::encode_bytes(&assertion.authenticator_data),
+            signature: webauthn::encode_bytes(&assertion.signature),
+            client_data_json: echo.client_data_json.clone(),
+            algorithm: assertion.algorithm,
+            prf,
+            large_blob,
+        },
+    )
+}
+
+pub(crate) fn passkey_created(echo: &Echo, created: &PasskeyCreated) -> Response {
+    Response::ok(
+        "Created.",
+        Data::PasskeyCreated {
+            rid: echo.rid.clone(),
+            item: created.item_id,
+            credential_id: webauthn::encode_bytes(&created.credential_id),
+            attestation_object: webauthn::encode_bytes(&created.attestation_object),
+            authenticator_data: webauthn::encode_bytes(&created.authenticator_data),
+            public_key_spki: webauthn::encode_bytes(&created.public_key_spki),
+            algorithm: created.algorithm,
+            client_data_json: echo.client_data_json.clone(),
+        },
+    )
+}
+
 /// Do what the passed check allows, and answer the browser. Returns the text for the
 /// terminal. The proof is used up, also on a failure.
 pub(crate) fn complete(
@@ -964,20 +1121,61 @@ pub(crate) fn complete(
         drop(proof);
         return "The browser stopped waiting. Nothing was filled, signed or saved.".to_owned();
     }
-    let refused = |card: &mut BrowserCard, code: &str, message: String| {
-        let code = match code {
-            "excluded" | "unsupported" | "exists" | "not_found" | "no_match" => code,
-            _ => "refused",
+    let reply = &mut card.reply;
+    let deadline = card.deadline;
+    let gone = &card.gone;
+    finish_operation(
+        session,
+        &mut card.op,
+        action,
+        proof,
+        BrowserClient::Terminal,
+        |response| {
+            if response.ok && (gone.is_set() || Instant::now() >= deadline) {
+                return false;
+            }
+            reply
+                .take()
+                .is_some_and(|reply| reply.send(response).is_ok())
+        },
+    )
+}
+
+pub(crate) fn finish_operation(
+    session: &mut impl BrowserWrite,
+    op: &mut BrowserOp,
+    action: &OwnerAction,
+    proof: crate::broker::approvals::OwnerProof,
+    client: BrowserClient,
+    mut send: impl FnMut(Response) -> bool,
+) -> String {
+    let refused =
+        |send: &mut dyn FnMut(Response) -> bool, op: &BrowserOp, code: &str, message: String| {
+            let code = match (client, op, code) {
+                (
+                    BrowserClient::Terminal,
+                    _,
+                    "excluded" | "unsupported" | "exists" | "not_found" | "no_match",
+                ) => code,
+                #[cfg(feature = "host")]
+                (BrowserClient::App, BrowserOp::Update { .. }, _) => code,
+                #[cfg(feature = "host")]
+                (
+                    BrowserClient::App,
+                    BrowserOp::Sign { .. } | BrowserOp::Make { .. },
+                    "excluded" | "unsupported",
+                ) => code,
+                _ => "refused",
+            };
+            send(Response::error(code, message.clone()));
+            format!("Refused: {message}")
         };
-        card.send(Response::error(code, message.clone()));
-        format!("Refused: {message}")
-    };
-    match &mut card.op {
+    match op {
         BrowserOp::Fill { item, page, .. } => {
             let (item, page) = (*item, page.clone());
             match session.fill_login(item, &page, proof) {
                 Ok(mut values) => {
-                    let delivered = card.send(Response::ok(
+                    let delivered = send(Response::ok(
                         "Login values sent to the browser. The extension checks the form before filling.",
                         Data::Fill {
                             item,
@@ -995,7 +1193,7 @@ pub(crate) fn complete(
                         page.host()
                     )
                 }
-                Err(err) => refused(card, err.code, err.message),
+                Err(err) => refused(&mut send, op, err.code, err.message),
             }
         }
         BrowserOp::Update {
@@ -1011,7 +1209,7 @@ pub(crate) fn complete(
             let password = std::mem::replace(password, SecretText::new(String::new()));
             match session.update_page_login(item, revision, &username, password, &page, proof) {
                 Ok(item) => {
-                    if card.send(Response::ok(
+                    if send(Response::ok(
                         "Updated in Apassy.",
                         Data::Updated {
                             item,
@@ -1024,7 +1222,7 @@ pub(crate) fn complete(
                         "The password is updated in Apassy, but the browser stopped waiting for the answer.".to_owned()
                     }
                 }
-                Err(err) => refused(card, err.code, err.message),
+                Err(err) => refused(&mut send, op, err.code, err.message),
             }
         }
         BrowserOp::Save {
@@ -1037,13 +1235,13 @@ pub(crate) fn complete(
             let password = std::mem::replace(password, SecretText::new(String::new()));
             match session.save_login(&title, &username, password, &page, proof) {
                 Ok(item) => {
-                    if card.send(Response::ok("Saved.", Data::Saved { item })) {
+                    if send(Response::ok("Saved.", Data::Saved { item })) {
                         format!("The login \"{}\" is saved.", page_text(&title))
                     } else {
                         "The login is saved in Apassy, but the browser stopped waiting for the answer.".to_owned()
                     }
                 }
-                Err(err) => refused(card, err.code, err.message),
+                Err(err) => refused(&mut send, op, err.code, err.message),
             }
         }
         BrowserOp::Create {
@@ -1062,7 +1260,7 @@ pub(crate) fn complete(
             );
             match session.create_login(&title, &username, &page, length, symbols, proof) {
                 Ok((item, mut values)) => {
-                    let delivered = card.send(Response::ok(
+                    let delivered = send(Response::ok(
                         "Login values sent to the browser. The extension checks the form before filling.",
                         Data::Fill {
                             item,
@@ -1084,7 +1282,7 @@ pub(crate) fn complete(
                         )
                     }
                 }
-                Err(err) => refused(card, err.code, err.message),
+                Err(err) => refused(&mut send, op, err.code, err.message),
             }
         }
         BrowserOp::Code {
@@ -1093,7 +1291,7 @@ pub(crate) fn complete(
             let (item, field, page) = (*item, field.clone(), page.clone());
             match session.fill_code(item, &field, &page, proof) {
                 Ok(mut code) => {
-                    let delivered = card.send(Response::ok(
+                    let delivered = send(Response::ok(
                         "Filled.",
                         Data::Code {
                             item,
@@ -1108,66 +1306,31 @@ pub(crate) fn complete(
                     let _ = session.record_fill(item, &page.origin());
                     "The one-time code is filled in your browser.".to_owned()
                 }
-                Err(err) => refused(card, err.code, err.message),
+                Err(err) => refused(&mut send, op, err.code, err.message),
             }
         }
-        BrowserOp::Sign { echo, .. } => {
-            let (rid, client_data_json) = (echo.rid.clone(), echo.client_data_json.clone());
-            match session.sign_passkey(action, proof) {
-                Ok(assertion) => {
-                    let stored =
-                        matches!(assertion.large_blob, Some(LargeBlobResult::Written(true)));
-                    let (prf, large_blob) = extension_results(&assertion);
-                    let delivered = card.send(Response::ok(
-                        "Signed.",
-                        Data::Passkey {
-                            rid,
-                            credential_id: webauthn::encode_bytes(&assertion.credential_id),
-                            user_handle: webauthn::encode_bytes(&assertion.user_handle),
-                            authenticator_data: webauthn::encode_bytes(
-                                &assertion.authenticator_data,
-                            ),
-                            signature: webauthn::encode_bytes(&assertion.signature),
-                            client_data_json,
-                            algorithm: assertion.algorithm,
-                            prf,
-                            large_blob,
-                        },
-                    ));
-                    match (delivered, stored) {
+        BrowserOp::Sign { echo, .. } => match session.sign_passkey(action, proof) {
+            Ok(assertion) => {
+                let stored = matches!(assertion.large_blob, Some(LargeBlobResult::Written(true)));
+                let delivered = send(passkey_signed(echo, &assertion));
+                match (delivered, stored) {
                         (true, _) => "You are signed in with a passkey from Apassy.".to_owned(),
                         (false, true) => "The browser stopped waiting. The page got no passkey. The data the page sent is stored with the passkey.".to_owned(),
                         (false, false) => "The browser stopped waiting. The page got no passkey.".to_owned(),
                     }
-                }
-                Err(err) => refused(card, err.code, err.message),
             }
-        }
-        BrowserOp::Make { echo, .. } => {
-            let (rid, client_data_json) = (echo.rid.clone(), echo.client_data_json.clone());
-            match session.create_passkey(action, proof) {
-                Ok(created) => {
-                    if card.send(Response::ok(
-                        "Created.",
-                        Data::PasskeyCreated {
-                            rid,
-                            item: created.item_id,
-                            credential_id: webauthn::encode_bytes(&created.credential_id),
-                            attestation_object: webauthn::encode_bytes(&created.attestation_object),
-                            authenticator_data: webauthn::encode_bytes(&created.authenticator_data),
-                            public_key_spki: webauthn::encode_bytes(&created.public_key_spki),
-                            algorithm: created.algorithm,
-                            client_data_json,
-                        },
-                    )) {
-                        "The new passkey is saved in Apassy.".to_owned()
-                    } else {
-                        "The new passkey is saved in Apassy, but the page did not get it. Remove it, or sign in and add the passkey again.".to_owned()
-                    }
+            Err(err) => refused(&mut send, op, err.code, err.message),
+        },
+        BrowserOp::Make { echo, .. } => match session.create_passkey(action, proof) {
+            Ok(created) => {
+                if send(passkey_created(echo, &created)) {
+                    "The new passkey is saved in Apassy.".to_owned()
+                } else {
+                    "The new passkey is saved in Apassy, but the page did not get it. Remove it, or sign in and add the passkey again.".to_owned()
                 }
-                Err(err) => refused(card, err.code, err.message),
             }
-        }
+            Err(err) => refused(&mut send, op, err.code, err.message),
+        },
     }
 }
 
@@ -1369,5 +1532,66 @@ mod tests {
             assert!(inbox.try_recv().is_err(), "{name} reached the service");
         }
         drop(handle);
+    }
+}
+
+/// Process-local input for Debug Rust tests. The socket always runs its platform
+/// peer check. Only this in-process sender can inject an already checked envelope.
+#[cfg(all(feature = "host", debug_assertions))]
+pub struct BrowserFixture {
+    socket: std::path::PathBuf,
+    send: Sender<crate::owner::socket::WireEnvelope<crate::host::browser::BrowserWire>>,
+}
+
+#[cfg(all(feature = "host", debug_assertions))]
+type FixtureInbox = std::sync::mpsc::Receiver<
+    crate::owner::socket::WireEnvelope<crate::host::browser::BrowserWire>,
+>;
+
+#[cfg(all(feature = "host", debug_assertions))]
+static FIXTURES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, FixtureInbox>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(all(feature = "host", debug_assertions))]
+pub(crate) fn take_fixture(socket: &std::path::Path) -> Option<FixtureInbox> {
+    FIXTURES.lock().ok()?.remove(socket)
+}
+
+#[cfg(all(feature = "host", debug_assertions))]
+impl BrowserFixture {
+    pub fn new(dir: &tempfile::TempDir) -> Option<Self> {
+        let socket = dir.path().join("browser.sock");
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut fixtures = FIXTURES.lock().ok()?;
+        let std::collections::btree_map::Entry::Vacant(slot) = fixtures.entry(socket.clone())
+        else {
+            return None;
+        };
+        slot.insert(receive);
+        Some(Self { socket, send })
+    }
+
+    pub fn ask(
+        &self,
+        line: &[u8],
+    ) -> Result<(PeerGone, std::sync::mpsc::Receiver<Response>), Response> {
+        use crate::host::browser::BrowserWire;
+        let request = BrowserWire::parse(line)?;
+        request
+            .peer_checked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let gone = request.gone.clone();
+        let (reply, result) = std::sync::mpsc::channel();
+        self.send
+            .send(crate::owner::socket::Envelope { request, reply })
+            .map_err(|_| Response::error("stopped", "The test browser inbox is closed."))?;
+        Ok((gone, result))
+    }
+}
+
+#[cfg(all(feature = "host", debug_assertions))]
+impl Drop for BrowserFixture {
+    fn drop(&mut self) {
+        let _ = take_fixture(&self.socket);
     }
 }

@@ -52,8 +52,10 @@ use crate::native::{AuthCancel, Biometry, CancelOnDrop};
 use crate::questions::{Choice, RemoteEnvironment};
 use crate::vault::answers::AnswerDuration;
 
+#[cfg(test)]
+pub(crate) use crate::host::service_request::NO_ACCOUNT;
 use crate::host::service_request::dialog_cut;
-pub(crate) use crate::host::service_request::{NO_ACCOUNT, page_text};
+pub(crate) use crate::host::service_request::page_text;
 pub use crate::host::service_request::{
     OwnerRequest, PasskeyAccount, PasskeyRequest, PasskeyRequestExtensions, VariableBinding,
 };
