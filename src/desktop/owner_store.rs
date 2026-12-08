@@ -603,6 +603,34 @@ impl OwnerWorker {
         Ok(read(&vault))
     }
 
+    pub(crate) fn cli_code_field(&self, id: u64) -> ModelResult<String> {
+        self.0.cli_code_field(id)
+    }
+
+    pub(crate) fn cli_code_at(
+        &mut self,
+        id: u64,
+        field: &str,
+        copy: bool,
+        proof: OwnerProof,
+        unix: u64,
+    ) -> ModelResult<OtpCode> {
+        self.0.cli_code_at(id, field, copy, proof, unix)
+    }
+
+    pub(crate) fn export_decisions_checked(&self, proof: OwnerProof) -> ModelResult<String> {
+        self.0.export_decisions_checked(proof)
+    }
+
+    pub(crate) fn register_setup_agent_checked(
+        &mut self,
+        name: &str,
+        show_all: bool,
+        proof: OwnerProof,
+    ) -> ModelResult<(AgentSummary, AgentToken)> {
+        self.0.register_setup_agent_checked(name, show_all, proof)
+    }
+
     worker_methods! { [&] self;
         fn search(query: &str) -> Vec<OwnerSummary>;
         fn details(id: u64) -> OwnerDetails;
@@ -970,7 +998,7 @@ impl OwnerSession {
     /// All decisions as JSON Lines (`docs/operations/learning.md`). They have commands
     /// and user requests, but no secret value.
     // The window and its owner command line only (`owner.sock`).
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn export_decisions_checked(&self, proof: OwnerProof) -> ModelResult<String> {
         self.unlocked_for(proof, &OwnerAction::ExportDecisions)?
             .export_decisions_jsonl()
@@ -1296,7 +1324,7 @@ impl OwnerSession {
     }
 
     // The window and its owner command line only (`owner.sock`).
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn cli_code_field(&self, id: u64) -> ModelResult<String> {
         self.unlocked()?
             .code_field(id)
@@ -1305,7 +1333,7 @@ impl OwnerSession {
     }
 
     // The window and its owner command line only (`owner.sock`).
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn cli_code_at(
         &mut self,
         id: u64,
@@ -1499,7 +1527,7 @@ impl OwnerSession {
     }
 
     // The window and its owner command line only (`owner.sock`).
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn register_setup_agent_checked(
         &mut self,
         name: &str,
@@ -1541,7 +1569,7 @@ impl OwnerSession {
     }
 
     // The window and its owner command line only (`owner.sock`).
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn register_agent_checked(
         &mut self,
         name: &str,
