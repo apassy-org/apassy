@@ -73,6 +73,7 @@ struct MainWindow: View {
                 .interactiveDismissDisabled()
         }
         .modifier(SharingSheets(session: model))
+        .safeAreaInset(edge: .top, spacing: 0) { if model.session?.state == .unlocked { NoticesRoot() } }
         .alert("Apassy", isPresented: showError) {
             Button("Dismiss", role: .cancel) { model.clearError() }
         } message: {
