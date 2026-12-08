@@ -9,11 +9,9 @@ mod owner_diagnostics;
 
 /// Whether the window build sends this command to the node.
 pub fn is_node_command(args: &[String]) -> bool {
-    match args.first().map(String::as_str) {
-        Some("serve" | "up" | "pair" | "team") => true,
-        Some("status" | "doctor") => cfg!(target_os = "linux"),
-        _ => false,
-    }
+    let command = args.first().map(String::as_str);
+    matches!(command, Some("serve" | "up" | "pair" | "team"))
+        || (cfg!(target_os = "linux") && matches!(command, Some("status" | "doctor")))
 }
 
 /// Run a command and return its exit code. `None` lets the caller start its window.
