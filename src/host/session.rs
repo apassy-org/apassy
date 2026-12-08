@@ -116,6 +116,7 @@ impl Host {
         };
         // Wait until the store completes before a setting read can see the new item.
         self.session.unlock(&passphrase)?;
+        self.notices().set_epoch(self.session.epoch());
         (self.waker)(Topic::Session);
         let setup =
             unlock::turn_on(&helper, &self.session.shared_vault(), passphrase).map_err(|err| {
@@ -162,6 +163,7 @@ impl Host {
     pub fn unlock_vault(&mut self, passphrase: &str) -> ModelResult<()> {
         let was_locked = self.session.is_locked();
         let result = self.session.unlock(passphrase);
+        self.notices().set_epoch(self.session.epoch());
         if result.is_ok() {
             self.refresh_touch_id_setting();
         }
@@ -315,6 +317,7 @@ impl Host {
         drop(key);
         match result {
             Ok(()) => {
+                self.notices().set_epoch(self.session.epoch());
                 if let Some((account_key, epoch)) = account_key.zip(self.session.epoch()) {
                     let connect = self.connect_session();
                     connect.offer_key(account_key);

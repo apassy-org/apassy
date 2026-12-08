@@ -239,6 +239,7 @@ fn topic_name(topic: Topic) -> &'static str {
         Topic::Updates => "updates",
         Topic::Settings => "settings",
         Topic::Cards => "cards",
+        Topic::Notices => "notices",
         Topic::Remote => "remote",
         Topic::Tools => "tools",
         Topic::Review => "review",
