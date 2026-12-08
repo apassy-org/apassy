@@ -102,12 +102,14 @@ struct MenuWindowView: View {
     }
 
     private func requestRow(_ question: Question) -> some View {
-        let title = ([question.agent] + question.credentials).joined(separator: " · ")
-        let subtitle = [question.projectText, question.action].filter { !$0.isEmpty }.joined(separator: " · ")
+        let card = question.card
+        let title = card?.title ?? ([question.agent] + question.credentials).joined(separator: " · ")
+        let subtitle = card?.device.map { "Request from \($0)" }
+            ?? [question.projectText, question.action].filter { !$0.isEmpty }.joined(separator: " · ")
         return HStack(spacing: DS.s3) {
-            Tile(icon: "terminal", size: 28)
+            Tile(icon: card?.source.icon ?? "terminal", size: 28)
             VStack(alignment: .leading, spacing: 0) {
-                Text(title).font(.system(size: 13, weight: .medium)).lineLimit(2)
+                Text(verbatim: title).font(.system(size: 13, weight: .medium)).lineLimit(2)
                 if !subtitle.isEmpty {
                     Text(subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -116,7 +118,7 @@ struct MenuWindowView: View {
                 }
             }
             Spacer()
-            Button("Answer…") { summon(question.id) }
+            Button(card?.readOnly == true ? "View" : "Answer…") { summon(question.id) }
                 .buttonStyle(.borderedProminent)
         }
         .padding(.horizontal, DS.s2)
