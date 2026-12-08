@@ -980,17 +980,7 @@ pub(crate) fn refused_copy(status: &UiStatus) -> bool {
     ))
 }
 
-/// Whether `status` is a refusal of a head whose signer the policy does not hold: the
-/// device list is checked ([`SyncError::ChecksDeviceList`]), or a fresh list still refused
-/// it ([`SyncError::UnknownSigner`], or a damaged copy for the current head itself).
-/// Shared Vaults keys its quiet time on it, with the head of `RelaySync::unlisted_head`.
-pub(crate) fn is_unlisted_signer(status: &UiStatus) -> bool {
-    matches!(status, UiStatus::Damaged)
-        || matches!(status, UiStatus::Problem(text) if matches!(
-            problem(text),
-            Some(SyncError::ChecksDeviceList | SyncError::UnknownSigner)
-        ))
-}
+pub(crate) use crate::host::connect_account::shared::is_unlisted_signer;
 
 #[cfg(test)]
 fn connect_tag(state: ConnectState) -> (&'static str, Tone) {
