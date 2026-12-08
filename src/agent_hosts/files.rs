@@ -1,6 +1,6 @@
 //! Snapshots and atomic replacements for agent host configuration files.
 
-use std::fs::{self, Metadata, Permissions};
+use std::fs::{self, File, Metadata, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ pub(super) struct Snapshot {
 }
 
 struct Original {
+    file: File,
     bytes: Zeroizing<Vec<u8>>,
     metadata: Metadata,
 }
@@ -63,9 +64,16 @@ fn read_original(path: &Path) -> io::Result<Option<Original>> {
     let mut bytes = Zeroizing::new(Vec::new());
     file.read_to_end(&mut bytes)?;
     if file_stamp(&metadata) != file_stamp(&file.metadata()?) {
-        return Err(io::Error::other("The file changed during the read."));
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "The file changed during the read.",
+        ));
     }
-    Ok(Some(Original { bytes, metadata }))
+    Ok(Some(Original {
+        file,
+        bytes,
+        metadata,
+    }))
 }
 
 // Resolve the target without requiring a new file or its parent to exist yet.
@@ -117,8 +125,14 @@ impl Snapshot {
                 SetupError::new("The host configuration is not a regular file.").at_stage(stage),
             );
         }
-        let original =
-            read_original(&target).map_err(|error| SetupError::from(error).at_stage(stage))?;
+        let original = read_original(&target).map_err(|error| {
+            let code = if error.kind() == io::ErrorKind::WouldBlock {
+                "config_changed"
+            } else {
+                stage
+            };
+            SetupError::from(error).at_stage(code)
+        })?;
         Ok(Self {
             path,
             target,
@@ -175,25 +189,54 @@ impl Snapshot {
     }
 }
 
-fn save_backup(temp: NamedTempFile, backup: &Path) -> io::Result<()> {
+fn save_backup(temp: NamedTempFile, backup: &Path) -> io::Result<Option<FileStamp>> {
     match temp.persist_noclobber(backup) {
-        Ok(_) => Ok(()),
+        Ok(file) => Ok(Some(file_stamp(&file.metadata()?))),
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-            let meta = fs::symlink_metadata(backup)?;
-            if meta.is_file() && meta.mode() & 0o777 == 0o600 {
-                Ok(())
-            } else {
-                Err(io::Error::other(
-                    "The existing configuration copy is not a private file.",
-                ))
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+                )
+                .open(backup)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.uid() != rustix::process::geteuid().as_raw() {
+                return Err(io::Error::other(
+                    "The existing configuration copy is not a regular file owned by you.",
+                ));
             }
+            if meta.mode() & 0o7777 != 0o600 {
+                file.set_permissions(Permissions::from_mode(0o600))?;
+            }
+            Ok(None)
         }
         Err(error) => Err(error.error),
     }
 }
 
-fn replacement(parent: &Path, bytes: &[u8], mode: u32) -> io::Result<NamedTempFile> {
+fn replacement(
+    parent: &Path,
+    bytes: &[u8],
+    mode: u32,
+    original: Option<&File>,
+) -> io::Result<NamedTempFile> {
     let mut temp = NamedTempFile::new_in(parent)?;
+    #[cfg(target_os = "macos")]
+    if let Some(original) = original {
+        use std::io::Seek;
+        use std::os::fd::AsRawFd;
+
+        // On macOS fs::copy to an existing regular file uses fcopyfile with
+        // COPYFILE_ALL, which includes COPYFILE_XATTR and COPYFILE_ACL. Use the
+        // open descriptor as the source, so a change of path cannot change it.
+        let mut source_file = original;
+        source_file.rewind()?;
+        let source = Path::new("/dev/fd").join(original.as_raw_fd().to_string());
+        fs::copy(source, temp.path())?;
+        temp.as_file().set_len(0)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = original;
     temp.write_all(bytes)?;
     temp.as_file()
         .set_permissions(Permissions::from_mode(mode))?;
@@ -206,6 +249,7 @@ pub(super) struct Change {
     file: Option<NamedTempFile>,
     stamp: Option<FileStamp>,
     backup: Option<NamedTempFile>,
+    saved_backup: Option<FileStamp>,
     stage: &'static str,
 }
 
@@ -224,6 +268,7 @@ impl Change {
             file: None,
             stamp: None,
             backup: None,
+            saved_backup: None,
             stage,
         };
         let parent = change.snapshot.target.parent().expect("file parent");
@@ -235,7 +280,8 @@ impl Change {
                 return Err(SetupError::new("The host file is read-only.").at_stage(stage));
             }
             if backup {
-                change.backup = Some(replacement(parent, &old.bytes, 0o600).map_err(stage_error)?);
+                change.backup =
+                    Some(replacement(parent, &old.bytes, 0o600, None).map_err(stage_error)?);
                 old.metadata.mode() & 0o7777
             } else {
                 mode
@@ -244,8 +290,18 @@ impl Change {
             mode
         };
         fs::create_dir_all(parent).map_err(stage_error)?;
-        change.file = Some(replacement(parent, bytes, mode).map_err(stage_error)?);
+        let original = change
+            .snapshot
+            .original
+            .as_ref()
+            .filter(|_| backup)
+            .map(|old| &old.file);
+        change.file = Some(replacement(parent, bytes, mode, original).map_err(stage_error)?);
         Ok(change)
+    }
+
+    pub(super) fn verify(&self) -> Result<(), SetupError> {
+        self.snapshot.verify()
     }
 
     fn apply(&mut self) -> Result<(), SetupError> {
@@ -255,7 +311,8 @@ impl Change {
             return Ok(());
         };
         if let Some(backup) = self.backup.take() {
-            save_backup(backup, &self.snapshot.backup_path()).map_err(write_error)?;
+            self.saved_backup =
+                save_backup(backup, &self.snapshot.backup_path()).map_err(write_error)?;
             self.snapshot.verify()?;
         }
         // A newly created path can use an exclusive install. Existing paths use
@@ -276,23 +333,33 @@ impl Change {
     }
 
     fn rollback(&self) -> io::Result<()> {
-        let Some(stamp) = &self.stamp else {
-            return Ok(());
-        };
         let path = &self.snapshot.target;
-        if file_stamp(&fs::symlink_metadata(path)?) != *stamp {
-            return Err(io::Error::other("The host file changed after the write."));
+        if let Some(stamp) = &self.stamp {
+            if file_stamp(&fs::symlink_metadata(path)?) != *stamp {
+                return Err(io::Error::other("The host file changed after the write."));
+            }
+            if let Some(old) = &self.snapshot.original {
+                let temp = replacement(
+                    path.parent().expect("file parent"),
+                    &old.bytes,
+                    old.metadata.mode() & 0o7777,
+                    Some(&old.file),
+                )?;
+                fs::rename(temp.path(), path)?;
+            } else {
+                fs::remove_file(path)?;
+            }
         }
-        if let Some(old) = &self.snapshot.original {
-            let temp = replacement(
-                path.parent().expect("file parent"),
-                &old.bytes,
-                old.metadata.mode() & 0o7777,
-            )?;
-            fs::rename(temp.path(), path)
-        } else {
-            fs::remove_file(path)
+        if let Some(stamp) = &self.saved_backup {
+            let backup = self.snapshot.backup_path();
+            if file_stamp(&fs::symlink_metadata(&backup)?) != *stamp {
+                return Err(io::Error::other(
+                    "The configuration copy changed after the write.",
+                ));
+            }
+            fs::remove_file(backup)?;
         }
+        Ok(())
     }
 }
 

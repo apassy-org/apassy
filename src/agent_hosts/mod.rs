@@ -4,6 +4,7 @@ mod failure;
 #[cfg(feature = "vault")]
 mod files;
 mod health;
+mod json;
 mod kind;
 mod paths;
 pub mod write;

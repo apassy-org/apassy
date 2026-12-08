@@ -360,7 +360,7 @@ fn run_cases(root: &Path) {
     fs::write(&config, &original).unwrap();
     client.finish(&check, "passed");
     let status = client.setup(&conflict["setup"], "failed");
-    assert_eq!(status["error"]["reason"], "config_changed");
+    assert_eq!(status["error"]["reason"], "config_conflict");
     assert_eq!(fs::read(&config).unwrap(), original);
     assert_eq!(client.ok(json!({"op":"agents"}))["agents"], json!([]));
     fs::remove_file(&config).unwrap();
@@ -611,6 +611,20 @@ fn configuration_cases(root: &Path) {
     use apassy::agent_hosts::{SetupHost, SetupPaths, write};
     use apassy::owner::wire::SecretText;
 
+    let from_env = SetupPaths::from_env().unwrap();
+    let sentinel = root.join("sentinel");
+    assert_eq!(
+        from_env.config_files(SetupHost::Claude),
+        (
+            sentinel.join(".claude.json"),
+            sentinel.join("settings.json")
+        )
+    );
+    assert_eq!(
+        from_env.config_files(SetupHost::Codex),
+        (sentinel.join("config.toml"), sentinel.join("hooks.json"))
+    );
+
     for (host, setup, before, after) in [
         (
             "claude_code",
@@ -680,21 +694,30 @@ fn configuration_cases(root: &Path) {
         assert!(!backup_path(&hooks).exists());
         fs::write(&hooks, original_hooks).unwrap();
 
-        let id = add();
-        let check = client.check("agent_setup");
-        assert_eq!(client.ok(json!({"op":"session"}))["state"], "unlocked");
-        // Both TOML and JSON permit an extra newline. A concurrent change is
-        // refused even if the new configuration parses.
-        let changed = format!("{before}\n");
-        fs::write(&target, &changed).unwrap();
-        client.finish(&check, "passed");
-        assert_eq!(
-            client.setup(&id, "failed")["error"]["reason"],
-            "config_changed"
-        );
-        assert_eq!(fs::read_to_string(&target).unwrap(), changed);
-        assert!(!backup_path(&target).exists());
-        fs::write(&target, before).unwrap();
+        let legacy_copy = backup_path(&target);
+        let copy_contents = "Settings from before the first setup.\n";
+        fs::write(&legacy_copy, copy_contents).unwrap();
+        permissions(&legacy_copy, 0o644);
+        fs::create_dir_all(&paths.wrapper_dir).unwrap();
+        permissions(&paths.wrapper_dir, 0o755);
+        if setup == SetupHost::Claude {
+            assert!(
+                Command::new("/usr/bin/xattr")
+                    .args(["-w", "org.apassy.synthetic", "metadata check"])
+                    .arg(&target)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                Command::new("/bin/chmod")
+                    .args(["+a", "everyone allow read"])
+                    .arg(&target)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
 
         let connected = client.setup(&client.add(host, "passed"), "done");
         let agent = client.ok(json!({"op":"agent","id":connected["agent_id"]}));
@@ -708,7 +731,26 @@ fn configuration_cases(root: &Path) {
         assert_eq!(text.trim_end(), after.trim_end());
         assert_eq!(mode(&target), 0o640);
         assert_eq!(mode(&hooks), 0o644);
-        assert_eq!(fs::read_to_string(backup_path(&target)).unwrap(), before);
+        assert_eq!(mode(&paths.wrapper_dir), 0o700);
+        if setup == SetupHost::Claude {
+            let attribute = Command::new("/usr/bin/xattr")
+                .args(["-p", "org.apassy.synthetic"])
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(attribute.status.success());
+            assert_eq!(attribute.stdout, b"metadata check\n");
+            let acl = Command::new("/bin/ls")
+                .arg("-le")
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&acl.stdout).contains("everyone allow read"));
+        }
+        assert_eq!(
+            fs::read_to_string(backup_path(&target)).unwrap(),
+            copy_contents
+        );
         assert_eq!(
             fs::read_to_string(backup_path(&hooks)).unwrap(),
             original_hooks
@@ -720,13 +762,62 @@ fn configuration_cases(root: &Path) {
         let entries = hook_data["hooks"]["UserPromptSubmit"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0]["hooks"][0]["command"], "other-hook");
+        if host == "claude_code" {
+            let other_path = data.join("other.apassy");
+            let mut other = Vault::create(&other_path, PASS).unwrap();
+            other.unlock(PASS).unwrap();
+            let (other_agent, _) = other.register_agent("Different vault").unwrap();
+            assert_eq!(json!(other_agent.id), connected["agent_id"]);
+            drop(other);
+            let sidecar = paths.connection(setup);
+            let wrapper = paths.wrapper(setup, "mcp");
+            let first = [stamp(&sidecar), stamp(&wrapper)];
+            client.ok(json!({"op":"vault_open","path":other_path}));
+            client.ok(json!({"op":"unlock","passphrase":PASS}));
+            assert_eq!(
+                client.ok(json!({"op":"agent","id":other_agent.id}))["host"],
+                "other"
+            );
+            assert_eq!(
+                client.setup(&add(), "failed")["error"]["reason"],
+                "config_conflict"
+            );
+            assert_eq!([stamp(&sidecar), stamp(&wrapper)], first);
+            client.ok(json!({"op":"vault_open","path":vault_file}));
+            client.ok(json!({"op":"unlock","passphrase":PASS}));
+        }
         client.ok(json!({"op":"agent_remove","id":connected["agent_id"]}));
 
-        // Force a real second change. The first copies must stay intact.
+        // A change during the owner check, and another between staging the two
+        // settings files, both need to survive. No agent is registered until the
+        // new snapshot is ready. The interactive queue still answers session.
+        fs::write(&target, before).unwrap();
+        let id = add();
+        let check = client.check("agent_setup");
+        let add_foreign = |source: &str, key: &str| {
+            if setup == SetupHost::Claude {
+                source.replacen('{', &format!("{{\n  \"{key}\": true,"), 1)
+            } else {
+                format!("{source}\n# {key}\n")
+            }
+        };
+        let changed = add_foreign(before, "changedDuringCheck");
         fs::write(&target, &changed).unwrap();
-        fs::write(&hooks, format!("{original_hooks}\n")).unwrap();
-        let reconnected = client.setup(&client.add(host, "passed"), "done");
-        assert_eq!(fs::read_to_string(backup_path(&target)).unwrap(), before);
+        fs::write(home.join(".apassy-test-write-armed"), "").unwrap();
+        client.finish(&check, "passed");
+        let started = home.join(".apassy-test-write-started");
+        eventually(|| started.exists().then_some(()));
+        assert_eq!(client.ok(json!({"op":"session"}))["state"], "unlocked");
+        assert_eq!(client.ok(json!({"op":"agents"}))["agents"], json!([]));
+        fs::write(&target, add_foreign(&changed, "changedDuringWrite")).unwrap();
+        fs::remove_file(started).unwrap();
+        let reconnected = client.setup(&id, "done");
+        let edited = fs::read_to_string(&target).unwrap();
+        assert!(edited.contains("changedDuringCheck") && edited.contains("changedDuringWrite"));
+        assert_eq!(
+            fs::read_to_string(backup_path(&target)).unwrap(),
+            copy_contents
+        );
         assert_eq!(
             fs::read_to_string(backup_path(&hooks)).unwrap(),
             original_hooks
@@ -734,8 +825,8 @@ fn configuration_cases(root: &Path) {
         client.ok(json!({"op":"agent_remove","id":reconnected["agent_id"]}));
         drop(client);
 
-        // Model the output of the 0.5.23 CLI. It wrote a string ID and no
-        // native host field or sandbox evidence.
+        // Model CLI connections from earlier and later releases. Version is
+        // informational. CLI setup has no native host field or sandbox evidence.
         let mut vault = Vault::open(&vault_file).unwrap();
         vault.unlock(PASS).unwrap();
         let (legacy, token) = vault
@@ -746,6 +837,9 @@ fn configuration_cases(root: &Path) {
             })
             .unwrap();
         drop(vault);
+        fs::remove_file(paths.connection(setup)).unwrap();
+        fs::remove_file(paths.wrapper(setup, "mcp")).unwrap();
+        fs::remove_file(paths.wrapper(setup, "hook")).unwrap();
         write::stage_connection(
             &paths,
             setup,
@@ -764,19 +858,168 @@ fn configuration_cases(root: &Path) {
             paths.hook_receipt(setup),
             backup_path(&target),
         ];
-        let before = files.each_ref().map(stamp);
         let client = Client::new(&data, Some(&home), root, false);
         client.ok(json!({"op":"vault_open","path":vault_file}));
         client.ok(json!({"op":"unlock","passphrase":PASS}));
+        let add = || client.ok(json!({"op":"agent_add","host":host,"name":null}))["setup"].clone();
+        let identity = paths.connection(setup);
+        let mut connection: Value = serde_json::from_slice(&fs::read(&identity).unwrap()).unwrap();
+        for version in ["0.5.12", "0.5.23", "0.5.24"] {
+            connection["version"] = json!(version);
+            fs::write(&identity, connection.to_string()).unwrap();
+            let before = files.each_ref().map(stamp);
+            let list = client.ok(json!({"op":"agents"}));
+            assert_eq!(list["agents"][0]["state"], "ready");
+            assert_eq!(list["agents"][0]["host"], host);
+            assert_eq!(
+                client.ok(json!({"op":"agent","id":legacy.id}))["state"],
+                "ready"
+            );
+            assert_eq!(files.each_ref().map(stamp), before);
+        }
+
+        // Without a sidecar the numeric ID cannot identify a host. Show Other
+        // and leave both legacy wrappers untouched.
+        fs::remove_file(&identity).unwrap();
+        let stamp_without_identity = || {
+            files
+                .iter()
+                .filter(|path| **path != identity)
+                .map(stamp)
+                .collect::<Vec<_>>()
+        };
+        let before = stamp_without_identity();
         let list = client.ok(json!({"op":"agents"}));
-        assert_eq!(list["agents"][0]["state"], "ready");
-        assert_eq!(list["agents"][0]["host"], host);
+        assert_eq!(list["agents"][0]["host"], "other");
+        assert_ne!(list["agents"][0]["state"], "ready");
+        assert_eq!(stamp_without_identity(), before);
+        assert!(!identity.exists());
         assert_eq!(
-            client.ok(json!({"op":"agent","id":legacy.id}))["state"],
-            "ready"
+            client.setup(&add(), "failed")["error"]["reason"],
+            "config_conflict"
         );
-        assert_eq!(files.each_ref().map(stamp), before);
+        assert_eq!(stamp_without_identity(), before);
     }
+    invalid_settings_and_rollback(root);
+}
+
+fn invalid_settings_and_rollback(root: &Path) {
+    use apassy::agent_hosts::{SetupHost, SetupPaths};
+    use apassy::contracts::CredentialKind;
+
+    let home = root.join("failure-cases");
+    let data = home.join("vaults");
+    fs::create_dir_all(&data).unwrap();
+    let paths = SetupPaths::in_home(&home, root.join("bin"));
+    let (config, settings) = paths.config_files(SetupHost::Claude);
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let vault_path = data.join("blocked.apassy");
+    let mut vault = Vault::create(&vault_path, PASS).unwrap();
+    vault.unlock(PASS).unwrap();
+    vault
+        .add(apassy::vault::ItemDraft {
+            title: "Sandbox test".into(),
+            kind: CredentialKind::ApiKey,
+            notes: "An unrelated credential".into(),
+            tags: vec![],
+            fields: vec![],
+        })
+        .unwrap();
+    drop(vault);
+
+    let client = Client::new(&data, Some(&home), root, false);
+    client.ok(json!({"op":"vault_open","path":vault_path}));
+    client.ok(json!({"op":"unlock","passphrase":PASS}));
+    let add = || client.ok(json!({"op":"agent_add","host":"claude_code"}))["setup"].clone();
+
+    for target in [settings.parent().unwrap(), &home.join("does-not-exist")] {
+        std::os::unix::fs::symlink(target, &config).unwrap();
+        assert_eq!(
+            client.setup(&add(), "failed")["error"]["reason"],
+            "config_read"
+        );
+        assert_eq!(fs::read_link(&config).unwrap(), target);
+        assert!(!backup_path(&config).exists());
+        fs::remove_file(&config).unwrap();
+    }
+    for (path, body, problem) in [
+        (&config, r#"{"k":[],"k":{}}"#, "duplicate JSON key"),
+        (
+            &settings,
+            r#"{"nested":[{"k":true,"k":null}]}"#,
+            "duplicate JSON key",
+        ),
+        (
+            &config,
+            r#"{"foreign":1.1234567890123456789}"#,
+            "JSON number",
+        ),
+        (
+            &settings,
+            r#"{"foreign":18446744073709551617}"#,
+            "JSON number",
+        ),
+        (&config, r#"{"foreign":1e400}"#, "JSON number"),
+    ] {
+        fs::write(path, body).unwrap();
+        let before = stamp(path);
+        let error = client.setup(&add(), "failed")["error"].clone();
+        assert_eq!(error["reason"], "json_ambiguous");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains(problem)
+                && message.contains(path.file_name().unwrap().to_str().unwrap())
+        );
+        assert_eq!(stamp(path), before);
+        assert!(!backup_path(path).exists());
+        fs::remove_file(path).unwrap();
+    }
+    fs::write(&config, " \n ").unwrap();
+    fs::write(&settings, "").unwrap();
+    let unrelated = home.join("unrelated");
+    fs::write(&unrelated, "keep").unwrap();
+    let copy = backup_path(&config);
+    std::os::unix::fs::symlink(&unrelated, &copy).unwrap();
+    let id = client.add("claude_code", "passed");
+    assert_eq!(
+        client.setup(&id, "failed")["error"]["reason"],
+        "config_write"
+    );
+    assert_eq!(fs::read_link(&copy).unwrap(), unrelated);
+    assert_eq!(fs::read_to_string(&unrelated).unwrap(), "keep");
+    fs::remove_file(&copy).unwrap();
+
+    let id = client.add("claude_code", "passed");
+    assert!(
+        client.setup(&id, "failed")["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Sandbox test")
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), " \n ");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "");
+    assert!(!copy.exists() && !backup_path(&settings).exists());
+    assert!(!paths.connection(SetupHost::Claude).exists());
+
+    let next = data.join("next.apassy");
+    drop(Vault::create(&next, PASS).unwrap());
+    client.ok(json!({"op":"vault_open","path":next}));
+    client.ok(json!({"op":"unlock","passphrase":PASS}));
+    fs::write(&config, r#"{"updatedAheadOfSetup":true}"#).unwrap();
+    let id = client.add("claude_code", "passed");
+    client.setup(&id, "done");
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        r#"{"updatedAheadOfSetup":true}"#
+    );
+    assert_eq!(fs::read_to_string(backup_path(&settings)).unwrap(), "");
+
+    let (_, hooks) = paths.config_files(SetupHost::Codex);
+    fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+    fs::write(&hooks, " \n").unwrap();
+    let id = client.add("codex", "passed");
+    client.setup(&id, "done");
+    assert_eq!(fs::read_to_string(backup_path(&hooks)).unwrap(), " \n");
 }
 
 fn stamp(path: &PathBuf) -> (SystemTime, String) {

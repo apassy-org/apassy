@@ -123,12 +123,7 @@ pub fn managed_token(path: &Path, program: &Path) -> Result<Option<SecretText>, 
 
 pub fn claude_timeout(file: &Path, write: bool) -> Outcome {
     let text = read_optional_config(file)?;
-    let mut root: serde_json::Value = if text.trim().is_empty() {
-        serde_json::json!({})
-    } else {
-        serde_json::from_str(&text)
-            .map_err(|_| SetupError::new("Claude settings are not valid JSON."))?
-    };
+    let mut root = read_json(Some(&text), file, "hooks_invalid")?;
     if set_claude_timeout(&mut root)? && write {
         fs::write(
             file,
@@ -174,13 +169,7 @@ pub fn merge_hook_checked(
     write: bool,
 ) -> Result<bool, SetupError> {
     let mut root: serde_json::Value = match fs::read_to_string(file) {
-        Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text).map_err(|err| {
-            at_stage(
-                SetupError::new(format!("{} is not valid JSON ({err}).", file.display())),
-                "hooks_invalid",
-            )
-        })?,
-        Ok(_) => serde_json::json!({}),
+        Ok(text) => read_json(Some(&text), file, "hooks_invalid")?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
         Err(err) => return Err(at_stage(err.into(), "hooks_read")),
     };
@@ -301,21 +290,35 @@ pub fn claude_server_present(config: &Path, mcp_wrapper: &Path) -> Result<bool, 
     if text.trim().is_empty() {
         return Ok(false);
     }
-    let root = claude_config(Some(&text))?;
+    let root = read_json(Some(&text), config, "config_invalid")?;
     validate_claude_server(&root, mcp_wrapper)
 }
 
-fn claude_config(text: Option<&str>) -> Result<serde_json::Value, SetupError> {
-    text.map_or(Ok(serde_json::json!({})), |text| {
-        serde_json::from_str(text).map_err(|_| {
-            at_stage(
-                SetupError::new(
-                    "The Claude Code configuration is not valid JSON. Check Advanced setup.",
-                ),
-                "config_invalid",
-            )
-        })
-    })
+fn read_json(
+    text: Option<&str>,
+    path: &Path,
+    invalid: &'static str,
+) -> Result<serde_json::Value, SetupError> {
+    let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+        return Ok(serde_json::json!({}));
+    };
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    let ambiguous = |reason| {
+        SetupError::new(format!("{name} {reason} Correct the file, then try again."))
+            .at_stage("json_ambiguous")
+    };
+    let value = serde_json::from_str(text).map_err(|error| {
+        if error.to_string().starts_with("number out of range") {
+            ambiguous("has a JSON number that Apassy cannot save without changing it.")
+        } else {
+            SetupError::new(format!("{name} is not valid JSON.")).at_stage(invalid)
+        }
+    })?;
+    super::json::check(text).map_err(ambiguous)?;
+    Ok(value)
 }
 
 fn validate_claude_server(
@@ -550,18 +553,19 @@ pub(crate) fn stage_native(
     socket: Option<&Path>,
     settings: PreparedSettings,
     token: &SecretText,
-    identity: &str,
+    identity: (u64, &str),
     finish: impl FnOnce() -> Outcome,
 ) -> Outcome {
+    let (agent_id, vault_id) = identity;
     stage(
         paths,
         host.setup().expect("managed host"),
         &paths.program_dir.join("apassy-mcp"),
         &paths.program_dir.join("apassy-hook"),
         token,
-        Some(identity),
+        Some(&agent_id.to_string()),
         socket,
-        Some(host),
+        Some((host, vault_id)),
         settings,
         finish,
     )
@@ -595,6 +599,8 @@ impl SettingsPlan {
             true,
             "config_write",
         )?);
+        #[cfg(feature = "insecure-test-kdf")]
+        wait_for_test_write(self.confined_home.as_deref())?;
         changes.push(Change::prepare(
             self.hooks,
             self.hooks_bytes.as_bytes(),
@@ -607,6 +613,40 @@ impl SettingsPlan {
             confined_home: self.confined_home,
         })
     }
+}
+
+#[cfg(feature = "vault")]
+impl PreparedSettings {
+    pub(crate) fn verify(&self) -> Outcome {
+        self.changes
+            .iter()
+            .try_for_each(super::files::Change::verify)
+    }
+}
+
+// The FFI fixture pauses between writes to staged settings. It can exercise
+// the interactive queue and change a snapshot before anything is installed.
+#[cfg(all(feature = "vault", feature = "insecure-test-kdf"))]
+fn wait_for_test_write(home: Option<&Path>) -> Outcome {
+    use std::io::ErrorKind;
+    use std::time::{Duration, Instant};
+
+    let Some(home) = home else { return Ok(()) };
+    let armed = home.join(".apassy-test-write-armed");
+    let started = home.join(".apassy-test-write-started");
+    match fs::rename(armed, &started) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while started.try_exists()? {
+        if Instant::now() >= deadline {
+            return Err(SetupError::new("The test write did not resume."));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
 }
 
 /// Read and validate before the owner check. This does not change any file.
@@ -623,11 +663,11 @@ pub(crate) fn plan_settings(
     let mcp_wrapper = paths.wrapper(host, "mcp");
     let hook_wrapper = paths.wrapper(host, "hook");
     let (config_path, hooks_path) = paths.config_files(host);
-    let config = Snapshot::read(config_path, confined_home, "config_read", true)?;
+    let config = Snapshot::read(config_path.clone(), confined_home, "config_read", true)?;
     let hooks = Snapshot::read(hooks_path.clone(), confined_home, "hooks_read", true)?;
     let current = config.text()?;
     let config_bytes = Zeroizing::new(if host == Host::Claude {
-        let mut root = claude_config(current)?;
+        let mut root = read_json(current, &config_path, "config_invalid")?;
         if validate_claude_server(&root, &mcp_wrapper)? {
             current.expect("existing server").to_owned()
         } else {
@@ -648,13 +688,7 @@ pub(crate) fn plan_settings(
         }
     });
     let hook_text = hooks.text()?;
-    let mut hook_settings: serde_json::Value =
-        hook_text.map_or(Ok(serde_json::json!({})), |text| {
-            serde_json::from_str(text).map_err(|_| {
-                SetupError::new("The host hook settings are not valid JSON.")
-                    .at_stage("hooks_invalid")
-            })
-        })?;
+    let mut hook_settings = read_json(hook_text, &hooks_path, "hooks_invalid")?;
     let previous_hooks = hook_settings.clone();
     add_hook(&mut hook_settings, &hooks_path, &hook_wrapper)?;
     if host == Host::Claude {
@@ -688,7 +722,7 @@ fn stage(
     token: &SecretText,
     identity: Option<&str>,
     socket: Option<&Path>,
-    native_host: Option<super::AgentHost>,
+    native: Option<(super::AgentHost, &str)>,
     settings: PreparedSettings,
     finish: impl FnOnce() -> Outcome,
 ) -> Outcome {
@@ -705,22 +739,24 @@ fn stage(
     let scratch = tempfile::tempdir()?;
     let staged_mcp = scratch.path().join("mcp.sh");
     let staged_hook = scratch.path().join("hook.sh");
+    let socket = socket.filter(|_| confined_home.is_some());
     write_wrapper(&staged_mcp, mcp, token, socket, None)?;
     write_wrapper(
         &staged_hook,
         hook,
         token,
         socket,
-        native_host.map(|_| paths.home.as_path()),
+        confined_home.as_ref().map(|_| paths.home.as_path()),
     )?;
 
     let mut connection = serde_json::json!({
         "agent_id": identity, "host": host.id(), "version": env!("CARGO_PKG_VERSION")
     });
-    if let Some(native_host) = native_host {
-        connection["native_host"] = serde_json::json!(native_host);
+    if let Some((host, vault_id)) = native {
+        connection["native_host"] = serde_json::json!(host);
+        connection["vault_id"] = serde_json::json!(vault_id);
     }
-    let files = [
+    let mut files = [
         (mcp_wrapper, Zeroizing::new(fs::read(staged_mcp)?), 0o700),
         (hook_wrapper, Zeroizing::new(fs::read(staged_hook)?), 0o700),
         (
@@ -747,6 +783,50 @@ fn stage(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let existing_identity = snapshots[2].text()?;
+    let conflict = || {
+        SetupError::new(
+            "The existing wrappers cannot be linked to this vault. Check Advanced setup.",
+        )
+        .at_stage("config_conflict")
+    };
+    let current = existing_identity
+        .map(|text| read_json(Some(text), &files[2].0, "config_conflict"))
+        .transpose()?;
+    let bound_vault = current.as_ref().and_then(|current| current.get("vault_id"));
+    if let Some((_, vault_id)) = native {
+        if let Some(bound_vault) = bound_vault {
+            if bound_vault != vault_id {
+                return Err(conflict());
+            }
+        } else if snapshots[0].text()?.is_some() || snapshots[1].text()?.is_some() {
+            return Err(conflict());
+        }
+    } else if bound_vault.is_some() {
+        // A CLI repair with the same token must keep the existing vault binding.
+        // A new token could refer to a different vault even if its agent ID matches.
+        let saved_mcp = managed_token(&files[0].0, mcp)?;
+        let saved_hook = managed_token(&files[1].0, hook)?;
+        let saved = [saved_mcp.as_ref(), saved_hook.as_ref()];
+        if current
+            .as_ref()
+            .and_then(|value| value["agent_id"].as_str())
+            != identity
+            || saved.iter().all(Option::is_none)
+            || saved
+                .into_iter()
+                .flatten()
+                .any(|saved| saved.expose() != token.expose())
+        {
+            return Err(conflict());
+        }
+        files[2].1 = Zeroizing::new(
+            existing_identity
+                .expect("bound connection")
+                .as_bytes()
+                .to_vec(),
+        );
+    }
     let dir = &paths.wrapper_dir;
     if fs::symlink_metadata(dir).is_ok_and(|meta| !meta.is_dir()) {
         return Err(
@@ -761,6 +841,16 @@ fn stage(
             .create(dir)
             .map_err(|error| SetupError::from(error).at_stage("wrapper_write"))?;
     }
+    let folder = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
+        .open(dir)
+        .map_err(|error| SetupError::from(error).at_stage("wrapper_write"))?;
+    if folder.metadata()?.permissions().mode() & 0o7777 != 0o700 {
+        folder
+            .set_permissions(fs::Permissions::from_mode(0o700))
+            .map_err(|error| SetupError::from(error).at_stage("wrapper_write"))?;
+    }
     for (snapshot, (_, bytes, mode)) in snapshots.into_iter().zip(files) {
         changes.push(Change::prepare(
             snapshot,
@@ -771,4 +861,56 @@ fn stage(
         )?);
     }
     files::commit(changes, |_| Ok(()), finish)
+}
+
+#[cfg(all(test, feature = "vault"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_wrappers_for_the_installed_app_use_the_cli_format() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = SetupPaths::in_home(home.path(), home.path().join("bin"));
+        let host = super::super::AgentHost::ClaudeCode;
+        let setup = Host::Claude;
+        // Only the writer uses Real semantics. HostHome never resolves a real path.
+        let settings = plan_settings(&paths, setup, false)
+            .unwrap()
+            .prepare()
+            .unwrap();
+        let token = SecretText::new(format!(
+            "{}synthetic",
+            crate::owner::wire::AGENT_TOKEN_PREFIX
+        ));
+        stage_native(
+            &paths,
+            host,
+            Some(&home.path().join("broker.sock")),
+            settings,
+            &token,
+            (1, "test-vault"),
+            || Ok(()),
+        )
+        .unwrap();
+
+        for tool in ["mcp", "hook"] {
+            let program = paths.program_dir.join(format!("apassy-{tool}"));
+            let parsed = managed_token(&paths.wrapper(setup, tool), &program)
+                .unwrap()
+                .unwrap();
+            assert!(parsed.expose() == token.expose());
+        }
+        let identity = fs::read(paths.connection(setup)).unwrap();
+        let mcp = paths.program_dir.join("apassy-mcp");
+        let hook = paths.program_dir.join("apassy-hook");
+        stage_connection(&paths, setup, &mcp, &hook, &token, Some("1")).unwrap();
+        assert_eq!(fs::read(paths.connection(setup)).unwrap(), identity);
+
+        let other = SecretText::new(format!(
+            "{}different",
+            crate::owner::wire::AGENT_TOKEN_PREFIX
+        ));
+        let result = stage_connection(&paths, setup, &mcp, &hook, &other, Some("1"));
+        assert_eq!(result.unwrap_err().code, Some("config_conflict"));
+    }
 }

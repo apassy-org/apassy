@@ -20,7 +20,7 @@ use crate::agent_hosts::{
 };
 use crate::broker::{
     SharedVault,
-    approvals::{ApprovalQueue, OwnerAction, OwnerAuthError, OwnerGate},
+    approvals::{ApprovalQueue, OwnerAction, OwnerAuthError, OwnerGate, OwnerProof},
 };
 use crate::decision_log::{self, DecisionOutcome};
 use crate::native::AuthCancel;
@@ -196,6 +196,7 @@ struct Snapshot {
     agents: Vec<AgentSummary>,
     activity: BTreeMap<u64, Activity>,
     epoch: [u8; 32],
+    vault_id: String,
 }
 
 #[derive(Default)]
@@ -370,7 +371,12 @@ impl AgentDesk {
         let home = host_home.resolve(temporary_home.as_ref().map(tempfile::TempDir::path));
         let paths = home.and_then(|home| {
             let program = program_directory()?;
-            Some(SetupPaths::in_home(home, program))
+            let paths = SetupPaths::in_home(home, program);
+            Some(if confined_home {
+                paths
+            } else {
+                paths.with_host_overrides()
+            })
         });
         let waker = Arc::clone(&host.waker);
         let approvals = host.approvals();
@@ -404,12 +410,13 @@ impl AgentDesk {
             agents,
             mut activity,
             epoch,
+            vault_id,
         } = self.read(None, None)?;
         let connections = Connections::read(self.paths.as_ref());
         let agents: Vec<_> = agents
             .into_iter()
             .map(|agent| {
-                let (host, legacy) = connections.host(&agent);
+                let (host, legacy) = connections.host(&agent, &vault_id);
                 let activity = activity.remove(&agent.id).unwrap_or_default();
                 let checklist = self.checklist(&agent, host, legacy, activity.first.as_ref());
                 AgentRow {
@@ -453,12 +460,13 @@ impl AgentDesk {
             agents,
             mut activity,
             epoch,
+            vault_id,
         } = self.read(Some(id), since)?;
         let agent = agents
             .into_iter()
             .next()
             .ok_or_else(AgentError::not_found)?;
-        let (host, legacy) = Connections::read(self.paths.as_ref()).host(&agent);
+        let (host, legacy) = Connections::read(self.paths.as_ref()).host(&agent, &vault_id);
         let mut activity = activity.remove(&id).unwrap_or_default();
         let checklist = self.checklist(&agent, host, legacy, activity.first.as_ref());
         if let Some(first) = &mut activity.first {
@@ -750,16 +758,17 @@ impl AgentDesk {
     }
 
     fn read(&self, only: Option<u64>, since: Option<u64>) -> Result<Snapshot> {
-        let (agents, epoch) = with_vault(&self.vault, |vault| {
+        let (agents, epoch, vault_id) = with_vault(&self.vault, |vault| {
             let mut agents = local_agents(vault)?;
             agents.retain(|agent| only.is_none_or(|id| id == agent.id));
-            Ok((agents, vault.epoch()))
+            Ok((agents, vault.epoch(), vault.sync_identity()?.vault_id))
         })?;
         if agents.is_empty() {
             return Ok(Snapshot {
                 agents,
                 activity: BTreeMap::new(),
                 epoch,
+                vault_id,
             });
         }
         let created: BTreeMap<_, _> = agents
@@ -793,6 +802,7 @@ impl AgentDesk {
             agents,
             activity,
             epoch,
+            vault_id,
         })
     }
 
@@ -957,6 +967,7 @@ struct Connection {
     id: u64,
     host: AgentHost,
     legacy: bool,
+    vault_id: Option<String>,
 }
 
 struct Connections {
@@ -982,10 +993,12 @@ impl Connections {
                 SetupHost::Claude => AgentHost::ClaudeCode,
                 SetupHost::Codex => AgentHost::Codex,
             };
+            let legacy = value.get("native_host").is_none();
             Some(Connection {
                 id,
-                host: native_host.unwrap_or(default),
-                legacy: native_host.is_none() && value["version"] == "0.5.23",
+                host: if legacy { default } else { native_host? },
+                legacy,
+                vault_id: value["vault_id"].as_str().map(str::to_owned),
             })
         };
         Self {
@@ -994,12 +1007,17 @@ impl Connections {
         }
     }
 
-    fn host(&self, agent: &AgentSummary) -> (AgentHost, bool) {
+    fn host(&self, agent: &AgentSummary, vault_id: &str) -> (AgentHost, bool) {
         for connection in [self.codex.as_ref(), self.claude.as_ref()]
             .into_iter()
             .flatten()
         {
-            if connection.id == agent.id {
+            if connection.id == agent.id
+                && connection
+                    .vault_id
+                    .as_deref()
+                    .is_none_or(|id| id == vault_id)
+            {
                 let host = if connection.legacy
                     && connection.host == AgentHost::ClaudeCode
                     && AgentHost::guess(&agent.name) == AgentHost::T3Code
@@ -1113,17 +1131,19 @@ impl SetupWork {
         drop(setups);
         if start_poll {
             lock(&self.poll).begin(self.epoch);
+            (self.waker)(Topic::Items);
         }
         (self.waker)(Topic::Agents);
     }
 
     fn perform(&self) -> Result<(u64, Option<Zeroizing<String>>)> {
         let managed = self.host.setup().zip(self.paths.as_ref());
-        let settings = managed
+        managed
             .map(|(host, paths)| {
                 self.check_conflict(host, paths)?;
                 write::plan_settings(paths, host, self.confined_home)
-                    .map_err(|error| config_failure(error.code.unwrap_or("failed")))
+                    .map(|_| ())
+                    .map_err(config_error)
             })
             .transpose()?;
         let action = OwnerAction::RegisterSetupAgent {
@@ -1175,28 +1195,50 @@ impl SetupWork {
         }
         (self.waker)(Topic::Agents);
 
-        let prepared = settings
-            .map(|settings| {
-                settings
-                    .prepare()
-                    .map_err(|error| config_failure(error.code.unwrap_or("failed")))
-            })
-            .transpose()?;
-        if let Some((host, paths)) = managed {
-            self.check_conflict(host, paths)?;
+        let mut proof = Some(proof);
+        for attempt in 1..=3 {
+            let result = (|| {
+                let prepared = managed
+                    .map(|(host, paths)| {
+                        self.check_conflict(host, paths)?;
+                        write::plan_settings(paths, host, self.confined_home)
+                            .and_then(write::SettingsPlan::prepare)
+                            .map_err(config_error)
+                    })
+                    .transpose()?;
+                prepare_sandbox_folder(&self.sandbox)?;
+                self.register_and_write(managed.map(|(_, paths)| paths).zip(prepared), &mut proof)
+            })();
+            if attempt == 3
+                || proof.is_none()
+                || !matches!(&result, Err(error) if error.reason == Some("config_changed"))
+            {
+                return result;
+            }
         }
-        prepare_sandbox_folder(&self.sandbox)?;
+        unreachable!("the last attempt returns its result")
+    }
 
+    fn register_and_write(
+        &self,
+        managed: Option<(&SetupPaths, write::PreparedSettings)>,
+        proof: &mut Option<OwnerProof>,
+    ) -> Result<(u64, Option<Zeroizing<String>>)> {
         // Keeping this vault session open through commit makes rollback independent of
         // a lock or vault switch. The host mutex is not needed for this work.
         with_vault(&self.vault, |vault| {
-            if vault.epoch() != self.epoch {
+            if vault.epoch() != self.epoch || self.cancel.is_cancelled() {
                 return Err(cancelled());
             }
+            if let Some((_, settings)) = &managed {
+                settings.verify().map_err(config_error)?;
+            }
+            let vault_id = vault.sync_identity()?.vault_id;
+            let proof = proof.take().expect("proof before registration");
             let (agent, token) =
                 OwnerSession::register_setup_agent_in(vault, &self.name, true, proof)
                     .map_err(|error| AgentError::new("setup_failed", error.message))?;
-            let result = if let Some(((_, paths), prepared)) = managed.zip(prepared) {
+            let result = if let Some((paths, prepared)) = managed {
                 let token = SecretText::new(token.expose().to_owned());
                 let mut sandbox_error = None;
                 write::stage_native(
@@ -1205,7 +1247,7 @@ impl SetupWork {
                     self.socket.as_deref(),
                     prepared,
                     &token,
-                    &agent.id.to_string(),
+                    (agent.id, &vault_id),
                     || {
                         ensure_sandbox(vault).map_err(|error| {
                             sandbox_error = Some(error);
@@ -1220,7 +1262,7 @@ impl SetupWork {
                     if reason == "sandbox_failed" {
                         sandbox_error.unwrap_or_else(AgentError::sandbox_failure)
                     } else {
-                        config_failure(reason)
+                        config_error(error)
                     }
                 })
             } else {
@@ -1246,11 +1288,27 @@ impl SetupWork {
             if vault.epoch() != self.epoch {
                 return Err(cancelled());
             }
-            if let Some(Connection { id, .. }) = current
-                && vault
-                    .list_agents()?
-                    .iter()
-                    .any(|agent| agent.id == id && !agent.revoked)
+            let vault_id = vault.sync_identity()?.vault_id;
+            if let Some(connection) = &current {
+                if connection
+                    .vault_id
+                    .as_deref()
+                    .is_some_and(|id| id != vault_id)
+                    || vault
+                        .list_agents()?
+                        .iter()
+                        .any(|agent| agent.id == connection.id && !agent.revoked)
+                {
+                    return Err(config_failure("config_conflict"));
+                }
+            }
+            if current
+                .as_ref()
+                .and_then(|connection| connection.vault_id.as_ref())
+                .is_none()
+                && ["mcp", "hook"]
+                    .into_iter()
+                    .any(|tool| fs::symlink_metadata(paths.wrapper(host, tool)).is_ok())
             {
                 return Err(config_failure("config_conflict"));
             }
@@ -1261,6 +1319,18 @@ impl SetupWork {
 
 fn cancelled() -> AgentError {
     AgentError::new("cancelled", "Agent setup was cancelled.")
+}
+
+fn config_error(error: crate::agent_hosts::SetupError) -> AgentError {
+    let code = error.code.unwrap_or("failed");
+    if code == "json_ambiguous" {
+        return AgentError {
+            code: "setup_failed",
+            message: error.message,
+            reason: Some(code),
+        };
+    }
+    config_failure(code)
 }
 
 fn config_failure(reason: &'static str) -> AgentError {
