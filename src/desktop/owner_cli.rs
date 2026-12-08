@@ -247,7 +247,9 @@ impl DesktopApp {
     /// Start the owner socket for the window.
     #[cfg(test)]
     pub(crate) fn start_cli(&mut self, socket: &std::path::Path, ctx: &egui::Context) {
-        self.host.cli.start(socket, &super::repaint_waker(ctx), false);
+        self.host
+            .cli
+            .start(socket, &super::repaint_waker(ctx), false);
     }
 
     /// Answer the requests that wait. The app calls this each frame, also while the

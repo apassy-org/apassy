@@ -76,9 +76,9 @@ pub mod question_alerts;
 #[cfg(feature = "vault")]
 pub mod questions;
 #[cfg(feature = "vault")]
-pub mod service_request;
-#[cfg(feature = "vault")]
 mod service_inbox;
+#[cfg(feature = "vault")]
+pub mod service_request;
 #[cfg(all(feature = "vault", target_os = "macos"))]
 mod session;
 #[cfg(feature = "vault")]

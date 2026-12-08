@@ -15,7 +15,7 @@ use super::{
 use crate::broker::approvals::{OwnerAction, OwnerProof};
 use crate::desktop::DesktopApp;
 use crate::desktop::owner_check::{OwnerRequest, Task, TaskPoll};
-pub use crate::host::service_request::RevokeRequest;
+use crate::host::service_request::RevokeRequest;
 use crate::node::NodeStatus;
 use crate::node::funnel::Tailscale;
 use crate::relay::membership::{

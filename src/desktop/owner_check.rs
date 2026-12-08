@@ -49,14 +49,14 @@ use crate::broker::profile::REPORTING_API_V0;
 pub use crate::host::NativeState;
 use crate::native::{AuthCancel, Biometry, CancelOnDrop};
 use crate::questions::{Choice, RemoteEnvironment};
-use crate::vault::answers::AnswerDuration;
 use crate::vault::EnvDelivery;
+use crate::vault::answers::AnswerDuration;
 
 use crate::host::service_request::dialog_cut;
+pub(crate) use crate::host::service_request::{NO_ACCOUNT, page_text};
 pub use crate::host::service_request::{
     OwnerRequest, PasskeyAccount, PasskeyRequest, PasskeyRequestExtensions, VariableBinding,
 };
-pub(crate) use crate::host::service_request::{NO_ACCOUNT, page_text};
 
 /// The note of every owner check on Linux, one line: the passphrase confirms, and the
 /// system authentication needs the polkit policy of the package.

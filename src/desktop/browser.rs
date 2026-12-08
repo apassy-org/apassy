@@ -107,7 +107,9 @@ impl DesktopApp {
     /// Start the browser socket for the window.
     #[cfg(test)]
     pub(crate) fn start_browser(&mut self, socket: &Path, ctx: &egui::Context) {
-        self.host.browser.start(socket, &super::repaint_waker(ctx), false);
+        self.host
+            .browser
+            .start(socket, &super::repaint_waker(ctx), false);
     }
 
     /// Answer the requests that wait. The app calls this each frame, also while the
