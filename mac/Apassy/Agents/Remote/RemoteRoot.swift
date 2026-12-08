@@ -32,9 +32,11 @@ struct RemoteRoot: View, AppDomain {
     var body: some View {
         if let model {
             RemoteSection(model: model)
-                .task { await model.reload() }
+                .onAppear { model.setPageVisible(true) }
                 .onDisappear {
-                    Task { await model.cancel(checkID: model.ownerCheck?.checkID) }
+                    model.setPageVisible(false)
+                    let checkID = model.ownerCheck?.checkID
+                    Task { await model.cancel(checkID: checkID) }
                 }
         }
     }
@@ -59,55 +61,77 @@ struct RemoteSection: View {
     var body: some View {
         if let state = model.snapshot, state.available, state.unlocked {
             VStack(alignment: .leading, spacing: DS.s2) {
-                Toggle("Remote access", isOn: Binding(
-                    get: { state.routeOn },
-                    set: { on in Task { await model.setEnabled(on) } }
-                ))
-                .toggleStyle(.switch)
-                .disabled(model.changing || (!state.routeOn && (!state.loaded || state.problem?.preventsEnable == true)))
+                Text("Remote Agents").font(.headline)
+                LabeledContent("Remote access") {
+                    Toggle("Remote access", isOn: Binding(
+                        get: { state.routeOn },
+                        set: { on in Task { await model.setEnabled(on) } }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(model.changing || (!state.routeOn && (!state.loaded || state.problem?.preventsEnable == true)))
+                }
+                Text("Cloud agents can reach this Mac from the internet through Tailscale Funnel while the vault is unlocked. You approve each agent and each run.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                if let problem = state.problem {
-                    problemRow(problem)
-                } else if state.starting || !state.loaded {
-                    ProgressView(state.starting ? "The node starts." : "Apassy checks remote access.")
-                        .controlSize(.small)
-                } else if let address = state.address {
+                if state.starting || !state.loaded {
                     HStack(spacing: DS.s2) {
-                        Text(address).textSelection(.enabled)
+                        ProgressView().controlSize(.small)
+                        Text(state.starting ? "Remote access is starting…" : "Apassy is checking remote access…")
+                            .font(.callout)
+                    }
+                } else if let problem = state.problem {
+                    problemRow(problem)
+                } else if let address = state.address {
+                    HStack(alignment: .top, spacing: DS.s2) {
+                        VStack(alignment: .leading, spacing: DS.s1) {
+                            if state.agents.isEmpty {
+                                Text("Give this address to a cloud agent.").foregroundStyle(.secondary)
+                            }
+                            Text(address).textSelection(.enabled)
+                        }
                         Spacer(minLength: DS.s2)
                         Button("Copy Address") {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(address, forType: .string)
                         }
+                        .fixedSize()
                     }
                     .font(.callout)
                 }
 
-                if let message = model.message {
-                    Text(message).font(.callout).foregroundStyle(Color.productionText)
-                }
                 if let check = model.ownerCheck {
                     ownerCheck(check)
                 }
 
-                if !state.agents.isEmpty {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: DS.s2) {
-                            ForEach(state.agents) { agent in
-                                HStack {
-                                    Text(agent.name).lineLimit(1)
-                                    Spacer()
-                                    Button("Remove") {
-                                        removal = Removal(agent: agent, sessionRevision: model.sessionRevision)
-                                    }
-                                        .disabled(model.changing)
-                                        .accessibilityLabel("Remove \(agent.name)")
-                                }
+                ForEach(state.agents) { agent in
+                    HStack {
+                        VStack(alignment: .leading, spacing: DS.s1) {
+                            Text(agent.name)
+                            if let used = agent.lastUsedAt {
+                                Text("Last used: \(Date(timeIntervalSince1970: TimeInterval(used)).formatted(date: .abbreviated, time: .shortened))")
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("Never used").foregroundStyle(.secondary)
                             }
                         }
+                        .font(.callout)
+                        Spacer()
+                        Button("Remove") {
+                            removal = Removal(agent: agent, sessionRevision: model.sessionRevision)
+                        }
+                        .disabled(model.changing)
+                        .accessibilityLabel("Remove \(agent.name)")
                     }
-                    .frame(maxHeight: 128)
-                    .defaultScrollAnchor(.top)
+                }
+
+                if let message = model.message {
+                    Text(message)
+                        .font(.callout)
+                        .foregroundStyle(Color.productionText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(DS.s3)
@@ -126,21 +150,25 @@ struct RemoteSection: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { selected in
-                Text("\(selected.agent.name) must connect again to use remote access.")
+                Text("This stops remote access for \(selected.agent.name). The agent must connect again and you must approve it before it can use remote access.")
             }
         }
     }
 
     @ViewBuilder
     private func ownerCheck(_ check: OwnerCheck) -> some View {
+        let title = "Turn on remote access from the internet"
         switch check.method {
         case .touchID:
             HStack(spacing: DS.s3) {
-                TouchIDGlyph(check: check, model: model, label: check.title, simulated: model.simulated)
-                OwnerCheckStrip(check: check, model: model, title: check.title)
+                TouchIDGlyph(check: check, model: model, label: title, simulated: model.simulated)
+                OwnerCheckStrip(check: check, model: model, title: title)
             }
         case .passphrase:
-            PassphraseRow(action: "Turn On", check: check, model: model).id(check.checkID)
+            VStack(alignment: .leading, spacing: DS.s1) {
+                Text(title).font(.callout.weight(.semibold))
+                PassphraseRow(action: "Turn On", check: check, model: model).id(check.checkID)
+            }
         case .unknown:
             Button("Cancel", role: .cancel) {
                 Task { await model.cancel(checkID: check.checkID) }
@@ -149,25 +177,25 @@ struct RemoteSection: View {
     }
 
     private func problemRow(_ problem: RemoteSnapshot.Problem) -> some View {
-        HStack(spacing: DS.s2) {
+        HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
             Text(problemLine(problem))
                 .font(.callout)
                 .foregroundStyle(Color.productionText)
-                .lineLimit(1)
-                .help(problemLine(problem))
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
             Spacer(minLength: DS.s2)
-            problemButton(problem)
+            problemButton(problem).fixedSize()
         }
     }
 
     private func problemLine(_ problem: RemoteSnapshot.Problem) -> String {
         switch problem.kind {
-        case .notInstalled: "Tailscale is not installed."
-        case .notConnected: "Tailscale is not connected."
-        case .policy: "The tailnet policy blocks Funnel."
-        case .portTaken: "Another app uses port \(problem.port ?? 8443)."
-        case .httpsPublic: "Funnel makes port 443 public."
-        case .failed: problem.message ?? "The node cannot start."
+        case .notInstalled: "Install Tailscale to use remote access."
+        case .notConnected: "Tailscale is not connected. Connect it, then check again."
+        case .policy: "Your Tailscale settings do not permit Funnel. Turn it on in the Tailscale admin console."
+        case .portTaken: "Another app uses port \(String(problem.port ?? 8443))."
+        case .httpsPublic: "Turn off the existing Tailscale Funnel on port 443 before you start remote access."
+        case .failed: "Remote access could not start. \(problem.message ?? "Check that Tailscale is running, then try again.")"
         }
     }
 
@@ -180,7 +208,7 @@ struct RemoteSection: View {
             Link("Open Admin Console…", destination: adminURL(problem.link))
         case .portTaken where problem.alternative != nil:
             if let port = problem.alternative {
-                Button("Use Port \(port)") { Task { await model.retry(port: port) } }
+                Button("Use Port \(String(port))") { Task { await model.retry(port: port) } }
                     .disabled(model.changing)
             }
         default:

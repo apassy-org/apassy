@@ -2,6 +2,7 @@ import Foundation
 
 extension FakeTransport {
     static let remoteHandlers: [String: Handler] = [
+        "remote_visibility": { fake, _ in try fake.success(EmptyResult()) },
         "remote": { fake, _ in
             try fake.success(FakeRemote.snapshot(.unavailable, unlocked: false))
         }
@@ -10,30 +11,40 @@ extension FakeTransport {
 
 public enum FakeRemote {
     public enum State: String, CaseIterable, Identifiable, Sendable {
-        case unavailable, locked, loading, off, starting, on, onWithAgent
+        case unavailable, locked, loading, off, starting, on, onWithAgent, onWithThreeAgents
         case notInstalled, notConnected, policy, portTaken, httpsPublic, failed, offWithAgent
 
         public var id: String { rawValue }
     }
 
-    static func snapshot(_ state: State, unlocked: Bool = true) -> RemoteSnapshot {
-        let on = [.starting, .on, .onWithAgent, .policy, .portTaken, .httpsPublic, .failed].contains(state)
-        let running = state == .on || state == .onWithAgent
+    static func snapshot(
+        _ state: State, unlocked: Bool = true, agents override: [RemoteSnapshot.Agent]? = nil
+    ) -> RemoteSnapshot {
+        let on = [.starting, .on, .onWithAgent, .onWithThreeAgents, .policy, .portTaken, .httpsPublic, .failed].contains(state)
+        let running = [.on, .onWithAgent, .onWithThreeAgents].contains(state)
         let problem: RemoteSnapshot.Problem? = switch state {
         case .notInstalled: .init(kind: .notInstalled)
         case .notConnected: .init(kind: .notConnected)
         case .policy: .init(kind: .policy)
         case .portTaken: .init(kind: .portTaken, port: 8443, alternative: 10000)
         case .httpsPublic: .init(kind: .httpsPublic)
-        case .failed: .init(kind: .failed, message: "The node cannot start.")
+        case .failed: .init(kind: .failed, message: "Tailscale did not respond before the time limit. Make sure Tailscale is running, then check again.")
         default: nil
+        }
+        let agents: [RemoteSnapshot.Agent] = switch state {
+        case .onWithAgent, .offWithAgent:
+            [.init(id: 1, name: "Remote agent")]
+        case .onWithThreeAgents:
+            [.init(id: 1, name: "Build agent", lastUsedAt: 1_796_696_400),
+             .init(id: 2, name: "Deployment agent", lastUsedAt: 1_796_610_000),
+             .init(id: 3, name: "Review agent")]
+        default: []
         }
         return RemoteSnapshot(
             available: state != .unavailable, unlocked: unlocked && state != .locked,
             routeOn: on, starting: state == .starting, running: running, loaded: state != .loading,
             address: running ? "https://mac.example.ts.net:8443/mcp" : nil,
-            problem: problem, agents: state == .onWithAgent || state == .offWithAgent
-                ? [.init(id: 1, name: "Remote agent")] : []
+            problem: problem, agents: override ?? agents
         )
     }
 
@@ -48,26 +59,30 @@ public enum FakeRemote {
         var state: State
         var next = 0
         var active: String?
+        var agents: [RemoteSnapshot.Agent]
 
-        init(_ state: State) { self.state = state }
+        init(_ state: State) {
+            self.state = state
+            agents = FakeRemote.snapshot(state).agents
+        }
 
         func install(_ fake: FakeTransport) async {
             let revision = await fake.syntheticSessionRevision
             await fake.register(op: "remote") { [self] fake, _ in
                 let current = fake.syntheticSessionRevision == revision
-                return try fake.success(FakeRemote.snapshot(state, unlocked: current))
+                return try fake.success(FakeRemote.snapshot(state, unlocked: current, agents: current ? agents : []))
             }
             await fake.register(op: "remote_off") { [self] fake, _ in
-                state = state == .onWithAgent ? .offWithAgent : .off
+                state = .off
                 fake.emit(topics: ["remote"])
                 return try fake.success(EmptyResult())
             }
             await fake.register(op: "remote_agent_remove") { [self] fake, data in
                 let request = try JSONDecoder().decode(RemoteRequest.self, from: data)
-                guard request.id == 1, state == .onWithAgent || state == .offWithAgent else {
+                guard agents.contains(where: { $0.id == request.id }) else {
                     return try fake.failure("not_found", "Apassy cannot find this remote agent.")
                 }
-                state = state == .onWithAgent ? .on : .off
+                agents.removeAll { $0.id == request.id }
                 fake.emit(topics: ["remote"])
                 return try fake.success(EmptyResult())
             }
@@ -110,7 +125,7 @@ public enum FakeRemote {
                 guard fake.syntheticSessionRevision == revision, outcome == .passed || outcome == .passphrase else {
                     return try fake.failure("cancelled", "The owner check ended.")
                 }
-                state = state == .offWithAgent ? .onWithAgent : .on
+                state = .on
                 fake.emit(topics: ["remote"])
                 return try fake.success(EmptyResult())
             }
@@ -119,7 +134,7 @@ public enum FakeRemote {
         private func check(_ id: String, method: OwnerCheck.Method) -> OwnerCheck {
             OwnerCheck(
                 checkID: id, attempt: UInt64(next), question: nil, method: method,
-                title: "Turn on remote access", reason: "Allow remote agents to reach this Mac.",
+                title: "Turn on remote access from the internet", reason: "Allow remote agents to reach this Mac.",
                 fresh: true, allowPassphrase: method == .touchID, error: nil, subject: "remote"
             )
         }

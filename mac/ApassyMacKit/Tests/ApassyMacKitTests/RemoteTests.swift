@@ -13,6 +13,7 @@ import Testing
     let cancelled = Task { await model.setEnabled(true) }
     let first = try await remoteCheck(model)
     #expect(first.subject == "remote")
+    #expect(first.title == "Turn on remote access from the internet")
     await model.cancel(checkID: first.checkID)
     await cancelled.value
     #expect(model.snapshot?.routeOn == false)
@@ -53,7 +54,7 @@ import Testing
     let model = RemoteModel(core: MacCore(transport: failed))
     defer { model.stop() }
     await model.reload()
-    #expect(model.snapshot?.problem?.message == "The node cannot start.")
+    #expect(model.snapshot?.problem?.message?.contains("Tailscale did not respond") == true)
     await model.retry()
     #expect(model.snapshot?.problem == nil)
 

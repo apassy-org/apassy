@@ -13,6 +13,7 @@ public final class RemoteModel: OwnerCheckHandling {
     public let simulated: Bool
     private let core: MacCore
     @ObservationIgnored private let eventReload = CoreEventReload()
+    @ObservationIgnored private var visibilityRequest: Task<Void, Never>?
     @ObservationIgnored private var ownerReader: Task<Void, Never>?
     @ObservationIgnored private var lease: TouchCheckLease?
     @ObservationIgnored private var checkRevision: Int?
@@ -66,6 +67,15 @@ public final class RemoteModel: OwnerCheckHandling {
         }
     }
 
+    public func setPageVisible(_ visible: Bool) {
+        let pending = visibilityRequest
+        visibilityRequest = Task { [weak self, core] in
+            await pending?.value
+            let _: EmptyResult? = try? await core.send(RemoteRequest(op: "remote_visibility", visible: visible))
+            if visible { await self?.reload() }
+        }
+    }
+
     public func setEnabled(_ on: Bool) async {
         await change(RemoteRequest(op: on ? "remote_on" : "remote_off"))
     }
@@ -81,6 +91,7 @@ public final class RemoteModel: OwnerCheckHandling {
     private func change(_ request: RemoteRequest) async {
         guard !changing, snapshot?.unlocked == true else { return }
         changing = true
+        let session = sessionRevision
         checkRevision = request.op == "remote_on" ? sessionRevision : nil
         message = nil
         defer {
@@ -89,11 +100,14 @@ public final class RemoteModel: OwnerCheckHandling {
             clearCheck()
         }
         do {
-            let _: EmptyResult = try await core.send(request)
+            let result: RemoteMutation = try await core.send(request)
+            if result.restart == true, session == sessionRevision {
+                message = "Removed here. Remote access restarts to finish it."
+            }
         } catch let error as CoreError where error == .cancelled || error == .locked {
             // The core withdrew or cancelled the check.
         } catch {
-            if snapshot?.unlocked == true { message = (error as? CoreError)?.userMessage ?? "Apassy cannot complete the remote access operation." }
+            if session == sessionRevision, snapshot?.unlocked == true { message = (error as? CoreError)?.userMessage ?? "Apassy cannot complete the remote access operation." }
         }
         await reload()
     }

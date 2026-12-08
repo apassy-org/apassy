@@ -1,5 +1,5 @@
 public enum RemoteDomain {
-    public static let readOperations: Set<String> = ["remote"]
+    public static let readOperations: Set<String> = ["remote", "remote_visibility"]
     public static let startForInstalledApp = true
 }
 
@@ -17,6 +17,12 @@ public struct RemoteSnapshot: Codable, Equatable, Sendable {
     public struct Agent: Codable, Equatable, Identifiable, Sendable {
         public let id: UInt64
         public let name: String
+        public var lastUsedAt: UInt64? = nil
+
+        enum CodingKeys: String, CodingKey {
+            case id, name
+            case lastUsedAt = "last_used_at"
+        }
     }
 
     public struct Problem: Codable, Equatable, Sendable {
@@ -50,4 +56,9 @@ struct RemoteRequest: Codable, Sendable {
     let op: String
     var id: UInt64? = nil
     var port: UInt16? = nil
+    var visible: Bool? = nil
+}
+
+struct RemoteMutation: Decodable, Sendable {
+    let restart: Bool?
 }
