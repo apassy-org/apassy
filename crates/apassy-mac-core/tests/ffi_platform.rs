@@ -2,11 +2,11 @@
 
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use apassy::broker::approvals::{OwnerAction, OwnerCheck, OwnerGate, OwnerProof};
@@ -34,7 +34,9 @@ import socket
 import threading
 
 control = socket.socket(socket.AF_UNIX)
+control.settimeout(4)
 control.connect(str(pathlib.Path(__file__).with_name("test.sock")))
+control.settimeout(None)
 
 def forward_replies():
     try:
@@ -125,6 +127,15 @@ impl Bridge {
             assert!(line["result"].get("result").is_none());
         }
         line["result"].clone()
+    }
+
+    fn expect_shutdown(&mut self) {
+        assert_eq!(self.line()["type"], "shutdown");
+        assert_eq!(
+            self.0.read(&mut [0]).unwrap(),
+            0,
+            "The bridge must close its connection."
+        );
     }
 
     fn line(&mut self) -> Value {
@@ -224,6 +235,35 @@ fn register() -> Value {
     })
 }
 
+fn check_bridge_eof(bridge: &Path) {
+    // The test peer listens but never calls accept or sends a request.
+    let socket = bridge.with_file_name("test.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut child = Command::new(bridge)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("The test bridge did not exit after stdin closed.");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(status.success());
+    drop(listener);
+    fs::remove_file(socket).unwrap();
+}
+
 #[test]
 fn ffi_platform() {
     // The test executable gets a private bridge override through its own
@@ -248,6 +288,7 @@ fn ffi_platform() {
     let bridge = dir.path().join("bridge");
     fs::write(&bridge, BRIDGE).unwrap();
     fs::set_permissions(&bridge, fs::Permissions::from_mode(0o700)).unwrap();
+    check_bridge_eof(&bridge);
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "ffi_platform", "--nocapture"])
         .env(WORK, dir.path())
@@ -436,7 +477,7 @@ fn run_platform(dir: &Path) {
     let pass = proof(&gate, &card);
     assert_eq!(client.call(json!({"op":"lock"}))["state"], "locked");
     assert_eq!(bridge.reply(13)["error"]["code"], "locked");
-    assert_eq!(bridge.line()["type"], "shutdown");
+    bridge.expect_shutdown();
     assert!(!card.finish(CardEnd::Passed(pass)));
     assert!(cards.pending().is_none());
     assert!(matches!(listener.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock));
@@ -458,4 +499,6 @@ fn run_platform(dir: &Path) {
     );
     assert_eq!(bridge.reply(15)["error"]["code"], "not_found");
     assert!(cards.pending().is_none());
+    drop(client);
+    bridge.expect_shutdown();
 }

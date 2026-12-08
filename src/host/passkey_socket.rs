@@ -265,7 +265,7 @@ struct BridgeStart {
 }
 
 struct Bridge {
-    child: Option<Child>,
+    stop: Sender<()>,
     out: Sender<Out>,
     events: ServiceInbox<PlatformEvent>,
     waiting: Waiting,
@@ -1180,6 +1180,7 @@ struct Finishing {
     task: Task<Option<u64>>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum CheckStage {
     Reuse(Task<Option<OwnerProof>>),
     Card(CardTicket),
@@ -1282,7 +1283,8 @@ fn poll_intake(host: &mut Host) {
 }
 
 fn begin_check(host: &mut Host, epoch: [u8; 32], request: OwnerRequest, ticket: PlatformTicket) {
-    if host.platform.check.is_some() || host.platform.finishing.is_some() {
+    if host.platform.check.is_some() || host.platform.finishing.is_some() || host.cards().is_busy()
+    {
         ticket.fail("busy", BUSY);
         return;
     }
@@ -1358,6 +1360,7 @@ fn poll_check(host: &mut Host) {
         match &mut pending.stage {
             CheckStage::Reuse(task) => match task.poll() {
                 TaskPoll::Waiting => None,
+                _ if host.cards().is_busy() => Some(CardEnd::Busy),
                 TaskPoll::Done(Some(proof)) => Some(CardEnd::Passed(proof)),
                 TaskPoll::Done(None) | TaskPoll::Lost => {
                     pending.stage = CheckStage::Card(host.cards().post(pending.card.clone()));
@@ -1505,9 +1508,6 @@ fn erase_arguments(args: &mut Value) {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
         for gone in self
             .waiting
             .lock()
@@ -1520,22 +1520,45 @@ impl Drop for Bridge {
             .out
             .send(Out::Line(json_line(&json!({ "type": "shutdown" }))));
         let _ = self.out.send(Out::Stop);
-        // The bridge exits at the end of its input. A bridge that does not stops after
-        // the grace time, on a thread, so the window never waits for it.
-        let _ = std::thread::Builder::new()
-            .name("apassy-bridge-reap".to_owned())
-            .spawn(move || {
-                let start = Instant::now();
-                while start.elapsed() < STOP_GRACE {
-                    if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-            });
+        let _ = self.stop.send(());
     }
+}
+
+/// Give the child to its reaper at startup. Drop can then end the process even
+/// if thread creation fails at shutdown or a pipe writer is blocked.
+fn watch_bridge(mut child: Child) -> Result<Sender<()>, String> {
+    let (send_child, receive_child) = mpsc::channel::<Child>();
+    let (stop, stopped) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("apassy-bridge-reap".to_owned())
+        .spawn(move || {
+            let Ok(mut child) = receive_child.recv() else {
+                return;
+            };
+            let _ = stopped.recv();
+            let start = Instant::now();
+            while start.elapsed() < STOP_GRACE {
+                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            kill_bridge(&mut child);
+        });
+    if let Err(err) = spawned {
+        kill_bridge(&mut child);
+        return Err(format!("the credential bridge cannot be supervised: {err}"));
+    }
+    if let Err(mpsc::SendError(mut child)) = send_child.send(child) {
+        kill_bridge(&mut child);
+        return Err("the credential bridge cannot be supervised.".into());
+    }
+    Ok(stop)
+}
+
+fn kill_bridge(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// One JSON object and a line break, in an erasing buffer.
@@ -1844,8 +1867,7 @@ fn start_bridge(
         .spawn()
         .map_err(|err| format!("the credential bridge did not start: {err}"))?;
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_bridge(&mut child);
         return Err("the pipes of the credential bridge are missing.".to_owned());
     };
     let (out, lines) = mpsc::channel();
@@ -1864,12 +1886,12 @@ fn start_bridge(
         });
     if let Err(err) = spawned {
         let _ = out.send(Out::Stop);
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_bridge(&mut child);
         return Err(format!("the credential bridge did not start: {err}"));
     }
+    let stop = watch_bridge(child)?;
     Ok(Bridge {
-        child: Some(child),
+        stop,
         out,
         events: ServiceInbox::new(events, services),
         waiting,
