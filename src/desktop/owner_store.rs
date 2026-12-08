@@ -573,6 +573,94 @@ pub struct OwnerSession {
     code_seeds: BTreeMap<(u64, String), RevealedValue>,
     before_lock: LockHook,
     searches: Mutex<SearchCache>,
+    worker_epoch: Option<[u8; 32]>,
+}
+
+/// An epoch-bound view for off-thread owner operations. Only the session that
+/// created it can change vault lifecycle or the owner window. The worker has
+/// its own empty search and reveal state.
+#[cfg(feature = "host")]
+pub struct OwnerWorker(OwnerSession);
+
+#[cfg(feature = "host")]
+macro_rules! worker_methods {
+    ([$($receiver:tt)+] $this:ident; $(fn $name:ident($($arg:ident: $arg_type:ty),*) -> $output:ty;)*) => {
+        $(
+            pub fn $name($($receiver)+ $this, $($arg: $arg_type),*) -> ModelResult<$output> {
+                $this.0.$name($($arg),*)
+            }
+        )*
+    };
+}
+
+#[cfg(feature = "host")]
+impl OwnerWorker {
+    /// Run one read while the captured vault epoch is still unlocked.
+    pub fn with_vault<T>(&self, read: impl FnOnce(&Vault) -> T) -> ModelResult<T> {
+        let vault = self.0.unlocked()?;
+        Ok(read(&vault))
+    }
+
+    worker_methods! { [&] self;
+        fn search(query: &str) -> Vec<OwnerSummary>;
+        fn details(id: u64) -> OwnerDetails;
+        fn is_unchanged(id: u64, draft: &ItemDraft, secrets: &SecretForm) -> bool;
+        fn agents() -> Vec<AgentSummary>;
+        fn agent_sees_all(agent_id: u64) -> bool;
+        fn token_lifetime_days() -> u32;
+        fn exec_grants(agent_id: u64) -> Vec<ExecGrant>;
+        fn access_requests(open_only: bool) -> Vec<AccessRequest>;
+        fn connectors() -> Vec<ConnectorRow>;
+        fn connector(item_id: u64) -> Option<Destination>;
+        fn grants(agent_id: u64) -> BTreeSet<(u64, String)>;
+        fn env_binding(item_id: u64) -> Option<EnvBinding>;
+        fn process_binding(item_id: u64) -> Option<EnvBinding>;
+        fn env_bound_items() -> Vec<(u64, String, String)>;
+        fn secret_fields(item_id: u64) -> Vec<String>;
+        fn holds_setup_key(item_id: u64, field: &str) -> bool;
+        fn declaration_form(item_id: u64) -> DeclarationForm;
+        fn items_needing_review() -> Vec<(u64, String)>;
+        fn needs_review(item_id: u64) -> bool;
+        fn is_archived(id: u64) -> bool;
+        fn archived() -> BTreeMap<u64, u64>;
+        fn item_times() -> BTreeMap<u64, ItemTimes>;
+        fn item_events(id: u64, limit: usize) -> Vec<ItemEvent>;
+        fn item_activity(id: u64, limit: usize) -> Vec<AgentActivityRow>;
+        fn agent_activity(agent_id: u64, limit: usize) -> Vec<AgentActivityRow>;
+        fn activity(limit: usize) -> Vec<AgentActivityRow>;
+        fn patterns() -> Vec<crate::vault::PatternRecord>;
+        fn added_credentials(added: &[crate::vault::ItemSummary]) -> Vec<add::AddedCredential>;
+    }
+
+    worker_methods! { [&mut] self;
+        fn add(draft: &ItemDraft, secrets: &SecretForm) -> OwnerSummary;
+        fn add_detected(text: &str, folder: Option<&str>) -> Vec<crate::vault::ItemSummary>;
+        fn folder_by_path(path: &str, create: bool) -> Option<String>;
+        fn update(id: u64, revision: u64, draft: &ItemDraft, secrets: &SecretForm) -> OwnerSummary;
+        fn delete(id: u64, revision: u64) -> ();
+        fn archive(id: u64) -> ();
+        fn unarchive(id: u64, proof: OwnerProof) -> ();
+        fn clear_env_binding(item_id: u64) -> ();
+        fn clear_connector(item_id: u64) -> ();
+        fn revoke_agent(agent_id: u64) -> ();
+        fn set_agent_sees_all(agent_id: u64, on: bool, proof: Option<OwnerProof>) -> ();
+        fn deny_access_request(request_id: u64) -> ();
+        fn remove_operation(agent_id: u64, item_id: u64, operation: &str) -> ();
+        fn remove_exec_grant(agent_id: u64, item_id: u64) -> ();
+        fn remove_pattern(id: u64) -> ();
+        fn rotate_agent_token(agent_id: u64, proof: OwnerProof) -> AgentToken;
+        fn connect_agent(agent_id: u64, show_all: bool, proof: OwnerProof) -> AgentToken;
+        fn set_token_lifetime_days(days: &str, proof: OwnerProof) -> u32;
+        fn set_env_binding(item_id: u64, env_name: &str, field: &str, delivery: &EnvDelivery, proof: OwnerProof) -> ();
+        fn allow_operation(agent_id: u64, item_id: u64, operation: &str, proof: OwnerProof) -> ();
+        fn set_exec_grant(agent_id: u64, item_id: u64, place: &GrantPlace, mode: ExecMode, proof: OwnerProof) -> ();
+        fn set_exec_grants(agent_id: u64, item_ids: &[u64], place: &GrantPlace, mode: ExecMode, proof: OwnerProof) -> ();
+        fn grant_access_request(request_id: u64, place: &GrantPlace, mode: ExecMode, proof: OwnerProof) -> ();
+        fn set_exec_rule(agent_id: u64, item_id: u64, rule: ExecRule, proof: OwnerProof) -> ();
+        fn set_declaration(item_id: u64, form: &DeclarationForm, proof: OwnerProof) -> ();
+        fn set_connector(item_id: u64, profile_id: &str, base_url: &str, proof: OwnerProof) -> ();
+        fn confirm_review(item_id: u64, proof: OwnerProof) -> ();
+    }
 }
 
 /// Mutex guard over an unlocked vault. Hold it only for one short operation.
@@ -602,7 +690,21 @@ impl OwnerSession {
             code_seeds: BTreeMap::new(),
             before_lock: LockHook::default(),
             searches: Mutex::default(),
+            worker_epoch: None,
         }
+    }
+
+    /// Capture the unlocked epoch for work outside the owner shell lock.
+    #[cfg(feature = "host")]
+    pub fn worker(&self) -> ModelResult<OwnerWorker> {
+        let epoch = self
+            .epoch()
+            .ok_or_else(|| fail("vault_locked", "The vault is locked."))?;
+        Ok(OwnerWorker(Self {
+            vault: Arc::clone(&self.vault),
+            worker_epoch: Some(epoch),
+            ..Self::new()
+        }))
     }
 
     /// Set the step that runs before each lock ([`BeforeLock`]). `None` removes it.
@@ -613,7 +715,9 @@ impl OwnerSession {
     /// Run `f` with the open vault, locked or unlocked. The vault mutex is held for the
     /// call, so the broker waits: keep it short. `None` when no file is open.
     pub fn with_vault<T>(&self, f: impl FnOnce(&mut Vault) -> T) -> Option<T> {
-        self.slot().as_mut().map(f)
+        let mut slot = self.slot();
+        self.check_worker_epoch(slot.as_ref()).ok()?;
+        slot.as_mut().map(f)
     }
 
     /// The vault slot for the broker. The broker sees each open, lock, and restore.
@@ -626,11 +730,14 @@ impl OwnerSession {
     }
 
     pub fn has_file(&self) -> bool {
-        self.slot().is_some()
+        let slot = self.slot();
+        self.check_worker_epoch(slot.as_ref()).is_ok() && slot.is_some()
     }
 
     pub fn is_locked(&self) -> bool {
-        self.slot().as_ref().is_none_or(Vault::is_locked)
+        let slot = self.slot();
+        self.check_worker_epoch(slot.as_ref()).is_err()
+            || slot.as_ref().is_none_or(Vault::is_locked)
     }
 
     pub fn location(&self) -> Option<&Path> {
@@ -826,13 +933,16 @@ impl OwnerSession {
 
     /// The canonical path of the open vault file, also when it is locked.
     pub fn vault_path(&self) -> Option<PathBuf> {
-        self.slot().as_ref().map(|vault| vault.path().to_path_buf())
+        let slot = self.slot();
+        self.check_worker_epoch(slot.as_ref()).ok()?;
+        slot.as_ref().map(|vault| vault.path().to_path_buf())
     }
 
     /// The epoch of the unlocked vault session. A lock or an unlock changes it.
     pub fn epoch(&self) -> Option<[u8; 32]> {
-        self.slot()
-            .as_ref()
+        let slot = self.slot();
+        self.check_worker_epoch(slot.as_ref()).ok()?;
+        slot.as_ref()
             .filter(|vault| !vault.is_locked())
             .map(Vault::epoch)
     }
@@ -913,13 +1023,13 @@ impl OwnerSession {
     }
 
     pub fn details(&self, id: u64) -> ModelResult<OwnerDetails> {
-        if !self.has_file() {
+        if self.worker_epoch.is_none() && !self.has_file() {
             return Ok(OwnerDetails::hidden(
                 id,
                 "No vault file is open. Item details are hidden.",
             ));
         }
-        if self.is_locked() {
+        if self.worker_epoch.is_none() && self.is_locked() {
             return Ok(OwnerDetails::hidden(
                 id,
                 "The vault is locked. Item details are hidden.",
@@ -2069,8 +2179,18 @@ impl OwnerSession {
         self.path = held.path;
     }
 
+    fn check_worker_epoch(&self, vault: Option<&Vault>) -> ModelResult<()> {
+        if let Some(epoch) = self.worker_epoch
+            && !vault.is_some_and(|vault| !vault.is_locked() && vault.epoch() == epoch)
+        {
+            return Err(fail("vault_locked", "The vault is locked."));
+        }
+        Ok(())
+    }
+
     fn unlocked(&self) -> ModelResult<Unlocked<'_>> {
         let slot = self.slot();
+        self.check_worker_epoch(slot.as_ref())?;
         match slot.as_ref() {
             Some(vault) if !vault.is_locked() => Ok(Unlocked(slot)),
             Some(_) => Err(fail("vault_locked", "The vault is locked.")),
@@ -3139,6 +3259,108 @@ pub(crate) fn smoke_roundtrip() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "host")]
+    fn worker_vault(dir: &Path) -> (OwnerSession, OwnerSummary) {
+        let mut session = OwnerSession::new();
+        let path = dir.join("original.apassy");
+        session
+            .create_file(&path, "synthetic worker passphrase")
+            .unwrap();
+        session.unlock("synthetic worker passphrase").unwrap();
+        let item = session
+            .add(
+                &ItemDraft {
+                    name: "Original credential".into(),
+                    kind: CredentialKind::ApiKey,
+                    ..ItemDraft::default()
+                },
+                &SecretForm {
+                    token: "synthetic-worker-key".into(),
+                    ..SecretForm::default()
+                },
+            )
+            .unwrap();
+        (session, item)
+    }
+
+    #[cfg(feature = "host")]
+    fn assert_stale_worker(mut worker: OwnerWorker, item: u64) {
+        assert_eq!(worker.search("").unwrap_err().code, "vault_locked");
+        assert_eq!(worker.details(item).unwrap_err().code, "vault_locked");
+        assert_eq!(worker.archive(item).unwrap_err().code, "vault_locked");
+        assert_eq!(
+            worker
+                .with_vault::<()>(|_| unreachable!("stale worker read"))
+                .unwrap_err()
+                .code,
+            "vault_locked",
+        );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn owner_worker_refuses_reads_and_writes_after_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, item) = worker_vault(dir.path());
+        let worker = session.worker().unwrap();
+        assert_eq!(worker.search("").unwrap().len(), 1);
+        session.lock().unwrap();
+        assert_stale_worker(worker, item.id);
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn owner_worker_refuses_reads_and_writes_after_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, item) = worker_vault(dir.path());
+        let worker = session.worker().unwrap();
+        session.lock().unwrap();
+        session.unlock("synthetic worker passphrase").unwrap();
+        assert_stale_worker(worker, item.id);
+        assert!(!session.is_archived(item.id).unwrap());
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn owner_worker_refuses_reads_and_writes_after_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, item) = worker_vault(dir.path());
+        let other_path = dir.path().join("other.apassy");
+        let mut other = OwnerSession::new();
+        other
+            .create_file(&other_path, "synthetic second passphrase")
+            .unwrap();
+        drop(other);
+        let worker = session.worker().unwrap();
+        session.open_file(&other_path).unwrap();
+        session.unlock("synthetic second passphrase").unwrap();
+        assert_stale_worker(worker, item.id);
+        assert!(session.search("").unwrap().is_empty());
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn owner_worker_starts_without_shell_reveals_or_cached_searches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, item) = worker_vault(dir.path());
+        let proof = OwnerProof::issue_for_test(
+            OwnerAction::Reveal { item_id: item.id },
+            session.epoch().unwrap(),
+            Instant::now(),
+        );
+        session.reveal(item.id, proof).unwrap();
+        session.search("").unwrap();
+        let worker = session.worker().unwrap();
+        assert!(!session.revealed.is_empty());
+        assert!(!session.searches().searches.is_empty());
+        assert!(worker.0.revealed.is_empty());
+        assert!(worker.0.code_seeds.is_empty());
+        assert!(worker.0.searches().searches.is_empty());
+        worker.search("").unwrap();
+        drop(worker);
+        assert!(session.revealed_value(item.id, "token").is_some());
+    }
 
     /// ADR 0031, 2026-11-03: development chosen for a credential without a declaration
     /// shows the development defaults for the values without a suggestion; staging and
