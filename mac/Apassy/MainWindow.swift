@@ -34,7 +34,10 @@ struct MainWindow: View {
     }
 
     var body: some View {
-        columns
+        VStack(spacing: 0) {
+            if model.session?.state == .unlocked { NoticesRoot() }
+            columns
+        }
         .defaultFocus($credentialListFocused, true)
         .frame(minWidth: DS.sidebarMin + DS.listMin + DS.detailMin + 2, minHeight: Self.minimumContentHeight)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { contentSize = $0 }
@@ -73,7 +76,6 @@ struct MainWindow: View {
                 .interactiveDismissDisabled()
         }
         .modifier(SharingSheets(session: model))
-        .safeAreaInset(edge: .top, spacing: 0) { if model.session?.state == .unlocked { NoticesRoot() } }
         .alert("Apassy", isPresented: showError) {
             Button("Dismiss", role: .cancel) { model.clearError() }
         } message: {
