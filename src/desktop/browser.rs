@@ -13,7 +13,9 @@ use super::owner_check::{
 use super::owner_cli::bring_to_front;
 use super::owner_socket::{Envelope, PeerGone, WireEnvelope};
 use super::passkey_socket::{PasskeyDone, blob_written};
-use crate::broker::approvals::{OwnerAction, OwnerProof};
+#[cfg(test)]
+use crate::broker::approvals::OwnerAction;
+use crate::broker::approvals::OwnerProof;
 use crate::browser::site::Page;
 use crate::browser::webauthn;
 use crate::browser::wire::{
