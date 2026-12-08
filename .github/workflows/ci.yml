@@ -267,6 +267,8 @@ jobs:
         run: >-
           xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Release -destination 'platform=macOS'
           -derivedDataPath "$RUNNER_TEMP/dd-release" CODE_SIGNING_ALLOWED=NO build
+      - name: Check the Mac app commands (Release)
+        run: scripts/check-mac-app-commands.sh "$RUNNER_TEMP/dd-release/Build/Products/Release/Apassy Next.app/Contents/MacOS/apassy"
 
   portable:
     needs: reuse-pr
