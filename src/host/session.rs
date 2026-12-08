@@ -14,6 +14,46 @@ use crate::owner::model::{ModelError, ModelResult};
 use crate::owner::owner_store::{ENDED_BY_SWITCH, require_new_passphrase};
 use crate::vaults::{self, Registry, RegistryError};
 
+/// Folder sync opens a local copy. Resolve aliases before testing the file
+/// suffix and any linked folder, including those on removable drives.
+fn is_synced_copy(registry: &Registry, path: &Path, real: &Path, registered: bool) -> bool {
+    let suffix = crate::sync::SYNC_FILE_EXTENSION.trim_start_matches('.');
+    let copy_extension = |path: &Path| {
+        path.extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(suffix))
+    };
+    if !registered && (copy_extension(path) || copy_extension(real)) {
+        return true;
+    }
+    let in_folder = |folder: &Path| {
+        path.starts_with(folder)
+            || real.starts_with(folder)
+            || folder
+                .canonicalize()
+                .is_ok_and(|folder| real.starts_with(folder))
+    };
+    if registry
+        .entries()
+        .iter()
+        .filter_map(|entry| entry.sync.as_ref())
+        .any(|link| !link.is_relay() && link.folder.is_absolute() && in_folder(&link.folder))
+    {
+        return true;
+    }
+    // These are the roots inspected by sync's folder detection. A path
+    // comparison is enough even when the provider is offline.
+    std::env::home_dir().is_some_and(|home| {
+        [
+            "Library/Mobile Documents",
+            "Library/CloudStorage",
+            "Dropbox",
+        ]
+        .iter()
+        .any(|folder| path.starts_with(home.join(folder)) || real.starts_with(home.join(folder)))
+    })
+}
+
 #[derive(Default)]
 pub(super) struct TouchIdState {
     keychain_ready: bool,
@@ -61,7 +101,15 @@ impl Host {
             ));
         }
         let mut registry = self.registry().clone();
-        let id = match registry.find_path(path) {
+        let real_path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let registered = registry.find_path(&real_path);
+        if is_synced_copy(&registry, path, &real_path, registered.is_some()) {
+            return Err(error(
+                "synced_copy",
+                "Use a Vault from Another Mac to open this synced copy.",
+            ));
+        }
+        let id = match registered {
             Some(entry) => entry.id.clone(),
             None => {
                 let name = registry.free_name(&vaults::name_from_path(path));
@@ -75,7 +123,7 @@ impl Host {
             self.lock()?;
         } else {
             self.leave_vault()?;
-            self.session.open_file(path)?;
+            self.session.open_file(&real_path)?;
         }
         self.refresh_touch_id_setting();
         self.finish_vault_selection(registry, &id)

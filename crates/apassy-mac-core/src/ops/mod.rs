@@ -98,7 +98,7 @@ impl From<ModelError> for Error {
     fn from(err: ModelError) -> Self {
         let code = match err.code {
             "invalid_input" | "not_found" | "no_vault" | "unavailable" | "needs_passphrase"
-            | "cancelled" => err.code,
+            | "cancelled" | "synced_copy" => err.code,
             "vault_locked" => "locked",
             "wrong_key" => "wrong_passphrase",
             "already_exists" => "exists",

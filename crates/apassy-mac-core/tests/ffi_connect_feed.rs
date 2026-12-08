@@ -1,26 +1,665 @@
 #![cfg(target_os = "macos")]
 
-use std::sync::Arc;
+use std::ffi::{CStr, CString};
 
-use apassy::host::{Host, HostOptions};
+use apassy_mac_core::{
+    ApassyMac, apassy_mac_call, apassy_mac_free, apassy_mac_free_string, apassy_mac_new,
+};
+use serde_json::{Value, json};
+
+fn config(dir: &Path) -> String {
+    json!({
+        "data_dir": dir,
+        "host_home": dir,
+        "start_broker": false,
+        "log_decisions": false,
+    })
+    .to_string()
+}
+
+struct Core(*mut ApassyMac);
+
+impl Core {
+    fn new(dir: &std::path::Path) -> Self {
+        let config = CString::new(config(dir)).unwrap();
+        // SAFETY: config is live and no callbacks are registered.
+        let core = unsafe { apassy_mac_new(config.as_ptr(), None, None, std::ptr::null_mut()) };
+        assert!(!core.is_null());
+        Self(core)
+    }
+
+    fn with_connect(cloud: &Cloud) -> Self {
+        let core = ApassyMac::with_test_connect(
+            &config(cloud.dir.path()),
+            cloud.store.clone(),
+            cloud.connect.url.clone(),
+            |_| {},
+            None::<fn(apassy::host::owner_prompt::OwnerPromptEvent<'_>)>,
+        )
+        .unwrap();
+        Self(Box::into_raw(core))
+    }
+
+    fn ok(&self, request: Value) -> Value {
+        let reply = self.call(&request);
+        assert!(
+            reply["ok"] == true,
+            "{}: {}",
+            request["op"],
+            reply["error"]["code"]
+        );
+        reply["result"].clone()
+    }
+
+    fn call(&self, request: &Value) -> Value {
+        let input = CString::new(request.to_string()).unwrap();
+        // SAFETY: the handle and input are live. The returned string is freed once.
+        unsafe {
+            let reply = apassy_mac_call(self.0, input.as_ptr());
+            assert!(!reply.is_null());
+            let result = serde_json::from_slice(CStr::from_ptr(reply).to_bytes());
+            apassy_mac_free_string(reply);
+            result.unwrap()
+        }
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        // SAFETY: this test owns the handle and all calls returned.
+        unsafe { apassy_mac_free(self.0) };
+    }
+}
 
 #[test]
 fn a_host_with_its_own_data_dir_has_no_keychain_store() {
     let dir = tempfile::tempdir().unwrap();
-    let host = Host::start(
+    let host = host(dir.path(), true);
+    assert!(host.connect_session().store().is_none());
+    drop(host);
+
+    let synthetic = Arc::new(MemoryKeyStore::new());
+    let connect = FakeConnect::start();
+    let config = config(dir.path());
+    let fake_core = ApassyMac::with_test_connect(
+        &config,
+        synthetic,
+        connect.url.clone(),
+        |_| {},
+        None::<fn(apassy::host::owner_prompt::OwnerPromptEvent<'_>)>,
+    );
+    assert!(fake_core.is_some());
+}
+
+#[test]
+fn poll_keeps_a_start_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = host(dir.path(), true);
+    let account = host.connect_session();
+    account.open_for_start();
+    let epoch = account.start_epoch().expect("start epoch");
+    host.poll();
+    assert_eq!(account.start_epoch(), Some(epoch));
+}
+
+#[test]
+fn open_vault_refuses_a_synced_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy_folder = dir.path().join("Copies");
+    std::fs::create_dir(&copy_folder).unwrap();
+    let copy = copy_folder.join("Work.apassy");
+    drop(Vault::create(&copy, PASS).unwrap());
+    let before = std::fs::read(&copy).unwrap();
+    let files = || {
+        let mut files: Vec<_> = std::fs::read_dir(&copy_folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        files.sort();
+        files
+    };
+    let files_before = files();
+    let core = Core::new(dir.path());
+    let reply = core.call(&json!({"op":"vault_open","path":copy}));
+    assert_eq!(reply["error"]["code"], "synced_copy");
+    assert!(std::fs::read(&copy).unwrap() == before);
+    assert_eq!(files(), files_before);
+    assert_eq!(
+        core.call(&json!({"op":"session"}))["result"]["state"],
+        "no_vault"
+    );
+}
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use apassy::{
+    broker::approvals::{OwnerCheck, OwnerGate},
+    connect::{ConnectAccount, ConnectClient, JoinPoll, JoinRequest, MemoryKeyStore, account_file},
+    contracts::CredentialKind,
+    host::{ConnectAccess, Host, HostOptions},
+    sync::{self as relay_api, RelayConfig, RelaySync},
+    vault::{Field, ItemDraft, SecretValue, Vault},
+    vaults::{Registry, RelayLink, SyncLink, now},
+};
+
+#[path = "../../../tests/common/fake_connect.rs"]
+mod fake_connect;
+#[path = "../../../tests/common/fake_relay.rs"]
+mod fake_relay;
+
+use fake_connect::FakeConnect;
+use fake_relay::FakeRelay;
+
+const PASS: &str = "Synthetic feed vault passphrase";
+const WAIT: Duration = Duration::from_secs(25);
+
+fn host(dir: &Path, services: bool) -> Host {
+    host_with(dir, services, ConnectAccess::Platform)
+}
+
+fn host_with(dir: &Path, services: bool, connect: ConnectAccess) -> Host {
+    Host::start(
         Arc::new(|_| {}),
         HostOptions {
-            data_dir: dir.path().to_owned(),
-            broker_socket: dir.path().join("broker.sock"),
-            owner_socket: dir.path().join("owner.sock"),
-            browser_socket: dir.path().join("browser.sock"),
+            data_dir: dir.to_owned(),
+            broker_socket: dir.join("broker.sock"),
+            owner_socket: dir.join("owner.sock"),
+            browser_socket: dir.join("browser.sock"),
             start_broker: false,
             question_feed: false,
             updates: false,
-            services: true,
+            services,
+            connect,
             ..HostOptions::default()
         },
     )
-    .unwrap();
-    assert!(host.connect_session().store().is_none());
+    .unwrap()
+}
+
+struct Cloud {
+    dir: tempfile::TempDir,
+    connect: FakeConnect,
+    relay: Arc<FakeRelay>,
+    store: Arc<MemoryKeyStore>,
+    path: std::path::PathBuf,
+    base: std::path::PathBuf,
+    team: String,
+    account_id: String,
+}
+
+impl Cloud {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = Arc::new(FakeRelay::start());
+        let connect = FakeConnect::with_relay(Arc::clone(&relay) as _);
+        let store = Arc::new(MemoryKeyStore::new());
+        let (mut account, _) = ConnectAccount::create(
+            ConnectClient::new(&connect.url).unwrap(),
+            &*store,
+            &account_file(dir.path()),
+            "Test Account",
+            "Test Mac",
+        )
+        .unwrap();
+        let account_id = account.state().account_id.clone();
+        connect.entitle(&account_id);
+        let path = dir.path().join("Work.db");
+        drop(Vault::create(&path, PASS).unwrap());
+        let base = dir.path().join("base");
+        std::fs::copy(&path, &base).unwrap();
+        let mut vault = Vault::open(&path).unwrap();
+        vault.unlock(PASS).unwrap();
+        let team = enable(dir.path(), &mut vault, &mut account);
+        Self {
+            dir,
+            connect,
+            relay,
+            store,
+            path,
+            base,
+            team,
+            account_id,
+        }
+    }
+
+    fn unlocked_host(&self, services: bool) -> Host {
+        open_host(
+            self.dir.path(),
+            &self.path,
+            services,
+            self.store.clone(),
+            &self.connect.url,
+        )
+    }
+
+    fn unlocked_core(&self) -> Core {
+        let core = Core::with_connect(self);
+        core.ok(json!({"op":"vault_open","path":self.path}));
+        core.ok(json!({"op":"unlock","passphrase":PASS}));
+        core
+    }
+
+    fn version(&self) -> u64 {
+        self.relay.version_of(&self.team)
+    }
+
+    fn peer(&self) -> Peer {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Work.db");
+        std::fs::copy(&self.base, &path).unwrap();
+        let store = Arc::new(MemoryKeyStore::new());
+        let mut account = ConnectAccount::open(&*self.store, &account_file(self.dir.path()))
+            .unwrap()
+            .unwrap();
+
+        let mut vault = Vault::open(&path).unwrap();
+        vault.unlock(PASS).unwrap();
+        let slot = Arc::new(std::sync::Mutex::new(Some(vault)));
+        let gate = OwnerGate::new(Arc::clone(&slot), None);
+        let link = account.start_link().unwrap();
+        let mut join = JoinRequest::start(
+            ConnectClient::new(&self.connect.url).unwrap(),
+            &*store,
+            &account_file(dir.path()),
+            link.code(),
+            "Other test Mac",
+        )
+        .unwrap();
+        assert!(matches!(join.poll().unwrap(), JoinPoll::Waiting));
+        let pending = account.pending_joins(&link).unwrap();
+        let proof = gate
+            .authorize(
+                pending[0].owner_action(&self.account_id),
+                OwnerCheck::passphrase(PASS),
+            )
+            .unwrap();
+        let epoch = slot.lock().unwrap().as_ref().unwrap().epoch();
+        account
+            .confirm_join(&link, &pending[0], proof, &epoch)
+            .unwrap();
+        let JoinPoll::Confirmed(mut peer) = join.poll().unwrap() else {
+            panic!("Expected a confirmed Mac.");
+        };
+
+        let registry = Registry::read(self.dir.path()).unwrap().unwrap();
+        let entry = registry.entries().first().unwrap();
+        let sync = RelaySync::new(RelayConfig::in_data_dir(
+            self.dir.path(),
+            &self.path,
+            &self.connect.url,
+            &entry.id,
+        ));
+        assert_eq!(
+            sync.register_account_devices(&mut account).unwrap().len(),
+            1
+        );
+        let mut vault = slot.lock().unwrap().take().unwrap();
+        assert_eq!(enable(dir.path(), &mut vault, &mut peer), self.team);
+        Peer { dir, path, store }
+    }
+}
+
+struct Peer {
+    dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+    store: Arc<MemoryKeyStore>,
+}
+
+fn enable(dir: &Path, vault: &mut Vault, account: &mut ConnectAccount) -> String {
+    let path = vault.path();
+    let mut registry = Registry::default();
+    let id = registry.add("Work", path, now()).unwrap();
+    let origin = account.client().origin().to_owned();
+    let sync = RelaySync::new(RelayConfig::in_data_dir(dir, path, &origin, &id));
+    sync.enable_on_connect(vault, account, "Work").unwrap();
+    let state = sync.state().unwrap().unwrap();
+    let team = state.team_id.unwrap();
+    let mut link = RelayLink::new(&origin, &team, state.device_id.unwrap());
+    link.connect = true;
+    registry.entry_mut(&id).unwrap().sync = Some(SyncLink::relay(&id, link));
+    registry.save(dir).unwrap();
+    team
+}
+
+fn open_host(
+    dir: &Path,
+    path: &Path,
+    services: bool,
+    store: Arc<MemoryKeyStore>,
+    origin: &str,
+) -> Host {
+    let mut host = host_with(
+        dir,
+        services,
+        ConnectAccess::Test {
+            store,
+            origin: origin.to_owned(),
+        },
+    );
+    host.open_vault(path).unwrap();
+    host.unlock_vault(PASS).unwrap();
+    host
+}
+
+fn add(host: &Host, title: &str) {
+    host.session()
+        .with_vault(|vault| {
+            vault
+                .add(ItemDraft {
+                    title: title.into(),
+                    kind: CredentialKind::ApiKey,
+                    notes: String::new(),
+                    tags: Vec::new(),
+                    fields: vec![Field {
+                        name: "token".to_owned(),
+                        value: SecretValue::new("synthetic feed token".into()),
+                        secret: true,
+                    }],
+                })
+                .unwrap();
+        })
+        .unwrap();
+}
+
+fn has_item(host: &Host, title: &str) -> bool {
+    host.session()
+        .with_vault(|vault| {
+            vault
+                .search(title)
+                .unwrap()
+                .iter()
+                .any(|item| item.title == title)
+        })
+        .unwrap_or(false)
+}
+
+fn status(host: &Host) -> Value {
+    serde_json::to_value(apassy::host::devices::sync(host)).unwrap()["vaults"][0]["status"].clone()
+}
+
+fn sync_ready(host: &Host) -> bool {
+    host.connect_session().is_open()
+        && host
+            .sync_notices()
+            .get(&host.registry().entries()[0].id)
+            .is_some_and(|notice| notice.outcome.is_some())
+        && status(host) == "up_to_date"
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "Expected sync state did not arrive."
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn poll_until(host: &mut Host, mut ready: impl FnMut(&Host) -> bool) {
+    wait_until(|| {
+        host.poll();
+        ready(host)
+    });
+}
+
+#[test]
+fn an_existing_connect_vault_syncs_both_ways_without_egui() {
+    let cloud = Cloud::new();
+    let peer = cloud.peer();
+    cloud.relay.answer_polls_at_once(true);
+    let mut first = cloud.unlocked_host(true);
+    let mut second = open_host(
+        peer.dir.path(),
+        &peer.path,
+        true,
+        peer.store,
+        &cloud.connect.url,
+    );
+    add(&first, "First test item");
+    wait_until(|| {
+        first.poll();
+        second.poll();
+        has_item(&second, "First test item")
+    });
+    add(&second, "Second test item");
+    wait_until(|| {
+        first.poll();
+        second.poll();
+        has_item(&first, "Second test item")
+    });
+}
+
+#[test]
+fn session_answers_while_connect_delays_refresh() {
+    let cloud = Cloud::new();
+    let reads = cloud.connect.count("GET /v1/account");
+    cloud
+        .connect
+        .slow_next_answers("GET /v1/account", 1, Duration::from_secs(5));
+    let core = cloud.unlocked_core();
+    wait_until(|| cloud.connect.count("GET /v1/account") > reads);
+
+    let started = Instant::now();
+    assert_eq!(core.ok(json!({"op":"session"}))["state"], "unlocked");
+    let elapsed = started.elapsed();
+    eprintln!("Session during a slow account refresh: {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(200));
+}
+
+#[test]
+fn locking_during_refresh_discards_its_result_and_the_next_unlock_syncs() {
+    let cloud = Cloud::new();
+    let reads = cloud.connect.count("GET /v1/account");
+    cloud
+        .connect
+        .slow_next_answers("GET /v1/account", 1, Duration::from_secs(5));
+    let mut host = cloud.unlocked_host(true);
+    poll_until(&mut host, |_| {
+        cloud.connect.count("GET /v1/account") > reads
+    });
+    host.lock().unwrap();
+    assert!(host.connect_session().signer().is_none());
+    host.unlock_vault(PASS).unwrap();
+    let version = cloud.version();
+    add(&host, "New session item");
+    poll_until(&mut host, |_| cloud.version() > version);
+}
+
+#[test]
+fn a_host_without_services_does_not_refresh_the_account() {
+    let cloud = Cloud::new();
+    let reads = cloud.connect.count("GET /v1/account");
+    let mut host = cloud.unlocked_host(false);
+    poll_until(&mut host, |host| host.connect_session().is_open());
+    for _ in 0..5 {
+        host.poll();
+    }
+    assert!(host.account_feed().is_none());
+    assert_eq!(cloud.connect.count("GET /v1/account"), reads);
+}
+
+#[test]
+fn a_waiting_change_pushes_after_the_plan_returns() {
+    let cloud = Cloud::new();
+    let mut host = cloud.unlocked_host(true);
+    poll_until(&mut host, sync_ready);
+    cloud.connect.set_plan(
+        &cloud.account_id,
+        json!({
+            "plan":"personal", "status":"read_only", "entitled":false, "interval":"month",
+            "quantity":1, "read_only_until":1_900_000_000, "delete_at":1_905_200_000
+        }),
+    );
+    let version = cloud.version();
+    add(&host, "Waiting test item");
+    host.account_feed().unwrap().wake();
+    poll_until(&mut host, |host| status(host) == "read_only");
+    assert!(has_item(&host, "Waiting test item"));
+    assert_eq!(cloud.version(), version);
+
+    cloud.connect.set_plan(
+        &cloud.account_id,
+        json!({
+            "plan":"personal", "status":"active", "entitled":true, "interval":"month", "quantity":1
+        }),
+    );
+    host.account_feed().unwrap().wake();
+    poll_until(&mut host, |_| cloud.version() > version);
+}
+
+#[test]
+fn a_slow_before_lock_push_is_bounded_and_retries_after_unlock() {
+    let cloud = Cloud::new();
+    let mut host = cloud.unlocked_host(true);
+    poll_until(&mut host, sync_ready);
+    let version = cloud.version();
+    let heads = cloud.relay.count("GET /v1/sync/head");
+    let gate = cloud
+        .relay
+        .hold("GET /v1/sync/head", Duration::from_secs(15));
+    add(&host, "Saved on this Mac");
+    let started = Instant::now();
+    let result = host.lock();
+    let elapsed = started.elapsed();
+    gate.release();
+    result.unwrap();
+    eprintln!("Lock with a held relay request: {elapsed:?}");
+    assert!(elapsed <= Duration::from_secs(11));
+    assert!(cloud.relay.count("GET /v1/sync/head") > heads);
+    assert!(host.session().is_locked());
+    assert_eq!(cloud.version(), version);
+    host.unlock_vault(PASS).unwrap();
+    poll_until(&mut host, |_| cloud.version() > version);
+}
+
+#[test]
+fn the_next_policy_refuses_a_later_copy_from_a_removed_device() {
+    use apassy::sync::{HeadFields, sha256_hex};
+    use fake_relay::StoredHead;
+
+    let cloud = Cloud::new();
+    let peer = cloud.peer();
+    let removed = ConnectAccount::open(&*peer.store, &account_file(peer.dir.path()))
+        .unwrap()
+        .unwrap();
+    let signer = removed.signer().unwrap();
+    let device_id = cloud
+        .relay
+        .team_devices(&cloud.team)
+        .into_iter()
+        .find(|(_, key)| key.as_slice() == signer.public_key())
+        .unwrap()
+        .0;
+    cloud.relay.answer_polls_at_once(true);
+    let mut host = cloud.unlocked_host(true);
+    poll_until(&mut host, sync_ready);
+
+    let account = host.connect_session();
+    let (device, action) = account
+        .with_account(|account| {
+            let device = account
+                .view()?
+                .devices
+                .into_iter()
+                .find(|device| device.device_id == removed.state().device_id)
+                .unwrap();
+            let action = account.revoke_action(&device);
+            Ok((device, action))
+        })
+        .unwrap();
+    let epoch = host.session().epoch().unwrap();
+    let proof = host
+        .owner_gate()
+        .authorize(action, OwnerCheck::passphrase(PASS))
+        .unwrap();
+    account
+        .with_account(|account| account.revoke(&device, proof, &epoch))
+        .unwrap();
+    host.poll();
+
+    let last = cloud.relay.heads_of(&cloud.team).pop().unwrap();
+    let bytes = b"Synthetic replacement snapshot".to_vec();
+    let fields = HeadFields {
+        version: last.version + 1,
+        previous: last.hash(),
+        snapshot_sha256: sha256_hex(&bytes),
+        size: bytes.len() as u64,
+        device_id,
+        ..HeadFields::parse(&last.text).unwrap()
+    };
+    let signed = signer.sign_head(fields).unwrap();
+    let downloads = cloud.relay.count("GET /v1/sync/snapshot");
+    cloud.relay.replace_store_from(
+        &cloud.team,
+        vec![(
+            StoredHead {
+                version: last.version + 1,
+                text: signed.text,
+                signature: signed.signature,
+                device_id,
+            },
+            bytes,
+        )],
+    );
+    poll_until(&mut host, |host| status(host) == "problem");
+    assert_eq!(cloud.relay.count("GET /v1/sync/snapshot"), downloads);
+    assert!(!host.session().is_locked());
+}
+
+#[test]
+fn open_vault_refuses_an_alias_into_a_registered_sync_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("Work.db");
+    let folder = dir.path().join("Synced");
+    std::fs::create_dir(&folder).unwrap();
+    drop(Vault::create(&local, PASS).unwrap());
+    let copy = folder.join("Work.db");
+    std::fs::copy(&local, &copy).unwrap();
+    let alias = dir.path().join("Alias.db");
+    std::os::unix::fs::symlink(&copy, &alias).unwrap();
+    let mut registry = Registry::default();
+    let vault = registry.add("Work", &local, now()).unwrap();
+    registry.entry_mut(&vault).unwrap().sync = Some(SyncLink::new(&vault, &folder, "Work.db"));
+    registry.save(dir.path()).unwrap();
+    let core = Core::new(dir.path());
+    let reply = core.call(&json!({"op":"vault_open","path":alias}));
+    assert_eq!(reply["error"]["code"], "synced_copy");
+    assert_eq!(
+        std::fs::read(&local).unwrap().len(),
+        std::fs::read(&copy).unwrap().len()
+    );
+}
+
+impl fake_connect::StoreRelay for fake_relay::FakeRelay {
+    fn url(&self) -> String {
+        self.url.clone()
+    }
+    fn set_origin(&self, origin: &str) {
+        fake_relay::FakeRelay::set_origin(self, origin);
+    }
+    fn add_store_team(
+        &self,
+        team_id: &str,
+        name: &str,
+        device_name: &str,
+        public_key: &[u8],
+    ) -> u64 {
+        fake_relay::FakeRelay::add_store_team(self, team_id, name, device_name, public_key)
+    }
+    fn add_store_device(&self, team_id: &str, device_name: &str, public_key: &[u8]) -> u64 {
+        fake_relay::FakeRelay::add_store_device(self, team_id, device_name, public_key)
+    }
+    fn remove_team(&self, team_id: &str) {
+        fake_relay::FakeRelay::remove_team(self, team_id);
+    }
+    fn set_team_sync_bytes(&self, team_id: &str, bytes: u64) {
+        fake_relay::FakeRelay::set_team_sync_bytes(self, team_id, bytes);
+    }
+    fn set_store_guard(&self, guard: fake_connect::StoreGuard) {
+        fake_relay::FakeRelay::set_store_guard(self, guard);
+    }
 }
