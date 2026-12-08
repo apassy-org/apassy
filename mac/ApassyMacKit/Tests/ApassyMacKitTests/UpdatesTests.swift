@@ -1,0 +1,90 @@
+import Foundation
+import Testing
+@testable import ApassyMacKit
+
+@Suite @MainActor
+struct UpdatesTests {
+    @Test(arguments: [
+        (true, "swiftui" as String?, false),
+        (true, "swiftui" as String?, true),
+        (false, nil as String?, false),
+        (false, "egui" as String?, false),
+    ])
+    func developmentAndTemporaryConfigurationsRefuseUpdates(
+        debug: Bool, release: String?, explicitDirectory: Bool
+    ) throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = explicitDirectory ? ["APASSY_DEBUG_DATA_DIR": root.path] : [:]
+        let configuration = try CoreConfiguration.forApp(
+            debug: debug, release: release, environment: env, temporaryRoot: root
+        )
+        let data = try JSONEncoder().encode(configuration)
+        let fields = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(fields["updates"] as? Bool == false)
+        #expect(fields["data_dir"] as? String != nil)
+    }
+
+    @Test func explicitDirectoryRefusesUpdates() throws {
+        let data = try JSONEncoder().encode(CoreConfiguration.directory(URL(fileURLWithPath: "/private/tmp/apassy-test")))
+        let fields = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(fields["updates"] as? Bool == false)
+    }
+
+    @Test func failedDownloadHasRetryAndRestartsDownload() async {
+        let fake = FakeTransport(state: .locked)
+        await fake.useUpdatesFixture(.error)
+        let model = UpdatesModel(core: MacCore(transport: fake), quit: {})
+        await model.load()
+        #expect(model.status?.state == .error)
+        #expect(model.status?.error == "Apassy could not download the update.")
+        #expect(model.status?.retryDownload == true)
+        await model.retry()
+        #expect(model.status?.state == .downloading)
+        #expect(model.status?.error == nil)
+    }
+
+    @Test func anUpdateRequestsQuitOnce() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        await fake.useUpdatesFixture(.ready)
+        var quit = 0
+        let core = MacCore(transport: fake)
+        let model = UpdatesModel(core: core, quit: { quit += 1 })
+        await model.load()
+        await model.restart()
+        await model.load()
+        await model.restart()
+        #expect(quit == 1)
+        #expect(model.status?.state == .restarting)
+        let session = try await core.session()
+        #expect(session.state == .locked)
+    }
+
+    @Test func secondBusySampleCancelsAutomaticRestart() async {
+        let fake = FakeTransport(state: .locked)
+        await fake.useUpdatesFixture(.ready)
+        let model = UpdatesModel(core: MacCore(transport: fake), quit: { Issue.record("Unexpected quit") })
+        await model.load()
+        var samples = 0
+        await model.considerAutomaticRestart(
+            sampleBusy: { samples += 1; return samples >= 3 },
+            holdInput: { _ in Issue.record("Unexpected input hold") }
+        )
+        await model.load()
+        #expect(model.status?.state == .ready)
+        #expect(samples == 3)
+    }
+
+    @Test func automaticRestartHoldsInputOnlyAfterVerification() async {
+        let fake = FakeTransport(state: .locked)
+        await fake.useUpdatesFixture(.ready)
+        var quits = 0
+        var holds: [Bool] = []
+        let model = UpdatesModel(core: MacCore(transport: fake), quit: { quits += 1 })
+        await model.load()
+        await model.considerAutomaticRestart(sampleBusy: { false }, holdInput: { holds.append($0) })
+        #expect(quits == 1)
+        #expect(holds == [true, false])
+    }
+}

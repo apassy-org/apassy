@@ -35,6 +35,7 @@ struct MainWindow: View {
 
     var body: some View {
         columns
+        .safeAreaInset(edge: .top, spacing: 0) { UpdatesBanner() }
         .defaultFocus($credentialListFocused, true)
         .frame(minWidth: DS.sidebarMin + DS.listMin + DS.detailMin + 2, minHeight: Self.minimumContentHeight)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { contentSize = $0 }
