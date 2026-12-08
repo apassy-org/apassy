@@ -15,6 +15,7 @@
 //! [`OwnerSession::create_passkey`], with a proof for exactly that request. The values
 //! that sign are the values of the proof. The list of passkeys has no key.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use zeroize::Zeroizing;
@@ -257,11 +258,7 @@ impl OwnerSession {
         page: &Page,
         username: &str,
     ) -> ModelResult<Option<PageLogin>> {
-        let wanted = username.trim().to_lowercase();
-        Ok(self
-            .all_logins_for_page(page)?
-            .into_iter()
-            .find(|login| login.username.trim().to_lowercase() == wanted))
+        Ok(with_username(self.all_logins_for_page(page)?, username))
     }
 
     /// Add the login that the owner typed on `page`, after the owner check (ADR 0021).
@@ -344,15 +341,34 @@ impl OwnerSession {
         proof: OwnerProof,
         action: &OwnerAction,
     ) -> ModelResult<u64> {
+        let known = self.known_items()?;
         if let Some(existing) = self.login_with_username(page, username)? {
-            return Err(fail(
-                "exists",
-                format!(
-                    "\"{}\" is in Apassy for this page with the username {}. Nothing was saved.",
-                    existing.title, existing.username
-                ),
-            ));
+            return Err(login_exists(&existing));
         }
+        self.insert_page_login(&known, title, username, page, secrets, proof, action)
+    }
+
+    /// The items of the vault with their revisions, before a search in them.
+    fn known_items(&self) -> ModelResult<HashSet<(u64, u64)>> {
+        let summaries = self.unlocked()?.search("").map_err(map_err)?;
+        Ok(summaries.iter().map(|row| (row.id, row.revision)).collect())
+    }
+
+    /// The write of [`Self::add_page_login`]. Two requests of a page can search at the
+    /// same time and both find nothing. So the items that are new or changed since `known`
+    /// are searched again under the vault mutex of the write. The others were searched
+    /// before, without that mutex for a whole large vault.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_page_login(
+        &mut self,
+        known: &HashSet<(u64, u64)>,
+        title: &str,
+        username: &str,
+        page: &Page,
+        secrets: &SecretForm,
+        proof: OwnerProof,
+        action: &OwnerAction,
+    ) -> ModelResult<u64> {
         let draft = ItemDraft {
             name: title.to_owned(),
             kind: CredentialKind::Login,
@@ -361,6 +377,12 @@ impl OwnerSession {
             ..ItemDraft::default()
         };
         let mut vault = self.unlocked()?;
+        let mut changed = vault.search("").map_err(map_err)?;
+        changed.retain(|row| !known.contains(&(row.id, row.revision)));
+        let changed = page_login_rows(changed, |id| page_login_row(&vault, id, page))?;
+        if let Some(existing) = with_username(changed, username) {
+            return Err(login_exists(&existing));
+        }
         let draft = super::build_vault_draft(&vault, None, &draft, secrets)?;
         // Retain the exact proof through preparation, then check it under the same
         // vault mutex as the write. Generating a password or reacquiring the mutex
@@ -815,6 +837,24 @@ impl super::OwnerWorker {
     }
 }
 
+/// The first of `logins` with `username`, without regard to case.
+fn with_username(logins: Vec<PageLogin>, username: &str) -> Option<PageLogin> {
+    let wanted = username.trim().to_lowercase();
+    logins
+        .into_iter()
+        .find(|login| login.username.trim().to_lowercase() == wanted)
+}
+
+fn login_exists(existing: &PageLogin) -> ModelError {
+    fail(
+        "exists",
+        format!(
+            "\"{}\" is in Apassy for this page with the username {}. Nothing was saved.",
+            existing.title, existing.username
+        ),
+    )
+}
+
 fn page_login_rows(
     summaries: Vec<ItemSummary>,
     mut read: impl FnMut(u64) -> ModelResult<Option<PageLogin>>,
@@ -1050,5 +1090,49 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn two_saves_that_searched_at_the_same_time_make_one_login() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut session = OwnerSession::new();
+        session
+            .create_file(
+                &dir.path().join("browser.apassy"),
+                "synthetic-test-passphrase",
+            )
+            .unwrap();
+        session.unlock("synthetic-test-passphrase").unwrap();
+        let epoch = session.epoch().unwrap();
+        let page = Page::parse("https://example.test/login").unwrap();
+        let mut secrets = SecretForm::default();
+        secrets.password.push_str("synthetic-unused-password");
+        let mut save = |known: &HashSet<(u64, u64)>, title: &str, username: &str| {
+            let action = OwnerAction::SaveLogin {
+                title: title.to_owned(),
+                username: username.to_owned(),
+                origin: page.origin(),
+            };
+            let proof =
+                OwnerProof::issue_for_test(action.clone(), epoch, std::time::Instant::now());
+            session.insert_page_login(known, title, username, &page, &secrets, proof, &action)
+        };
+
+        // Both requests searched the empty vault before one of them wrote.
+        let searched = HashSet::new();
+        let first = save(&searched, "Example", "alice@example.test").unwrap();
+        let refused = save(&searched, "Example again", " Alice@Example.test").unwrap_err();
+        assert_eq!(refused.code, "exists");
+        assert!(refused.message.contains("\"Example\""), "{refused:?}");
+        // Another account of the same page is not a duplicate.
+        let other = save(&searched, "Example", "bob@example.test").unwrap();
+
+        let ids: Vec<u64> = session
+            .logins_for_page(&page)
+            .unwrap()
+            .iter()
+            .map(|login| login.id)
+            .collect();
+        assert_eq!(ids, [first, other]);
     }
 }
