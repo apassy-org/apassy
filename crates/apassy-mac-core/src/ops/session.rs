@@ -1,7 +1,8 @@
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use apassy::host::Host;
+use apassy::native::AuthCancel;
 use apassy::vaults;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -10,7 +11,65 @@ use crate::lock_host;
 
 use super::{Error, Passphrase, Reply, Result, parse, required};
 
-stateless_domain!();
+pub(super) struct State(Mutex<UnlockState>);
+
+enum UnlockState {
+    Idle,
+    Reading(AuthCancel),
+    Stopped,
+}
+
+impl State {
+    pub(super) fn new(_context: &super::Context<'_>) -> Self {
+        Self(Mutex::new(UnlockState::Idle))
+    }
+
+    pub(super) fn tick(&self, _host: &Host) {}
+
+    fn unlock(&self) -> Result<UnlockGuard<'_>> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*state {
+            UnlockState::Idle => {
+                let cancel = AuthCancel::new();
+                *state = UnlockState::Reading(cancel.clone());
+                Ok(UnlockGuard {
+                    state: self,
+                    cancel,
+                })
+            }
+            UnlockState::Reading(_) => Err(Error::new("busy", "A Touch ID unlock is active.")),
+            UnlockState::Stopped => Err(unlock_cancelled()),
+        }
+    }
+
+    pub(super) fn shutdown(&self) {
+        let reading = {
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *state, UnlockState::Stopped)
+        };
+        if let UnlockState::Reading(cancel) = reading {
+            cancel.cancel();
+        }
+    }
+}
+
+struct UnlockGuard<'a> {
+    state: &'a State,
+    cancel: AuthCancel,
+}
+
+impl Drop for UnlockGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, UnlockState::Reading(_)) {
+            *state = UnlockState::Idle;
+        }
+    }
+}
+
+fn unlock_cancelled() -> Error {
+    Error::new("cancelled", "The Touch ID unlock was cancelled.")
+}
 
 pub(super) const OPS: &[&str] = &[
     "info",
@@ -35,11 +94,11 @@ struct Request {
     touch_id: Option<bool>,
 }
 
-pub(super) fn call(_state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
-    dispatch(host, op, input).map(Reply::Json)
+pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
+    dispatch(state, host, op, input).map(Reply::Json)
 }
 
-fn dispatch(host_lock: &Mutex<Host>, op: &str, input: &str) -> Result<Value> {
+fn dispatch(state: &State, host_lock: &Mutex<Host>, op: &str, input: &str) -> Result<Value> {
     let request: Request = parse(input)?;
     let mut host = lock_host(host_lock)?;
     Ok(match op {
@@ -77,12 +136,16 @@ fn dispatch(host_lock: &Mutex<Host>, op: &str, input: &str) -> Result<Value> {
         "unlock_touch_id" => {
             if let Some(ticket) = host.begin_touch_id_unlock()? {
                 drop(host);
-                let keys = ticket.read();
+                let unlock = state.unlock()?;
+                let keys = ticket.read(&unlock.cancel);
                 host = lock_host(host_lock)?;
+                if unlock.cancel.is_cancelled() {
+                    return Err(unlock_cancelled());
+                }
                 if let Err(err) = host.finish_touch_id_unlock(&ticket, keys) {
                     drop(host);
                     return Err(if err.code == "wrong_key" {
-                        ticket.forget_stale_key().into()
+                        ticket.forget_stale_key(&unlock.cancel).into()
                     } else {
                         err.into()
                     });

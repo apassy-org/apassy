@@ -58,9 +58,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private static let domains: [any AppDomain.Type] = [
         HistoryRoot.self, AgentsRoot.self, ItemActions.self, SettingsRoot.self, MenuBarRoot.self, SharingRoot.self,
+        CardsRoot.self, UpdatesRoot.self, ToolsRoot.self, ReviewRoot.self, RemoteRoot.self, ConnectRoot.self,
     ]
     private let domainEvents = domains.map { _ in CoreEventReload() }
     private let questionEvents = CoreEventReload()
+    private let termination = CoreTermination()
     let questions: QuestionsModel
     let usesTemporaryData: Bool
     private let panel: RequestPanelController
@@ -86,6 +88,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         model.startEventReader { [weak self, weak questions] json in
             guard let self,
                   let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(json.utf8)) else { return }
+            if event.topics.contains("show_main") { self.router.showMain() }
             if event.topics.contains("questions") || event.topics.contains("session") {
                 self.questionEvents.schedule(event) { _ in await questions?.load() }
             }
@@ -111,12 +114,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await panel.summon(id: id) }
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        termination.begin(core: model.core, stop: { stopModels() }, reply: {
+            sender.reply(toApplicationShouldTerminate: true)
+        })
+        return .terminateLater
+    }
+
+    private func stopModels() {
         model.stopEventReader()
         questionEvents.cancel()
         for events in domainEvents { events.cancel() }
         for domain in Self.domains.reversed() { domain.stop() }
         router.present = nil
+        router.presentMain = nil
         hotKey?.stop()
         hotKey = nil
         questions.stop()
@@ -142,7 +153,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let debug = false
         #endif
         do {
-            let configuration = try CoreConfiguration.forApp(debug: debug, environment: process.environment)
+            let configuration = try CoreConfiguration.forApp(
+                debug: debug,
+                release: Bundle.main.infoDictionary?["ApassyMacUI"] as? String,
+                environment: debug ? process.environment : [:]
+            )
             return (try FFITransport(configuration: configuration), configuration.usesTemporaryData)
         } catch {
             return (UnavailableTransport(), false)

@@ -15,9 +15,14 @@ public protocol CoreTransport: Sendable {
     func call(_ request: CoreRequestBytes) async throws -> String
     func finishOwnerCheck(_ request: CoreRequestBytes) async throws -> String
     func callSecret(_ request: CoreRequestBytes) async throws -> SecretReply
+    func prepareToClose() async
+    func closeForTermination() async
 }
 
 public extension CoreTransport {
+    func prepareToClose() async {}
+    func closeForTermination() async {}
+
     func callSecret(_ request: CoreRequestBytes) async throws -> SecretReply {
         throw CoreError.unavailable
     }
@@ -220,6 +225,11 @@ public actor MacCore {
     public init(transport: any CoreTransport) {
         self.transport = transport
         ownerCheckBroadcast = OwnerCheckBroadcast(source: transport.ownerChecks)
+    }
+
+    func shutdown() async {
+        await transport.prepareToClose()
+        await transport.closeForTermination()
     }
 
     public func send<Req: Encodable & Sendable, Res: Decodable & Sendable>(_ request: Req) async throws -> Res {

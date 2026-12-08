@@ -32,8 +32,11 @@ struct AgentsRoot: View, AppDomain {
 
     var body: some View {
         if let model, session.session?.state == .unlocked {
-            AgentsContent(model: model)
-                .task { await model.reload() }
+            VStack(spacing: 0) {
+                AgentsContent(model: model)
+                    .task { await model.reload() }
+                RemoteRoot()
+            }
         }
     }
 

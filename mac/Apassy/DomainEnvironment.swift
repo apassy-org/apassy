@@ -40,10 +40,20 @@ struct DomainEnvironment: ViewModifier {
             .modifier(SettingsRoot.inject(context))
             .modifier(MenuBarRoot.inject(context))
             .modifier(SharingRoot.inject(context))
+            .modifier(CardsRoot.inject(context))
+            .modifier(UpdatesRoot.inject(context))
+            .modifier(ToolsRoot.inject(context))
+            .modifier(ReviewRoot.inject(context))
+            .modifier(RemoteRoot.inject(context))
+            .modifier(ConnectRoot.inject(context))
             .environment(context.router)
             .onAppear {
                 let openWindow = openWindow
                 let openSettings = openSettings
+                context.router.presentMain = {
+                    openWindow(id: "main")
+                    NSApplication.shared.activate()
+                }
                 context.router.present = { route in
                     switch route {
                     case .item, .history:

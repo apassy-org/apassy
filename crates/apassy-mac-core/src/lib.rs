@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use apassy::host::cards::CardDesk;
 use apassy::host::owner_prompt::{OwnerPrompt, OwnerPromptEvent};
 use apassy::host::{Host, HostOptions, Topic};
 use serde::Deserialize;
 
+mod command;
 #[allow(unsafe_code)]
 mod ffi;
 mod ops;
@@ -28,15 +30,26 @@ struct Config {
     start_broker: bool,
     #[serde(default)]
     updates: bool,
+    #[serde(default)]
+    node: bool,
+    #[serde(default)]
+    real_host_home: bool,
 }
 
 impl Config {
     fn options(&self) -> Option<HostOptions> {
+        if self.real_host_home && self.data_dir.is_some() {
+            return None;
+        }
         let mut options = HostOptions {
             start_broker: self.start_broker,
             updates: self.updates,
+            services: true,
             ..HostOptions::default()
         };
+        if self.node {
+            options.node = Some(Arc::new(apassy_relay::embedded::EmbeddedRelay::default()));
+        }
         if let Some(dir) = &self.data_dir {
             if dir.contains('\0') {
                 return None;
@@ -57,6 +70,7 @@ impl Config {
 struct MacCore {
     host: Arc<Mutex<Host>>,
     domains: Arc<ops::State>,
+    owner_prompt: Arc<OwnerPrompt>,
     messages: mpsc::Sender<Msg>,
     poller: Option<JoinHandle<()>>,
 }
@@ -71,9 +85,14 @@ impl MacCore {
         config: &str,
         emit: impl FnMut(&[&str]) + Send + 'static,
         owner_check: Option<impl Fn(OwnerPromptEvent<'_>) + Send + Sync + 'static>,
+        card_desk: Option<CardDesk>,
     ) -> Option<Self> {
         let config = serde_json::from_str::<Config>(config).ok()?;
-        let options = config.options()?;
+        let mut options = config.options()?;
+        if card_desk.is_some() && (config.data_dir.is_none() || config.updates || config.node) {
+            return None;
+        }
+        options.card_desk = card_desk;
         if config.host_home.as_ref().is_some_and(|path| {
             !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0)
         }) {
@@ -101,6 +120,7 @@ impl MacCore {
             host: &host,
             owner_prompt: &owner_prompt,
             host_home: config.host_home.as_deref(),
+            real_host_home: config.real_host_home,
         }));
         let poll_domains = Arc::clone(&domains);
         let host = Arc::new(Mutex::new(host));
@@ -112,9 +132,15 @@ impl MacCore {
         Some(Self {
             host,
             domains,
+            owner_prompt,
             messages,
             poller: Some(poller),
         })
+    }
+
+    fn prepare_shutdown(&self) {
+        self.owner_prompt.shutdown();
+        self.domains.prepare_shutdown();
     }
 
     fn wake_after_panic(&self) {
@@ -124,15 +150,24 @@ impl MacCore {
 
 impl Drop for MacCore {
     fn drop(&mut self) {
+        self.prepare_shutdown();
         self.domains.shutdown();
         let _ = self.messages.send(Msg::Stop);
         if let Some(poller) = self.poller.take() {
             let _ = poller.join();
         }
-        self.host
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .shutdown();
+        // The FFI calls and the poller have stopped. A worker can still own a
+        // reference, so take the mutex if exclusive access is unavailable.
+        if let Some(host) = Arc::get_mut(&mut self.host) {
+            host.get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown();
+        } else {
+            self.host
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown();
+        }
     }
 }
 
@@ -165,6 +200,9 @@ fn poll_host_until_stop(
         };
         for msg in first.into_iter().chain(messages.try_iter()) {
             let Msg::Topic(topic) = msg else { return };
+            if topic == Topic::ShowMain && !changed.contains(&"session") {
+                changed.push("session");
+            }
             let name = topic_name(topic);
             if !changed.contains(&name) {
                 changed.push(name);
@@ -200,5 +238,37 @@ fn topic_name(topic: Topic) -> &'static str {
         Topic::Sync => "sync",
         Topic::Updates => "updates",
         Topic::Settings => "settings",
+        Topic::Cards => "cards",
+        Topic::Remote => "remote",
+        Topic::Tools => "tools",
+        Topic::Review => "review",
+        Topic::Connect => "connect",
+        Topic::ShowMain => "show_main",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_options_require_explicit_flags() {
+        let config: Config = serde_json::from_str(r#"{"start_broker":false}"#).unwrap();
+        assert!(!config.real_host_home);
+        assert!(config.options().unwrap().node.is_none());
+
+        let config: Config =
+            serde_json::from_str(r#"{"start_broker":false,"node":true,"real_host_home":true}"#)
+                .unwrap();
+        assert!(config.options().unwrap().node.is_some());
+    }
+
+    #[test]
+    fn real_host_home_refuses_data_dir_override() {
+        let config: Config = serde_json::from_str(
+            r#"{"start_broker":false,"data_dir":"/temporary","real_host_home":true}"#,
+        )
+        .unwrap();
+        assert!(config.options().is_none());
     }
 }

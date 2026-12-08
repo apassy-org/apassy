@@ -13,6 +13,24 @@ use crate::{MacCore, ops};
 /// Opaque pointer to the Mac host.
 pub struct ApassyMac(MacCore);
 
+#[cfg(debug_assertions)]
+impl ApassyMac {
+    /// Start a temporary host for a Rust socket integration test. The handle can
+    /// go through the normal C calls. The gate can issue proof for this host only.
+    pub fn with_test_cards(
+        config: &str,
+    ) -> Option<(
+        Box<Self>,
+        apassy::host::cards::FakeCardDesk,
+        apassy::broker::approvals::OwnerGate,
+    )> {
+        let (desk, fake) = apassy::host::cards::CardDesk::fake();
+        let core = MacCore::new(config, |_| {}, None::<fn(OwnerPromptEvent<'_>)>, Some(desk))?;
+        let gate = crate::lock_host(&core.host).ok()?.owner_gate();
+        Some((Box::new(Self(core)), fake, gate))
+    }
+}
+
 pub type ApassyMacEvent = Option<unsafe extern "C" fn(*mut c_void, *const c_char)>;
 pub type ApassyMacOwnerCheck = Option<unsafe extern "C" fn(*mut c_void, *const c_char)>;
 
@@ -90,6 +108,7 @@ pub unsafe extern "C" fn apassy_mac_new(
             config,
             move |topics| event.send(topics),
             owner.map(|owner| move |event: OwnerPromptEvent<'_>| owner.send(event)),
+            None,
         )
     })) {
         Ok(Some(core)) => Box::into_raw(Box::new(ApassyMac(core))),
@@ -165,6 +184,10 @@ pub unsafe extern "C" fn apassy_mac_free(mac: *mut ApassyMac) {
     }
 }
 
+#[cfg(all(test, debug_assertions))]
+#[path = "ffi_scaffold_tests.rs"]
+mod scaffold_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +209,92 @@ mod tests {
         assert!(wiped.iter().all(|byte| *byte == 0));
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn temporary_ffi_hosts_can_use_the_fake_card_desk() {
+        use apassy::broker::approvals::{OwnerAction, OwnerCheck};
+        use apassy::host::cards::{Card, CardEnd};
+        use std::time::Instant;
+
+        assert!(ApassyMac::with_test_cards(r#"{"start_broker":false}"#).is_none());
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let (mac, fake, gate) = ApassyMac::with_test_cards(
+            &json!({"data_dir":dir.path(),"start_broker":false,"log_decisions":false}).to_string(),
+        )
+        .unwrap();
+        let passphrase = "synthetic-passphrase";
+        let action = OwnerAction::OpenCliSession;
+        let mut ticket = {
+            let mut host = mac.0.host.lock().unwrap();
+            host.create_vault("Test", passphrase.to_owned().into(), false)
+                .unwrap();
+            host.poll();
+            host.cards().post(Card {
+                source: "cli",
+                title: action.touch_id_title().into(),
+                facts: vec![],
+                action: action.clone(),
+                fresh: true,
+                deadline: Instant::now() + Duration::from_secs(30),
+                peer_gone: None,
+            })
+        };
+        let proof = gate
+            .authorize(action, OwnerCheck::Passphrase(passphrase.to_owned().into()))
+            .unwrap();
+        assert!(fake.pending().unwrap().finish(CardEnd::Passed(proof)));
+        assert!(matches!(ticket.try_take(), Some(CardEnd::Passed(_))));
+    }
+
+    #[test]
+    fn free_locks_the_active_vault_and_stops_sockets_with_a_shared_host() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let core = MacCore::new(
+            &json!({"data_dir":dir.path(),"start_broker":true,"log_decisions":false}).to_string(),
+            |_| {},
+            None::<fn(OwnerPromptEvent<'_>)>,
+            None,
+        )
+        .unwrap();
+        let session = ops::reply(ops::call(
+            &core,
+            r#"{"op":"vault_create","name":"Test","passphrase":"test-passphrase","touch_id":false}"#,
+        ));
+        let session: serde_json::Value = serde_json::from_slice(session.as_bytes()).unwrap();
+        assert_eq!(session["result"]["state"], "unlocked");
+        let path = std::path::Path::new(session["result"]["vault"]["path"].as_str().unwrap());
+        let shared_host = std::sync::Arc::clone(&core.host);
+        let slot = shared_host.lock().unwrap().session().shared_vault();
+        let sockets =
+            ["broker.sock", "owner.sock", "browser.sock"].map(|name| dir.path().join(name));
+        for socket in &sockets {
+            assert!(
+                std::os::unix::net::UnixStream::connect(socket).is_ok(),
+                "{socket:?}"
+            );
+        }
+        let is_locked = || {
+            slot.lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(apassy::vault::Vault::is_locked)
+        };
+        assert!(!is_locked());
+        // SAFETY: this test owns the handle. All calls on the handle have ended.
+        unsafe { apassy_mac_free(Box::into_raw(Box::new(ApassyMac(core)))) };
+        assert!(is_locked());
+        assert!(shared_host.lock().unwrap().session().is_locked());
+        assert!(apassy::vault::Vault::open(path).unwrap().is_locked());
+        for socket in &sockets {
+            assert!(!socket.exists(), "{socket:?}");
+        }
+    }
+
     #[test]
     fn an_operation_panic_locks_the_vault_and_the_poller_keeps_running() {
         let dir = tempfile::tempdir_in("/private/tmp").unwrap();
@@ -198,6 +307,7 @@ mod tests {
                 }
             },
             None::<fn(OwnerPromptEvent<'_>)>,
+            None,
         )
         .unwrap();
         let mut mac = ApassyMac(core);

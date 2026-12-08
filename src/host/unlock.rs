@@ -176,27 +176,23 @@ pub fn read_unlock_key_with(
     vault_path: &Path,
     also: Option<&str>,
 ) -> Result<UnlockKeys, TouchIdUnlockError> {
+    read_unlock_key_cancellable(helper, vault_path, also, None)
+}
+
+pub(super) fn read_unlock_key_cancellable(
+    helper: &NativeHelper,
+    vault_path: &Path,
+    also: Option<&str>,
+    cancel: Option<&crate::native::AuthCancel>,
+) -> Result<UnlockKeys, TouchIdUnlockError> {
     let account = vault_unlock_account(vault_path);
-    let read = match also {
-        Some(also) => helper
-            .keychain_read_with_also(&account, UNLOCK_REASON, "Unlock Apassy", also)
-            .map(|(secret, item)| match item {
-                crate::native::AlsoItem::Read(key) => {
-                    let key = Zeroizing::new(key.expose().to_vec());
-                    (secret, Some(key))
-                }
-                _ => (secret, None),
-            }),
-        None => helper
-            .keychain_read_titled(&account, UNLOCK_REASON, "Unlock Apassy")
-            .map(|secret| (secret, None)),
-    };
+    let read = helper.keychain_read_unlock(&account, UNLOCK_REASON, "Unlock Apassy", also, cancel);
     let (secret, also_key) = match read {
         Ok(read) => read,
         Err(err) => {
             return Err(match err.code() {
                 Some(HelperErrorCode::BiometryChanged) => {
-                    let _ = helper.keychain_delete(&account);
+                    let _ = helper.keychain_delete_with(&account, cancel);
                     TouchIdUnlockError::BiometryChanged
                 }
                 Some(HelperErrorCode::NotFound) => TouchIdUnlockError::NotSetUp,
@@ -214,6 +210,7 @@ pub fn read_unlock_key_with(
                     touch_id_detail(code)
                 )),
                 _ => match err {
+                    NativeError::Cancelled => TouchIdUnlockError::Cancelled,
                     NativeError::HelperMissing(_) => {
                         TouchIdUnlockError::Unavailable(HELPER_MISSING_NOTE.to_owned())
                     }
@@ -221,6 +218,12 @@ pub fn read_unlock_key_with(
                 },
             });
         }
+    };
+    let also_key = match also_key {
+        crate::native::AlsoItem::Read(key) if also.is_some() => {
+            Some(Zeroizing::new(key.expose().to_vec()))
+        }
+        _ => None,
     };
     // The key is the passphrase in UTF-8. The copy erases itself on drop.
     let text = Zeroizing::new(secret.expose().to_vec());
@@ -237,8 +240,20 @@ pub fn read_unlock_key_with(
 /// Call after an unlock with a key from [`read_unlock_key`] failed with a wrong key.
 /// The key is stale, so delete it.
 pub fn forget_stale_key(helper: &NativeHelper, vault_path: &Path) -> TouchIdUnlockError {
-    let _ = helper.keychain_delete(&vault_unlock_account(vault_path));
-    TouchIdUnlockError::StaleKey
+    forget_stale_key_with(helper, vault_path, None)
+}
+
+pub(super) fn forget_stale_key_with(
+    helper: &NativeHelper,
+    vault_path: &Path,
+    cancel: Option<&crate::native::AuthCancel>,
+) -> TouchIdUnlockError {
+    let _ = helper.keychain_delete_with(&vault_unlock_account(vault_path), cancel);
+    if cancel.is_some_and(crate::native::AuthCancel::is_cancelled) {
+        TouchIdUnlockError::Cancelled
+    } else {
+        TouchIdUnlockError::StaleKey
+    }
 }
 
 /// Why Touch ID unlock could not be turned on. The text has no secret value.

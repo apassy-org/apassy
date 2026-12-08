@@ -2,6 +2,7 @@ import Foundation
 
 public enum CoreConfiguration: Encodable {
     case standard
+    case installed(node: Bool, realHostHome: Bool)
     case directory(URL)
     case temporary(URL)
 
@@ -11,11 +12,12 @@ public enum CoreConfiguration: Encodable {
 
     public static func forApp(
         debug: Bool,
+        release: String? = nil,
         environment: [String: String],
         temporaryRoot: URL = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
     ) throws -> Self {
-        guard debug else { return .standard }
-        if let path = environment["APASSY_DEBUG_DATA_DIR"] {
+        if !debug && release == "swiftui" { return .standard }
+        if debug, let path = environment["APASSY_DEBUG_DATA_DIR"] {
             guard path.hasPrefix("/") else {
                 throw CoreError.transportFailed("APASSY_DEBUG_DATA_DIR must be an absolute path.")
             }
@@ -34,17 +36,26 @@ public enum CoreConfiguration: Encodable {
         case dataDirectory = "data_dir"
         case startBroker = "start_broker"
         case updates
+        case node
+        case realHostHome = "real_host_home"
     }
 
     public func encode(to encoder: any Encoder) throws {
         let directory: URL?
+        let node: Bool
+        let realHostHome: Bool
         switch self {
-        case .standard: directory = nil
-        case .directory(let url), .temporary(let url): directory = url
+        case .standard: (directory, node, realHostHome) = (nil, false, false)
+        case .installed(let nodeFlag, let hostFlag):
+            (directory, node, realHostHome) = (nil, nodeFlag, hostFlag)
+        case .directory(let url), .temporary(let url):
+            (directory, node, realHostHome) = (url, false, false)
         }
         var fields = encoder.container(keyedBy: CodingKeys.self)
         try fields.encode(directory?.path, forKey: .dataDirectory)
         try fields.encode(true, forKey: .startBroker)
-        try fields.encode(false, forKey: .updates)
+        try fields.encode(directory == nil && UpdatesDomain.startForInstalledApp, forKey: .updates)
+        try fields.encode(node, forKey: .node)
+        try fields.encode(realHostHome, forKey: .realHostHome)
     }
 }

@@ -1,16 +1,17 @@
 //! The owner socket and its command-line sessions (ADR 0017).
+#[cfg(feature = "desktop")]
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
-use super::{Topic, Waker};
+use super::{Host, Topic, Waker, service_inbox::ServiceInbox};
 use crate::owner::socket::{self as owner_socket, Envelope, OwnerSocket};
-use crate::owner::wire::{AgentRow, BindingRow, SecretText};
+use crate::owner::wire::{AgentRow, BindingRow, Response, SecretText};
 
 /// The owner socket, the requests that wait, and the open sessions.
 #[derive(Default)]
 pub(crate) struct CliHost {
     pub(crate) socket: Option<OwnerSocket>,
-    pub(crate) inbox: Option<Receiver<Envelope>>,
+    inbox: Option<ServiceInbox<Envelope>>,
     /// Why the owner socket did not start.
     pub(crate) problem: Option<String>,
     pub(crate) sessions: Vec<CliSession>,
@@ -31,12 +32,12 @@ pub(crate) struct CliHost {
 }
 
 impl CliHost {
-    pub(crate) fn start(&mut self, socket: &std::path::Path, waker: &Waker) {
+    pub(crate) fn start(&mut self, socket: &std::path::Path, waker: &Waker, services: bool) {
         let wake = waker.clone();
         match owner_socket::start(socket, move || wake(Topic::Questions)) {
             Ok((handle, inbox)) => {
                 self.socket = Some(handle);
-                self.inbox = Some(inbox);
+                self.inbox = Some(ServiceInbox::new(inbox, services));
                 self.problem = None;
             }
             Err(err) => {
@@ -46,6 +47,11 @@ impl CliHost {
                 ));
             }
         }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn window_inbox(&self) -> Option<&Receiver<Envelope>> {
+        self.inbox.as_ref()?.for_window()
     }
 
     // moves into Host in S1
@@ -92,4 +98,17 @@ pub(crate) struct CliSession {
     pub(crate) epoch: [u8; 32],
     pub(crate) opened: Instant,
     pub(crate) used: Instant,
+}
+
+/// The host service receives its own inbox. Refuse requests until the service has a handler.
+pub(super) fn service_tick(host: &mut Host) {
+    if let Some(inbox) = host.cli.inbox.as_ref().and_then(ServiceInbox::for_host) {
+        for envelope in inbox.try_iter() {
+            drop(envelope.request);
+            let _ = envelope.reply.send(Response::error(
+                "stopped",
+                "The owner service is unavailable. Nothing changed.",
+            ));
+        }
+    }
 }

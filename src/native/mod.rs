@@ -1144,7 +1144,7 @@ impl NativeHelper {
         reason: &str,
         title: Option<&str>,
     ) -> Result<KeychainSecret, NativeError> {
-        let mut response = self.keychain_read_response(account, reason, title, None)?;
+        let mut response = self.keychain_read_response(account, reason, title, None, None)?;
         take_secret(&mut response, "secret_b64")
     }
 
@@ -1160,8 +1160,22 @@ impl NativeHelper {
         title: &'static str,
         also: &str,
     ) -> Result<(KeychainSecret, AlsoItem), NativeError> {
-        check_identifier(also, ACCOUNT_RULE)?;
-        let mut response = self.keychain_read_response(account, reason, Some(title), Some(also))?;
+        self.keychain_read_unlock(account, reason, title, Some(also), None)
+    }
+
+    pub(crate) fn keychain_read_unlock(
+        &self,
+        account: &str,
+        reason: &str,
+        title: &'static str,
+        also: Option<&str>,
+        cancel: Option<&AuthCancel>,
+    ) -> Result<(KeychainSecret, AlsoItem), NativeError> {
+        if let Some(also) = also {
+            check_identifier(also, ACCOUNT_RULE)?;
+        }
+        let mut response =
+            self.keychain_read_response(account, reason, Some(title), also, cancel)?;
         let secret = take_secret(&mut response, "secret_b64")?;
         let item = match response.get("also_status").and_then(Value::as_str) {
             Some("read") => take_secret(&mut response, "also_secret_b64")
@@ -1183,6 +1197,7 @@ impl NativeHelper {
         reason: &str,
         title: Option<&str>,
         also: Option<&str>,
+        cancel: Option<&AuthCancel>,
     ) -> Result<Map<String, Value>, NativeError> {
         check_identifier(account, ACCOUNT_RULE)?;
         check_reason(reason)?;
@@ -1196,15 +1211,23 @@ impl NativeHelper {
         if let Some(also) = also {
             req.insert("also_account".into(), Value::String(also.to_owned()));
         }
-        self.call(Role::Keychain, req, self.timeouts.interactive)
+        self.call_with(Role::Keychain, req, self.timeouts.interactive, cancel)
     }
 
     /// Delete the item. Returns true when an item was deleted.
     pub fn keychain_delete(&self, account: &str) -> Result<bool, NativeError> {
+        self.keychain_delete_with(account, None)
+    }
+
+    pub(crate) fn keychain_delete_with(
+        &self,
+        account: &str,
+        cancel: Option<&AuthCancel>,
+    ) -> Result<bool, NativeError> {
         check_identifier(account, ACCOUNT_RULE)?;
         let mut req = request("keychain_delete");
         req.insert("account".into(), Value::String(account.to_owned()));
-        let response = self.call(Role::Keychain, req, self.timeouts.quick)?;
+        let response = self.call_with(Role::Keychain, req, self.timeouts.quick, cancel)?;
         bool_field(&response, "deleted")
     }
 

@@ -31,14 +31,20 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
 
     // Reserve capacity for short reads and controls as other calls wait for I/O,
     // an owner check, or passphrase processing. New operations use the work queue.
-    private static let interactiveOperations: Set<String> = [
-        "info", "session", "vaults", "lock", "activity",
-        "items", "item", "item_actions", "item_form", "item_attempt", "item_revealed", "item_cancel",
-        "menu", "quick_search", "panel_presence", "history", "history_entry", "agents", "agent",
-        "folders", "item_folders", "links", "link_attempt", "link_cancel",
-        "questions", "question_items", "question_later",
-        "devices", "pair_status", "pair_code", "pair_cancel", "sync", "settings", "settings_visibility",
-    ]
+    private static let interactiveOperations: Set<String> = {
+        let base: Set<String> = [
+            "info", "session", "vaults", "lock", "activity",
+            "items", "item", "item_actions", "item_form", "item_attempt", "item_revealed", "item_cancel",
+            "menu", "quick_search", "panel_presence", "history", "history_entry", "agents", "agent",
+            "folders", "item_folders", "links", "link_attempt", "link_cancel",
+            "questions", "question_items", "question_later",
+            "devices", "pair_status", "pair_code", "pair_cancel", "sync", "settings", "settings_visibility",
+        ]
+        return [
+            CardsDomain.readOperations, UpdatesDomain.readOperations, RemoteDomain.readOperations,
+            ToolsDomain.readOperations, ConnectDomain.readOperations, ReviewDomain.readOperations,
+        ].reduce(base) { $0.union($1) }
+    }()
 
     private static func makeQueue(_ suffix: String, workers: Int) -> OperationQueue {
         let queue = OperationQueue()
@@ -87,9 +93,39 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
         freeHandle()
     }
 
+    func prepareToClose() async {
+        await withCheckedContinuation { continuation in
+            checkQueue.async {
+                self.seal()
+                continuation.resume()
+            }
+        }
+    }
+
+    /// The check queue serializes this with owner-check replies.
+    private func seal() {
+        let first = admission.withLock {
+            guard !closing else { return false }
+            closing = true
+            return true
+        }
+        guard first, let handle else { return }
+        let reply = #"{"op":"prepare_shutdown"}"#.withCString { apassy_mac_call(handle, $0) }
+        apassy_mac_free_string(reply)
+    }
+
+    func closeForTermination() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                self.close()
+                continuation.resume()
+            }
+        }
+    }
+
     func close() {
         closeLock.withLock {
-            admission.withLock { closing = true }
+            checkQueue.sync { seal() }
             // Keep the check queue available until accepted calls finish.
             interactiveQueue.waitUntilAllOperationsAreFinished()
             workQueue.waitUntilAllOperationsAreFinished()

@@ -113,9 +113,7 @@ struct MainWindow: View {
         } content: {
             credentials
                 .navigationTitle(model.folder?.name ?? Sidebar.categoryTitle(model.kind))
-                #if DEBUG
                 .navigationSubtitle(usesTemporaryData ? "Temporary data" : "")
-                #endif
                 .navigationSplitViewColumnWidth(min: DS.listMin, ideal: DS.list, max: DS.listMax)
                 .toolbarBackgroundVisibility(hideToolbarBackground ? .hidden : .automatic, for: .windowToolbar)
         } detail: {
