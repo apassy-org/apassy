@@ -2386,7 +2386,9 @@ fn complete_card(
         OwnerRequest::BackupVault { path } => {
             let result = host.complete_checked_backup(&path, proof);
             if host.session.is_locked() {
-                let _ = host.lock();
+                if let Err(err) = host.lock() {
+                    tracing::warn!(code = err.code, "Could not finish the lock after a backup.");
+                }
                 (host.waker)(Topic::Settings);
             }
             let response = match result {
@@ -2898,8 +2900,10 @@ fn commit_rekey(
     host.session.owner_window.invalidate();
     let result = host.session.rekey_verified(current.expose(), new.expose());
     drop((current, new));
-    if host.session.is_locked() {
-        let _ = host.lock();
+    if host.session.is_locked()
+        && let Err(err) = host.lock()
+    {
+        return finish_native(host, ticket, Refusal::from(err).into());
     }
     if let Err(err) = result {
         return finish_native(host, ticket, Refusal::from(err).into());

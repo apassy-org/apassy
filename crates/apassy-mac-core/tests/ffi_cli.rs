@@ -362,6 +362,28 @@ fn lock_and_unlock_refuse_a_backup_pass_from_the_old_epoch() {
 }
 
 #[test]
+fn settings_rekey_refuses_an_old_cli_backup_card() {
+    let fixture = Fixture::new();
+    let session = fixture.login();
+    let path = fixture.dir.path().join("old-passphrase.apassy");
+    let stream = fixture.begin(Some(&session), backup(&path));
+    let card = fixture.pending();
+    let proof = fixture.proof(&card);
+
+    fixture
+        .call(json!({"op":"change_passphrase","current":PASS,"new":NEXT_PASS,"repeat":NEXT_PASS}));
+    card.finish(CardEnd::Passed(proof));
+
+    assert_eq!(read(stream).code, "vault_locked");
+    assert!(!path.exists());
+    assert!(fixture.send(None, Command::Lock).ok);
+    assert_eq!(
+        fixture.call(json!({"op":"unlock","passphrase":NEXT_PASS}))["state"],
+        "unlocked"
+    );
+}
+
+#[test]
 fn a_second_backup_is_busy_and_the_first_locks_the_vault() {
     let fixture = Fixture::new();
     let session = fixture.login();
