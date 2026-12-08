@@ -493,7 +493,10 @@ impl Host {
             }
         }
         self.connect.tidy();
-        if let Follow::Read(ticket) = self.connect.follow(self.session.epoch()) {
+        if let Follow::Read(ticket) = self
+            .connect
+            .follow(self.session.epoch().or_else(|| self.connect.start_epoch()))
+        {
             let connect = self.connect_session();
             // The account session applies the result itself, including its epoch check.
             Task::spawn_waking(&self.waker, Topic::Session, move || {
