@@ -267,6 +267,7 @@ fn run_platform(dir: &Path) {
     let path = dir.join("autofill.apassy");
     let (coded, other, existing) = {
         let mut vault = Vault::create(&path, PASS).unwrap();
+        vault.unlock(PASS).unwrap();
         let coded = login(&mut vault, "Matched login", RP, true);
         let other = login(&mut vault, "Other login", "other.example.test", false);
         let archived = login(&mut vault, "Archived login", RP, false);

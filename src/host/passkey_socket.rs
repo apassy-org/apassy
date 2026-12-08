@@ -2092,6 +2092,7 @@ mod tests {
         host.session
             .create_file(&dir.join("platform.apassy"), PASS)
             .unwrap();
+        host.session.unlock(PASS).unwrap();
         host.cards().set_epoch(host.session.epoch());
         host
     }
