@@ -40,6 +40,9 @@ pub(super) const OPS: &[&str] = &["cards", "card_answer"];
 struct Answer {
     id: u64,
     answer: CardAnswer,
+    choice: Option<usize>,
+    #[serde(default)]
+    auto: bool,
 }
 
 pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
@@ -48,9 +51,14 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
             .map(Reply::Json)
             .map_err(|_| Error::internal()),
         "card_answer" => {
-            let Answer { id, answer } = parse(input)?;
+            let Answer {
+                id,
+                answer,
+                choice,
+                auto,
+            } = parse(input)?;
             let gate = lock_host(host)?.owner_gate();
-            let attempt = state.0.answer(gate, id, answer)?;
+            let attempt = state.0.answer_with_choice(gate, id, answer, choice, auto)?;
             Ok(Reply::Json(
                 json!({"state": "checking", "attempt": attempt}),
             ))

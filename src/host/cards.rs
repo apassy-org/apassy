@@ -30,6 +30,14 @@ pub struct Card {
     pub peer_gone: Option<PeerGone>,
 }
 
+/// One account that the owner can choose on a card.
+#[derive(Clone)]
+pub struct CardChoice {
+    pub label: String,
+    pub detail: String,
+    pub action: OwnerAction,
+}
+
 impl Card {
     fn end_if_stale(&self) -> Option<CardEnd> {
         if self.peer_gone.as_ref().is_some_and(PeerGone::is_set) {
@@ -56,7 +64,7 @@ pub enum CardEnd {
 
 /// An exclusive, nonblocking reader of the result. Take a terminal result once.
 #[must_use]
-pub struct CardTicket(Ticket);
+pub struct CardTicket(Ticket, Option<usize>);
 
 #[allow(clippy::large_enum_variant)]
 enum Ticket {
@@ -66,23 +74,31 @@ enum Ticket {
 
 impl CardTicket {
     pub fn try_take(&mut self) -> Option<CardEnd> {
+        self.1 = None;
         match &mut self.0 {
             Ticket::Immediate(end) => end.take(),
             Ticket::Pending(pending) => {
                 let mut status = pending.status();
                 pending.expire(&mut status);
                 match &*status {
-                    Status::Ready(_) => {
-                        let Status::Ready(end) = std::mem::replace(&mut *status, Status::Taken)
+                    Status::Ready(..) => {
+                        let Status::Ready(end, chosen) =
+                            std::mem::replace(&mut *status, Status::Taken)
                         else {
                             unreachable!()
                         };
+                        self.1 = chosen;
                         Some(end)
                     }
                     Status::Waiting | Status::Taken => None,
                 }
             }
         }
+    }
+
+    /// The chosen index after this ticket gives its passed result.
+    pub fn chosen(&self) -> Option<usize> {
+        self.1
     }
 }
 
@@ -97,12 +113,13 @@ impl Drop for CardTicket {
 #[allow(clippy::large_enum_variant)]
 enum Status {
     Waiting,
-    Ready(CardEnd),
+    Ready(CardEnd, Option<usize>),
     Taken,
 }
 
 struct Pending {
     card: Card,
+    choices: Vec<CardChoice>,
     local: Option<local::Target>,
     epoch: [u8; 32],
     status: Mutex<Status>,
@@ -114,40 +131,80 @@ impl Pending {
     }
 
     fn expire(&self, status: &mut Status) {
-        if matches!(status, Status::Waiting | Status::Ready(CardEnd::Passed(_)))
-            && let Some(end) = self.card.end_if_stale()
+        if matches!(
+            status,
+            Status::Waiting | Status::Ready(CardEnd::Passed(_), _)
+        ) && let Some(end) = self.card.end_if_stale()
         {
-            *status = Status::Ready(end);
+            *status = Status::Ready(end, None);
         }
     }
 
     fn lock(&self) {
         let mut status = self.status();
         self.expire(&mut status);
-        if matches!(*status, Status::Waiting | Status::Ready(CardEnd::Passed(_))) {
-            *status = Status::Ready(CardEnd::Locked);
+        if matches!(
+            *status,
+            Status::Waiting | Status::Ready(CardEnd::Passed(_), _)
+        ) {
+            *status = Status::Ready(CardEnd::Locked, None);
         }
     }
 
     fn waiting(&self) -> bool {
         let mut status = self.status();
         self.expire(&mut status);
-        matches!(*status, Status::Waiting | Status::Ready(CardEnd::Passed(_)))
+        matches!(
+            *status,
+            Status::Waiting | Status::Ready(CardEnd::Passed(_), _)
+        )
     }
 
-    fn finish(&self, end: CardEnd) -> bool {
+    fn resolve_choice(&self, choice: Option<usize>) -> Option<(Option<usize>, &OwnerAction)> {
+        match (self.choices.as_slice(), choice) {
+            ([], None) => Some((None, &self.card.action)),
+            ([only], None) => Some((Some(0), &only.action)),
+            (choices, Some(index)) => choices.get(index).map(|entry| (Some(index), &entry.action)),
+            _ => None,
+        }
+    }
+
+    fn finish(&self, end: CardEnd, choice: Option<usize>) -> bool {
         let mut status = self.status();
         self.expire(&mut status);
         if !matches!(*status, Status::Waiting) {
             return false;
         }
-        if let CardEnd::Passed(proof) = &end
-            && proof.check(&self.card.action, &self.epoch).is_err()
-        {
-            return false;
-        }
-        *status = Status::Ready(end);
+        let chosen = if let CardEnd::Passed(proof) = &end {
+            let Some((index, action)) = self.resolve_choice(choice) else {
+                return false;
+            };
+            if proof.check(action, &self.epoch).is_err() {
+                return false;
+            }
+            index
+        } else {
+            None
+        };
+        *status = Status::Ready(end, chosen);
         true
+    }
+
+    fn auto_start(&self) -> bool {
+        self.local.is_none()
+            && self.choices.len() < 2
+            && !matches!(self.card.action, OwnerAction::BrowserDebugging { .. })
+    }
+
+    fn reuse_source(&self, action: &OwnerAction) -> LocalWindowSource {
+        if matches!(action, OwnerAction::BrowserDebugging { .. }) {
+            return LocalWindowSource::BrowserDebuggingClick;
+        }
+        match self.card.source {
+            "browser" => LocalWindowSource::BrowserGesture,
+            "autofill" => LocalWindowSource::AutoFill,
+            _ => LocalWindowSource::LocalOwner,
+        }
     }
 }
 
@@ -202,8 +259,24 @@ struct CardView {
     seconds_left: u64,
     read_only: bool,
     can_allow: bool,
+    auto_start: bool,
+    choices: Vec<ChoiceView>,
     device: Option<String>,
     notification_key: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ChoiceView {
+    label: String,
+    detail: String,
+}
+
+struct AnswerWork {
+    id: u64,
+    attempt: u64,
+    answer: CardAnswer,
+    choice: Option<usize>,
+    automatic: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -258,7 +331,36 @@ impl CardDesk {
     }
 
     pub fn post(&self, card: Card) -> CardTicket {
-        let immediate = |end| CardTicket(Ticket::Immediate(Some(end)));
+        self.post_inner(card, Vec::new())
+    }
+
+    /// Post a card whose proof must match one exact account.
+    pub fn post_choice(&self, mut card: Card, choices: Vec<CardChoice>) -> CardTicket {
+        let Some(first) = choices.first() else {
+            return CardTicket(Ticket::Immediate(Some(CardEnd::Denied)), None);
+        };
+        card.action = first.action.clone();
+        self.post_inner(card, choices)
+    }
+
+    /// Service cards and active checks occupy the desk. Local rows that wait do not.
+    pub fn is_busy(&self) -> bool {
+        let state = self.state();
+        state
+            .waiting
+            .values()
+            .any(|pending| pending.local.is_none() && pending.showing())
+            || state.attempt.as_ref().is_some_and(|active| {
+                active.view.state == "checking" && active.view.answer == "once"
+            })
+            || state
+                .panel
+                .as_ref()
+                .is_some_and(|panel| panel.prompt.busy())
+    }
+
+    fn post_inner(&self, card: Card, choices: Vec<CardChoice>) -> CardTicket {
+        let immediate = |end| CardTicket(Ticket::Immediate(Some(end)), None);
         if let Some(end) = card.end_if_stale() {
             return immediate(end);
         }
@@ -276,6 +378,7 @@ impl CardDesk {
         }
         let pending = state.insert(Pending {
             card,
+            choices,
             local: None,
             epoch,
             status: Mutex::new(Status::Waiting),
@@ -284,7 +387,7 @@ impl CardDesk {
         if let Some(panel) = panel {
             (panel.wake)(Topic::Cards);
         }
-        CardTicket(Ticket::Pending(pending))
+        CardTicket(Ticket::Pending(pending), None)
     }
 
     pub(crate) fn set_epoch(&self, epoch: Option<[u8; 32]>) {
@@ -377,13 +480,14 @@ impl CardDesk {
                     }
                     for id in removed {
                         if let Some(pending) = state.waiting.remove(&id) {
-                            pending.finish(CardEnd::Denied);
+                            pending.finish(CardEnd::Denied, None);
                             changed = true;
                         }
                     }
                     for (card, target) in added {
                         state.insert(Pending {
                             card,
+                            choices: Vec::new(),
                             local: Some(target),
                             epoch,
                             status: Mutex::new(Status::Waiting),
@@ -435,6 +539,11 @@ impl CardDesk {
                 seconds_left: left.as_secs() + u64::from(left.subsec_nanos() != 0),
                 read_only: device.is_some(),
                 can_allow: pending.local.as_ref().is_none_or(local::Target::can_allow),
+                auto_start: pending.auto_start(),
+                choices: pending.choices.iter().map(|choice| ChoiceView {
+                    label: display(&choice.label, false),
+                    detail: display(&choice.detail, false),
+                }).collect(),
                 device: device.map(|name| display(name, false)),
                 notification_key: pending.local.as_ref().and_then(local::Target::notification_key),
             })
@@ -448,6 +557,17 @@ impl CardDesk {
         id: u64,
         answer: CardAnswer,
     ) -> Result<u64, super::questions::QuestionError> {
+        self.answer_with_choice(gate, id, answer, None, false)
+    }
+
+    pub fn answer_with_choice(
+        &self,
+        gate: OwnerGate,
+        id: u64,
+        answer: CardAnswer,
+        choice: Option<usize>,
+        automatic: bool,
+    ) -> Result<u64, super::questions::QuestionError> {
         use super::questions::QuestionError;
         let mut state = self.state();
         let panel = state.panel.clone().ok_or(QuestionError::Unavailable)?;
@@ -457,6 +577,14 @@ impl CardDesk {
             .filter(|pending| pending.showing())
             .cloned()
             .ok_or(QuestionError::NotWaiting)?;
+        if automatic && (answer != CardAnswer::Allow || !pending.auto_start() || choice.is_some()) {
+            return Err(QuestionError::NotOffered);
+        }
+        if (answer == CardAnswer::Allow && pending.resolve_choice(choice).is_none())
+            || (answer == CardAnswer::Deny && choice.is_some())
+        {
+            return Err(QuestionError::InvalidInput);
+        }
         if pending.local.as_ref().is_some_and(|target| {
             target.device().is_some() || (answer == CardAnswer::Allow && !target.can_allow())
         }) {
@@ -488,10 +616,17 @@ impl CardDesk {
         });
         drop(state);
         let desk = self.clone();
+        let work = AnswerWork {
+            id,
+            attempt,
+            answer,
+            choice,
+            automatic,
+        };
         let result = std::thread::Builder::new()
             .name("apassy-card-answer".into())
             .spawn(move || {
-                let result = pending.answer(&desk, &panel.prompt, &gate, attempt, id, answer);
+                let result = pending.answer(&desk, &panel.prompt, &gate, work);
                 let mut state = desk.state();
                 if let Some(current) = state
                     .attempt
@@ -560,18 +695,33 @@ impl Pending {
         desk: &CardDesk,
         prompt: &Arc<OwnerPrompt>,
         gate: &OwnerGate,
-        attempt: u64,
-        id: u64,
-        answer: CardAnswer,
+        work: AnswerWork,
     ) -> Result<(), &'static str> {
+        let AnswerWork {
+            id,
+            attempt,
+            answer,
+            choice,
+            mut automatic,
+        } = work;
         let no_longer_waiting = "The request no longer waits for an answer.";
         if !self.showing() {
             return Err(no_longer_waiting);
         }
         let mut proof = None;
         if answer == CardAnswer::Allow {
+            let (_, action) = self.resolve_choice(choice).ok_or("Select an account.")?;
             if !self.card.fresh {
-                proof = gate.reuse_local(self.card.action.clone(), LocalWindowSource::LocalOwner);
+                let source = self.reuse_source(action);
+                if automatic {
+                    // As with run questions, leave the explicit click available when
+                    // the window would cover it. This probe cannot issue a proof.
+                    if gate.window_covers(action, source) {
+                        return Err("Select Allow to use the open owner window.");
+                    }
+                } else {
+                    proof = gate.reuse_local(action.clone(), source);
+                }
             }
             if proof.is_none() {
                 let pending = Arc::clone(self);
@@ -593,13 +743,17 @@ impl Pending {
                 match authorize_prompted(
                     prompt,
                     gate,
-                    &self.card.action,
+                    action,
                     Arc::new(context),
-                    false,
+                    automatic,
                     &AuthCancel::new(),
-                    || Ok(()),
+                    || {
+                        automatic = false;
+                        Ok(())
+                    },
                 ) {
                     Ok(value) => proof = Some(value),
+                    Err(_) if automatic => return Err("The owner check did not pass."),
                     Err(crate::broker::approvals::OwnerAuthError::Cancelled)
                         if self.local.is_some() =>
                     {
@@ -607,7 +761,7 @@ impl Pending {
                     }
                     Err(_) => {
                         if self.local.is_none() {
-                            self.finish(CardEnd::Denied);
+                            self.finish(CardEnd::Denied, None);
                         }
                         return Err("The owner check did not pass.");
                     }
@@ -619,9 +773,9 @@ impl Pending {
         }
         if let Some(target) = &self.local {
             target.apply(&self.card.action, self.epoch, proof)?;
-            self.finish(CardEnd::Denied);
+            self.finish(CardEnd::Denied, None);
             Ok(())
-        } else if self.finish(proof.map_or(CardEnd::Denied, CardEnd::Passed)) {
+        } else if self.finish(proof.map_or(CardEnd::Denied, CardEnd::Passed), choice) {
             Ok(())
         } else {
             Err(no_longer_waiting)
@@ -654,6 +808,10 @@ impl FakeCardDesk {
         self.0.post(card)
     }
 
+    pub fn post_choice(&self, card: Card, choices: Vec<CardChoice>) -> CardTicket {
+        self.0.post_choice(card, choices)
+    }
+
     #[cfg(debug_assertions)]
     pub fn capture_checks(
         &self,
@@ -684,7 +842,15 @@ impl FakeCard {
     }
 
     pub fn finish(self, end: CardEnd) -> bool {
-        self.0.finish(end)
+        self.0.finish(end, None)
+    }
+
+    pub fn choices(&self) -> &[CardChoice] {
+        &self.0.choices
+    }
+
+    pub fn finish_choice(self, choice: usize, end: CardEnd) -> bool {
+        self.0.choices.get(choice).is_some() && self.0.finish(end, Some(choice))
     }
 }
 
@@ -765,6 +931,118 @@ mod tests {
         desk.set_epoch(None);
         assert!(!reply.finish(proof(&card)));
         assert!(matches!(ticket.try_take(), Some(CardEnd::Locked)));
+    }
+
+    #[test]
+    fn only_a_click_reuses_the_open_owner_window() {
+        use crate::broker::approvals::CheckMethod;
+        use crate::broker::approvals::owner_window::{OwnerFrequency, OwnerWindow};
+        use crate::vault::Vault;
+
+        let dir = tempfile::tempdir().unwrap();
+        let passphrase = "synthetic cards window passphrase";
+        let mut vault = Vault::create(&dir.path().join("cards.apassy"), passphrase).unwrap();
+        vault.unlock(passphrase).unwrap();
+        let epoch = vault.epoch();
+        let window = OwnerWindow::default();
+        window.configure(OwnerFrequency::UntilLock);
+        window.observe(true);
+        window.seed(epoch, CheckMethod::TouchId, window.generation());
+        let gate = OwnerGate::new(Arc::new(Mutex::new(Some(vault))), None).with_window(window);
+        let prompt = Arc::new(OwnerPrompt::new(
+            None::<fn(super::super::owner_prompt::OwnerPromptEvent<'_>)>,
+        ));
+        let (desk, fake) = CardDesk::fake();
+        desk.set_epoch(Some(epoch));
+        let action = OwnerAction::FillLogin {
+            item_id: 7,
+            login: "Account".into(),
+            origin: "https://example.test".into(),
+        };
+        let mut ticket = desk.post(Card {
+            source: "browser",
+            action: action.clone(),
+            ..card()
+        });
+        let pending = fake.pending().unwrap().0;
+        assert!(desk.is_busy());
+        assert!(ticket.try_take().is_none());
+        assert!(
+            pending
+                .answer(
+                    &desk,
+                    &prompt,
+                    &gate,
+                    AnswerWork {
+                        id: 1,
+                        attempt: 1,
+                        answer: CardAnswer::Allow,
+                        choice: None,
+                        automatic: true,
+                    }
+                )
+                .is_err()
+        );
+        assert!(ticket.try_take().is_none());
+        pending
+            .answer(
+                &desk,
+                &prompt,
+                &gate,
+                AnswerWork {
+                    id: 1,
+                    attempt: 2,
+                    answer: CardAnswer::Allow,
+                    choice: None,
+                    automatic: false,
+                },
+            )
+            .unwrap();
+        let Some(CardEnd::Passed(proof)) = ticket.try_take() else {
+            panic!("Expected a reusable proof")
+        };
+        assert_eq!(proof.check(&action, &epoch), Ok(()));
+        assert!(!desk.is_busy());
+    }
+
+    #[test]
+    fn fake_choice_checks_the_index_and_the_action() {
+        let (desk, fake) = CardDesk::fake();
+        desk.set_epoch(Some(EPOCH));
+        let first = card();
+        let second = Card {
+            action: OwnerAction::OpenCliSession,
+            ..first.clone()
+        };
+        let choices = vec![
+            CardChoice {
+                label: "Account".into(),
+                detail: "First".into(),
+                action: first.action.clone(),
+            },
+            CardChoice {
+                label: "Account".into(),
+                detail: "Second".into(),
+                action: second.action.clone(),
+            },
+        ];
+        assert!(matches!(
+            desk.post_choice(first.clone(), Vec::new()).try_take(),
+            Some(CardEnd::Denied)
+        ));
+        let mut ticket = desk.post_choice(first.clone(), choices.clone());
+        assert!(!fake.pending().unwrap().finish_choice(2, proof(&second)));
+        assert!(!fake.pending().unwrap().finish_choice(1, proof(&first)));
+        assert!(!fake.pending().unwrap().finish(proof(&first)));
+        assert!(ticket.chosen().is_none());
+        assert!(fake.pending().unwrap().finish_choice(1, proof(&second)));
+        assert!(matches!(ticket.try_take(), Some(CardEnd::Passed(_))));
+        assert_eq!(ticket.chosen(), Some(1));
+
+        let mut ticket = desk.post_choice(first, vec![choices[1].clone()]);
+        assert!(fake.pending().unwrap().finish(proof(&second)));
+        assert!(matches!(ticket.try_take(), Some(CardEnd::Passed(_))));
+        assert_eq!(ticket.chosen(), Some(0));
     }
 
     #[test]

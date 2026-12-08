@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use apassy::broker::approvals::{OwnerAction, OwnerCheck, OwnerGate};
-use apassy::host::cards::{Card, CardEnd, CardTicket, FakeCardDesk, PeerGone};
+use apassy::host::cards::{Card, CardChoice, CardEnd, CardTicket, FakeCardDesk, PeerGone};
 use apassy_mac_core::{ApassyMac, apassy_mac_call, apassy_mac_free, apassy_mac_free_string};
 use serde_json::{Value, json};
 
@@ -84,16 +84,30 @@ impl Client {
     }
 
     fn post(&self, title: &str, gone: Option<PeerGone>) -> CardTicket {
+        self.post_request(OwnerAction::OpenCliSession, title, gone, None)
+    }
+
+    fn post_request(
+        &self,
+        action: OwnerAction,
+        title: &str,
+        gone: Option<PeerGone>,
+        choices: Option<Vec<CardChoice>>,
+    ) -> CardTicket {
         wait_for(|| {
-            let mut ticket = self.fake.post(Card {
+            let card = Card {
                 source: "browser",
                 title: title.into(),
                 facts: vec!["Page: example.test".into(), "Account: Test account".into()],
-                action: OwnerAction::OpenCliSession,
+                action: action.clone(),
                 fresh: true,
                 deadline: Instant::now() + WAIT,
                 peer_gone: gone.clone(),
-            });
+            };
+            let mut ticket = match &choices {
+                Some(choices) => self.fake.post_choice(card, choices.clone()),
+                None => self.fake.post(card),
+            };
             match ticket.try_take() {
                 None => Some(ticket),
                 Some(CardEnd::Locked) => None, // Host poll has not seen the new vault yet.
@@ -237,4 +251,155 @@ fn cards_accept_the_correct_third_passphrase() {
         );
     }
     assert!(matches!(wait_for(|| ticket.try_take()), CardEnd::Passed(_)));
+}
+
+fn accounts() -> Vec<CardChoice> {
+    (1..=2)
+        .map(|id| CardChoice {
+            label: "Account".into(),
+            detail: format!("Passkey {id}"),
+            action: OwnerAction::SignPasskey {
+                origin: Some("https://example.test".into()),
+                rid: "synthetic-request".into(),
+                rp_id: "example.test".into(),
+                item_id: id,
+                credential_id: vec![id as u8; 16],
+                client_data_hash: [1; 32],
+                extensions: Default::default(),
+            },
+        })
+        .collect()
+}
+
+#[test]
+fn cards_choose_the_exact_account_even_when_labels_match() {
+    let client = Client::new();
+    let choices = accounts();
+    let mut ticket = client.post_request(
+        choices[0].action.clone(),
+        "Choose an account",
+        None,
+        Some(choices.clone()),
+    );
+    let row = client.snapshot()["questions"][0].clone();
+    assert_eq!(row["auto_start"], false);
+    assert_eq!(
+        row["choices"],
+        json!([
+            {"label":"Account","detail":"Passkey 1"},
+            {"label":"Account","detail":"Passkey 2"},
+        ])
+    );
+    let mut request = json!({"op":"card_answer", "id":row["id"], "answer":"allow"});
+    assert_eq!(
+        client.call(request.clone())["error"]["code"],
+        "invalid_input"
+    );
+    request["choice"] = json!(2);
+    assert_eq!(
+        client.call(request.clone())["error"]["code"],
+        "invalid_input"
+    );
+    assert!(client.checks.try_recv().is_err());
+    request["choice"] = json!(1);
+    client.ok(request.clone());
+    let check = client.event("check");
+    request["choice"] = json!(0);
+    assert_eq!(client.call(request)["error"]["code"], "busy");
+    assert!(ticket.chosen().is_none());
+    assert_eq!(client.finish(&check, "passed", None)["ok"], true);
+    let CardEnd::Passed(proof) = wait_for(|| ticket.try_take()) else {
+        panic!("Expected a passed check")
+    };
+    assert_eq!(ticket.chosen(), Some(1));
+    assert_eq!(proof.action(), &choices[1].action);
+}
+
+#[test]
+fn cards_choice_check_ends_after_lock_or_hang_up() {
+    for lock in [false, true] {
+        let client = Client::new();
+        let gone = PeerGone::default();
+        let choices = accounts();
+        let mut ticket = client.post_request(
+            choices[0].action.clone(),
+            "Choose an account",
+            Some(gone.clone()),
+            Some(choices),
+        );
+        let id = client.snapshot()["questions"][0]["id"].clone();
+        client.ok(json!({"op":"card_answer", "id":id, "answer":"allow", "choice":1}));
+        let check = client.event("check");
+        if lock {
+            client.ok(json!({"op":"lock"}));
+        } else {
+            gone.set();
+        }
+        assert_eq!(client.event("cancel")["check_id"], check["check_id"]);
+        assert_eq!(
+            client.finish(&check, "passed", None)["error"]["code"],
+            "not_found"
+        );
+        let end = ticket.try_take();
+        assert!(matches!(
+            (lock, end),
+            (true, Some(CardEnd::Locked)) | (false, Some(CardEnd::PeerGone))
+        ));
+        assert!(ticket.chosen().is_none());
+    }
+}
+
+#[test]
+fn cards_debugging_needs_a_click_and_ordinary_cards_can_start_touch_id() {
+    let client = Client::new();
+    let action = OwnerAction::BrowserDebugging {
+        identity: apassy::browser::trust::InstanceIdentity {
+            bundle_id: "test.browser".into(),
+            team_id: "SYNTHETIC".into(),
+            user_data_root: "/tmp/synthetic-browser".into(),
+            debugging: "9223".into(),
+            unsafe_switches: vec!["remote-debugging-port".into()],
+        },
+        scope: None,
+        binding: None,
+    };
+    let mut debugging = client.post_request(action, "Confirm browser debugging", None, None);
+    let row = client.snapshot()["questions"][0].clone();
+    assert_eq!(row["auto_start"], false);
+    assert_eq!(
+        client.call(json!({
+            "op":"card_answer", "id":row["id"], "answer":"allow", "auto":true,
+        }))["error"]["code"],
+        "not_offered"
+    );
+    assert!(client.checks.try_recv().is_err());
+    client.allow(&row["id"]);
+    let check = client.event("check");
+    assert_eq!(check["method"], "touch_id");
+    assert_eq!(client.finish(&check, "passed", None)["ok"], true);
+    assert!(matches!(
+        wait_for(|| debugging.try_take()),
+        CardEnd::Passed(_)
+    ));
+
+    let mut ordinary = client.post("Ordinary request", None);
+    let row = client.snapshot()["questions"][0].clone();
+    assert_eq!(row["auto_start"], true);
+    wait_for(|| {
+        let reply =
+            client.call(json!({"op":"card_answer", "id":row["id"], "answer":"allow", "auto":true}));
+        if reply["error"]["code"] == "busy" {
+            return None;
+        }
+        assert_eq!(reply["ok"], true, "{reply}");
+        Some(())
+    });
+    let check = client.event("check");
+    assert_eq!(check["method"], "touch_id");
+    assert!(ordinary.try_take().is_none());
+    assert_eq!(client.finish(&check, "passed", None)["ok"], true);
+    assert!(matches!(
+        wait_for(|| ordinary.try_take()),
+        CardEnd::Passed(_)
+    ));
 }
