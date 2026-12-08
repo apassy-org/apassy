@@ -2575,8 +2575,10 @@ mod tests {
         use crate::host::engine::BrokerState;
         use crate::host::questions::{AnswerRequest, QuestionAnswer, QuestionDesk};
 
+        // The broker refuses a socket directory that other users can read.
         let dir = tempfile::Builder::new()
             .prefix("autofill-question-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .tempdir_in("/tmp")
             .unwrap();
         let mut host = host(dir.path());

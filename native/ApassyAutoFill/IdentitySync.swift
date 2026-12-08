@@ -5,8 +5,8 @@
 // Only a process with the AutoFill entitlement of this provider may write the store:
 // the extension, or the containing app. The Rust app forbids unsafe code and cannot
 // call AuthenticationServices, so the extension replaces the whole list each time it
-// runs: when the owner turns AutoFill on (configuration), and at the start of every
-// request. The app answers `credential_identities` with all passkeys (not filtered by
+// runs: when the owner turns AutoFill on (configuration), when it shows a list, and when
+// the owner picked a password or a code that the vault does not have any more. The app answers `credential_identities` with all passkeys (not filtered by
 // website), the logins with a password, and the logins with a one-time code.
 
 import AuthenticationServices
@@ -174,6 +174,29 @@ final class IdentityCoordinator {
         let completion = Completion()
         submit(Refresh(fetch: fetch, identities: identities, completion: completion))
         return try await completion.wait()?.get() ?? 0
+    }
+
+    /// As `refresh`, for a request that ends right after it: the app may take its time (the owner
+    /// unlocks the vault), but the system list gets at most `storeTimeout` after the answer of the
+    /// app. What is not done by then goes on in the background.
+    func refresh(_ send: @escaping (Data) async throws -> Data, storeTimeout: Duration) async throws {
+        let answered = Completion()
+        let ended = Completion()
+        let work = Task {
+            do {
+                let count = try await self.refresh { body in
+                    let answer = try await send(body)
+                    answered.finish(.success(0))
+                    return answer
+                }
+                ended.finish(.success(count))
+            } catch {
+                answered.finish(.failure(error))
+                ended.finish(.failure(error))
+            }
+        }
+        _ = await withTaskCancellationHandler { await answered.wait() } onCancel: { work.cancel() }
+        _ = try await ended.wait(timeout: storeTimeout)?.get()
     }
 
     // MARK: - One new passkey

@@ -134,9 +134,15 @@ What the build declares:
 ## Identity store and turning AutoFill on
 
 Only a program with the AutoFill entitlement of this provider can write `ASCredentialIdentityStore`: the extension, or the containing app. The Rust app cannot call the store.
-So the extension replaces the whole list from `credential_identities` in two cases: at the start of each request, and when the owner turns AutoFill on (`ShowsConfigurationUI`). The list holds all passkeys, not only those of one RP, plus the logins and the one-time-code logins. It is metadata only.
-The app cannot start a refresh, so a new passkey shows up in the system suggestions after the next run of the provider.
-The app routes `credential_identities`, so the store is filled at those two moments. If the store is empty or old, the owner still picks Apassy in the passkey sheet. The store writes only if AutoFill is turned on for Apassy in System Settings.
+So the extension replaces the whole list from `credential_identities` in three cases:
+
+- when the owner turns AutoFill on (`ShowsConfigurationUI`);
+- when a request shows a list of passkeys, logins, or one-time-code logins;
+- when the owner picked a password or a code in the system list and the vault does not have it any more. The record can be from an earlier version of Apassy (without the vault ID), from another vault, or of a login that changed. The request then waits for the new list (the vault is unlocked first if necessary, and the system list gets at most 3 s) and ends with `credentialIdentityNotFound`. The owner picks again from the new list.
+
+A pick that succeeds does not replace the list. A passkey that the extension just saved is added to it at once. The list holds all passkeys, not only those of one RP, plus the logins and the one-time-code logins. It is metadata only.
+The app cannot start a refresh, so any other new passkey (from the browser extension or from sync) shows up in the system suggestions after the next of these cases.
+The app routes `credential_identities`, so the store is filled at those moments. If the store is empty or old, the owner still picks Apassy in the passkey sheet. The store writes only if AutoFill is turned on for Apassy in System Settings.
 
 `ASSettingsHelper` must be called from the containing app, which is Rust. So Settings > Tools > Passkeys reads the election of this app's copy with `pluginkit -m -A -D -vvv -i com.wydrox.apassy.autofill` (`+` is on), off the UI thread, again each time Settings opens or the window gets the focus back. While it is not on, its button opens System Settings > General > AutoFill & Passwords (`x-apple.systempreferences:com.apple.Passwords-Settings.extension`, which allows the URL scheme on macOS 27.2), or System Settings itself when that fails. An app without the extension shows no row.
 

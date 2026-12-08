@@ -166,19 +166,38 @@ final class ProviderModel: ObservableObject {
     /// A password or a code that the owner picked in the system list (an identity).
     func startDirect(record: String?, user: String, domains: [String], kind: ChoiceKind) {
         run {
-            guard let record = AutoFillRecord.parse(record), let service = domains.first
-            else { throw ProviderFailure.notFound }
-            let list = try await self.call(AutofillListCall(domains: domains), as: FillListAnswer.self)
-            guard list.vaultId == record.vault,
-                  let entry = list.matches.first(where: { $0.id == record.id }),
-                  kind == .oneTimeCode ? entry.hasTotp : visibleText(entry.username, max: 128) == user
-            else {
+            do {
+                try await self.fillDirect(record: record, user: user, domains: domains, kind: kind)
+            } catch ProviderFailure.notFound {
+                // The system list is old: a record of an earlier version of Apassy, of another
+                // vault, or of a login that changed. Without a new list, each later pick of it
+                // fails too.
+                do {
+                    try await self.identities.refresh(
+                        { body in try await self.exchange(body, confirm: nil) }, storeTimeout: identityPublishTimeout)
+                } catch where error is CancellationError || error as? ProviderFailure == .cancelled {
+                    throw error
+                } catch {
+                    providerLog.info("the system list was not replaced after an old suggestion")
+                }
                 throw ProviderFailure.notFound
             }
-            try await self.fill(LoginChoice(
-                id: record.id, title: entry.title, username: entry.username, website: entry.website ?? "",
-                selection: FillSelection(vault: record.vault, service: service)), kind: kind)
         }
+    }
+
+    private func fillDirect(record: String?, user: String, domains: [String], kind: ChoiceKind) async throws {
+        guard let record = AutoFillRecord.parse(record), let service = domains.first
+        else { throw ProviderFailure.notFound }
+        let list = try await call(AutofillListCall(domains: domains), as: FillListAnswer.self)
+        guard list.vaultId == record.vault,
+              let entry = list.matches.first(where: { $0.id == record.id }),
+              kind == .oneTimeCode ? entry.hasTotp : visibleText(entry.username, max: 128) == user
+        else {
+            throw ProviderFailure.notFound
+        }
+        try await fill(LoginChoice(
+            id: record.id, title: entry.title, username: entry.username, website: entry.website ?? "",
+            selection: FillSelection(vault: record.vault, service: service)), kind: kind)
     }
 
     /// A passkey that the owner picked in the system sheet (an identity).

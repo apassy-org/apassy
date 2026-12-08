@@ -304,6 +304,98 @@ func identityPublishTests() async {
 
     await nonIncrementalTests(newID: newID, attestation: attestation)
     await raceTests()
+    await oldSuggestionTests()
+}
+
+// MARK: - An old suggestion of a password or a code
+
+/// One pick from the system list, against an app whose open vault has the login 9.
+@MainActor
+private func pick(
+    record: String, kind: ChoiceKind, mode: FakeIdentityStore.Mode = .enabled, lockedAnswers: Int = 0,
+    identities: @escaping () -> Data? = { nil }
+) async -> (events: [String], outcome: ProviderOutcome?, store: FakeIdentityStore) {
+    let log = EventLog()
+    let store = FakeIdentityStore(mode, log: log)
+    let vault = String(repeating: "a", count: 64)
+    var outcome: ProviderOutcome?
+    var locked = lockedAnswers
+    let model = ProviderModel(
+        finish: { result in
+            log.add("finish")
+            outcome = result
+        },
+        send: { body in
+            let op = opOf(body)
+            log.add("app.\(op)")
+            if locked > 0 {
+                locked -= 1
+                return json(["ok": false, "error": ["code": "locked", "message": "Apassy is locked."]])
+            }
+            switch op {
+            case "autofill_list":
+                return wireResult([
+                    "vault_id": vault, "others": [],
+                    "matches": [["id": 9, "title": "Example", "username": "ada", "website": "example.com", "has_totp": true]],
+                ])
+            case "credential_identities":
+                return identities() ?? wireResult([
+                    "vault_id": vault, "passkeys": [],
+                    "identities": [["id": 9, "title": "Example", "username": "ada", "host": "example.com"]],
+                    "totp": [["id": 9, "title": "Example", "username": "ada", "host": "example.com"]],
+                ])
+            case "autofill_credential": return wireResult(["username": "ada", "password": "synthetic"])
+            default: throw ProviderFailure.failed("no \(op) expected")
+            }
+        },
+        identities: IdentityCoordinator(store: store))
+    model.startDirect(record: record, user: "ada", domains: ["example.com"], kind: kind)
+    await waitFor("the end of the pick of \(record)") { outcome != nil }
+    return (log.events, outcome, store)
+}
+
+@MainActor
+private func oldSuggestionTests() async {
+    func isNotFound(_ outcome: ProviderOutcome?) -> Bool {
+        if case .failed(.credentialIdentityNotFound)? = outcome { return true }
+        return false
+    }
+    let vault = String(repeating: "a", count: 64)
+    let refreshed = ["app.credential_identities", "store.state", "store.replace", "finish"]
+
+    for kind in [ChoiceKind.password, .oneTimeCode] {
+        // A record of an Apassy version before the vault ID.
+        let old = await pick(record: "9", kind: kind)
+        expect(old.events == refreshed && isNotFound(old.outcome),
+               "a pick without a vault ID replaces the system list once, fills nothing, and then ends as not found")
+        // A record of a vault that is not the open one.
+        let other = await pick(record: AutoFillRecord(vault: String(repeating: "b", count: 64), id: 9).identifier, kind: kind)
+        expect(other.events == ["app.autofill_list"] + refreshed && isNotFound(other.outcome),
+               "a pick of another vault replaces the system list once, fills nothing, and then ends as not found")
+        let records = (old.store.replaced.first ?? []).map { $0.recordIdentifier }
+        expect(records == [AutoFillRecord(vault: vault, id: 9).identifier, AutoFillRecord(vault: vault, id: 9).identifier],
+               "the new system list names the open vault, so the next pick works")
+    }
+
+    let current = await pick(record: AutoFillRecord(vault: vault, id: 9).identifier, kind: .password)
+    expect(current.events == ["app.autofill_list", "app.autofill_credential", "finish"],
+           "a pick of the open vault fills the login and leaves the system list alone")
+
+    // The vault is locked at the pick: the new list waits for the unlock.
+    let locked = await pick(record: "9", kind: .password, lockedAnswers: 1)
+    expect(locked.events == ["app.credential_identities"] + refreshed && isNotFound(locked.outcome),
+           "a pick without a vault ID waits for the unlock and then replaces the system list")
+
+    // A list that cannot be replaced never holds the request.
+    let refused = await pick(record: "9", kind: .password, identities: {
+        json(["ok": false, "error": ["code": "failed", "message": "synthetic"]])
+    })
+    expect(refused.events == ["app.credential_identities", "finish"] && isNotFound(refused.outcome),
+           "an app that gives no identities still ends the pick as not found")
+    let start = ContinuousClock.now
+    let hanging = await pick(record: "9", kind: .password, mode: .hanging)
+    expect(isNotFound(hanging.outcome) && hanging.store.replaced.isEmpty && ContinuousClock.now - start < .seconds(30),
+           "a system list that never answers is waited for only up to the timeout")
 }
 
 // MARK: - A system list that wants the whole list
