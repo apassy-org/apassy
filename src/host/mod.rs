@@ -40,6 +40,8 @@ pub(crate) mod browser;
 pub mod cards;
 #[cfg(feature = "vault")]
 pub(crate) mod companion;
+#[cfg(feature = "vault")]
+pub mod connect_account;
 #[cfg(any(feature = "desktop", feature = "vault"))]
 pub(crate) mod date;
 #[cfg(feature = "vault")]
@@ -76,6 +78,8 @@ pub mod question_alerts;
 #[cfg(feature = "vault")]
 pub mod questions;
 #[cfg(feature = "vault")]
+pub mod review;
+#[cfg(feature = "vault")]
 mod service_inbox;
 #[cfg(feature = "vault")]
 pub mod service_request;
@@ -96,9 +100,11 @@ pub(crate) mod sync_worker;
 #[cfg(feature = "vault")]
 pub(crate) mod task;
 #[cfg(feature = "vault")]
+pub mod tools;
+#[cfg(feature = "vault")]
 pub mod unlock;
 #[cfg(feature = "vault")]
-pub(crate) mod update;
+pub mod update;
 #[cfg(feature = "vault")]
 mod vault_list;
 
