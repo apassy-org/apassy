@@ -12,7 +12,7 @@ use super::cards::{Card, CardEnd, CardTicket, PeerGone};
 use super::service_request::{OwnerRequest, VariableBinding};
 use super::task::{Task, TaskPoll};
 use super::{BrokerState, Host, Topic, Waker, service_inbox::ServiceInbox};
-use crate::broker::approvals::{OwnerAction, OwnerProof};
+use crate::broker::approvals::{LocalWindowSource, OwnerAction, OwnerProof, PROOF_LIFETIME};
 use crate::contracts::CredentialKind;
 use crate::owner::model::{DetailDraft, ItemDraft, ModelError, ModelResult};
 #[cfg(target_os = "macos")]
@@ -2030,6 +2030,7 @@ struct NativeTicket {
     digest: Option<[u8; 32]>,
     checked: bool,
     maintenance: bool,
+    reused: Option<WindowUse>,
 }
 
 impl NativeTicket {
@@ -2053,15 +2054,37 @@ impl NativeTicket {
                 "The command-line session ended. Run apassy login again.",
             ));
         }
+        if self.reused.as_ref().is_some_and(|window| {
+            window.started.elapsed() > PROOF_LIFETIME
+                || host.session.owner_window.generation() != window.generation
+                || !epoch.is_some_and(|epoch| host.session.owner_window.covers(epoch))
+        }) {
+            return Err(stale_owner_check());
+        }
         Ok(())
     }
 }
 
+#[derive(Clone, Copy)]
+struct WindowUse {
+    generation: u64,
+    started: Instant,
+}
+
 struct PendingCard {
     ticket: NativeTicket,
-    result: CardTicket,
+    stage: CheckStage,
     request: OwnerRequest,
     refused: Vec<BindingRow>,
+}
+
+enum CheckStage {
+    Reuse {
+        card: Card,
+        task: Task<Option<OwnerProof>>,
+        window: WindowUse,
+    },
+    Card(CardTicket),
 }
 
 struct PendingWork {
@@ -2144,6 +2167,13 @@ fn locked_check() -> Refusal {
     )
 }
 
+fn stale_owner_check() -> Refusal {
+    refuse(
+        "refused",
+        "The owner check expired or the vault was locked.",
+    )
+}
+
 fn finish_native(host: &mut Host, ticket: NativeTicket, response: Response) {
     if ticket.checked {
         host.cli.native.checking = false;
@@ -2216,6 +2246,7 @@ fn accept_native(host: &mut Host, envelope: NativeEnvelope) {
         digest,
         checked: false,
         maintenance,
+        reused: None,
     };
     match invocation.work {
         Work::Immediate(step) => apply_step(host, ticket, step, CliEffects::default()),
@@ -2287,7 +2318,7 @@ fn post_card(
     refused: Vec<BindingRow>,
     account: Option<String>,
 ) {
-    if host.cli.native.checking {
+    if host.cli.native.checking || host.cards().is_busy() {
         return finish_native(host, ticket, Response::error("busy", BUSY));
     }
     if !request.is_ready() || ticket.epoch.is_none() {
@@ -2302,20 +2333,41 @@ fn post_card(
     };
     let mut facts = vec![CLI_ORIGIN_NOTE.to_owned(), reason];
     facts.extend(account);
-    let result = host.cards().post(Card {
+    let can_reuse = !action.needs_fresh_local_check();
+    let card = Card {
         source: "cli",
         title: action.touch_id_title().to_owned(),
         facts,
-        fresh: action.needs_fresh_local_check(),
+        // The socket tries reuse before it posts. A visible card asks again.
+        fresh: true,
         action,
         deadline: ticket.live.deadline,
         peer_gone: Some(ticket.live.peer.clone()),
-    });
+    };
+    let stage = if can_reuse {
+        let gate = host.owner_gate();
+        let action = card.action.clone();
+        let live = ticket.live.clone();
+        let window = WindowUse {
+            generation: host.session.owner_window.generation(),
+            started: Instant::now(),
+        };
+        // Reusing a window can call the lifecycle helper.
+        let task = Task::spawn_waking(&host.waker, Topic::Cards, move || {
+            if live.refusal().is_some() {
+                return None;
+            }
+            gate.reuse_local(action, LocalWindowSource::LocalOwner)
+        });
+        CheckStage::Reuse { card, task, window }
+    } else {
+        CheckStage::Card(host.cards().post(card))
+    };
     ticket.checked = true;
     host.cli.native.checking = true;
     host.cli.native.card = Some(PendingCard {
         ticket,
-        result,
+        stage,
         request,
         refused,
     });
@@ -2326,11 +2378,29 @@ fn poll_card(host: &mut Host) {
     let Some(mut pending) = host.cli.native.card.take() else {
         return;
     };
-    let PendingCard { ticket, result, .. } = &mut pending;
+    let PendingCard { ticket, stage, .. } = &mut pending;
     if let Err(refusal) = ticket.check(host) {
         return finish_native(host, pending.ticket, refusal.into());
     }
-    match result.try_take() {
+    let result = match stage {
+        CheckStage::Reuse { card, task, window } => match task.poll() {
+            TaskPoll::Waiting => None,
+            _ if host.cards().is_busy() => Some(CardEnd::Busy),
+            TaskPoll::Done(Some(proof))
+                if host.session.owner_window.generation() == window.generation =>
+            {
+                ticket.reused = Some(*window);
+                Some(CardEnd::Passed(proof))
+            }
+            TaskPoll::Done(_) | TaskPoll::Lost => {
+                *stage = CheckStage::Card(host.cards().post(card.clone()));
+                (host.waker)(Topic::Cards);
+                None
+            }
+        },
+        CheckStage::Card(card) => card.try_take(),
+    };
+    match result {
         None => host.cli.native.card = Some(pending),
         Some(CardEnd::Passed(proof)) => {
             let PendingCard {
@@ -2361,6 +2431,9 @@ fn complete_card(
     refused: Vec<BindingRow>,
     proof: OwnerProof,
 ) {
+    if let Err(refusal) = ticket.check(host) {
+        return finish_native(host, ticket, refusal.into());
+    }
     let epoch = ticket.epoch.expect("a posted card has an epoch");
     let Some(action) = request.service_action() else {
         return finish_native(
@@ -2369,9 +2442,6 @@ fn complete_card(
             invalid("The owner request is not available.").into(),
         );
     };
-    if let Err(refusal) = proof.check(&action, &epoch) {
-        return finish_native(host, ticket, Response::error("refused", refusal.message()));
-    }
     match request {
         OwnerRequest::OpenCliSession => {
             let response = match host.cli.new_cli_session(Some(epoch), &proof) {
@@ -2418,9 +2488,10 @@ fn complete_card(
                 clipboard: Arc::clone(&host.cli.native.clipboard),
                 epoch,
                 live: ticket.live.clone(),
+                reused: ticket.reused.is_some(),
             };
             start_work(host, ticket, move || {
-                completion.run(request, refused, proof)
+                completion.run(request, action, refused, proof)
             });
         }
     }
@@ -2437,34 +2508,44 @@ struct CheckedWork {
     clipboard: Arc<Mutex<CliClipboard>>,
     epoch: [u8; 32],
     live: Liveness,
+    reused: bool,
 }
 
 impl CheckedWork {
     fn run(
         mut self,
         request: OwnerRequest,
+        action: OwnerAction,
         refused: Vec<BindingRow>,
         proof: OwnerProof,
     ) -> WorkResult {
         let fence = proof.delivery_fence(self.vault.clone());
         let reply = if let Some(refusal) = self.live.refusal() {
             Err(refusal)
-        } else if !fence.valid() {
-            Err(locked_check())
+        } else if let Err(refusal) = proof.check(&action, &self.epoch) {
+            Err(refuse("refused", refusal.message()))
         } else if let Some(refusal) = self.live.refusal() {
             Err(refusal)
         } else {
             self.complete(request, refused, proof)
         };
-        let (response, copied) = match reply {
+        let (mut response, mut copied) = match reply {
             Ok(reply) => reply,
             Err(refusal) => (refusal.into(), None),
         };
-        let fence = matches!(
+        let mut fence = matches!(
             response.data,
-            Data::Code { .. } | Data::Token { .. } | Data::RemoteToken { .. }
+            Data::Code { .. } | Data::Token { .. } | Data::RemoteToken { .. } | Data::Export { .. }
         )
         .then_some(fence);
+        // Recheck the live window before a secret reply on the worker. The tick
+        // checks its generation, deadline, vault epoch and session before sending.
+        if self.reused && fence.take().is_some_and(|fence| !fence.valid()) {
+            if let Some(copy) = &mut copied {
+                copy.force = true;
+            }
+            response = stale_owner_check().into();
+        }
         WorkResult::Checked {
             response,
             fence,
@@ -2989,10 +3070,7 @@ fn poll_work(host: &mut Host) {
                 }
                 let check = ticket.check(host).and_then(|()| {
                     if fence.is_some_and(|fence| !fence.valid()) {
-                        Err(refuse(
-                            "refused",
-                            "The owner check expired or the vault was locked.",
-                        ))
+                        Err(stale_owner_check())
                     } else {
                         Ok(())
                     }
@@ -3115,4 +3193,108 @@ pub(super) fn service_tick(host: &mut Host) {
     poll_work(host);
     let epoch = host.session.epoch();
     poll_clipboard(host, epoch);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broker::approvals::{OwnerCheck, OwnerFrequency, owner_window::LifecycleProbe};
+    use crate::host::cards::{CardAnswer, CardDesk};
+    use crate::host::owner_prompt::{OwnerPrompt, OwnerPromptEvent};
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt, thread};
+
+    fn tick_until(host: &mut Host, ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            service_tick(host);
+            if ready() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the CLI request did not advance");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn cli_socket_reuses_only_an_open_owner_window() {
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let mut host = Host::idle();
+        let passphrase = "synthetic CLI owner window passphrase";
+        host.session
+            .create_file(&dir.path().join("v.apassy"), passphrase)
+            .unwrap();
+        host.session.unlock(passphrase).unwrap();
+        let epoch = host.session.epoch();
+        let desk = CardDesk::attach_panel(
+            &host,
+            Arc::new(OwnerPrompt::new(None::<fn(OwnerPromptEvent<'_>)>)),
+        );
+        desk.set_epoch(epoch);
+        let window = host.session.owner_window.clone();
+        window.configure(OwnerFrequency::UntilLock);
+        let main_thread = thread::current().id();
+        window.set_probe(LifecycleProbe(Arc::new(move || {
+            assert_ne!(thread::current().id(), main_thread);
+            true
+        })));
+        window.observe(true);
+        let gate = host.owner_gate();
+        let proof = thread::spawn(move || {
+            gate.authorize(
+                OwnerAction::OpenCliSession,
+                OwnerCheck::passphrase(passphrase),
+            )
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        let session = Arc::new(host.cli.new_cli_session(epoch, &proof).unwrap());
+
+        let socket = dir.path().join("owner.sock");
+        host.cli.start(&socket, &host.waker, true);
+        let send = |session: Option<Arc<SecretText>>, command| {
+            let socket = socket.clone();
+            thread::spawn(move || {
+                crate::owner::client::send(&socket, session.as_deref(), command).unwrap()
+            })
+        };
+        let a = send(
+            Some(session.clone()),
+            Command::AgentAdd {
+                name: "With a window".into(),
+            },
+        );
+        tick_until(&mut host, || a.is_finished());
+        assert!(matches!(a.join().unwrap().data, Data::Token { .. }));
+        assert!(desk.snapshot().questions.is_empty());
+
+        let login = send(None, Command::Login);
+        tick_until(&mut host, || !desk.snapshot().questions.is_empty());
+        let shown = desk.snapshot().questions.pop().unwrap();
+        assert_eq!(shown.title, OwnerAction::OpenCliSession.touch_id_title());
+        desk.answer(host.owner_gate(), shown.id, CardAnswer::Deny)
+            .unwrap();
+        tick_until(&mut host, || login.is_finished());
+        assert_eq!(login.join().unwrap().code, "cancelled");
+
+        window.invalidate();
+        let b = send(
+            Some(session),
+            Command::AgentAdd {
+                name: "Without a window".into(),
+            },
+        );
+        tick_until(&mut host, || !desk.snapshot().questions.is_empty());
+        assert!(!b.is_finished());
+        let shown = desk.snapshot().questions.pop().unwrap();
+        assert_eq!(shown.source, "cli");
+        desk.answer(host.owner_gate(), shown.id, CardAnswer::Deny)
+            .unwrap();
+        tick_until(&mut host, || b.is_finished());
+        assert_eq!(b.join().unwrap().code, "cancelled");
+        host.cli.stop();
+    }
 }
