@@ -53,53 +53,6 @@ pub unsafe extern "C" fn apassy_mac_command(argc: c_int, argv: *const *const c_c
     catch_unwind(|| command::run(args)).unwrap_or(apassy::cli::EXIT_FAILED)
 }
 
-#[cfg(test)]
-mod entry_tests {
-    use super::*;
-
-    #[test]
-    fn argv_opens_the_window_only_for_system_launch_arguments() {
-        let cases: &[(&[&str], c_int)] = &[
-            (&[], -1),
-            (&["-psn_0_12345"], -1),
-            (&["-NSDocumentRevisionsDebugMode", "YES"], -1),
-            (
-                &["-AppleLanguages", "(en)", "-NSFoo", "bar", "-psn_0_12345"],
-                -1,
-            ),
-            (
-                &["-ApassyFakeCore", "YES"],
-                if cfg!(debug_assertions) { -1 } else { 2 },
-            ),
-            (&["-ApassyFakeCore", "NO"], 2),
-            (&["-NSDocumentRevisionsDebugMode"], 2),
-            (&["-AppleLanguages", "--help"], 0),
-            (&["no-such-command", "-psn_0_12345"], 2),
-        ];
-        for &(args, expected) in cases {
-            let strings: Vec<_> = std::iter::once("apassy")
-                .chain(args.iter().copied())
-                .map(|arg| CString::new(arg).unwrap())
-                .collect();
-            let argv: Vec<_> = strings.iter().map(|arg| arg.as_ptr()).collect();
-            // SAFETY: argv and its strings remain valid until the call returns.
-            let result = unsafe { apassy_mac_command(argv.len() as c_int, argv.as_ptr()) };
-            assert_eq!(result, expected, "{args:?}");
-        }
-    }
-
-    #[test]
-    fn core_dump_limit_is_zero_in_the_child() {
-        apassy_mac_harden();
-        let child = std::process::Command::new("/bin/sh")
-            .args(["-c", "ulimit -c; ulimit -H -c"])
-            .output()
-            .expect("run sh");
-        assert!(child.status.success());
-        assert_eq!(child.stdout, b"0\n0\n");
-    }
-}
-
 /// Opaque pointer to the Mac host.
 pub struct ApassyMac(MacCore);
 
@@ -427,5 +380,52 @@ mod tests {
             call(c"{\"op\":\"unlock\",\"passphrase\":\"test-passphrase\"}")["result"]["state"],
             "unlocked"
         );
+    }
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+
+    #[test]
+    fn argv_opens_the_window_only_for_system_launch_arguments() {
+        let cases: &[(&[&str], c_int)] = &[
+            (&[], -1),
+            (&["-psn_0_12345"], -1),
+            (&["-NSDocumentRevisionsDebugMode", "YES"], -1),
+            (
+                &["-AppleLanguages", "(en)", "-NSFoo", "bar", "-psn_0_12345"],
+                -1,
+            ),
+            (
+                &["-ApassyFakeCore", "YES"],
+                if cfg!(debug_assertions) { -1 } else { 2 },
+            ),
+            (&["-ApassyFakeCore", "NO"], 2),
+            (&["-NSDocumentRevisionsDebugMode"], 2),
+            (&["-AppleLanguages", "--help"], 0),
+            (&["no-such-command", "-psn_0_12345"], 2),
+        ];
+        for &(args, expected) in cases {
+            let strings: Vec<_> = std::iter::once("apassy")
+                .chain(args.iter().copied())
+                .map(|arg| CString::new(arg).unwrap())
+                .collect();
+            let argv: Vec<_> = strings.iter().map(|arg| arg.as_ptr()).collect();
+            // SAFETY: argv and its strings remain valid until the call returns.
+            let result = unsafe { apassy_mac_command(argv.len() as c_int, argv.as_ptr()) };
+            assert_eq!(result, expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn core_dump_limit_is_zero_in_the_child() {
+        apassy_mac_harden();
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "ulimit -c; ulimit -H -c"])
+            .output()
+            .expect("run sh");
+        assert!(child.status.success());
+        assert_eq!(child.stdout, b"0\n0\n");
     }
 }
