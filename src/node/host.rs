@@ -261,7 +261,9 @@ impl Shared {
         let mut slot = lock(&self.vault);
         if let Some(vault) = slot
             .as_mut()
-            .filter(|vault| !vault.is_locked() && vault.path() == self.vault_file.as_path())
+            // Not `is_locked`: it is already true when the auto-lock time is over but the
+            // file is still open. A closed vault refuses the read below.
+            .filter(|vault| vault.path() == self.vault_file.as_path())
             && vault.cloud_agents().is_ok_and(|agents| {
                 agents
                     .iter()

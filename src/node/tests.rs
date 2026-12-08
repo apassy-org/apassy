@@ -996,6 +996,32 @@ fn cli_node_stop_revokes_a_saved_remote_registration_before_handover() {
     assert_cli_remote_revoked(&fx);
 }
 
+#[cfg(feature = "host")]
+#[test]
+fn cli_undelivered_remote_registration_is_revoked_after_the_auto_lock_time() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let (_added, pending) = fx
+        .node
+        .add_remote_agent_for_cli(&fx.vault, fx.broker.clone(), "CLI test", 30, epoch, || true)
+        .unwrap();
+    // The auto-lock time is over, but the app did not close the file yet.
+    fx.with_vault(|vault| vault.set_access_expiry(Some(std::sync::Arc::new(|| true))));
+    assert!(fx.with_vault(|vault| vault.is_locked()));
+    drop(pending);
+    let until = Instant::now() + Duration::from_secs(8);
+    while !fx.with_vault(|vault| vault.cloud_agents().unwrap().is_empty()) {
+        assert!(
+            Instant::now() < until,
+            "the CLI remote agent was not revoked"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fx.with_vault(|vault| vault.set_access_expiry(None));
+    assert_cli_remote_revoked(&fx);
+}
+
 fn assert_cli_remote_revoked(fx: &Fixture) {
     assert!(fx.with_vault(|vault| vault.cloud_agents().unwrap().is_empty()));
     let state = fx.state();

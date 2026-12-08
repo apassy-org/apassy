@@ -1095,17 +1095,17 @@ impl OwnerSession {
             let vault = self.unlocked()?;
             build_vault_draft(&vault, None, draft, secrets)?
         };
-        let summary = self
-            .unlocked()?
-            .add_in_folder(vault_draft, folder)
-            .map_err(|error| {
-                if error.kind() == VaultErrorKind::NotFound {
-                    fail("not_found", "The folder is gone. Select another folder.")
-                } else {
-                    map_err(error)
-                }
-            })?;
-        self.row_from(summary)
+        // One guard for the save and its row: a lock between them must not report a saved
+        // credential as a failure, because a second try makes a duplicate.
+        let mut vault = self.unlocked()?;
+        let summary = vault.add_in_folder(vault_draft, folder).map_err(|error| {
+            if error.kind() == VaultErrorKind::NotFound {
+                fail("not_found", "The folder is gone. Select another folder.")
+            } else {
+                map_err(error)
+            }
+        })?;
+        saved_row(&vault, summary)
     }
 
     /// Move only the specified credentials, or none, and return an Undo receipt.
@@ -1151,8 +1151,9 @@ impl OwnerSession {
     /// Add an item from an import (`crate::import`). The draft already has the layout of
     /// the item forms: built-in fields and custom details. No agent gets access.
     pub fn add_imported(&mut self, draft: VaultDraft) -> ModelResult<OwnerSummary> {
-        let summary = self.unlocked()?.add(draft).map_err(map_err)?;
-        self.row_from(summary)
+        let mut vault = self.unlocked()?;
+        let summary = vault.add(draft).map_err(map_err)?;
+        saved_row(&vault, summary)
     }
 
     pub fn update(
@@ -1166,12 +1167,16 @@ impl OwnerSession {
             let vault = self.unlocked()?;
             build_vault_draft(&vault, Some(id), draft, secrets)?
         };
-        let summary = self
-            .unlocked()?
-            .update(id, expected_revision, vault_draft)
-            .map_err(map_err)?;
+        // One guard for the save and its row, as in `add_in_folder`.
+        let row = {
+            let mut vault = self.unlocked()?;
+            let summary = vault
+                .update(id, expected_revision, vault_draft)
+                .map_err(map_err)?;
+            saved_row(&vault, summary)
+        };
         self.forget_item_reveals(id);
-        self.row_from(summary)
+        row
     }
 
     /// True when a save would write the same labels and keep every stored secret.
@@ -2245,16 +2250,6 @@ impl OwnerSession {
         Ok(vault)
     }
 
-    fn row_from(&self, summary: crate::vault::ItemSummary) -> ModelResult<OwnerSummary> {
-        let vault = self.unlocked()?;
-        let created_at = vault
-            .added_times()
-            .map_err(map_err)?
-            .get(&summary.id)
-            .copied();
-        row_in(&vault, summary, created_at)
-    }
-
     fn service_project(&self, id: u64) -> ModelResult<(String, String)> {
         let vault = self.unlocked()?;
         Ok((
@@ -2836,6 +2831,16 @@ fn unix_now() -> u64 {
 
 /// The list row of `summary`, with its service and project from `vault`, and the time
 /// it was added.
+/// The row of a credential that was just saved under the same guard.
+fn saved_row(vault: &Vault, summary: crate::vault::ItemSummary) -> ModelResult<OwnerSummary> {
+    let created_at = vault
+        .added_times()
+        .map_err(map_err)?
+        .get(&summary.id)
+        .copied();
+    row_in(vault, summary, created_at)
+}
+
 fn row_in(
     vault: &Vault,
     summary: crate::vault::ItemSummary,
@@ -3332,6 +3337,69 @@ mod tests {
                 .code,
             "vault_locked",
         );
+    }
+
+    /// The auto-lock time ends at each of the lock checks of a save in turn. A refused
+    /// save never wrote, so the owner can try it again without a duplicate.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_save_that_reports_a_lock_did_not_write() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, item) = worker_vault(dir.path());
+        let mut revision = item.revision;
+        let (mut saved, mut refused) = (0, 0);
+        for checks in 0..20 {
+            let expire = |session: &OwnerSession| {
+                let left = AtomicUsize::new(checks);
+                session
+                    .slot()
+                    .as_mut()
+                    .unwrap()
+                    .set_access_expiry(Some(Arc::new(move || {
+                        left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                            .is_err()
+                    })));
+            };
+            let open = |session: &OwnerSession| {
+                session.slot().as_mut().unwrap().set_access_expiry(None);
+            };
+            let draft = |name: String| ItemDraft {
+                name,
+                kind: CredentialKind::ApiKey,
+                ..ItemDraft::default()
+            };
+            let mut secrets = SecretForm::default();
+            secrets.token.push_str("synthetic-worker-key");
+
+            let name = format!("Added {checks}");
+            expire(&session);
+            let added = session.add(&draft(name.clone()), &secrets);
+            open(&session);
+            let rows = session.search("").unwrap();
+            let written = rows.iter().filter(|row| row.name == name).count();
+            assert_eq!(written, usize::from(added.is_ok()), "add, check {checks}");
+
+            expire(&session);
+            let updated = session.update(item.id, revision, &draft(name.clone()), &secrets);
+            open(&session);
+            let rows = session.search("").unwrap();
+            let now = rows.iter().find(|row| row.id == item.id).unwrap();
+            assert_eq!(now.name == name, updated.is_ok(), "update, check {checks}");
+            revision = now.revision;
+
+            for code in [added.err(), updated.err()] {
+                match code {
+                    Some(error) => {
+                        assert_eq!(error.code, "vault_locked");
+                        refused += 1;
+                    }
+                    None => saved += 1,
+                }
+            }
+        }
+        assert!(saved > 0 && refused > 0, "{saved} saved, {refused} refused");
     }
 
     #[cfg(feature = "host")]
