@@ -584,12 +584,13 @@ pub struct OwnerWorker(OwnerSession);
 
 #[cfg(feature = "host")]
 macro_rules! worker_methods {
-    ([$($receiver:tt)+] $this:ident; $(fn $name:ident($($arg:ident: $arg_type:ty),*) -> $output:ty;)*) => {
-        $(
-            pub fn $name($($receiver)+ $this, $($arg: $arg_type),*) -> ModelResult<$output> {
-                $this.0.$name($($arg),*)
-            }
-        )*
+    ($receiver:tt $this:ident; $(fn $name:ident($($arg:ident: $arg_type:ty),*) -> $output:ty;)*) => {
+        $(worker_methods!(@method $receiver $this; fn $name($($arg: $arg_type),*) -> $output);)*
+    };
+    (@method [$($receiver:tt)+] $this:ident; fn $name:ident($($arg:ident: $arg_type:ty),*) -> $output:ty) => {
+        pub fn $name($($receiver)+ $this, $($arg: $arg_type),*) -> ModelResult<$output> {
+            $this.0.$name($($arg),*)
+        }
     };
 }
 
