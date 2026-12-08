@@ -1590,6 +1590,20 @@ fn failure_text(err: &NativeError) -> String {
     }
 }
 
+impl crate::host::Host {
+    /// A native window became active. Ask the notification watcher for its click.
+    pub fn notification_app_activated(&self) {
+        if let Some(center) = &self.notifications {
+            center.app_activated();
+        }
+    }
+
+    /// The watcher wakes Questions when a click is ready.
+    pub fn take_activation(&self) -> Option<NotificationDestination> {
+        self.notifications.as_ref()?.take_activation()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1866,19 +1880,5 @@ mod tests {
         let (delivery, channel) = delivery_of(Err(NativeError::Timeout(Duration::from_secs(40))));
         assert!(matches!(delivery, Delivery::Failed(_)));
         assert_eq!(channel, None);
-    }
-}
-
-impl crate::host::Host {
-    /// A native window became active. Ask the notification watcher for its click.
-    pub fn notification_app_activated(&self) {
-        if let Some(center) = &self.notifications {
-            center.app_activated();
-        }
-    }
-
-    /// The watcher wakes Questions when a click is ready.
-    pub fn take_activation(&self) -> Option<NotificationDestination> {
-        self.notifications.as_ref()?.take_activation()
     }
 }
