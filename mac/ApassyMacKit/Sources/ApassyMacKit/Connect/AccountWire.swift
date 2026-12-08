@@ -80,6 +80,8 @@ public struct AccountFlow: Codable, Equatable, Sendable {
     public let expiresAt: UInt64?
     public let plans: [AccountPlanOffer]?
     public let deletedCopies: UInt64?
+    public let hasRemoteVaults: Bool?
+    public let waitingChangeVault: String?
     public let error: AccountSyncError?
 
     enum CodingKeys: String, CodingKey {
@@ -92,6 +94,8 @@ public struct AccountFlow: Codable, Equatable, Sendable {
         case expiresAt = "expires_at"
         case plans
         case deletedCopies = "deleted_copies"
+        case hasRemoteVaults = "has_remote_vaults"
+        case waitingChangeVault = "waiting_change_vault"
         case error
     }
 }

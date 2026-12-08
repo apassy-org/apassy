@@ -1,10 +1,22 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use apassy::host::Host;
 
 use super::{Error, Reply, Result};
 
-stateless_domain!();
+pub(super) struct State;
+
+impl State {
+    pub(super) fn new(_context: &super::Context<'_>) -> Self {
+        Self
+    }
+
+    pub(super) fn tick(&self, _host: &Host) {}
+
+    pub(super) fn cancel(&self) {}
+
+    pub(super) fn shutdown(&self) {}
+}
 
 pub(super) const OPS: &[&str] = &[
     "account",
@@ -29,7 +41,12 @@ pub(super) const OPS: &[&str] = &[
     "account_cancel",
 ];
 
-pub(super) fn call(_state: &State, _host: &Mutex<Host>, _op: &str, _input: &str) -> Result<Reply> {
+pub(super) fn call(
+    _state: &State,
+    _host: &Arc<Mutex<Host>>,
+    _op: &str,
+    _input: &str,
+) -> Result<Reply> {
     Err(Error::new(
         "unavailable",
         "Account operations are unavailable.",

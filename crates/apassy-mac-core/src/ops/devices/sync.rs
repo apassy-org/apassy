@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use apassy::host::{Host, devices};
 use serde::Deserialize;
@@ -17,7 +17,26 @@ struct SyncPassphrase {
     passphrase: Passphrase,
 }
 
-pub(super) fn call(host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
+pub(super) struct State;
+
+impl State {
+    pub(super) fn new(_context: &super::super::Context<'_>) -> Self {
+        Self
+    }
+
+    pub(super) fn tick(&self, _host: &Host) {}
+
+    pub(super) fn cancel(&self) {}
+
+    pub(super) fn shutdown(&self) {}
+}
+
+pub(super) fn call(
+    _state: &State,
+    host: &Arc<Mutex<Host>>,
+    op: &str,
+    input: &str,
+) -> Result<Reply> {
     match op {
         "sync" => wire(devices::sync(&*crate::lock_host(host)?)),
         "sync_now" => {

@@ -54,6 +54,8 @@ pub struct AccountFlow {
     pub expires_at: Option<u64>,
     pub plans: Option<Vec<AccountPlanOffer>>,
     pub deleted_copies: Option<u64>,
+    pub has_remote_vaults: Option<bool>,
+    pub waiting_change_vault: Option<String>,
     pub error: Option<AccountSyncError>,
 }
 

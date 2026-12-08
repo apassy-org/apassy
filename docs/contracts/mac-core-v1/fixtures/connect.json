@@ -91,6 +91,10 @@
     "request": {"op": "account"},
     "response": {"ok": true, "result": {"state": "open", "text": null, "name": "Test Account", "account_id": "example-account", "checked_at": 1764875000, "plan": null, "devices": [], "recovery": "ok", "group": null, "shared_vaults": 0, "synced_vaults": 0, "only_device": false, "can_recover": false, "flow": {"attempt": 1, "kind": "join", "step": "waiting", "words": null, "join": null, "url": null, "expires_at": 1764875000, "plans": null, "deleted_copies": null, "error": null}}}
   },
+  "flow_join_done": {
+    "request": {"op": "account"},
+    "response": {"ok": true, "result": {"state": "open", "text": null, "name": "Test Account", "account_id": "example-account", "checked_at": 1764875000, "plan": null, "devices": [], "recovery": "ok", "group": null, "shared_vaults": 0, "synced_vaults": 0, "only_device": false, "can_recover": false, "flow": {"attempt": 1, "kind": "join", "step": "done", "words": null, "join": null, "url": null, "expires_at": 1764875000, "plans": null, "deleted_copies": null, "has_remote_vaults": true, "error": null}}}
+  },
   "flow_recover_owner_check": {
     "request": {"op": "account"},
     "response": {"ok": true, "result": {"state": "open", "text": null, "name": "Test Account", "account_id": "example-account", "checked_at": 1764875000, "plan": null, "devices": [], "recovery": "ok", "group": null, "shared_vaults": 0, "synced_vaults": 0, "only_device": false, "can_recover": false, "flow": {"attempt": 1, "kind": "recover", "step": "owner_check", "words": null, "join": null, "url": null, "expires_at": 1764875000, "plans": null, "deleted_copies": null, "error": null}}}
@@ -121,7 +125,7 @@
   },
   "flow_sign_out_owner_check": {
     "request": {"op": "account"},
-    "response": {"ok": true, "result": {"state": "open", "text": null, "name": "Test Account", "account_id": "example-account", "checked_at": 1764875000, "plan": null, "devices": [], "recovery": "ok", "group": null, "shared_vaults": 0, "synced_vaults": 0, "only_device": false, "can_recover": false, "flow": {"attempt": 1, "kind": "sign_out", "step": "owner_check", "words": null, "join": null, "url": null, "expires_at": 1764875000, "plans": null, "deleted_copies": null, "error": null}}}
+    "response": {"ok": true, "result": {"state": "open", "text": null, "name": "Test Account", "account_id": "example-account", "checked_at": 1764875000, "plan": null, "devices": [], "recovery": "ok", "group": null, "shared_vaults": 0, "synced_vaults": 0, "only_device": false, "can_recover": false, "flow": {"attempt": 1, "kind": "sign_out", "step": "owner_check", "words": null, "join": null, "url": null, "expires_at": 1764875000, "plans": null, "deleted_copies": null, "waiting_change_vault": "Work", "error": null}}}
   },
   "flow_new_code_show_code": {
     "request": {"op": "account"},

@@ -38,8 +38,14 @@ Account {
   flow: null | { attempt, kind: create|join|recover|plans|checkout|portal|link|remove|sign_out|new_code|delete|forget,
     step: working|owner_check|show_code|compare|waiting|open_url|choose|done|failed,
     words: [string]|null, join: { id, device }|null, url: string|null, expires_at,
-    plans: [{ id, name, interval, price }]|null, deleted_copies: n|null, error: { code, text }|null } }
+    plans: [{ id, name, interval, price }]|null, deleted_copies: n|null,
+    has_remote_vaults: bool|null, waiting_change_vault: string|null, error: { code, text }|null } }
 ```
+
+For a completed join, `has_remote_vaults` is true if Apassy Connect has a vault
+that is not on this Mac. In the `owner_check` step of `sign_out`,
+`waiting_change_vault` names a vault with local changes that did not sync.
+Both fields are optional.
 
 Use `callSecret` for `account_secret`. Its result contains one `code` field.
 The account snapshot and events contain no code.

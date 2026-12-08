@@ -165,9 +165,13 @@ macro_rules! domains {
                 $(self.$name.shutdown();)+
             }
 
+            // Cancel sets flags without I/O or joins so the FFI queues can drain.
+            // Shutdown then joins the workers without the Host lock.
             pub(super) fn prepare_shutdown(&self) {
                 self.cards.cancel();
                 self.session.shutdown();
+                self.connect.cancel();
+                self.devices.cancel();
             }
         }
 

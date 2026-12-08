@@ -47,6 +47,8 @@ pub(super) const OPS: &[&str] = &[
 
 pub(super) struct State {
     devices: Devices,
+    sync: sync::State,
+    open: open::State,
     prompt: Arc<OwnerPrompt>,
     sequence: AtomicU64,
     change: Mutex<()>,
@@ -63,6 +65,8 @@ impl State {
     pub(super) fn new(context: &Context<'_>) -> Self {
         Self {
             devices: Devices::default(),
+            sync: sync::State::new(context),
+            open: open::State::new(context),
             prompt: context.owner_prompt.clone(),
             sequence: AtomicU64::new(1),
             change: Mutex::new(()),
@@ -72,13 +76,22 @@ impl State {
 
     pub(super) fn tick(&self, host: &Host) {
         self.devices.tick(host);
+        self.sync.tick(host);
+        self.open.tick(host);
         let mut pair = lock(&self.pair);
         if pair.as_ref().is_some_and(|pair| !pair.is_current()) {
             pair.take();
         }
     }
 
+    pub(super) fn cancel(&self) {
+        self.sync.cancel();
+        self.open.cancel();
+    }
+
     pub(super) fn shutdown(&self) {
+        self.sync.shutdown();
+        self.open.shutdown();
         let pair = lock(&self.pair).take();
         if let Some(pair) = pair {
             pair.shutdown();
@@ -151,7 +164,7 @@ fn empty() -> Reply {
     Reply::Json(json!({}))
 }
 
-pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
+pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str) -> Result<Reply> {
     match op {
         "devices" => wire(state.devices.snapshot(&*crate::lock_host(host)?)?),
         "device_remove" => {
@@ -211,9 +224,9 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
         }
         "sync" | "sync_now" | "sync_passphrase" | "sync_options" | "sync_flow" | "sync_on"
         | "sync_off_check" | "sync_off" | "sync_choice" | "sync_resolve" | "sync_retry"
-        | "sync_conflicts" => sync::call(host, op, input),
+        | "sync_conflicts" => sync::call(&state.sync, host, op, input),
         "open_begin" | "open_status" | "open_account" | "open_choose" | "open_confirm"
-        | "open_passphrase" | "open_cancel" => open::call(host, op, input),
+        | "open_passphrase" | "open_cancel" => open::call(&state.open, host, op, input),
         _ => Err(Error::invalid_input()),
     }
 }
