@@ -87,5 +87,6 @@ it does not know. A completed `sync_off_check` puts its three result fields in
 Additional error codes are `synced_copy`, `plan_needed`, `signed_out`,
 `removed`, `limit`, and `not_ready`. If `vault_open` returns `synced_copy`,
 use `open_begin` with that file. Passphrases use the secret input buffer.
+If a locked local vault has no saved sync record, a new copy with the same vault ID can appear beside it.
 
 [Sync and open fixtures](fixtures/sync-open.json)

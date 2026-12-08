@@ -2042,7 +2042,7 @@ impl OwnerSession {
         Ok(activity_rows(&vault, records))
     }
 
-    fn install(&mut self, vault: Vault, path: PathBuf) {
+    pub(crate) fn install(&mut self, vault: Vault, path: PathBuf) {
         self.forget_all_reveals();
         let replaced = self.slot().replace(vault);
         HeldVault {

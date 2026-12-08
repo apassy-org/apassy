@@ -3602,6 +3602,20 @@ impl RelaySync {
         download: &RelayDownload,
         passphrase: &str,
     ) -> Result<(Vault, RelayAdoptReport), SyncError> {
+        let result = self.stage_adoption(joined, download, passphrase)?;
+        RelayTransport::new(Arc::clone(&joined.session), None, 0, None, self.max_bytes)
+            .send_receipt(download.version());
+        *lock(&self.session) = Some(self.take_session(&joined.session));
+        Ok(result)
+    }
+
+    /// Prepare a local vault and sync state before the host commits the selection.
+    pub(crate) fn stage_adoption(
+        &self,
+        joined: &JoinedDevice,
+        download: &RelayDownload,
+        passphrase: &str,
+    ) -> Result<(Vault, RelayAdoptReport), SyncError> {
         if self.state()?.is_some() {
             return Err(SyncError::AlreadyEnabled);
         }
@@ -3651,9 +3665,6 @@ impl RelaySync {
         if let Err(error) = self.write_state(&state) {
             return fail(vault, error);
         }
-        RelayTransport::new(Arc::clone(session), None, 0, None, self.max_bytes)
-            .send_receipt(download.head.fields.version);
-        *lock(&self.session) = Some(self.take_session(session));
         Ok((
             vault,
             RelayAdoptReport {
@@ -4047,9 +4058,20 @@ impl RelayDownload {
     pub fn version(&self) -> u64 {
         self.head.fields.version
     }
+
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn vault_id(&self) -> &str {
+        &self.head.fields.vault_id
+    }
 }
 
 impl JoinedDevice {
+    /// Stop a download of an existing membership. Keep the membership at Connect.
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn stop_download(&self) {
+        self.session.close();
+    }
+
     /// The team name.
     pub fn team(&self) -> &str {
         &self.team
@@ -4085,7 +4107,7 @@ impl JoinedDevice {
     /// adoption checks the vault) and download the copy to `work_dir`. An empty relay
     /// is `RelayEmpty`.
     pub fn download(&self, work_dir: &Path) -> Result<RelayDownload, SyncError> {
-        self.download_with(work_dir, None)
+        self.download_on(work_dir, &mut self.first_transport(), None)
     }
 
     /// The head that the last download of a vault store waits on
@@ -4130,19 +4152,12 @@ impl JoinedDevice {
         work_dir: &Path,
         head: &DepartedHead,
     ) -> Result<RelayDownload, SyncError> {
-        let mut transport =
-            RelayTransport::new(Arc::clone(&self.session), None, 0, None, MAX_SNAPSHOT_BYTES)
-                .with_notes(Arc::clone(&self.notes))
-                .with_first_chain_check()
-                .with_head_without_history(head);
-        self.download_on(work_dir, &mut transport)
+        let mut transport = self.first_transport().with_head_without_history(head);
+        self.download_on(work_dir, &mut transport, None)
     }
 
-    /// [`Self::download`] that takes `head`, the head that the last download waited on,
-    /// once, as the owner chose ("Use the Copy That … Left…"): the adoption makes it the
-    /// anchor, and the first sync pushes a head of this device over it. Only for a key that
-    /// the device list of this Mac held and removed; any other key is `Damaged`. Another
-    /// head is checked as usual.
+    /// Take the head that the last download waited on. The first sync pushes a
+    /// new head over it. Another head is checked as usual.
     pub fn download_departed(
         &self,
         work_dir: &Path,
@@ -4151,36 +4166,65 @@ impl JoinedDevice {
         if !departed_key(&self.session, &head.key) {
             return Err(SyncError::Damaged);
         }
-        self.download_with(work_dir, Some(head))
+        let mut transport = self.first_transport().with_departed(head.clone());
+        self.download_on(work_dir, &mut transport, None)
     }
 
-    fn download_with(
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn check_adoption_head(&self) -> Result<(), SyncError> {
+        self.read_adoption_head(&mut self.first_transport())
+            .map(drop)
+    }
+
+    /// Apply one exception to the exact approved head. Do not fetch a different
+    /// snapshot, even if it would otherwise pass the normal checks.
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn download_approved(
         &self,
         work_dir: &Path,
-        departed: Option<&DepartedHead>,
+        head: &DepartedHead,
+        departed: bool,
     ) -> Result<RelayDownload, SyncError> {
-        let mut transport =
-            RelayTransport::new(Arc::clone(&self.session), None, 0, None, MAX_SNAPSHOT_BYTES)
-                .with_notes(Arc::clone(&self.notes))
-                .with_first_chain_check();
-        if let Some(head) = departed {
-            transport = transport.with_departed(head.clone());
+        let transport = self.first_transport();
+        let mut transport = if departed {
+            if !departed_key(&self.session, &head.key) {
+                return Err(SyncError::Damaged);
+            }
+            transport.with_departed(head.clone())
+        } else {
+            transport.with_head_without_history(head)
+        };
+        self.download_on(work_dir, &mut transport, Some(head))
+    }
+
+    fn first_transport(&self) -> RelayTransport {
+        RelayTransport::new(Arc::clone(&self.session), None, 0, None, MAX_SNAPSHOT_BYTES)
+            .with_notes(Arc::clone(&self.notes))
+            .with_first_chain_check()
+    }
+
+    fn read_adoption_head(&self, transport: &mut RelayTransport) -> Result<RemoteHead, SyncError> {
+        *lock(&self.notes.history) = None;
+        match transport.head()? {
+            Remote::Head(head) => Ok(head),
+            Remote::Empty => Err(SyncError::RelayEmpty),
+            Remote::Unavailable | Remote::NotReady => Err(SyncError::RelayUnreachable),
         }
-        self.download_on(work_dir, &mut transport)
     }
 
     fn download_on(
         &self,
         work_dir: &Path,
         transport: &mut RelayTransport,
+        expected: Option<&DepartedHead>,
     ) -> Result<RelayDownload, SyncError> {
-        *lock(&self.notes.history) = None;
-        let head = match transport.head()? {
-            Remote::Head(head) => head,
-            Remote::Empty => return Err(SyncError::RelayEmpty),
-            Remote::Unavailable | Remote::NotReady => return Err(SyncError::RelayUnreachable),
-        };
+        let head = self.read_adoption_head(transport)?;
         let signed = *head.signed.clone().ok_or(SyncError::Damaged)?;
+        if expected.is_some_and(|expected| {
+            signed.fields.version != expected.version || signed.hash() != expected.head_hash
+        }) {
+            return Err(SyncError::PreconditionFailed);
+        }
         state::ensure_private_dir(work_dir)?;
         let file = TempFile::new(work_dir.join(format!(
             ".{}-{}.relay.adopt",
