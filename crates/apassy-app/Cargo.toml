@@ -42,7 +42,7 @@ rustix = { version = "=1.1.4", default-features = false, features = ["std", "pro
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 ring = { version = "=0.17.14", default-features = false, features = ["alloc"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 tempfile = "=3.27.0"
 ureq = { version = "=3.4.2", default-features = false, features = ["rustls"] }
 zeroize = "=1.9.0"

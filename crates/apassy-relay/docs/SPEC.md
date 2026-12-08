@@ -102,7 +102,7 @@ Binaries:
 | Crate | Version | Use |
 | --- | --- | --- |
 | `apassy` | git rev `77f6628`, features `vault` | analysis, packs, bouncer glue, `mint_placeholder`, `HostRule`, declarations, `ExecRule`, wire envelope |
-| `serde`, `serde_json`, `zeroize` | `=1.0.229`, `=1.0.151`, `=1.9.0` | same as core |
+| `serde`, `serde_json`, `zeroize` | `=1.0.229`, `=1.0.157`, `=1.9.0` | same as core |
 | `rusqlite` | `=0.40.2`, `bundled-sqlcipher-vendored-openssl` | team vault. Must match the core (a `links` crate) |
 | `getrandom` | `=0.4.3` | tokens |
 | `rustls` | `=0.23.45`, `ring`, `std`, `tls12` | upstream TLS |
