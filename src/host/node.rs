@@ -550,6 +550,7 @@ impl NativeNode {
                 read_revision: AtomicU64::new(0),
                 retry_revision: AtomicU64::new(0),
                 closing: AtomicBool::new(false),
+                active: AtomicBool::new(false),
                 attempt: AtomicU64::new(1),
             }),
             target: None,
@@ -576,8 +577,9 @@ impl NativeNode {
             && self.stopping.is_none()
             && (self.starting.is_some() || node.is_running())
         {
+            let control = self.control.clone();
             self.stopping = Some(Task::spawn_waking(waker, Topic::Remote, move || {
-                node.stop()
+                control.stop(&node);
             }));
         }
     }
@@ -636,6 +638,8 @@ pub struct RemoteControl {
     read_revision: AtomicU64,
     retry_revision: AtomicU64,
     closing: AtomicBool,
+    // Node::is_running becomes false before the worker removes Funnel.
+    active: AtomicBool,
     attempt: AtomicU64,
 }
 
@@ -650,6 +654,11 @@ impl RemoteControl {
             && self.route_revision.load(Ordering::SeqCst) == revision
     }
 
+    fn stop(&self, node: &Node) {
+        node.stop();
+        self.active.store(false, Ordering::SeqCst);
+    }
+
     /// Cancel pending starts before the poller stops. Give an active node the
     /// existing Tailscale command timeout to finish its stop, off the Host lock.
     pub fn shutdown(&self) {
@@ -659,7 +668,7 @@ impl RemoteControl {
         let Some(node) = self.node.clone() else {
             return;
         };
-        let running = node.is_running();
+        let running = node.is_running() || self.active.load(Ordering::SeqCst);
         let (done, completion) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("apassy-node-shutdown".to_owned())
@@ -782,8 +791,10 @@ impl Host {
             native.retry_revision = retry_revision;
         }
         if let Some(task) = &native.maintaining {
-            if matches!(task.poll(), TaskPoll::Waiting) {
-                return schedule(Duration::from_millis(200));
+            match task.poll() {
+                TaskPoll::Waiting => return schedule(Duration::from_millis(200)),
+                TaskPoll::Done(true) => control.active.store(false, Ordering::SeqCst),
+                TaskPoll::Done(false) | TaskPoll::Lost => {}
             }
             native.maintaining = None;
             control.refresh();
@@ -844,8 +855,11 @@ impl Host {
                     return Ok(());
                 }
                 let result = node.start(&vault, context);
+                if result.is_ok() {
+                    control.active.store(true, Ordering::SeqCst);
+                }
                 if !current() {
-                    node.stop();
+                    control.stop(&node);
                     return Ok(());
                 }
                 result.map_err(|error| error.message)

@@ -18,7 +18,8 @@ private struct RemotePreview: View {
         .padding(DS.s3)
         .frame(width: 520, height: 300)
         .task(id: state) {
-            let core = MacCore(transport: await FakeRemote.transport(state))
+            let fake = await FakeRemote.transport(state)
+            let core = MacCore(transport: fake)
             let next = RemoteModel(core: core, simulated: true)
             model = next
             await next.reload()
@@ -27,6 +28,7 @@ private struct RemotePreview: View {
                     next.receive(event)
                 }
             }
+            await fake.prepareToClose()
             next.stop()
         }
     }

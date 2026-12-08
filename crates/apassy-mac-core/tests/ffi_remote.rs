@@ -279,7 +279,7 @@ impl Client {
     fn answer_enable(&self, outcome: &str) -> Value {
         thread::scope(|scope| {
             let handle = &self.handle;
-            let response = scope.spawn(|| handle.call(json!({"op":"remote_on"})));
+            let response = scope.spawn(move || handle.call(json!({"op":"remote_on"})));
             let check = next_check(&self.events);
             assert_eq!(check["subject"], "remote");
             assert_eq!(check["method"], "touch_id");

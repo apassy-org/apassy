@@ -49,7 +49,12 @@ struct RemoteRoot: View, AppDomain {
 struct RemoteSection: View {
     let model: RemoteModel
 
-    @State private var removal: RemoteSnapshot.Agent?
+    private struct Removal {
+        let agent: RemoteSnapshot.Agent
+        let sessionRevision: Int
+    }
+
+    @State private var removal: Removal?
 
     var body: some View {
         if let state = model.snapshot, state.available, state.unlocked {
@@ -92,7 +97,9 @@ struct RemoteSection: View {
                                 HStack {
                                     Text(agent.name).lineLimit(1)
                                     Spacer()
-                                    Button("Remove") { removal = agent }
+                                    Button("Remove") {
+                                        removal = Removal(agent: agent, sessionRevision: model.sessionRevision)
+                                    }
                                         .disabled(model.changing)
                                         .accessibilityLabel("Remove \(agent.name)")
                                 }
@@ -106,16 +113,20 @@ struct RemoteSection: View {
             .padding(DS.s3)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.bar)
+            .onChange(of: model.sessionRevision) { removal = nil }
             .confirmationDialog("Remove remote agent?", isPresented: Binding(
                 get: { removal != nil },
                 set: { shown in if !shown { removal = nil } }
-            ), titleVisibility: .visible, presenting: removal) { agent in
+            ), titleVisibility: .visible, presenting: removal) { selected in
                 Button("Remove", role: .destructive) {
-                    Task { await model.remove(agent.id) }
+                    Task {
+                        guard selected.sessionRevision == model.sessionRevision else { return }
+                        await model.remove(selected.agent.id)
+                    }
                 }
                 Button("Cancel", role: .cancel) {}
-            } message: { agent in
-                Text("\(agent.name) must connect again to use remote access.")
+            } message: { selected in
+                Text("\(selected.agent.name) must connect again to use remote access.")
             }
         }
     }

@@ -8,13 +8,14 @@ public final class RemoteModel: OwnerCheckHandling {
     public private(set) var ownerCheck: OwnerCheck?
     public private(set) var isSending = false
     public private(set) var changing = false
+    public private(set) var sessionRevision = 0
 
     public let simulated: Bool
     private let core: MacCore
     @ObservationIgnored private let eventReload = CoreEventReload()
     @ObservationIgnored private var ownerReader: Task<Void, Never>?
     @ObservationIgnored private var lease: TouchCheckLease?
-    @ObservationIgnored private var expectsCheck = false
+    @ObservationIgnored private var checkRevision: Int?
     @ObservationIgnored private var revision = 0
 
     public init(core: MacCore, simulated: Bool = false) {
@@ -43,6 +44,7 @@ public final class RemoteModel: OwnerCheckHandling {
         let sessionChanged = event.topics.contains("session")
         guard sessionChanged || event.topics.contains("remote") else { return nil }
         if sessionChanged {
+            sessionRevision += 1
             revision += 1
             snapshot = nil
             message = nil
@@ -79,11 +81,11 @@ public final class RemoteModel: OwnerCheckHandling {
     private func change(_ request: RemoteRequest) async {
         guard !changing, snapshot?.unlocked == true else { return }
         changing = true
-        expectsCheck = request.op == "remote_on"
+        checkRevision = request.op == "remote_on" ? sessionRevision : nil
         message = nil
         defer {
             changing = false
-            expectsCheck = false
+            checkRevision = nil
             clearCheck()
         }
         do {
@@ -100,7 +102,7 @@ public final class RemoteModel: OwnerCheckHandling {
         guard let event = try? JSONDecoder().decode(OwnerCheckEvent.self, from: Data(data.utf8)) else { return }
         switch event {
         case .check(let check) where check.subject == "remote":
-            guard expectsCheck else {
+            guard checkRevision == sessionRevision else {
                 try? await core.ownerCheckFinish(check.checkID, outcome: .cancelled)
                 return
             }
