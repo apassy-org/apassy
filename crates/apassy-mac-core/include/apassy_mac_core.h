@@ -5,6 +5,11 @@
 extern "C" {
 #endif
 
+/* Call first, before AppKit or the command line starts. */
+void apassy_mac_harden(void);
+/* argv includes the program name. Returns -1 for the window or the exit code. */
+int apassy_mac_command(int argc, const char *const *argv);
+
 typedef struct ApassyMac ApassyMac;
 
 /* Copy event_json before the callback returns. Callbacks run on a Rust thread.
