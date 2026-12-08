@@ -98,13 +98,6 @@ struct AgentsContent: View {
                     .disabled(model.hosts.isEmpty)
             }
         }
-        .sheet(isPresented: Binding(
-            get: { model.isAdding },
-            set: { shown in if !shown { Task { await model.dismissAdd() } } }
-        )) {
-            AddAgentSheet(model: model)
-                .onDisappear { Task { await model.dismissAdd() } }
-        }
         .sheet(item: $removal) { item in
             RemoveAgentSheet(name: item.name, message: model.message, cancel: { removal = nil }) {
                 let removed = await model.remove(item.id)
@@ -126,5 +119,22 @@ struct AgentsContent: View {
     private func requestRemoval() {
         guard let id = model.selection, let selected = model.agents.first(where: { $0.id == id }) else { return }
         removal = Removal(id: id, name: selected.name)
+    }
+}
+
+
+struct AgentSetupPresentation: ViewModifier {
+    @Environment(AgentsModel.self) private var model: AgentsModel?
+
+    func body(content: Content) -> some View {
+        content.sheet(isPresented: Binding(
+            get: { model?.isAdding == true },
+            set: { shown in if !shown { Task { await model?.dismissAdd() } } }
+        )) {
+            if let model {
+                AddAgentSheet(model: model)
+                    .onDisappear { Task { await model.dismissAdd() } }
+            }
+        }
     }
 }

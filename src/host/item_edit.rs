@@ -64,14 +64,21 @@ pub struct AttemptView {
     pub outcome: Option<&'static str>,
     pub clear_in: Option<u64>,
     pub message: Option<String>,
+    pub code: Option<&'static str>,
 }
 
 impl Attempt {
     fn view(&self) -> AttemptView {
-        let (state, outcome, clear_in, message) = match &self.result {
-            None => ("checking", None, None, None),
-            Some(Ok(done)) => ("done", Some(done.outcome), done.clear_in, None),
-            Some(Err(error)) => ("failed", None, None, Some(error.message.clone())),
+        let (state, outcome, clear_in, message, code) = match &self.result {
+            None => ("checking", None, None, None, None),
+            Some(Ok(done)) => ("done", Some(done.outcome), done.clear_in, None, None),
+            Some(Err(error)) => (
+                "failed",
+                None,
+                None,
+                Some(error.message.clone()),
+                Some(error.code),
+            ),
         };
         AttemptView {
             attempt: self.number,
@@ -81,6 +88,7 @@ impl Attempt {
             outcome,
             clear_in,
             message,
+            code,
         }
     }
 
@@ -114,7 +122,7 @@ pub enum ItemAction {
         agent: u64,
         kind: ExceptionKind,
     },
-    ConfirmReview,
+    ConfirmReview(String),
 }
 
 impl ItemAction {
@@ -129,7 +137,7 @@ impl ItemAction {
             Self::RemoveAnswer(_) => "remove_answer",
             Self::AlwaysAsk(_) => "always_ask",
             Self::RemoveException { .. } => "remove_exception",
-            Self::ConfirmReview => "confirm_review",
+            Self::ConfirmReview(_) => "confirm_review",
         }
     }
 
@@ -147,7 +155,7 @@ impl ItemAction {
                 field: field.clone(),
             },
             Self::Delete => OwnerAction::DeleteItem { item_id, revision },
-            Self::AlwaysAsk(false) | Self::ConfirmReview => {
+            Self::AlwaysAsk(false) | Self::ConfirmReview(_) => {
                 OwnerAction::ChangeItemRules { item_id }
             }
             Self::RemoveException { agent, kind } => OwnerAction::RemoveAgentException {
@@ -178,7 +186,7 @@ impl ItemAction {
         wake(Topic::Items);
         match self {
             Self::RemoveException { .. } => wake(Topic::Agents),
-            Self::ConfirmReview => wake(Topic::Review),
+            Self::ConfirmReview(_) => wake(Topic::Review),
             _ => {}
         }
     }
@@ -433,7 +441,7 @@ impl ItemWork {
         let mut reported = false;
         let result = catch_unwind(AssertUnwindSafe(|| {
             let action = self.action.owner_action(self.id, self.revision);
-            let proof = if !matches!(self.action, ItemAction::ConfirmReview)
+            let proof = if !matches!(self.action, ItemAction::ConfirmReview(_))
                 && let Some(proof) = self
                     .gate
                     .reuse_local(action.clone(), LocalWindowSource::LocalOwner)
@@ -517,7 +525,9 @@ impl ItemWork {
         }
         let details = host.edit_item(self.id, Some(self.revision))?;
         host.check_item_action(&details, &self.action)?;
-        if host.item_action_state(&details, &self.action)? != self.original {
+        if !matches!(self.action, ItemAction::ConfirmReview(_))
+            && host.item_action_state(&details, &self.action)? != self.original
+        {
             return Err(fail(
                 "conflict",
                 "The agent settings changed. Open the credential again.",
@@ -589,8 +599,8 @@ impl ItemWork {
                 )?;
                 ("saved", None)
             }
-            ItemAction::ConfirmReview => {
-                host.session.confirm_review(self.id, proof)?;
+            ItemAction::ConfirmReview(digest) => {
+                host.confirm_shown_review(self.id, self.revision, digest, proof)?;
                 ("saved", None)
             }
             ItemAction::AlwaysAsk(true) | ItemAction::RemoveAnswer(_) => return Err(internal()),
@@ -667,7 +677,6 @@ enum ActionState {
     None,
     Environment(Option<crate::vault::Declaration>),
     Exception(String, AgentException),
-    Review(super::review::ReviewSettings),
 }
 
 pub fn answer_duration(expiry: AnswerExpiry) -> &'static str {
@@ -737,7 +746,7 @@ impl Host {
             ItemAction::RemoveAnswer(_)
             | ItemAction::AlwaysAsk(_)
             | ItemAction::RemoveException { .. }
-            | ItemAction::ConfirmReview => true,
+            | ItemAction::ConfirmReview(_) => true,
         };
         if !offered {
             return Err(fail(
@@ -824,8 +833,11 @@ impl Host {
                 let (name, exception) = name.zip(exception).ok_or_else(unavailable)?;
                 ActionState::Exception(name, exception)
             }
-            ItemAction::ConfirmReview => {
-                ActionState::Review(self.review_settings(id)?.ok_or_else(unavailable)?)
+            ItemAction::ConfirmReview(ref expected) => {
+                self.review_settings(id)?
+                    .filter(|review| &review.digest == expected)
+                    .ok_or_else(super::review::review_conflict)?;
+                ActionState::None
             }
             _ => ActionState::None,
         })
@@ -1119,6 +1131,39 @@ mod tests {
         fn drop(&mut self) {
             self.desk.shutdown();
         }
+    }
+
+    #[test]
+    fn review_refuses_settings_that_change_during_the_owner_check() {
+        let fixture = Fixture::new();
+        let id = fixture.item.id;
+        let backup = fixture._dir.path().join("backup.apassy");
+        let restored = fixture._dir.path().join("restored.apassy");
+        let digest = {
+            let mut host = guard(&fixture.host);
+            host.session
+                .with_vault(|vault| {
+                    vault.set_env_binding(id, "FIRST_KEY", "token").unwrap();
+                    vault.backup(&backup).unwrap();
+                })
+                .unwrap();
+            drop(crate::vault::Vault::restore(&backup, &restored, PASS).unwrap());
+            host.session.open_file(&restored).unwrap();
+            host.session.unlock(PASS).unwrap();
+            host.review_settings(id).unwrap().unwrap().digest
+        };
+        let started = fixture.start(ItemAction::ConfirmReview(digest)).unwrap();
+        let check = fixture.check();
+        guard(&fixture.host)
+            .session
+            .with_vault(|vault| {
+                vault.set_env_binding(id, "SECOND_KEY", "token").unwrap();
+            })
+            .unwrap();
+        assert!(fixture.desk.prompt.finish(&check, PromptOutcome::Passed));
+        let refused = fixture.wait(started.attempt);
+        assert_eq!(refused.code, Some("conflict"));
+        assert!(guard(&fixture.host).session.needs_review(id).unwrap());
     }
 
     #[test]

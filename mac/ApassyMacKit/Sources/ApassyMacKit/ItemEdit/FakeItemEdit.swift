@@ -40,6 +40,7 @@ final class FakeItemEdit: Sendable {
         let op: String
         let id: Int64?
         let revision: UInt64?
+        let review_digest: String?
         let draft: ItemDraft?
         let environment: ItemEnvironment?
         let field: String?
@@ -92,10 +93,11 @@ final class FakeItemEdit: Sendable {
         guard let path = session.vault?.path else { return try fake.failure("no_vault", "Open a vault first.") }
         guard session.state == .unlocked else { return try fake.failure("locked", "Unlock the vault first.") }
         if request.op == "review_items" {
-            let count = store.withLock { state in
-                fake.activeItems.contains(where: { $0.id == 13 }) && !state.confirmed.contains(path) ? 1 : 0
+            let items = store.withLock { state in
+                fake.activeItems.filter { $0.id == 13 && !state.confirmed.contains(path) }
+                    .map { ReviewItem(id: $0.id, name: $0.name) }
             }
-            return try fake.success(ReviewCount(count: count))
+            return try fake.success(ReviewItems(items: items))
         }
         if request.op == "item_attempt" {
             guard let attempt = store.withLock({ $0.active }), attempt.path == path,
@@ -192,7 +194,10 @@ final class FakeItemEdit: Sendable {
             case "item_always_ask":
                 (action, offered) = (.alwaysAsk, request.always_ask == !alwaysAsk)
             case "item_confirm_review":
-                (action, offered) = (.confirmReview, review != nil)
+                guard let review, request.review_digest == review.digest else {
+                    return try fake.failure("conflict", "The agent settings changed. Review them again.")
+                }
+                (action, offered) = (.confirmReview, true)
             case "item_exception_remove":
                 (action, offered) = (.removeException, request.agent != nil && request.kind != nil)
             case "item_reveal": (action, offered) = (.reveal, !fields.isEmpty)
@@ -319,11 +324,12 @@ final class FakeItemEdit: Sendable {
 
     private static let sampleAnswers = [
         ItemAnswer(id: 1, project: "Payments", duration: .for24Hours, scope: "production", action: "read"),
-        ItemAnswer(id: 2, project: "Test", duration: .untilLock, scope: "project", action: "read"),
+        ItemAnswer(id: 2, project: "Payments", duration: .untilLock, scope: "project", action: "change"),
     ]
     private static let sampleReview = ItemReviewSettings(
+        digest: "synthetic-review-settings",
         declaration: "Production · Read only · Payments",
-        variable: "STRIPE_SECRET_KEY = token",
+        variable: "Variable STRIPE_SECRET_KEY gets the field Token",
         connector: "https://api.stripe.com"
     )
 

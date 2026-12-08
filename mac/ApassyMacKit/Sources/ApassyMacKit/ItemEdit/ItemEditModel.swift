@@ -11,6 +11,7 @@ public final class ItemEditModel: OwnerCheckHandling {
     public private(set) var actions: ItemActions?
     public private(set) var revealed: RevealedSecrets?
     public private(set) var ownerCheck: OwnerCheck?
+    public private(set) var reviewMessage: String?
     public private(set) var message: String?
     public private(set) var isSending = false
 
@@ -205,8 +206,12 @@ public final class ItemEditModel: OwnerCheckHandling {
         await perform(ItemRequest(op: "item_always_ask", id: id, revision: revision, always_ask: on))
     }
 
-    public func confirmReview(id: Int64, revision: UInt64) async {
-        await perform(ItemRequest(op: "item_confirm_review", id: id, revision: revision))
+    public var isConfirmingReview: Bool {
+        isWorking && pending?.request.op == "item_confirm_review"
+    }
+
+    public func confirmReview(id: Int64, revision: UInt64, digest: String) async {
+        await perform(ItemRequest(op: "item_confirm_review", id: id, revision: revision, review_digest: digest))
     }
 
     public func removeException(agent: UInt64, exception: AgentDetails.Exception) async {
@@ -324,6 +329,7 @@ public final class ItemEditModel: OwnerCheckHandling {
         guard let id = request.id, selectedID == id, pending == nil else { return }
         let operation = Pending(id: id, request: request)
         pending = operation
+        reviewMessage = nil
         status = .starting
         message = nil
         do {
@@ -342,7 +348,9 @@ public final class ItemEditModel: OwnerCheckHandling {
             // The first event may arrive before the operation reply.
             await refreshAttempt()
         } catch {
-            if pending?.token == operation.token { fail(Self.displayMessage(error)) }
+            guard pending?.token == operation.token else { return }
+            fail(Self.displayMessage(error))
+            if (error as? ItemEditFailure)?.code == "conflict" { await refreshActions() }
         }
     }
 
@@ -355,6 +363,7 @@ public final class ItemEditModel: OwnerCheckHandling {
             if result.state == .checking { return }
             if result.state == .failed {
                 fail(result.message ?? "Apassy could not complete the credential action.")
+                if result.code == "conflict" { await refreshActions() }
                 return
             }
             setCheck(nil)
@@ -446,11 +455,14 @@ public final class ItemEditModel: OwnerCheckHandling {
         setCheck(nil)
         status = .idle
         message = nil
+        reviewMessage = nil
         return number
     }
 
     private func fail(_ message: String) {
+        let reviewing = pending?.request.op == "item_confirm_review"
         reset()
+        if reviewing { reviewMessage = message }
         status = .failed(message)
     }
 

@@ -25,24 +25,31 @@ struct ItemAnswersSection: View {
                             await model.removeAnswer(id: actions.id, revision: actions.revision, answer: answer.id)
                         }
                     }
-                    .accessibilityLabel("Remove answer for \(answer.project)")
+                    .accessibilityLabel("Remove answer. \(description(answer))")
                     .disabled(model.isWorking)
                     .fixedSize()
                 } label: {
-                    Text(answer.project)
                     Text(description(answer))
+                    Text(answer.scope == "production" ? "Production · \(answer.duration.title)" : answer.duration.title)
                 }
             }
         }
     }
 
     private func description(_ answer: ItemAnswer) -> String {
-        if answer.scope == "production" { return "Production · \(answer.duration.title)" }
-        return answer.duration.title
+        let action = switch answer.action {
+        case "read": "reading"
+        case "change": "changes"
+        case "deploy": "deploys"
+        case "delete": "deleting or irreversible actions"
+        default: answer.action
+        }
+        return "Allow \(action) in \(answer.project)"
     }
 }
 
 struct ItemReviewSection: View {
+    static let checkAnchor = "review-owner-check"
     let actions: ApassyMacKit.ItemActions
     let settings: ItemReviewSettings
     let model: ItemEditModel
@@ -55,17 +62,26 @@ struct ItemReviewSection: View {
                 } icon: {
                     Icon(name: "circle-alert").foregroundStyle(Color.warningText)
                 }
-                Text("Review these settings before you let agents use this credential.")
+                Text("Agents cannot use this credential before you confirm it.")
                     .foregroundStyle(.secondary)
             }
             LabeledContent("Declaration", value: settings.declaration ?? "None")
             LabeledContent("Environment variable", value: settings.variable ?? "None")
             LabeledContent("Connector", value: settings.connector ?? "None")
-            Button("Confirm") {
-                Task { await model.confirmReview(id: actions.id, revision: actions.revision) }
+            if let message = model.reviewMessage {
+                Text(message).foregroundStyle(Color.warningText)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(model.isWorking)
+            if model.isConfirmingReview, let check = model.ownerCheck,
+               check.item.flatMap(Int64.init(exactly:)) == actions.id {
+                ItemOwnerCheck(check: check, model: model)
+                    .id(Self.checkAnchor)
+            } else {
+                Button("Confirm") {
+                    Task { await model.confirmReview(id: actions.id, revision: actions.revision, digest: settings.digest) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.isWorking)
+            }
         }
     }
 }

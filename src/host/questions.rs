@@ -558,8 +558,8 @@ impl QuestionDesk {
                     }
                 }
                 wake(Topic::Questions);
+                wake(Topic::Items);
                 if matches!(work.target, WorkTarget::Credential { .. }) {
-                    wake(Topic::Items);
                     wake(Topic::History);
                     wake(Topic::Agents);
                 }

@@ -135,6 +135,7 @@ public struct ItemAnswer: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct ItemReviewSettings: Codable, Equatable, Sendable {
+    public let digest: String
     public let declaration: String?
     public let variable: String?
     public let connector: String?
@@ -185,9 +186,10 @@ public struct ItemAttempt: Codable, Equatable, Sendable {
     public let outcome: Outcome?
     public let clearIn: UInt64?
     public let message: String?
+    public var code: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case attempt, id, action, state, outcome, message
+        case attempt, id, action, state, outcome, message, code
         case clearIn = "clear_in"
     }
 }
@@ -239,6 +241,7 @@ struct ItemRequest: Encodable, Sendable {
     let op: String
     var id: Int64?
     var revision: UInt64?
+    var review_digest: String?
     var draft: ItemDraft?
     var environment: ItemEnvironment?
     var field: String?

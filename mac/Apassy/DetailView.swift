@@ -17,6 +17,19 @@ struct DetailView: View {
     private var visibleDetails: [Detail] { item.details.filter { !$0.hidden && !$0.totp } }
 
     var body: some View {
+        ScrollViewReader { reader in
+            detailForm
+                .onChange(of: edit?.ownerCheck?.checkID) {
+                    if edit?.isConfirmingReview == true, edit?.ownerCheck != nil {
+                        reader.scrollTo(ItemReviewSection.checkAnchor, anchor: .bottom)
+                    }
+                }
+        }
+        .task(id: item.id) { await sharing?.inspect(item.id) }
+        .modifier(ItemActionsSheets(item: item))
+    }
+
+    private var detailForm: some View {
         Form {
             Section {
                 ForEach(item.secretFields.filter { field in !hiddenDetails.contains { $0.name == field.name } }) { field in
@@ -49,8 +62,6 @@ struct DetailView: View {
             ItemActions(session: session, item: item)
         }
         .formStyle(.grouped)
-        .task(id: item.id) { await sharing?.inspect(item.id) }
-        .modifier(ItemActionsSheets(item: item))
     }
 
     private func maskedRow(_ name: String, label: String) -> some View {

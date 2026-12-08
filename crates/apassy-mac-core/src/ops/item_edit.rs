@@ -64,6 +64,7 @@ pub(super) const OPS: &[&str] = &[
 struct Request {
     id: Option<u64>,
     revision: Option<u64>,
+    review_digest: Option<String>,
     draft: Option<Draft>,
     environment: Option<String>,
     field: Option<String>,
@@ -237,7 +238,7 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
             kind: ExceptionKind::parse(&required(request.kind)?)
                 .ok_or_else(Error::invalid_input)?,
         }),
-        "item_confirm_review" => Some(ItemAction::ConfirmReview),
+        "item_confirm_review" => Some(ItemAction::ConfirmReview(required(request.review_digest)?)),
         "item_reveal" => Some(ItemAction::Reveal),
         "item_copy" => Some(ItemAction::Copy {
             field: required(request.field)?,
@@ -293,10 +294,14 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
                 .0
                 .attempt(&host, required(request.attempt)?)
                 .map_err(item_error)?;
-            json!({
+            let mut reply = json!({
                 "attempt": view.attempt, "id": view.id, "action": view.action, "state": view.state,
                 "outcome": view.outcome, "clear_in": view.clear_in, "message": view.message,
-            })
+            });
+            if view.code == Some("conflict") {
+                reply["code"] = json!("conflict");
+            }
+            reply
         }
         "item_cancel" => {
             state.0.cancel(&mut host, required(request.attempt)?);

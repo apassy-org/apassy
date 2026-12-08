@@ -5,7 +5,6 @@ struct EmptyVaultView: View {
     let filtered: Bool
     @Environment(\.newCredential) private var newCredential
     @Environment(AgentsModel.self) private var agents: AgentsModel?
-    @State private var showsAgentSheet = false
 
     var body: some View {
         ContentUnavailableView {
@@ -23,10 +22,7 @@ struct EmptyVaultView: View {
                 Button("New Credential") { newCredential?.wrappedValue = true }
                     .disabled(newCredential == nil)
                 if let agents {
-                    Button("Add Agent…") {
-                        agents.showAdd()
-                        showsAgentSheet = agents.isAdding
-                    }
+                    Button("Add Agent…") { agents.showAdd() }
                     .disabled(agents.hosts.isEmpty)
                 }
             }
@@ -34,15 +30,7 @@ struct EmptyVaultView: View {
         .task(id: filtered) {
             if !filtered, let agents, !agents.loaded { await agents.reload() }
         }
-        .sheet(isPresented: $showsAgentSheet) {
-            if let agents {
-                AddAgentSheet(model: agents)
-                    .onDisappear { Task { await agents.dismissAdd() } }
-                    .onChange(of: agents.isAdding) { _, isAdding in
-                        if !isAdding { showsAgentSheet = false }
-                    }
-            }
-        }
+
     }
 }
 
@@ -53,6 +41,7 @@ private struct EmptyVaultPreview: View {
 
     var body: some View {
         EmptyVaultView(filtered: false)
+            .modifier(AgentSetupPresentation())
             .environment(model)
             .environment(\.newCredential, $newCredential)
             .task {

@@ -20,6 +20,10 @@ impl State {
 pub(super) const OPS: &[&str] = &["review_items"];
 
 pub(super) fn call(_: &State, host: &Arc<Mutex<Host>>, _: &str, _: &str) -> Result<Reply> {
-    let ids = lock_host(host)?.review_items()?;
-    Ok(Reply::Json(json!({"count": ids.len()})))
+    let rows = lock_host(host)?.review_items()?;
+    let items = rows
+        .into_iter()
+        .map(|(id, name)| json!({"id": id, "name": name}))
+        .collect::<Vec<_>>();
+    Ok(Reply::Json(json!({"count": items.len(), "items": items})))
 }

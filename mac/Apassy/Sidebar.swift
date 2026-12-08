@@ -75,9 +75,17 @@ struct Sidebar: View {
                 }
             }
             Group {
-                categoryLabel(nil)
-                    .badge(model.session?.state == .unlocked ? review?.count ?? 0 : 0)
-                    .tag(SidebarRoute.credentials.rawValue)
+                HStack {
+                    categoryLabel(nil)
+                    if !reviewItems.isEmpty {
+                        Spacer()
+                        Icon(name: "circle-alert")
+                            .foregroundStyle(Color.warningText)
+                            .help(reviewCountLabel)
+                            .accessibilityRepresentation { Text(reviewCountLabel) }
+                    }
+                }
+                .tag(SidebarRoute.credentials.rawValue)
                 ForEach(Self.categories, id: \.self) { kind in
                     categoryLabel(kind).tag(kind.rawValue)
                 }
@@ -92,6 +100,23 @@ struct Sidebar: View {
                 }
             }
             .disabled(model.session?.state != .unlocked || model.isWorking)
+            if !reviewItems.isEmpty {
+                Section("Needs review") {
+                    ForEach(reviewItems) { item in
+                        Button {
+                            route = .credentials
+                            model.kind = nil
+                            model.folder = nil
+                            model.setSearchQuery("")
+                            Task { await model.select(item.id) }
+                        } label: {
+                            Text(item.name).lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.isWorking)
+                    }
+                }
+            }
             FolderSidebarSection(model: model)
                 .disabled(model.session?.state != .unlocked || model.isWorking)
         }
@@ -102,6 +127,14 @@ struct Sidebar: View {
                     showNewVault = false
                 }
         }
+    }
+
+    private var reviewItems: [ReviewItem] {
+        model.session?.state == .unlocked ? review?.items ?? [] : []
+    }
+
+    private var reviewCountLabel: String {
+        reviewItems.count == 1 ? "1 credential needs review" : "\(reviewItems.count) credentials need review"
     }
 
     private func categoryLabel(_ kind: CredentialKind?) -> some View {

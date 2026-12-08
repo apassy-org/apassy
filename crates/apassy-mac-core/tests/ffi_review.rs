@@ -170,9 +170,42 @@ fn restored_credential_requires_review_before_the_broker_offers_a_run() {
     );
     mac.ok(json!({"op":"unlock","passphrase":PASS}));
     assert_eq!(mac.ok(json!({"op":"questions"}))["broker"], true);
-    assert_eq!(mac.ok(json!({"op":"review_items"}))["count"], 1);
+    let review = || mac.ok(json!({"op":"review_items"}));
+    assert_eq!(
+        review(),
+        json!({"count":1,"items":[{"id":item,"name":"Synthetic key"}]})
+    );
+    mac.ok(json!({"op":"lock"}));
+    assert_eq!(
+        mac.call(json!({"op":"review_items"}))["error"]["code"],
+        "locked"
+    );
+    mac.ok(json!({"op":"unlock","passphrase":PASS}));
+    assert_eq!(review()["items"][0]["id"], item);
+
     let actions = || mac.ok(json!({"op":"item_actions","id":item}));
-    assert_eq!(actions()["review"]["variable"], "REVIEW_TEST_KEY = token");
+    assert_eq!(
+        actions()["review"]["variable"],
+        "Variable REVIEW_TEST_KEY gets the field Token"
+    );
+    let shown = actions();
+    let confirm_request = |shown: &Value| {
+        json!({
+            "op":"item_confirm_review", "id":item, "revision":shown["revision"],
+            "review_digest":shown["review"]["digest"],
+        })
+    };
+    let tighten = mac.ok(json!({
+        "op":"item_environment", "id":item, "revision":shown["revision"],
+        "environment":"production",
+    }));
+    assert_eq!(tighten["state"], "done");
+    assert_eq!(actions()["revision"], shown["revision"]);
+    assert_ne!(actions()["review"]["digest"], shown["review"]["digest"]);
+    assert_eq!(
+        mac.call(confirm_request(&shown))["error"]["code"],
+        "conflict"
+    );
 
     let setup = mac.ok(json!({"op":"agent_add","host":"other"}))["setup"].clone();
     mac.finish(&mac.check("agent_setup"), "passed");
@@ -207,8 +240,7 @@ fn restored_credential_requires_review_before_the_broker_offers_a_run() {
     };
     assert_eq!(send().error.unwrap().code, "review_required");
 
-    let confirm =
-        || mac.ok(json!({"op":"item_confirm_review","id":item,"revision":actions()["revision"]}));
+    let confirm = || mac.ok(confirm_request(&actions()));
     let checking = confirm();
     let check = mac.check("item");
     assert_eq!(check["attempt"], checking["attempt"]);
@@ -223,7 +255,7 @@ fn restored_credential_requires_review_before_the_broker_offers_a_run() {
     let checking = confirm();
     mac.finish(&mac.check("item"), "passed");
     wait_for(|| (attempt(&checking)["state"] == "done").then_some(()));
-    assert_eq!(mac.ok(json!({"op":"review_items"}))["count"], 0);
+    assert_eq!(review(), json!({"count":0,"items":[]}));
     assert!(actions()["review"].is_null());
 
     thread::scope(|scope| {

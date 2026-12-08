@@ -497,6 +497,13 @@ fn removes_saved_answers_and_asks_only_when_a_rule_gives_access_back() {
     vault
         .add_agent_exception(agent.id, unrelated, ExceptionKind::Never)
         .unwrap();
+    let (limited, _) = vault.register_agent("Limited agent").unwrap();
+    vault
+        .add_agent_exception(limited.id, unrelated, ExceptionKind::Only)
+        .unwrap();
+    vault
+        .add_agent_exception(limited.id, unrelated, ExceptionKind::AlwaysAsk)
+        .unwrap();
     drop(vault);
 
     let mac = Client::with_broker(data, "synthetic-answer-key", "unused-canary", true);
@@ -594,6 +601,23 @@ fn removes_saved_answers_and_asks_only_when_a_rule_gives_access_back() {
     assert_eq!(detail()["exceptions"][0], exception);
     mac.approve(remove, unrelated);
     assert_eq!(detail()["exceptions"], json!([]));
+
+    let limited_detail = || mac.ok(json!({"op":"agent","id":limited.id}));
+    let remove = |kind| {
+        json!({
+            "op":"item_exception_remove","agent":limited.id,"id":unrelated,
+            "revision":actions(unrelated)["revision"],"kind":kind
+        })
+    };
+    assert_eq!(mac.ok(remove("only"))["state"], "done");
+    assert_eq!(limited_detail()["exceptions"][0]["rule"], "always_ask");
+    let loosen = remove("always_ask");
+    let started = mac.ok(loosen.clone());
+    mac.finish(&mac.check(&started, unrelated), "cancelled", None);
+    mac.attempt(&started, "failed");
+    assert_eq!(limited_detail()["exceptions"][0]["rule"], "always_ask");
+    mac.approve(loosen, unrelated);
+    assert_eq!(limited_detail()["exceptions"], json!([]));
 }
 
 struct AnswerTestBouncer {
