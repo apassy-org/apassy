@@ -2483,21 +2483,19 @@ impl DesktopApp {
         let job = relay.clone();
         self.relay_spawn_with(id, Job::TurnOn, Some(relay.clone()), move || {
             let mut guard = lock(&account.account);
-            let (result, refused) = match guard.as_mut() {
-                None => (
+            let (result, refused) = match crate::host::sync::controls::enable_connect_copy(
+                &relay,
+                &slot,
+                same_file(&relay),
+                guard.as_mut(),
+                &name,
+            ) {
+                Ok(report) => (Ok(report.enable), None),
+                Err(crate::sync::StoreError::Sync(error)) => (Err(error), None),
+                Err(other) => (
                     Err(SyncError::Relay(RelayRefusal::Error)),
-                    Some(crate::connect::ConnectError::SignedOut.to_string()),
+                    Some(other.to_string()),
                 ),
-                Some(account) => {
-                    match relay.enable_on_connect_shared(&slot, same_file(&relay), account, &name) {
-                        Ok(report) => (Ok(report.enable), None),
-                        Err(crate::sync::StoreError::Sync(error)) => (Err(error), None),
-                        Err(other) => (
-                            Err(SyncError::Relay(RelayRefusal::Error)),
-                            Some(other.to_string()),
-                        ),
-                    }
-                }
             };
             drop(guard);
             Reply::TurnedOn(Box::new(TurnedOn {

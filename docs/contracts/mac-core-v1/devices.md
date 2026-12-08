@@ -23,7 +23,7 @@ and `removable: false`. Revoke their account keys in Apassy Connect settings.
 | `pair_cancel` | `pairing` | `{}`. Close the session and erase the code. |
 | `pair_new_code` | `pairing` | The same result as `pair_start`, with a new session ID. |
 | `sync` | None | `{vaults}`. Each row has `id`, `name`, `kind`, `place`, `status`, `tag`, `text`, `at`, and `can_sync_now`. |
-| `sync_now` | `vault` | `{}`. Sync the unlocked vault through its folder. |
+| `sync_now` | `vault` | `{}`. Sync the unlocked vault through its current place. |
 | `sync_passphrase` | `vault`, `passphrase` | `{}`. Use the new passphrase when the unlocked vault reports `needs_passphrase`. |
 
 Pairing steps are `code`, `words`, `confirming`, `sending`, `done`, `expired`,
@@ -49,22 +49,34 @@ Common errors include `invalid_input`, `no_vault`, `locked`, `cancelled`,
 
 ## Sync options and actions
 
-The additional operations return `unavailable` until their services are installed
-in the core. They use the `sync` event topic and the `sync` owner-check subject.
+The operations use the `sync` event topic and the `sync` owner-check subject.
 Read operations use the interactive queue. Other calls start work and return
 unless specified below.
 
 | Op | Input | Result |
 |---|---|---|
-| `sync_options` (read) | `vault` | `{places:[{id,kind:icloud\|folder\|connect,name,available,reason:null\|account\|plan\|helper}], current, can_change, shared}`; folder detection is cached by the desk and refreshed on its worker |
+| `sync_options` (read) | `vault` | `{places:[{id,kind:icloud\|folder\|connect,name,available,reason:null\|account\|plan\|helper\|relay}], current, can_change, shared}`; folder detection is cached by the desk and refreshed on its worker |
 | `sync_flow` (read) | none | `{attempt, vault, kind, step: working\|owner_check\|done\|failed, text, error}` or `null` |
 | `sync_on` | `vault, place` or `vault, folder` | `{attempt}`; also changes the place |
 | `sync_off_check` | `vault` | `{attempt}`; result `{last_device, waiting_change, can_delete}` in the flow |
 | `sync_off` | `vault, delete_copy, attempt` of the check | `{attempt}` |
 | `sync_choice` (read) | `vault` | `{kind: departed\|refused\|damaged\|deleted\|move, device, at, token, options:[merge\|replace\|again\|finish\|undo]}` or `null` |
 | `sync_resolve` | `vault, token, option` | `{attempt}`; `token` = opaque ID of store, version and head that Rust keeps; a different head → `changed` |
+| `sync_cancel` (read) | `attempt` | `{}`; cancel before the final step. An old or completed attempt has no effect. |
 | `sync_retry` | `vault` | `{}`; wakes feed and worker |
 | `sync_conflicts` (read) | none | `{copies:[{id,name,original:{id,name}\|null}]}` of the open vault; from `OwnerSession::conflict_copies()` |
+
+A cancelled attempt ends with `failed` and error code `cancelled`. A running provider
+call can finish before the attempt ends. After the registry commit or the start of
+deletion, the attempt reports its actual result. A plain relay link can turn off.
+Turn sync on again to use Apassy Connect.
+
+A damaged-copy replacement checks the copy again before it writes. The copy can
+change between that check and the write. A departed or refused copy permits only
+merge. The owner check covers the exact departed or refused head. If that departed
+head changes to a head from a live signer, normal sync can take it and end the
+attempt with `done`. Another departed or refused head gives `changed`.
+Copy deletion checks the device list just before the request. The relay can admit a new device before it applies the request.
 
 ## Use a vault from another Mac
 

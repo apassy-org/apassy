@@ -635,22 +635,39 @@ pub(super) fn commit(
         .entry
         .sync_state()
         .map(|name| target.data.join("sync").join(format!("{name}.json")));
-    {
-        let mut host = lock_host(host)?;
+    let before = {
+        let host = lock_host(host)?;
         if cancel.is_cancelled() || !target.matches(&host) {
             return Err(changed());
         }
-        let mut registry = host.registry().clone();
-        registry
-            .entry_mut(&target.entry.id)
-            .ok_or_else(changed)?
-            .sync = next;
-        // The small registry rename is the commit point; keep the old state until
-        // this succeeds, so a failed save never drops either configured link.
+        host.registry().clone()
+    };
+    let mut registry = before.clone();
+    registry
+        .entry_mut(&target.entry.id)
+        .ok_or_else(changed)?
+        .sync = next;
+    let save_error = |_| Error::new("io", "Apassy could not save the sync setting.");
+    let dir = tempfile::tempdir_in(&target.data).map_err(save_error)?;
+    registry
+        .save(dir.path())
+        .map_err(|_| Error::new("io", "Apassy could not save the sync setting."))?;
+    {
+        let mut host = lock_host(host)?;
+        if cancel.is_cancelled()
+            || !target.matches(&host)
+            || before.to_json() != host.registry().to_json()
+        {
+            return Err(changed());
+        }
+        // Only the final registry rename needs to be ordered against a vault
+        // switch. Old state remains valid until after this commit point.
         cancel.enter_final_step()?;
-        registry
-            .save(&target.data)
-            .map_err(|_| Error::new("io", "Apassy could not save the sync setting."))?;
+        fs::rename(
+            crate::vaults::registry_path(dir.path()),
+            crate::vaults::registry_path(&target.data),
+        )
+        .map_err(save_error)?;
         if let Some(stage) = stage {
             stage.keep = true;
         }
@@ -659,6 +676,7 @@ pub(super) fn commit(
         host.sync.worker.remove_status(&target.entry.id);
         host.sync_track_open_vault();
     }
+    let _ = fs::File::open(&target.data).and_then(|dir| dir.sync_all());
     if let Some(relay) = old_relay {
         relay.pause();
         if !next_is_relay {
@@ -747,6 +765,17 @@ pub fn turn_on(
     }
 }
 
+pub(crate) fn enable_connect_copy(
+    relay: &RelaySync,
+    slot: &SharedVault,
+    accept: impl Fn(&Vault) -> bool,
+    account: Option<&mut crate::connect::ConnectAccount>,
+    name: &str,
+) -> Result<crate::sync::ConnectEnableReport, StoreError> {
+    let account = account.ok_or(ConnectError::SignedOut)?;
+    relay.enable_on_connect_shared(slot, accept, account, name)
+}
+
 pub(super) fn enable_connect(
     host: &Mutex<Host>,
     target: &Target,
@@ -785,14 +814,23 @@ pub(super) fn enable_connect(
                     return Err(changed());
                 }
                 let relay = stage.relay(target, &origin);
-                let report = relay
-                    .enable_on_connect_shared(
-                        &target.slot,
-                        |vault| target.accept(vault) && !cancel.is_cancelled(),
-                        account,
-                        &target.entry.name,
-                    )
-                    .map_err(store_error)?;
+                let report = enable_connect_copy(
+                    &relay,
+                    &target.slot,
+                    |vault| target.accept(vault) && !cancel.is_cancelled(),
+                    Some(account),
+                    &target.entry.name,
+                )
+                .map_err(|error| {
+                    if matches!(
+                        error,
+                        StoreError::Sync(SyncError::Vault(VaultErrorKind::Locked))
+                    ) {
+                        changed()
+                    } else {
+                        store_error(error)
+                    }
+                })?;
                 relay.forget();
                 Ok((report.enable.link, report.enable.outcome))
             })())

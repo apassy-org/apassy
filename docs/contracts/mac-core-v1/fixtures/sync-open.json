@@ -19,6 +19,10 @@
     "request": {"op": "sync_resolve", "vault": "work", "token": "example-token", "option": "merge"},
     "response": {"ok": true, "result": {"attempt": 1}}
   },
+  "sync_cancel": {
+    "request": {"op": "sync_cancel", "attempt": 1},
+    "response": {"ok": true, "result": {}}
+  },
   "sync_retry": {
     "request": {"op": "sync_retry", "vault": "work"},
     "response": {"ok": true, "result": {}}

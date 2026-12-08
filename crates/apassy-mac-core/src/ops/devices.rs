@@ -35,6 +35,7 @@ pub(super) const OPS: &[&str] = &[
     "sync_choice",
     "sync_resolve",
     "sync_retry",
+    "sync_cancel",
     "sync_conflicts",
     "open_begin",
     "open_status",
@@ -224,7 +225,7 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
         }
         "sync" | "sync_now" | "sync_passphrase" | "sync_options" | "sync_flow" | "sync_on"
         | "sync_off_check" | "sync_off" | "sync_choice" | "sync_resolve" | "sync_retry"
-        | "sync_conflicts" => sync::call(&state.sync, host, op, input),
+        | "sync_conflicts" | "sync_cancel" => sync::call(&state.sync, host, op, input),
         "open_begin" | "open_status" | "open_account" | "open_choose" | "open_confirm"
         | "open_passphrase" | "open_cancel" => open::call(&state.open, host, op, input),
         _ => Err(Error::invalid_input()),
