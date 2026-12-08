@@ -104,8 +104,9 @@ struct MainWindow: View {
         } detail: {
             if let item = model.selectedItem {
                 let canInteract = model.canInteractWithDetail
+                // Not `.disabled`: it would dim the buttons for a moment on
+                // every selection change.
                 DetailView(item: item, session: model)
-                    .disabled(!canInteract)
                     .allowsHitTesting(canInteract)
                     .accessibilityHidden(!canInteract)
             } else {
