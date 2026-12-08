@@ -96,6 +96,7 @@ at `mac/Apassy/`. Swift model paths start at `mac/ApassyMacKit/Sources/ApassyMac
 | S10-08 Remote | `src/{host,desktop}/node.rs`, `ops/remote.rs`, native `Agents/Remote/`, model `Remote/`, [remote contract](remote.md). |
 | S10-09 Tools and model | `src/host/tools.rs`, `settings/`, text in `devices.rs`, `src/desktop/ui/{cli_tools,browser_settings,autofill_provider}.rs`, `ops/{tools,settings}.rs`, native `Tools/` and `Settings/` except `SettingsRoot.swift`, model `Tools/` and `Settings/`, [tools](tools.md) and [settings](settings.md) contracts. |
 | S10-10 Agents and review | `src/host/{agents,item_edit,review}.rs`, `src/agent_hosts/`, `ops/{agents,item_edit,review}.rs`, native `Agents/*.swift`, `Items/`, `DetailView.swift`, `EmptyVaultView.swift`, the counter in `Sidebar.swift`, model `Agents/`, `ItemEdit/`, `Review/`, [review contract](review.md). |
+| S10 Notices | `src/host/notices.rs`, `ops/notices.rs`, native and model `Notices/`, the notice band in `MainWindow.swift`, [notices contract](notices.md). |
 | S10-12 Connect | `src/host/{connect_account,sync}.rs`, `src/desktop/ui/{connect,sync}/`, `ops/{connect,devices}.rs`, native and model `Connect/`, `Devices/`, the conflict notice in native `CredentialList.swift`, [connect contract](connect.md). |
 
 Each PR owns its domain's FFI tests, Swift tests and contract fixtures.

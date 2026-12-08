@@ -20,6 +20,7 @@ pub enum Topic {
     Updates,
     Settings,
     Cards,
+    Notices,
     Remote,
     Tools,
     Review,
@@ -63,6 +64,8 @@ pub mod item_edit;
 pub mod menu;
 #[cfg(feature = "vault")]
 pub mod node;
+#[cfg(feature = "vault")]
+pub mod notices;
 #[cfg(feature = "vault")]
 pub mod notify;
 #[cfg(feature = "vault")]
