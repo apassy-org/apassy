@@ -118,7 +118,12 @@ struct MainWindow: View {
                 .toolbarBackgroundVisibility(hideToolbarBackground ? .hidden : .automatic, for: .windowToolbar)
         } detail: {
             if let item = model.selectedItem {
+                let canInteract = model.canInteractWithDetail
+                // Not `.disabled`: it would dim the buttons for a moment on
+                // every selection change.
                 DetailView(item: item, session: model)
+                    .allowsHitTesting(canInteract)
+                    .accessibilityHidden(!canInteract)
             } else {
                 Color.clear
             }

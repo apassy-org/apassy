@@ -5,10 +5,29 @@ struct CredentialList: View {
     let model: SessionModel
 
     var body: some View {
+        let folder = model.folder
+        let items = model.items
         List(selection: selection) {
-            ForEach(model.items) { item in
-                CredentialListRow(item: item, folder: model.folder, core: model.core)
-                    .tag(item.id)
+            ForEach(items) { item in
+                if let folder {
+                    FolderCredentialRow(item: item, folder: folder, core: model.core)
+                        .tag(item.id)
+                } else {
+                    CredRow(item: item)
+                        .draggable("apassy-item:\(item.id)")
+                        .tag(item.id)
+                }
+            }
+        }
+        .transaction(value: items) {
+            $0.animation = nil
+            $0.disablesAnimations = true
+        }
+        .contextMenu(forSelectionType: Int64.self) { ids in
+            if folder == nil, ids.count == 1, let id = ids.first,
+               let item = items.first(where: { $0.id == id }) {
+                ItemFolderMenu(id: id)
+                ShareButton(item: item)
             }
         }
     }
@@ -23,16 +42,16 @@ struct CredentialList: View {
     }
 }
 
-private struct CredentialListRow: View {
+private struct FolderCredentialRow: View {
     let item: ItemSummary
-    let folder: FolderFilter?
+    let folder: FolderFilter
     let core: MacCore
 
     @Environment(SharingModel.self) private var sharing: SharingModel?
     @State private var directFolder: String?
 
     private struct MembershipRead: Hashable {
-        let folder: String?
+        let folder: String
         let revision: Int
     }
 
@@ -40,12 +59,12 @@ private struct CredentialListRow: View {
         CredRow(item: item)
             .draggable("apassy-item:\(item.id)")
             .contextMenu {
-                ItemFolderMenu(id: item.id, folder: folder, isDirectMember: directFolder != nil && directFolder == folder?.uuid)
+                ItemFolderMenu(id: item.id, folder: folder, isDirectMember: directFolder == folder.uuid)
                 ShareButton(item: item)
             }
-            .task(id: MembershipRead(folder: folder?.uuid, revision: sharing?.membershipRevision ?? 0)) {
+            .task(id: MembershipRead(folder: folder.uuid, revision: sharing?.membershipRevision ?? 0)) {
                 directFolder = nil
-                guard let folder, let memberships = try? await core.itemFolders(item.id), !Task.isCancelled else { return }
+                guard let memberships = try? await core.itemFolders(item.id), !Task.isCancelled else { return }
                 if memberships.contains(where: { $0.uuid == folder.uuid }) { directFolder = folder.uuid }
             }
     }

@@ -14,20 +14,14 @@ public final class QuickAccessModel {
     public let itemEdit: ItemEditModel
 
     @ObservationIgnored private let core: MacCore
-    @ObservationIgnored private let waitForDebounce: @Sendable () async throws -> Void
     @ObservationIgnored private(set) var searchTask: Task<Void, Never>?
     private var baseState: State = .idle
     private var snapshot: QuickSearch?
     private var searchID = UUID()
     private var copyID: UUID?
 
-    public convenience init(core: MacCore) {
-        self.init(core: core, waitForDebounce: { try await Task.sleep(nanoseconds: 80_000_000) })
-    }
-
-    init(core: MacCore, waitForDebounce: @escaping @Sendable () async throws -> Void) {
+    public init(core: MacCore) {
         self.core = core
-        self.waitForDebounce = waitForDebounce
         itemEdit = ItemEditModel(core: core)
     }
 
@@ -66,7 +60,7 @@ public final class QuickAccessModel {
         guard !isOpen else { return }
         isOpen = true
         query = ""
-        search(debounce: false)
+        search()
     }
 
     public func close() {
@@ -85,7 +79,7 @@ public final class QuickAccessModel {
         self.query = query
         snapshot = nil
         activeIndex = 0
-        search(debounce: true)
+        search()
     }
 
     public func moveSelection(by offset: Int) {
@@ -102,16 +96,16 @@ public final class QuickAccessModel {
     public func receive(_ event: CoreEvent) async {
         guard isOpen else { return }
         let sessionChanged = event.topics.contains("session")
-        if sessionChanged { search(debounce: false, refreshSession: true) }
+        if sessionChanged { search(refreshSession: true) }
         guard event.topics.contains("items") else { return }
         if isCopying {
             await itemEdit.receive(CoreEvent(topics: ["items"]))
         } else if !sessionChanged, copyID == nil || itemEdit.status == .idle, baseState != .searching {
-            search(debounce: false)
+            search()
         }
     }
 
-    public func reload() { if isOpen { search(debounce: false) } }
+    public func reload() { if isOpen { search() } }
 
     public func copyPrimary() async {
         guard let result = activeResult, let snapshot, clipboardNote == nil,
@@ -163,7 +157,7 @@ public final class QuickAccessModel {
         }
     }
 
-    private func search(debounce: Bool, refreshSession: Bool = false) {
+    private func search(refreshSession: Bool = false) {
         if !refreshSession {
             resetCopy()
             baseState = .searching
@@ -172,9 +166,8 @@ public final class QuickAccessModel {
         let id = UUID()
         searchID = id
         let query = query
-        searchTask = Task { [weak self, waitForDebounce, core] in
+        searchTask = Task { [weak self, core] in
             do {
-                if debounce { try await waitForDebounce() }
                 try Task.checkCancellation()
                 let result = try await core.quickSearch(query: query)
                 guard let self, searchID == id, !Task.isCancelled else { return }

@@ -241,7 +241,7 @@ private actor DelayedMenuTransport: CoreTransport {
 }
 
 @MainActor
-@Test func quickAccessDebouncesAndClampsSelection() async throws {
+@Test func quickAccessSearchClampsSelection() async throws {
     let transport = RecordingMenuTransport()
     let model = QuickAccessModel(core: MacCore(transport: transport))
     model.open()
@@ -386,7 +386,7 @@ private func nextItemCheck(_ events: inout AsyncStream<String>.Iterator) async t
 func quickAccessDropsAnInFlightSearchReply() async {
     let transport = DelayedQuickSearchTransport()
     var delayed = transport.started.makeAsyncIterator()
-    let model = QuickAccessModel(core: MacCore(transport: transport), waitForDebounce: {})
+    let model = QuickAccessModel(core: MacCore(transport: transport))
     model.open()
     await model.searchTask?.value
 
