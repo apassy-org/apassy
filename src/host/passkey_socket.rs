@@ -246,7 +246,7 @@ pub(crate) struct PlatformHost {
     starting: Option<BridgeStart>,
     intake: Option<Intake>,
     check: Option<PendingCheck>,
-    finishing: Option<Task<()>>,
+    finishing: Option<Finishing>,
     /// Why the bridge does not run. Settings can show it.
     pub(crate) problem: Option<String>,
     /// The socket of the bridge after its `ready` line.
@@ -407,7 +407,6 @@ impl PlatformHost {
         self.filled = None;
         self.intake = None;
         self.check = None;
-        self.finishing = None;
         self.running = None;
     }
 }
@@ -1175,6 +1174,11 @@ struct PendingCheck {
     stage: CheckStage,
 }
 
+struct Finishing {
+    epoch: [u8; 32],
+    task: Task<Option<u64>>,
+}
+
 enum CheckStage {
     Reuse(Task<Option<OwnerProof>>),
     Card(CardTicket),
@@ -1196,14 +1200,7 @@ pub(super) fn service_tick(host: &mut Host) {
     if !host.platform.services {
         return;
     }
-    if host
-        .platform
-        .finishing
-        .as_ref()
-        .is_some_and(|task| !matches!(task.poll(), TaskPoll::Waiting))
-    {
-        host.platform.finishing = None;
-    }
+    poll_finishing(host);
     poll_check(host);
     poll_intake(host);
     while host.platform.intake.is_none() {
@@ -1231,6 +1228,21 @@ pub(super) fn service_tick(host: &mut Host) {
                 });
             }
         }
+    }
+}
+
+fn poll_finishing(host: &mut Host) {
+    let Some(finishing) = host.platform.finishing.take() else {
+        return;
+    };
+    match finishing.task.poll() {
+        TaskPoll::Waiting => host.platform.finishing = Some(finishing),
+        TaskPoll::Done(Some(item)) if host.session.epoch() == Some(finishing.epoch) => {
+            host.session.item_changed_by_worker(item);
+            (host.waker)(Topic::Items);
+            (host.waker)(Topic::History);
+        }
+        TaskPoll::Done(_) | TaskPoll::Lost => {}
     }
 }
 
@@ -1399,11 +1411,11 @@ fn finish_check(host: &mut Host, pending: PendingCheck, proof: OwnerProof) {
     };
     ticket.delivery_fence = Some(proof.delivery_fence(host.session.shared_vault()));
     let wake = host.waker.clone();
-    host.platform.finishing = Some(Task::spawn_waking(&host.waker, Topic::Cards, move || {
+    let task = Task::spawn_waking(&host.waker, Topic::Cards, move || {
         // The worker has the checked epoch. Every Vault call checks it again
         // while it holds the vault slot, and consumes proof for the exact action.
         if !ticket.is_live() {
-            return;
+            return None;
         }
         let record = |vault: &mut OwnerWorker, item| {
             vault.record_fill(item, SYSTEM_FILL_ORIGIN)?;
@@ -1418,6 +1430,7 @@ fn finish_check(host: &mut Host, pending: PendingCheck, proof: OwnerProof) {
             } => {
                 let filled = password_result(&mut vault, rid, *item_id, login, proof);
                 answer_system_fill(ticket, filled, |item| record(&mut vault, item));
+                None
             }
             OwnerAction::FillSystemCode {
                 rid,
@@ -1426,20 +1439,25 @@ fn finish_check(host: &mut Host, pending: PendingCheck, proof: OwnerProof) {
             } => {
                 let filled = code_result(&mut vault, rid, *item_id, field, proof);
                 answer_system_fill(ticket, filled, |item| record(&mut vault, item));
+                None
             }
-            OwnerAction::SignPasskey { .. } | OwnerAction::CreatePasskey { .. } => {
-                let result = passkey_result(&mut vault, &card.action, proof);
-                let changed = matches!(&result, Ok(PasskeyDone::Created(_)))
-                    || matches!(&result, Ok(PasskeyDone::Signed(assertion)) if blob_written(assertion));
+            action @ (OwnerAction::SignPasskey { .. } | OwnerAction::CreatePasskey { .. }) => {
+                let result = passkey_result(&mut vault, action, proof);
+                let changed = match (&result, action) {
+                    (Ok(PasskeyDone::Created(created)), _) => Some(created.item_id),
+                    (
+                        Ok(PasskeyDone::Signed(assertion)),
+                        OwnerAction::SignPasskey { item_id, .. },
+                    ) if blob_written(assertion) => Some(*item_id),
+                    _ => None,
+                };
                 answer_passkey(ticket, Some(result));
-                if changed {
-                    wake(Topic::Items);
-                    wake(Topic::History);
-                }
+                changed
             }
             _ => unreachable!("checked AutoFill action"),
         }
-    }));
+    });
+    host.platform.finishing = Some(Finishing { epoch, task });
 }
 
 /// Owns the decoded bridge payload until request validation ends.
