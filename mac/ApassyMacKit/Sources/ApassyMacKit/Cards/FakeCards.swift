@@ -17,24 +17,70 @@ extension FakeTransport {
 }
 
 extension CardRequest {
-    public static func fixture(_ source: CardSource, long: Bool = false) -> Self {
-        let paragraph = long
-            ? String(repeating: "A sample request uses https://example.test/ and **literal text**.\n", count: 100)
-            : "A sample request uses https://example.test/ and **literal text**."
+    public static func fixture(
+        _ source: CardSource, long: Bool = false, accounts: Bool = false, hostile: Bool = false
+    ) -> Self {
+        let paragraph = "A sample request uses https://example.test/ and **literal text**."
+        let longText = long ? String(repeating: paragraph + " ", count: 40) : paragraph
+        let body = long
+            ? (1...140).map { "Line \($0) of the body." }.joined(separator: "\n")
+            : "Hello. Here are the test notes."
+        let origin = long ? "https://" + String(repeating: "test-login.", count: 11) + "example.test" : "https://example.test"
         let details: (String, [String]) = switch source {
-        case .cli: ("Show a verification code", ["Account: Test account", paragraph])
-        case .browser: ("Fill a credential", ["Page: example.test", "Account: Test account", paragraph])
-        case .autofill, .platform: ("Use a passkey", ["Site: example.test", "Account: Test account", paragraph])
-        case .access: ("Agent asks for Test credential", ["Action: Read", "Host: example.test", paragraph])
-        case .mail: ("Review a mail task", ["All recipients\nfirst@example.test\nsecond@example.test", "Body\n" + paragraph])
-        case .connect: ("Connect a remote agent", ["Match code: K7Q-4MD", "Returns to example.test", paragraph])
-        case .remote: ("Agent requests access", ["Credential: Test credential", paragraph])
-        case .other: ("Review a request", [paragraph])
+        case .cli: ("Show a verification code", ["Account: Test account", longText])
+        case .browser: (accounts ? "Sign in with a passkey" : "Fill a login", ["Account: Test account", longText])
+        case .autofill, .platform: ("Use a passkey", ["Account: Test account", longText])
+        case .access: ("Test agent asks for Test credential", ["The process gets the real value."])
+        case .mail: ("Test agent asks to send mail", ["Allow lets Bouncer decide each send. This action does not send mail."])
+        case .connect: ("Connect a remote agent", ["Check that the code matches the code on the browser page."])
+        case .remote: ("Test agent requests access", [longText])
+        case .other: ("Review a request", [longText])
         }
+        var rows: [CardRow] = []
+        switch source {
+        case .browser, .autofill, .platform:
+            rows = [.init(label: "Origin", value: origin, kind: .origin)]
+        case .access:
+            rows = [
+                .init(label: "Action", value: hostile ? "Delete" : "Read", kind: hostile ? .delete : .value),
+                .init(label: "Environment", value: hostile ? "Production" : "Development", kind: hostile ? .production : .value),
+                .init(label: "Destinations", value: "api.example.test:443", kind: .destinations),
+                .init(label: "Credential", value: "Test credential", kind: .value),
+                .init(label: "Project", value: "Demo", kind: .value),
+                .init(label: "Folder", value: hostile ? #"/Users/test/demo\u{a}Action: Read\u{a}read-only.example.test:443"# : "/Users/test/demo", kind: .value),
+                .init(label: "Reason from the agent", value: longText, kind: .value),
+                .init(label: "Project identity", value: "/Users/test/demo", kind: .detail),
+                .init(label: "Item ID", value: "12", kind: .detail),
+            ]
+        case .mail:
+            let recipients = (1...(long ? 8 : 2)).map { "recipient\($0)@example.test" }
+            rows = [.init(label: "From", value: "sender@example.test", kind: .value)]
+            rows += recipients.enumerated().map {
+                .init(label: $0.offset == 0 ? "To" : "", value: $0.element, kind: .recipient)
+            }
+            rows += [
+                .init(label: "Subject", value: "Test notes", kind: .value),
+                .init(label: "Purpose", value: "Send the test notes", kind: .value),
+                .init(label: "Task ID", value: "test-task", kind: .detail),
+            ]
+        case .connect:
+            rows = [
+                .init(label: "Match code", value: "K7Q-4MD", kind: .value),
+                .init(label: "Returns to", value: "example.test", kind: .value),
+            ]
+        default: break
+        }
+        let warnings = source == .browser ? [
+            "Asks each time: this browser allows remote control",
+            "If you did not ask for it in your browser just now, click Deny.",
+        ] : []
         return Self(
             id: 1 << 53, title: details.0, source: source, facts: details.1,
             secondsLeft: 120, readOnly: source == .remote, canAllow: source != .remote,
-            device: source == .remote ? "Office Mac" : nil, notificationKey: nil
+            device: source == .remote ? "Office Mac" : nil, notificationKey: nil,
+            choices: accounts ? (1...(long ? 20 : 2)).map { index in
+                CardChoice(label: "Test account", detail: "user\(index)@example.test · Added January \(index)")
+            } : [], rows: rows, warnings: warnings, mailBody: source == .mail ? body : nil
         )
     }
 }

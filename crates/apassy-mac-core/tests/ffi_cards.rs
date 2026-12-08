@@ -385,15 +385,8 @@ fn cards_debugging_needs_a_click_and_ordinary_cards_can_start_touch_id() {
     let mut ordinary = client.post("Ordinary request", None);
     let row = client.snapshot()["questions"][0].clone();
     assert_eq!(row["auto_start"], true);
-    wait_for(|| {
-        let reply =
-            client.call(json!({"op":"card_answer", "id":row["id"], "answer":"allow", "auto":true}));
-        if reply["error"]["code"] == "busy" {
-            return None;
-        }
-        assert_eq!(reply["ok"], true, "{reply}");
-        Some(())
-    });
+    wait_for(|| (client.snapshot()["attempt"]["state"] == "success").then_some(()));
+    client.ok(json!({"op":"card_answer", "id":row["id"], "answer":"allow", "auto":true}));
     let check = client.event("check");
     assert_eq!(check["method"], "touch_id");
     assert!(ordinary.try_take().is_none());
@@ -402,4 +395,23 @@ fn cards_debugging_needs_a_click_and_ordinary_cards_can_start_touch_id() {
         wait_for(|| ordinary.try_take()),
         CardEnd::Passed(_)
     ));
+}
+
+#[test]
+fn a_card_can_only_start_touch_id_by_itself_once() {
+    let client = Client::new();
+    let mut ticket = client.post("One automatic attempt", None);
+    let id = client.snapshot()["questions"][0]["id"].clone();
+    let automatic = json!({"op":"card_answer", "id":id, "answer":"allow", "auto":true});
+    client.ok(automatic.clone());
+    let check = client.event("check");
+    assert_eq!(client.finish(&check, "cancelled", None)["ok"], true);
+    wait_for(|| (client.snapshot()["attempt"]["state"] == "failed").then_some(()));
+    assert_eq!(client.snapshot()["questions"][0]["auto_start"], false);
+    assert_eq!(client.call(automatic)["error"]["code"], "not_offered");
+    assert!(ticket.try_take().is_none());
+    client.allow(&id);
+    let check = client.event("check");
+    assert_eq!(client.finish(&check, "passed", None)["ok"], true);
+    assert!(matches!(wait_for(|| ticket.try_take()), CardEnd::Passed(_)));
 }
