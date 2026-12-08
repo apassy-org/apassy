@@ -4,7 +4,7 @@ import Observation
 import SwiftUI
 
 struct RemoteRoot: View, AppDomain {
-    @MainActor @Observable private final class Domain {
+    @MainActor @Observable fileprivate final class Domain {
         var model: RemoteModel?
     }
 
