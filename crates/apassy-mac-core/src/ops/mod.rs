@@ -39,6 +39,7 @@ mod history;
 mod item_edit;
 mod items;
 mod menu;
+mod notices;
 mod questions;
 mod remote;
 mod review;
@@ -167,6 +168,7 @@ macro_rules! domains {
 
             pub(super) fn prepare_shutdown(&self) {
                 self.cards.cancel();
+                self.notices.shutdown();
                 self.session.shutdown();
             }
         }
@@ -183,7 +185,7 @@ macro_rules! domains {
 // Shut down the card desk first, then the question desk and the other domains.
 domains!(
     cards, questions, agents, devices, history, item_edit, items, menu, session, settings, sharing,
-    connect, remote, review, tools, updates,
+    connect, notices, remote, review, tools, updates,
 );
 
 pub(super) fn call(core: &MacCore, input: &str) -> Result<Reply> {

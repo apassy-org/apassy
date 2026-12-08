@@ -58,6 +58,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let domains: [any AppDomain.Type] = [
         HistoryRoot.self, AgentsRoot.self, ItemActions.self, SettingsRoot.self, MenuBarRoot.self, SharingRoot.self,
         CardsRoot.self, UpdatesRoot.self, ToolsRoot.self, ReviewRoot.self, RemoteRoot.self, ConnectRoot.self,
+        NoticesRoot.self,
     ]
     private let domainEvents = domains.map { _ in CoreEventReload() }
     private let questionEvents = CoreEventReload()
