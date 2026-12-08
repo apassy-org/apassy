@@ -2979,20 +2979,25 @@ fn poll_work(host: &mut Host) {
                 if response.ok {
                     wake_vault_changes(host);
                 }
-                let check = ticket.check(host);
+                let check = ticket.check(host).and_then(|()| {
+                    if fence.is_some_and(|fence| !fence.valid()) {
+                        Err(refuse(
+                            "refused",
+                            "The owner check expired or the vault was locked.",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                });
                 if let Some(mut copied) = copied {
                     // Clear even when the request ended before delivery.
                     copied.force |= check.is_err();
+                    if copied.force {
+                        copied.due = Instant::now();
+                    }
                     host.cli.native.clipboard_due = Some(copied);
                 }
-                match check {
-                    Err(refusal) => refusal.into(),
-                    Ok(()) if fence.is_some_and(|fence| !fence.valid()) => Response::error(
-                        "refused",
-                        "The owner check expired or the vault was locked.",
-                    ),
-                    Ok(()) => response,
-                }
+                check.map_or_else(Into::into, |()| response)
             }
             #[cfg(target_os = "macos")]
             WorkResult::Rekey { path, current, new } => match ticket.check(host) {
