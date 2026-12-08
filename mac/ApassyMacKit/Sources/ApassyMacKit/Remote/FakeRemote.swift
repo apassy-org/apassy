@@ -11,7 +11,7 @@ extension FakeTransport {
 
 public enum FakeRemote {
     public enum State: String, CaseIterable, Identifiable, Sendable {
-        case unavailable, locked, loading, off, starting, on, onWithAgent, onWithThreeAgents
+        case unavailable, locked, loading, off, starting, on, onWithAgent, onWithThreeAgents, onWithTenAgents
         case notInstalled, notConnected, policy, portTaken, httpsPublic, failed, offWithAgent
 
         public var id: String { rawValue }
@@ -20,8 +20,8 @@ public enum FakeRemote {
     static func snapshot(
         _ state: State, unlocked: Bool = true, agents override: [RemoteSnapshot.Agent]? = nil
     ) -> RemoteSnapshot {
-        let on = [.starting, .on, .onWithAgent, .onWithThreeAgents, .policy, .portTaken, .httpsPublic, .failed].contains(state)
-        let running = [.on, .onWithAgent, .onWithThreeAgents].contains(state)
+        let on = [.starting, .on, .onWithAgent, .onWithThreeAgents, .onWithTenAgents, .policy, .portTaken, .httpsPublic, .failed].contains(state)
+        let running = [.on, .onWithAgent, .onWithThreeAgents, .onWithTenAgents].contains(state)
         let problem: RemoteSnapshot.Problem? = switch state {
         case .notInstalled: .init(kind: .notInstalled)
         case .notConnected: .init(kind: .notConnected)
@@ -38,6 +38,8 @@ public enum FakeRemote {
             [.init(id: 1, name: "Build agent", lastUsedAt: 1_796_696_400),
              .init(id: 2, name: "Deployment agent", lastUsedAt: 1_796_610_000),
              .init(id: 3, name: "Review agent")]
+        case .onWithTenAgents:
+            (1...10).map { .init(id: $0, name: "Synthetic agent \($0)", lastUsedAt: 1_796_696_400) }
         default: []
         }
         return RemoteSnapshot(

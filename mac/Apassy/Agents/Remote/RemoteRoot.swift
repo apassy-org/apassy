@@ -56,13 +56,19 @@ struct RemoteSection: View {
         let sessionRevision: Int
     }
 
+    /// Three agents and the start of the next one.
+    private static let agentsHeightLimit: CGFloat = 148
+
     @State private var removal: Removal?
+    @State private var agentsHeight: CGFloat = 0
 
     var body: some View {
         if let state = model.snapshot, state.available, state.unlocked {
             VStack(alignment: .leading, spacing: DS.s2) {
                 Text("Remote Agents").font(.headline)
-                LabeledContent("Remote access") {
+                HStack(spacing: DS.s2) {
+                    Text("Remote access").accessibilityHidden(true)
+                    Spacer(minLength: DS.s2)
                     Toggle("Remote access", isOn: Binding(
                         get: { state.routeOn },
                         set: { on in Task { await model.setEnabled(on) } }
@@ -106,25 +112,8 @@ struct RemoteSection: View {
                     ownerCheck(check)
                 }
 
-                ForEach(state.agents) { agent in
-                    HStack {
-                        VStack(alignment: .leading, spacing: DS.s1) {
-                            Text(agent.name)
-                            if let used = agent.lastUsedAt {
-                                Text("Last used: \(Date(timeIntervalSince1970: TimeInterval(used)).formatted(date: .abbreviated, time: .shortened))")
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Text("Never used").foregroundStyle(.secondary)
-                            }
-                        }
-                        .font(.callout)
-                        Spacer()
-                        Button("Remove") {
-                            removal = Removal(agent: agent, sessionRevision: model.sessionRevision)
-                        }
-                        .disabled(model.changing)
-                        .accessibilityLabel("Remove \(agent.name)")
-                    }
+                if !state.agents.isEmpty {
+                    agentList(state.agents)
                 }
 
                 if let message = model.message {
@@ -153,6 +142,38 @@ struct RemoteSection: View {
                 Text("This stops remote access for \(selected.agent.name). The agent must connect again and you must approve it before it can use remote access.")
             }
         }
+    }
+
+    /// The list scrolls after about three agents: the switch and the local agents stay in
+    /// the window at its minimum size.
+    private func agentList(_ agents: [RemoteSnapshot.Agent]) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DS.s2) {
+                ForEach(agents) { agent in
+                    HStack {
+                        VStack(alignment: .leading, spacing: DS.s1) {
+                            Text(agent.name)
+                            if let used = agent.lastUsedAt {
+                                Text("Last used: \(Date(timeIntervalSince1970: TimeInterval(used)).formatted(date: .abbreviated, time: .shortened))")
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("Never used").foregroundStyle(.secondary)
+                            }
+                        }
+                        .font(.callout)
+                        Spacer()
+                        Button("Remove") {
+                            removal = Removal(agent: agent, sessionRevision: model.sessionRevision)
+                        }
+                        .disabled(model.changing)
+                        .accessibilityLabel("Remove \(agent.name)")
+                    }
+                }
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { agentsHeight = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(height: min(agentsHeight, Self.agentsHeightLimit))
     }
 
     @ViewBuilder

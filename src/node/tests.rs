@@ -653,7 +653,11 @@ fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (mut vault, items) = synthetic_vault(&dir);
     vault.set_cloud_route_on(true).unwrap();
-    let vault: SharedVault = Arc::new(Mutex::new(Some(vault)));
+    fixture_on(dir, Arc::new(Mutex::new(Some(vault))), items)
+}
+
+/// [`fixture`] for an unlocked vault of [`synthetic_vault`] that someone else holds.
+fn fixture_on(dir: tempfile::TempDir, vault: SharedVault, items: Items) -> Fixture {
     let backend = FakeBackend::default();
     let cli = Arc::new(FakeCli::connected(serve_443_only()));
     let node = Arc::new(Node::new(NodeOptions {
@@ -1083,6 +1087,69 @@ fn lock_records_live_remote_session_audit() {
     let summary = &summaries[0].2;
     assert!(summary.contains("the vault locked"), "{summary}");
     assert!(summary.contains("httpbingo.org"), "{summary}");
+}
+
+/// The native Mac host with a live remote session. The path is its vault.
+#[cfg(all(feature = "host", target_os = "macos"))]
+fn native_host_with_live_session() -> (Fixture, crate::host::Host, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vault, items) = synthetic_vault(&dir);
+    vault.set_cloud_route_on(true).unwrap();
+    let path = vault.path().to_path_buf();
+    drop(vault);
+    let mut host = crate::host::Host::idle();
+    host.vault_list.data_dir = dir.path().to_path_buf();
+    host.session.open_file(&path).unwrap();
+    host.session.unlock(PASS).unwrap();
+    let fx = fixture_on(dir, host.session.shared_vault(), items);
+    host.node.node = Some(Arc::clone(&fx.node));
+    host.remote_control();
+    let (_, relay) = fx.running_with_agent();
+    fx.push_run(1, relay, &[fx.items.httpbin], "Check the test credential.");
+    fx.approve(fx.question());
+    until("the host registers the session", || {
+        (!fx.node.shared().unwrap().live_sessions().is_empty()).then_some(())
+    });
+    (fx, host, path)
+}
+
+#[cfg(all(feature = "host", target_os = "macos"))]
+fn assert_session_end_recorded(vault: &mut Vault) {
+    vault.unlock(PASS).unwrap();
+    assert!(vault.cloud_run(1).unwrap().unwrap().ended_at.is_some());
+    let ends = vault.recent_activity(50).unwrap();
+    let ends = ends
+        .iter()
+        .filter(|row| row.operation == "cloud session end");
+    assert_eq!(ends.count(), 1);
+}
+
+#[cfg(all(feature = "host", target_os = "macos"))]
+#[test]
+fn a_backup_records_the_end_of_a_live_remote_session() {
+    let (fx, mut host, path) = native_host_with_live_session();
+    let copy = path.with_file_name("backup.apassy");
+    let proof = OwnerGate::new(Arc::clone(&fx.vault), None)
+        .authorize(
+            OwnerAction::BackupVault { path: copy.clone() },
+            OwnerCheck::passphrase(PASS),
+        )
+        .unwrap();
+    host.complete_checked_backup(&copy, proof).unwrap();
+    assert!(host.session.is_locked(), "a backup closes the vault");
+    fx.with_vault(assert_session_end_recorded);
+    until("the node stops", || (!fx.node.is_running()).then_some(()));
+}
+
+#[cfg(all(feature = "host", target_os = "macos"))]
+#[test]
+fn a_vault_switch_records_the_end_of_a_live_remote_session() {
+    let (fx, mut host, path) = native_host_with_live_session();
+    let other = path.with_file_name("other.apassy");
+    drop(Vault::create(&other, "synthetic second passphrase").unwrap());
+    host.open_vault(&other).unwrap();
+    until("the node stops", || (!fx.node.is_running()).then_some(()));
+    assert_session_end_recorded(&mut Vault::open(&path).unwrap());
 }
 
 #[test]
