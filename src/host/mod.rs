@@ -30,6 +30,8 @@ mod brain_host;
 #[cfg(feature = "vault")]
 pub(crate) mod browser;
 #[cfg(feature = "vault")]
+pub mod cards;
+#[cfg(feature = "vault")]
 pub(crate) mod companion;
 #[cfg(any(feature = "desktop", feature = "vault"))]
 pub(crate) mod date;

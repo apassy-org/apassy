@@ -79,14 +79,14 @@ pub(crate) trait LineWire: 'static {
 
 /// Set when the peer of a watched request hung up. The UI thread reads it.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PeerGone(Arc<AtomicBool>);
+pub struct PeerGone(Arc<AtomicBool>);
 
 impl PeerGone {
-    pub(crate) fn set(&self) {
+    pub fn set(&self) {
         self.0.store(true, Ordering::SeqCst);
     }
 
-    pub(crate) fn is_set(&self) -> bool {
+    pub fn is_set(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
 }

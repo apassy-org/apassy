@@ -9,6 +9,7 @@ use super::{
     auto_lock::AutoLock,
     brain_host::BouncerHostFlows,
     browser::BrowserHost,
+    cards::CardDesk,
     companion::Listener,
     node::NodeFlows,
     notify::NotificationCenter,
@@ -56,6 +57,8 @@ pub struct HostOptions {
     /// The local owner check. If absent, the host uses the native helper when available.
     pub authenticator: Option<Arc<dyn LocalAuthenticator>>,
     pub question_feed: bool,
+    /// A test can supply a card desk with a fake panel.
+    pub card_desk: Option<CardDesk>,
 }
 
 impl Default for HostOptions {
@@ -70,6 +73,7 @@ impl Default for HostOptions {
             node: None,
             authenticator: None,
             question_feed: true,
+            card_desk: None,
         }
     }
 }
@@ -96,6 +100,7 @@ pub struct Host {
     updates_enabled: bool,
     #[cfg(target_os = "macos")]
     pub(super) touch_id: super::session::TouchIdState,
+    cards: CardDesk,
     pub(crate) cli: CliHost,
     pub(crate) browser: BrowserHost,
     pub(crate) platform: PlatformHost,
@@ -294,6 +299,7 @@ impl Host {
             updates_enabled: true,
             #[cfg(target_os = "macos")]
             touch_id: Default::default(),
+            cards: CardDesk::default(),
             cli: CliHost::default(),
             browser: BrowserHost::default(),
             platform: PlatformHost::default(),
@@ -347,6 +353,7 @@ impl Host {
     /// Start the services that must be ready before a vault opens.
     pub(crate) fn begin(&mut self, options: &HostOptions, waker: Waker) {
         self.authenticator = options.authenticator.clone();
+        self.cards = options.card_desk.clone().unwrap_or_default();
         self.updates_enabled = options.updates;
         self.set_waker(waker);
         self.configure_connect(
@@ -402,6 +409,11 @@ impl Host {
     /// The open vault session.
     pub fn session(&self) -> &OwnerSession {
         &self.session
+    }
+
+    /// The owner card desk for requests that need a local check.
+    pub fn cards(&self) -> &CardDesk {
+        &self.cards
     }
 
     /// The vault registry for this host.
@@ -488,6 +500,7 @@ impl Host {
             self.notify_update_ready(Some(&staged));
         }
         self.platform.sync(self.session.epoch(), &self.waker);
+        self.cards.set_epoch(self.session.epoch());
         self.session.expire_reveals();
         if let Some(delay) = self.session.next_reveal_expiry() {
             next = Some(next.map_or(delay, |current| current.min(delay)));
@@ -512,6 +525,7 @@ impl Host {
     }
 
     pub(crate) fn lock_ending_runs(&mut self, reason: &str) -> ModelResult<()> {
+        self.cards.set_epoch(None);
         let approvals = self.approvals();
         let result = self.session.lock_ending_runs(approvals.as_deref(), reason);
         self.browser.forget_session();
@@ -550,6 +564,7 @@ impl Host {
 
     /// Stop the services and lock the vault before the owner process exits.
     pub fn shutdown(&mut self) {
+        self.cards.shutdown();
         self.stop_sync_worker();
         self.stop_request_services();
         let _ = self.lock_ending_runs(ENDED_BY_QUIT);
