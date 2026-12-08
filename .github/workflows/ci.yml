@@ -58,8 +58,9 @@ jobs:
             *) base=HEAD^1 ;;
           esac
           paths=$(git diff --name-only --no-renames "$base" HEAD -- \
-            mac/ crates/apassy-mac-core/ docs/contracts/mac-core-v1/ scripts/build-mac-core.sh \
-            scripts/mac-project.sh .github/workflows/ci.yml)
+            mac/ crates/apassy-mac-core/ docs/contracts/mac-core-v1/ src/ Cargo.toml Cargo.lock \
+            packaging/ scripts/build-mac-core.sh scripts/build-app.sh scripts/mac-project.sh \
+            scripts/ci-release-artifact.py .github/workflows/ci.yml)
           if [ -n "$paths" ]; then
             echo 'changed=true' >>"$GITHUB_OUTPUT"
           fi
@@ -263,6 +264,18 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
           "$RUNNER_TEMP/dd/Build/Products/Debug/ApassyCoreSmoke"
 
+      - name: Set the Mac Release build identity
+        run: |
+          {
+            echo "APASSY_BUILD_COMMIT=$(git rev-parse HEAD)"
+            echo "APASSY_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >>"$GITHUB_ENV"
+      - name: Check the SwiftUI app bundle assembly
+        env:
+          APASSY_MAC_UI: swiftui
+          APASSY_SIGN_IDENTITY: '-'
+          APASSY_BASE_MODEL: ''
+        run: scripts/build-app.sh
       - name: Build Apassy Next (Release)
         run: >-
           xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Release -destination 'platform=macOS'
@@ -295,6 +308,7 @@ jobs:
       - name: Test CI helpers
         run: |
           python3 -m unittest discover -s scripts/tests -p 'test_ci_*.py'
+          python3 -m unittest discover -s scripts/tests -p 'test_build_app.py'
           python3 -m unittest discover -s scripts/tests -p 'test_extension_package.py'
           python3 -m unittest discover -s scripts/tests -p 'test_dmg_notary_retry.py'
 

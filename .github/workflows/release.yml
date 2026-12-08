@@ -23,6 +23,13 @@ on:
           and publishes nothing.
         required: true
         type: string
+      mac_ui:
+        description: Mac UI for the provider-check build.
+        type: choice
+        default: egui
+        options:
+          - egui
+          - swiftui
 
 permissions:
   contents: read
@@ -516,7 +523,7 @@ jobs:
   # test output, not a release. See docs/operations/release.md.
   provider-check:
     concurrency:
-      group: provider-check-${{ github.ref }}
+      group: provider-check-${{ github.ref }}-${{ inputs.mac_ui || 'egui' }}
       cancel-in-progress: true
     if: >-
       github.event_name == 'workflow_dispatch' &&
@@ -524,7 +531,7 @@ jobs:
       github.ref_type == 'branch' &&
       github.ref != 'refs/heads/main' &&
       github.event.repository.fork == false
-    runs-on: macos-15
+    runs-on: ${{ inputs.mac_ui == 'swiftui' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 120
     # The test build gets the same attestations as a release, with its branch as the
     # source ref, so the attestation steps are tested before a release needs them.
@@ -533,6 +540,7 @@ jobs:
       id-token: write
       attestations: write
     env:
+      APASSY_MAC_UI: ${{ inputs.mac_ui || 'egui' }}
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_RELEASE_STRIP: "none"
     steps:
@@ -548,6 +556,14 @@ jobs:
             echo "::error::The checked-out commit is not $GITHUB_SHA."
             exit 1
           fi
+
+      - name: Set up Xcode for SwiftUI
+        if: inputs.mac_ui == 'swiftui'
+        run: |
+          developer_dir=/Applications/Xcode_26.3.app/Contents/Developer
+          DEVELOPER_DIR="$developer_dir" xcodebuild -version
+          echo "DEVELOPER_DIR=$developer_dir" >>"$GITHUB_ENV"
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
 
       - name: Install Python 3.12
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -707,6 +723,7 @@ jobs:
               "dmg": dmg.name,
               "commit": os.environ["GITHUB_SHA"],
               "ref": os.environ["GITHUB_REF_NAME"],
+              "ui": os.environ["APASSY_MAC_UI"],
               "run_id": os.environ["GITHUB_RUN_ID"],
               "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
               "dmg_sha256": hashlib.file_digest(dmg.open("rb"), "sha256").hexdigest(),
