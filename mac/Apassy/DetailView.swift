@@ -39,8 +39,6 @@ struct DetailView: View {
             ItemActions(session: session, item: item)
         }
         .formStyle(.grouped)
-        .frame(minWidth: DS.detailMin)
-        .navigationSplitViewColumnWidth(min: DS.detailMin, ideal: DS.detailMin)
         .task(id: item.id) { await sharing?.inspect(item.id) }
         .modifier(ItemActionsSheets(item: item))
     }

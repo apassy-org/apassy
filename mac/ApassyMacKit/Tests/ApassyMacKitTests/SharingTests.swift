@@ -28,6 +28,28 @@ struct SharingTests {
                 == "Only ada@example.com and 1 more can open the link, until Dec 11. It opens one time.")
     }
 
+    @Test func effectShortensLongNamesAndAddressesInTheMiddle() throws {
+        let start = try #require(ISO8601DateFormatter().date(from: "2026-12-04T12:00:00Z"))
+        let utc = try #require(TimeZone(secondsFromGMT: 0))
+        let format = Locale(identifier: "en_US")
+        let prefix = String(repeating: "a", count: 19)
+        let suffix = "@example.integration"
+        let name = prefix + " with a long portion " + suffix
+        let shortened = prefix + "…" + suffix
+        #expect(EffectSentence.make(name: name, options: LinkOptions(), now: start, locale: format, timeZone: utc)
+                == "Anyone with the link can open \(shortened) until Dec 11.")
+        #expect(EffectSentence.make(name: name, count: 1, options: LinkOptions(), now: start, locale: format, timeZone: utc)
+                == "Anyone with the link can open the 1 credential in \(shortened) until Dec 11.")
+
+        let address = prefix + "subsystemabcdefghijklmnop" + suffix
+        let emails = LinkOptions(emails: [address, "lin@example.com", "ada@example.com"])
+        #expect(EffectSentence.make(name: name, options: emails, now: start, locale: format, timeZone: utc)
+                == "Only \(shortened) and 2 more can open the link, until Dec 11.")
+        let exactLimit = prefix + "b" + suffix
+        #expect(EffectSentence.make(name: exactLimit, options: LinkOptions(), now: start, locale: format, timeZone: utc)
+                == "Anyone with the link can open \(exactLimit) until Dec 11.")
+    }
+
     @Test func usesOnlySharingOwnerChecksAndCompletesTheAttempt() async throws {
         let transport = FakeTransport(state: .unlocked)
         let core = MacCore(transport: transport)

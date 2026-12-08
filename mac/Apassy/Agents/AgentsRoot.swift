@@ -67,23 +67,20 @@ struct AgentsContent: View {
                         .disabled(model.hosts.isEmpty)
                 }
             } else {
-                HSplitView {
+                DomainListDetail {
                     AgentsList(model: model, remove: requestRemoval)
-                        .frame(minWidth: DS.listMin, idealWidth: DS.list, maxWidth: DS.listMax)
-                    Group {
-                        if let detail = model.detail {
-                            AgentDetailView(detail: detail) {
-                                removal = Removal(id: detail.id, name: detail.name)
-                            }
-                        } else {
-                            ContentUnavailableView {
-                                Label { Text("Select an agent") } icon: {
-                                    Icon(name: "square-terminal", size: DS.iconLead)
-                                }
+                } detail: {
+                    if let detail = model.detail {
+                        AgentDetailView(detail: detail) {
+                            removal = Removal(id: detail.id, name: detail.name)
+                        }
+                    } else {
+                        ContentUnavailableView {
+                            Label { Text("Select an agent") } icon: {
+                                Icon(name: "square-terminal", size: DS.iconLead)
                             }
                         }
                     }
-                    .frame(minWidth: DS.detailMin, maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }

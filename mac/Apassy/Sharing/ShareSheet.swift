@@ -24,12 +24,6 @@ struct ShareSheet: View {
         )
     }
 
-    private var effect: String {
-        let summary = LinkOptions(expiry: expiry, oneTime: oneTime, emails: access == .emails ? [] : nil)
-        let name = subject.count == nil ? "this credential" : "this folder"
-        return EffectSentence.make(name: name, count: subject.count, options: summary)
-    }
-
     private var created: String? {
         model.attempt?.outcome == .created ? model.attempt?.link : nil
     }
@@ -102,7 +96,7 @@ struct ShareSheet: View {
                     } header: {
                         Text("Link")
                     } footer: {
-                        Text("Later changes do not reach it. " + effect)
+                        Text("Later changes do not reach it. " + EffectSentence.make(name: subject.name, count: subject.count, options: options))
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
@@ -204,9 +198,13 @@ struct ShareSheet: View {
     .preferredColorScheme(.light)
 }
 
-#Preview("Share · Dark") {
+#Preview("Share a folder with a long name · Dark") {
     SharingPreview { _, model in
-        ShareSheet(model: model, subject: .init(target: .folder("work"), name: "Work", icon: "folder", count: 12), vaultName: "Personal")
+        ShareSheet(
+            model: model,
+            subject: .init(target: .folder("work"), name: "Billing integration and nightly settlement service", icon: "folder", count: 12),
+            vaultName: "Personal"
+        )
     }
     .preferredColorScheme(.dark)
 }

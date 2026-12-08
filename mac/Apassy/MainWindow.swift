@@ -1,3 +1,4 @@
+import AppKit
 import ApassyMacKit
 import SwiftUI
 
@@ -13,6 +14,7 @@ extension EnvironmentValues {
 struct MainWindow: View {
     private static let minimumContentHeight: CGFloat = 450
     private static let minimumDomainWidth = DS.listMin + DS.detailMin + 1
+    private static let idealDetailWidth = 960 - DS.sidebar - DS.list - 2
 
     @Bindable var model: SessionModel
     var usesTemporaryData = false
@@ -117,17 +119,21 @@ struct MainWindow: View {
                 .navigationSplitViewColumnWidth(min: DS.listMin, ideal: DS.list, max: DS.listMax)
                 .toolbarBackgroundVisibility(hideToolbarBackground ? .hidden : .automatic, for: .windowToolbar)
         } detail: {
-            if let item = model.selectedItem {
-                let canInteract = model.canInteractWithDetail
-                // Not `.disabled`: it would dim the buttons for a moment on
-                // every selection change.
-                DetailView(item: item, session: model)
-                    .allowsHitTesting(canInteract)
-                    .accessibilityHidden(!canInteract)
-            } else {
-                Color.clear
+            Group {
+                if let item = model.selectedItem {
+                    let canInteract = model.canInteractWithDetail
+                    // Keep the buttons bright during selection changes.
+                    DetailView(item: item, session: model)
+                        .allowsHitTesting(canInteract)
+                        .accessibilityHidden(!canInteract)
+                } else {
+                    Color.clear
+                }
             }
+            .frame(minWidth: DS.detailMin, maxWidth: .infinity)
+            .navigationSplitViewColumnWidth(min: DS.detailMin, ideal: Self.idealDetailWidth)
         }
+        .navigationSplitViewStyle(.balanced)
     }
 
     private func sidebar(maxWidth: CGFloat = DS.sidebarMax) -> some View {
@@ -140,8 +146,9 @@ struct MainWindow: View {
         return NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar(maxWidth: sidebarMax)
         } detail: {
-            root.navigationSplitViewColumnWidth(min: minDetailWidth, ideal: minDetailWidth)
+            root.navigationSplitViewColumnWidth(min: minDetailWidth, ideal: Self.idealDetailWidth + DS.list + 1)
         }
+        .navigationSplitViewStyle(.balanced)
     }
 
     private var hideToolbarBackground: Bool {
@@ -194,6 +201,63 @@ struct MainWindow: View {
                 }
             } else {
                 ProgressView()
+            }
+        }
+    }
+}
+
+struct DomainListDetail<ListContent: View, Detail: View>: View {
+    @ViewBuilder let list: ListContent
+    @ViewBuilder let detail: Detail
+
+    var body: some View {
+        HSplitView {
+            list
+                .frame(minWidth: DS.listMin, idealWidth: DS.list, maxWidth: DS.listMax)
+                .background(SplitDefaults())
+            detail
+                .frame(minWidth: DS.detailMin, maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private struct SplitDefaults: NSViewRepresentable {
+        func makeNSView(context: Context) -> Anchor { Anchor() }
+        func updateNSView(_ view: Anchor, context: Context) { view.applyDefaults() }
+    }
+
+    private final class Anchor: NSView {
+        private weak var configuredList: NSSplitViewItem?
+
+        override func layout() {
+            super.layout()
+            applyDefaults()
+        }
+
+        func applyDefaults() {
+            var ancestor = superview
+            while let view = ancestor, !(view is NSSplitView) {
+                ancestor = view.superview
+            }
+            guard let split = ancestor as? NSSplitView, split.bounds.width >= DS.listMin + DS.detailMin,
+                  let controller = split.delegate as? NSSplitViewController, controller.splitView === split,
+                  controller.splitViewItems.count == 2 else { return }
+            let list = controller.splitViewItems[0]
+            let detail = controller.splitViewItems[1]
+            guard list !== configuredList || list.holdingPriority <= detail.holdingPriority else { return }
+            // Moving the divider changes the split's layout. Do it after this layout pass.
+            DispatchQueue.main.async { [weak self, weak controller, weak list, weak detail] in
+                guard let self, let controller, let list, let detail, self.window != nil,
+                      controller.splitViewItems.first === list else { return }
+                let split = controller.splitView
+                guard self.isDescendant(of: split) else { return }
+                let needsDefault = self.configuredList !== list || list.holdingPriority <= detail.holdingPriority
+                guard needsDefault else { return }
+                self.configuredList = list
+                list.holdingPriority = NSLayoutConstraint.Priority(detail.holdingPriority.rawValue + 5)
+                let leadingInset = split.safeAreaInsets.left
+                let available = split.bounds.width - leadingInset - split.dividerThickness - DS.detailMin
+                let width = max(DS.listMin, min(DS.list, available))
+                split.setPosition(leadingInset + width, ofDividerAt: 0)
             }
         }
     }
