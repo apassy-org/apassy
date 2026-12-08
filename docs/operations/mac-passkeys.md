@@ -83,10 +83,18 @@ When the extension closes its connection, the app gets `cancel` (`peer_closed`).
 | `passkey_list {rp_id, allowed}` | no | `{passkeys}`: metadata |
 | `passkey_assert {id, rp_id, credential_id, client_data_hash, prf?, large_blob?}` | yes | the assertion: `{credential_id, user_handle, authenticator_data, signature, algorithm, prf?, large_blob?}` |
 | `passkey_register {rp_id, user_name, user_display_name, user_handle, client_data_hash, algorithms, excluded, attach_id?, attach_revision?, title}` | yes | the new passkey |
-| `autofill_list {domains}` | no | `{matches, others}`: logins with a password, metadata only (up to 16 domains) |
-| `autofill_credential {id}` | yes | `{username, password}`. A login without a password answers `not_found` |
-| `autofill_code {id}` | yes | `{code, remaining}`, from the first one-time password of the login |
-| `credential_identities {}` | no | `{identities, passkeys, totp}`: metadata only |
+| `autofill_list {domains}` | no | `{matches, others, vault_id}`: logins with a password and an opaque vault ID (up to 16 domains) |
+| `autofill_credential {id, selection}` | yes | `{username, password}`. A login without a password answers `not_found` |
+| `autofill_code {id, selection}` | yes | `{code, remaining}`, from the first one-time password of the login |
+| `credential_identities {}` | no | `{identities, passkeys, totp, vault_id}`: metadata only |
+
+Password and code suggestions from the system store send `selection: {vault, service}`.
+The extension reads the opaque `vault` ID from the selected identity record and the
+`service` identifier from macOS. A selection from the provider list sends
+`selection: {vault}` with the ID from that list. Before any owner check or window
+reuse, the app verifies the vault ID and matches the service, when supplied, against
+the saved websites with the browser fill rule. A missing selection or a mismatch
+returns `not_found`, which the provider maps to `credentialIdentityNotFound`.
 
 Any other call answers `unsupported`: no import, no removal, and no export of a key or a seed through the sheet.
 

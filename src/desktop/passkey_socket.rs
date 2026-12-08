@@ -36,10 +36,17 @@ impl DesktopApp {
     pub(crate) fn handle_platform(
         &mut self,
         op: &str,
-        args: Value,
+        mut args: Value,
         ticket: PlatformTicket,
         ctx: &egui::Context,
     ) {
+        // The egui tests drive this adapter before the bridge and provider.
+        if matches!(op, "autofill_credential" | "autofill_code")
+            && let Some(fields) = args.as_object_mut()
+            && let Some(selection) = self.host.platform_selection_for_test()
+        {
+            fields.entry("selection").or_insert(selection);
+        }
         let args = RequestArgs::new(args);
         if let Some((request, ticket)) = self.host.handle_platform(op, args, ticket) {
             self.ask_owner_for_platform(request, ticket, ctx);

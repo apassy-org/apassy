@@ -14,9 +14,10 @@ use apassy::browser::webauthn::{decode_bytes, encode_bytes};
 use apassy::contracts::CredentialKind;
 use apassy::host::cards::{CardEnd, FakeCard, FakeCardDesk};
 use apassy::owner::owner_store::detail_field_name;
-use apassy::vault::{Field, ItemDraft, PasskeyCreate, PasskeyTarget, SecretValue, Vault};
+use apassy::vault::{Field, ItemDraft, PasskeyImport, PasskeyPrfSecrets, SecretValue, Vault};
 use apassy_mac_core::{ApassyMac, apassy_mac_call, apassy_mac_free, apassy_mac_free_string};
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 const PASS: &str = "synthetic autofill vault passphrase";
 const PASSWORD: &str = "synthetic autofill password";
@@ -42,13 +43,17 @@ def forward_replies():
     try:
         while data := os.read(0, 65536):
             control.sendall(data)
+        control.sendall(b'{"type":"stdin_eof"}\n')
         control.shutdown(socket.SHUT_RDWR)
     except OSError:
         pass
 
 threading.Thread(target=forward_replies, daemon=True).start()
 try:
-    while data := control.recv(65536):
+    requests = control.makefile("rb")
+    while data := requests.readline():
+        if data == b"crash\n":
+            os._exit(7)
         remaining = memoryview(data)
         while remaining:
             remaining = remaining[os.write(1, remaining):]
@@ -95,7 +100,11 @@ struct Bridge(BufReader<UnixStream>);
 
 impl Bridge {
     fn accept(listener: &UnixListener) -> Self {
-        let stream = until(|| match listener.accept() {
+        Self::accept_within(listener, WAIT)
+    }
+
+    fn accept_within(listener: &UnixListener, timeout: Duration) -> Self {
+        let stream = until_within(timeout, || match listener.accept() {
             Ok((socket, _)) => Some(socket),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => None,
             Err(err) => panic!("The test bridge could not connect: {err}"),
@@ -131,11 +140,21 @@ impl Bridge {
 
     fn expect_shutdown(&mut self) {
         assert_eq!(self.line()["type"], "shutdown");
+        self.expect_eof();
+    }
+
+    fn expect_eof(&mut self) {
+        assert_eq!(self.line()["type"], "stdin_eof");
         assert_eq!(
             self.0.read(&mut [0]).unwrap(),
             0,
             "The bridge must close its connection."
         );
+    }
+
+    fn crash(&mut self) {
+        self.0.get_mut().write_all(b"crash\n").unwrap();
+        assert_eq!(self.0.read(&mut [0]).unwrap(), 0);
     }
 
     fn line(&mut self) -> Value {
@@ -161,7 +180,11 @@ fn rid(id: u64) -> String {
 }
 
 fn until<T>(mut read: impl FnMut() -> Option<T>) -> T {
-    let end = Instant::now() + WAIT;
+    until_within(WAIT, &mut read)
+}
+
+fn until_within<T>(timeout: Duration, mut read: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + timeout;
     loop {
         if let Some(value) = read() {
             return value;
@@ -235,6 +258,38 @@ fn register() -> Value {
     })
 }
 
+fn fill(op: &str, id: u64, vault: &Value, service: &str) -> Value {
+    json!({"op":op, "id":id, "selection":{"vault":vault, "service":service}})
+}
+
+fn fixture_passkey(vault: &mut Vault) -> (apassy::vault::PasskeyInfo, Vec<u8>) {
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+
+    let random = ring::rand::SystemRandom::new();
+    let key = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random).unwrap();
+    let pair =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, key.as_ref(), &random).unwrap();
+    let id = vault
+        .import_passkey(PasskeyImport {
+            rp_id: RP.into(),
+            credential_id: vec![2; 32],
+            user_handle: b"synthetic account".to_vec(),
+            user_name: "synthetic@example.test".into(),
+            user_display_name: "Synthetic".into(),
+            pkcs8: Zeroizing::new(key.as_ref().to_vec()),
+            title: "Passkey only".into(),
+            attach: None,
+            prf: Some(PasskeyPrfSecrets {
+                with_uv: Zeroizing::new([1; 32]),
+                without_uv: Zeroizing::new([2; 32]),
+            }),
+            large_blob: None,
+        })
+        .unwrap();
+    let info = vault.passkey_info(id).unwrap();
+    (info, pair.public_key().as_ref().to_vec())
+}
+
 fn check_bridge_eof(bridge: &Path) {
     // The test peer listens but never calls accept or sends a request.
     let socket = bridge.with_file_name("test.sock");
@@ -306,28 +361,15 @@ fn run_platform(dir: &Path) {
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let path = dir.join("autofill.apassy");
-    let (coded, other, existing) = {
+    let (coded, other, existing, public_key) = {
         let mut vault = Vault::create(&path, PASS).unwrap();
         vault.unlock(PASS).unwrap();
         let coded = login(&mut vault, "Matched login", RP, true);
         let other = login(&mut vault, "Other login", "other.example.test", false);
         let archived = login(&mut vault, "Archived login", RP, false);
         vault.set_archived(archived, true).unwrap();
-        let existing = vault
-            .create_passkey(PasskeyCreate {
-                rp_id: RP,
-                user_handle: b"synthetic account",
-                user_name: "synthetic@example.test",
-                user_display_name: "Synthetic",
-                client_data_hash: &HASH,
-                algorithms: &[-7],
-                exclude: &[],
-                target: PasskeyTarget::NewItem {
-                    title: "Passkey only".into(),
-                },
-            })
-            .unwrap();
-        (coded, other, existing)
+        let (existing, public_key) = fixture_passkey(&mut vault);
+        (coded, other, existing, public_key)
     };
     let data = dir.join("data");
     fs::create_dir(&data).unwrap();
@@ -362,28 +404,47 @@ fn run_platform(dir: &Path) {
     assert_eq!(identities["result"]["totp"].as_array().unwrap().len(), 1);
     assert_eq!(identities["result"]["totp"][0]["id"], coded);
     assert_eq!(identities["result"]["passkeys"][0]["id"], existing.item_id);
+    let vault_id = &list["result"]["vault_id"];
+    assert_eq!(vault_id, &identities["result"]["vault_id"]);
     assert!(cards.pending().is_none());
 
-    bridge.request(3, json!({"op":"autofill_credential","id":coded}));
+    bridge.request(3, fill("autofill_credential", coded, vault_id, RP));
     let card = pending(&cards);
     assert!(
         matches!(&card.card().action, OwnerAction::FillSystemLogin { rid: id, item_id, .. }
         if *id == rid(3) && *item_id == coded)
     );
+    assert!(
+        card.card()
+            .facts
+            .iter()
+            .any(|text| text.ends_with("click Deny."))
+    );
+    bridge.request(16, fill("autofill_code", coded, vault_id, RP));
+    assert_eq!(bridge.reply(16)["error"]["code"], "busy");
     // The poller leaves the Host available while the owner check is pending.
     assert_eq!(client.call(json!({"op":"session"}))["state"], "unlocked");
     let pass = proof(&gate, &card);
     assert!(card.finish(CardEnd::Passed(pass)));
-    let fill = bridge.reply(3);
-    assert_eq!(fill["ok"], true);
-    assert!(fill["result"]["password"].as_str() == Some(PASSWORD));
-    assert_eq!(fill["result"]["username"], "synthetic@example.test");
+    let filled = bridge.reply(3);
+    assert_eq!(filled["ok"], true);
+    assert!(filled["result"]["password"].as_str() == Some(PASSWORD));
+    assert_eq!(filled["result"]["username"], "synthetic@example.test");
+    let notice = until(|| {
+        client.call(json!({"op":"notices"}))["notices"]
+            .as_array()?
+            .first()
+            .cloned()
+    });
+    assert_eq!(notice["source"], "autofill");
+    assert_eq!(notice["kind"], "info");
+    assert_no_secret(&notice);
 
-    bridge.request(4, json!({"op":"autofill_credential","id":coded}));
+    bridge.request(4, fill("autofill_credential", coded, vault_id, RP));
     assert!(pending(&cards).finish(CardEnd::Denied));
     assert_eq!(bridge.reply(4)["error"]["code"], "cancelled");
 
-    bridge.request(5, json!({"op":"autofill_code","id":coded}));
+    bridge.request(5, fill("autofill_code", coded, vault_id, RP));
     let card = pending(&cards);
     assert!(
         matches!(&card.card().action, OwnerAction::FillSystemCode { item_id, .. } if *item_id == coded)
@@ -419,7 +480,12 @@ fn run_platform(dir: &Path) {
     assert_eq!(bridge.reply(8)["error"]["code"], "bad_request");
     assert!(cards.pending().is_none());
 
-    bridge.request(9, assertion);
+    let mut write_blob = assertion.clone();
+    let blob = vec![0x42; 64 * 1024];
+    write_blob["large_blob"] = json!({"write":encode_bytes(&blob)});
+    write_blob["prf"] =
+        json!({"first":encode_bytes(&[3; 32]), "second":encode_bytes(&[4; 32]), "hashed":true});
+    bridge.request(9, write_blob);
     let card = pending(&cards);
     assert!(
         matches!(&card.card().action, OwnerAction::SignPasskey { origin: None, rp_id, rid: id, .. }
@@ -437,12 +503,25 @@ fn run_platform(dir: &Path) {
     );
     assert_eq!(signed_data[32] & 0x05, 0x05);
     signed_data.extend_from_slice(&HASH);
-    ring::signature::UnparsedPublicKey::new(
-        &ring::signature::ECDSA_P256_SHA256_ASN1,
-        &existing.public_key_spki[26..],
-    )
-    .verify(&signed_data, &decode("signature"))
-    .unwrap();
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, &public_key)
+        .verify(&signed_data, &decode("signature"))
+        .unwrap();
+    assert_eq!(signed["result"]["large_blob"]["written"], true);
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[1; 32]);
+    for (name, salt) in [("first", [3; 32]), ("second", [4; 32])] {
+        let got = signed["result"]["prf"][name].as_str().unwrap();
+        assert!(got == encode_bytes(ring::hmac::sign(&key, &salt).as_ref()));
+    }
+
+    let mut read_blob = assertion;
+    read_blob["large_blob"] = json!({"read":true});
+    bridge.request(17, read_blob);
+    let card = pending(&cards);
+    let pass = proof(&gate, &card);
+    assert!(card.finish(CardEnd::Passed(pass)));
+    let read = bridge.reply(17);
+    let encoded = read["result"]["large_blob"]["data"].as_str().unwrap();
+    assert!(decode_bytes(encoded, blob.len(), blob.len()).unwrap() == blob);
 
     // Every Time asks the owner to approve each registration.
     bridge.request(10, register());
@@ -495,10 +574,72 @@ fn run_platform(dir: &Path) {
     assert!(keys.iter().any(|key| key["id"] == created["result"]["id"]));
     bridge.request(
         15,
-        json!({"op":"autofill_credential","id":existing.item_id}),
+        fill("autofill_credential", existing.item_id, vault_id, RP),
     );
     assert_eq!(bridge.reply(15)["error"]["code"], "not_found");
     assert!(cards.pending().is_none());
+    let other_path = dir.join("other.apassy");
+    const OTHER_RP: &str = "other.example.test";
+    let reused_id = {
+        let mut vault = Vault::create(&other_path, PASS).unwrap();
+        vault.unlock(PASS).unwrap();
+        login(&mut vault, "Matched login", OTHER_RP, true)
+    };
+    assert_eq!(reused_id, coded);
+    assert_eq!(
+        client.call(json!({"op":"vault_open","path":other_path}))["state"],
+        "locked"
+    );
+    bridge.expect_shutdown();
+    client.call(json!({"op":"unlock","passphrase":PASS}));
+    let mut bridge = Bridge::accept(&listener);
+    bridge.request(18, json!({"op":"autofill_list","domains":[OTHER_RP]}));
+    let second = bridge.reply(18);
+    let second_vault = &second["result"]["vault_id"];
+    assert_eq!(second["result"]["matches"][0]["id"], reused_id);
+    assert_eq!(
+        second["result"]["matches"][0]["username"],
+        "synthetic@example.test"
+    );
+    assert_ne!(second_vault, vault_id);
+    bridge.request(
+        19,
+        fill("autofill_credential", reused_id, vault_id, OTHER_RP),
+    );
+    assert_eq!(bridge.reply(19)["error"]["code"], "not_found");
+    bridge.request(20, fill("autofill_code", reused_id, second_vault, RP));
+    assert_eq!(bridge.reply(20)["error"]["code"], "not_found");
+    bridge.request(21, json!({"op":"autofill_credential","id":reused_id}));
+    assert_eq!(bridge.reply(21)["error"]["code"], "not_found");
+    assert!(cards.pending().is_none());
+
+    let ended = Instant::now();
+    bridge.crash();
+    let mut bridge = Bridge::accept_within(&listener, WAIT + Duration::from_secs(10));
+    assert!(ended.elapsed() >= Duration::from_secs(10));
+    bridge.request(22, json!({"op":"credential_identities"}));
+    assert_eq!(bridge.reply(22)["ok"], true);
+    let mut long = br#"{"type":"ready","v":1,"socket":"/synthetic-test.sock"}"#.to_vec();
+    long.resize(136 * 1024, b' ');
+    long.push(b'\n');
+    let _ = bridge.0.get_mut().write_all(&long);
+    bridge.expect_shutdown();
+    assert!(cards.pending().is_none());
+
+    // Close the live replacement to exercise the normal quit path as well.
+    let mut bridge = Bridge::accept_within(&listener, WAIT + Duration::from_secs(10));
     drop(client);
     bridge.expect_shutdown();
+
+    let mut vault = Vault::open(&path).unwrap();
+    vault.unlock(PASS).unwrap();
+    let history = vault.item_events(coded, 10).unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event.detail == "browser macOS AutoFill")
+            .count(),
+        2
+    );
+    assert!(!format!("{history:?}").contains(PASSWORD));
 }

@@ -356,6 +356,18 @@ private func nonIncrementalTests(newID: Data, attestation: Data) async {
     await IdentitySync.publish(
         passkeyEntry(8), send: { _ in throw ProviderFailure.locked }, coordinator: IdentityCoordinator(store: blocked), timeout: .seconds(5))
     expect(blocked.log.isEmpty, "without incremental updates and without the app, nothing is saved")
+
+    let coordinator = IdentityCoordinator(store: blocked)
+    _ = try? await coordinator.refresh(appSnapshot([3]))
+    let lockedReply = json(["ok": false, "error": ["code": "locked", "message": "Apassy is locked."]])
+    do {
+        _ = try await coordinator.refresh { _ in lockedReply }
+        expect(false, "a locked vault refuses the identity refresh")
+    } catch {
+        expect(error as? ProviderFailure == .locked, "the refresh reports the locked vault")
+    }
+    expect(blocked.log == ["replace(1)"] && blocked.list == [credentialData(3)],
+           "a locked vault leaves the existing identities in the store")
 }
 
 // MARK: - Races with an older refresh

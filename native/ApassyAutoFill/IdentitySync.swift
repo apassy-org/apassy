@@ -360,16 +360,19 @@ enum IdentitySync {
         for passkey in answer.passkeys {
             if let identity = passkeyIdentity(passkey) { result.append(identity) }
         }
+        guard let vault = answer.vaultId else { return Array(result.prefix(maxIdentities)) }
         for login in answer.identities {
             guard let service = serviceIdentifier(login.host) else { continue }
             result.append(ASPasswordCredentialIdentity(
-                serviceIdentifier: service, user: visibleText(login.username, max: 128), recordIdentifier: String(login.id)))
+                serviceIdentifier: service, user: visibleText(login.username, max: 128),
+                recordIdentifier: AutoFillRecord(vault: vault, id: login.id).identifier))
         }
         for code in answer.totp {
             guard let service = serviceIdentifier(code.host) else { continue }
             let label = visibleText(code.username.isEmpty ? code.title : code.username, max: 128)
             result.append(ASOneTimeCodeCredentialIdentity(
-                serviceIdentifier: service, label: label, recordIdentifier: String(code.id)))
+                serviceIdentifier: service, label: label,
+                recordIdentifier: AutoFillRecord(vault: vault, id: code.id).identifier))
         }
         return Array(result.prefix(maxIdentities))
     }
