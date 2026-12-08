@@ -2463,6 +2463,11 @@ mod tests {
                                 secret: false,
                             },
                             Field {
+                                name: "username".into(),
+                                value: SecretValue::new("test account".into()),
+                                secret: false,
+                            },
+                            Field {
                                 name: "password".into(),
                                 value: SecretValue::new("synthetic password".into()),
                                 secret: true,
