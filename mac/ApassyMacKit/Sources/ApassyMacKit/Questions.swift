@@ -9,7 +9,7 @@ public struct QuestionSnapshot: Codable, Equatable, Sendable {
 }
 
 public enum QuestionKind: String, Codable, Equatable, Sendable {
-    case run, credential, unknown
+    case run, credential, card, unknown
 
     public init(from decoder: any Decoder) throws {
         let value = try decoder.singleValueContainer().decode(String.self)
@@ -113,6 +113,8 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
     public var whereDomain: String? = nil
     public var saveTo: String? = nil
     public var fields: [RequestField]? = nil
+    public var card: CardRequest? = nil
+    public var notificationKey: UInt64? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, view, position, count, agent, credentials, title, project, action, hosts
@@ -121,6 +123,8 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
         case whereToGet = "where_to_get"
         case whereDomain = "where_domain"
         case saveTo = "save_to"
+        case card
+        case notificationKey = "notification_key"
         case projectText = "project_text"
         case defaultOnce = "default_once"
         case secondsLeft = "seconds_left"
@@ -152,6 +156,42 @@ extension Question.Answers {
 }
 
 extension Question {
+    init(card request: CardRequest) {
+        id = request.id
+        view = String(request.id)
+        position = 0
+        count = 0
+        agent = request.device ?? ""
+        credentials = []
+        title = request.title
+        project = nil
+        projectText = ""
+        action = ""
+        hosts = []
+        reason = ""
+        why = ""
+        command = nil
+        production = false
+        cloud = false
+        flags = []
+        answers = Answers(once: request.canAllow, inProject: nil)
+        defaultOnce = false
+        fresh = true
+        secondsLeft = request.secondsLeft
+        waitingForUnlock = false
+        kind = .card
+        card = request
+        notificationKey = request.notificationKey
+    }
+
+    var ownerSubject: String {
+        switch kind {
+        case .credential: "credential"
+        case .card: "card"
+        default: "question"
+        }
+    }
+
     public init(from decoder: any Decoder) throws {
         let data = try decoder.container(keyedBy: CodingKeys.self)
         id = try data.decode(UInt64.self, forKey: .id)
@@ -183,6 +223,8 @@ extension Question {
         whereDomain = try data.decodeIfPresent(String.self, forKey: .whereDomain)
         saveTo = try data.decodeIfPresent(String.self, forKey: .saveTo)
         fields = try data.decodeIfPresent([RequestField].self, forKey: .fields)
+        card = try data.decodeIfPresent(CardRequest.self, forKey: .card)
+        notificationKey = try data.decodeIfPresent(UInt64.self, forKey: .notificationKey)
     }
 }
 

@@ -63,6 +63,7 @@ impl Card {
         json!({
             "id": id,
             "kind": "credential",
+            "notification_key": request.id,
             "agent": request.agent_name,
             "title": format!("{} asks for {}", request.agent_name, request.name),
             "name": request.name,

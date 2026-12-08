@@ -14,12 +14,18 @@ struct RequestPanelView: View {
     var body: some View {
         ZStack(alignment: .top) {
             if let question = model.question {
-                RequestCard(
-                    model: model, question: question, vault: vaultName(),
-                    simulatedTouchID: simulatedTouchID, credentialPickerInitiallyOpen: credentialPickerInitiallyOpen
-                )
-                    .id(question.id)
-                    .transition(nextTransition)
+                Group {
+                    if let card = question.card {
+                        ApprovalCardView(model: model, question: question, card: card, simulatedTouchID: simulatedTouchID)
+                    } else {
+                        RequestCard(
+                            model: model, question: question, vault: vaultName(),
+                            simulatedTouchID: simulatedTouchID, credentialPickerInitiallyOpen: credentialPickerInitiallyOpen
+                        )
+                    }
+                }
+                .id(question.id)
+                .transition(nextTransition)
             }
         }
         .frame(width: DS.panel)
@@ -57,7 +63,7 @@ private struct RequestCard: View {
                 VStack(alignment: .leading, spacing: DS.s0_5) {
                     Text(question.kind == .unknown ? "Update Apassy" : question.panelTitle)
                         .font(.system(size: 15, weight: .semibold))
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(2)
                         .accessibilityAddTraits(.isHeader)
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: DS.s1_5) { metadata.fixedSize(); productionTag }
@@ -118,7 +124,7 @@ private struct RequestCard: View {
     private var metadata: some View {
         Text(([question.projectText, question.action] + Array(question.hosts.prefix(2)))
             .filter { !$0.isEmpty }.joined(separator: " · "))
-            .font(.callout).foregroundStyle(.secondary)
+            .font(.callout).foregroundStyle(.secondary).lineLimit(2)
     }
 
     @ViewBuilder private var productionTag: some View {
@@ -147,7 +153,7 @@ private struct RequestCard: View {
                         .disabled(model.tray.state != .answers || model.isSending)
                 }
             }
-        case .unknown:
+        case .unknown, .card:
             Text("Update Apassy to answer this request.").font(.callout)
         }
     }
@@ -155,10 +161,10 @@ private struct RequestCard: View {
     private var reasonBody: some View {
         VStack(alignment: .leading, spacing: DS.s2) {
             if !question.title.isEmpty, question.title != question.panelTitle {
-                Text(question.title).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: question.title).lineLimit(4).fixedSize(horizontal: false, vertical: true)
             }
             if !question.why.isEmpty, question.why != question.title {
-                Text(question.why).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: question.why).lineLimit(5).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if question.production {
                 HStack(alignment: .top, spacing: DS.s2) {
@@ -196,7 +202,7 @@ private struct RequestCard: View {
             switch question.kind {
             case .run: answerTray
             case .credential: credentialTray
-            case .unknown:
+            case .unknown, .card:
                 HStack {
                     Spacer()
                     Button("Later") { Task { await model.later(for: question) } }
@@ -377,12 +383,12 @@ private struct RequestCard: View {
                 .fixedSize()
                 .help("Deny (⌘⌫)")
                 .disabled(model.isSending)
-            if !model.scopes.isEmpty {
+            if question.isDelete || !model.scopes.isEmpty {
                 PullDown(
                     project: question.project?.label ?? "Project",
                     scopes: model.scopes,
                     production: question.answers.inProject?.production == true,
-                    isEnabled: !model.isSending,
+                    isEnabled: !question.isDelete && !model.scopes.isEmpty && !model.isSending,
                     open: { model.projectMenuDidOpen(for: question) },
                     dismiss: { Task { await model.projectMenuDidClose(for: question) } },
                     select: { scope in Task { await model.answer(.inProject, scope: scope, for: question) } }
