@@ -111,7 +111,7 @@ struct MenuWindowView: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text(verbatim: title).font(.system(size: 13, weight: .medium)).lineLimit(2)
                 if !subtitle.isEmpty {
-                    Text(subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    Text(verbatim: subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if let deadline = questions.deadline(for: question.id) {
                     RequestCountdown(deadline: deadline)

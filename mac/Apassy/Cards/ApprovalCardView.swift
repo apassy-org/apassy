@@ -21,7 +21,7 @@ struct ApprovalCardView: View {
                         .lineLimit(2)
                         .accessibilityAddTraits(.isHeader)
                     if let device = card.device {
-                        Text("Request from \(device)")
+                        Text(verbatim: "Request from \(device)")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
