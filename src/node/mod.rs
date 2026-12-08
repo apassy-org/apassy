@@ -461,6 +461,43 @@ pub struct AddedAgent {
     pub url: String,
 }
 
+/// A saved CLI registration whose token still needs to reach its connection.
+pub(crate) struct PendingRemoteAgent {
+    shared: Arc<host::Shared>,
+    agent: Option<u64>,
+}
+
+#[cfg(any(feature = "host", test))]
+impl PendingRemoteAgent {
+    pub(crate) fn hand_over(&mut self, send: impl FnOnce() -> bool) -> bool {
+        if self
+            .agent
+            .is_some_and(|agent| self.shared.hand_over_cli(agent, send))
+        {
+            self.agent = None;
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for PendingRemoteAgent {
+    fn drop(&mut self) {
+        if let Some(agent) = self.agent.take() {
+            let shared = self.shared.clone();
+            let _ = std::thread::Builder::new()
+                .name("apassy-cli-remote-cancel".into())
+                .spawn(move || shared.cancel_cli(agent));
+        }
+    }
+}
+
+enum RemoteRegistration {
+    Untracked(Option<[u8; 32]>),
+    #[cfg(any(feature = "host", test))]
+    Tracked([u8; 32]),
+}
+
 /// One remote (cloud) agent of this Mac, for the Agents page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloudAgentView {
@@ -2636,6 +2673,55 @@ impl Node {
         expected: Option<[u8; 32]>,
         live: impl Fn() -> bool,
     ) -> Result<AddedAgent, NodeError> {
+        self.add_remote_agent_inner(
+            vault,
+            broker,
+            name,
+            days,
+            RemoteRegistration::Untracked(expected),
+            live,
+        )
+        .map(|(added, _)| added)
+    }
+
+    #[cfg(any(feature = "host", test))]
+    pub(crate) fn add_remote_agent_for_cli(
+        &self,
+        vault: &SharedVault,
+        broker: BrokerContext,
+        name: &str,
+        days: u32,
+        epoch: [u8; 32],
+        live: impl Fn() -> bool,
+    ) -> Result<(AddedAgent, PendingRemoteAgent), NodeError> {
+        let (added, pending) = self.add_remote_agent_inner(
+            vault,
+            broker,
+            name,
+            days,
+            RemoteRegistration::Tracked(epoch),
+            live,
+        )?;
+        Ok((
+            added,
+            pending.expect("a tracked registration has a handover guard"),
+        ))
+    }
+
+    fn add_remote_agent_inner(
+        &self,
+        vault: &SharedVault,
+        broker: BrokerContext,
+        name: &str,
+        days: u32,
+        registration: RemoteRegistration,
+        live: impl Fn() -> bool,
+    ) -> Result<(AddedAgent, Option<PendingRemoteAgent>), NodeError> {
+        let (expected, track_cli) = match registration {
+            RemoteRegistration::Untracked(epoch) => (epoch, false),
+            #[cfg(any(feature = "host", test))]
+            RemoteRegistration::Tracked(epoch) => (Some(epoch), true),
+        };
         if !REMOTE_TOKEN_DAYS.contains(&days) {
             return Err(error(
                 "invalid_request",
@@ -2693,8 +2779,13 @@ impl Node {
             },
             None,
             Some(epoch),
+            track_cli,
             live,
         )?;
+        let pending = track_cli.then(|| PendingRemoteAgent {
+            shared: shared.clone(),
+            agent: Some(agent_id),
+        });
         let token = created
             .token
             .ok_or_else(|| error("relay_error", "The node made no token for the agent."))?;
@@ -2708,13 +2799,16 @@ impl Node {
                 "Added with apassy agents add-remote: a token for {days} days. {name} sees no credential until you choose some, and every run asks you."
             ),
         );
-        Ok(AddedAgent {
-            agent_id,
-            name,
-            token,
-            expires_at: created.expires_at,
-            url: format!("{}/mcp", shared.public_url),
-        })
+        Ok((
+            AddedAgent {
+                agent_id,
+                name,
+                token,
+                expires_at: created.expires_at,
+                url: format!("{}/mcp", shared.public_url),
+            },
+            pending,
+        ))
     }
 
     /// The remote (cloud) agents of the open vault, with how each reaches the node now.

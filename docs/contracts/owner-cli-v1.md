@@ -170,10 +170,12 @@ The folder of a grant is checked before the owner check: it must be an existing 
 | `no_code` | The selected item has no OTP setting. Multiple or invalid settings are refused. |
 | `busy` | Another owner check is open, or too many connections. |
 | `cancelled` | The owner closed the owner check, or a check from the window replaced it. Nothing changed. |
+| `expired` | The native owner check expired before the action. |
 | `owner_check_failed` | Touch ID failed and the owner did not use the passphrase. Nothing changed. |
 | `refused` | The owner check passed, and the vault refused the action. The message says why. |
-| `timeout` | The app did not answer in 230 s. An open owner check can still finish in the window. |
+| `timeout` | The app did not answer in 230 s. The command result is unknown. The egui window can still finish an open owner check. |
 | `stopped` | The app is stopping. |
+| `token_undelivered` | Apassy saved a token change before the command lost its answer. Rotate a local token again. Apassy revokes an undelivered remote registration. |
 | `remote_access_off` | `agent_add_remote`: remote access of this Mac (the node) does not run. Nothing changed. |
 | `not_found`, `ambiguous`, `invalid_input`, `category_locked`, `conflict`, `vault_locked`, `already_exists`, `broker_stopped` | As the message says. |
 

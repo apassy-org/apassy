@@ -149,6 +149,7 @@ pub(super) struct Shared {
     sessions: Mutex<Vec<LiveSession>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     pub(super) catalog: Mutex<CatalogState>,
+    pending_cli: Mutex<HashMap<u64, NodeAgentId>>,
 }
 
 impl Shared {
@@ -178,6 +179,7 @@ impl Shared {
             sessions: Mutex::new(Vec::new()),
             workers: Mutex::new(Vec::new()),
             catalog: Mutex::new(CatalogState::default()),
+            pending_cli: Mutex::new(HashMap::new()),
         }
     }
 
@@ -220,10 +222,56 @@ impl Shared {
     /// Take the node out, so that no call reaches it any more. The caller stops it.
     pub(super) fn take_node(&self) -> Option<Box<dyn RunningNode>> {
         self.stop.store(true, Ordering::SeqCst);
-        self.node
+        let node = self
+            .node
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
+            .take();
+        if let Some(node) = node.as_deref() {
+            let pending = std::mem::take(&mut *lock(&self.pending_cli));
+            for (agent, relay) in pending {
+                self.revoke_undelivered(node, agent, relay);
+            }
+        }
+        node
+    }
+
+    #[cfg(any(feature = "host", test))]
+    pub(super) fn hand_over_cli(&self, agent: u64, send: impl FnOnce() -> bool) -> bool {
+        let mut pending = lock(&self.pending_cli);
+        if pending.contains_key(&agent) && send() {
+            pending.remove(&agent);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn cancel_cli(&self, agent: u64) {
+        // If teardown already took the backend, it owns the unresolved entries.
+        self.with_node(|node| {
+            let relay = lock(&self.pending_cli).remove(&agent);
+            if let Some(relay) = relay {
+                self.revoke_undelivered(node, agent, relay);
+            }
+        });
+    }
+
+    fn revoke_undelivered(&self, node: &dyn RunningNode, agent: u64, relay: NodeAgentId) {
+        let revoked = node.revoke_agent(&self.team, relay);
+        let mut slot = lock(&self.vault);
+        if let Some(vault) = slot
+            .as_mut()
+            .filter(|vault| !vault.is_locked() && vault.path() == self.vault_file.as_path())
+            && vault.cloud_agents().is_ok_and(|agents| {
+                agents
+                    .iter()
+                    .any(|entry| entry.agent_id == agent && entry.relay_agent_id == relay.0)
+            })
+            && vault.revoke_agent(agent).is_ok()
+            && (revoked.is_ok() || revoked.as_ref().is_err_and(|err| err.code == "not_found"))
+        {
+            let _ = vault.forget_cloud_agent(agent);
+        }
     }
 
     /// Make the catalog mirror again, send it to the node, update the item list of
@@ -284,7 +332,7 @@ impl Shared {
         token: TokenIssue,
         client_id: Option<&str>,
     ) -> Result<(u64, String, CreatedAgent), NodeError> {
-        self.add_agent_fenced(name, token, client_id, None, || true)
+        self.add_agent_fenced(name, token, client_id, None, false, || true)
     }
 
     pub(super) fn add_agent_fenced(
@@ -293,6 +341,7 @@ impl Shared {
         token: TokenIssue,
         client_id: Option<&str>,
         epoch: Option<[u8; 32]>,
+        track_cli: bool,
         live: impl Fn() -> bool,
     ) -> Result<(u64, String, CreatedAgent), NodeError> {
         let current = |vault: &Vault| epoch.is_none_or(|epoch| vault.epoch() == epoch) && live();
@@ -342,7 +391,13 @@ impl Shared {
         let saved = self
             .with_vault(|vault| {
                 current(vault).then(|| {
-                    vault.add_remote_agent(&name, created.agent_id.0, expires_at, client_id)
+                    vault
+                        .add_remote_agent(&name, created.agent_id.0, expires_at, client_id)
+                        .inspect(|agent| {
+                            if track_cli {
+                                lock(&self.pending_cli).insert(*agent, created.agent_id);
+                            }
+                        })
                 })
             })
             .flatten();

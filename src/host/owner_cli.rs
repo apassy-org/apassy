@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::cards::{Card, CardEnd, CardTicket, PeerGone};
+use super::notices::{NoticeKind, NoticePoster};
 use super::service_request::{OwnerRequest, VariableBinding};
 use super::task::{Task, TaskPoll};
 use super::{BrokerState, Host, Topic, Waker, service_inbox::ServiceInbox};
@@ -93,10 +94,14 @@ impl CliTicket {
         }
     }
 
-    pub(crate) fn send(mut self, response: Response) {
-        if let Some(reply) = self.reply.take() {
-            let _ = reply.send(response);
-        }
+    pub(crate) fn send(self, response: Response) {
+        self.try_send(response);
+    }
+
+    fn try_send(mut self, response: Response) -> bool {
+        self.reply
+            .take()
+            .is_some_and(|reply| reply.send(response).is_ok())
     }
 }
 
@@ -661,7 +666,7 @@ impl CliService {
                 let found = self.find_item(&item)?;
                 let id = found.id;
                 let field = self.session.cli_code_field(id)?;
-                self.account = Some(found.name);
+                self.account = Some(format!("Credential: {}", found.name));
                 Ok(Step::Check(OwnerRequest::CliCode {
                     item_id: id,
                     field,
@@ -1249,9 +1254,11 @@ impl CliService {
             .session
             .add_detected(text.expose(), folder.as_deref())?;
         drop(text);
-        let items: Vec<AddedRow> = self
-            .session
-            .added_credentials(&added)?
+        // The add committed. A lock may prevent the follow-up metadata read.
+        let Ok(details) = self.session.added_credentials(&added) else {
+            return self.cli_wrote(&format!("{} credentials are added.", added.len()));
+        };
+        let items: Vec<AddedRow> = details
             .into_iter()
             .map(|credential| AddedRow {
                 summary: credential.line(),
@@ -1997,7 +2004,14 @@ impl LineWire for NativeWire {
     }
 
     fn error(code: &'static str, message: &'static str) -> Response {
-        Response::error(code, message)
+        Response::error(
+            code,
+            match code {
+                "timeout" => "Apassy did not answer the command in time. The result is unknown.",
+                "stopped" => "Apassy stopped before the command answered. The result is unknown.",
+                _ => message,
+            },
+        )
     }
 
     fn watch(request: &NativeRequest) -> Option<PeerGone> {
@@ -2033,6 +2047,7 @@ struct NativeTicket {
     checked: bool,
     maintenance: bool,
     reused: Option<WindowUse>,
+    notices: NoticePoster,
 }
 
 impl NativeTicket {
@@ -2097,11 +2112,7 @@ struct PendingWork {
 #[allow(clippy::large_enum_variant)]
 enum WorkResult {
     Invocation(Step, CliEffects),
-    Checked {
-        response: Response,
-        fence: Option<crate::broker::approvals::OwnerDeliveryFence>,
-        copied: Option<ClipboardExpiry>,
-    },
+    Checked(CheckedResult),
     #[cfg(target_os = "macos")]
     Rekey {
         path: PathBuf,
@@ -2114,6 +2125,77 @@ enum WorkResult {
         path: PathBuf,
         epoch: Option<[u8; 32]>,
     },
+}
+
+struct CheckedResult {
+    response: Response,
+    handoff: Option<SecretHandoff>,
+    copied: Option<ClipboardExpiry>,
+    token: Option<SavedToken>,
+}
+
+struct SecretHandoff {
+    proof: Option<crate::broker::approvals::OwnerDeliveryFence>,
+    delivery: crate::vault::DeliveryFence,
+}
+
+struct SavedToken {
+    warning: String,
+    notices: NoticePoster,
+    remote: Option<crate::node::PendingRemoteAgent>,
+    handed_over: bool,
+}
+
+impl SavedToken {
+    fn new(
+        notices: &NoticePoster,
+        warning: String,
+        remote: Option<crate::node::PendingRemoteAgent>,
+    ) -> Self {
+        Self {
+            warning,
+            notices: notices.clone(),
+            remote,
+            handed_over: false,
+        }
+    }
+
+    fn refusal(&self) -> Response {
+        Response::error("token_undelivered", self.warning.clone())
+    }
+
+    fn hand_over(&mut self, send: impl FnOnce() -> bool) -> bool {
+        self.handed_over = if let Some(remote) = &mut self.remote {
+            remote.hand_over(send)
+        } else {
+            send()
+        };
+        self.handed_over
+    }
+}
+
+impl Drop for SavedToken {
+    fn drop(&mut self) {
+        if !self.handed_over {
+            self.notices.post(
+                "cli",
+                NoticeKind::Warning,
+                format!("Command line: {}", self.warning),
+            );
+        }
+    }
+}
+
+fn vault_delivery(
+    vault: &crate::broker::SharedVault,
+    epoch: [u8; 32],
+) -> Option<crate::vault::DeliveryFence> {
+    vault
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|vault| !vault.is_locked() && vault.epoch() == epoch)
+        .map(crate::vault::Vault::delivery_fence)
 }
 
 #[derive(Default)]
@@ -2132,14 +2214,16 @@ impl NativeCli {
     fn stop(&mut self) {
         let clear = self.checking || self.clipboard_due.is_some() || self.clearing.is_some();
         self.inbox = None;
-        let stopped = || Response::error("stopped", "Apassy is stopping. Nothing changed.");
         if let Some(card) = self.card.take() {
             card.ticket.live.peer.set();
-            card.ticket.reply.send(stopped());
+            card.ticket.reply.send(Response::error(
+                "stopped",
+                "Apassy stopped the owner check.",
+            ));
         }
         for work in self.work.drain(..) {
             work.ticket.live.peer.set();
-            work.ticket.reply.send(stopped());
+            stop_work(work);
         }
         self.checking = false;
         self.maintenance = false;
@@ -2147,15 +2231,49 @@ impl NativeCli {
         self.clearing = None;
         if clear {
             let clipboard = Arc::clone(&self.clipboard);
+            let (done, cleared) = std::sync::mpsc::channel();
             Task::spawn_with(None, move || {
                 clipboard
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .code
-                    .end_session()
+                    .end_session();
+                let _ = done.send(());
             });
+            // A write and its failure cleanup take up to 3 s. Clearing takes up to 2 s.
+            if cleared.recv_timeout(Duration::from_secs(6)).is_err() {
+                tracing::warn!("The clipboard clear did not finish before Apassy stopped.");
+            }
         }
     }
+}
+
+fn stopped_work() -> Response {
+    Response::error(
+        "stopped",
+        "Apassy stopped before the command answered. The result is unknown.",
+    )
+}
+
+fn stop_work(work: PendingWork) {
+    let response = match work.task.poll() {
+        TaskPoll::Done(WorkResult::Invocation(Step::Reply(response), effects))
+            if effects.notice.is_some() =>
+        {
+            response
+        }
+        TaskPoll::Done(WorkResult::Checked(CheckedResult {
+            token: Some(token), ..
+        })) => token.refusal(),
+        TaskPoll::Done(WorkResult::Checked(CheckedResult {
+            response,
+            handoff: None,
+            copied: None,
+            ..
+        })) => response,
+        _ => stopped_work(),
+    };
+    work.ticket.reply.send(response);
 }
 
 fn expired() -> Refusal {
@@ -2177,13 +2295,28 @@ fn stale_owner_check() -> Refusal {
 }
 
 fn finish_native(host: &mut Host, ticket: NativeTicket, response: Response) {
+    release_native(host, &ticket);
+    ticket.reply.send(response);
+}
+
+fn release_native(host: &mut Host, ticket: &NativeTicket) {
     if ticket.checked {
         host.cli.native.checking = false;
     }
     if ticket.maintenance {
         host.cli.native.maintenance = false;
     }
-    ticket.reply.send(response);
+}
+
+fn finish_saved(host: &mut Host, ticket: NativeTicket, response: Response) {
+    release_native(host, &ticket);
+    if !ticket.reply.try_send(response) {
+        ticket.notices.post(
+            "cli",
+            NoticeKind::Warning,
+            "Command line: Apassy saved the change, but the command did not get the answer.",
+        );
+    }
 }
 
 fn start_work(
@@ -2249,6 +2382,7 @@ fn accept_native(host: &mut Host, envelope: NativeEnvelope) {
         checked: false,
         maintenance,
         reused: None,
+        notices: host.notices().at_epoch(),
     };
     match invocation.work {
         Work::Immediate(step) => apply_step(host, ticket, step, CliEffects::default()),
@@ -2273,6 +2407,12 @@ fn apply_step(host: &mut Host, ticket: NativeTicket, step: Step, effects: CliEff
     }
     if effects.notice.is_some() || effects.item_change.is_some() {
         wake_vault_changes(host);
+    }
+    if let Some(text) = effects.notice {
+        ticket.notices.post("cli", NoticeKind::Info, text);
+        if let Step::Reply(response) = step {
+            return finish_saved(host, ticket, response);
+        }
     }
     if let Err(refusal) = ticket.check(host) {
         return finish_native(host, ticket, refusal.into());
@@ -2335,6 +2475,13 @@ fn post_card(
     };
     let mut facts = vec![CLI_ORIGIN_NOTE.to_owned(), reason];
     facts.extend(account);
+    if let OwnerRequest::BindVariables { variables } = &request {
+        facts.extend(
+            variables
+                .iter()
+                .map(|binding| format!("{} → {}", binding.item_name, binding.env_name)),
+        );
+    }
     let can_reuse = !action.needs_fresh_local_check();
     let card = Card {
         source: "cli",
@@ -2446,6 +2593,9 @@ fn complete_card(
     };
     match request {
         OwnerRequest::OpenCliSession => {
+            let Some(delivery) = vault_delivery(&host.session.shared_vault(), epoch) else {
+                return finish_native(host, ticket, locked_check().into());
+            };
             let response = match host.cli.new_cli_session(Some(epoch), &proof) {
                 Ok(token) => Response::ok(
                     SESSION_OPEN,
@@ -2456,7 +2606,19 @@ fn complete_card(
                 ),
                 Err(err) => Response::error("refused", err.message),
             };
-            finish_native(host, ticket, response);
+            finish_checked(
+                host,
+                ticket,
+                CheckedResult {
+                    response,
+                    handoff: Some(SecretHandoff {
+                        proof: None,
+                        delivery,
+                    }),
+                    copied: None,
+                    token: None,
+                },
+            );
         }
         #[cfg(any(target_os = "macos", feature = "desktop"))]
         OwnerRequest::BackupVault { path } => {
@@ -2491,6 +2653,8 @@ fn complete_card(
                 epoch,
                 live: ticket.live.clone(),
                 reused: ticket.reused.is_some(),
+                notices: ticket.notices.clone(),
+                token: None,
             };
             start_work(host, ticket, move || {
                 completion.run(request, action, refused, proof)
@@ -2511,6 +2675,8 @@ struct CheckedWork {
     epoch: [u8; 32],
     live: Liveness,
     reused: bool,
+    notices: NoticePoster,
+    token: Option<SavedToken>,
 }
 
 impl CheckedWork {
@@ -2522,37 +2688,53 @@ impl CheckedWork {
         proof: OwnerProof,
     ) -> WorkResult {
         let fence = proof.delivery_fence(self.vault.clone());
-        let reply = if let Some(refusal) = self.live.refusal() {
-            Err(refusal)
-        } else if let Err(refusal) = proof.check(&action, &self.epoch) {
-            Err(refuse("refused", refusal.message()))
-        } else if let Some(refusal) = self.live.refusal() {
-            Err(refusal)
-        } else {
-            self.complete(request, refused, proof)
-        };
+        let delivery = vault_delivery(&self.vault, self.epoch);
+        let reply = (|| {
+            let delivery = delivery.as_ref().ok_or_else(locked_check)?;
+            if let Some(refusal) = self.live.refusal() {
+                return Err(refusal);
+            }
+            proof
+                .check(&action, &self.epoch)
+                .map_err(|refusal| refuse("refused", refusal.message()))?;
+            if let Some(refusal) = self.live.refusal() {
+                return Err(refusal);
+            }
+            self.complete(request, refused, proof, delivery)
+        })();
         let (mut response, mut copied) = match reply {
             Ok(reply) => reply,
             Err(refusal) => (refusal.into(), None),
         };
-        let mut fence = matches!(
+        let protected = matches!(
             response.data,
             Data::Code { .. } | Data::Token { .. } | Data::RemoteToken { .. } | Data::Export { .. }
-        )
-        .then_some(fence);
+        );
         // Recheck the live window before a secret reply on the worker. The tick
         // checks its generation, deadline, vault epoch and session before sending.
-        if self.reused && fence.take().is_some_and(|fence| !fence.valid()) {
+        if protected && self.reused && !fence.valid() {
             if let Some(copy) = &mut copied {
                 copy.force = true;
             }
+            if let Data::Export { jsonl } = &mut response.data {
+                jsonl.zeroize();
+            }
             response = stale_owner_check().into();
         }
-        WorkResult::Checked {
+        let handoff = if protected && response.ok {
+            delivery.map(|delivery| SecretHandoff {
+                proof: (!self.reused).then_some(fence),
+                delivery,
+            })
+        } else {
+            None
+        };
+        WorkResult::Checked(CheckedResult {
             response,
-            fence,
+            handoff,
             copied,
-        }
+            token: self.token.take(),
+        })
     }
 
     fn complete(
@@ -2560,6 +2742,7 @@ impl CheckedWork {
         request: OwnerRequest,
         mut refused: Vec<BindingRow>,
         proof: OwnerProof,
+        delivery: &crate::vault::DeliveryFence,
     ) -> Result<(Response, Option<ClipboardExpiry>), Refusal> {
         let success = |message| Ok((Response::ok(message, Data::None), None));
         let reply = |message, data| Ok((Response::ok(message, data), None));
@@ -2602,11 +2785,22 @@ impl CheckedWork {
                             "The owner code check expired or the vault was locked.",
                         ));
                     }
+                    #[cfg(test)]
+                    if let Some(before_copy) = clipboard.before_copy.take() {
+                        before_copy();
+                    }
                     let now = Instant::now();
-                    let delay = clipboard
-                        .code
-                        .copy(code.digits, seconds_left, self.epoch, now)
-                        .map_err(|err| refuse("refused", err.message()))?;
+                    let delay = delivery
+                        .deliver(|| {
+                            if let Some(refusal) = self.live.refusal() {
+                                return Err(refusal);
+                            }
+                            clipboard
+                                .code
+                                .copy(code.digits, seconds_left, self.epoch, now)
+                                .map_err(|err| refuse("refused", err.message()))
+                        })
+                        .ok_or_else(locked_check)??;
                     clipboard.write = Some(now);
                     let stale = self.live.refusal().is_some() || !fence.valid();
                     let response = if stale {
@@ -2659,6 +2853,14 @@ impl CheckedWork {
                 let (agent, token) = session
                     .register_setup_agent_checked(&name, show_all, proof)
                     .map_err(convert)?;
+                self.token = Some(SavedToken::new(
+                    &self.notices,
+                    format!(
+                        "Apassy saved agent {}, but the command did not get its token. Rotate it again.",
+                        agent.name
+                    ),
+                    None,
+                ));
                 let sees_all = session.agent_sees_all(agent.id).unwrap_or(false);
                 let agent = agent_row(agent, sees_all);
                 let message = format!(
@@ -2684,16 +2886,24 @@ impl CheckedWork {
                             "Remote access is not running. No agent was made.",
                         )
                     })?;
-                let added = node
-                    .add_remote_agent_fenced(
-                        &self.vault,
-                        context,
-                        &name,
-                        days,
-                        Some(self.epoch),
-                        || self.live.refusal().is_none() && proof.is_fresh(),
-                    )
+                let (added, pending) = node
+                    .add_remote_agent_for_cli(&self.vault, context, &name, days, self.epoch, || {
+                        self.live.refusal().is_none() && proof.is_fresh()
+                    })
                     .map_err(|err| refuse("refused", err.message))?;
+                self.notices.post(
+                    "cli",
+                    NoticeKind::Info,
+                    format!("Command line: remote agent {} is added.", added.name),
+                );
+                self.token = Some(SavedToken::new(
+                    &self.notices,
+                    format!(
+                        "The command did not get the token of remote agent {}. Apassy will revoke the registration.",
+                        added.name
+                    ),
+                    Some(pending),
+                ));
                 let (message, agent, token, mcp_url) = remote_reply(added);
                 reply(
                     message,
@@ -2876,6 +3086,13 @@ impl CheckedWork {
                     _ => session.rotate_agent_token(agent_id, proof),
                 }
                 .map_err(convert)?;
+                self.token = Some(SavedToken::new(
+                    &self.notices,
+                    format!(
+                        "Apassy replaced the token of {agent_name}, but the command did not get it. Rotate it again."
+                    ),
+                    None,
+                ));
                 let agent = session
                     .agents()?
                     .into_iter()
@@ -3049,11 +3266,7 @@ fn poll_work(host: &mut Host) {
             }
             TaskPoll::Done(result) => result,
             TaskPoll::Lost => {
-                finish_native(
-                    host,
-                    ticket,
-                    Response::error("stopped", "The owner command stopped before it answered."),
-                );
+                finish_native(host, ticket, stopped_work());
                 continue;
             }
         };
@@ -3062,30 +3275,9 @@ fn poll_work(host: &mut Host) {
                 apply_step(host, ticket, step, effects);
                 continue;
             }
-            WorkResult::Checked {
-                response,
-                fence,
-                copied,
-            } => {
-                if response.ok {
-                    wake_vault_changes(host);
-                }
-                let check = ticket.check(host).and_then(|()| {
-                    if fence.is_some_and(|fence| !fence.valid()) {
-                        Err(stale_owner_check())
-                    } else {
-                        Ok(())
-                    }
-                });
-                if let Some(mut copied) = copied {
-                    // Clear even when the request ended before delivery.
-                    copied.force |= check.is_err();
-                    if copied.force {
-                        copied.due = Instant::now();
-                    }
-                    host.cli.native.clipboard_due = Some(copied);
-                }
-                check.map_or_else(Into::into, |()| response)
+            WorkResult::Checked(result) => {
+                finish_checked(host, ticket, result);
+                continue;
             }
             #[cfg(target_os = "macos")]
             WorkResult::Rekey { path, current, new } => match ticket.check(host) {
@@ -3121,10 +3313,79 @@ fn poll_work(host: &mut Host) {
     }
 }
 
+fn finish_checked(host: &mut Host, ticket: NativeTicket, result: CheckedResult) {
+    let CheckedResult {
+        response,
+        handoff,
+        copied,
+        mut token,
+    } = result;
+    if response.ok || token.is_some() {
+        wake_vault_changes(host);
+    }
+    if response.ok && handoff.is_none() {
+        return finish_saved(host, ticket, response);
+    }
+    let check = ticket.check(host);
+    release_native(host, &ticket);
+    let mut reply = Some(ticket.reply);
+    let mut response = Some(response);
+    let mut sent = false;
+    let fallback = match (check, handoff) {
+        (Ok(()), Some(handoff)) if handoff.proof.as_ref().is_none_or(|proof| proof.valid()) => {
+            sent = handoff
+                .delivery
+                .deliver(|| {
+                    if ticket.live.refusal().is_some() {
+                        return false;
+                    }
+                    let mut send = || reply.take().unwrap().try_send(response.take().unwrap());
+                    if let Some(token) = &mut token {
+                        token.hand_over(send)
+                    } else {
+                        send()
+                    }
+                })
+                .unwrap_or(false);
+            Some(stale_owner_check())
+        }
+        (Ok(()), Some(_)) => Some(stale_owner_check()),
+        (Ok(()), None) => None,
+        (Err(refusal), _) => Some(refusal),
+    };
+    if let Some(mut copied) = copied {
+        copied.force |= !sent;
+        if copied.force {
+            copied.due = Instant::now();
+        }
+        host.cli.native.clipboard_due = Some(copied);
+    }
+    if let Some(reply) = reply {
+        let error = token
+            .as_ref()
+            .map(SavedToken::refusal)
+            .or_else(|| fallback.map(Into::into));
+        if let Some(error) = error {
+            if let Some(Response {
+                data: Data::Export { jsonl },
+                ..
+            }) = &mut response
+            {
+                jsonl.zeroize();
+            }
+            reply.send(error);
+        } else if let Some(response) = response {
+            reply.send(response);
+        }
+    }
+}
+
 #[derive(Default)]
 struct CliClipboard {
     code: crate::clipboard::CodeClipboard,
     write: Option<Instant>,
+    #[cfg(test)]
+    before_copy: Option<Box<dyn FnOnce() + Send>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3201,9 +3462,396 @@ pub(super) fn service_tick(host: &mut Host) {
 mod tests {
     use super::*;
     use crate::broker::approvals::{OwnerCheck, OwnerFrequency, owner_window::LifecycleProbe};
+    use crate::clipboard::{
+        CodeClipboard, Pasteboard, PasteboardError, WriteIdentity, memory::MemoryBoard,
+    };
     use crate::host::cards::{CardAnswer, CardDesk};
     use crate::host::owner_prompt::{OwnerPrompt, OwnerPromptEvent};
     use std::{fs::Permissions, os::unix::fs::PermissionsExt, thread};
+
+    const PASS: &str = "synthetic CLI test vault passphrase";
+    const WAIT: Duration = Duration::from_secs(8);
+
+    fn test_host() -> (tempfile::TempDir, Host) {
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let mut host = Host::idle();
+        host.session
+            .create_file(&dir.path().join("v.apassy"), PASS)
+            .unwrap();
+        host.session.unlock(PASS).unwrap();
+        host.notices().set_epoch(host.session.epoch());
+        (dir, host)
+    }
+
+    fn ticket(host: &Host, reply: Sender<Response>) -> NativeTicket {
+        NativeTicket {
+            reply: CliTicket::new(reply),
+            live: Liveness {
+                deadline: Instant::now() + WAIT,
+                peer: PeerGone::default(),
+            },
+            epoch: host.session.epoch(),
+            digest: None,
+            checked: false,
+            maintenance: false,
+            reused: None,
+            notices: host.notices().at_epoch(),
+        }
+    }
+
+    fn proof(host: &Host, request: &OwnerRequest) -> OwnerProof {
+        host.owner_gate()
+            .authorize(
+                request.service_action().unwrap(),
+                OwnerCheck::passphrase(PASS),
+            )
+            .unwrap()
+    }
+
+    fn settle_work(host: &mut Host) {
+        let deadline = Instant::now() + WAIT;
+        while !host.cli.native.work.is_empty() {
+            poll_work(host);
+            assert!(Instant::now() < deadline, "the CLI work did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn take_work_result(host: &mut Host) -> WorkResult {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match host.cli.native.work[0].task.poll() {
+                TaskPoll::Done(result) => return result,
+                TaskPoll::Waiting => (),
+                TaskPoll::Lost => panic!("the CLI worker did not answer"),
+            }
+            assert!(Instant::now() < deadline, "the CLI work did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn save_cli_item(host: &mut Host) -> (Step, CliEffects) {
+        let login = proof(host, &OwnerRequest::OpenCliSession);
+        let session = host
+            .cli
+            .new_cli_session(host.session.epoch(), &login)
+            .unwrap();
+        host.prepare_cli(Request {
+            v: OWNER_WIRE_VERSION,
+            session: Some(session),
+            command: Command::ItemAdd {
+                item: ItemInput {
+                    name: Some("Saved CLI credential".into()),
+                    kind: Some(CredentialKind::ApiKey),
+                    secret: Some(SecretText::new("synthetic-cli-key".into())),
+                    ..ItemInput::default()
+                },
+            },
+        })
+        .unwrap()
+        .run()
+    }
+
+    #[test]
+    fn cli_posts_the_saved_item_notice() {
+        let (_dir, mut host) = test_host();
+        let (step, effects) = save_cli_item(&mut host);
+        let (reply, result) = std::sync::mpsc::channel();
+        let ticket = ticket(&host, reply);
+        apply_step(&mut host, ticket, step, effects);
+        assert!(result.try_recv().unwrap().ok);
+        let notices = host.notices().list();
+        assert_eq!(notices[0].kind, NoticeKind::Info);
+        assert_eq!(
+            notices[0].text,
+            "Command line: Saved CLI credential is added."
+        );
+    }
+
+    #[test]
+    fn cli_saved_item_reply_survives_a_lock() {
+        let (_dir, mut host) = test_host();
+        let (step, effects) = save_cli_item(&mut host);
+        let (reply, result) = std::sync::mpsc::channel();
+        let ticket = ticket(&host, reply);
+        // Change the real vault epoch after the save, before the service sees the reply.
+        host.lock().unwrap();
+        apply_step(&mut host, ticket, step, effects);
+        assert!(result.try_recv().unwrap().ok);
+        assert!(host.notices().list().is_empty());
+        host.session.unlock(PASS).unwrap();
+        assert_eq!(
+            host.session.search("Saved CLI credential").unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn cli_closed_connection_after_rotation_posts_a_warning_without_the_token() {
+        use std::{io::Write, os::unix::net::UnixStream};
+
+        let (dir, mut host) = test_host();
+        let (agent, _old) = host.session.register_agent("Build agent").unwrap();
+        let login = proof(&host, &OwnerRequest::OpenCliSession);
+        let session = host
+            .cli
+            .new_cli_session(host.session.epoch(), &login)
+            .unwrap();
+        let path = dir.path().join("owner.sock");
+        host.cli.start(&path, &host.waker, true);
+        let mut client = UnixStream::connect(&path).unwrap();
+        let mut line = Zeroizing::new(
+            serde_json::to_vec(&Request {
+                v: OWNER_WIRE_VERSION,
+                session: Some(session),
+                command: Command::AgentRotate {
+                    agent: agent.name.clone(),
+                },
+            })
+            .unwrap(),
+        );
+        line.push(b'\n');
+        client.write_all(&line).unwrap();
+        let envelope = host
+            .cli
+            .native
+            .inbox
+            .as_ref()
+            .unwrap()
+            .recv_timeout(WAIT)
+            .unwrap();
+        let mut request_ticket = ticket(&host, envelope.reply);
+        request_ticket.live.peer = envelope.request.peer;
+        let peer = request_ticket.live.peer.clone();
+        let request = OwnerRequest::RotateToken {
+            agent_id: agent.id,
+            agent_name: agent.name,
+        };
+        let proof = proof(&host, &request);
+        complete_card(&mut host, request_ticket, request, Vec::new(), proof);
+        let saved = take_work_result(&mut host);
+        assert!(
+            matches!(&saved, WorkResult::Checked(result) if result.response.ok && result.token.is_some())
+        );
+        host.cli.native.work[0].task = Task::ready(saved);
+        drop(client);
+        let deadline = Instant::now() + WAIT;
+        while !peer.is_set() {
+            assert!(
+                Instant::now() < deadline,
+                "the socket did not see the disconnect"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        poll_work(&mut host);
+        let notices = host.notices().list();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, NoticeKind::Warning);
+        assert_eq!(
+            notices[0].text,
+            "Command line: Apassy replaced the token of Build agent, but the command did not get it. Rotate it again."
+        );
+        host.cli.stop();
+    }
+
+    fn batch_card(count: usize) -> serde_json::Value {
+        let (_dir, mut host) = test_host();
+        let desk = CardDesk::attach_panel(
+            &host,
+            Arc::new(OwnerPrompt::new(None::<fn(OwnerPromptEvent<'_>)>)),
+        );
+        desk.set_epoch(host.session.epoch());
+        let (reply, _result) = std::sync::mpsc::channel();
+        let ticket = ticket(&host, reply);
+        let variables = (0..count)
+            .map(|id| VariableBinding {
+                item_id: id as u64,
+                item_name: if id == 0 {
+                    "Credential\n0".into()
+                } else {
+                    format!("Credential {id}")
+                },
+                env_name: format!("CREDENTIAL_{id}"),
+                field: "password".into(),
+            })
+            .collect();
+        post_card(
+            &mut host,
+            ticket,
+            OwnerRequest::BindVariables { variables },
+            Vec::new(),
+            None,
+        );
+        let deadline = Instant::now() + WAIT;
+        while !desk.is_busy() {
+            poll_card(&mut host);
+            assert!(Instant::now() < deadline, "the batch card did not open");
+            thread::sleep(Duration::from_millis(5));
+        }
+        serde_json::to_value(desk.snapshot()).unwrap()["questions"][0].clone()
+    }
+
+    #[test]
+    fn cli_batch_card_names_credentials_and_variables() {
+        let card = batch_card(2);
+        let facts = card["facts"].as_array().unwrap();
+        assert!(
+            facts
+                .iter()
+                .any(|fact| fact == "Credential\\u{a}0 → CREDENTIAL_0")
+        );
+        assert!(
+            facts
+                .iter()
+                .any(|fact| fact == "Credential 1 → CREDENTIAL_1")
+        );
+    }
+
+    #[test]
+    #[ignore = "Requires the S10-02 increase to 256 card facts and manual start for large cards"]
+    fn cli_batch_card_displays_all_200_pairs_and_waits_for_a_click() {
+        let card = batch_card(MAX_BIND_VARIABLES);
+        let facts = card["facts"].as_array().unwrap();
+        for id in 0..MAX_BIND_VARIABLES {
+            let name = if id == 0 {
+                "Credential\\u{a}0".into()
+            } else {
+                format!("Credential {id}")
+            };
+            let expected = format!("{name} → CREDENTIAL_{id}");
+            assert!(
+                facts
+                    .iter()
+                    .any(|fact| fact.as_str() == Some(expected.as_str()))
+            );
+        }
+        assert_eq!(card["auto_start"], false);
+    }
+
+    fn code_request(host: &Host) -> OwnerRequest {
+        use crate::vault::{Field, ItemDraft, SecretValue};
+
+        let field = detail_field_name("OTP");
+        let slot = host.session.shared_vault();
+        let id = slot
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .add(ItemDraft {
+                title: "Synthetic code credential".into(),
+                kind: CredentialKind::Login,
+                notes: String::new(),
+                tags: Vec::new(),
+                fields: vec![
+                    Field {
+                        name: "username".into(),
+                        value: SecretValue::new("test@example.invalid".into()),
+                        secret: false,
+                    },
+                    Field {
+                        name: "password".into(),
+                        value: SecretValue::new("synthetic-login-password".into()),
+                        secret: true,
+                    },
+                    Field {
+                        name: field.clone(),
+                        value: SecretValue::new("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into()),
+                        secret: true,
+                    },
+                ],
+            })
+            .unwrap()
+            .id;
+        OwnerRequest::CliCode {
+            item_id: id,
+            field,
+            copy: true,
+        }
+    }
+
+    #[test]
+    fn cli_copy_cannot_write_after_the_vault_locks() {
+        let (_dir, mut host) = test_host();
+        let board = MemoryBoard::default();
+        let (entered, wait) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        {
+            let mut clipboard = host.cli.native.clipboard.lock().unwrap();
+            clipboard.code = CodeClipboard::with_board(Box::new(board.clone()));
+            clipboard.before_copy = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                proceed.recv_timeout(WAIT).unwrap();
+            }));
+        }
+        let (reply, result) = std::sync::mpsc::channel();
+        let ticket = ticket(&host, reply);
+        let request = code_request(&host);
+        let proof = proof(&host, &request);
+        complete_card(&mut host, ticket, request, Vec::new(), proof);
+        wait.recv_timeout(WAIT).unwrap();
+        host.lock().unwrap();
+        release.send(()).unwrap();
+        settle_work(&mut host);
+        assert_eq!(result.try_recv().unwrap().code, "vault_locked");
+        assert_eq!(board.with(|board| board.writes), 0);
+    }
+
+    struct PausedPasteboard {
+        board: MemoryBoard,
+        written: Sender<()>,
+        stop: PeerGone,
+    }
+
+    impl Pasteboard for PausedPasteboard {
+        fn write_concealed(&mut self, text: &str) -> Result<WriteIdentity, PasteboardError> {
+            let identity = self.board.write_concealed(text)?;
+            self.written.send(()).unwrap();
+            let deadline = Instant::now() + WAIT;
+            while !self.stop.is_set() {
+                assert!(
+                    Instant::now() < deadline,
+                    "shutdown did not cancel the copy"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(identity)
+        }
+
+        fn clear_if_unchanged(&mut self, identity: &WriteIdentity) -> Result<(), PasteboardError> {
+            self.board.clear_if_unchanged(identity)
+        }
+    }
+
+    #[test]
+    fn cli_quit_waits_for_a_copy_in_progress_to_clear() {
+        let (_dir, mut host) = test_host();
+        let board = MemoryBoard::default();
+        let (written, wait) = std::sync::mpsc::channel();
+        let (reply, result) = std::sync::mpsc::channel();
+        let mut ticket = ticket(&host, reply);
+        ticket.checked = true;
+        host.cli.native.checking = true;
+        host.cli.native.clipboard.lock().unwrap().code =
+            CodeClipboard::with_board(Box::new(PausedPasteboard {
+                board: board.clone(),
+                written,
+                stop: ticket.live.peer.clone(),
+            }));
+        let request = code_request(&host);
+        let proof = proof(&host, &request);
+        complete_card(&mut host, ticket, request, Vec::new(), proof);
+        wait.recv_timeout(WAIT).unwrap();
+        host.cli.stop();
+        let reply = result.try_recv().unwrap();
+        assert_eq!(reply.code, "stopped");
+        assert!(reply.message.contains("result is unknown"));
+        assert_eq!(board.with(|board| (board.writes, board.clears)), (1, 1));
+        assert!(board.with(|board| board.text.is_none()));
+    }
 
     fn tick_until(host: &mut Host, ready: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(8);

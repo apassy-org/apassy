@@ -245,7 +245,12 @@ fn status_login_item_list_code_and_lock_use_owner_socket() {
     assert!(
         matches!(card.card().action, OwnerAction::CliCode { item_id, copy: false, .. } if item_id == items[0].id)
     );
-    assert!(card.card().facts.iter().any(|fact| fact == ITEM));
+    assert!(
+        card.card()
+            .facts
+            .iter()
+            .any(|fact| fact == &format!("Credential: {ITEM}"))
+    );
     assert!(card.card().facts.iter().all(|fact| !fact.contains(SEED)));
     fixture.pass(card);
     let response = read(stream);

@@ -955,6 +955,47 @@ fn cli_remote_registration_does_not_start_the_node_for_a_new_epoch() {
     assert!(!fx.node.is_running());
 }
 
+#[test]
+fn cli_saved_remote_registration_revokes_when_the_connection_is_closed() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let (_added, mut pending) = fx
+        .node
+        .add_remote_agent_for_cli(&fx.vault, fx.broker.clone(), "CLI test", 30, epoch, || true)
+        .unwrap();
+    let (reply, connection) = std::sync::mpsc::channel();
+    drop(connection);
+    assert!(!pending.hand_over(|| reply.send(()).is_ok()));
+    drop(pending);
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        if fx.with_vault(|vault| vault.cloud_agents().unwrap().is_empty()) {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "the CLI remote agent was not revoked"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_cli_remote_revoked(&fx);
+}
+
+#[test]
+fn cli_node_stop_revokes_a_saved_remote_registration_before_handover() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let (_added, mut pending) = fx
+        .node
+        .add_remote_agent_for_cli(&fx.vault, fx.broker.clone(), "CLI test", 30, epoch, || true)
+        .unwrap();
+    fx.node.stop();
+    assert!(!pending.hand_over(|| panic!("a revoked token cannot be handed over")));
+    assert_cli_remote_revoked(&fx);
+}
+
 fn assert_cli_remote_revoked(fx: &Fixture) {
     assert!(fx.with_vault(|vault| vault.cloud_agents().unwrap().is_empty()));
     let state = fx.state();
