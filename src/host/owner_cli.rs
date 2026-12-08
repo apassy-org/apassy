@@ -2184,12 +2184,16 @@ fn accept_native(host: &mut Host, envelope: NativeEnvelope) {
     );
     let needs_digest =
         request.command.needs_session() && !matches!(request.command, Command::Logout);
-    let digest = needs_digest
-        .then(|| request.session.as_ref().map(|token| sha256(token.expose())))
-        .flatten();
+    let digest = request.session.as_ref().map(|token| sha256(token.expose()));
     let invocation = match host.prepare_cli(request) {
         Ok(invocation) => invocation,
         Err(refusal) => return reply.send(refusal.into()),
+    };
+    let session_status = matches!(&invocation.work, Work::Status(Status { valid: true, .. }));
+    let digest = if needs_digest || session_status {
+        digest
+    } else {
+        None
     };
     if maintenance && host.cli.native.maintenance {
         return reply.send(Response::error(
