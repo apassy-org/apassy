@@ -142,7 +142,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let debug = false
         #endif
         do {
-            let configuration = try CoreConfiguration.forApp(debug: debug, environment: process.environment)
+            let configuration = try CoreConfiguration.forApp(
+                debug: debug,
+                release: Bundle.main.infoDictionary?["ApassyMacUI"] as? String,
+                environment: debug ? process.environment : [:]
+            )
             return (try FFITransport(configuration: configuration), configuration.usesTemporaryData)
         } catch {
             return (UnavailableTransport(), false)

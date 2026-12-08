@@ -1,7 +1,6 @@
 # Apassy Next for Mac
 
-This SwiftUI development app implements slice S1c of [ADR 0050](../docs/adr/0050-native-mac-app.md).
-It shows the vault, credential list, and read-only credential details. This app is not released.
+Apassy Next is the SwiftUI development app for [ADR 0050](../docs/adr/0050-native-mac-app.md).
 
 The Xcode app links the `apassy-mac-core` static library. The app builds the library and reads its
 system linker flags from `crates/apassy-mac-core/build/<configuration>/link-flags.txt`.
@@ -14,6 +13,8 @@ Install XcodeGen with `brew install xcodegen`.
 Set `DEVELOPER_DIR` to your Xcode developer directory.
 The Mac owner must accept the full Xcode license once with `sudo xcodebuild -license accept`.
 Run `scripts/mac-project.sh` before you open `mac/Apassy.xcodeproj` in Xcode. Git ignores the generated project.
+Use a separate macOS account to run the test app and the smoke test. Use synthetic vault files.
+The Rust core can read model and system settings outside the temporary data directory.
 Run the commands below from the repository root.
 
 ```sh
@@ -21,9 +22,9 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 apassy_build=$(mktemp -d)
 scripts/mac-project.sh
 swift test --package-path mac/ApassyMacKit --scratch-path "$apassy_build/swiftpm"
-xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -destination 'platform=macOS' \
+xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS' \
   -derivedDataPath "$apassy_build/xcode" CODE_SIGNING_ALLOWED=NO build
-xcodebuild -project mac/Apassy.xcodeproj -scheme ApassyCoreSmoke -destination 'platform=macOS' \
+xcodebuild -project mac/Apassy.xcodeproj -scheme ApassyCoreSmoke -configuration Debug -destination 'platform=macOS' \
   -derivedDataPath "$apassy_build/xcode" CODE_SIGNING_ALLOWED=NO build
 "$apassy_build/xcode/Build/Products/Debug/ApassyCoreSmoke"
 ```
@@ -36,9 +37,13 @@ If you change `mac/project.yml` or the list of app source files, run `scripts/ma
 
 ## Use a temporary vault
 
-The Debug app creates a new temporary directory for each launch and shows the subtitle "Temporary data".
-To use the same test vault across launches, set `APASSY_DEBUG_DATA_DIR` to a short absolute path for the Unix sockets.
-Release builds use the standard data directory.
+Debug builds and the Release builds from this project create a new private temporary directory at each launch.
+The app shows "Temporary data" when it uses this directory.
+A Release build uses the standard data directory at startup only if `ApassyMacUI` is `swiftui` in its `Info.plist`.
+This project leaves that key unset. The `APASSY_DEBUG_DATA_DIR` variable applies only to Debug builds.
+
+To keep a synthetic test vault between launches, use the Debug build above.
+Set `APASSY_DEBUG_DATA_DIR` to a short absolute path so that the Unix socket paths fit.
 
 ```sh
 apassy_app="$apassy_build/xcode/Build/Products/Debug/Apassy Next.app"
