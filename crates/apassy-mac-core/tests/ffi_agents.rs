@@ -906,6 +906,7 @@ fn configuration_cases(root: &Path) {
 fn invalid_settings_and_rollback(root: &Path) {
     use apassy::agent_hosts::{SetupHost, SetupPaths};
     use apassy::contracts::CredentialKind;
+    use apassy::vault::{Field, SecretValue};
 
     let home = root.join("failure-cases");
     let data = home.join("vaults");
@@ -922,7 +923,11 @@ fn invalid_settings_and_rollback(root: &Path) {
             kind: CredentialKind::ApiKey,
             notes: "An unrelated credential".into(),
             tags: vec![],
-            fields: vec![],
+            fields: vec![Field {
+                name: "token".into(),
+                value: SecretValue::new("synthetic rollback fixture".into()),
+                secret: true,
+            }],
         })
         .unwrap();
     drop(vault);
