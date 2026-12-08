@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Testing
 @testable import ApassyMacKit
 
@@ -148,6 +149,36 @@ private struct AgentFixtureTransport: CoreTransport {
     await model.dismissAdd()
     #expect(!model.isAdding)
     #expect(try await core.agents().agents.count == 1)
+}
+
+@Test @MainActor func stoppingAgentsInvalidatesItsTouchCheck() async throws {
+    let core = MacCore(transport: await FakeAgents.transport(.other))
+    let model = AgentsModel(core: core, simulated: true)
+    await model.reload()
+    model.showAdd()
+    await model.startSetup()
+    await waitFor { model.ownerCheck != nil }
+
+    let check = try #require(model.ownerCheck)
+    let context = AgentCheckContext()
+    let lease = TouchCheckLease(checkID: check.checkID, context: context)
+    #expect(model.attachTouch(lease, checkID: check.checkID))
+    model.stop()
+    #expect(context.invalidated)
+    #expect(model.ownerCheck == nil)
+    await model.dismissAdd()
+}
+
+@MainActor private final class AgentCheckContext: LAContextProtocol {
+    var touchIDAuthenticationAllowableReuseDuration: Double = 0
+    var localizedFallbackTitle: String?
+    var invalidated = false
+
+    func canEvaluatePolicy(_ policy: LAPolicy, error: NSErrorPointer) -> Bool { true }
+    func evaluatePolicy(
+        _ policy: LAPolicy, localizedReason: String, reply: @escaping @Sendable (Bool, (any Error)?) -> Void
+    ) {}
+    func invalidate() { invalidated = true }
 }
 
 @MainActor private func waitFor(_ predicate: () -> Bool) async {

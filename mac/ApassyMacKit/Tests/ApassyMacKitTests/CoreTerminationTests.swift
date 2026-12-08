@@ -46,4 +46,47 @@ struct CoreTerminationTests {
             #expect(error.kind == .cancelled)
         }
     }
+
+    @Test(.timeLimit(.minutes(1)))
+    func quitRepliesAtTheDeadlineWhileCloseIsStillWaiting() async {
+        let (unblock, release) = AsyncStream<Void>.makeStream()
+        let (closeStarted, started) = AsyncStream<Void>.makeStream()
+        let (replies, reply) = AsyncStream<ContinuousClock.Instant>.makeStream()
+        let core = MacCore(transport: SlowClose(unblock: unblock, started: started))
+        let termination = CoreTermination()
+        var count = 0
+        let timeout = Duration.milliseconds(50)
+        let start = ContinuousClock.now
+
+        termination.begin(core: core, timeout: timeout, stop: {}, reply: {
+            count += 1
+            reply.yield(.now)
+        })
+        var closing = closeStarted.makeAsyncIterator()
+        _ = await closing.next()
+        var answered = replies.makeAsyncIterator()
+        if let repliedAt = await answered.next() {
+            #expect(start.duration(to: repliedAt) >= timeout)
+        } else {
+            Issue.record("Quit did not reply at the deadline.")
+        }
+        #expect(count == 1)
+        release.finish()
+    }
+}
+
+
+private struct SlowClose: CoreTransport {
+    let events = AsyncStream<String> { $0.finish() }
+    let unblock: AsyncStream<Void>
+    let started: AsyncStream<Void>.Continuation
+
+    func call(_ request: CoreRequestBytes) async throws -> String {
+        throw CoreError.unavailable
+    }
+
+    func closeForTermination() async {
+        started.yield(())
+        for await _ in unblock {}
+    }
 }

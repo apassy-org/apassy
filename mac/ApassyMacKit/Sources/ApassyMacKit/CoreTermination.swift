@@ -1,3 +1,16 @@
+import AppKit
+import CoreFoundation
+
+/// Request AppKit termination from a run-loop callback, including from async code.
+@MainActor
+public func requestQuit() {
+    let runLoop = CFRunLoopGetMain()
+    CFRunLoopPerformBlock(runLoop, RunLoop.Mode.common.rawValue as NSString) {
+        MainActor.assumeIsolated { NSApp.terminate(nil) }
+    }
+    CFRunLoopWakeUp(runLoop)
+}
+
 /// Coordinates a deferred AppKit termination reply.
 @MainActor
 public final class CoreTermination {
