@@ -5,6 +5,12 @@ struct NoticesBand: View {
     let notice: Notice
     let more: String?
     let dismiss: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var noticeFont: Font {
+        if typeSize.isAccessibilitySize { return .title3 }
+        return typeSize > .large ? .body : .callout
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -12,7 +18,7 @@ struct NoticesBand: View {
                 Icon(name: notice.kind == .warning ? "circle-alert" : "info")
                     .foregroundStyle(notice.kind == .warning ? AnyShapeStyle(Color.warningText) : AnyShapeStyle(.secondary))
                 Text(notice.text)
-                    .font(.callout)
+                    .font(noticeFont)
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .layoutPriority(1)
@@ -21,7 +27,7 @@ struct NoticesBand: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if let more {
                     Text(more)
-                        .font(.caption)
+                        .font(typeSize.isAccessibilitySize ? .callout : .caption)
                         .foregroundStyle(.secondary)
                         .fixedSize()
                 }
