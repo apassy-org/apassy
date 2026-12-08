@@ -72,6 +72,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
 
     func start() {
         isRunning = true
+        CardsRoot.panel = self
         observe()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let handled = MainActor.assumeIsolated { self?.keyEvent(event) == true }
@@ -95,6 +96,17 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
             // Summon is an explicit keyboard or menu action.
             panel.makeKey()
         }
+    }
+
+    func reloadCards() async {
+        await model.load()
+    }
+
+    func summon(activation: RequestActivation) async -> Bool {
+        guard await model.summon(activation: activation), let question = model.question else { return false }
+        update(question)
+        panel.makeKey()
+        return true
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -211,10 +223,12 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
         }
         guard model.tray.state == .answers, !model.isSending, question.kind != .unknown else { return false }
         if event.keyCode == 51, modifiers == .command { // Delete
+            if question.card?.readOnly == true { return false }
             if question.kind == .credential, panel.firstResponder is NSText { return false }
             submitAnswer(.deny, for: question)
             return true
         }
+        if question.kind == .card { return false }
         if event.keyCode == 36 || event.keyCode == 76 { // Return or keypad Enter
             if modifiers == .command {
                 return question.kind == .run && host.openProjectMenu()

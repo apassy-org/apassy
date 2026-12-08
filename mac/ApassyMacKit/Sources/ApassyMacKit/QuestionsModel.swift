@@ -16,6 +16,7 @@ public final class QuestionsModel: OwnerCheckHandling {
     @ObservationIgnored private let presence: PanelPresenceEvents?
     @ObservationIgnored private var read = 0
     @ObservationIgnored private var supportsQuestions = true
+    @ObservationIgnored private var cardSnapshot: CardSnapshot?
     @ObservationIgnored private var hidden: Set<UInt64> = []
     @ObservationIgnored private var panelShown = false
     @ObservationIgnored private var autoStarted = false
@@ -69,7 +70,8 @@ public final class QuestionsModel: OwnerCheckHandling {
     public func receiveEvent(_ json: String) async {
         struct Event: Decodable { let topics: [String] }
         guard let event = try? JSONDecoder().decode(Event.self, from: Data(json.utf8)),
-              event.topics.contains("questions") || event.topics.contains("session") else { return }
+              event.topics.contains("questions") || event.topics.contains("session") ||
+                event.topics.contains("cards") else { return }
         await load()
     }
 
@@ -78,8 +80,11 @@ public final class QuestionsModel: OwnerCheckHandling {
         read += 1
         let thisRead = read
         do {
+            async let cards = try? core.cards()
             let value = try await core.questions()
+            let latestCards = await cards
             guard thisRead == read, !Task.isCancelled else { return }
+            cardSnapshot = value.vault == .unlocked ? (latestCards ?? cardSnapshot) : nil
             apply(value)
             startAutomaticCheck()
         } catch CoreError.invalidInput {
@@ -101,7 +106,10 @@ public final class QuestionsModel: OwnerCheckHandling {
     private func startAutomaticCheck() -> Task<Void, Never>? {
         guard panelShown, !autoStarted, automaticSend == nil, !projectMenuOpen,
               !isSending, tray.state == .answers, tray.attempt == nil,
-              let question, question.kind == .run, question.answers.once else { return nil }
+              let question, question.answers.once else { return nil }
+        if question.kind != .run {
+            guard let card = question.card, card.autoStart, !card.readOnly, card.choices.count < 2 else { return nil }
+        }
         autoStarted = true
         let task = Task {
             await send(.once, question: question, scope: nil, automatic: true)
@@ -125,15 +133,47 @@ public final class QuestionsModel: OwnerCheckHandling {
         }
     }
 
-    public func answer(_ answer: QuestionAnswer, scope: AnswerScope? = nil, for target: Question? = nil) async {
-        guard let question = target ?? question, question.kind != .unknown else { return }
+    @discardableResult
+    public func summon(activation: RequestActivation) async -> Bool {
+        guard let id = activation.id else { return false }
+        await load()
+        let target = waiting.first { question in
+            switch activation.kind {
+            case .run: question.kind == .run && question.id == id
+            case .credential: question.kind == .credential && question.notificationKey == id
+            case .remote: question.card?.source == .remote && question.notificationKey == id
+            default: false
+            }
+        }
+        guard let target else { return false }
+        hidden.removeAll()
+        if question?.id != target.id {
+            show(target)
+            await pendingCancellation?.value
+        }
+        return true
+    }
+
+    public func answer(
+        _ answer: QuestionAnswer, scope: AnswerScope? = nil, choice: Int? = nil, for target: Question? = nil
+    ) async {
+        guard let question = target ?? question, question.kind != .unknown,
+              question.card?.readOnly != true else { return }
         switch answer {
         case .deny: break
-        case .once: guard question.kind == .run, question.answers.once else { return }
+        case .once:
+            guard question.kind == .run || question.kind == .card, question.answers.once else { return }
+            if let card = question.card {
+                if let choice {
+                    guard card.choices.indices.contains(choice) else { return }
+                } else if card.choices.count > 1 {
+                    return
+                }
+            }
         case .inProject: guard question.kind == .run, scope.map(scopes.contains) == true else { return }
         case .save, .useExisting: return
         }
-        await submitAnswer(answer, question: question, scope: scope)
+        await submitAnswer(answer, question: question, scope: scope, choice: choice)
     }
 
     public func answerCredential(_ question: Question, values: [SecretInput]) async {
@@ -159,7 +199,7 @@ public final class QuestionsModel: OwnerCheckHandling {
     }
 
     private func submitAnswer(
-        _ answer: QuestionAnswer, question: Question, scope: AnswerScope? = nil,
+        _ answer: QuestionAnswer, question: Question, scope: AnswerScope? = nil, choice: Int? = nil,
         credential: CredentialSubmission? = nil
     ) async {
         guard current(question), !isSending, tray.state == .answers else { return }
@@ -171,7 +211,7 @@ public final class QuestionsModel: OwnerCheckHandling {
             await automaticSend?.value
         }
         if current(question), tray.state == .answers {
-            await send(answer, question: question, scope: scope, automatic: false, credential: credential)
+            await send(answer, question: question, scope: scope, automatic: false, choice: choice, credential: credential)
         }
         isSending = false
         await startAutomaticCheck()?.value
@@ -206,10 +246,9 @@ public final class QuestionsModel: OwnerCheckHandling {
     public func handle(_ event: OwnerCheckEvent) {
         switch event {
         case .check(let check):
-            guard check.subject == "question" || check.subject == "credential" else { return }
+            guard ["question", "credential", "card"].contains(check.subject) else { return }
             if let question, check.question == question.id {
-                let subject = question.kind == .credential ? "credential" : "question"
-                guard check.subject == subject else {
+                guard check.subject == question.ownerSubject else {
                     queueCancellation(check)
                     return
                 }
@@ -315,7 +354,7 @@ public final class QuestionsModel: OwnerCheckHandling {
 
     private func send(
         _ answer: QuestionAnswer, question: Question, scope: AnswerScope?, automatic: Bool,
-        credential: CredentialSubmission? = nil
+        choice: Int? = nil, credential: CredentialSubmission? = nil
     ) async {
         guard current(question), !automatic || (!isSending && !projectMenuOpen) else { return }
         cancelCurrentCheck()
@@ -328,7 +367,7 @@ public final class QuestionsModel: OwnerCheckHandling {
             startingAnswer = true
             let reply = try await sendAnswer(
                 answer, question: question, scope: scope, automatic: automatic,
-                replacingAttempt: replacingAttempt, credential: credential
+                replacingAttempt: replacingAttempt, choice: choice, credential: credential
             )
             startingAnswer = false
             let early = earlyCheck
@@ -369,7 +408,7 @@ public final class QuestionsModel: OwnerCheckHandling {
 
     private func sendAnswer(
         _ answer: QuestionAnswer, question: Question, scope: AnswerScope?, automatic: Bool,
-        replacingAttempt: Bool, credential: CredentialSubmission?
+        replacingAttempt: Bool, choice: Int?, credential: CredentialSubmission?
     ) async throws -> QuestionAnswerReply {
         defer { replacedAttempt = nil }
         // Rust clears the previous attempt on its worker after accepting cancellation.
@@ -384,7 +423,11 @@ public final class QuestionsModel: OwnerCheckHandling {
                 switch credential {
                 case .save(let values): return try await core.saveCredential(for: question, values: values)
                 case .link(let item): return try await core.linkCredential(for: question, item: item)
-                case nil: return try await core.questionAnswer(question, answer: answer, scope: scope, auto: automatic)
+                case nil:
+                    if question.kind == .card {
+                        return try await core.answerCard(id: question.id, answer: answer, choice: choice, automatic: automatic)
+                    }
+                    return try await core.questionAnswer(question, answer: answer, scope: scope, auto: automatic)
                 }
             } catch CoreError.busy where answer != .save && (replacingAttempt || automatic) && delay < 400 {
                 continue
@@ -427,15 +470,23 @@ public final class QuestionsModel: OwnerCheckHandling {
 
     private func apply(_ value: QuestionSnapshot) {
         let previousIDs = Set(waiting.map(\.id))
-        waiting = value.questions
+        let cards = (cardSnapshot?.questions ?? []).map { Question(card: $0) }
+        let queue = value.questions + cards
+        waiting = queue.enumerated().map { index, entry in
+            var question = entry
+            question.position = index + 1
+            question.count = queue.count
+            return question
+        }
+        let displayedAttempt = question?.kind == .card ? cardSnapshot?.attempt : value.attempt
         let now = Date()
         deadlines = Dictionary(waiting.map {
             ($0.id, now.addingTimeInterval(TimeInterval($0.secondsLeft)))
         }, uniquingKeysWith: { first, _ in first })
         hidden.formIntersection(waiting.map(\.id))
-        let arrival = waiting.first { !previousIDs.contains($0.id) }
+        let hasArrival = waiting.contains { !previousIDs.contains($0.id) }
 
-        if let attempt = value.attempt, tray.update(attempt) {
+        if let attempt = displayedAttempt, tray.update(attempt) {
             releaseTouch(nil)
             if attempt.state == .success {
                 holdResult()
@@ -446,17 +497,15 @@ public final class QuestionsModel: OwnerCheckHandling {
         if hold != nil { return }
 
         guard let shown = question else {
-            if let next = arrival ?? waiting.first(where: { !hidden.contains($0.id) }) {
-                hidden.removeAll()
-                show(next)
-            }
+            if hasArrival { hidden.removeAll() }
+            show(waiting.first(where: { !hidden.contains($0.id) }))
             return
         }
         if let updated = waiting.first(where: { $0.id == shown.id }) {
             question = updated
             if updated.view != shown.view || updated.waitingForUnlock != shown.waitingForUnlock {
                 show(updated)
-            } else if !startingAnswer, let attempt = tray.attempt, value.attempt?.id != attempt {
+            } else if !startingAnswer, let attempt = tray.attempt, displayedAttempt?.id != attempt {
                 cancelCurrentCheck()
                 tray.reset()
             }
@@ -465,8 +514,9 @@ public final class QuestionsModel: OwnerCheckHandling {
 
         let closed = value.closed.first { $0.id == shown.id }
         // The queue can close before the answer call returns or the worker records success.
-        if closed?.kind == .answeredHere, tray.answer != nil,
-           startingAnswer || (value.attempt?.id == tray.attempt && value.attempt?.state == .checking) {
+        if value.vault != .locked, closed?.kind == .answeredHere || shown.kind == .card,
+           tray.answer != nil,
+           startingAnswer || (displayedAttempt?.id == tray.attempt && displayedAttempt?.state == .checking) {
             return
         }
         cancelCurrentCheck()

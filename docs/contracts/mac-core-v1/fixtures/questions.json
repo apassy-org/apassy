@@ -9,6 +9,7 @@
         "questions": [{
           "id": 4503599627370497,
           "kind": "credential",
+          "notification_key": 1,
           "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
           "position": 1,
           "count": 1,
