@@ -14,7 +14,7 @@ use apassy::host::cards::{CardEnd, FakeCard, FakeCardDesk};
 use apassy::owner::client;
 use apassy::owner::owner_store::detail_field_name;
 use apassy::owner::wire::{
-    Command, Data, OWNER_WIRE_VERSION, Request, Response, SecretText, VaultState,
+    Command, Data, OWNER_WIRE_VERSION, Request, Response, SecretText, VariableInput, VaultState,
 };
 use apassy::vault::{Field, ItemDraft, SecretValue, Vault};
 use apassy_mac_core::{ApassyMac, apassy_mac_call, apassy_mac_free, apassy_mac_free_string};
@@ -272,6 +272,26 @@ fn status_login_item_list_code_and_lock_use_owner_socket() {
         fixture.send(Some(&session), list()).code,
         "session_required"
     );
+}
+
+#[test]
+fn cli_oversized_binding_batch_is_refused_before_a_card() {
+    let fixture = Fixture::new();
+    let session = fixture.login();
+    let variables = (0..201)
+        .map(|item_id| VariableInput {
+            item_id,
+            name: format!("CREDENTIAL_{item_id}"),
+        })
+        .collect();
+    let reply = fixture.send(Some(&session), Command::ItemBindVariables { variables });
+    assert!(!reply.ok);
+    assert_eq!(reply.code, "invalid_input");
+    assert_eq!(
+        reply.message,
+        "Split the batch into groups of at most 200 variables."
+    );
+    assert!(fixture.cards.pending().is_none());
 }
 
 #[test]

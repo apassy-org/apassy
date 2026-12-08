@@ -1370,7 +1370,7 @@ impl CliService {
         }
         if variables.len() > MAX_BIND_VARIABLES {
             return Err(invalid(format!(
-                "Bind at most {MAX_BIND_VARIABLES} variables at one time."
+                "Split the batch into groups of at most {MAX_BIND_VARIABLES} variables."
             )));
         }
         let session = &self.session;
