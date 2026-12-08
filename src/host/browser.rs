@@ -29,6 +29,8 @@
 //! socket watches the peer while the dialog is open: when the browser hangs up, the
 //! dialog closes, and a late check signs and fills nothing. The proof names the origin
 //! from the client data, the relying party, the credential, the hash, and the request.
+//! The native service hands over each approved answer inside the vault session's
+//! delivery fence. A lock after this handover does not call the answer back.
 
 #[cfg(feature = "desktop")]
 use super::passkey_socket::PasskeyDone;
@@ -56,6 +58,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use super::cards::{Card, CardChoice, CardEnd, CardTicket};
+use super::notices::{NoticeKind, NoticePoster};
 use super::task::{Task, TaskPoll};
 use super::{Host, Topic, Waker, service_inbox::ServiceInbox};
 use crate::broker::approvals::LocalWindowSource;
@@ -399,6 +402,8 @@ pub(crate) struct BrowserTicket {
     /// True only for a new extension gesture on a peer-checked connection.
     pub(crate) trusted_gesture: bool,
     pub(crate) delivery_fence: Option<crate::broker::approvals::OwnerDeliveryFence>,
+    vault_delivery: Option<crate::vault::DeliveryFence>,
+    notices: Option<NoticePoster>,
     /// After this time the socket no longer waits for the answer.
     pub(crate) deadline: Instant,
     /// The password of a save. It is erased when the ticket drops.
@@ -421,6 +426,8 @@ impl BrowserTicket {
             reply: Some(reply),
             trusted_gesture: false,
             delivery_fence: None,
+            vault_delivery: None,
+            notices: None,
             deadline: Instant::now() + owner_socket::REPLY_TIMEOUT.saturating_sub(TICKET_MARGIN),
             secret: None,
             gone,
@@ -453,11 +460,20 @@ impl BrowserTicket {
 
     /// Send the answer. False when nobody waits for it any more.
     pub(crate) fn send(mut self, response: Response) -> bool {
-        if response.ok
-            && (!self.is_live() || self.delivery_fence.as_ref().is_some_and(|f| !f.valid()))
-        {
-            return false;
+        if response.ok {
+            if !self.is_live() || self.delivery_fence.as_ref().is_some_and(|f| !f.valid()) {
+                return false;
+            }
+            if let Some(fence) = self.vault_delivery.take() {
+                return fence
+                    .deliver(|| self.is_live() && self.send_to_connection(response))
+                    .unwrap_or(false);
+            }
         }
+        self.send_to_connection(response)
+    }
+
+    fn send_to_connection(&mut self, response: Response) -> bool {
         self.reply
             .take()
             .is_some_and(|reply| reply.send(response).is_ok())
@@ -1377,6 +1393,42 @@ fn card_choices(op: &CheckedOp, request: &OwnerRequest) -> Vec<CardChoice> {
         .collect()
 }
 
+fn card_facts(request: &OwnerRequest) -> Vec<String> {
+    let origin = match request {
+        OwnerRequest::FillLogin {
+            item_name,
+            username,
+            ..
+        } => {
+            return vec![format!(
+                "Fill the login \"{item_name}\" ({username}). The page gets the username and password once."
+            )];
+        }
+        OwnerRequest::UpdateLogin { origin, .. }
+        | OwnerRequest::SaveLogin { origin, .. }
+        | OwnerRequest::CreateLogin { origin, .. }
+        | OwnerRequest::FillCode { origin, .. } => Some(origin.as_str()),
+        OwnerRequest::SignPasskey { request, .. } | OwnerRequest::CreatePasskey { request, .. } => {
+            request.origin.as_deref()
+        }
+        _ => None,
+    };
+    let Some(mut reason) = request.service_reason() else {
+        return Vec::new();
+    };
+    // The panel shows the verified origin as its own row.
+    if let Some(origin) = origin {
+        let prefix = format!("For {origin}: ");
+        if reason.starts_with(&prefix) {
+            reason.replace_range(..prefix.len(), "");
+            if let Some(first) = reason.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+        }
+    }
+    vec![reason]
+}
+
 fn start_check(
     host: &mut Host,
     op: CheckedOp,
@@ -1410,7 +1462,7 @@ fn start_check(
     else {
         return;
     };
-    let mut facts: Vec<_> = request.service_reason().into_iter().collect();
+    let mut facts = card_facts(&request);
     if let Some(note) = ticket.remote_control_note() {
         facts.push(note.to_owned());
     }
@@ -1558,7 +1610,7 @@ fn poll_check(host: &mut Host) {
                     grant.binding = binding;
                     // Do not install a grant whose requester has already left.
                     if ticket.send(Response::ok(
-                        "Answer Allow or Dismiss in Apassy.",
+                        "Browser debugging permission is active.",
                         Data::None,
                     )) {
                         host.browser.bypass = Some(grant);
@@ -1577,7 +1629,7 @@ fn complete_native(
     mut worker: OwnerWorker,
     action: OwnerAction,
     proof: OwnerProof,
-    ticket: BrowserTicket,
+    mut ticket: BrowserTicket,
     epoch: [u8; 32],
 ) -> BrowserCompletion {
     let mut completion = BrowserCompletion {
@@ -1589,8 +1641,13 @@ fn complete_native(
     if !ticket.is_live() {
         return completion;
     }
+    let Ok(fence) = worker.with_vault(crate::vault::Vault::delivery_fence) else {
+        return completion;
+    };
+    ticket.vault_delivery = Some(fence);
+    let notices = ticket.notices.take();
     let mut ticket = Some(ticket);
-    browser_ops::finish_operation(
+    let notice = browser_ops::finish_operation(
         &mut worker,
         &mut op,
         &action,
@@ -1622,6 +1679,13 @@ fn complete_native(
             delivered
         },
     );
+    if let Some(notices) = notices {
+        let (kind, text) = match notice {
+            browser_ops::OperationNotice::Info(text) => (NoticeKind::Info, text),
+            browser_ops::OperationNotice::Warning(text) => (NoticeKind::Warning, text),
+        };
+        notices.post("browser", kind, text);
+    }
     completion
 }
 
@@ -1709,7 +1773,10 @@ fn dispatch_native(host: &mut Host, dispatch: Dispatch) {
                 (host.waker)(Topic::Cards);
             }
         }
-        Dispatch::Prepare { command, ticket } => {
+        Dispatch::Prepare {
+            command,
+            mut ticket,
+        } => {
             if host.browser.intake.len() >= BrowserWire::MAX_CONNECTIONS {
                 busy(ticket);
                 return;
@@ -1729,6 +1796,7 @@ fn dispatch_native(host: &mut Host, dispatch: Dispatch) {
             let Ok(worker) = host.session.worker() else {
                 return;
             };
+            ticket.notices = Some(host.notices().at_epoch());
             let window_generation = host.session.owner_window.generation();
             host.browser.intake.push(Task::spawn_waking(
                 &host.waker,
@@ -1924,9 +1992,332 @@ mod service_tests {
     use crate::broker::approvals::owner_window::LifecycleProbe;
     use crate::broker::approvals::{CheckMethod, OwnerFrequency};
     use crate::browser::webauthn::encode_bytes;
+    use crate::host::cards::{CardAnswer, CardDesk};
+    use crate::host::owner_prompt::{OwnerPrompt, OwnerPromptEvent, PromptOutcome};
+    use serde_json::{Value, json};
     use std::sync::{Arc, Mutex, mpsc};
 
     const WAIT: Duration = Duration::from_secs(8);
+
+    struct FillFixture {
+        host: Host,
+        item: u64,
+        desk: CardDesk,
+        prompt: Arc<OwnerPrompt>,
+        events: mpsc::Receiver<Value>,
+        dir: tempfile::TempDir,
+    }
+
+    impl FillFixture {
+        fn new() -> Self {
+            use crate::contracts::CredentialKind;
+            use crate::vault::{Field, ItemDraft, SecretValue, Vault};
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.db");
+            let passphrase = "synthetic browser fill passphrase";
+            let mut vault = Vault::create(&path, passphrase).unwrap();
+            vault.unlock(passphrase).unwrap();
+            let item = vault
+                .add(ItemDraft {
+                    title: "Test browser login".into(),
+                    kind: CredentialKind::Login,
+                    notes: String::new(),
+                    tags: Vec::new(),
+                    fields: vec![
+                        Field {
+                            name: "username".into(),
+                            value: SecretValue::new("test-browser-user".into()),
+                            secret: false,
+                        },
+                        Field {
+                            name: "password".into(),
+                            value: SecretValue::new("synthetic browser password".into()),
+                            secret: true,
+                        },
+                        Field {
+                            name: "website".into(),
+                            value: SecretValue::new("https://example.com".into()),
+                            secret: false,
+                        },
+                    ],
+                })
+                .unwrap()
+                .id;
+            drop(vault);
+            let mut host = Host::idle();
+            host.session.open_file(&path).unwrap();
+            host.session.unlock(passphrase).unwrap();
+            let (_, inbox) = mpsc::channel();
+            host.browser.inbox = Some(ServiceInbox::new(inbox, true));
+            let (send, events) = mpsc::channel();
+            let prompt = Arc::new(OwnerPrompt::new(Some(
+                move |event: OwnerPromptEvent<'_>| {
+                    let _ = send.send(serde_json::to_value(event).unwrap());
+                },
+            )));
+            let desk = CardDesk::attach_panel(&host, Arc::clone(&prompt));
+            desk.set_epoch(host.session.epoch());
+            Self {
+                dir,
+                host,
+                item,
+                desk,
+                prompt,
+                events,
+            }
+        }
+
+        fn fill(&mut self, trusted: bool) -> mpsc::Receiver<Response> {
+            let packet = json!({
+                "v":1,"cmd":"fill","url":"https://example.com","item":self.item,
+                "trusted_gesture":trusted,"owner_window_host":1
+            });
+            let request = BrowserWire::parse(packet.to_string().as_bytes()).unwrap();
+            request
+                .peer_checked
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let (reply, result) = mpsc::channel();
+            let dispatch = self.host.browser.receive(Envelope { request, reply });
+            dispatch_native(&mut self.host, dispatch);
+            result
+        }
+
+        fn card(&mut self) -> Value {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                service_tick(&mut self.host);
+                let snapshot = serde_json::to_value(self.desk.snapshot()).unwrap();
+                if let Some(card) = snapshot["questions"].get(0) {
+                    return card.clone();
+                }
+                assert!(Instant::now() < deadline, "Expected a browser fill card.");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn event(&self, kind: &str) -> Value {
+            let event = self.events.recv_timeout(WAIT).unwrap();
+            assert_eq!(event["type"], kind);
+            event
+        }
+
+        fn approve(&self, card: &Value) {
+            self.desk
+                .answer_with_choice(
+                    self.host.owner_gate(),
+                    card["id"].as_u64().unwrap(),
+                    CardAnswer::Allow,
+                    None,
+                    true,
+                )
+                .unwrap();
+            let check = self.event("check");
+            assert_eq!(check["subject"], "card");
+            assert_eq!(check["method"], "touch_id");
+            assert!(
+                self.prompt
+                    .finish(check["check_id"].as_str().unwrap(), PromptOutcome::Passed)
+            );
+        }
+
+        fn answer(&mut self, reply: mpsc::Receiver<Response>) -> Response {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                service_tick(&mut self.host);
+                assert!(
+                    !self.desk.is_busy(),
+                    "A second browser card opened without a new owner check."
+                );
+                match reply.recv_timeout(Duration::from_millis(5)) {
+                    Ok(response) => return response,
+                    Err(mpsc::RecvTimeoutError::Timeout) => assert!(Instant::now() < deadline),
+                    Err(err) => panic!("Browser reply stopped: {err}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn browser_card_opens_the_five_minute_window_for_the_next_fill() {
+        let mut fixture = FillFixture::new();
+        let window = fixture.host.session.owner_window.clone();
+        window.configure(OwnerFrequency::FiveMinutes);
+        window.observe(true);
+        let epoch = fixture.host.session.epoch().unwrap();
+        assert!(!window.covers(epoch));
+
+        let first = fixture.fill(true);
+        let card = fixture.card();
+        assert_eq!(card["source"], "browser");
+        assert_eq!(card["rows"][0]["value"], "https://example.com");
+        assert_eq!(card["rows"][0]["kind"], "origin");
+        assert_eq!(card["warnings"].as_array().unwrap().len(), 1);
+        assert!(!card["facts"][0].as_str().unwrap().contains("example.com"));
+        fixture.approve(&card);
+        // The real card path applies the deferred seed before making the ticket ready.
+        let deadline = Instant::now() + WAIT;
+        while fixture.desk.is_busy() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(fixture.answer(first).data, Data::Fill { .. }));
+        assert!(window.covers(epoch));
+
+        let second = fixture.fill(true);
+        assert!(matches!(fixture.answer(second).data, Data::Fill { .. }));
+        assert!(fixture.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn browser_session_read_during_a_worker_proof_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut fixture = FillFixture::new();
+        let window = fixture.host.session.owner_window.clone();
+        let (entered, probe_started) = mpsc::sync_channel(1);
+        let (read_started, measure) = mpsc::channel();
+        let measure = Mutex::new(measure);
+        let count = AtomicUsize::new(0);
+        window.set_probe(LifecycleProbe(Arc::new(move || {
+            // The first probe seeds the window, the second makes the reusable
+            // proof, and the third checks it in the vault operation.
+            if count.fetch_add(1, Ordering::SeqCst) == 2 {
+                let _ = entered.send(());
+                if measure.lock().unwrap().recv_timeout(WAIT).is_err() {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            true
+        })));
+        window.configure(OwnerFrequency::FiveMinutes);
+        window.observe(true);
+        let epoch = fixture.host.session.epoch().unwrap();
+        window.seed(epoch, CheckMethod::TouchId, window.generation());
+
+        let reply = fixture.fill(true);
+        let deadline = Instant::now() + WAIT;
+        while probe_started.try_recv().is_err() {
+            service_tick(&mut fixture.host);
+            assert!(
+                Instant::now() < deadline,
+                "The worker did not check its proof."
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let host = Mutex::new(&fixture.host);
+        let started = Instant::now();
+        read_started.send(()).unwrap();
+        {
+            // The session op takes the Host mutex and reads the vault lock state.
+            let host = host.lock().unwrap();
+            assert!(host.session().location().is_some());
+            assert!(!host.session().is_locked());
+        }
+        let elapsed = started.elapsed();
+        eprintln!("Browser session state read during a 25 ms proof probe: {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(200));
+        assert!(matches!(fixture.answer(reply).data, Data::Fill { .. }));
+    }
+
+    #[test]
+    fn browser_handoff_uses_the_captured_vault_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = crate::vault::Vault::create(
+            &dir.path().join("fence.db"),
+            "synthetic handover passphrase",
+        )
+        .unwrap();
+        vault.unlock("synthetic handover passphrase").unwrap();
+        let (send, receive) = mpsc::channel();
+        let mut ticket = BrowserTicket::new(send, None);
+        ticket.vault_delivery = Some(vault.delivery_fence());
+        vault.lock().unwrap();
+        vault.unlock("synthetic handover passphrase").unwrap();
+
+        assert!(!ticket.send(Response::ok("Expected to be cancelled", Data::None)));
+        assert_eq!(receive.recv_timeout(WAIT).unwrap().code, "cancelled");
+    }
+
+    #[test]
+    fn browser_fill_gets_a_card_during_an_automatic_question_check() {
+        use crate::broker::approvals::{ApprovalOutcome, PendingRun, QuestionInfo};
+        use crate::host::engine::BrokerState;
+        use crate::host::questions::{AnswerRequest, QuestionAnswer, QuestionDesk};
+
+        let mut fixture = FillFixture::new();
+        let socket = fixture.dir.path().join("broker").join("broker.sock");
+        fixture.host.broker = BrokerState::Running(
+            crate::broker::start_with(
+                fixture.host.session.shared_vault(),
+                &socket,
+                crate::broker::BrokerOptions::with_tls(
+                    crate::broker::http::TlsClient::platform().unwrap(),
+                ),
+            )
+            .unwrap(),
+        );
+        let queue = fixture.host.approvals().unwrap();
+        let (send, added) = mpsc::channel();
+        queue.watch(move || {
+            let _ = send.send(());
+        });
+        let questions = QuestionDesk::new(&fixture.host, Arc::clone(&fixture.prompt));
+        let waiting = Arc::clone(&queue);
+        let waiter = std::thread::spawn(move || {
+            waiting.wait_for(
+                PendingRun {
+                    id: 0,
+                    agent: "Test agent".into(),
+                    command: vec!["/usr/bin/true".into()],
+                    cwd: String::new(),
+                    env_names: Vec::new(),
+                    purpose: String::new(),
+                    risk: String::new(),
+                    user_request: String::new(),
+                    request_source: String::new(),
+                    agent_request: String::new(),
+                    remember: None,
+                    question: QuestionInfo::default(),
+                },
+                WAIT,
+                || true,
+            )
+        });
+        added.recv_timeout(WAIT).unwrap();
+        let snapshot = questions.questions(&fixture.host);
+        let question = &snapshot["questions"][0];
+        let id = question["id"].as_u64().unwrap();
+        questions
+            .answer(
+                &fixture.host,
+                AnswerRequest {
+                    id,
+                    view: question["view"].as_str().unwrap(),
+                    answer: QuestionAnswer::Once,
+                    scope: None,
+                    automatic: true,
+                    values: Vec::new(),
+                    item: None,
+                },
+            )
+            .unwrap();
+        let check = fixture.event("check");
+        assert_eq!(check["subject"], "question");
+        assert_eq!(check["method"], "touch_id");
+
+        let reply = fixture.fill(false);
+        let card = fixture.card();
+        assert_eq!(card["source"], "browser");
+        assert_eq!(card["priority"], true);
+        assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(fixture.event("cancel")["check_id"], check["check_id"]);
+        assert!(queue.pending().iter().any(|run| run.id == id));
+
+        queue.invalidate_all();
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Invalidated);
+    }
 
     #[test]
     fn unverified_browser_save_never_reaches_a_card() {

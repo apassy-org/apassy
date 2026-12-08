@@ -272,6 +272,22 @@ fn save_update_and_code() {
         "username":"second","password":PASSWORD
     }));
     assert!(matches!(saved.data, Data::Saved { item: saved } if saved != item));
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let notices = client.call(json!({"op":"notices"}));
+        if notices["notices"].as_array().unwrap().iter().any(|notice| {
+            notice["source"] == "browser"
+                && notice["kind"] == "info"
+                && notice["text"] == "The login \"Second login\" is saved."
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Expected the browser save notice."
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let generated = client.approve(json!({
         "v":1,"cmd":"create","url":ORIGIN,"title":"Generated login","username":"generated",
         "length":20,"symbols":true

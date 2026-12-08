@@ -27,8 +27,8 @@ use crate::contracts::CredentialKind;
 use crate::owner::model::{ItemDraft, ModelError, ModelResult};
 use crate::owner::wire::SecretText;
 use crate::vault::{
-    ItemDetails, PasskeyAssertion, PasskeyCreate, PasskeyCreated, PasskeyError, PasskeyInfo, Vault,
-    VaultErrorKind, custom_detail_label,
+    ItemDetails, ItemSummary, PasskeyAssertion, PasskeyCreate, PasskeyCreated, PasskeyError,
+    PasskeyInfo, Vault, VaultErrorKind, custom_detail_label,
 };
 
 /// One login that may go to a page. It has no secret value.
@@ -373,22 +373,19 @@ impl OwnerSession {
 
     /// Every login that may go to `page`, by title.
     fn all_logins_for_page(&self, page: &Page) -> ModelResult<Vec<PageLogin>> {
-        let vault = self.unlocked()?;
-        let mut found = Vec::new();
-        for summary in vault.search("").map_err(map_err)? {
-            if summary.kind != CredentialKind::Login {
-                continue;
-            }
-            if let Some(username) = fillable(&vault, summary.id, page)? {
-                let details = vault.details(summary.id).map_err(map_err)?;
-                found.push(PageLogin {
-                    id: summary.id,
-                    title: summary.title,
-                    username,
-                    has_totp: !code_fields(&vault, &details)?.is_empty(),
-                });
-            }
-        }
+        let mut found = if self.worker_epoch.is_some() {
+            // Read one login at a time. A large vault must leave the slot free for
+            // lock and session operations between reads. Each read checks the epoch.
+            let summaries = self.unlocked()?.search("").map_err(map_err)?;
+            page_login_rows(summaries, |id| {
+                let vault = self.unlocked()?;
+                page_login_row(&vault, id, page)
+            })?
+        } else {
+            let vault = self.unlocked()?;
+            let summaries = vault.search("").map_err(map_err)?;
+            page_login_rows(summaries, |id| page_login_row(&vault, id, page))?
+        };
         found.sort_by(|a, b| {
             a.title
                 .to_lowercase()
@@ -401,14 +398,7 @@ impl OwnerSession {
     /// Login `id` when it may go to `page`. `no_match` for another item.
     pub fn page_login(&self, id: u64, page: &Page) -> ModelResult<PageLogin> {
         let vault = self.unlocked()?;
-        let username = fillable(&vault, id, page)?.ok_or_else(no_match)?;
-        let details = vault.details(id).map_err(map_err)?;
-        Ok(PageLogin {
-            id,
-            has_totp: !code_fields(&vault, &details)?.is_empty(),
-            title: details.summary.title,
-            username,
-        })
+        page_login_row(&vault, id, page)?.ok_or_else(no_match)
     }
 
     /// The username and the password of login `id` for `page`, after the owner check for
@@ -823,6 +813,34 @@ impl super::OwnerWorker {
         fn system_code(rid: &str, id: u64, field: &str, proof: OwnerProof) -> OtpCode;
         fn record_fill(id: u64, origin: &str) -> ();
     }
+}
+
+fn page_login_rows(
+    summaries: Vec<ItemSummary>,
+    mut read: impl FnMut(u64) -> ModelResult<Option<PageLogin>>,
+) -> ModelResult<Vec<PageLogin>> {
+    let mut found = Vec::new();
+    for summary in summaries {
+        if summary.kind == CredentialKind::Login
+            && let Some(login) = read(summary.id)?
+        {
+            found.push(login);
+        }
+    }
+    Ok(found)
+}
+
+fn page_login_row(vault: &Vault, id: u64, page: &Page) -> ModelResult<Option<PageLogin>> {
+    let Some(username) = fillable(vault, id, page)? else {
+        return Ok(None);
+    };
+    let details = vault.details(id).map_err(map_err)?;
+    Ok(Some(PageLogin {
+        id,
+        has_totp: !code_fields(vault, &details)?.is_empty(),
+        title: details.summary.title,
+        username,
+    }))
 }
 
 /// The username of item `id` when it may go to `page`: a login with a password, not

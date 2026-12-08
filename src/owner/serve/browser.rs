@@ -1145,6 +1145,38 @@ pub(crate) fn complete(
                 .is_some_and(|reply| reply.send(response).is_ok())
         },
     )
+    .text()
+}
+
+pub(crate) enum OperationNotice {
+    Info(String),
+    Warning(String),
+}
+
+impl OperationNotice {
+    fn text(self) -> String {
+        match self {
+            Self::Info(text) | Self::Warning(text) => text,
+        }
+    }
+}
+
+fn record_fill(
+    session: &mut impl BrowserWrite,
+    client: BrowserClient,
+    item: u64,
+    page: &Page,
+    message: String,
+) -> OperationNotice {
+    let result = session.record_fill(item, &page.origin());
+    match (client, result) {
+        #[cfg(feature = "host")]
+        (BrowserClient::App, Err(error)) => OperationNotice::Warning(format!(
+            "{message} The history did not save it: {}",
+            error.message
+        )),
+        _ => OperationNotice::Info(message),
+    }
 }
 
 pub(crate) fn finish_operation(
@@ -1154,7 +1186,8 @@ pub(crate) fn finish_operation(
     proof: crate::broker::approvals::OwnerProof,
     client: BrowserClient,
     mut send: impl FnMut(Response) -> bool,
-) -> String {
+) -> OperationNotice {
+    use OperationNotice::{Info, Warning};
     let refused =
         |send: &mut dyn FnMut(Response) -> bool, op: &BrowserOp, code: &str, message: String| {
             let code = match (client, op, code) {
@@ -1174,7 +1207,7 @@ pub(crate) fn finish_operation(
                 _ => "refused",
             };
             send(Response::error(code, message.clone()));
-            format!("Refused: {message}")
+            Warning(format!("Refused: {message}"))
         };
     match op {
         BrowserOp::Fill { item, page, .. } => {
@@ -1191,12 +1224,17 @@ pub(crate) fn finish_operation(
                         },
                     ));
                     if !delivered {
-                        return "The browser stopped waiting. Nothing was filled.".to_owned();
+                        return Warning("The browser stopped waiting. Nothing was filled.".into());
                     }
-                    let _ = session.record_fill(item, &page.origin());
-                    format!(
-                        "Login values were sent to your browser for {}.",
-                        page.host()
+                    record_fill(
+                        session,
+                        client,
+                        item,
+                        &page,
+                        format!(
+                            "Login values were sent to your browser for {}.",
+                            page.host()
+                        ),
                     )
                 }
                 Err(err) => refused(&mut send, op, err.code, err.message),
@@ -1223,9 +1261,9 @@ pub(crate) fn finish_operation(
                             username,
                         },
                     )) {
-                        "The login password is updated in Apassy.".to_owned()
+                        Info("The login password is updated in Apassy.".into())
                     } else {
-                        "The password is updated in Apassy, but the browser stopped waiting for the answer.".to_owned()
+                        Warning("The password is updated in Apassy, but the browser stopped waiting for the answer.".into())
                     }
                 }
                 Err(err) => refused(&mut send, op, err.code, err.message),
@@ -1242,9 +1280,9 @@ pub(crate) fn finish_operation(
             match session.save_login(&title, &username, password, &page, proof) {
                 Ok(item) => {
                     if send(Response::ok("Saved.", Data::Saved { item })) {
-                        format!("The login \"{}\" is saved.", page_text(&title))
+                        Info(format!("The login \"{}\" is saved.", page_text(&title)))
                     } else {
-                        "The login is saved in Apassy, but the browser stopped waiting for the answer.".to_owned()
+                        Warning("The login is saved in Apassy, but the browser stopped waiting for the answer.".into())
                     }
                 }
                 Err(err) => refused(&mut send, op, err.code, err.message),
@@ -1276,16 +1314,21 @@ pub(crate) fn finish_operation(
                         },
                     ));
                     if delivered {
-                        let _ = session.record_fill(item, &page.origin());
-                        format!(
-                            "The new login \"{}\" is in Apassy and was sent to your browser.",
-                            page_text(&title)
+                        record_fill(
+                            session,
+                            client,
+                            item,
+                            &page,
+                            format!(
+                                "The new login \"{}\" is in Apassy and was sent to your browser.",
+                                page_text(&title)
+                            ),
                         )
                     } else {
-                        format!(
+                        Warning(format!(
                             "The login \"{}\" is in Apassy, but the browser stopped waiting.",
                             page_text(&title)
-                        )
+                        ))
                     }
                 }
                 Err(err) => refused(&mut send, op, err.code, err.message),
@@ -1307,10 +1350,15 @@ pub(crate) fn finish_operation(
                         },
                     ));
                     if !delivered {
-                        return "The browser stopped waiting. No code was filled.".to_owned();
+                        return Warning("The browser stopped waiting. No code was filled.".into());
                     }
-                    let _ = session.record_fill(item, &page.origin());
-                    "The one-time code is filled in your browser.".to_owned()
+                    record_fill(
+                        session,
+                        client,
+                        item,
+                        &page,
+                        "The one-time code is filled in your browser.".into(),
+                    )
                 }
                 Err(err) => refused(&mut send, op, err.code, err.message),
             }
@@ -1320,9 +1368,9 @@ pub(crate) fn finish_operation(
                 let stored = matches!(assertion.large_blob, Some(LargeBlobResult::Written(true)));
                 let delivered = send(passkey_signed(echo, &assertion));
                 match (delivered, stored) {
-                        (true, _) => "You are signed in with a passkey from Apassy.".to_owned(),
-                        (false, true) => "The browser stopped waiting. The page got no passkey. The data the page sent is stored with the passkey.".to_owned(),
-                        (false, false) => "The browser stopped waiting. The page got no passkey.".to_owned(),
+                        (true, _) => Info("You are signed in with a passkey from Apassy.".into()),
+                        (false, true) => Warning("The browser stopped waiting. The page got no passkey. The data the page sent is stored with the passkey.".into()),
+                        (false, false) => Warning("The browser stopped waiting. The page got no passkey.".into()),
                     }
             }
             Err(err) => refused(&mut send, op, err.code, err.message),
@@ -1330,9 +1378,9 @@ pub(crate) fn finish_operation(
         BrowserOp::Make { echo, .. } => match session.create_passkey(action, proof) {
             Ok(created) => {
                 if send(passkey_created(echo, &created)) {
-                    "The new passkey is saved in Apassy.".to_owned()
+                    Info("The new passkey is saved in Apassy.".into())
                 } else {
-                    "The new passkey is saved in Apassy, but the page did not get it. Remove it, or sign in and add the passkey again.".to_owned()
+                    Warning("The new passkey is saved in Apassy, but the page did not get it. Remove it, or sign in and add the passkey again.".into())
                 }
             }
             Err(err) => refused(&mut send, op, err.code, err.message),
