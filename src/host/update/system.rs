@@ -56,16 +56,16 @@ pub(crate) const PLIST_BUILD_COMMIT: &str = "ApassyBuildCommit";
 
 /// The fields of `Contents/Info.plist` that the check reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BundleInfo {
-    pub(crate) identifier: String,
-    pub(crate) version: String,
+pub struct BundleInfo {
+    pub identifier: String,
+    pub version: String,
     /// [`PLIST_BUILD_COMMIT`], when the app has it.
-    pub(crate) build_commit: Option<String>,
+    pub build_commit: Option<String>,
 }
 
 /// Where the running app is.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Location {
+pub enum Location {
     /// The app runs from `bundle` (`<bundle>/Contents/MacOS/<program>`).
     /// `writable` is true when Apassy can replace the bundle in its folder.
     Bundle { bundle: PathBuf, writable: bool },
@@ -74,8 +74,15 @@ pub(crate) enum Location {
 }
 
 /// The system calls of a check, a download, and the checks of an image.
-pub(crate) trait UpdateSystem: Send + Sync {
+pub trait UpdateSystem: Send + Sync {
     /// GET `url` over HTTPS. At most [`MAX_MANIFEST_BYTES`].
+    fn start_installer(
+        &self,
+        job: &super::install::Job,
+        exited: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), String> {
+        super::install::spawn(job, exited)
+    }
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String>;
     /// GET `url` over HTTPS into `dest`. Stop after `max_bytes`. `progress` gets
     /// the bytes so far, and returns false to stop the download.
@@ -120,7 +127,7 @@ pub(crate) trait UpdateSystem: Send + Sync {
 
 /// Why a check of an app by a tool (`codesign`, `plutil`) did not pass it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ToolError {
+pub enum ToolError {
     /// The tool ran to its end and refused the app: a signature that is not valid
     /// or not for the team, or a malformed `Info.plist` or one without a key that
     /// the check needs. The same bundle gets the same answer again.
@@ -1044,4 +1051,28 @@ mod tests {
         assert!(run(command, Duration::from_millis(300), 100).is_err());
         assert!(started.elapsed() < Duration::from_secs(4));
     }
+}
+
+#[cfg(all(target_os = "macos", not(feature = "desktop")))]
+pub(super) fn native_bundle_can_update(data_dir: &Path) -> bool {
+    if cfg!(debug_assertions) || data_dir != crate::paths::data_dir() {
+        return false;
+    }
+    let Location::Bundle { bundle, .. } = Commands.location() else {
+        return false;
+    };
+    let plist = bundle.join("Contents/Info.plist");
+    let Ok(info) = Commands.bundle_info(&bundle) else {
+        return false;
+    };
+    if info.identifier != BUNDLE_ID {
+        return false;
+    }
+    let mut command = tool("/usr/bin/plutil");
+    command
+        .args(["-extract", "ApassyMacUI", "raw", "-o", "-"])
+        .arg(plist);
+    run(command, Duration::from_secs(2), 128).is_ok_and(|output| {
+        output.ok && String::from_utf8_lossy(&output.stdout).trim() == "swiftui"
+    })
 }
