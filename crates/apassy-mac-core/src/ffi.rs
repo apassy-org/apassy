@@ -202,10 +202,16 @@ mod tests {
         let session: serde_json::Value = serde_json::from_slice(session.as_bytes()).unwrap();
         assert_eq!(session["result"]["state"], "unlocked");
         let slot = core.host.lock().unwrap().session().shared_vault();
-        assert!(slot.lock().unwrap().is_some());
+        let is_locked = || {
+            slot.lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(apassy::vault::Vault::is_locked)
+        };
+        assert!(!is_locked());
         // SAFETY: this test owns the handle. All calls on the handle have ended.
         unsafe { apassy_mac_free(Box::into_raw(Box::new(ApassyMac(core)))) };
-        assert!(slot.lock().unwrap().is_none());
+        assert!(is_locked());
     }
 
     #[test]
