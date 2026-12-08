@@ -34,17 +34,18 @@
 
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, Sender};
+#[cfg(feature = "desktop")]
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use super::{Topic, Waker};
+use super::{Host, Topic, Waker, service_inbox::ServiceInbox};
 use crate::browser::wire::{self, Command, Data, Request, Response};
 use crate::owner::model::ModelError;
 use crate::owner::socket::{
     self as owner_socket, LineWire, OwnerSocket, PeerGone, PeerSeen, WireEnvelope,
 };
 use crate::owner::wire::SecretText;
-use crate::vault::{PasskeyAssertion, PasskeyCreated};
 
 /// A fill dialog closes this long before the socket stops waiting, so the extension
 /// gets `cancelled`, and a late check fills nothing. The deadline starts when the UI
@@ -206,7 +207,7 @@ pub(crate) struct BrowserHost {
     pub(crate) bypass_generation: u64,
     pub(crate) next_debugging_deadline: Option<Instant>,
     pub(crate) socket: Option<OwnerSocket>,
-    pub(crate) inbox: Option<Receiver<WireEnvelope<BrowserWire>>>,
+    inbox: Option<ServiceInbox<WireEnvelope<BrowserWire>>>,
     /// Why the browser socket did not start.
     pub(crate) problem: Option<String>,
     /// The values of the fill that the last owner check passed.
@@ -221,9 +222,6 @@ pub(crate) struct BrowserHost {
     pub(crate) failure: Option<ModelError>,
     /// The code of the fill that the last owner check passed.
     pub(crate) code: Option<FilledCode>,
-    /// The result of the passkey check that passed, for the browser or for the macOS
-    /// passkey sheet ([`super::passkey_socket`]).
-    pub(crate) passkey: Option<Result<PasskeyDone, ModelError>>,
     /// When the extension last sent a request. Settings shows it.
     pub(crate) last_seen: Option<Instant>,
     /// macOS: the Chromium manifest of an older Apassy that Settings found and deleted,
@@ -241,20 +239,29 @@ impl BrowserHost {
         self.next_debugging_deadline = None;
     }
 
+    #[cfg(feature = "desktop")]
+    pub(crate) fn window_inbox(&self) -> Option<&Receiver<WireEnvelope<BrowserWire>>> {
+        self.inbox.as_ref()?.for_window()
+    }
+
+    #[cfg(all(feature = "desktop", test))]
+    pub(crate) fn set_test_inbox(&mut self, requests: Receiver<WireEnvelope<BrowserWire>>) {
+        self.inbox = Some(ServiceInbox::Window(requests));
+    }
+
     pub(crate) fn forget_session(&mut self) {
         self.clear_bypass();
         self.filled = None;
         self.pending = None;
         self.code = None;
-        self.passkey = None;
     }
 
-    pub(crate) fn start(&mut self, socket: &Path, waker: &Waker) {
+    pub(crate) fn start(&mut self, socket: &Path, waker: &Waker, services: bool) {
         let repaint = waker.clone();
         match owner_socket::start_line::<BrowserWire>(socket, move || repaint(Topic::Questions)) {
             Ok((handle, inbox)) => {
                 self.socket = Some(handle);
-                self.inbox = Some(inbox);
+                self.inbox = Some(ServiceInbox::new(inbox, services));
                 self.problem = None;
                 // An agent that asks for a fill ends the waits of the extension at once.
                 let wake = waker.clone();
@@ -285,7 +292,6 @@ impl BrowserHost {
             || self.saved.is_some()
             || self.updated.is_some()
             || self.code.is_some()
-            || self.passkey.is_some()
     }
     #[cfg(all(test, feature = "desktop"))]
     pub(crate) fn socket_path(&self) -> Option<&Path> {
@@ -306,15 +312,6 @@ impl BrowserHost {
         self.updated = None;
         self.failure = None;
     }
-}
-
-/// A passkey that the vault signed or made after the owner check, on its way to the
-/// ticket.
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
-pub(crate) enum PasskeyDone {
-    Signed(PasskeyAssertion),
-    Created(PasskeyCreated),
 }
 
 /// One code for the browser. The digits are erased on drop.
@@ -462,5 +459,49 @@ impl Drop for BrowserTicket {
                 "The owner check closed before it passed. Nothing was filled or updated.",
             ));
         }
+    }
+}
+
+/// The host service receives its own inbox. Refuse requests until the service has a handler.
+pub(super) fn service_tick(host: &mut Host) {
+    if let Some(inbox) = host.browser.inbox.as_ref().and_then(ServiceInbox::for_host) {
+        for envelope in inbox.try_iter() {
+            drop(envelope.request);
+            let _ = envelope.reply.send(Response::error(
+                "stopped",
+                "The browser service is unavailable. Nothing was filled.",
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn unavailable_browser_service_drops_a_queued_password() {
+        let (send, receive) = mpsc::channel();
+        let (reply, result) = mpsc::channel();
+        let mut host = Host::idle();
+        host.browser.inbox = Some(ServiceInbox::new(receive, true));
+        let request = BrowserWire::parse(
+            br#"{"v":1,"cmd":"save","url":"https://example.test","title":"Test","username":"user","password":"synthetic-browser-password"}"#,
+        )
+        .unwrap();
+        send.send(owner_socket::Envelope { request, reply })
+            .unwrap();
+
+        service_tick(&mut host);
+        let response = result.try_recv().unwrap();
+        assert_eq!(response.code, "stopped");
+        assert!(
+            !serde_json::to_string(&response)
+                .unwrap()
+                .contains("synthetic-browser-password")
+        );
+        let inbox = host.browser.inbox.as_ref().unwrap().for_host().unwrap();
+        assert!(matches!(inbox.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 }

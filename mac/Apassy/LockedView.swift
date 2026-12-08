@@ -16,19 +16,21 @@ struct LockedView: View {
         } actions: {
             UnlockView(model: model)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .navigationTitle("All credentials")
     }
 }
 
 #if DEBUG
 #Preview("Locked vault · Light") {
     FixturePreview(state: .locked) { LockedView(model: $0) }
-        .frame(width: DS.list, height: 420)
+        .frame(width: DS.detailMin, height: 420)
         .preferredColorScheme(.light)
 }
 
 #Preview("Locked vault · Dark") {
     FixturePreview(state: .locked) { LockedView(model: $0) }
-        .frame(width: DS.list, height: 420)
+        .frame(width: DS.detailMin, height: 420)
         .preferredColorScheme(.dark)
 }
 #endif

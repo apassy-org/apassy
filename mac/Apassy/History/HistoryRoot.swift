@@ -65,31 +65,28 @@ struct HistoryContent: View {
     var simulatedTouchID = false
 
     var body: some View {
-        HSplitView {
+        DomainListDetail {
             HistoryListView(model: model)
-                .frame(minWidth: 225, idealWidth: 288, maxWidth: 360)
-            Group {
-                if let detail = model.detail {
-                    HistoryDetailView(detail: detail, model: model, simulatedTouchID: simulatedTouchID).id(detail.id)
-                } else if let selected = model.selected, !selected.detail {
-                    Form {
-                        Section {
-                            HistoryStatus(
-                                outcome: selected.outcome, device: selected.device, timestamp: model.timestamp(selected.at)
-                            )
-                            if let text = selected.text { Text(text).textSelection(.enabled) }
-                        }
+        } detail: {
+            if let detail = model.detail {
+                HistoryDetailView(detail: detail, model: model, simulatedTouchID: simulatedTouchID).id(detail.id)
+            } else if let selected = model.selected, !selected.detail {
+                Form {
+                    Section {
+                        HistoryStatus(
+                            outcome: selected.outcome, device: selected.device, timestamp: model.timestamp(selected.at)
+                        )
+                        if let text = selected.text { Text(text).textSelection(.enabled) }
                     }
-                    .formStyle(.grouped)
-                } else if let error = model.error {
-                    ContentUnavailableView { Text(error) }
-                } else if model.selected != nil {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    Color.clear
                 }
+                .formStyle(.grouped)
+            } else if let error = model.error {
+                ContentUnavailableView { Text(error) }
+            } else if model.selected != nil {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Color.clear
             }
-            .frame(minWidth: 285, maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle("History")
         .onChange(of: model.message) { _, message in

@@ -32,8 +32,11 @@ struct AgentsRoot: View, AppDomain {
 
     var body: some View {
         if let model, session.session?.state == .unlocked {
-            AgentsContent(model: model)
-                .task { await model.reload() }
+            VStack(spacing: 0) {
+                AgentsContent(model: model)
+                    .task { await model.reload() }
+                RemoteRoot()
+            }
         }
     }
 
@@ -67,23 +70,20 @@ struct AgentsContent: View {
                         .disabled(model.hosts.isEmpty)
                 }
             } else {
-                HSplitView {
+                DomainListDetail {
                     AgentsList(model: model, remove: requestRemoval)
-                        .frame(minWidth: 200, idealWidth: DS.list, maxWidth: DS.list + DS.s6)
-                    Group {
-                        if let detail = model.detail {
-                            AgentDetailView(detail: detail) {
-                                removal = Removal(id: detail.id, name: detail.name)
-                            }
-                        } else {
-                            ContentUnavailableView {
-                                Label { Text("Select an agent") } icon: {
-                                    Icon(name: "square-terminal", size: DS.iconLead)
-                                }
+                } detail: {
+                    if let detail = model.detail {
+                        AgentDetailView(detail: detail) {
+                            removal = Removal(id: detail.id, name: detail.name)
+                        }
+                    } else {
+                        ContentUnavailableView {
+                            Label { Text("Select an agent") } icon: {
+                                Icon(name: "square-terminal", size: DS.iconLead)
                             }
                         }
                     }
-                    .frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }

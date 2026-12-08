@@ -41,17 +41,23 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::DesktopApp;
-use super::browser::{PasskeyDone, blob_written};
 use super::owner_check::{
     OwnerRequest, PasskeyAccount, PasskeyRequest, PasskeyRequestExtensions, page_text,
 };
 use super::owner_cli::bring_to_front;
 use super::owner_store::{SYSTEM_FILL_ORIGIN, SystemLogin};
+use crate::broker::approvals::{OwnerAction, OwnerProof};
 use crate::browser::site::{Page, Website};
 use crate::browser::webauthn;
 use crate::desktop::model::ModelError;
 pub(crate) use crate::host::passkey_socket::*;
-use crate::vault::PasskeyTarget;
+use crate::vault::{LargeBlobResult, PasskeyAssertion, PasskeyTarget};
+
+/// True when the assertion wrote a large blob into the vault. The write is committed
+/// before the answer goes, so a lost answer leaves the blob stored.
+pub(crate) fn blob_written(assertion: &PasskeyAssertion) -> bool {
+    matches!(assertion.large_blob, Some(LargeBlobResult::Written(true)))
+}
 
 // ---- The requests. ----
 
@@ -455,12 +461,30 @@ impl DesktopApp {
         }
     }
 
+    /// Sign or make the passkey of a passed check. The result waits for the ticket of
+    /// the browser or of the macOS passkey sheet. The ticket was live just before.
+    pub(crate) fn complete_passkey(&mut self, action: &OwnerAction, proof: OwnerProof) {
+        let session = &mut self.host.session;
+        let result = match action {
+            OwnerAction::SignPasskey { .. } => {
+                session.sign_passkey(action, proof).map(PasskeyDone::Signed)
+            }
+            _ => session
+                .create_passkey(action, proof)
+                .map(PasskeyDone::Created),
+        };
+        if let Err(err) = &result {
+            self.set_err(err.message.clone());
+        }
+        self.host.platform.completion = Some(result);
+    }
+
     /// Answer the request of a passed check with the result of [`Self::complete_passkey`].
     pub(crate) fn answer_platform_ticket(&mut self, ticket: PlatformTicket) {
         if let Some(filled) = self.host.platform.filled.take() {
             return self.answer_system_fill(ticket, filled);
         }
-        let result = self.host.browser.passkey.take();
+        let result = self.host.platform.completion.take();
         let stored = matches!(
             &result,
             Some(Ok(PasskeyDone::Signed(assertion))) if blob_written(assertion)

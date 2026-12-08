@@ -11,8 +11,13 @@ public final class AppRouter {
     public private(set) var route: MainRoute?
     public private(set) var settingsSection: String?
     @ObservationIgnored public var present: ((MainRoute) -> Void)?
+    @ObservationIgnored public var presentMain: (() -> Void)?
 
     public init() {}
+
+    public func showMain() {
+        presentMain?()
+    }
 
     public func openItem(_ id: UInt64) {
         open(.item(id))

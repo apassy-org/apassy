@@ -12,6 +12,8 @@ public enum DS {
     public static let menuBar: CGFloat = 320, switcher: CGFloat = 280
     public static let quickSearch: CGFloat = 52, quickFooter: CGFloat = 32
     public static let sidebar: CGFloat = 196, list: CGFloat = 258
+    public static let sidebarMin: CGFloat = 180, sidebarMax: CGFloat = 260
+    public static let listMin: CGFloat = 220, listMax: CGFloat = 420, detailMin: CGFloat = 360
 
     public static let rWindow: CGFloat = 16, rLg: CGFloat = 8, rMd: CGFloat = 6, rSm: CGFloat = 4
     public static let icon: CGFloat = 16, iconLead: CGFloat = 20, signifier: CGFloat = 14

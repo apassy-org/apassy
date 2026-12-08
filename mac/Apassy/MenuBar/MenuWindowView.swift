@@ -42,6 +42,7 @@ struct MenuWindowView: View {
             actionRow("Open Apassy", action: openMain)
             actionRow("Settings…", shortcut: "⌘,", action: openSettings)
                 .disabled(!settingsAvailable)
+            UpdatesMenuRow()
             divider
             actionRow("Quit Apassy", shortcut: "⌘Q", action: quit)
         }

@@ -98,6 +98,7 @@ struct CreateVaultSheet: View {
             .padding(.horizontal, DS.s5)
             .frame(maxWidth: .infinity)
             .frame(height: DS.tray)
+            .background(.background)
         }
         .frame(width: DS.sheet)
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [UTType(filenameExtension: "apassy") ?? .data]) {

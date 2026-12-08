@@ -90,7 +90,8 @@ struct PullDown: NSViewRepresentable {
         // Only the label determines the button width. Menu items can be longer.
         let title = nsView.item(at: 0)?.title ?? "Allow in Project"
         let width = (title as NSString).size(withAttributes: [.font: nsView.font as Any]).width
-        return CGSize(width: ceil(width) + 32, height: 24)
+        // The native bezel reserves space for the arrow and both text insets.
+        return CGSize(width: ceil(width) + 44, height: 24)
     }
 }
 

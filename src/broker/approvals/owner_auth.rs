@@ -877,7 +877,7 @@ impl PasskeyExtras {
 
     /// The sentences of the owner dialog, each with a leading space. Empty without
     /// extensions.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn sentences(&self) -> String {
         let mut text = String::new();
         if let Some(gets) = self.gets() {

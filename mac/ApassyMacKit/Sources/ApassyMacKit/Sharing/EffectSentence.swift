@@ -10,18 +10,25 @@ public enum EffectSentence {
         if let emails = options.emails {
             if let first = emails.first {
                 let others = emails.count - 1
-                let audience = others == 0 ? first : "\(first) and \(others) more"
+                let domainLength = first.lastIndex(of: "@").map { first[$0...].count } ?? 20
+                let address = shortened(first, tailLength: min(max(20, domainLength), 30))
+                let audience = others == 0 ? address : "\(address) and \(others) more"
                 sentence = "Only \(audience) can open the link, until \(until)."
             } else {
                 sentence = "Only the e-mail addresses you enter can open the link, until \(until)."
             }
         } else if let count {
             let credentials = count == 1 ? "credential" : "credentials"
-            sentence = "Anyone with the link can open the \(count) \(credentials) in \(name) until \(until)."
+            sentence = "Anyone with the link can open the \(count) \(credentials) in \(shortened(name)) until \(until)."
         } else {
-            sentence = "Anyone with the link can open \(name) until \(until)."
+            sentence = "Anyone with the link can open \(shortened(name)) until \(until)."
         }
         return sentence + (options.oneTime ? " It opens one time." : "")
+    }
+
+    private static func shortened(_ value: String, tailLength: Int = 20) -> String {
+        guard value.count > 40 else { return value }
+        return value.prefix(39 - tailLength) + "…" + value.suffix(tailLength)
     }
 
     public static func date(

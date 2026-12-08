@@ -22,7 +22,7 @@ struct UnlockView: View {
             if showsField {
                 SecureField("Passphrase", text: $passphrase)
                     .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 200)
+                    .frame(width: 220)
                     .focused($passphraseFocused)
                     .disabled(model.isWorking)
 

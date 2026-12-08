@@ -6,6 +6,7 @@ struct ItemEditSheet: View {
     let id: Int64
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.mainWindowContentHeight) private var contentHeight
     @State private var form: ItemForm?
     @State private var editor = ItemEditorDraft()
     @State private var production = false
@@ -65,8 +66,9 @@ struct ItemEditSheet: View {
                     .disabled(form == nil || editor.draft.name.isEmpty || isSaving || environmentPending)
             }
             .padding(DS.s4)
+            .background(.background)
         }
-        .frame(width: DS.sheet, height: 560)
+        .frame(width: DS.sheet, height: min(560, contentHeight))
         .navigationTitle("Edit Credential")
         .interactiveDismissDisabled(isSaving || environmentPending)
         .task {

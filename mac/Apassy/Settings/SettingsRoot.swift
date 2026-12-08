@@ -41,14 +41,16 @@ struct SettingsRoot: View, AppDomain {
         return SettingsEnvironment(model: model, devices: devicesModel)
     }
 
+    private var activeSection: SettingsSection { section.availableOrSecurity }
+
     var body: some View {
         if let settings {
             NavigationSplitView {
                 List(selection: Binding<SettingsSection?>(
-                    get: { section },
+                    get: { activeSection },
                     set: { if let value = $0 { section = value } }
                 )) {
-                    ForEach(SettingsSection.allCases.filter { available($0) && $0.matches(search) }) { section in
+                    ForEach(SettingsSection.allCases.filter { $0.isAvailable && $0.matches(search) }) { section in
                         Label { Text(section.title) } icon: { Icon(name: section.icon) }
                             .tag(section)
                     }
@@ -57,13 +59,13 @@ struct SettingsRoot: View, AppDomain {
                 .disabled(settings.action != nil)
             } detail: {
                 VStack(spacing: 0) {
-                    pane(section, settings)
+                    pane(activeSection, settings)
                     if sheet == nil {
                         SettingsFeedback(model: settings)
                             .padding(.horizontal, DS.s5)
                     }
                 }
-                .navigationTitle(section.title)
+                .navigationTitle(activeSection.title)
             }
             .searchable(text: $search, placement: .sidebar)
             .frame(minWidth: 680, minHeight: 470)
@@ -90,12 +92,8 @@ struct SettingsRoot: View, AppDomain {
         guard settings.action == nil, case .settings(let value) = router.route else { return }
         let target = SettingsSection(routerValue: value, last: section)
         search = ""
-        section = available(target) ? target : .security
+        section = target.availableOrSecurity
         router.didHandle(.settings(value))
-    }
-
-    private func available(_ section: SettingsSection) -> Bool {
-        section != .devices || DevicesPane.isAvailable
     }
 
     @ViewBuilder
@@ -113,6 +111,12 @@ struct SettingsRoot: View, AppDomain {
                 ApprovalsPane(approvals: settings.approvals, model: model)
             case .devices:
                 DevicesPane()
+            case .updates:
+                UpdatesRoot()
+            case .tools:
+                ToolsRoot()
+            case .connect:
+                ConnectRoot()
             case .vault:
                 VaultPane(vault: settings.vault, model: model) {
                     model.clearFeedback()

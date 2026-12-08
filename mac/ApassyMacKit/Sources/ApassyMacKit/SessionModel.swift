@@ -9,6 +9,11 @@ public final class SessionModel {
     public private(set) var items: [ItemSummary] = []
     public private(set) var selection: Int64?
     public private(set) var selectedItem: ItemDetails?
+    public var canInteractWithDetail: Bool {
+        guard let selection else { return false }
+        return session?.state == .unlocked && !isWorking && selectedItem?.id == selection
+    }
+
     public private(set) var error: CoreError?
     public private(set) var touchIDUnlockUnavailable = false
     public private(set) var isWorking = false
@@ -26,8 +31,8 @@ public final class SessionModel {
     @ObservationIgnored private var pendingSessionEvent = false
     @ObservationIgnored private var eventReader: Task<Void, Never>?
     @ObservationIgnored private let eventReload = CoreEventReload()
-    @ObservationIgnored private var queryTask: Task<Void, Never>?
-    @ObservationIgnored private var queryDebouncing = false
+    @ObservationIgnored private(set) var queryTask: Task<Void, Never>?
+    @ObservationIgnored private var detailClearTask: Task<Void, Never>?
     @ObservationIgnored private var lastActivity: TimeInterval?
     @ObservationIgnored private var searchGeneration: UInt64 = 0
 
@@ -46,7 +51,10 @@ public final class SessionModel {
             await loadVaults(read: read)
             if read == sessionRead, !Task.isCancelled { await search() }
         } catch {
-            if read == sessionRead, !Task.isCancelled { record(error) }
+            if read == sessionRead, !Task.isCancelled, (error as? CoreError) != .cancelled {
+                clearDetail()
+                record(error)
+            }
         }
     }
 
@@ -81,20 +89,19 @@ public final class SessionModel {
     public func setSearchQuery(_ query: String) {
         guard query != self.query else { return }
         self.query = query
+        // Invalidate a read as soon as the query changes, including when a
+        // later key returns the query to its previous value.
+        itemsRead += 1
         queryTask?.cancel()
-        queryDebouncing = true
         queryTask = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(120)) }
-            catch { return }
             guard let self, !Task.isCancelled else { return }
-            self.queryDebouncing = false
             await self.search()
             if !Task.isCancelled { self.queryTask = nil }
         }
     }
 
     public func search() async {
-        guard !queryDebouncing, session?.state == .unlocked, !isWorking, !Task.isCancelled else { return }
+        guard session?.state == .unlocked, !isWorking, !Task.isCancelled else { return }
         itemsRead += 1
         // A replacement model may reuse the same core.
         searchGeneration = max(searchGeneration + 1, DispatchTime.now().uptimeNanoseconds)
@@ -110,7 +117,7 @@ public final class SessionModel {
         do {
             let results = try await core.items(query: query, kind: kind, folder: folder, generation: generation)
             guard read == itemsRead, self.query == query, self.kind == kind, self.folder == folder, !Task.isCancelled else { return }
-            items = results
+            if items != results { items = results }
             let current = results.first { $0.id == selection } ?? results.first
             if selectedItem?.id != current?.id || selectedItem?.revision != current?.revision || selection != current?.id {
                 await select(current?.id)
@@ -123,20 +130,45 @@ public final class SessionModel {
 
     public func select(_ id: Int64?) async {
         guard session?.state == .unlocked, !isWorking else { return }
+        selection = id
+        guard let id else {
+            clearDetail()
+            return
+        }
         detailRead += 1
         let read = detailRead
-        if selection != id { selectedItem = nil }
-        selection = id
-        guard let id else { return }
+        if selectedItem?.id == id {
+            cancelDetailClear()
+        } else if selectedItem != nil, detailClearTask == nil {
+            let deadline = ContinuousClock.now.advanced(by: .milliseconds(150))
+            detailClearTask = Task { [weak self] in
+                do { try await Task.sleep(until: deadline, clock: .continuous) }
+                catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.detailClearTask = nil
+                self.selectedItem = nil
+            }
+        }
         do {
             let details = try await core.item(id: id)
             guard read == detailRead, !Task.isCancelled else { return }
+            cancelDetailClear()
             selectedItem = details
         } catch {
             guard read == detailRead, !Task.isCancelled else { return }
-            selectedItem = nil
             await handleReadError(error)
         }
+    }
+
+    private func cancelDetailClear() {
+        detailClearTask?.cancel()
+        detailClearTask = nil
+    }
+
+    private func clearDetail() {
+        detailRead += 1
+        cancelDetailClear()
+        selectedItem = nil
     }
 
     /// Start one reader for the lifetime of the app. It releases the model between events.
@@ -165,9 +197,14 @@ public final class SessionModel {
     public func receiveEvent(_ json: String) -> Task<Void, Never>? {
         guard let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(json.utf8)),
               event.topics.contains(where: { ["session", "settings", "items"].contains($0) }) else { return nil }
-        if event.topics.contains("session"), isWorking {
-            pendingSessionEvent = true
-            return nil
+        if event.topics.contains("session") {
+            if isWorking {
+                pendingSessionEvent = true
+                return nil
+            }
+            // A session event can report a lock or vault switch. Do not retain
+            // another item's details while the session status is being read.
+            if let selectedItem, selectedItem.id != selection { clearDetail() }
         }
         return eventReload.schedule(event) { [weak self] in await self?.reload($0) }
     }
@@ -201,6 +238,7 @@ public final class SessionModel {
         sessionRead += 1
         let read = sessionRead
         invalidateCredentialReads()
+        clearDetail()
         do {
             apply(try await operation())
         } catch {
@@ -263,7 +301,7 @@ public final class SessionModel {
         invalidateCredentialReads()
         items = []
         selection = nil
-        selectedItem = nil
+        clearDetail()
     }
 
     private func invalidateCredentialReads() {
@@ -276,10 +314,11 @@ public final class SessionModel {
     private func cancelQuery() {
         queryTask?.cancel()
         queryTask = nil
-        queryDebouncing = false
     }
 
     private func handleReadError(_ error: any Error) async {
+        guard (error as? CoreError) != .cancelled else { return }
+        clearDetail()
         switch error as? CoreError {
         case .locked, .noVault:
             resetCredentials()

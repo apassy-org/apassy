@@ -49,6 +49,8 @@ public final class AgentsModel: OwnerCheckHandling {
     public func stop() {
         eventReload.cancel()
         ownerReader?.cancel()
+        ownerReader = nil
+        clearCheck()
     }
 
     @discardableResult

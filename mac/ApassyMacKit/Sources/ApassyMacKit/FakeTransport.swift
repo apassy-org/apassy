@@ -18,6 +18,8 @@ public actor FakeTransport: CoreTransport {
         FakeTransport.historyHandlers, FakeTransport.agentsHandlers, FakeTransport.itemsHandlers,
         FakeTransport.devicesHandlers,
         FakeTransport.menuBarHandlers, FakeTransport.sharingHandlers,
+        FakeTransport.cardsHandlers, FakeTransport.updatesHandlers, FakeTransport.toolsHandlers,
+        FakeTransport.reviewHandlers, FakeTransport.remoteHandlers, FakeTransport.connectHandlers,
     ].reduce(into: [:]) { handlers, domain in
         for (op, handler) in domain {
             precondition(handlers[op] == nil, "Duplicate fake operation: \(op)")
@@ -50,6 +52,7 @@ public actor FakeTransport: CoreTransport {
     private var closed: [ClosedQuestion] = []
     private var attempt: QuestionAttempt?
     private var check: OwnerCheck?
+    private var preparingShutdown = false
     private var nextAttempt: UInt64 = 0
     private var automatic = false
     private var touchFailures = 0
@@ -117,6 +120,27 @@ public actor FakeTransport: CoreTransport {
         ownerContinuation.finish()
     }
 
+    public func closeForTermination() async {
+        eventContinuation.finish()
+        ownerContinuation.finish()
+    }
+
+    public func prepareToClose() async {
+        preparingShutdown = true
+        if let check {
+            self.check = nil
+            if let attempt { resolve(attempt, state: .failed) }
+            emitOwnerCheck(.cancel(check.checkID))
+        }
+        for (id, subject) in checkSubjects {
+            if let handler = finishHandlers[subject] {
+                let request = CoreRequest(op: "owner_check_finish", checkID: id, outcome: .cancelled)
+                _ = try? handler(self, JSONEncoder().encode(request))
+            }
+            emitOwnerCheck(.cancel(id))
+        }
+    }
+
     public func simulateAutoLock() {
         if state == .unlocked { setState(.locked) }
     }
@@ -151,6 +175,7 @@ public actor FakeTransport: CoreTransport {
     }
 
     public func call(_ bytes: CoreRequestBytes) async throws -> String {
+        guard !preparingShutdown else { throw CoreError.unavailable }
         let invocation: Invocation = try bytes.consume { buffer in
             let data = Data(buffer.dropLast())
             if let name = try? JSONDecoder().decode(OperationName.self, from: data),
@@ -169,7 +194,8 @@ public actor FakeTransport: CoreTransport {
     }
 
     public func callSecret(_ bytes: CoreRequestBytes) async throws -> SecretReply {
-        try bytes.consume { buffer in
+        guard !preparingShutdown else { throw CoreError.unavailable }
+        return try bytes.consume { buffer in
             let data = Data(buffer.dropLast())
             guard let name = try? JSONDecoder().decode(OperationName.self, from: data) else {
                 throw CoreError.invalidInput
@@ -496,6 +522,8 @@ public actor FakeTransport: CoreTransport {
 
     public func emitOwnerCheck(_ event: OwnerCheckEvent) {
         switch event {
+        case .check where preparingShutdown:
+            return
         case .check(let check) where check.subject != "question":
             checkSubjects[check.checkID] = check.subject
         case .cancel(let checkID):

@@ -1,3 +1,4 @@
+import AppKit
 import ApassyMacKit
 import SwiftUI
 
@@ -6,7 +7,15 @@ enum SidebarRoute: String {
     case history, agents, sharing
 }
 
+extension EnvironmentValues {
+    @Entry var mainWindowContentHeight: CGFloat = .infinity
+}
+
 struct MainWindow: View {
+    private static let minimumContentHeight: CGFloat = 450
+    private static let minimumDomainWidth = DS.listMin + DS.detailMin + 1
+    private static let idealDetailWidth = 960 - DS.sidebar - DS.list - 2
+
     @Bindable var model: SessionModel
     var usesTemporaryData = false
     @Environment(AppRouter.self) private var router: AppRouter?
@@ -14,6 +23,8 @@ struct MainWindow: View {
     @State private var historyRouteSequence: UInt64 = 0
     @State private var showCreateVault = false
     @State private var route: SidebarRoute = .credentials
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var contentSize = CGSize(width: 960, height: MainWindow.minimumContentHeight)
     @FocusState private var credentialListFocused: Bool
     @State private var didFocusCredentialList = false
 
@@ -25,7 +36,8 @@ struct MainWindow: View {
     var body: some View {
         columns
         .defaultFocus($credentialListFocused, true)
-        .frame(minWidth: 700, minHeight: 450)
+        .frame(minWidth: DS.sidebarMin + DS.listMin + DS.detailMin + 2, minHeight: Self.minimumContentHeight)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { contentSize = $0 }
         .onChange(of: CredentialFilter(kind: model.kind, folder: model.folder)) {
             Task { await model.search() }
         }
@@ -66,21 +78,29 @@ struct MainWindow: View {
         } message: {
             Text(model.error?.userMessage ?? "")
         }
+        .environment(\.mainWindowContentHeight, contentSize.height)
     }
 
     @ViewBuilder private var columns: some View {
         switch route {
         case .credentials:
-            credentialColumns
-                .searchable(
-                    text: Binding(get: { model.query }, set: { query in
-                        if route == .credentials, model.session?.state == .unlocked, !model.isWorking {
-                            model.setSearchQuery(query)
-                        }
-                    }),
-                    placement: .toolbar, prompt: "Search \(model.session?.vault?.name ?? "Personal")"
+            if model.session?.state == .locked {
+                domainColumns(
+                    LockedView(model: model).navigationSubtitle(temporaryDataSubtitle),
+                    minDetailWidth: DS.detailMin
                 )
-                .toolbar(removing: model.session?.state == .unlocked ? nil : .search)
+            } else {
+                credentialColumns
+                    .searchable(
+                        text: Binding(get: { model.query }, set: { query in
+                            if route == .credentials, model.session?.state == .unlocked, !model.isWorking {
+                                model.setSearchQuery(query)
+                            }
+                        }),
+                        placement: .toolbar, prompt: "Search \(model.session?.vault?.name ?? "Personal")"
+                    )
+                    .toolbar(removing: model.session?.state == .unlocked ? nil : .search)
+            }
         case .history:
             domainColumns(HistoryRoot(session: model, filter: historyFilter, routeSequence: historyRouteSequence))
         case .agents:
@@ -90,37 +110,48 @@ struct MainWindow: View {
         }
     }
 
+    private var temporaryDataSubtitle: String { usesTemporaryData ? "Temporary data" : "" }
+
     private var credentialColumns: some View {
-        NavigationSplitView {
-            sidebar
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            sidebar()
         } content: {
             credentials
                 .navigationTitle(model.folder?.name ?? Sidebar.categoryTitle(model.kind))
-                #if DEBUG
-                .navigationSubtitle(usesTemporaryData ? "Temporary data" : "")
-                #endif
-                .navigationSplitViewColumnWidth(DS.list)
+                .navigationSubtitle(temporaryDataSubtitle)
+                .navigationSplitViewColumnWidth(min: DS.listMin, ideal: DS.list, max: DS.listMax)
                 .toolbarBackgroundVisibility(hideToolbarBackground ? .hidden : .automatic, for: .windowToolbar)
         } detail: {
-            if let item = model.selectedItem {
-                DetailView(item: item, session: model)
-            } else {
-                Color.clear
+            Group {
+                if let item = model.selectedItem {
+                    let canInteract = model.canInteractWithDetail
+                    // Keep the buttons bright during selection changes.
+                    DetailView(item: item, session: model)
+                        .allowsHitTesting(canInteract)
+                        .accessibilityHidden(!canInteract)
+                } else {
+                    Color.clear
+                }
             }
+            .frame(minWidth: DS.detailMin, maxWidth: .infinity)
+            .navigationSplitViewColumnWidth(min: DS.detailMin, ideal: Self.idealDetailWidth)
         }
+        .navigationSplitViewStyle(.balanced)
     }
 
-    private var sidebar: some View {
+    private func sidebar(maxWidth: CGFloat = DS.sidebarMax) -> some View {
         Sidebar(model: model, route: $route)
-            .navigationSplitViewColumnWidth(min: DS.sidebar, ideal: DS.sidebar)
+            .navigationSplitViewColumnWidth(min: DS.sidebarMin, ideal: min(DS.sidebar, maxWidth), max: maxWidth)
     }
 
-    private func domainColumns(_ root: some View) -> some View {
-        NavigationSplitView {
-            sidebar
+    private func domainColumns(_ root: some View, minDetailWidth: CGFloat = MainWindow.minimumDomainWidth) -> some View {
+        let sidebarMax = max(DS.sidebarMin, min(DS.sidebarMax, contentSize.width - minDetailWidth - 1))
+        return NavigationSplitView(columnVisibility: $columnVisibility) {
+            sidebar(maxWidth: sidebarMax)
         } detail: {
-            root
+            root.navigationSplitViewColumnWidth(min: minDetailWidth, ideal: Self.idealDetailWidth + DS.list + 1)
         }
+        .navigationSplitViewStyle(.balanced)
     }
 
     private var hideToolbarBackground: Bool {
@@ -137,9 +168,7 @@ struct MainWindow: View {
 
     @ViewBuilder private var credentials: some View {
         switch model.session?.state {
-        case .locked:
-            LockedView(model: model)
-        case .noVault:
+        case .locked, .noVault:
             Color.clear
         case .unlocked:
             if model.items.isEmpty && model.isLoadingItems {
@@ -180,16 +209,73 @@ struct MainWindow: View {
     }
 }
 
+struct DomainListDetail<ListContent: View, Detail: View>: View {
+    @ViewBuilder let list: ListContent
+    @ViewBuilder let detail: Detail
+
+    var body: some View {
+        HSplitView {
+            list
+                .frame(minWidth: DS.listMin, idealWidth: DS.list, maxWidth: DS.listMax)
+                .background(SplitDefaults())
+            detail
+                .frame(minWidth: DS.detailMin, maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private struct SplitDefaults: NSViewRepresentable {
+        func makeNSView(context: Context) -> Anchor { Anchor() }
+        func updateNSView(_ view: Anchor, context: Context) { view.applyDefaults() }
+    }
+
+    private final class Anchor: NSView {
+        private weak var configuredList: NSSplitViewItem?
+
+        override func layout() {
+            super.layout()
+            applyDefaults()
+        }
+
+        func applyDefaults() {
+            var ancestor = superview
+            while let view = ancestor, !(view is NSSplitView) {
+                ancestor = view.superview
+            }
+            guard let split = ancestor as? NSSplitView, split.bounds.width >= DS.listMin + DS.detailMin,
+                  let controller = split.delegate as? NSSplitViewController, controller.splitView === split,
+                  controller.splitViewItems.count == 2 else { return }
+            let list = controller.splitViewItems[0]
+            let detail = controller.splitViewItems[1]
+            guard list !== configuredList || list.holdingPriority <= detail.holdingPriority else { return }
+            // Moving the divider changes the split's layout. Do it after this layout pass.
+            DispatchQueue.main.async { [weak self, weak controller, weak list, weak detail] in
+                guard let self, let controller, let list, let detail, self.window != nil,
+                      controller.splitViewItems.first === list else { return }
+                let split = controller.splitView
+                guard self.isDescendant(of: split) else { return }
+                let needsDefault = self.configuredList !== list || list.holdingPriority <= detail.holdingPriority
+                guard needsDefault else { return }
+                self.configuredList = list
+                list.holdingPriority = NSLayoutConstraint.Priority(detail.holdingPriority.rawValue + 5)
+                let leadingInset = split.safeAreaInsets.left
+                let available = split.bounds.width - leadingInset - split.dividerThickness - DS.detailMin
+                let width = max(DS.listMin, min(DS.list, available))
+                split.setPosition(leadingInset + width, ofDividerAt: 0)
+            }
+        }
+    }
+}
+
 #if DEBUG
 #Preview("Main window · Light") {
     FixturePreview { MainWindow(model: $0) }
-        .frame(width: 840, height: 560)
+        .frame(width: 960, height: 620)
         .preferredColorScheme(.light)
 }
 
 #Preview("Main window · Dark") {
     FixturePreview { MainWindow(model: $0) }
-        .frame(width: 840, height: 560)
+        .frame(width: 960, height: 620)
         .preferredColorScheme(.dark)
 }
 #endif

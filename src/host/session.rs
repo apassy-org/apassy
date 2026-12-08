@@ -9,7 +9,7 @@ use super::task::{Task, TaskPoll};
 use super::unlock::{self, SetupError, TouchIdUnlockError, UnlockKeys, UnlockMethod};
 use super::{Host, Topic};
 use crate::broker::approvals::CheckMethod;
-use crate::native::{Biometry, NativeHelper};
+use crate::native::{AuthCancel, Biometry, NativeHelper};
 use crate::owner::model::{ModelError, ModelResult};
 use crate::owner::owner_store::{ENDED_BY_SWITCH, require_new_passphrase};
 use crate::vaults::{self, Registry, RegistryError};
@@ -37,13 +37,17 @@ pub struct TouchIdUnlock {
 
 impl TouchIdUnlock {
     /// Read the keys. Call this without a lock on the host.
-    pub fn read(&self) -> Result<UnlockKeys, TouchIdUnlockError> {
-        unlock::read_unlock_key_with(&self.helper, &self.path, self.account)
+    pub fn read(&self, cancel: &AuthCancel) -> Result<UnlockKeys, TouchIdUnlockError> {
+        unlock::read_unlock_key_cancellable(&self.helper, &self.path, self.account, Some(cancel))
     }
 
     /// Remove a key that failed to unlock this vault. Call without the host lock.
-    pub fn forget_stale_key(&self) -> ModelError {
-        touch_id_error(unlock::forget_stale_key(&self.helper, &self.path))
+    pub fn forget_stale_key(&self, cancel: &AuthCancel) -> ModelError {
+        touch_id_error(unlock::forget_stale_key_with(
+            &self.helper,
+            &self.path,
+            Some(cancel),
+        ))
     }
 }
 

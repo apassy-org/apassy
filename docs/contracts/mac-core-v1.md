@@ -8,8 +8,11 @@ sets the vault registry directory and the directory for the broker, owner, and b
 sockets. A null `data_dir` uses the paths from `HostOptions::default()`.
 The optional `updates` field defaults to `false`. With this value, the host skips update
 checks and automatic installation at quit. An optional absolute `host_home` path sets the home
-directory that agents use for host configuration. Set `host_home` to null to use the normal home
-directory. The core writes the decision log to `Library/Logs/Apassy/bouncer-decisions.log` under
+directory that agents use for host configuration. With no override, agent setup uses a temporary
+home directory. `real_host_home` defaults to `false`. A data directory override with
+`real_host_home: true` is invalid. The agent service uses this flag in S10-10.
+`node` defaults to `false`. When set to `true`, the host can use the embedded relay
+backend. The app does not set this flag yet. The core writes the decision log to `Library/Logs/Apassy/bouncer-decisions.log` under
 the data directory. When `data_dir` is null, it uses that path under the normal home directory.
 The first core to enable the log sets its path for the process. Use a fresh process to test a log
 path. Set `log_decisions` to `false` on temporary cores that share a process and do not need a log.
@@ -35,6 +38,7 @@ input, including `op`. A type that uses `deny_unknown_fields` must declare `op`.
 - [Devices](mac-core-v1/devices.md)
 - [Menu bar](mac-core-v1/menu.md)
 - [Sharing](mac-core-v1/sharing.md)
+- [S10 service interfaces and file owners](mac-core-v1/README.md)
 
 ## Calls and events
 
@@ -56,8 +60,10 @@ Owner checks use a separate callback. Its `subject` identifies the domain. The `
 
 ## Swift transport
 
-`FFITransport` calls the core on a serial dispatch queue. It erases the UTF-8 request buffer after
-each call and frees the C reply. Transport failures throw `CoreError.transportFailed`. The core
+`FFITransport` uses separate queues for interactive calls, work and owner-check replies.
+It erases the UTF-8 request buffer after each call and frees the C reply.
+Before it drains the queues at quit, it uses the owner-check queue to call
+`prepare_shutdown`. The call cancels the checks and returns an empty result. Transport failures throw `CoreError.transportFailed`. The core
 reports operation errors through the JSON envelope.
 
 The [S1 fixtures](mac-core-v1/fixtures/s1.json) contain synthetic requests and replies. The Swift

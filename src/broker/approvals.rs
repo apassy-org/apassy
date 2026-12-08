@@ -76,7 +76,7 @@ use crate::vault::{
 pub(crate) use owner_auth::LocalWindowSource;
 #[cfg(feature = "host")]
 pub(crate) use owner_auth::OwnerDeliveryFence;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
 pub(crate) use owner_auth::PasskeyExtras;
 pub use owner_auth::{
     CheckMethod, ConnectGroupChange, LocalAuthenticator, OwnerAction, OwnerAuthError, OwnerCheck,

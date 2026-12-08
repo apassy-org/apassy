@@ -19,6 +19,13 @@ pub enum Topic {
     Sync,
     Updates,
     Settings,
+    Cards,
+    Remote,
+    Tools,
+    Review,
+    Connect,
+    /// The owner CLI asked the Mac app to show the main window.
+    ShowMain,
 }
 
 #[cfg(feature = "vault")]
@@ -30,7 +37,11 @@ mod brain_host;
 #[cfg(feature = "vault")]
 pub(crate) mod browser;
 #[cfg(feature = "vault")]
+pub mod cards;
+#[cfg(feature = "vault")]
 pub(crate) mod companion;
+#[cfg(feature = "vault")]
+pub mod connect_account;
 #[cfg(any(feature = "desktop", feature = "vault"))]
 pub(crate) mod date;
 #[cfg(feature = "vault")]
@@ -51,7 +62,7 @@ pub mod item_edit;
 #[cfg(feature = "vault")]
 pub mod menu;
 #[cfg(feature = "vault")]
-pub(crate) mod node;
+pub mod node;
 #[cfg(feature = "vault")]
 pub mod notify;
 #[cfg(feature = "vault")]
@@ -66,6 +77,12 @@ pub(crate) mod passkey_socket;
 pub mod question_alerts;
 #[cfg(feature = "vault")]
 pub mod questions;
+#[cfg(feature = "vault")]
+pub mod review;
+#[cfg(feature = "vault")]
+mod service_inbox;
+#[cfg(feature = "vault")]
+pub mod service_request;
 #[cfg(all(feature = "vault", target_os = "macos"))]
 mod session;
 #[cfg(feature = "vault")]
@@ -83,9 +100,11 @@ pub(crate) mod sync_worker;
 #[cfg(feature = "vault")]
 pub(crate) mod task;
 #[cfg(feature = "vault")]
+pub mod tools;
+#[cfg(feature = "vault")]
 pub mod unlock;
 #[cfg(feature = "vault")]
-pub(crate) mod update;
+pub mod update;
 #[cfg(feature = "vault")]
 mod vault_list;
 
