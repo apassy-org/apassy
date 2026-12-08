@@ -81,6 +81,71 @@ class ArtifactTests(unittest.TestCase):
         for name in artifact.BINARIES:
             self.assertEqual(stat.S_IMODE((self.directory / name).stat().st_mode), 0o755)
 
+    def test_schema_one_accepts_egui_and_refuses_swiftui(self):
+        def downgrade(manifest):
+            manifest["schema"] = 1
+            del manifest["ui"]
+
+        self.change_manifest(downgrade)
+        self.assert_rejected_without_env(ui="swiftui")
+        self.assertEqual(self.verify()["schema"], 1)
+
+    def test_schema_two_egui_manifest_refuses_swiftui(self):
+        self.assert_rejected_without_env(ui="swiftui")
+        manifest = self.verify()
+        self.assertEqual(manifest["schema"], 2)
+        self.assertEqual(manifest["ui"], "egui")
+        self.assertEqual(set(manifest["files"]), set(artifact.BINARIES))
+
+    def create_swiftui(self):
+        source = self.root / "target" / "Apassy.app" / "Contents"
+        (source / "MacOS").mkdir(parents=True)
+        for name in artifact.BINARIES:
+            (source / "MacOS" / name).write_bytes((self.directory / name).read_bytes())
+        for name in artifact.SWIFT_RESOURCES:
+            path = source / "Resources" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+        self.directory = self.root / "swift-download"
+        artifact.create(self.directory, COMMIT, DATE, RUN_ID, ATTEMPT, ui="swiftui")
+        for name in artifact.BINARIES:
+            (self.directory / name).chmod(0o644)
+
+    def test_schema_two_checks_swift_resources_and_refuses_egui(self):
+        self.create_swiftui()
+        self.assert_rejected_without_env()
+        manifest = self.verify(ui="swiftui")
+        self.assertEqual(manifest["schema"], 2)
+        self.assertEqual(manifest["ui"], "swiftui")
+        self.assertEqual(set(manifest["files"]), {*artifact.BINARIES, *artifact.SWIFT_RESOURCES})
+        for name in artifact.SWIFT_RESOURCES:
+            data = (self.directory / name).read_bytes()
+            self.assertEqual(manifest["files"][name], {
+                "sha256": artifact.hashlib.sha256(data).hexdigest(),
+                "size": len(data),
+            })
+            self.assertEqual(stat.S_IMODE((self.directory / name).stat().st_mode), 0o644)
+
+    def test_swiftui_rejects_missing_changed_or_extra_resources(self):
+        self.create_swiftui()
+        asset = self.directory / artifact.SWIFT_RESOURCES[1]
+        data = asset.read_bytes()
+        asset.unlink()
+        self.assert_rejected_without_env(ui="swiftui")
+        asset.write_bytes(data + b"changed")
+        self.assert_rejected_without_env(ui="swiftui")
+        asset.write_bytes(data)
+        (asset.parent / "extra").write_bytes(b"extra")
+        self.assert_rejected_without_env(ui="swiftui")
+
+    def test_swiftui_rejects_a_resource_directory_symlink(self):
+        self.create_swiftui()
+        bundle = self.directory / artifact.SWIFT_BUNDLE
+        outside = self.root / "outside"
+        bundle.rename(outside)
+        bundle.symlink_to(outside, target_is_directory=True)
+        self.assert_rejected_without_env(ui="swiftui")
+
     def test_partial_rerun_verifies_producing_attempt_exactly(self):
         # CI attempt 3 carries forward the successful artifact from attempt 2.
         self.assert_rejected_without_env(run_attempt="3")
@@ -193,7 +258,7 @@ class ArtifactTests(unittest.TestCase):
 
     def test_duplicate_manifest_fields_are_rejected(self):
         path = self.directory / artifact.MANIFEST
-        path.write_text(path.read_text().replace('"schema": 1', '"schema": 1, "schema": 1'))
+        path.write_text(path.read_text().replace('"schema": 2', '"schema": 2, "schema": 2'))
         self.assert_rejected_without_env()
 
     def test_invalid_metadata_type_is_rejected(self):
