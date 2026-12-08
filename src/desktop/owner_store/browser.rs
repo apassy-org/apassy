@@ -793,6 +793,38 @@ impl OwnerSession {
     }
 }
 
+/// The browser and AutoFill services call these on their worker threads.
+#[cfg(feature = "host")]
+impl super::OwnerWorker {
+    worker_methods! { [&] self;
+        fn logins_for_page(page: &Page) -> Vec<PageLogin>;
+        fn suggestions_for_page(page: &Page, username: &str) -> Vec<PageLogin>;
+        fn page_login_update_target(id: u64, page: &Page, username: &str) -> (PageLogin, u64);
+        fn login_with_username(page: &Page, username: &str) -> Option<PageLogin>;
+        fn page_login(id: u64, page: &Page) -> PageLogin;
+        fn page_code(id: u64, page: &Page, field: Option<&str>) -> PageCode;
+        fn passkeys_for(rp_id: &str, allowed: &[Vec<u8>]) -> Vec<PasskeyInfo>;
+        fn all_passkeys() -> Vec<PasskeyInfo>;
+        fn passkey_of(id: u64, rp_id: &str, credential_id: &[u8]) -> Option<PasskeyInfo>;
+        fn passkey_attach_target(page: &Page, username: &str) -> Option<(PageLogin, u64)>;
+        fn system_logins() -> Vec<SystemLogin>;
+        fn system_login(id: u64) -> Option<SystemLogin>;
+    }
+
+    worker_methods! { [&mut] self;
+        fn update_page_login(id: u64, revision: u64, username: &str, password: SecretText, page: &Page, proof: OwnerProof) -> u64;
+        fn save_login(title: &str, username: &str, password: SecretText, page: &Page, proof: OwnerProof) -> u64;
+        fn create_login(title: &str, username: &str, page: &Page, length: u32, symbols: bool, proof: OwnerProof) -> (u64, FillValues);
+        fn fill_login(id: u64, page: &Page, proof: OwnerProof) -> FillValues;
+        fn fill_code(id: u64, field: &str, page: &Page, proof: OwnerProof) -> OtpCode;
+        fn sign_passkey(action: &OwnerAction, proof: OwnerProof) -> PasskeyAssertion;
+        fn create_passkey(action: &OwnerAction, proof: OwnerProof) -> PasskeyCreated;
+        fn system_fill(rid: &str, id: u64, title: &str, proof: OwnerProof) -> FillValues;
+        fn system_code(rid: &str, id: u64, field: &str, proof: OwnerProof) -> OtpCode;
+        fn record_fill(id: u64, origin: &str) -> ();
+    }
+}
+
 /// The username of item `id` when it may go to `page`: a login with a password, not
 /// archived, with a website that matches. `None` otherwise, also for a missing item.
 fn fillable(vault: &Vault, id: u64, page: &Page) -> ModelResult<Option<String>> {
