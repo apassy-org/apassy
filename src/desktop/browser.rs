@@ -154,7 +154,7 @@ impl DesktopApp {
                     BrowserClient::App,
                 ) {
                     Prepared::Reply(response) => {
-                        ticket.send(response);
+                        ticket.send(*response);
                     }
                     Prepared::Confirm(op) => {
                         let request = into_owner_request(*op, &mut ticket);
