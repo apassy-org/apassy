@@ -16,10 +16,15 @@ pub fn is_node_command(args: &[String]) -> bool {
 
 /// Run a command and return its exit code. `None` lets the caller start its window.
 pub fn dispatch(
-    args: Vec<String>,
+    mut args: Vec<String>,
     owner: Option<fn(&[String]) -> i32>,
     node: fn(Vec<String>) -> i32,
+    allow_fake_core: bool,
 ) -> Option<i32> {
+    if cfg!(target_os = "macos") {
+        let launch_arguments = macos_launch_argument_count(&args, allow_fake_core);
+        args.drain(..launch_arguments);
+    }
     if let Some(owner) = owner
         && args.first().is_some_and(|arg| arg == "owner")
     {
@@ -30,7 +35,7 @@ pub fn dispatch(
     }
 
     owner_diagnostics::install();
-    if args.is_empty() || (cfg!(target_os = "macos") && macos_launch_arguments(&args)) {
+    if args.is_empty() {
         return None;
     }
     match args.as_slice() {
@@ -57,26 +62,33 @@ pub fn dispatch(
     }
 }
 
-fn macos_launch_arguments(args: &[String]) -> bool {
-    let mut args = args.iter().map(String::as_str);
-    while let Some(arg) = args.next() {
+/// Count the leading system arguments. Once a command starts, all its arguments
+/// belong to that command.
+fn macos_launch_argument_count(mut args: &[String], allow_fake_core: bool) -> usize {
+    let total = args.len();
+    while let Some((arg, rest)) = args.split_first() {
         if arg
             .strip_prefix("-psn_")
             .is_some_and(|suffix| !suffix.is_empty())
         {
-            continue;
-        }
-        if cfg!(debug_assertions) && arg == "-ApassyFakeCore" && args.next() == Some("YES") {
+            args = rest;
             continue;
         }
         let is_default = ["-NS", "-Apple"]
             .iter()
             .any(|prefix| arg.strip_prefix(prefix).is_some_and(|key| !key.is_empty()));
-        if !is_default || args.next().is_none_or(|value| value.starts_with('-')) {
-            return false;
+        let Some((value, tail)) = rest.split_first() else {
+            break;
+        };
+        let is_fake_core = allow_fake_core && arg == "-ApassyFakeCore" && value == "YES";
+        let is_launch_default =
+            is_default && (!value.starts_with('-') || value.parse::<f64>().is_ok());
+        if !(is_fake_core || is_launch_default) {
+            break;
         }
+        args = tail;
     }
-    true
+    total - args.len()
 }
 
 fn smoke_test() -> Result<(), String> {

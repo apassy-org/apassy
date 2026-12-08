@@ -1,6 +1,7 @@
 //! C entry points and the lifetime of pointers that cross the interface.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
@@ -10,9 +11,31 @@ use zeroize::Zeroize;
 
 use crate::{MacCore, command, ops};
 
-/// Disable core dumps before the app starts.
+/// Set Unix process defaults before the app starts.
 #[unsafe(no_mangle)]
 pub extern "C" fn apassy_mac_harden() {
+    // Swift entered the process in place of Rust's Unix runtime. Use the same
+    // disposition so writes to closed pipes return BrokenPipe.
+    // SAFETY: SIG_IGN is the system-defined disposition, not a Rust callback.
+    if unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) } == libc::SIG_ERR {
+        std::process::abort();
+    }
+    for fd in libc::STDIN_FILENO..=libc::STDERR_FILENO {
+        // SAFETY: F_GETFD checks an integer descriptor and takes no argument.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 {
+            continue;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EBADF) {
+            std::process::abort();
+        }
+        // SAFETY: the path is NUL-terminated and O_RDWR needs no mode argument.
+        let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
+        // The lowest free descriptor must be fd. Abort if opening it fails or
+        // another thread changes the descriptor table during startup.
+        if null != fd {
+            std::process::abort();
+        }
+    }
     apassy::harden::harden_process_or_exit("apassy");
 }
 
@@ -24,16 +47,30 @@ pub extern "C" fn apassy_mac_harden() {
 /// pointer must point to a valid NUL-terminated string for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn apassy_mac_command(argc: c_int, argv: *const *const c_char) -> c_int {
-    fn usage() -> c_int {
-        eprintln!("apassy: Invalid command arguments. Run apassy --help.");
-        apassy::cli::EXIT_USAGE
-    }
+    command_exit(|| {
+        // SAFETY: the caller supplies the argument array and strings.
+        unsafe { run_argv(argc, argv) }
+    })
+}
 
+fn command_exit(run: impl FnOnce() -> c_int + std::panic::UnwindSafe) -> c_int {
+    // Match Rust main's exit code on panic. An unwind must not cross Swift's ABI.
+    let code = catch_unwind(run).unwrap_or(101);
+    // Swift's exit does not run Rust's stdout cleanup.
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    code
+}
+
+unsafe fn run_argv(argc: c_int, argv: *const *const c_char) -> c_int {
     if argc < 1 || argv.is_null() {
-        return usage();
+        return command::invalid_arguments();
     }
     // SAFETY: the caller supplies argc initialized pointers.
     let argv = unsafe { std::slice::from_raw_parts(argv, argc as usize) };
+    if argv[0].is_null() {
+        return command::invalid_arguments();
+    }
     let args = argv[1..]
         .iter()
         .map(|&arg| {
@@ -48,9 +85,9 @@ pub unsafe extern "C" fn apassy_mac_command(argc: c_int, argv: *const *const c_c
         })
         .collect::<Option<Vec<_>>>();
     let Some(args) = args else {
-        return usage();
+        return command::invalid_arguments();
     };
-    catch_unwind(|| command::run(args)).unwrap_or(apassy::cli::EXIT_FAILED)
+    command::run(args)
 }
 
 /// Opaque pointer to the Mac host.
@@ -389,6 +426,9 @@ mod entry_tests {
 
     #[test]
     fn argv_opens_the_window_only_for_system_launch_arguments() {
+        let scratch = tempfile::tempdir().unwrap();
+        let socket = scratch.path().join("owner.sock");
+        let socket = socket.to_str().unwrap();
         let cases: &[(&[&str], c_int)] = &[
             (&[], -1),
             (&["-psn_0_12345"], -1),
@@ -404,6 +444,12 @@ mod entry_tests {
             (&["-ApassyFakeCore", "NO"], 2),
             (&["-NSDocumentRevisionsDebugMode"], 2),
             (&["-AppleLanguages", "--help"], 0),
+            (&["-NSFoo", "YES", "owner", "--help"], 0),
+            (&["-psn_0_1", "lock", "--socket", socket], 3),
+            (&["-NS"], 2),
+            (&["-Apple"], 2),
+            (&["-psn_"], 2),
+            (&["-NSFoo", "-1"], -1),
             (&["no-such-command", "-psn_0_12345"], 2),
         ];
         for &(args, expected) in cases {
@@ -416,6 +462,52 @@ mod entry_tests {
             let result = unsafe { apassy_mac_command(argv.len() as c_int, argv.as_ptr()) };
             assert_eq!(result, expected, "{args:?}");
         }
+    }
+
+    #[test]
+    fn invalid_argv_returns_usage() {
+        let valid = [c"apassy".as_ptr()];
+        let null_program = [ptr::null()];
+        let null_argument = [c"apassy".as_ptr(), ptr::null()];
+        let invalid_argument = [c"apassy".as_ptr(), c"\xff".as_ptr()];
+        for (argc, argv) in [
+            (0, valid.as_ptr()),
+            (1, ptr::null()),
+            (1, null_program.as_ptr()),
+            (2, null_argument.as_ptr()),
+            (2, invalid_argument.as_ptr()),
+        ] {
+            // SAFETY: each non-null array has argc entries with valid C strings
+            // or null pointers. Invalid UTF-8 is permitted in a C string.
+            assert_eq!(unsafe { apassy_mac_command(argc, argv) }, 2);
+        }
+    }
+
+    #[test]
+    fn a_command_panic_returns_the_rust_main_exit_code() {
+        assert_eq!(command_exit(|| panic!("synthetic command panic")), 101);
+    }
+
+    #[test]
+    fn hardening_ignores_sigpipe_but_a_child_gets_the_default() {
+        use std::os::unix::process::ExitStatusExt;
+
+        // SAFETY: SIG_DFL is the system-defined disposition. Nextest runs this
+        // test in its own process.
+        let previous = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        assert_ne!(previous, libc::SIG_ERR);
+        apassy_mac_harden();
+        let (reader, mut writer) = io::pipe().expect("create pipe");
+        drop(reader);
+        assert_eq!(
+            writer.write_all(b"test").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -s PIPE $$; exit 99"])
+            .status()
+            .expect("run sh");
+        assert_eq!(child.signal(), Some(libc::SIGPIPE));
     }
 
     #[test]

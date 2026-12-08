@@ -22,6 +22,8 @@ use std::sync::Arc;
 #[cfg(feature = "window")]
 use apassy::node::backend::NodeBackend;
 
+mod argv;
+
 #[cfg(feature = "owner")]
 mod owner;
 
@@ -29,7 +31,13 @@ fn main() {
     // Key-memory review F6 and ADR 0011 stage 6: no core file (it would contain the
     // vault memory; the hard limit is 0 too). First, before anything reads a secret.
     apassy::harden::harden_process_or_exit("apassy");
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect()
+    else {
+        std::process::exit(argv::invalid());
+    };
     run(args);
 }
 
@@ -39,7 +47,7 @@ fn run(args: Vec<String>) {
     let owner = Some(owner::run as fn(&[String]) -> i32);
     #[cfg(not(feature = "owner"))]
     let owner = None;
-    if let Some(code) = apassy::cli::entry::dispatch(args, owner, apassy_relay::node::main) {
+    if let Some(code) = apassy::cli::entry::dispatch(args, owner, apassy_relay::node::main, false) {
         std::process::exit(code);
     }
     if let Err(error) = apassy::desktop::run_with(desktop_options()) {

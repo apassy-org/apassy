@@ -596,7 +596,8 @@ jobs:
         run: >-
           cargo nextest run --profile ci --offline --locked -p apassy-app
           --no-default-features --features node,owner,apassy/insecure-test-kdf
-          --bin apassy-app --test owner_serve -E 'test(/^owner::tests::/) | binary(owner_serve)'
+          --bin apassy-app --test owner_serve --test entry_point
+          -E 'test(/^owner::tests::/) | binary(owner_serve) | binary(entry_point)'
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '22'

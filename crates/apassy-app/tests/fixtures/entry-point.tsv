@@ -1,3 +1,4 @@
+0	smoke-test: desktop model check passed. This check does not open a window.|smoke-test: owner vault round trip passed. No real credentials were used.	--smoke-test
 0	the Apassy owner command line	--help
 0	Usage: apassy owner	owner --help
 0	the CLI of the Apassy team relay	team --help
@@ -5,6 +6,5 @@
 2	--invalid-option	up --invalid-option
 2	--invalid-option	pair --invalid-option
 0	apassy 	--version
-0	smoke-test: desktop model check passed. This check does not open a window.|smoke-test: owner vault round trip passed. No real credentials were used.	--smoke-test
 2	apassy --notify-check takes status, authorize, post, helper, or keychain.	--notify-check invalid
 2	Unknown command "no-such-command". Run apassy --help.	no-such-command
