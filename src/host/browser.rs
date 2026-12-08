@@ -38,6 +38,7 @@ use super::service_request::{
 use crate::broker::approvals::{OwnerAction, OwnerProof};
 #[cfg(feature = "desktop")]
 use crate::browser::site::Page;
+#[cfg(feature = "desktop")]
 use crate::owner::owner_store::OwnerSession;
 use crate::owner::serve::browser::{
     self as browser_ops, BrowserClient, BrowserOp, Prepared, watches_peer,

@@ -1,7 +1,9 @@
 #![cfg(all(target_os = "macos", debug_assertions))]
 
 use std::ffi::{CStr, CString};
+use std::fs::{self, Permissions};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -33,7 +35,10 @@ struct Client {
 
 impl Client {
     fn new() -> Self {
-        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
         let fixture = BrowserFixture::new(&dir).unwrap();
         let (mac, desk, gate) = ApassyMac::with_test_cards(
             &json!({
@@ -45,6 +50,12 @@ impl Client {
             .to_string(),
         )
         .expect("start the test host");
+        assert!(
+            fs::symlink_metadata(dir.path().join("browser.sock"))
+                .expect("start the test browser socket")
+                .file_type()
+                .is_socket()
+        );
         Self {
             handle: Box::into_raw(mac),
             fixture,
