@@ -13,6 +13,24 @@ use crate::{MacCore, ops};
 /// Opaque pointer to the Mac host.
 pub struct ApassyMac(MacCore);
 
+#[cfg(debug_assertions)]
+impl ApassyMac {
+    /// Start a temporary host for a Rust socket integration test. The handle can
+    /// go through the normal C calls. The gate can issue proof for this host only.
+    pub fn with_test_cards(
+        config: &str,
+    ) -> Option<(
+        Box<Self>,
+        apassy::host::cards::FakeCardDesk,
+        apassy::broker::approvals::OwnerGate,
+    )> {
+        let (desk, fake) = apassy::host::cards::CardDesk::fake();
+        let core = MacCore::new(config, |_| {}, None::<fn(OwnerPromptEvent<'_>)>, Some(desk))?;
+        let gate = crate::lock_host(&core.host).ok()?.owner_gate();
+        Some((Box::new(Self(core)), fake, gate))
+    }
+}
+
 pub type ApassyMacEvent = Option<unsafe extern "C" fn(*mut c_void, *const c_char)>;
 pub type ApassyMacOwnerCheck = Option<unsafe extern "C" fn(*mut c_void, *const c_char)>;
 
@@ -90,6 +108,7 @@ pub unsafe extern "C" fn apassy_mac_new(
             config,
             move |topics| event.send(topics),
             owner.map(|owner| move |event: OwnerPromptEvent<'_>| owner.send(event)),
+            None,
         )
     })) {
         Ok(Some(core)) => Box::into_raw(Box::new(ApassyMac(core))),
@@ -186,6 +205,43 @@ mod tests {
         assert!(wiped.iter().all(|byte| *byte == 0));
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn temporary_ffi_hosts_can_use_the_fake_card_desk() {
+        use apassy::broker::approvals::{OwnerAction, OwnerCheck};
+        use apassy::host::cards::{Card, CardEnd};
+        use std::time::Instant;
+
+        assert!(ApassyMac::with_test_cards(r#"{"start_broker":false}"#).is_none());
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let (mac, fake, gate) = ApassyMac::with_test_cards(
+            &json!({"data_dir":dir.path(),"start_broker":false,"log_decisions":false}).to_string(),
+        )
+        .unwrap();
+        let passphrase = "synthetic-passphrase";
+        let action = OwnerAction::OpenCliSession;
+        let mut ticket = {
+            let mut host = mac.0.host.lock().unwrap();
+            host.create_vault("Test", passphrase.to_owned().into(), false)
+                .unwrap();
+            host.poll();
+            host.cards().post(Card {
+                source: "cli",
+                title: action.touch_id_title().into(),
+                facts: vec![],
+                action: action.clone(),
+                fresh: true,
+                deadline: Instant::now() + Duration::from_secs(30),
+                peer_gone: None,
+            })
+        };
+        let proof = gate
+            .authorize(action, OwnerCheck::Passphrase(passphrase.to_owned().into()))
+            .unwrap();
+        assert!(fake.pending().unwrap().finish(CardEnd::Passed(proof)));
+        assert!(matches!(ticket.try_take(), Some(CardEnd::Passed(_))));
+    }
+
     #[test]
     fn free_locks_the_active_vault() {
         let dir = tempfile::tempdir_in("/private/tmp").unwrap();
@@ -193,6 +249,7 @@ mod tests {
             &json!({"data_dir":dir.path(),"start_broker":false,"log_decisions":false}).to_string(),
             |_| {},
             None::<fn(OwnerPromptEvent<'_>)>,
+            None,
         )
         .unwrap();
         let session = ops::reply(ops::call(
@@ -226,6 +283,7 @@ mod tests {
                 }
             },
             None::<fn(OwnerPromptEvent<'_>)>,
+            None,
         )
         .unwrap();
         let mut mac = ApassyMac(core);

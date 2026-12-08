@@ -216,7 +216,9 @@ pub struct FakeCardDesk(CardDesk);
 
 impl FakeCardDesk {
     pub fn pending(&self) -> Option<FakeCard> {
-        self.0.state().active.as_ref().cloned().map(FakeCard)
+        let active = Arc::clone(self.0.state().active.as_ref()?);
+        let waiting = matches!(*active.status(), Status::Waiting);
+        waiting.then_some(FakeCard(active))
     }
 }
 

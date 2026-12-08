@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use apassy::host::cards::CardDesk;
 use apassy::host::owner_prompt::{OwnerPrompt, OwnerPromptEvent};
 use apassy::host::{Host, HostOptions, Topic};
 use serde::Deserialize;
@@ -84,9 +85,14 @@ impl MacCore {
         config: &str,
         emit: impl FnMut(&[&str]) + Send + 'static,
         owner_check: Option<impl Fn(OwnerPromptEvent<'_>) + Send + Sync + 'static>,
+        card_desk: Option<CardDesk>,
     ) -> Option<Self> {
         let config = serde_json::from_str::<Config>(config).ok()?;
-        let options = config.options()?;
+        let mut options = config.options()?;
+        if card_desk.is_some() && (config.data_dir.is_none() || config.updates || config.node) {
+            return None;
+        }
+        options.card_desk = card_desk;
         if config.host_home.as_ref().is_some_and(|path| {
             !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0)
         }) {

@@ -59,6 +59,10 @@ For Rust tests, use `CardDesk::fake()` and supply the desk through
 `HostOptions.card_desk`. Take a pending card from the returned driver and
 finish it with a refusal or a proof from the Rust owner gate. The fake accepts
 a proof only if it matches the pending action and epoch.
+For a socket test through the Mac core, use the Debug Rust constructor
+`ApassyMac::with_test_cards`. Give it a temporary `data_dir`. It returns
+a handle for `apassy_mac_call` and `apassy_mac_free`, the fake driver, and the
+owner gate for that vault. The normal C constructor uses the default desk.
 
 ## Domains and quit
 
