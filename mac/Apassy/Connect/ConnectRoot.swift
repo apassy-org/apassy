@@ -65,11 +65,16 @@ struct ConnectRoot: View, AppDomain {
 private struct ConnectEnvironment: ViewModifier {
     let model: ConnectModel?
 
-    func body(content: Content) -> some View { content.environment(model) }
+    func body(content: Content) -> some View {
+        content
+            .environment(model)
+            .environment(\.devicesAccount, model)
+    }
 }
 
 extension EnvironmentValues {
     @Entry var accountOpenVaultPresenter: (any OpenVaultPresenting)? = nil
+    @Entry var devicesAccount: (any AccountDevices)? = nil
 }
 
 struct AccountPane: View {
