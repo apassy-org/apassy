@@ -1,3 +1,6 @@
+mod open;
+mod sync;
+
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -9,7 +12,7 @@ use apassy::host::pairing::{Kind, Pairing, Start};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{Context, Error, Passphrase, Reply, Result, SecretReply, parse};
+use super::{Context, Error, Reply, Result, SecretReply, parse};
 
 pub(super) const OPS: &[&str] = &[
     "devices",
@@ -24,6 +27,22 @@ pub(super) const OPS: &[&str] = &[
     "sync",
     "sync_now",
     "sync_passphrase",
+    "sync_options",
+    "sync_flow",
+    "sync_on",
+    "sync_off_check",
+    "sync_off",
+    "sync_choice",
+    "sync_resolve",
+    "sync_retry",
+    "sync_conflicts",
+    "open_begin",
+    "open_status",
+    "open_account",
+    "open_choose",
+    "open_confirm",
+    "open_passphrase",
+    "open_cancel",
 ];
 
 pub(super) struct State {
@@ -122,17 +141,6 @@ struct Remove {
     watches: Vec<String>,
 }
 
-#[derive(Deserialize)]
-struct SyncNow {
-    vault: String,
-}
-
-#[derive(Deserialize)]
-struct SyncPassphrase {
-    vault: String,
-    passphrase: Passphrase,
-}
-
 fn wire(value: impl Serialize) -> Result<Reply> {
     serde_json::to_value(value)
         .map(Reply::Json)
@@ -201,21 +209,11 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
                 _ => Err(Error::invalid_input()),
             }
         }
-        "sync" => wire(devices::sync(&*crate::lock_host(host)?)),
-        "sync_now" => {
-            let request: SyncNow = parse(input)?;
-            devices::sync_now(|| crate::lock_host(host), &request.vault)?;
-            Ok(empty())
-        }
-        "sync_passphrase" => {
-            let request: SyncPassphrase = parse(input)?;
-            devices::sync_passphrase(
-                || crate::lock_host(host),
-                &request.vault,
-                &request.passphrase.0,
-            )?;
-            Ok(empty())
-        }
+        "sync" | "sync_now" | "sync_passphrase" | "sync_options" | "sync_flow" | "sync_on"
+        | "sync_off_check" | "sync_off" | "sync_choice" | "sync_resolve" | "sync_retry"
+        | "sync_conflicts" => sync::call(host, op, input),
+        "open_begin" | "open_status" | "open_account" | "open_choose" | "open_confirm"
+        | "open_passphrase" | "open_cancel" => open::call(host, op, input),
         _ => Err(Error::invalid_input()),
     }
 }

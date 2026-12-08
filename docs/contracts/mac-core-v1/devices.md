@@ -46,3 +46,46 @@ Common errors include `invalid_input`, `no_vault`, `locked`, `cancelled`,
 `wrong_passphrase`, `io`, and `network`.
 
 [Fixtures](fixtures/devices.json)
+
+## Sync options and actions
+
+The additional operations return `unavailable` until their services are installed
+in the core. They use the `sync` event topic and the `sync` owner-check subject.
+Read operations use the interactive queue. Other calls start work and return
+unless specified below.
+
+| Op | Input | Result |
+|---|---|---|
+| `sync_options` (read) | `vault` | `{places:[{id,kind:icloud\|folder\|connect,name,available,reason:null\|account\|plan\|helper}], current, can_change, shared}`; folder detection is cached by the desk and refreshed on its worker |
+| `sync_flow` (read) | none | `{attempt, vault, kind, step: working\|owner_check\|done\|failed, text, error}` or `null` |
+| `sync_on` | `vault, place` or `vault, folder` | `{attempt}`; also changes the place |
+| `sync_off_check` | `vault` | `{attempt}`; result `{last_device, waiting_change, can_delete}` in the flow |
+| `sync_off` | `vault, delete_copy, attempt` of the check | `{attempt}` |
+| `sync_choice` (read) | `vault` | `{kind: departed\|refused\|damaged\|deleted\|move, device, at, token, options:[merge\|replace\|again\|finish\|undo]}` or `null` |
+| `sync_resolve` | `vault, token, option` | `{attempt}`; `token` = opaque ID of store, version and head that Rust keeps; a different head → `changed` |
+| `sync_retry` | `vault` | `{}`; wakes feed and worker |
+| `sync_conflicts` (read) | none | `{copies:[{id,name,original:{id,name}\|null}]}` of the open vault; from `OwnerSession::conflict_copies()` |
+
+## Use a vault from another Mac
+
+These operations use the `sync` event topic and the `open` owner-check subject.
+
+| Op | Input | Result |
+|---|---|---|
+| `open_begin` | `file` or none | `{attempt}`; a `file` goes directly to the download step |
+| `open_status` (read) | none | `{attempt, step: listing\|choose\|downloading\|waiting\|confirm\|passphrase\|opening\|done\|failed, places:[{id,name,place,at,state: ready\|here\|waiting}], account: none\|needs_key\|open, text, error}` or `null` |
+| `open_account` | `attempt` | opens the start session (macOS asks); never by itself at `open_begin` |
+| `open_choose` | `attempt, id` | `{}` |
+| `open_confirm` | `attempt` | owner check for departed or without history |
+| `open_passphrase` | `attempt`, secret `passphrase` | waits for the KDF on the work queue; `wrong_passphrase` keeps the download |
+| `open_cancel` (read) | `attempt` | `{}`; ends the start session, removes a partial download |
+
+Dates are Unix seconds. Show the snapshot's `text` if the app receives a state
+it does not know. A completed `sync_off_check` puts its three result fields in
+`sync_flow`. The app uses that attempt when it calls `sync_off`.
+
+Additional error codes are `synced_copy`, `plan_needed`, `signed_out`,
+`removed`, `limit`, and `not_ready`. If `vault_open` returns `synced_copy`,
+use `open_begin` with that file. Passphrases use the secret input buffer.
+
+[Sync and open fixtures](fixtures/sync-open.json)

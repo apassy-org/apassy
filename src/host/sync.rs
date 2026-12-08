@@ -321,3 +321,86 @@ impl Host {
             .track_sync(current, self.session.shared_vault());
     }
 }
+
+pub mod controls;
+pub mod notices;
+pub mod open;
+pub mod refused;
+
+use super::connect_account::AccountSyncError;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SyncOptions {
+    pub places: Vec<SyncPlace>,
+    pub current: Option<String>,
+    pub can_change: bool,
+    pub shared: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SyncPlace {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub available: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SyncFlow {
+    pub attempt: u64,
+    pub vault: String,
+    pub kind: String,
+    pub step: String,
+    pub text: Option<String>,
+    pub error: Option<AccountSyncError>,
+    pub last_device: Option<bool>,
+    pub waiting_change: Option<bool>,
+    pub can_delete: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SyncChoice {
+    pub kind: String,
+    pub device: Option<String>,
+    pub at: Option<u64>,
+    pub token: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SyncConflicts {
+    pub copies: Vec<SyncConflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SyncConflict {
+    pub id: u64,
+    pub name: String,
+    pub original: Option<SyncConflictOriginal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SyncConflictOriginal {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OpenVaultStatus {
+    pub attempt: u64,
+    pub step: String,
+    pub places: Vec<OpenVaultPlace>,
+    pub account: String,
+    pub text: Option<String>,
+    pub error: Option<AccountSyncError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OpenVaultPlace {
+    pub id: String,
+    pub name: String,
+    pub place: String,
+    pub at: Option<u64>,
+    pub state: String,
+}

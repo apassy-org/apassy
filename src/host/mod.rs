@@ -92,7 +92,7 @@ pub mod settings;
 #[cfg(feature = "vault")]
 pub mod sharing;
 #[cfg(feature = "vault")]
-mod sync;
+pub mod sync;
 #[cfg(feature = "vault")]
 pub(crate) mod sync_health;
 #[cfg(feature = "vault")]

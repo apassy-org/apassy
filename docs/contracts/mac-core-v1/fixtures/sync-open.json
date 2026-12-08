@@ -1,0 +1,182 @@
+{
+  "sync_on": {
+    "request": {"op": "sync_on", "vault": "work", "place": "icloud"},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "sync_on_alternate": {
+    "request": {"op": "sync_on", "vault": "work", "folder": "/tmp/synthetic-sync"},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "sync_off_check": {
+    "request": {"op": "sync_off_check", "vault": "work"},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "sync_off": {
+    "request": {"op": "sync_off", "vault": "work", "delete_copy": false, "attempt": 1},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "sync_resolve": {
+    "request": {"op": "sync_resolve", "vault": "work", "token": "example-token", "option": "merge"},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "sync_retry": {
+    "request": {"op": "sync_retry", "vault": "work"},
+    "response": {"ok": true, "result": {}}
+  },
+  "sync_conflicts": {
+    "request": {"op": "sync_conflicts"},
+    "response": {"ok": true, "result": {"copies": [{"id": 2, "name": "Other version", "original": {"id": 1, "name": "Example"}}, {"id": 3, "name": "Copy", "original": null}]}}
+  },
+  "open_begin": {
+    "request": {"op": "open_begin"},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "open_begin_alternate": {
+    "request": {"op": "open_begin", "file": "/tmp/synthetic-sync/Work.apassy"},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "open_account": {
+    "request": {"op": "open_account", "attempt": 1},
+    "response": {"ok": true, "result": {}}
+  },
+  "open_choose": {
+    "request": {"op": "open_choose", "attempt": 1, "id": "example-copy"},
+    "response": {"ok": true, "result": {}}
+  },
+  "open_confirm": {
+    "request": {"op": "open_confirm", "attempt": 1},
+    "response": {"ok": true, "result": {}}
+  },
+  "open_passphrase": {
+    "request": {"op": "open_passphrase", "attempt": 1, "passphrase": "synthetic fixture only"},
+    "response": {"ok": true, "result": {}}
+  },
+  "open_cancel": {
+    "request": {"op": "open_cancel", "attempt": 1},
+    "response": {"ok": true, "result": {}}
+  },
+  "sync_options_available": {
+    "request": {"op": "sync_options", "vault": "work"},
+    "response": {"ok": true, "result": {"places": [{"id": "icloud", "kind": "icloud", "name": "iCloud Drive", "available": true, "reason": null}, {"id": "folder", "kind": "folder", "name": "Test Folder", "available": true, "reason": null}, {"id": "connect", "kind": "connect", "name": "Apassy Connect", "available": true, "reason": null}], "current": "icloud", "can_change": true, "shared": false}}
+  },
+  "sync_options_account": {
+    "request": {"op": "sync_options", "vault": "work"},
+    "response": {"ok": true, "result": {"places": [{"id": "icloud", "kind": "icloud", "name": "iCloud Drive", "available": true, "reason": null}, {"id": "folder", "kind": "folder", "name": "Test Folder", "available": true, "reason": null}, {"id": "connect", "kind": "connect", "name": "Apassy Connect", "available": false, "reason": "account"}], "current": "icloud", "can_change": true, "shared": false}}
+  },
+  "sync_options_plan": {
+    "request": {"op": "sync_options", "vault": "work"},
+    "response": {"ok": true, "result": {"places": [{"id": "icloud", "kind": "icloud", "name": "iCloud Drive", "available": true, "reason": null}, {"id": "folder", "kind": "folder", "name": "Test Folder", "available": true, "reason": null}, {"id": "connect", "kind": "connect", "name": "Apassy Connect", "available": false, "reason": "plan"}], "current": "icloud", "can_change": true, "shared": false}}
+  },
+  "sync_options_helper": {
+    "request": {"op": "sync_options", "vault": "work"},
+    "response": {"ok": true, "result": {"places": [{"id": "icloud", "kind": "icloud", "name": "iCloud Drive", "available": true, "reason": null}, {"id": "folder", "kind": "folder", "name": "Test Folder", "available": true, "reason": null}, {"id": "connect", "kind": "connect", "name": "Apassy Connect", "available": false, "reason": "helper"}], "current": "icloud", "can_change": true, "shared": false}}
+  },
+  "sync_flow_idle": {
+    "request": {"op": "sync_flow"},
+    "response": {"ok": true, "result": null}
+  },
+  "sync_flow_working": {
+    "request": {"op": "sync_flow"},
+    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "working", "text": null, "error": null}}
+  },
+  "sync_flow_owner_check": {
+    "request": {"op": "sync_flow"},
+    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "owner_check", "text": null, "error": null}}
+  },
+  "sync_flow_done": {
+    "request": {"op": "sync_flow"},
+    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "done", "text": null, "error": null, "last_device": true, "waiting_change": true, "can_delete": true}}
+  },
+  "sync_flow_failed": {
+    "request": {"op": "sync_flow"},
+    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "failed", "text": null, "error": {"code": "unavailable", "text": "Try again."}}}
+  },
+  "sync_choice_none": {
+    "request": {"op": "sync_choice", "vault": "work"},
+    "response": {"ok": true, "result": null}
+  },
+  "sync_choice_departed": {
+    "request": {"op": "sync_choice", "vault": "work"},
+    "response": {"ok": true, "result": {"kind": "departed", "device": null, "at": 1764875000, "token": "example-token", "options": ["merge", "replace"]}}
+  },
+  "sync_choice_refused": {
+    "request": {"op": "sync_choice", "vault": "work"},
+    "response": {"ok": true, "result": {"kind": "refused", "device": null, "at": 1764875000, "token": "example-token", "options": ["merge", "replace"]}}
+  },
+  "sync_choice_damaged": {
+    "request": {"op": "sync_choice", "vault": "work"},
+    "response": {"ok": true, "result": {"kind": "damaged", "device": null, "at": 1764875000, "token": "example-token", "options": ["replace"]}}
+  },
+  "sync_choice_deleted": {
+    "request": {"op": "sync_choice", "vault": "work"},
+    "response": {"ok": true, "result": {"kind": "deleted", "device": null, "at": 1764875000, "token": "example-token", "options": ["again"]}}
+  },
+  "sync_choice_move": {
+    "request": {"op": "sync_choice", "vault": "work"},
+    "response": {"ok": true, "result": {"kind": "move", "device": null, "at": 1764875000, "token": "example-token", "options": ["finish", "undo"]}}
+  },
+  "open_status_idle": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": null}
+  },
+  "open_status_listing": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "listing", "places": [], "account": "none", "text": null, "error": null}}
+  },
+  "open_status_choose": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "choose", "places": [{"id": "ready", "name": "Example", "place": "Test Folder", "at": 1764875000, "state": "ready"}, {"id": "here", "name": "Example", "place": "Test Folder", "at": 1764875000, "state": "here"}, {"id": "waiting", "name": "Example", "place": "Test Folder", "at": 1764875000, "state": "waiting"}], "account": "needs_key", "text": null, "error": null}}
+  },
+  "open_status_downloading": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "downloading", "places": [], "account": "open", "text": null, "error": null}}
+  },
+  "open_status_waiting": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "waiting", "places": [], "account": "open", "text": null, "error": null}}
+  },
+  "open_status_confirm": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "confirm", "places": [], "account": "open", "text": null, "error": null}}
+  },
+  "open_status_passphrase": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "passphrase", "places": [], "account": "open", "text": null, "error": null}}
+  },
+  "open_status_opening": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "opening", "places": [], "account": "open", "text": null, "error": null}}
+  },
+  "open_status_done": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "done", "places": [], "account": "open", "text": null, "error": null}}
+  },
+  "open_status_failed": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "failed", "places": [], "account": "open", "text": null, "error": {"code": "unavailable", "text": "Try again."}}}
+  },
+  "error_synced_copy": {
+    "request": {"op": "vault_open"},
+    "response": {"ok": false, "error": {"code": "synced_copy", "message": "Example error."}}
+  },
+  "error_plan_needed": {
+    "request": {"op": "sync_on"},
+    "response": {"ok": false, "error": {"code": "plan_needed", "message": "Example error."}}
+  },
+  "error_signed_out": {
+    "request": {"op": "open_account"},
+    "response": {"ok": false, "error": {"code": "signed_out", "message": "Example error."}}
+  },
+  "error_removed": {
+    "request": {"op": "open_account"},
+    "response": {"ok": false, "error": {"code": "removed", "message": "Example error."}}
+  },
+  "error_limit": {
+    "request": {"op": "open_begin"},
+    "response": {"ok": false, "error": {"code": "limit", "message": "Example error."}}
+  },
+  "error_not_ready": {
+    "request": {"op": "open_choose"},
+    "response": {"ok": false, "error": {"code": "not_ready", "message": "Example error."}}
+  }
+}
