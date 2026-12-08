@@ -1,6 +1,7 @@
 #![cfg(target_os = "macos")]
 
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -115,6 +116,7 @@ fn wait_for<T>(mut read: impl FnMut() -> Option<T>) -> T {
 fn restored_credential_requires_review_before_the_broker_offers_a_run() {
     let temp = tempfile::Builder::new()
         .prefix("s10-review-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in("/private/tmp")
         .unwrap();
     let data = temp.path();
@@ -167,6 +169,7 @@ fn restored_credential_requires_review_before_the_broker_offers_a_run() {
         "locked"
     );
     mac.ok(json!({"op":"unlock","passphrase":PASS}));
+    assert_eq!(mac.ok(json!({"op":"questions"}))["broker"], true);
     assert_eq!(mac.ok(json!({"op":"review_items"}))["count"], 1);
     let actions = || mac.ok(json!({"op":"item_actions","id":item}));
     assert_eq!(actions()["review"]["variable"], "REVIEW_TEST_KEY = token");

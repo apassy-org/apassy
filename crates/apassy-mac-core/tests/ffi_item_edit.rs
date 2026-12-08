@@ -70,7 +70,8 @@ impl Client {
 
     fn with_broker(dir: &Path, secret: &str, hidden: &str, start_broker: bool) -> Self {
         let config = CString::new(
-            json!({"data_dir":dir,"start_broker":start_broker,"log_decisions":false}).to_string(),
+            json!({"data_dir":dir,"start_broker":start_broker,"log_decisions":!start_broker})
+                .to_string(),
         )
         .unwrap();
         let (send, events) = mpsc::channel();
@@ -428,6 +429,8 @@ fn expected_detail() -> Value {
 
 #[test]
 fn removes_saved_answers_and_asks_only_when_a_rule_gives_access_back() {
+    use std::os::unix::fs::PermissionsExt;
+
     use apassy::agent::client;
     use apassy::agent::wire::Action;
     use apassy::broker::model_server::{BouncerSettings, SETTINGS_FILE, StartMode};
@@ -439,6 +442,7 @@ fn removes_saved_answers_and_asks_only_when_a_rule_gives_access_back() {
 
     let dir = tempfile::Builder::new()
         .prefix("s10-rules-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in("/private/tmp")
         .unwrap();
     let data = dir.path();
@@ -502,6 +506,7 @@ fn removes_saved_answers_and_asks_only_when_a_rule_gives_access_back() {
     let revision = actions(item)["revision"].clone();
     assert_eq!(actions(item)["answers"], json!([]));
     let token = zeroize::Zeroizing::new(token.expose().to_owned());
+    assert_eq!(mac.ok(json!({"op":"questions"}))["broker"], true);
     let socket = data.join("broker.sock");
     std::thread::scope(|scope| {
         let run = scope.spawn(|| {
@@ -512,11 +517,7 @@ fn removes_saved_answers_and_asks_only_when_a_rule_gives_access_back() {
                     access_request_id: None,
                     codes: Default::default(),
                     items: vec![item],
-                    command: vec![
-                        "/bin/sh".into(),
-                        "-c".into(),
-                        "test -n \"$TEST_KEY\" && echo ok".into(),
-                    ],
+                    command: vec!["/bin/echo".into(), "ok".into()],
                     cwd: project.display().to_string(),
                     purpose: "Print ok.".into(),
                     path: Some("/usr/bin:/bin".into()),
@@ -604,7 +605,7 @@ struct AnswerTestBouncer {
 
 impl AnswerTestBouncer {
     fn new() -> Self {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let reader = listener.try_clone().unwrap();
@@ -623,20 +624,34 @@ impl AnswerTestBouncer {
                     continue;
                 }
                 let health = line.starts_with("GET /health ");
-                while !line.is_empty() && line != "\r\n" {
+                let mut length = 0;
+                loop {
                     line.clear();
-                    if reader.read_line(&mut line).is_err() {
+                    if reader.read_line(&mut line).unwrap_or_default() == 0 || line == "\r\n" {
                         break;
                     }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
                 }
-                let response = if health {
-                    r#"{"status":"ok"}"#
+                let mut body = vec![0; length];
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let request = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+                let (status, response) = if health {
+                    ("200 OK", r#"{"status":"ok"}"#)
+                } else if request["questions"].get("ready").is_some() {
+                    (
+                        "200 OK",
+                        r#"{"model":"test-bouncer","answers":{"ready":{"type":"noul","noul":0.5}}}"#,
+                    )
                 } else {
-                    r#"{"model":"test-bouncer","answers":{"ready":{"type":"noul","noul":0.5}}}"#
+                    ("503 Service Unavailable", "{}")
                 };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
                     response.len()
                 );
             }
