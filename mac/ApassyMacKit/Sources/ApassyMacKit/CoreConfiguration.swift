@@ -11,11 +11,12 @@ public enum CoreConfiguration: Encodable {
 
     public static func forApp(
         debug: Bool,
+        release: String? = nil,
         environment: [String: String],
         temporaryRoot: URL = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
     ) throws -> Self {
-        guard debug else { return .standard }
-        if let path = environment["APASSY_DEBUG_DATA_DIR"] {
+        if !debug && release == "swiftui" { return .standard }
+        if debug, let path = environment["APASSY_DEBUG_DATA_DIR"] {
             guard path.hasPrefix("/") else {
                 throw CoreError.transportFailed("APASSY_DEBUG_DATA_DIR must be an absolute path.")
             }

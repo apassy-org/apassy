@@ -2,14 +2,14 @@ import Foundation
 import Testing
 @testable import ApassyMacKit
 
-@Test func debugConfigurationCreatesPrivateDirectories() throws {
+@Test func debugCoreConfigurationCreatesPrivateDirectories() throws {
     let files = FileManager.default
     let root = files.temporaryDirectory.appending(path: "apassy-config-\(UUID())", directoryHint: .isDirectory)
     try files.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? files.removeItem(at: root) }
 
     let first = try CoreConfiguration.forApp(debug: true, environment: [:], temporaryRoot: root)
-    let second = try CoreConfiguration.forApp(debug: true, environment: [:], temporaryRoot: root)
+    let second = try CoreConfiguration.forApp(debug: true, release: "swiftui", environment: [:], temporaryRoot: root)
     #expect(first.usesTemporaryData)
     #expect(second.usesTemporaryData)
 
@@ -19,14 +19,14 @@ import Testing
     let secondPath = try #require(secondJSON["data_dir"] as? String)
     #expect(firstPath != secondPath)
     for path in [firstPath, secondPath] {
-        #expect(URL(fileURLWithPath: path).deletingLastPathComponent().path == root.path)
+        try #require(URL(fileURLWithPath: path).deletingLastPathComponent().path == root.path)
         let attributes = try files.attributesOfItem(atPath: path)
         #expect(attributes[.type] as? FileAttributeType == .typeDirectory)
         #expect(attributes[.posixPermissions] as? Int == 0o700)
     }
 }
 
-@Test func debugConfigurationUsesTheExplicitDataDirectory() throws {
+@Test func debugCoreConfigurationUsesTheExplicitDataDirectory() throws {
     let path = "/private/tmp/apassy-test-data"
     let configuration = try CoreConfiguration.forApp(debug: true, environment: ["APASSY_DEBUG_DATA_DIR": path])
     let fields = try configurationJSON(configuration)
@@ -34,15 +34,34 @@ import Testing
     #expect(!configuration.usesTemporaryData)
 }
 
-@Test func debugConfigurationRejectsARelativeDataDirectory() {
+@Test func debugCoreConfigurationRejectsARelativeDataDirectory() {
     #expect(throws: CoreError.self) {
         try CoreConfiguration.forApp(debug: true, environment: ["APASSY_DEBUG_DATA_DIR": "relative"])
     }
 }
 
-@Test func releaseConfigurationUsesTheStandardDataDirectory() throws {
+@Test(arguments: [nil, "", "egui", "SWIFTUI"] as [String?])
+func releaseCoreConfigurationWithoutSwiftUIUsesTemporaryData(_ release: String?) throws {
+    let files = FileManager.default
+    let root = files.temporaryDirectory.appending(path: "apassy-config-\(UUID())", directoryHint: .isDirectory)
+    try files.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: root) }
+
     let configuration = try CoreConfiguration.forApp(
-        debug: false, environment: ["APASSY_DEBUG_DATA_DIR": "/private/tmp/apassy-test-data"]
+        debug: false, release: release, environment: ["APASSY_DEBUG_DATA_DIR": "relative"], temporaryRoot: root
+    )
+    #expect(configuration.usesTemporaryData)
+    let fields = try configurationJSON(configuration)
+    let path = try #require(fields["data_dir"] as? String)
+    try #require(URL(fileURLWithPath: path).deletingLastPathComponent().path == root.path)
+    let attributes = try files.attributesOfItem(atPath: path)
+    #expect(attributes[.type] as? FileAttributeType == .typeDirectory)
+    #expect(attributes[.posixPermissions] as? Int == 0o700)
+}
+
+@Test func releaseCoreConfigurationWithSwiftUIUsesTheStandardDataDirectory() throws {
+    let configuration = try CoreConfiguration.forApp(
+        debug: false, release: "swiftui", environment: ["APASSY_DEBUG_DATA_DIR": "/private/tmp/apassy-test-data"]
     )
     let fields = try configurationJSON(configuration)
     #expect(fields["data_dir"] is NSNull)
