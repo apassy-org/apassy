@@ -62,6 +62,8 @@ struct State {
 }
 
 pub struct OwnerPrompt {
+    // Serialize callbacks so shutdown cannot cancel a check before it is shown.
+    emission: Mutex<()>,
     state: Mutex<State>,
     now: Box<dyn Fn() -> Duration + Send + Sync>,
 }
@@ -69,6 +71,7 @@ pub struct OwnerPrompt {
 impl OwnerPrompt {
     pub fn new(emit: Option<impl Fn(OwnerPromptEvent<'_>) + Send + Sync + 'static>) -> Self {
         Self {
+            emission: Mutex::new(()),
             state: Mutex::new(State {
                 emit: emit.map(|emit| Arc::new(emit) as Emit),
                 pending: None,
@@ -108,12 +111,16 @@ impl OwnerPrompt {
 
     /// Refuse new checks and wake any thread that still waits for a reply.
     pub fn shutdown(&self) {
+        let _emission = self.emission.lock().unwrap_or_else(PoisonError::into_inner);
         let (emit, pending) = {
             let mut state = self.state();
             (state.emit.take(), state.pending.take())
         };
-        drop(emit);
-        drop(pending);
+        if let (Some(emit), Some(pending)) = (emit, pending) {
+            emit(OwnerPromptEvent::Cancel {
+                check_id: &pending.id,
+            });
+        }
     }
 
     pub(crate) fn deadline(&self) -> Duration {
@@ -135,51 +142,54 @@ impl OwnerPrompt {
             .map_err(|_| NativeError::Io("Could not make an owner check ID.".into()))?;
         let id = hex(&bytes);
         let (reply, responses) = mpsc::channel();
-        let emit = {
-            let mut state = self.state();
-            let emit = state
-                .emit
-                .clone()
-                .ok_or_else(|| helper_error(HelperErrorCode::NotAvailable))?;
-            if state.pending.is_some() {
-                return Err(NativeError::Protocol("An owner check is active.".into()));
-            }
-            state.pending = Some(Pending {
-                id: id.clone(),
-                passphrase: presentation.passphrase,
-                reply: Some(reply),
-            });
-            emit
-        };
         let mut guard = PendingGuard {
             prompt: self,
             id: &id,
             cancel_event: false,
         };
-        if cancelled() {
-            return Err(NativeError::Cancelled);
+        {
+            let _emission = self.emission.lock().unwrap_or_else(PoisonError::into_inner);
+            if cancelled() {
+                return Err(NativeError::Cancelled);
+            }
+            if (self.now)() >= context.deadline {
+                return Err(NativeError::Timeout(CHECK_LIMIT));
+            }
+            let emit = {
+                let mut state = self.state();
+                let emit = state
+                    .emit
+                    .clone()
+                    .ok_or_else(|| helper_error(HelperErrorCode::NotAvailable))?;
+                if state.pending.is_some() {
+                    return Err(NativeError::Protocol("An owner check is active.".into()));
+                }
+                state.pending = Some(Pending {
+                    id: id.clone(),
+                    passphrase: presentation.passphrase,
+                    reply: Some(reply),
+                });
+                emit
+            };
+            guard.cancel_event = true;
+            emit(OwnerPromptEvent::Check {
+                check_id: &id,
+                attempt: context.attempt,
+                subject: context.subject,
+                question: context.question,
+                item: context.item,
+                method: if presentation.passphrase {
+                    "passphrase"
+                } else {
+                    "touch_id"
+                },
+                title: presentation.title,
+                reason: presentation.reason,
+                fresh: true,
+                allow_passphrase: true,
+                error: presentation.error,
+            });
         }
-        if (self.now)() >= context.deadline {
-            return Err(NativeError::Timeout(CHECK_LIMIT));
-        }
-        guard.cancel_event = true;
-        emit(OwnerPromptEvent::Check {
-            check_id: &id,
-            attempt: context.attempt,
-            subject: context.subject,
-            question: context.question,
-            item: context.item,
-            method: if presentation.passphrase {
-                "passphrase"
-            } else {
-                "touch_id"
-            },
-            title: presentation.title,
-            reason: presentation.reason,
-            fresh: true,
-            allow_passphrase: true,
-            error: presentation.error,
-        });
 
         let mut response = None;
         loop {
@@ -234,6 +244,11 @@ struct PendingGuard<'a> {
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
+        let _emission = self
+            .prompt
+            .emission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let emit = {
             let mut state = self.prompt.state();
             if state
@@ -242,9 +257,7 @@ impl Drop for PendingGuard<'_> {
                 .is_some_and(|pending| pending.id == self.id)
             {
                 state.pending = None;
-            }
-            if self.cancel_event {
-                state.emit.clone()
+                state.emit.clone().filter(|_| self.cancel_event)
             } else {
                 None
             }

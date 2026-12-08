@@ -139,8 +139,8 @@ impl MacCore {
     }
 
     fn prepare_shutdown(&self) {
-        self.domains.cancel_cards();
         self.owner_prompt.shutdown();
+        self.domains.prepare_shutdown();
     }
 
     fn wake_after_panic(&self) {
@@ -156,13 +156,18 @@ impl Drop for MacCore {
         if let Some(poller) = self.poller.take() {
             let _ = poller.join();
         }
-        // The FFI caller drained its calls. The domain workers and the poller
-        // have joined. Shut down the host with exclusive access and no mutex guard.
-        Arc::get_mut(&mut self.host)
-            .expect("all Host users have stopped")
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .shutdown();
+        // The FFI calls and the poller have stopped. A worker can still own a
+        // reference, so take the mutex if exclusive access is unavailable.
+        if let Some(host) = Arc::get_mut(&mut self.host) {
+            host.get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown();
+        } else {
+            self.host
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown();
+        }
     }
 }
 

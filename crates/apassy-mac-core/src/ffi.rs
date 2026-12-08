@@ -184,6 +184,10 @@ pub unsafe extern "C" fn apassy_mac_free(mac: *mut ApassyMac) {
     }
 }
 
+#[cfg(all(test, debug_assertions))]
+#[path = "ffi_scaffold_tests.rs"]
+mod scaffold_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,10 +247,15 @@ mod tests {
     }
 
     #[test]
-    fn free_locks_the_active_vault() {
-        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    fn free_locks_the_active_vault_and_stops_sockets_with_a_shared_host() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
         let core = MacCore::new(
-            &json!({"data_dir":dir.path(),"start_broker":false,"log_decisions":false}).to_string(),
+            &json!({"data_dir":dir.path(),"start_broker":true,"log_decisions":false}).to_string(),
             |_| {},
             None::<fn(OwnerPromptEvent<'_>)>,
             None,
@@ -258,7 +267,16 @@ mod tests {
         ));
         let session: serde_json::Value = serde_json::from_slice(session.as_bytes()).unwrap();
         assert_eq!(session["result"]["state"], "unlocked");
-        let slot = core.host.lock().unwrap().session().shared_vault();
+        let shared_host = std::sync::Arc::clone(&core.host);
+        let slot = shared_host.lock().unwrap().session().shared_vault();
+        let sockets =
+            ["broker.sock", "owner.sock", "browser.sock"].map(|name| dir.path().join(name));
+        for socket in &sockets {
+            assert!(
+                std::os::unix::net::UnixStream::connect(socket).is_ok(),
+                "{socket:?}"
+            );
+        }
         let is_locked = || {
             slot.lock()
                 .unwrap()
@@ -269,6 +287,10 @@ mod tests {
         // SAFETY: this test owns the handle. All calls on the handle have ended.
         unsafe { apassy_mac_free(Box::into_raw(Box::new(ApassyMac(core)))) };
         assert!(is_locked());
+        assert!(shared_host.lock().unwrap().session().is_locked());
+        for socket in &sockets {
+            assert!(!socket.exists(), "{socket:?}");
+        }
     }
 
     #[test]

@@ -1137,6 +1137,8 @@ fn free_stops_the_sockets_and_records_the_waiting_run_as_ended_by_quit() {
     }
 
     client.ok(json!({"op":"prepare_shutdown"}));
+    let cancel = client.next_event(|event| event["type"] == "cancel");
+    assert_eq!(cancel["check_id"], check["check_id"]);
     assert_eq!(
         client.finish(&check, "passed")["error"]["code"],
         "not_found"

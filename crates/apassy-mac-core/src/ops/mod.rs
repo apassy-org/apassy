@@ -165,8 +165,9 @@ macro_rules! domains {
                 $(self.$name.shutdown();)+
             }
 
-            pub(super) fn cancel_cards(&self) {
+            pub(super) fn prepare_shutdown(&self) {
                 self.cards.cancel();
+                self.session.shutdown();
             }
         }
 
