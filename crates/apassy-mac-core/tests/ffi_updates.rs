@@ -81,7 +81,9 @@ impl UpdateSystem for FakeSystem {
         }
     }
     fn attach(&self, _: &Path, mountpoint: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(mountpoint.join("Apassy.app")).unwrap();
+        let contents = mountpoint.join("Apassy.app/Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        std::fs::write(contents.join("Info.plist"), b"synthetic plist").unwrap();
         Ok(())
     }
     fn detach(&self, mountpoint: &Path) -> Result<(), String> {
@@ -109,8 +111,13 @@ impl UpdateSystem for FakeSystem {
     fn assess(&self, _: &Path) -> Result<(), String> {
         Ok(())
     }
-    fn copy_app(&self, _: &Path, to: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(to).unwrap();
+    fn copy_app(&self, from: &Path, to: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(to.join("Contents")).unwrap();
+        std::fs::copy(
+            from.join("Contents/Info.plist"),
+            to.join("Contents/Info.plist"),
+        )
+        .unwrap();
         Ok(())
     }
 
