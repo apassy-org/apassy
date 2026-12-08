@@ -116,25 +116,180 @@ import Testing
 }
 
 @MainActor
-@Test func typedSearchSkipsSupersededPrefixes() async throws {
+@Test func typedSearchSkipsSupersededPrefixesAndDiscardsOldReply() async throws {
     let queries = SearchQueries()
+    let older = CallGate()
+    let newest = CallGate()
     let transport = FakeTransport(state: .unlocked)
     let model = SessionModel(core: MacCore(transport: TestTransport(events: transport.events) { json in
         let request = try JSONDecoder().decode(CoreRequest.self, from: Data(json.utf8))
         if request.op == "items", let query = request.query { await queries.record(query) }
-        return try await transport.call(CoreRequestBytes(Array(json.utf8) + [0]))
+        let reply = try await transport.call(CoreRequestBytes(Array(json.utf8) + [0]))
+        if request.op == "items", request.query == "Git" { await older.pause() }
+        if request.op == "items", request.query == "Stripe" { await newest.pause() }
+        return reply
     }))
     await model.load()
+    model.setSearchQuery("Git")
+    await older.waitUntilPaused()
+    let olderSearch = model.queryTask
+    #expect(await queries.values == ["", "Git"])
+
     model.setSearchQuery("S")
     model.setSearchQuery("St")
     model.setSearchQuery("Stripe")
-    #expect(await queries.values == [""])
-    let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-    while model.items.count != 2 && ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
-    #expect(await queries.values == ["", "Stripe"])
+    await newest.waitUntilPaused()
+    #expect(await queries.values == ["", "Git", "Stripe"])
+    #expect(model.items.count == 6)
+
+    newest.resume()
+    await model.queryTask?.value
+    older.resume()
+    await olderSearch?.value
     #expect(model.items.map(\.name) == ["Stripe test", "Stripe live"])
+    #expect(model.selectedItem?.name == "Stripe test")
+}
+
+@MainActor
+@Test func pendingSelectionRetainsInertDetailsUntilNewDetailsArrive() async throws {
+    let model = try await DetailFixture()
+    let previous = try #require(model.session.selectedItem)
+    #expect(model.session.canInteractWithDetail)
+
+    let selection = Task { await model.session.select(model.nextID) }
+    await model.read.waitUntilPaused()
+    #expect(model.session.selection == model.nextID)
+    #expect(model.session.selectedItem == previous)
+    #expect(!model.session.canInteractWithDetail)
+
+    model.read.resume()
+    await selection.value
+    #expect(model.session.selectedItem?.id == model.nextID)
+    #expect(model.session.canInteractWithDetail)
+}
+
+@MainActor
+@Test func pendingSelectionClearsRetainedDetailsOnTimeout() async throws {
+    let model = try await DetailFixture()
+    let selection = Task { await model.session.select(model.nextID) }
+    await model.read.waitUntilPaused()
+    #expect(model.session.selectedItem != nil)
+
+    let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+    while model.session.selectedItem != nil && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(model.session.selectedItem == nil)
+    #expect(!model.session.canInteractWithDetail)
+
+    model.read.resume()
+    await selection.value
+    #expect(model.session.selectedItem?.id == model.nextID)
+    #expect(model.session.canInteractWithDetail)
+}
+
+@MainActor
+@Test(arguments: ["lock", "vault_open"])
+func sessionChangeClearsRetainedDetailsBeforeCoreReply(operation: String) async throws {
+    let mutation = CallGate()
+    let model = try await DetailFixture(mutation: (operation, mutation))
+    let path = try #require(model.session.vaults.first { !$0.current }?.path)
+    let selection = Task { await model.session.select(model.nextID) }
+    await model.read.waitUntilPaused()
+    #expect(model.session.selectedItem != nil)
+
+    let change = Task {
+        if operation == "lock" { await model.session.lock() }
+        else { await model.session.open(path: path) }
+    }
+    await mutation.waitUntilPaused()
+    #expect(model.session.selectedItem == nil)
+    #expect(!model.session.canInteractWithDetail)
+
+    model.read.resume()
+    await selection.value
+    #expect(model.session.selectedItem == nil)
+    mutation.resume()
+    await change.value
+    #expect(model.session.selectedItem == nil)
+}
+
+@MainActor
+@Test func sessionEventClearsRetainedDetailsBeforeCoreReply() async throws {
+    let sessionRead = CallGate()
+    let model = try await DetailFixture(mutation: ("next_session", sessionRead))
+    let selection = Task { await model.session.select(model.nextID) }
+    await model.read.waitUntilPaused()
+    #expect(model.session.selectedItem != nil)
+
+    await model.transport.simulateAutoLock()
+    let refresh = model.session.receiveEvent(#"{"topics":["session"]}"#)
+    await sessionRead.waitUntilPaused()
+    #expect(model.session.selectedItem == nil)
+
+    model.read.resume()
+    await selection.value
+    #expect(model.session.selectedItem == nil)
+    sessionRead.resume()
+    await refresh?.value
+    #expect(model.session.session?.state == .locked)
+}
+
+@MainActor
+@Test func readErrorClearsRetainedDetails() async throws {
+    let model = try await DetailFixture(failRead: true)
+    let selection = Task { await model.session.select(model.nextID) }
+    await model.read.waitUntilPaused()
+    #expect(model.session.selectedItem != nil)
+
+    model.read.resume()
+    await selection.value
+    #expect(model.session.error == .notFound)
+    #expect(model.session.selectedItem == nil)
+    #expect(!model.session.canInteractWithDetail)
+}
+
+@MainActor
+@Test func oldDetailReplyCannotReplaceNewSelection() async throws {
+    let model = try await DetailFixture()
+    let priorID = try #require(model.session.selection)
+    let selection = Task { await model.session.select(model.nextID) }
+    await model.read.waitUntilPaused()
+
+    await model.session.select(priorID)
+    model.read.resume()
+    await selection.value
+    #expect(model.session.selection == priorID)
+    #expect(model.session.selectedItem?.id == priorID)
+    #expect(model.session.canInteractWithDetail)
+}
+
+@MainActor
+private struct DetailFixture {
+    let session: SessionModel
+    let read = CallGate()
+    let transport = FakeTransport(state: .unlocked)
+    let nextID: Int64
+
+    init(mutation: (String, CallGate)? = nil, failRead: Bool = false) async throws {
+        let items = try await MacCore(transport: transport).items(query: "", kind: nil)
+        let nextID = try #require(items.dropFirst().first?.id)
+        self.nextID = nextID
+        session = SessionModel(core: MacCore(transport: TestTransport(events: transport.events) { [read, transport] json in
+            let request = try JSONDecoder().decode(CoreRequest.self, from: Data(json.utf8))
+            let reply = try await transport.call(CoreRequestBytes(Array(json.utf8) + [0]))
+            if request.op == "item", request.id?.item == nextID {
+                await read.pause()
+                if failRead { return #"{"ok":false,"error":{"code":"not_found","message":"Credential missing."}}"# }
+            }
+            if let (op, gate) = mutation,
+               request.op == op || (op == "next_session" && request.op == "session" && reply.contains(#""state":"locked""#)) {
+                await gate.pause()
+            }
+            return reply
+        }))
+        await session.load()
+    }
 }
 
 private actor SearchQueries {
