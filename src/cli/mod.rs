@@ -11,6 +11,8 @@ mod browser;
 mod commands;
 mod completions;
 mod doctor;
+#[cfg(feature = "vault")]
+pub mod entry;
 mod help;
 pub mod import;
 pub mod print;

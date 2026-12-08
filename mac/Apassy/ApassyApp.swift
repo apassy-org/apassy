@@ -3,7 +3,6 @@ import ApassyMacKit
 import Carbon
 import SwiftUI
 
-@main
 struct ApassyApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
