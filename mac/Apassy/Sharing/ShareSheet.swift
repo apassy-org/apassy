@@ -24,6 +24,12 @@ struct ShareSheet: View {
         )
     }
 
+    private var effect: String {
+        let summary = LinkOptions(expiry: expiry, oneTime: oneTime, emails: access == .emails ? [] : nil)
+        let name = subject.count == nil ? "this credential" : "this folder"
+        return EffectSentence.make(name: name, count: subject.count, options: summary)
+    }
+
     private var created: String? {
         model.attempt?.outcome == .created ? model.attempt?.link : nil
     }
@@ -96,7 +102,7 @@ struct ShareSheet: View {
                     } header: {
                         Text("Link")
                     } footer: {
-                        Text("Later changes do not reach it. " + EffectSentence.make(name: subject.name, count: subject.count, options: options))
+                        Text("Later changes do not reach it. " + effect)
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
