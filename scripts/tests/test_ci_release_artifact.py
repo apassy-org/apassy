@@ -97,7 +97,27 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(manifest["ui"], "egui")
         self.assertEqual(set(manifest["files"]), set(artifact.BINARIES))
 
-    def create_swiftui(self):
+    def test_egui_files_require_egui_in_the_manifest(self):
+        self.change_manifest(lambda manifest: manifest.update(ui="swiftui"))
+        with self.assertRaisesRegex(ValueError, "artifact ui does not match APASSY_MAC_UI"):
+            self.verify()
+        self.assert_rejected_without_env()
+
+    def test_unknown_manifest_schema_is_rejected(self):
+        self.change_manifest(lambda manifest: manifest.update(schema=3))
+        with self.assertRaisesRegex(ValueError, "invalid manifest schema"):
+            self.verify()
+        self.assert_rejected_without_env()
+
+    def test_create_rejects_invalid_ui_values(self):
+        output = self.root / "invalid-ui"
+        for ui in ("", "SwiftUI"):
+            with self.subTest(ui=ui):
+                with self.assertRaisesRegex(ValueError, "APASSY_MAC_UI must be egui or swiftui"):
+                    artifact.create(output, COMMIT, DATE, RUN_ID, ATTEMPT, ui=ui)
+                self.assertFalse(output.exists())
+
+    def prepare_swiftui_source(self):
         source = self.root / "target" / "Apassy.app" / "Contents"
         (source / "MacOS").mkdir(parents=True)
         for name in artifact.BINARIES:
@@ -106,10 +126,22 @@ class ArtifactTests(unittest.TestCase):
             path = source / "Resources" / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(name.encode())
+        return source / "Resources" / artifact.SWIFT_BUNDLE
+
+    def create_swiftui(self):
+        self.prepare_swiftui_source()
         self.directory = self.root / "swift-download"
         artifact.create(self.directory, COMMIT, DATE, RUN_ID, ATTEMPT, ui="swiftui")
         for name in artifact.BINARIES:
             (self.directory / name).chmod(0o644)
+
+    def test_create_rejects_extra_files_in_the_swift_resource_bundle(self):
+        bundle = self.prepare_swiftui_source()
+        (bundle / "Contents" / "Resources" / "extra").write_bytes(b"unexpected resource")
+        output = self.root / "swift-download"
+        with self.assertRaisesRegex(ValueError, "unexpected artifact entries in Resources"):
+            artifact.create(output, COMMIT, DATE, RUN_ID, ATTEMPT, ui="swiftui")
+        self.assertFalse(output.exists())
 
     def test_schema_two_checks_swift_resources_and_refuses_egui(self):
         self.create_swiftui()

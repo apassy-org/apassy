@@ -1,0 +1,16 @@
+name: Install pinned XcodeGen
+description: Verify and install the XcodeGen release archive.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        work="$(mktemp -d "$RUNNER_TEMP/xcodegen.XXXXXX")"
+        version=2.49.0
+        sha=ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53
+        archive="$work/xcodegen.zip"
+        curl --fail --location --retry 3 "https://github.com/yonaskolb/XcodeGen/releases/download/$version/xcodegen.zip" -o "$archive"
+        printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 -c -
+        unzip -q "$archive" -d "$work"
+        "$work/xcodegen/bin/xcodegen" --version
+        echo "$work/xcodegen/bin" >>"$GITHUB_PATH"

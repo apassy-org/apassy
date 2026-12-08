@@ -699,7 +699,9 @@ gh workflow run release.yml --ref BRANCH -f ci_run_id=provider-check -f mac_ui=s
 ```
 
 The job uses `egui` on macOS 15 by default. A `swiftui` test build uses
-macOS 26. The production Mac job uses egui.
+macOS 26. The production Mac job uses egui. Manual runs that select
+`mac_ui=swiftui` require `ci_run_id=provider-check` on a branch other than
+`main`.
 
 The value `provider-check` of `ci_run_id` is a switch. It only works for a branch of this repository that is not `main`. The job builds the exact commit of the branch (Rust included), signs it with a private, temporary keychain, embeds the profiles, notarizes the app and the image, attests the image like a release (with the branch as the source ref), and keeps `Apassy-<version>.dmg`, `test-build.json` (image name, commit, SHA-256, SDK, run), `latest.json`, `macos-binaries.json`, and the SBOM as a GitHub Actions artifact for 3 days. It does not use R2, the site, or the CI artifact, and the job `macos` does not run. The artifact is test output. It is not a release, and it does not prove that macOS lists Apassy as a provider. That needs a manual check on a Mac.
 

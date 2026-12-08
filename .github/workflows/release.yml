@@ -40,9 +40,11 @@ jobs:
   # After source eligibility, public latest.json must prove a strictly lower
   # version. Equal skips; lower proposals or failed public reads fail closed.
   ready:
-    # The same events as the job macos.
+    # Also fail an invalid manual SwiftUI request before any signing job.
     if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' &&
+       (github.ref == 'refs/heads/main' ||
+        (inputs.mac_ui == 'swiftui' && inputs.ci_run_id != 'provider-check'))) ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
@@ -52,6 +54,12 @@ jobs:
       production: ${{ steps.newer.outputs.production }}
       version: ${{ steps.ready.outputs.version }}
     steps:
+      - name: Refuse SwiftUI for production
+        if: github.event_name == 'workflow_dispatch' && inputs.mac_ui == 'swiftui'
+        run: |
+          echo "::error::mac_ui=swiftui requires ci_run_id=provider-check on a branch other than main."
+          exit 1
+
       - name: Check out the version files of the commit that passed CI
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -563,7 +571,9 @@ jobs:
           developer_dir=/Applications/Xcode_26.3.app/Contents/Developer
           DEVELOPER_DIR="$developer_dir" xcodebuild -version
           echo "DEVELOPER_DIR=$developer_dir" >>"$GITHUB_ENV"
-          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Install pinned XcodeGen for SwiftUI
+        if: inputs.mac_ui == 'swiftui'
+        uses: ./.github/actions/setup-xcodegen
 
       - name: Install Python 3.12
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
