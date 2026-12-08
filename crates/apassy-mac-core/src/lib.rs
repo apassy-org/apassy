@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use apassy::host::cards::CardDesk;
 use apassy::host::owner_prompt::{OwnerPrompt, OwnerPromptEvent};
-use apassy::host::{Host, HostOptions, Topic};
+use apassy::host::{ConnectAccess, Host, HostOptions, Topic};
 use serde::Deserialize;
 
 mod command;
@@ -62,6 +62,7 @@ impl Config {
             options.owner_socket = dir.join("owner.sock");
             options.browser_socket = dir.join("browser.sock");
             options.data_dir = dir;
+            options.connect = ConnectAccess::Off;
         }
         Some(options)
     }
@@ -87,12 +88,27 @@ impl MacCore {
         owner_check: Option<impl Fn(OwnerPromptEvent<'_>) + Send + Sync + 'static>,
         card_desk: Option<CardDesk>,
     ) -> Option<Self> {
+        Self::new_with_connect(config, emit, owner_check, card_desk, None)
+    }
+
+    fn new_with_connect(
+        config: &str,
+        emit: impl FnMut(&[&str]) + Send + 'static,
+        owner_check: Option<impl Fn(OwnerPromptEvent<'_>) + Send + Sync + 'static>,
+        card_desk: Option<CardDesk>,
+        test_connect: Option<ConnectAccess>,
+    ) -> Option<Self> {
         let config = serde_json::from_str::<Config>(config).ok()?;
         let mut options = config.options()?;
-        if card_desk.is_some() && (config.data_dir.is_none() || config.updates || config.node) {
+        if (card_desk.is_some() || test_connect.is_some())
+            && (config.data_dir.is_none() || config.updates || config.node)
+        {
             return None;
         }
         options.card_desk = card_desk;
+        if let Some(connect) = test_connect {
+            options.connect = connect;
+        }
         if config.host_home.as_ref().is_some_and(|path| {
             !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0)
         }) {

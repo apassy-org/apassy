@@ -109,6 +109,8 @@ pub mod update;
 mod vault_list;
 
 #[cfg(feature = "vault")]
+pub use connect_account::ConnectAccess;
+#[cfg(feature = "vault")]
 pub(crate) use engine::BrokerState;
 #[cfg(feature = "vault")]
 pub use engine::{Host, HostOptions, NativeState};

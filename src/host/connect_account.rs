@@ -1,5 +1,65 @@
 //! Connect account operations (S10-12).
 
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::connect::{ConnectClient, ConnectError, DeviceKeyStore};
+
+/// Selects the account key store independently of the vault's unlock keys.
+#[derive(Default)]
+pub enum ConnectAccess {
+    #[default]
+    Platform,
+    Off,
+    Test {
+        store: Arc<dyn DeviceKeyStore>,
+        origin: String,
+    },
+}
+
+impl ConnectAccess {
+    pub(super) fn store(&self, dir: &Path) -> Option<Arc<dyn DeviceKeyStore>> {
+        match self {
+            Self::Platform if platform_directory(dir) => crate::connect::platform_store(dir),
+            Self::Platform | Self::Off => None,
+            Self::Test { store, .. } => Some(Arc::clone(store)),
+        }
+    }
+
+    pub(super) fn origin_override(&self) -> Option<&str> {
+        match self {
+            Self::Test { origin, .. } => Some(origin),
+            Self::Platform | Self::Off => None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn platform_directory(dir: &Path) -> bool {
+    // The account item is global to the application, not scoped to the data
+    // path. In particular, a debug override must not select the platform item.
+    std::env::home_dir().is_some_and(|home| dir == home.join("Library/Application Support/Apassy"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_directory(_dir: &Path) -> bool {
+    true
+}
+
+impl super::Host {
+    /// Use the selected origin for new account requests. Persisted accounts
+    /// retain the origin to which their key belongs.
+    pub fn connect_client(&self) -> Result<ConnectClient, ConnectError> {
+        if self.connect_session().store().is_none() {
+            return Err(ConnectError::SignedOut);
+        }
+        match self.connect_origin.as_deref() {
+            Some(origin) => ConnectClient::new(origin),
+            None => ConnectClient::configured(),
+        }
+    }
+}
+
 pub mod desk;
 pub mod feed;
 pub mod shared;

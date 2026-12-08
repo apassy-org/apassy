@@ -11,6 +11,7 @@ use super::{
     browser::{self, BrowserHost},
     cards::CardDesk,
     companion::Listener,
+    connect_account::ConnectAccess,
     node::NodeFlows,
     notify::NotificationCenter,
     owner_cli::{self, CliHost},
@@ -59,6 +60,8 @@ pub struct HostOptions {
     pub question_feed: bool,
     /// Assign socket inboxes to the host. The egui window reads them by default.
     pub services: bool,
+    /// Account key storage and the origin of new accounts.
+    pub connect: ConnectAccess,
     /// A test can supply a card desk with a fake panel.
     pub card_desk: Option<CardDesk>,
 }
@@ -76,6 +79,7 @@ impl Default for HostOptions {
             authenticator: None,
             question_feed: true,
             services: false,
+            connect: ConnectAccess::Platform,
             card_desk: None,
         }
     }
@@ -114,6 +118,7 @@ pub struct Host {
     pub(crate) bouncer_host: BouncerHostFlows,
     pub(crate) node: NodeFlows,
     connect: Arc<AccountSession>,
+    pub(super) connect_origin: Option<String>,
     #[cfg(target_os = "linux")]
     _instance: Option<crate::owner::serve::instance::OwnerInstance>,
 }
@@ -313,6 +318,7 @@ impl Host {
             bouncer_host: BouncerHostFlows::default(),
             node: NodeFlows::default(),
             connect: Arc::new(AccountSession::new()),
+            connect_origin: None,
             #[cfg(target_os = "linux")]
             _instance: None,
         }
@@ -359,8 +365,9 @@ impl Host {
         self.cards = options.card_desk.clone().unwrap_or_default();
         self.updates_enabled = options.updates;
         self.set_waker(waker);
+        self.connect_origin = options.connect.origin_override().map(str::to_owned);
         self.configure_connect(
-            crate::connect::platform_store(&options.data_dir),
+            options.connect.store(&options.data_dir),
             Some(options.data_dir.clone()),
         );
         self.node = NodeFlows::platform(
