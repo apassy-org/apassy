@@ -85,7 +85,10 @@ struct MainWindow: View {
         switch route {
         case .credentials:
             if model.session?.state == .locked {
-                domainColumns(LockedView(model: model), minDetailWidth: DS.detailMin)
+                domainColumns(
+                    LockedView(model: model).navigationSubtitle(temporaryDataSubtitle),
+                    minDetailWidth: DS.detailMin
+                )
             } else {
                 credentialColumns
                     .searchable(
@@ -107,13 +110,15 @@ struct MainWindow: View {
         }
     }
 
+    private var temporaryDataSubtitle: String { usesTemporaryData ? "Temporary data" : "" }
+
     private var credentialColumns: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar()
         } content: {
             credentials
                 .navigationTitle(model.folder?.name ?? Sidebar.categoryTitle(model.kind))
-                .navigationSubtitle(usesTemporaryData ? "Temporary data" : "")
+                .navigationSubtitle(temporaryDataSubtitle)
                 .navigationSplitViewColumnWidth(min: DS.listMin, ideal: DS.list, max: DS.listMax)
                 .toolbarBackgroundVisibility(hideToolbarBackground ? .hidden : .automatic, for: .windowToolbar)
         } detail: {
