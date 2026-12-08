@@ -38,7 +38,7 @@ struct Config {
 
 impl Config {
     fn options(&self) -> Option<HostOptions> {
-        if self.real_host_home && self.data_dir.is_some() {
+        if (self.real_host_home || self.node) && self.data_dir.is_some() {
             return None;
         }
         let mut options = HostOptions {
@@ -261,6 +261,14 @@ mod tests {
             serde_json::from_str(r#"{"start_broker":false,"node":true,"real_host_home":true}"#)
                 .unwrap();
         assert!(config.options().unwrap().node.is_some());
+    }
+
+    #[test]
+    fn platform_node_refuses_data_dir_override() {
+        let config: Config =
+            serde_json::from_str(r#"{"start_broker":false,"data_dir":"/temporary","node":true}"#)
+                .unwrap();
+        assert!(config.options().is_none());
     }
 
     #[test]

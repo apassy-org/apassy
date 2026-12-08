@@ -1,10 +1,12 @@
 #![cfg(all(target_os = "macos", debug_assertions))]
 
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::fs::Permissions;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,30 +27,74 @@ use serde_json::{Value, json};
 
 const PASS: &str = "Synthetic remote vault passphrase";
 const WAIT: Duration = Duration::from_secs(8);
-const FAST: Duration = Duration::from_secs(3);
+const FAST: Duration = Duration::from_millis(200);
 const DNS: &str = "mac.example.ts.net";
+type Pause = (mpsc::Sender<()>, mpsc::Receiver<()>);
 
 #[derive(Default)]
-struct FakeCli(Mutex<Option<(String, String)>>);
+struct FakeCli(
+    Mutex<Option<(String, String)>>,
+    Mutex<Option<Pause>>,
+    Mutex<Option<(String, String)>>,
+    AtomicBool,
+    AtomicUsize,
+);
 
 impl TailscaleCli for FakeCli {
     fn run(&self, args: &[&str]) -> Option<CliOutput> {
+        if args == ["status", "--json"] {
+            self.4.fetch_add(1, Ordering::SeqCst);
+        }
+        if let ["funnel", "--bg", ..] = args {
+            if self.3.load(Ordering::SeqCst) {
+                return Some(CliOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: "Funnel is not available on your tailnet.".into(),
+                });
+            }
+            let p = self.1.lock().unwrap().take();
+            if let Some((entered, release)) = p {
+                entered.send(()).unwrap();
+                let _ = release.recv_timeout(WAIT);
+            }
+        }
         let mut route = self.0.lock().unwrap();
         let stdout = match args {
             ["status", "--json"] => json!({
-                "BackendState": "Running", "Self": {"DNSName": format!("{DNS}.")}
+                "BackendState": "Running", "TailscaleIPs": ["100.64.9.9"], "Self": {"DNSName": format!("{DNS}."), "TailscaleIPs": ["100.64.9.9"]}
             }),
             ["serve", "status", "--json"] => match route.as_ref() {
                 Some((port, target)) => {
                     let host = format!("{DNS}:{port}");
+                    let mut tcp = json!({port: {"HTTPS": true}});
+                    if let Some((p, t)) = self.2.lock().unwrap().as_ref() {
+                        tcp[p] = json!({"TCPForward": t, "ProxyProtocol": 1});
+                    }
                     json!({
-                        "TCP": {port: {"HTTPS": true}},
+                        "TCP": tcp,
                         "Web": {&host: {"Handlers": {"/": {"Proxy": target}}}},
                         "AllowFunnel": {&host: true}
                     })
                 }
-                None => json!({}),
+                None => match self.2.lock().unwrap().as_ref() {
+                    Some((port, target)) => {
+                        json!({"TCP": {port: {"TCPForward": target, "ProxyProtocol": 1}}})
+                    }
+                    None => json!({}),
+                },
             },
+            ["serve", "--bg", tcp, _, target] => {
+                *self.2.lock().unwrap() = Some((
+                    tcp.trim_start_matches("--tcp=").into(),
+                    target.trim_start_matches("tcp://").into(),
+                ));
+                json!({})
+            }
+            ["serve", _, "off"] => {
+                *self.2.lock().unwrap() = None;
+                json!({})
+            }
             ["funnel", "--bg", port, target] => {
                 *route = Some((port.trim_start_matches("--https=").into(), (*target).into()));
                 json!({})
@@ -72,13 +118,15 @@ struct Counts {
     starts: AtomicUsize,
     stops: AtomicUsize,
     revocations: Mutex<Vec<u64>>,
+    reject_revoke_once: AtomicBool,
+    stop_pause: Mutex<Option<Pause>>,
 }
 
 #[derive(Default)]
 struct FakeBackend {
     counts: Arc<Counts>,
     fail: bool,
-    pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    pause: Mutex<Option<Pause>>,
 }
 
 impl NodeBackend for FakeBackend {
@@ -100,6 +148,14 @@ impl NodeBackend for FakeBackend {
             public: config.public_listen,
         }))
     }
+
+    fn start_on_tailnet(
+        &self,
+        config: NodeConfig,
+        _: Option<apassy::node::backend::NodeTailnet>,
+    ) -> Result<Box<dyn RunningNode>, NodeError> {
+        self.start(config)
+    }
 }
 
 struct FakeRunning {
@@ -113,6 +169,12 @@ impl RunningNode for FakeRunning {
     }
     fn public_addr(&self) -> Option<SocketAddr> {
         self.public
+    }
+    fn tailnet_addr(&self) -> Option<SocketAddr> {
+        Some(([127, 0, 0, 1], 9).into())
+    }
+    fn local_route_addr(&self) -> Option<SocketAddr> {
+        self.tailnet_addr()
     }
     fn create_team(&self, _: &str) -> Result<NodeTeamId, NodeError> {
         Ok(NodeTeamId("synthetic-team".into()))
@@ -138,6 +200,12 @@ impl RunningNode for FakeRunning {
         Ok(())
     }
     fn revoke_agent(&self, _: &NodeTeamId, agent: NodeAgentId) -> Result<(), NodeError> {
+        if self.counts.reject_revoke_once.swap(false, Ordering::SeqCst) {
+            return Err(NodeError::new(
+                "test_failure",
+                "The test revoke did not reach the node.",
+            ));
+        }
         self.counts.revocations.lock().unwrap().push(agent.0);
         Ok(())
     }
@@ -169,6 +237,11 @@ impl RunningNode for FakeRunning {
         Ok(vec![])
     }
     fn stop(self: Box<Self>) {
+        let pause = self.counts.stop_pause.lock().unwrap().take();
+        if let Some((entered, release)) = pause {
+            entered.send(()).unwrap();
+            let _ = release.recv_timeout(WAIT);
+        }
         self.counts.stops.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -313,7 +386,7 @@ struct Fixture {
 impl Fixture {
     fn new(on: bool, fail: bool, agents: usize) -> Self {
         let dir = tempfile::Builder::new()
-            .prefix("remote-")
+            .permissions(Permissions::from_mode(0o700))
             .tempdir_in("/private/tmp")
             .unwrap();
         let mut vault = Vault::create(&dir.path().join("test.apassy"), PASS).unwrap();
@@ -351,11 +424,25 @@ impl Fixture {
     }
 
     fn open(&self) -> Client {
+        self.open_with_visibility(true)
+    }
+
+    fn open_with_visibility(&self, visible: bool) -> Client {
         let client = Client::new(self.dir.path());
         client
             .handle
             .ok(json!({"op":"vault_open","path":self.dir.path().join("test.apassy")}));
         client
+            .handle
+            .ok(json!({"op":"remote_visibility","visible":visible}));
+        client
+    }
+
+    fn update_vault(&self, update: impl FnOnce(&mut Vault)) {
+        let mut vault = Vault::open(&self.dir.path().join("test.apassy")).unwrap();
+        vault.unlock(PASS).unwrap();
+        update(&mut vault);
+        vault.lock().unwrap();
     }
 
     fn pause_start(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
@@ -458,7 +545,10 @@ fn slow_start_allows_session_and_lock_then_a_new_unlock_starts_again() {
 
     let began = Instant::now();
     assert_eq!(handle.ok(json!({"op":"session"}))["state"], "unlocked");
+    assert!(began.elapsed() < FAST);
     assert_eq!(handle.ok(json!({"op":"lock"}))["state"], "locked");
+    let began = Instant::now();
+    assert_eq!(handle.ok(json!({"op":"session"}))["state"], "locked");
     assert!(began.elapsed() < FAST);
     assert_eq!(handle.remote()["unlocked"], false);
     assert!(!fx.funnel());
@@ -480,9 +570,7 @@ fn off_during_start_prevents_a_late_route() {
     let client = fx.open();
     client.handle.unlock();
     entered.recv_timeout(WAIT).unwrap();
-    let began = Instant::now();
     client.handle.ok(json!({"op":"remote_off"}));
-    assert!(began.elapsed() < FAST);
     release.send(()).unwrap();
     fx.wait_stopped(1);
     let state = client.handle.wait_remote(|state| state["loaded"] == true);
@@ -492,18 +580,175 @@ fn off_during_start_prevents_a_late_route() {
 }
 
 #[test]
-fn quit_during_start_returns_before_the_backend_and_cleans_up() {
+fn quit_during_funnel_waits_for_cleanup() {
     let fx = Fixture::new(true, false, 0);
+    let (entered, started) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    *fx.cli.1.lock().unwrap() = Some((entered, wait));
+    let client = fx.open();
+    client.handle.unlock();
+    started.recv_timeout(WAIT).unwrap();
+
+    let began = Instant::now();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            release.send(()).unwrap();
+        });
+        client.handle.ok(json!({"op":"prepare_shutdown"}));
+        drop(client);
+        assert_eq!(fx.stops(), 1);
+        assert!(!fx.funnel());
+        assert!(began.elapsed() < Duration::from_secs(10));
+    });
+}
+
+#[test]
+fn recovery_does_not_enable_funnel_for_a_tailnet_only_vault() {
+    let fx = Fixture::new(false, false, 0);
+    fx.update_vault(|vault| {
+        vault.set_cloud_tailnet_on(true).unwrap();
+        vault.set_cloud_node_team(Some("lost-team")).unwrap();
+    });
+    let client = fx.open();
+    client.handle.unlock();
+    let deadline = Instant::now() + WAIT;
+    while fx.cli.2.lock().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "The fake tailnet route did not start."
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+    let state = client.handle.wait_remote(|state| state["loaded"] == true);
+    assert_eq!(state["route_on"], false);
+    assert!(!fx.funnel());
+    drop(client);
+    fx.update_vault(|vault| {
+        let setting = vault.cloud_node_setting().unwrap();
+        assert_eq!(setting.team_id.as_deref(), Some("synthetic-team"));
+        assert!(!setting.route_on);
+    });
+}
+
+#[test]
+fn off_during_start_with_a_lost_team_stays_off() {
+    let fx = Fixture::new(true, false, 0);
+    fx.update_vault(|vault| vault.set_cloud_node_team(Some("lost-team")).unwrap());
     let (entered, release) = fx.pause_start();
     let client = fx.open();
     client.handle.unlock();
     entered.recv_timeout(WAIT).unwrap();
-
-    let began = Instant::now();
-    client.handle.ok(json!({"op":"prepare_shutdown"}));
+    client.handle.ok(json!({"op":"remote_off"}));
+    release.send(()).unwrap();
+    fx.wait_stopped(1);
+    let state = client.handle.wait_remote(|state| state["loaded"] == true);
+    assert_eq!(state["route_on"], false);
+    assert_eq!(state["running"], false);
     drop(client);
+    fx.update_vault(|vault| assert!(!vault.cloud_node_setting().unwrap().route_on));
+}
+
+#[test]
+fn slow_stop_allows_session_in_under_200_ms() {
+    let fx = Fixture::new(true, false, 0);
+    let client = fx.open();
+    client.handle.unlock();
+    client
+        .handle
+        .wait_remote(|remote| remote["running"] == true);
+    let (entered, stopping) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    *fx.backend.counts.stop_pause.lock().unwrap() = Some((entered, wait));
+
+    client.handle.ok(json!({"op":"remote_off"}));
+    stopping.recv_timeout(WAIT).unwrap();
+    let began = Instant::now();
+    client.handle.ok(json!({"op":"session"}));
     assert!(began.elapsed() < FAST);
     release.send(()).unwrap();
     fx.wait_stopped(1);
-    assert!(!fx.funnel());
+}
+
+#[test]
+fn a_failed_revoke_stops_and_restarts_to_deliver_it() {
+    let fx = Fixture::new(true, false, 1);
+    let client = fx.open();
+    client.handle.unlock();
+    client
+        .handle
+        .wait_remote(|remote| remote["running"] == true);
+    fx.backend
+        .counts
+        .reject_revoke_once
+        .store(true, Ordering::SeqCst);
+
+    let result = client
+        .handle
+        .ok(json!({"op":"remote_agent_remove","id":fx.agents[0]}));
+    assert_eq!(result["restart"], true);
+    client.handle.wait_remote(|remote| {
+        remote["running"] == true
+            && remote["agents"] == json!([])
+            && fx.backend.counts.starts.load(Ordering::SeqCst) >= 2
+    });
+    assert!(fx.stops() >= 1);
+    assert_eq!(*fx.backend.counts.revocations.lock().unwrap(), vec![1]);
+}
+
+#[test]
+fn passphrase_change_keeps_the_running_route() {
+    let fx = Fixture::new(true, false, 0);
+    let client = fx.open();
+    client.handle.unlock();
+    client
+        .handle
+        .wait_remote(|remote| remote["running"] == true);
+    let new = "Synthetic changed remote vault passphrase";
+    client
+        .handle
+        .ok(json!({"op":"change_passphrase","current":PASS,"new":new,"repeat":new}));
+    client
+        .handle
+        .wait_remote(|remote| remote["running"] == true);
+    assert_eq!(fx.backend.counts.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(fx.stops(), 0);
+}
+
+#[test]
+fn an_off_route_checks_tailscale_when_the_agents_page_opens() {
+    let fx = Fixture::new(false, false, 0);
+    let client = fx.open_with_visibility(false);
+    client.handle.unlock();
+    client
+        .handle
+        .wait_remote(|remote| remote["unlocked"] == true);
+    // Give the poller at least one chance to read after unlocking.
+    thread::sleep(Duration::from_millis(650));
+    assert_eq!(fx.cli.4.load(Ordering::SeqCst), 0);
+    client
+        .handle
+        .ok(json!({"op":"remote_visibility","visible":true}));
+    client.handle.wait_remote(|remote| remote["loaded"] == true);
+    assert!(fx.cli.4.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn tailnet_running_with_refused_funnel_has_no_public_address() {
+    let fx = Fixture::new(true, false, 0);
+    fx.update_vault(|vault| vault.set_cloud_tailnet_on(true).unwrap());
+    fx.cli.3.store(true, Ordering::SeqCst);
+    let client = fx.open();
+    client.handle.unlock();
+
+    let remote = client
+        .handle
+        .wait_remote(|remote| !remote["problem"].is_null());
+    assert_eq!(remote["route_on"], true);
+    assert_eq!(remote["running"], false);
+    assert!(remote["address"].is_null());
+    assert!(
+        fx.cli.2.lock().unwrap().is_some(),
+        "The fake tailnet route started"
+    );
 }

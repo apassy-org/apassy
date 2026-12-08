@@ -1002,6 +1002,89 @@ fn a_cloud_run_always_asks_remembers_nothing_and_releases_the_values_in_item_ord
     );
 }
 
+fn raw_fixture_vault(fx: &Fixture) -> rusqlite::Connection {
+    let path = fx.with_vault(|vault| vault.path().to_path_buf());
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.pragma_update(None, "key", PASS).unwrap();
+    #[cfg(feature = "insecure-test-kdf")]
+    crate::vault::test_kdf::match_vault_kdf(&conn).unwrap();
+    conn
+}
+
+#[test]
+fn failed_route_read_does_not_restore_remote_consent() {
+    let fx = fixture();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let conn = raw_fixture_vault(&fx);
+    conn.execute_batch(
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE cloud_node SET tailnet_port = 'unreadable' WHERE id = 1;",
+    )
+    .unwrap();
+    assert!(fx.with_vault(|vault| vault.cloud_node_setting().is_err()));
+
+    Node::forget_agents(&fx.vault, epoch);
+
+    conn.execute("UPDATE cloud_node SET tailnet_port = NULL WHERE id = 1", [])
+        .unwrap();
+    assert!(!fx.with_vault(|vault| vault.cloud_node_setting().unwrap().route_on));
+}
+
+#[test]
+fn revocation_reaches_the_node_even_when_the_catalog_fails() {
+    let fx = fixture();
+    let (agent, relay) = fx.running_with_agent();
+    let other = fx.connect("cr_other", "client_other", Some("Other"));
+    let conn = raw_fixture_vault(&fx);
+    conn.execute(
+        "UPDATE cloud_agent SET last_used_at = 'unreadable' WHERE agent_id = ?1",
+        [i64::try_from(other.agent_id).unwrap()],
+    )
+    .unwrap();
+
+    fx.with_vault(|vault| vault.revoke_agent(agent).unwrap());
+    assert_eq!(fx.node.sync_catalog().unwrap_err().code, "vault_error");
+    assert!(fx.state().agents[&relay.0].2);
+    assert!(fx.with_vault(|vault| vault.pending_cloud_revocations().unwrap().is_empty()));
+    fx.node.stop();
+}
+
+#[test]
+fn lock_records_live_remote_session_audit() {
+    let fx = fixture();
+    let (_, relay) = fx.running_with_agent();
+    fx.push_run(1, relay, &[fx.items.httpbin], "Check the test credential.");
+    fx.approve(fx.question());
+    until("the host registers the session", || {
+        (!fx.node.shared().unwrap().live_sessions().is_empty()).then_some(())
+    });
+    fx.state().audit(
+        "proxy_request",
+        Some(NodeRunId(1)),
+        r#"{"host":"httpbingo.org","status":200,"outcome":"forwarded"}"#.into(),
+    );
+
+    fx.node.record_sessions_before_lock();
+    fx.with_vault(|vault| vault.lock().unwrap());
+    fx.node.stop();
+
+    fx.with_vault(|vault| {
+        vault.unlock(PASS).unwrap();
+        let run = vault.cloud_run(1).unwrap().unwrap();
+        assert!(run.ended_at.is_some());
+        assert_eq!(run.forwarded, 1);
+    });
+    let summaries: Vec<_> = fx
+        .activity()
+        .into_iter()
+        .filter(|(operation, _, _)| operation == "cloud session end")
+        .collect();
+    assert_eq!(summaries.len(), 1);
+    let summary = &summaries[0].2;
+    assert!(summary.contains("the vault locked"), "{summary}");
+    assert!(summary.contains("httpbingo.org"), "{summary}");
+}
+
 #[test]
 fn a_denial_denies_with_the_reason_and_the_injection_flag_is_on_the_card() {
     let fx = fixture();

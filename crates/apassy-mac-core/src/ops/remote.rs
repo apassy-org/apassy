@@ -12,6 +12,7 @@ use super::{Context, Error, Reply, Result, parse};
 
 pub(super) const OPS: &[&str] = &[
     "remote",
+    "remote_visibility",
     "remote_on",
     "remote_off",
     "remote_agent_remove",
@@ -39,6 +40,11 @@ impl State {
 }
 
 #[derive(Deserialize)]
+struct Visibility {
+    visible: bool,
+}
+
+#[derive(Deserialize)]
 struct Remove {
     id: u64,
 }
@@ -53,13 +59,24 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
         let snapshot = crate::lock_host(host)?.remote_snapshot();
         return Ok(Reply::Json(wire(snapshot)));
     }
+    if op == "remote_visibility" {
+        state
+            .control
+            .set_page_visible(parse::<Visibility>(input)?.visible);
+        return Ok(Reply::Json(json!({})));
+    }
     let request = crate::lock_host(host)?
         .remote_request()
         .map_err(node_error)?;
     match op {
         "remote_on" => request.on(&state.prompt),
         "remote_off" => request.off(),
-        "remote_agent_remove" => request.remove(parse::<Remove>(input)?.id),
+        "remote_agent_remove" => {
+            let restart = request
+                .remove(parse::<Remove>(input)?.id)
+                .map_err(node_error)?;
+            return Ok(Reply::Json(json!({"restart": restart})));
+        }
         "remote_retry" => request.retry(parse::<Retry>(input)?.port),
         _ => return Err(Error::invalid_input()),
     }
@@ -87,15 +104,25 @@ fn wire(snapshot: RemoteSnapshot) -> Value {
         .status
         .as_ref()
         .filter(|s| s.route_on == snapshot.route_on);
-    let problem = status.and_then(problem).or_else(|| {
-        snapshot
-            .failure
-            .map(|message| json!({"kind": "failed", "message": message}))
-    });
+    let problem = status
+        .and_then(problem)
+        .or_else(|| {
+            snapshot
+                .failure
+                .map(|message| json!({"kind": "failed", "message": message}))
+        })
+        .or_else(|| {
+            (snapshot.route_on
+                && status.is_some_and(|status| status.running)
+                && snapshot.address.is_none())
+            .then(|| json!({"kind": "failed", "message": "Tailscale Funnel is off."}))
+        });
     let agents: Vec<_> = snapshot
         .agents
         .into_iter()
-        .map(|agent| json!({"id": agent.id, "name": agent.name}))
+        .map(
+            |agent| json!({"id": agent.id, "name": agent.name, "last_used_at": agent.last_used_at}),
+        )
         .collect();
     json!({
         "available": snapshot.available,
@@ -104,7 +131,7 @@ fn wire(snapshot: RemoteSnapshot) -> Value {
         "starting": snapshot.starting,
         "running": snapshot.running,
         "loaded": status.is_some() || problem.is_some(),
-        "address": status.and_then(|status| status.url.as_deref()).filter(|_| snapshot.running && problem.is_none()),
+        "address": snapshot.address.filter(|_| problem.is_none()),
         "problem": problem,
         "agents": agents,
     })
