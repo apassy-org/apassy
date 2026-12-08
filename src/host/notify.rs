@@ -1868,3 +1868,17 @@ mod tests {
         assert_eq!(channel, None);
     }
 }
+
+impl crate::host::Host {
+    /// A native window became active. Ask the notification watcher for its click.
+    pub fn notification_app_activated(&self) {
+        if let Some(center) = &self.notifications {
+            center.app_activated();
+        }
+    }
+
+    /// The watcher wakes Questions when a click is ready.
+    pub fn take_activation(&self) -> Option<NotificationDestination> {
+        self.notifications.as_ref()?.take_activation()
+    }
+}

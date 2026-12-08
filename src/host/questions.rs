@@ -2,7 +2,7 @@
 
 mod credential;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -136,8 +136,6 @@ struct State {
     attempt: Option<Attempt>,
     worker: Option<JoinHandle<()>>,
     next_attempt: u64,
-    arrivals: BTreeMap<u64, u64>,
-    next_arrival: u64,
     auto_started: BTreeSet<u64>,
     credentials: credential::Desk,
     credential_tick: Option<Instant>,
@@ -148,31 +146,15 @@ impl State {
         let mut pending = queue.pending_with_left();
         pending.retain(|(_, left)| !left.is_zero());
         let present: BTreeSet<_> = pending.iter().map(|(run, _)| run.id).collect();
-        self.arrivals
-            .retain(|id, _| present.contains(id) || self.credentials.cards.contains_key(id));
         self.auto_started.retain(|id| present.contains(id));
-        let batch = self.next_arrival;
-        self.next_arrival += 1;
-        for id in present
-            .into_iter()
-            .chain(self.credentials.cards.keys().copied())
-        {
-            self.arrivals.entry(id).or_insert(batch);
-        }
-        pending.sort_by_key(|(run, left)| (self.arrivals[&run.id], *left, run.id));
-        // Fix the order within this batch as well as between batches. Deadlines are
-        // absolute, so this also preserves the original time-left order.
+        pending.sort_by_key(|(run, left)| (*left, run.id));
         pending
-    }
-
-    fn order(&self, id: u64, left: Duration) -> (u64, Duration, u64) {
-        (self.arrivals[&id], left, id)
     }
 
     fn credential_first(&self, run: &PendingRun, left: Duration) -> bool {
         self.credentials.cards.iter().any(|(id, card)| {
             let remaining = credential::remaining(card.until);
-            !remaining.is_zero() && self.order(*id, remaining) < self.order(run.id, left)
+            !remaining.is_zero() && (remaining, *id) < (left, run.id)
         })
     }
 
@@ -251,7 +233,7 @@ impl QuestionDesk {
             if let Some(vault) = live {
                 let pending = state.ordered(queue);
                 entries.extend(pending.into_iter().map(|(run, left)| {
-                    let order = state.order(run.id, left);
+                    let order = (left, run.id);
                     (order, entry(&run), Some(OwnerAction::ApproveRun(run)))
                 }));
                 entries.extend(state.credentials.cards.iter().map(|(&id, card)| {
@@ -259,9 +241,8 @@ impl QuestionDesk {
                     let entry = card.entry(vault, id, &name);
                     // The window policy is the same for every item the picker can offer.
                     let action = link_action(card, 0, String::new(), view(&entry));
-                    (state.order(id, left), entry, Some(action))
+                    ((left, id), entry, Some(action))
                 }));
-                entries.sort_by_key(|(order, _, _)| *order);
                 ends.extend(queue.ends_since(0).0.into_iter().map(closed));
                 ends.extend(state.credentials.closed.iter().cloned());
                 ends.sort_by_key(|end| end["at"].as_u64());
@@ -276,10 +257,11 @@ impl QuestionDesk {
                 entries.extend(
                     waiting
                         .into_iter()
-                        .map(|(id, left)| ((0, left, id), unlock_entry(id), None)),
+                        .map(|(id, left)| ((left, id), unlock_entry(id), None)),
                 );
             }
         }
+        entries.sort_by_key(|(order, _, _)| *order);
         let attempt = state
             .attempt
             .as_ref()
@@ -290,7 +272,7 @@ impl QuestionDesk {
         let questions: Vec<_> = entries
             .into_iter()
             .enumerate()
-            .map(|(index, ((_, left, _), mut entry, action))| {
+            .map(|(index, ((left, _), mut entry, action))| {
                 entry["view"] = json!(view(&entry));
                 entry["position"] = json!(index + 1);
                 entry["count"] = json!(count);
@@ -1114,15 +1096,13 @@ mod tests {
     }
 
     #[test]
-    fn queue_order_keeps_an_observed_question_in_front() {
+    fn queue_order_puts_the_shorter_deadline_first() {
         let queue = Arc::new(ApprovalQueue::new());
         let (first, waiter) = wait(&queue, "First", Duration::from_secs(10));
         let mut state = State::default();
         assert_eq!(state.ordered(&queue)[0].0.id, first.id);
         let (second, other) = wait(&queue, "Second", Duration::from_secs(5));
-        assert_eq!(state.ordered(&queue)[0].0.id, first.id);
-        // When the panel first sees both together, the shorter deadline goes first.
-        assert_eq!(State::default().ordered(&queue)[0].0.id, second.id);
+        assert_eq!(state.ordered(&queue)[0].0.id, second.id);
         queue.invalidate_all();
         waiter.join().unwrap();
         other.join().unwrap();
@@ -1141,9 +1121,7 @@ mod tests {
         let gate = OwnerGate::new(Arc::clone(&vault), None);
         let queue = Arc::new(ApprovalQueue::new());
         let (first, waiter) = wait(&queue, "First", Duration::from_secs(10));
-        let mut state = State::default();
-        state.ordered(&queue);
-        let (second, other) = wait(&queue, "Second", Duration::from_secs(10));
+        let state = State::default();
         let (send, events) = mpsc::channel();
         let prompt = Arc::new(OwnerPrompt::new(Some(
             move |event: OwnerPromptEvent<'_>| {
@@ -1176,11 +1154,8 @@ mod tests {
         let passphrase_check = check();
         assert_eq!(passphrase_check["method"], "passphrase");
 
-        {
-            let mut state = lock(&desk.state);
-            state.arrivals.insert(first.id, u64::MAX);
-            assert_eq!(state.ordered(&queue)[0].0.id, second.id);
-        }
+        let (second, other) = wait(&queue, "Second", Duration::from_secs(5));
+        assert_eq!(lock(&desk.state).ordered(&queue)[0].0.id, second.id);
         assert!(prompt.finish(
             passphrase_check["check_id"].as_str().unwrap(),
             PromptOutcome::Passphrase(Zeroizing::new(passphrase.to_owned()))
