@@ -133,14 +133,20 @@ struct RestoreSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var source: URL?
+    @State private var requestedPath: String?
+    @State private var pathError: String?
     @State private var name: String
     @State private var passphrase = ""
     @FocusState private var focused: Bool
 
-    init(model: SettingsModel, session: SessionModel, vaultName: String?, close: (() -> Void)? = nil) {
+    init(
+        model: SettingsModel, session: SessionModel, vaultName: String?,
+        initialPath: String? = nil, close: (() -> Void)? = nil
+    ) {
         self.model = model
         self.session = session
         self.close = close
+        _requestedPath = State(initialValue: initialPath)
         _name = State(initialValue: vaultName.map { "\($0.prefix(29)) (restored)" } ?? "Restored")
     }
 
@@ -153,7 +159,13 @@ struct RestoreSheet: View {
         ) {
             Section {
                 LabeledContent("Backup file") {
-                    Button(source?.lastPathComponent ?? "Choose Backup…") { choose() }.lineLimit(1)
+                    Button("Choose Backup…") { choose() }
+                }
+                if let path = requestedPath ?? source?.path {
+                    Text(verbatim: path).textSelection(.enabled)
+                }
+                if let pathError {
+                    Text(pathError).foregroundStyle(Color.productionText)
                 }
                 TextField("Vault name", text: $name)
                 SecureField("Backup passphrase", text: $passphrase).focused($focused)
@@ -161,6 +173,20 @@ struct RestoreSheet: View {
                 Text("Apassy restores the backup to a new locked vault. Use the passphrase from the time of the backup.")
             }
             SettingsFeedback(model: model)
+        }
+        .task {
+            guard let requestedPath else { return }
+            let valid = await Task.detached {
+                let url = URL(fileURLWithPath: requestedPath)
+                return (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            }.value
+            guard !Task.isCancelled, self.requestedPath == requestedPath else { return }
+            if valid {
+                source = URL(fileURLWithPath: requestedPath)
+                focused = true
+            } else {
+                pathError = "Select an existing backup file."
+            }
         }
         .onDisappear { passphrase = "" }
     }
@@ -176,6 +202,8 @@ struct RestoreSheet: View {
         panel.prompt = "Choose Backup"
         if panel.runModal() == .OK {
             source = panel.url
+            requestedPath = nil
+            pathError = nil
             focused = true
         }
     }

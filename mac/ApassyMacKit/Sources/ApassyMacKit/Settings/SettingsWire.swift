@@ -50,7 +50,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         let terms = switch self {
         case .general: "notifications"
         case .security: "unlock lock Touch ID passphrase"
-        case .approvals: "decisions requests history learning"
+        case .approvals: "decisions requests history learning local model install"
         case .devices: "pair iPhone Watch"
         case .vault: "backup restore sync passphrase"
         case .updates: "version download install"
@@ -127,9 +127,10 @@ public struct SettingsSnapshot: Codable, Equatable, Sendable {
         public var reasons: [Reason]?
         public var learning: Learning?
         public let alwaysAsks: String
+        public var install: ModelInstallProgress? = nil
 
         enum CodingKeys: String, CodingKey {
-            case state, text, today, reasons, learning
+            case state, text, today, reasons, learning, install
             case canStop = "can_stop"
             case canStart = "can_start"
             case alwaysAsks = "always_asks"
@@ -245,3 +246,30 @@ extension MacCore {
         throw SettingsFailure(code: "internal", message: "Invalid Settings response.")
     }
 }
+
+public struct ModelInstallProgress: Codable, Equatable, Sendable {
+    public enum State: String, Codable, Sendable { case idle, installing, cancelling, done, failed }
+
+    public let state: State
+    public var step: Int? = nil
+    public var total: Int? = nil
+    public var label: String? = nil
+    public var reason: String? = nil
+}
+
+public struct ModelInstallInfo: Codable, Equatable, Sendable {
+    public let canInstall: Bool
+    public let downloadBytes: Int64
+    public let availableBytes: Int64?
+    public let log: String?
+    public let detail: String?
+
+    enum CodingKeys: String, CodingKey {
+        case log, detail
+        case canInstall = "can_install"
+        case downloadBytes = "download_bytes"
+        case availableBytes = "available_bytes"
+    }
+}
+
+struct SettingsRestorePath: Codable, Sendable { let path: String? }

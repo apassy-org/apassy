@@ -234,3 +234,47 @@ private func awaitSettingsCheck(_ model: SettingsModel, method: OwnerCheck.Metho
     }
     return try #require(model.ownerCheck)
 }
+
+@MainActor
+@Test func fakeSettingsModelInstallShowsSizeProgressAndCancel() async {
+    let fake = FakeTransport(state: .unlocked)
+    await fake.configureModelInstallPreview(.idle)
+    let model = SettingsModel(core: MacCore(transport: fake))
+    await model.show()
+    let info = await model.modelInstallInfo()
+    #expect(info?.canInstall == true)
+    #expect(info?.downloadBytes == 800_000_000)
+    #expect(info?.availableBytes == 32_000_000_000)
+    await model.setModelInstall()
+    #expect(model.snapshot?.approvals.install?.state == .installing)
+    #expect(model.snapshot?.approvals.install?.step == 4)
+    await model.setModelInstall(cancel: true)
+    #expect(model.snapshot?.approvals.install?.state == .idle)
+    await model.hide()
+    model.stop()
+}
+
+@MainActor
+@Test func settingsRestoreRequestOnlyOpensTheSheet() async {
+    let fake = FakeTransport(state: .locked)
+    let core = MacCore(transport: fake)
+    var opened = 0
+    let model = SettingsRestoreModel(core: core) { opened += 1 }
+    await fake.queueRestorePreview(path: "relative-backup")
+    await model.receive(CoreEvent(topics: ["tools"]))?.value
+    #expect(model.take() == nil)
+    #expect(opened == 0)
+
+    let literal = "/fake/[Backup *one*](https://example.test)"
+    await fake.queueRestorePreview(path: literal)
+    await model.receive(CoreEvent(topics: ["tools"]))?.value
+    #expect(model.take()?.path == literal)
+    #expect(opened == 1)
+    await model.receive(CoreEvent(topics: ["tools"]))?.value
+    #expect(model.take() == nil)
+    #expect(opened == 1)
+    let session = SessionModel(core: core)
+    await session.load()
+    #expect(session.session?.state == .locked)
+    model.stop()
+}

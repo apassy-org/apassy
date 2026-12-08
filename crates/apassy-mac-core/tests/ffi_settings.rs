@@ -540,3 +540,85 @@ fn settings_round_trip() {
         "locked"
     );
 }
+
+#[test]
+fn local_model_install_can_fail_retry_and_cancel_without_a_download() {
+    let Some(dir) = std::env::var_os("APASSY_FFI_MODEL_DIR") else {
+        let temp = private_dir();
+        let contents = temp.path().join("Fixture.app/Contents");
+        let program = contents.join("MacOS");
+        let scripts = contents.join("Resources/tools/basemodel");
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(&program).unwrap();
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(scripts.join("start.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        let fixture = program.join("ffi-settings");
+        std::fs::copy(std::env::current_exe().unwrap(), &fixture).unwrap();
+        std::fs::create_dir_all(data.join("bin")).unwrap();
+        let status = Command::new(fixture)
+            .args([
+                "--exact",
+                "local_model_install_can_fail_retry_and_cancel_without_a_download",
+                "--nocapture",
+            ])
+            .env("APASSY_FFI_MODEL_DIR", &data)
+            .env("APASSY_DEBUG_DATA_DIR", &data)
+            .env("APASSY_NATIVE_HELPER", temp.path().join("no-helper"))
+            .env(
+                "APASSY_NATIVE_KEYCHAIN_HELPER",
+                temp.path().join("no-keychain"),
+            )
+            .env("APASSY_NATIVE_NOTIFIER", temp.path().join("no-notifier"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let dir = Path::new(&dir);
+    let uv = dir.join("bin/uv");
+    let script = |pip| {
+        std::fs::write(&uv, format!(
+            "#!/bin/sh\ncase \"$1\" in\nvenv) mkdir -p .venv/bin; touch .venv/bin/python ;;\npip) {pip} ;;\nesac\n"
+        )).unwrap();
+        std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    script("echo synthetic failure; exit 1");
+    let mac = Client::new(dir);
+    mac.ok(json!({"op":"settings_visibility","visible":true}));
+    let install = || mac.snapshot()["approvals"]["install"]["state"].clone();
+    assert_eq!(install(), "idle");
+    let info = mac.ok(json!({"op":"bouncer_install_info"}));
+    assert_eq!(info["can_install"], true);
+    assert_eq!(info["download_bytes"], 800_000_000);
+    assert!(info["available_bytes"].as_u64().unwrap() > 0);
+    mac.ok(json!({"op":"bouncer_install"}));
+    wait_for(|| install() == "failed");
+    assert!(!dir.join("laya/.venv").exists());
+    let info = mac.ok(json!({"op":"bouncer_install_info"}));
+    assert_eq!(info["can_install"], true);
+    let log = dir.join("logs/bouncer-install.log");
+    assert_eq!(info["log"], json!(log));
+    assert!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .contains("synthetic failure")
+    );
+
+    script("touch blocked; sleep 30");
+    mac.ok(json!({"op":"bouncer_install"}));
+    wait_for(|| dir.join("laya/blocked").exists());
+    assert_eq!(install(), "installing");
+    assert_eq!(mac.ok(json!({"op":"session"}))["state"], "no_vault");
+    mac.ok(json!({"op":"bouncer_cancel_install"}));
+    wait_for(|| install() == "idle");
+    assert!(!dir.join("laya/.venv").exists());
+
+    script("touch .venv/bin/laya-serve");
+    mac.ok(json!({"op":"bouncer_install"}));
+    wait_for(|| install() == "done");
+    assert!(dir.join("laya/.venv/bin/laya-serve").is_file());
+    assert_eq!(
+        mac.ok(json!({"op":"bouncer_install_info"}))["can_install"],
+        false
+    );
+}

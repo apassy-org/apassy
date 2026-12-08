@@ -7,7 +7,8 @@
 //! opens that pane. Linux shows nothing.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
 use std::sync::mpsc;
 
 use eframe::egui;
@@ -15,39 +16,10 @@ use eframe::egui;
 use super::kit::{self, Font, Style, Tone};
 use super::settings::rows;
 
-/// The bundle identifier of the extension.
-pub(super) const PROVIDER_ID: &str = "com.wydrox.apassy.autofill";
-/// System Settings › General › AutoFill & Passwords. Its extension
-/// (`com.apple.Passwords-Settings.extension`) allows the URL scheme on macOS 27.2.
-pub(super) const PANE_URL: &str =
-    "x-apple.systempreferences:com.apple.Passwords-Settings.extension";
-/// The fallback when the pane does not open: System Settings itself.
+#[cfg(test)]
+use crate::host::tools::autofill::parse;
+use crate::host::tools::autofill::{PANE_URL, Provider, read};
 const SETTINGS_APP: &str = "com.apple.systempreferences";
-/// Where the extension is in the app bundle.
-const APPEX: &str = "Contents/PlugIns/ApassyAutoFill.appex";
-
-/// What macOS does with the provider of this app.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Provider {
-    /// macOS offers Apassy in its sheets.
-    On,
-    /// Registered, but the owner did not turn it on (or turned it off).
-    Off,
-    /// `pluginkit` did not say, or another copy of Apassy wins.
-    Unknown,
-    /// This app has no provider (a source build, or a build without its profiles).
-    Absent,
-}
-
-impl Provider {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::On => "On",
-            Self::Off => "Off",
-            Self::Unknown | Self::Absent => "Unknown",
-        }
-    }
-}
 
 /// The kept state and the read that runs.
 #[derive(Default)]
@@ -105,94 +77,6 @@ impl State {
             Err(_) => self.shown = Some(Provider::Unknown),
         }
     }
-}
-
-/// The election of the copy of the extension in `bundle`, from the output of
-/// `pluginkit -m -A -D -vvv -i com.wydrox.apassy.autofill`: one line per copy that starts
-/// with `+` (use), `-` (ignore), `!` (use, for a debugger), `=` (another copy wins), `?`,
-/// or nothing, before `com.wydrox.apassy.autofill(version)`, then its `Path = …`.
-pub(super) fn parse(output: &str, bundle: &Path) -> Provider {
-    let ours = bundle.join(APPEX);
-    let mut tag = None;
-    for line in output.lines() {
-        let header = line
-            .trim_start_matches(['+', '-', '!', '=', '?'])
-            .trim_start();
-        if let Some(rest) = header.strip_prefix(PROVIDER_ID)
-            && (rest.is_empty() || rest.starts_with('('))
-        {
-            tag = line.chars().next();
-            continue;
-        }
-        if let Some(path) = line.trim_start().strip_prefix("Path = ")
-            && let Some(tag) = tag.take()
-            && Path::new(path.trim_end()) == ours
-        {
-            return match tag {
-                '+' | '!' => Provider::On,
-                '-' | ' ' => Provider::Off,
-                _ => Provider::Unknown,
-            };
-        }
-    }
-    Provider::Unknown
-}
-
-/// The app bundle of the running program, if it has the extension.
-fn bundle() -> Option<PathBuf> {
-    let contents =
-        crate::browser::install::bundle_contents(&crate::browser::install::program_dir()?)?;
-    let bundle = contents.parent()?.to_path_buf();
-    bundle.join(APPEX).is_dir().then_some(bundle)
-}
-
-/// Read the state with `pluginkit`, for at most a few seconds.
-#[cfg(target_os = "macos")]
-fn read() -> Provider {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    let Some(bundle) = bundle() else {
-        return Provider::Absent;
-    };
-    let child = Command::new("/usr/bin/pluginkit")
-        .args(["-m", "-A", "-D", "-v", "-v", "-v", "-i", PROVIDER_ID])
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut child) = child else {
-        return Provider::Unknown;
-    };
-    let stdout = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(stdout) = stdout {
-            let _ = stdout.take(256 * 1024).read_to_end(&mut bytes);
-        }
-        bytes
-    });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Provider::Unknown;
-            }
-        }
-    }
-    let output = reader.join().unwrap_or_default();
-    parse(&String::from_utf8_lossy(&output), &bundle)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn read() -> Provider {
-    Provider::Absent
 }
 
 /// Open AutoFill & Passwords in System Settings, or System Settings itself when that

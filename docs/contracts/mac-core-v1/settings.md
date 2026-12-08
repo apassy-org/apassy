@@ -56,3 +56,28 @@ the app to read the snapshot again. A vault change also emits `session`.
 Error codes include `invalid_input`, `no_vault`, `locked`, `unavailable`,
 `changed`, `cancelled`, `owner_check_failed`, `busy`, `wrong_passphrase`,
 `not_a_backup`, `exists`, `io`, and `internal`.
+
+## Local model install
+
+`settings.approvals.install` has state `idle`, `installing`, `cancelling`,
+`done`, or `failed`. An install can report `step`, `total`, and `label`.
+A failure can report `reason`.
+
+- `bouncer_install_info` returns `can_install`, estimated weight
+  `download_bytes`, available disk space in `available_bytes`, the install
+  `log` path if present, and optional `detail`.
+- `bouncer_install` starts the work and returns `{}`. Retry uses the same
+  operation.
+- `bouncer_cancel_install` asks the worker to stop and returns `{}`.
+
+The install calls use the work queue. Progress uses the Settings topic.
+An isolated data directory scopes the local model environment, cache, and logs.
+Its supervisor chooses a separate loopback port and skips the LaunchAgent scan.
+
+## Open Restore from the CLI
+
+After it validates the local caller, the CLI service calls
+`host.request_restore_sheet(path)` with an absolute `PathBuf`. The host publishes
+the Tools topic. The native app uses `settings_take_restore` to take the path once
+and opens Settings to the Vault pane. It shows the path as plain text, checks it
+as a file, and waits for the owner to submit the existing Restore sheet.
