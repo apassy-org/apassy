@@ -162,6 +162,7 @@ impl Host {
     /// Unlock the selected vault with a passphrase.
     pub fn unlock_vault(&mut self, passphrase: &str) -> ModelResult<()> {
         let was_locked = self.session.is_locked();
+        self.notices().set_epoch(None);
         let result = self.session.unlock(passphrase);
         self.notices().set_epoch(self.session.epoch());
         if result.is_ok() {
