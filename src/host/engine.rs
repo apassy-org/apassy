@@ -8,13 +8,13 @@ use super::{
     Topic, Waker,
     auto_lock::AutoLock,
     brain_host::BouncerHostFlows,
-    browser::BrowserHost,
+    browser::{self, BrowserHost},
     cards::CardDesk,
     companion::Listener,
     node::NodeFlows,
     notify::NotificationCenter,
-    owner_cli::CliHost,
-    passkey_socket::{PlatformHost, locate_bridge},
+    owner_cli::{self, CliHost},
+    passkey_socket::{self, PlatformHost, locate_bridge},
     session_watch::SessionWatch,
     sync::SyncFlows,
     task::{Task, TaskPoll},
@@ -57,6 +57,8 @@ pub struct HostOptions {
     /// The local owner check. If absent, the host uses the native helper when available.
     pub authenticator: Option<Arc<dyn LocalAuthenticator>>,
     pub question_feed: bool,
+    /// Assign socket inboxes to the host. The egui window reads them by default.
+    pub services: bool,
     /// A test can supply a card desk with a fake panel.
     pub card_desk: Option<CardDesk>,
 }
@@ -73,6 +75,7 @@ impl Default for HostOptions {
             node: None,
             authenticator: None,
             question_feed: true,
+            services: false,
             card_desk: None,
         }
     }
@@ -399,10 +402,12 @@ impl Host {
     }
 
     pub(crate) fn start_sockets(&mut self, options: &HostOptions) {
-        self.cli.start(&options.owner_socket, &self.waker);
-        self.browser.start(&options.browser_socket, &self.waker);
+        self.cli
+            .start(&options.owner_socket, &self.waker, options.services);
+        self.browser
+            .start(&options.browser_socket, &self.waker, options.services);
         if let Some(path) = locate_bridge() {
-            self.platform.enable(path);
+            self.platform.enable(path, options.services);
         }
     }
 
@@ -501,6 +506,9 @@ impl Host {
         }
         self.platform.sync(self.session.epoch(), &self.waker);
         self.cards.set_epoch(self.session.epoch());
+        owner_cli::service_tick(self);
+        browser::service_tick(self);
+        passkey_socket::service_tick(self);
         self.session.expire_reveals();
         if let Some(delay) = self.session.next_reveal_expiry() {
             next = Some(next.map_or(delay, |current| current.min(delay)));

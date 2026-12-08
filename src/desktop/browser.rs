@@ -107,7 +107,7 @@ impl DesktopApp {
     /// Start the browser socket for the window.
     #[cfg(test)]
     pub(crate) fn start_browser(&mut self, socket: &Path, ctx: &egui::Context) {
-        self.host.browser.start(socket, &super::repaint_waker(ctx));
+        self.host.browser.start(socket, &super::repaint_waker(ctx), false);
     }
 
     /// Answer the requests that wait. The app calls this each frame, also while the
@@ -123,7 +123,7 @@ impl DesktopApp {
         }
         // A browser that hung up closes its dialog, also while the window is hidden.
         self.expire_browser_check(ctx);
-        let Some(inbox) = &self.host.browser.inbox else {
+        let Some(inbox) = self.host.browser.window_inbox() else {
             return;
         };
         let envelopes: Vec<WireEnvelope<BrowserWire>> = inbox.try_iter().collect();
@@ -1174,7 +1174,7 @@ impl DesktopApp {
     #[cfg(test)]
     pub(crate) fn browser_test_inbox(&mut self) -> Sender<WireEnvelope<BrowserWire>> {
         let (inbox, requests) = std::sync::mpsc::channel();
-        self.host.browser.inbox = Some(requests);
+        self.host.browser.set_test_inbox(requests);
         inbox
     }
 

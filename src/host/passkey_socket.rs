@@ -45,7 +45,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
-use super::{Topic, Waker};
+use super::{Host, Topic, Waker, service_inbox::ServiceInbox};
 use crate::browser::webauthn;
 use crate::owner::model::ModelError;
 use crate::owner::socket::PeerGone;
@@ -220,6 +220,7 @@ type Waiting = Arc<Mutex<HashMap<String, PeerGone>>>;
 pub(crate) struct PlatformHost {
     /// The bridge program. `None`: this build has none, or the window did not look.
     path: Option<PathBuf>,
+    services: bool,
     running: Option<Bridge>,
     /// Why the bridge does not run. Settings can show it.
     pub(crate) problem: Option<String>,
@@ -237,7 +238,7 @@ struct Bridge {
     out: Sender<Out>,
     // moves into Host in S1
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
-    events: Receiver<PlatformEvent>,
+    events: ServiceInbox<PlatformEvent>,
     waiting: Waiting,
     /// The vault session that the bridge serves.
     epoch: [u8; 32],
@@ -258,7 +259,9 @@ impl PlatformHost {
             && self.retry_after.is_none_or(|after| Instant::now() >= after)
         {
             let repaint = waker.clone();
-            match start_bridge(&path, epoch, move || repaint(Topic::Questions)) {
+            match start_bridge(&path, epoch, self.services, move || {
+                repaint(Topic::Questions)
+            }) {
                 Ok(bridge) => {
                     self.running = Some(bridge);
                     self.problem = None;
@@ -272,11 +275,11 @@ impl PlatformHost {
     }
 
     // moves into Host in S1
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    #[cfg(feature = "desktop")]
     pub(crate) fn events(&self) -> impl Iterator<Item = PlatformMessage> + use<> {
-        let batch = self.running.as_ref().map(|bridge| {
-            let events = bridge.events.try_iter().collect::<Vec<_>>();
-            (events, bridge.out.clone(), Arc::clone(&bridge.waiting))
+        let batch = self.running.as_ref().and_then(|bridge| {
+            let events = bridge.events.for_window()?.try_iter().collect::<Vec<_>>();
+            Some((events, bridge.out.clone(), Arc::clone(&bridge.waiting)))
         });
         batch.into_iter().flat_map(|(events, out, waiting)| {
             events.into_iter().map(move |event| match event {
@@ -322,8 +325,9 @@ impl PlatformHost {
             })
     }
     /// Use the bridge at `path`. The app starts it at the next unlock.
-    pub(crate) fn enable(&mut self, path: PathBuf) {
+    pub(crate) fn enable(&mut self, path: PathBuf, services: bool) {
         self.path = Some(path);
+        self.services = services;
     }
 
     /// Stop the bridge. Each request that waits is cancelled: its dialog closes at the
@@ -335,6 +339,15 @@ impl PlatformHost {
             bridge.stop();
         }
     }
+}
+
+/// The host service receives its own inbox. The scaffold leaves events queued.
+pub(super) fn service_tick(host: &mut Host) {
+    let _events = host
+        .platform
+        .running
+        .as_ref()
+        .and_then(|bridge| bridge.events.for_host());
 }
 
 impl Bridge {
@@ -667,6 +680,7 @@ fn verify_bridge(path: &Path) -> Result<PathBuf, String> {
 fn start_bridge(
     path: &Path,
     epoch: [u8; 32],
+    services: bool,
     wake: impl Fn() + Send + 'static,
 ) -> Result<Bridge, String> {
     let program = verify_bridge(path)?;
@@ -704,7 +718,7 @@ fn start_bridge(
     Ok(Bridge {
         child,
         out,
-        events,
+        events: ServiceInbox::new(events, services),
         waiting,
         epoch,
     })

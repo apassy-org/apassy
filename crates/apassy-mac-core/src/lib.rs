@@ -43,6 +43,7 @@ impl Config {
         let mut options = HostOptions {
             start_broker: self.start_broker,
             updates: self.updates,
+            services: true,
             ..HostOptions::default()
         };
         if self.node {

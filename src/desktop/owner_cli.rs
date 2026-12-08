@@ -247,13 +247,13 @@ impl DesktopApp {
     /// Start the owner socket for the window.
     #[cfg(test)]
     pub(crate) fn start_cli(&mut self, socket: &std::path::Path, ctx: &egui::Context) {
-        self.host.cli.start(socket, &super::repaint_waker(ctx));
+        self.host.cli.start(socket, &super::repaint_waker(ctx), false);
     }
 
     /// Answer the requests that wait. The app calls this each frame, also while the
     /// window is hidden ([`eframe::App::logic`]).
     pub(crate) fn poll_cli(&mut self, ctx: &egui::Context) {
-        let Some(inbox) = &self.host.cli.inbox else {
+        let Some(inbox) = self.host.cli.window_inbox() else {
             return;
         };
         let envelopes: Vec<Envelope> = inbox.try_iter().collect();

@@ -34,10 +34,12 @@
 
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, Sender};
+#[cfg(feature = "desktop")]
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use super::{Topic, Waker};
+use super::{Host, Topic, Waker, service_inbox::ServiceInbox};
 use crate::browser::wire::{self, Command, Data, Request, Response};
 use crate::owner::model::ModelError;
 use crate::owner::socket::{
@@ -206,7 +208,7 @@ pub(crate) struct BrowserHost {
     pub(crate) bypass_generation: u64,
     pub(crate) next_debugging_deadline: Option<Instant>,
     pub(crate) socket: Option<OwnerSocket>,
-    pub(crate) inbox: Option<Receiver<WireEnvelope<BrowserWire>>>,
+    inbox: Option<ServiceInbox<WireEnvelope<BrowserWire>>>,
     /// Why the browser socket did not start.
     pub(crate) problem: Option<String>,
     /// The values of the fill that the last owner check passed.
@@ -241,6 +243,16 @@ impl BrowserHost {
         self.next_debugging_deadline = None;
     }
 
+    #[cfg(feature = "desktop")]
+    pub(crate) fn window_inbox(&self) -> Option<&Receiver<WireEnvelope<BrowserWire>>> {
+        self.inbox.as_ref()?.for_window()
+    }
+
+    #[cfg(all(feature = "desktop", test))]
+    pub(crate) fn set_test_inbox(&mut self, requests: Receiver<WireEnvelope<BrowserWire>>) {
+        self.inbox = Some(ServiceInbox::Window(requests));
+    }
+
     pub(crate) fn forget_session(&mut self) {
         self.clear_bypass();
         self.filled = None;
@@ -249,12 +261,12 @@ impl BrowserHost {
         self.passkey = None;
     }
 
-    pub(crate) fn start(&mut self, socket: &Path, waker: &Waker) {
+    pub(crate) fn start(&mut self, socket: &Path, waker: &Waker, services: bool) {
         let repaint = waker.clone();
         match owner_socket::start_line::<BrowserWire>(socket, move || repaint(Topic::Questions)) {
             Ok((handle, inbox)) => {
                 self.socket = Some(handle);
-                self.inbox = Some(inbox);
+                self.inbox = Some(ServiceInbox::new(inbox, services));
                 self.problem = None;
                 // An agent that asks for a fill ends the waits of the extension at once.
                 let wake = waker.clone();
@@ -463,4 +475,9 @@ impl Drop for BrowserTicket {
             ));
         }
     }
+}
+
+/// The host service receives its own inbox. The scaffold leaves requests queued.
+pub(super) fn service_tick(host: &mut Host) {
+    let _inbox = host.browser.inbox.as_ref().and_then(ServiceInbox::for_host);
 }
