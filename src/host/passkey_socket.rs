@@ -41,14 +41,23 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use zeroize::{Zeroize, Zeroizing};
 
+use super::cards::{Card, CardEnd, CardTicket};
+use super::service_request::{
+    OwnerRequest, PasskeyAccount, PasskeyRequest, PasskeyRequestExtensions, page_text,
+};
+use super::task::{Task, TaskPoll};
 use super::{Host, Topic, Waker, service_inbox::ServiceInbox};
+use crate::broker::approvals::{LocalWindowSource, OwnerAction, OwnerProof};
+use crate::browser::site::{Page, Website};
 use crate::browser::webauthn;
-use crate::owner::model::ModelError;
+use crate::owner::model::{ModelError, ModelResult};
+use crate::owner::owner_store::{OwnerWorker, SYSTEM_FILL_ORIGIN, SystemLogin};
 use crate::owner::socket::PeerGone;
+use crate::vault::{LargeBlobResult, PasskeyAssertion, PasskeyTarget};
 
 /// The file name of the bridge in `Contents/MacOS`.
 pub(crate) const BRIDGE_FILE: &str = "apassy-credential-bridge";
@@ -66,8 +75,6 @@ const EXTENSION_FROM_BUNDLE: &str = "Contents/PlugIns/ApassyAutoFill.appex";
 /// 64 KiB in base64) and its envelope.
 pub(crate) const MAX_LINE_BYTES: usize = 136 * 1024;
 /// The bridge gives up on a request after 180 s. The dialog closes a little before.
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 const REQUEST_TIME: Duration = Duration::from_secs(175);
 /// After a bridge fails, the app waits this long before it starts one again.
 const RESTART_PAUSE: Duration = Duration::from_secs(10);
@@ -83,29 +90,25 @@ pub(crate) enum Out {
 }
 
 /// What the bridge sent.
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) enum PlatformEvent {
     /// The bridge listens on `socket`.
     Ready { socket: String },
     Request {
         rid: String,
         op: String,
-        args: Value,
-        cancel: PeerGone,
+        args: RequestArgs,
+        cancel: RequestWait,
     },
     /// The bridge ended, failed, or sent a line that is not the protocol.
     Closed(String),
 }
 
 /// A bridge event with the reply ticket for a request.
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) enum PlatformMessage {
     Ready(String),
     Request {
         op: String,
-        args: Value,
+        args: RequestArgs,
         ticket: Box<PlatformTicket>,
     },
     Closed(String),
@@ -196,8 +199,6 @@ impl PeerRule {
 
 /// A password or a code for macOS AutoFill after the owner check, on its way to the
 /// ticket. The buffers are erased on drop.
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) enum SystemFilled {
     Login {
         item: u64,
@@ -213,11 +214,22 @@ pub(crate) enum SystemFilled {
 
 /// A passkey that the vault signed or made after the owner check, on its way to the
 /// ticket.
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) enum PasskeyDone {
     Signed(crate::vault::PasskeyAssertion),
     Created(crate::vault::PasskeyCreated),
+}
+
+/// The bridge reader starts the deadline before the request waits for the Host.
+pub(crate) struct RequestWait {
+    gone: PeerGone,
+    deadline: Instant,
+}
+
+impl RequestWait {
+    #[cfg(test)]
+    pub(crate) fn is_set(&self) -> bool {
+        self.gone.is_set()
+    }
 }
 
 /// The cancel state of each request that waits, by request ID. The reader thread sets it.
@@ -231,11 +243,13 @@ pub(crate) struct PlatformHost {
     path: Option<PathBuf>,
     services: bool,
     running: Option<Bridge>,
+    starting: Option<([u8; 32], Task<Result<Bridge, String>>)>,
+    intake: Option<Intake>,
+    check: Option<PendingCheck>,
+    finishing: Option<Task<()>>,
     /// Why the bridge does not run. Settings can show it.
     pub(crate) problem: Option<String>,
     /// The socket of the bridge after its `ready` line.
-    // moves into Host in S1
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) socket: Option<String>,
     /// The result of the passkey check that passed, for the browser or the macOS
     /// passkey sheet.
@@ -246,10 +260,8 @@ pub(crate) struct PlatformHost {
 }
 
 struct Bridge {
-    child: Child,
+    child: Option<Child>,
     out: Sender<Out>,
-    // moves into Host in S1
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     events: ServiceInbox<PlatformEvent>,
     waiting: Waiting,
     /// The vault session that the bridge serves.
@@ -263,33 +275,61 @@ impl PlatformHost {
             .as_ref()
             .is_some_and(|bridge| Some(bridge.epoch) != epoch)
         {
-            // A lock, an unlock, or another vault ends the session of the bridge.
+            // Refuse the requests before closing the bridge of the old session.
+            if let Some(intake) = self.intake.take() {
+                refuse_locked(intake.ticket);
+            }
+            if let Some(check) = self.check.take() {
+                refuse_locked(check.ticket);
+            }
             self.stop();
+        }
+        if let Some((started_epoch, task)) = &self.starting {
+            let result = match task.poll() {
+                TaskPoll::Waiting => return,
+                TaskPoll::Done(result) => result,
+                TaskPoll::Lost => Err("The credential bridge did not start.".into()),
+            };
+            let current = Some(*started_epoch) == epoch;
+            self.starting = None;
+            if current {
+                self.bridge_started(result);
+            }
         }
         if self.running.is_none()
             && let (Some(epoch), Some(path)) = (epoch, self.path.clone())
             && self.retry_after.is_none_or(|after| Instant::now() >= after)
         {
             let repaint = waker.clone();
-            match start_bridge(&path, epoch, self.services, move || {
-                repaint(Topic::Questions)
-            }) {
-                Ok(bridge) => {
-                    self.running = Some(bridge);
-                    self.problem = None;
-                }
-                Err(problem) => {
-                    self.problem = Some(problem);
-                    self.retry_after = Some(Instant::now() + RESTART_PAUSE);
-                }
+            if self.services {
+                let task = Task::spawn_waking(waker, Topic::Questions, move || {
+                    start_bridge(&path, epoch, true, move || repaint(Topic::Questions))
+                });
+                self.starting = Some((epoch, task));
+            } else {
+                self.bridge_started(start_bridge(&path, epoch, false, move || {
+                    repaint(Topic::Questions)
+                }));
             }
         }
     }
 
-    // moves into Host in S1
+    fn bridge_started(&mut self, result: Result<Bridge, String>) {
+        match result {
+            Ok(bridge) => {
+                self.running = Some(bridge);
+                self.problem = None;
+            }
+            Err(problem) => {
+                self.problem = Some(problem);
+                self.retry_after = Some(Instant::now() + RESTART_PAUSE);
+            }
+        }
+    }
+
     #[cfg(feature = "desktop")]
     pub(crate) fn events(&self) -> impl Iterator<Item = PlatformMessage> + use<> {
-        self.messages(ServiceInbox::for_window)
+        self.messages(ServiceInbox::for_window, usize::MAX)
     }
 
     fn messages(
@@ -297,9 +337,13 @@ impl PlatformHost {
         inbox: fn(
             &ServiceInbox<PlatformEvent>,
         ) -> Option<&std::sync::mpsc::Receiver<PlatformEvent>>,
+        limit: usize,
     ) -> impl Iterator<Item = PlatformMessage> + use<> {
         let batch = self.running.as_ref().and_then(|bridge| {
-            let events = inbox(&bridge.events)?.try_iter().collect::<Vec<_>>();
+            let events = inbox(&bridge.events)?
+                .try_iter()
+                .take(limit)
+                .collect::<Vec<_>>();
             Some((events, bridge.out.clone(), Arc::clone(&bridge.waiting)))
         });
         batch.into_iter().flat_map(|(events, out, waiting)| {
@@ -316,7 +360,8 @@ impl PlatformHost {
                     ticket: Box::new(PlatformTicket::new(
                         rid,
                         out.clone(),
-                        cancel,
+                        cancel.gone,
+                        cancel.deadline,
                         Some(Arc::clone(&waiting)),
                     )),
                 },
@@ -325,16 +370,13 @@ impl PlatformHost {
         })
     }
 
-    // moves into Host in S1
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn closed(&mut self, why: String) {
         self.stop();
         self.problem = Some(why);
         self.retry_after = Some(Instant::now() + RESTART_PAUSE);
     }
 
-    // moves into Host in S1
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    #[cfg(feature = "desktop")]
     pub(crate) fn update_busy(&self) -> bool {
         self.completion.is_some()
             || self.filled.is_some()
@@ -356,30 +398,1075 @@ impl PlatformHost {
     /// next frame, and it signs nothing.
     pub(crate) fn stop(&mut self) {
         self.socket = None;
+        self.starting = None;
         self.filled = None;
-        if let Some(bridge) = self.running.take() {
-            bridge.stop();
+        self.intake = None;
+        self.check = None;
+        self.finishing = None;
+        self.running = None;
+    }
+}
+
+/// True when the assertion wrote a large blob into the vault. The write is committed
+/// before the answer goes, so a lost answer leaves the blob stored.
+pub(crate) fn blob_written(assertion: &PasskeyAssertion) -> bool {
+    matches!(assertion.large_blob, Some(LargeBlobResult::Written(true)))
+}
+
+// ---- The requests. ----
+
+const MAX_DOMAINS: usize = 16;
+const MAX_ALGORITHMS: usize = 16;
+const ES256: i64 = -7;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListArgs {
+    rp_id: String,
+    #[serde(default)]
+    allowed: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssertArgs<'a> {
+    id: u64,
+    rp_id: String,
+    credential_id: String,
+    client_data_hash: String,
+    #[serde(default)]
+    #[serde(borrow)]
+    prf: Option<PrfArgs<'a>>,
+    #[serde(default)]
+    #[serde(borrow)]
+    large_blob: Option<LargeBlobArgs<'a>>,
+}
+
+/// The PRF inputs of an assertion, as the iPhone core takes them: WebAuthn inputs of 0
+/// to 1024 bytes (what macOS gives the extension; WebAuthn sets no minimum), or with
+/// `hashed` salts of 32 bytes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrfArgs<'a> {
+    first: &'a str,
+    #[serde(default)]
+    second: Option<&'a str>,
+    #[serde(default)]
+    hashed: bool,
+}
+
+/// `{"read": true}` or `{"write": <the uncompressed blob>}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LargeBlobArgs<'a> {
+    #[serde(default)]
+    read: bool,
+    #[serde(default)]
+    write: Option<&'a str>,
+}
+
+/// The longest WebAuthn PRF input, in bytes.
+const MAX_PRF_INPUT_BYTES: usize = 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterArgs {
+    rp_id: String,
+    user_name: String,
+    #[serde(default)]
+    user_display_name: String,
+    user_handle: String,
+    client_data_hash: String,
+    #[serde(default)]
+    algorithms: Vec<i64>,
+    #[serde(default)]
+    excluded: Vec<String>,
+    #[serde(default)]
+    attach_id: Option<u64>,
+    #[serde(default)]
+    attach_revision: Option<u64>,
+    #[serde(default)]
+    title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DomainsArgs {
+    domains: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemArgs {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArgs {}
+
+/// A failure before any dialog: a code and a message for the bridge.
+type Refusal = (&'static str, String);
+
+fn bad(message: &str) -> Refusal {
+    ("bad_request", message.to_owned())
+}
+
+/// Bytes in standard base64 with `min..=max` bytes.
+fn bytes_in(text: &str, min: usize, max: usize, what: &str) -> Result<Vec<u8>, Refusal> {
+    webauthn::decode_bytes(text, min, max).map_err(|_| bad(&format!("The {what} is not valid.")))
+}
+
+fn hash_in(text: &str) -> Result<[u8; 32], Refusal> {
+    let bytes = bytes_in(text, 32, 32, "client data hash")?;
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&bytes);
+    Ok(hash)
+}
+
+fn ids_in(ids: &[String]) -> Result<Vec<Vec<u8>>, Refusal> {
+    webauthn::decode_ids(ids).map_err(|_| bad("A credential ID is not valid."))
+}
+
+fn prf_in(prf: &PrfArgs<'_>) -> Result<crate::vault::PasskeyPrfInput, Refusal> {
+    let (min, max) = if prf.hashed {
+        (32, 32)
+    } else {
+        (0, MAX_PRF_INPUT_BYTES)
+    };
+    Ok(crate::vault::PasskeyPrfInput {
+        first: bytes_in(prf.first, min, max, "PRF input")?,
+        second: prf
+            .second
+            .map(|second| bytes_in(second, min, max, "PRF input"))
+            .transpose()?,
+        hashed: prf.hashed,
+    })
+}
+
+/// An empty write or a write of more than 64 KiB is not refused here: the vault answers
+/// `written: false` and stores nothing.
+fn large_blob_in(blob: &LargeBlobArgs<'_>) -> Result<crate::vault::LargeBlobOp, Refusal> {
+    match (blob.read, &blob.write) {
+        (true, None) => Ok(crate::vault::LargeBlobOp::Read),
+        (false, Some(text)) => bytes_in(text, 0, MAX_LINE_BYTES, "large blob")
+            .map(|blob| crate::vault::LargeBlobOp::Write(Zeroizing::new(blob))),
+        _ => Err(bad("The large blob request needs read or write.")),
+    }
+}
+
+impl Host {
+    fn platform_worker(&self) -> Result<OwnerWorker, Refusal> {
+        if !self.session.has_file() {
+            return Err((
+                "none_open",
+                "No vault is open. Open and unlock a vault in Apassy.".into(),
+            ));
+        }
+        self.session.worker().map_err(|_| {
+            (
+                "vault_locked",
+                "Apassy is locked. Unlock it to use passkeys.".into(),
+            )
+        })
+    }
+
+    /// Check one request of the bridge and answer metadata calls immediately.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn handle_platform(
+        &self,
+        op: &str,
+        args: &Value,
+        ticket: PlatformTicket,
+    ) -> Option<(OwnerRequest, PlatformTicket)> {
+        if !ticket.is_live() {
+            return None;
+        }
+        match PlatformRequest(self.platform_worker()).read(op, &ticket.rid, args) {
+            Ok(PlatformReply::Metadata(value)) => {
+                ticket.ok(&value);
+                None
+            }
+            Ok(PlatformReply::Check(request)) => Some((request, ticket)),
+            Err((code, message)) => {
+                ticket.fail(code, &message);
+                None
+            }
         }
     }
 }
 
-/// Refuse requests until the native AutoFill service has a handler.
+#[allow(clippy::large_enum_variant)]
+enum PlatformReply {
+    Metadata(Value),
+    Check(OwnerRequest),
+}
+
+struct PlatformRequest(Result<OwnerWorker, Refusal>);
+
+impl PlatformRequest {
+    fn vault(&self) -> Result<&OwnerWorker, Refusal> {
+        self.0.as_ref().map_err(Clone::clone)
+    }
+
+    fn read(self, op: &str, rid: &str, args: &Value) -> Result<PlatformReply, Refusal> {
+        match op {
+            "passkey_list" => self.platform_list(args).map(PlatformReply::Metadata),
+            "autofill_list" => self.platform_fill_list(args).map(PlatformReply::Metadata),
+            "credential_identities" => self.platform_identities(args).map(PlatformReply::Metadata),
+            "passkey_assert" => self.platform_assert(rid, args).map(PlatformReply::Check),
+            "passkey_register" => self.platform_register(rid, args).map(PlatformReply::Check),
+            "autofill_credential" => self.platform_fill(rid, args).map(PlatformReply::Check),
+            "autofill_code" => self.platform_code(rid, args).map(PlatformReply::Check),
+            _ => Err((
+                "unsupported",
+                "Apassy does not do this for the macOS passkey sheet.".into(),
+            )),
+        }
+    }
+
+    /// The passkeys of a relying party, without keys.
+    fn platform_list(&self, args: &Value) -> Result<Value, Refusal> {
+        let args: ListArgs =
+            Deserialize::deserialize(args).map_err(|_| bad("The list request is not valid."))?;
+        let vault = self.vault()?;
+        let allowed = ids_in(&args.allowed)?;
+        let found = vault
+            .passkeys_for(&args.rp_id, &allowed)
+            .map_err(|err| (err.code, err.message))?;
+        let passkeys: Vec<Value> = found
+            .iter()
+            .map(|info| {
+                json!({
+                    "id": info.item_id,
+                    "title": info.title,
+                    "rp_id": info.rp_id,
+                    "user_name": info.user_name,
+                    "user_display_name": info.user_display_name,
+                    "credential_id": webauthn::encode_bytes(&info.credential_id),
+                    "user_handle": webauthn::encode_bytes(&info.user_handle),
+                })
+            })
+            .collect();
+        Ok(json!({ "passkeys": passkeys }))
+    }
+
+    /// The owner request of an assertion. The passkey must be canonical, for this relying
+    /// party, with this credential ID: otherwise `no_match` without a dialog.
+    fn platform_assert(&self, rid: &str, args: &Value) -> Result<OwnerRequest, Refusal> {
+        let args: AssertArgs<'_> =
+            Deserialize::deserialize(args).map_err(|_| bad("The sign-in request is not valid."))?;
+        let vault = self.vault()?;
+        let credential_id = bytes_in(
+            &args.credential_id,
+            1,
+            crate::vault::passkey::MAX_CREDENTIAL_ID_BYTES,
+            "credential ID",
+        )?;
+        let client_data_hash = hash_in(&args.client_data_hash)?;
+        let extensions = PasskeyRequestExtensions {
+            prf: args.prf.as_ref().map(prf_in).transpose()?,
+            prf_by_credential: Vec::new(),
+            large_blob: args.large_blob.as_ref().map(large_blob_in).transpose()?,
+        };
+        let info = vault
+            .passkey_of(args.id, &args.rp_id, &credential_id)
+            .map_err(|err| (err.code, err.message))?
+            .ok_or_else(|| {
+                (
+                    "no_match",
+                    format!("Apassy has no such passkey for {}.", args.rp_id),
+                )
+            })?;
+        Ok(OwnerRequest::SignPasskey {
+            request: PasskeyRequest {
+                origin: None,
+                rid: rid.to_owned(),
+                rp_id: info.rp_id.clone(),
+                client_data_hash,
+            },
+            accounts: vec![PasskeyAccount {
+                item_id: info.item_id,
+                item_name: info.title,
+                user_name: info.user_name,
+                user_display_name: info.user_display_name,
+                credential_id: info.credential_id,
+                added: info.added,
+            }],
+            chosen: 0,
+            extensions,
+        })
+    }
+
+    /// The owner request of a registration. A request without ES256 answers
+    /// `unsupported` without a dialog.
+    fn platform_register(&self, rid: &str, args: &Value) -> Result<OwnerRequest, Refusal> {
+        let args: RegisterArgs = Deserialize::deserialize(args)
+            .map_err(|_| bad("The passkey registration is not valid."))?;
+        let vault = self.vault()?;
+        if args.algorithms.len() > MAX_ALGORITHMS {
+            return Err(bad("The request names too many algorithms."));
+        }
+        if !args.algorithms.is_empty() && !args.algorithms.contains(&ES256) {
+            return Err((
+                "unsupported",
+                "The request asks for a passkey type that Apassy does not make.".to_owned(),
+            ));
+        }
+        // An invalid relying party ID fails here, before any dialog.
+        vault
+            .passkeys_for(&args.rp_id, &[])
+            .map_err(|err| (err.code, err.message))?;
+        let user_handle = bytes_in(&args.user_handle, 1, 64, "user handle")?;
+        let client_data_hash = hash_in(&args.client_data_hash)?;
+        let excluded = ids_in(&args.excluded)?;
+        let user_name = page_text(&args.user_name);
+        if user_name.is_empty() {
+            return Err(bad("A new passkey needs the name of the account."));
+        }
+        let user_display_name = page_text(&args.user_display_name);
+        let (target, attach_name) = match (args.attach_id, args.attach_revision) {
+            (Some(item_id), Some(revision)) => {
+                let details = vault
+                    .details(item_id)
+                    .map_err(|err| (err.code, err.message))?;
+                (
+                    PasskeyTarget::Attach { item_id, revision },
+                    Some(details.name),
+                )
+            }
+            (None, None) => {
+                let title = match page_text(&args.title) {
+                    title if title.is_empty() => args.rp_id.clone(),
+                    title => title,
+                };
+                (PasskeyTarget::NewItem { title }, None)
+            }
+            _ => {
+                return Err(bad(
+                    "Adding a passkey to a login needs its id and its revision.",
+                ));
+            }
+        };
+        Ok(OwnerRequest::CreatePasskey {
+            request: PasskeyRequest {
+                origin: None,
+                rid: rid.to_owned(),
+                rp_id: args.rp_id,
+                client_data_hash,
+            },
+            user_handle,
+            user_name,
+            user_display_name,
+            algorithms: args.algorithms,
+            excluded,
+            target,
+            attach_name,
+        })
+    }
+
+    // ---- Passwords and codes for macOS AutoFill. ----
+
+    /// The logins for the service identifiers of macOS: the ones whose website matches
+    /// (with the rule of a browser fill), then the others. Only logins with a password.
+    /// No secret value.
+    fn platform_fill_list(&self, args: &Value) -> Result<Value, Refusal> {
+        let args: DomainsArgs = Deserialize::deserialize(args)
+            .map_err(|_| bad("The AutoFill list request is not valid."))?;
+        if args.domains.len() > MAX_DOMAINS {
+            return Err(bad("The AutoFill list request names too many websites."));
+        }
+        let vault = self.vault()?;
+        let pages: Vec<Page> = args
+            .domains
+            .iter()
+            .filter_map(|text| service_page(text))
+            .collect();
+        let logins = vault
+            .system_logins()
+            .map_err(|err| (err.code, err.message))?;
+        let mut matches = Vec::new();
+        let mut others = Vec::new();
+        for login in logins.iter().filter(|login| login.has_password) {
+            let hit = login
+                .websites
+                .iter()
+                .filter_map(|value| Website::parse(value))
+                .any(|site| pages.iter().any(|page| site.matches(page)));
+            let entry = json!({
+                "id": login.id,
+                "title": login.title,
+                "username": login.username,
+                "website": login.websites.first(),
+                "has_totp": login.code_field.is_some(),
+                "revision": login.revision,
+                "has_passkey": login.has_passkey,
+            });
+            if hit {
+                matches.push(entry);
+            } else {
+                others.push(entry);
+            }
+        }
+        Ok(json!({ "matches": matches, "others": others }))
+    }
+
+    /// The identities for the AutoFill list of macOS: the logins with a password, the
+    /// passkeys, and the logins with a one-time password, once per host. No secret value.
+    fn platform_identities(&self, args: &Value) -> Result<Value, Refusal> {
+        let _: NoArgs = Deserialize::deserialize(args)
+            .map_err(|_| bad("The identity request is not valid."))?;
+        let vault = self.vault()?;
+        let logins = vault
+            .system_logins()
+            .map_err(|err| (err.code, err.message))?;
+        let mut identities = Vec::new();
+        let mut totp = Vec::new();
+        for login in &logins {
+            for host in login_hosts(login) {
+                if login.has_password {
+                    identities.push(json!({
+                        "id": login.id,
+                        "username": login.username,
+                        "host": host,
+                    }));
+                }
+                if login.code_field.is_some() {
+                    totp.push(json!({
+                        "id": login.id,
+                        "title": login.title,
+                        "username": login.username,
+                        "host": host,
+                    }));
+                }
+            }
+        }
+        let passkeys: Vec<Value> = vault
+            .all_passkeys()
+            .map_err(|err| (err.code, err.message))?
+            .iter()
+            .map(|info| {
+                json!({
+                    "id": info.item_id,
+                    "title": info.title,
+                    "rp_id": info.rp_id,
+                    "user_name": info.user_name,
+                    "user_display_name": info.user_display_name,
+                    "credential_id": webauthn::encode_bytes(&info.credential_id),
+                    "user_handle": webauthn::encode_bytes(&info.user_handle),
+                })
+            })
+            .collect();
+        Ok(json!({ "identities": identities, "passkeys": passkeys, "totp": totp }))
+    }
+
+    /// The owner request of a password fill. A login without a password never fills.
+    fn platform_fill(&self, rid: &str, args: &Value) -> Result<OwnerRequest, Refusal> {
+        let args: ItemArgs = Deserialize::deserialize(args)
+            .map_err(|_| bad("The AutoFill request is not valid."))?;
+        let login = self.platform_login(args.id)?;
+        if !login.has_password {
+            return Err((
+                "not_found",
+                "This login has no password: it signs in with a passkey only.".to_owned(),
+            ));
+        }
+        Ok(OwnerRequest::SystemFillLogin {
+            rid: rid.to_owned(),
+            item_id: login.id,
+            item_name: login.title,
+            username: login.username,
+        })
+    }
+
+    /// The owner request of a code fill: the first one-time password of the login.
+    fn platform_code(&self, rid: &str, args: &Value) -> Result<OwnerRequest, Refusal> {
+        let args: ItemArgs = Deserialize::deserialize(args)
+            .map_err(|_| bad("The AutoFill request is not valid."))?;
+        let login = self.platform_login(args.id)?;
+        let Some(field) = login.code_field else {
+            return Err((
+                "not_found",
+                "This login has no one-time password.".to_owned(),
+            ));
+        };
+        Ok(OwnerRequest::SystemFillCode {
+            rid: rid.to_owned(),
+            item_id: login.id,
+            item_name: login.title,
+            field,
+        })
+    }
+
+    fn platform_login(&self, id: u64) -> Result<SystemLogin, Refusal> {
+        self.vault()?
+            .system_login(id)
+            .map_err(|err| (err.code, err.message))?
+            .ok_or_else(|| ("not_found", "This login is not in Apassy.".to_owned()))
+    }
+}
+
+impl Host {
+    #[cfg(feature = "desktop")]
+    pub(crate) fn complete_platform_passkey(
+        &mut self,
+        action: &OwnerAction,
+        proof: OwnerProof,
+    ) -> Option<String> {
+        let result = self
+            .session
+            .worker()
+            .and_then(|mut vault| passkey_result(&mut vault, action, proof));
+        let error = result.as_ref().err().map(|err| err.message.clone());
+        self.platform.completion = Some(result);
+        error
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn complete_platform_system_fill(
+        &mut self,
+        rid: &str,
+        item_id: u64,
+        title: &str,
+        proof: OwnerProof,
+    ) -> Option<String> {
+        let result = self
+            .session
+            .worker()
+            .and_then(|mut vault| password_result(&mut vault, rid, item_id, title, proof));
+        let error = result.as_ref().err().map(|err| err.message.clone());
+        self.platform.filled = Some(result);
+        error
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn complete_platform_system_code(
+        &mut self,
+        rid: &str,
+        item_id: u64,
+        field: &str,
+        proof: OwnerProof,
+    ) -> Option<String> {
+        let result = self
+            .session
+            .worker()
+            .and_then(|mut vault| code_result(&mut vault, rid, item_id, field, proof));
+        let error = result.as_ref().err().map(|err| err.message.clone());
+        self.platform.filled = Some(result);
+        error
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn answer_platform(
+        &mut self,
+        ticket: PlatformTicket,
+    ) -> Option<Result<String, String>> {
+        if let Some(filled) = self.platform.filled.take() {
+            return answer_system_fill(ticket, filled, |item| {
+                self.session.record_fill(item, SYSTEM_FILL_ORIGIN)
+            });
+        }
+        answer_passkey(ticket, self.platform.completion.take())
+    }
+}
+
+fn passkey_result(
+    vault: &mut OwnerWorker,
+    action: &OwnerAction,
+    proof: OwnerProof,
+) -> ModelResult<PasskeyDone> {
+    match action {
+        OwnerAction::SignPasskey { .. } => {
+            vault.sign_passkey(action, proof).map(PasskeyDone::Signed)
+        }
+        _ => vault
+            .create_passkey(action, proof)
+            .map(PasskeyDone::Created),
+    }
+}
+
+fn password_result(
+    vault: &mut OwnerWorker,
+    rid: &str,
+    item: u64,
+    title: &str,
+    proof: OwnerProof,
+) -> ModelResult<SystemFilled> {
+    vault
+        .system_fill(rid, item, title, proof)
+        .map(|values| SystemFilled::Login {
+            item,
+            username: values.username,
+            password: values.password,
+        })
+}
+
+fn code_result(
+    vault: &mut OwnerWorker,
+    rid: &str,
+    item: u64,
+    field: &str,
+    proof: OwnerProof,
+) -> ModelResult<SystemFilled> {
+    vault
+        .system_code(rid, item, field, proof)
+        .map(|code| SystemFilled::Code {
+            item,
+            digits: code.digits,
+            remaining: code.left,
+        })
+}
+
+/// Answer the request of a passed check and return its status, if any.
+fn answer_passkey(
+    ticket: PlatformTicket,
+    result: Option<ModelResult<PasskeyDone>>,
+) -> Option<Result<String, String>> {
+    let stored = matches!(
+        &result,
+        Some(Ok(PasskeyDone::Signed(assertion))) if blob_written(assertion)
+    );
+    let (delivered, created) = match result {
+        Some(Ok(PasskeyDone::Signed(assertion))) => {
+            (ticket.ok(&PlatformAssertion::from(&assertion)), false)
+        }
+        Some(Ok(PasskeyDone::Created(created))) => (
+            ticket.ok(&json!({
+                "id": created.item_id,
+                "credential_id": webauthn::encode_bytes(&created.credential_id),
+                "attestation_object": webauthn::encode_bytes(&created.attestation_object),
+            })),
+            true,
+        ),
+        Some(Err(err)) => {
+            let code = match err.code {
+                "excluded" | "unsupported" => err.code,
+                _ => "refused",
+            };
+            ticket.fail(code, &err.message);
+            return None;
+        }
+        None => {
+            ticket.fail("refused", "Apassy did not sign.");
+            return None;
+        }
+    };
+    Some(match (delivered, created) {
+        (true, false) => Ok("You are signed in with a passkey from Apassy.".into()),
+        (true, true) => Ok("The new passkey is saved in Apassy.".into()),
+        // The write is in the vault before the answer goes: say so.
+        (false, false) if stored => Err("macOS stopped waiting. Nothing was signed in. The data that was sent is stored with the passkey.".into()),
+        (false, false) => Err("macOS stopped waiting. Nothing was signed in.".into()),
+        (false, true) => Err("The new passkey is saved in Apassy, but macOS stopped waiting for it. Remove it in Apassy, or add the passkey again.".into()),
+    })
+}
+
+/// Answer a passed AutoFill check, and record the fill in the history of the login:
+/// the time and "macOS AutoFill", no value.
+fn answer_system_fill(
+    ticket: PlatformTicket,
+    filled: ModelResult<SystemFilled>,
+    record: impl FnOnce(u64) -> ModelResult<()>,
+) -> Option<Result<String, String>> {
+    #[derive(Serialize)]
+    struct Login<'a> {
+        username: &'a str,
+        password: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Code<'a> {
+        code: &'a str,
+        remaining: u64,
+    }
+    let (item, delivered, what) = match &filled {
+        Ok(SystemFilled::Login {
+            item,
+            username,
+            password,
+        }) => (
+            *item,
+            ticket.ok(&Login {
+                username,
+                password: password.as_str(),
+            }),
+            "The login",
+        ),
+        Ok(SystemFilled::Code {
+            item,
+            digits,
+            remaining,
+        }) => (
+            *item,
+            ticket.ok(&Code {
+                code: digits.as_str(),
+                remaining: *remaining,
+            }),
+            "The one-time code",
+        ),
+        Err(err) => {
+            let code = match err.code {
+                "not_found" | "no_code" => "not_found",
+                _ => "refused",
+            };
+            ticket.fail(code, &err.message);
+            return None;
+        }
+    };
+    drop(filled);
+    if !delivered {
+        return Some(Err("macOS stopped waiting. Nothing was filled.".into()));
+    }
+    Some(match record(item) {
+        Ok(()) => Ok(format!("{what} is filled with macOS AutoFill.")),
+        Err(err) => Err(format!(
+            "{what} is filled with macOS AutoFill, but the history did not save it: {}",
+            err.message
+        )),
+    })
+}
+
+/// The page of a service identifier of macOS: a URL, or a bare domain (then `https`).
+fn service_page(text: &str) -> Option<Page> {
+    let text = text.trim();
+    if text.contains("://") {
+        Page::parse(text).ok()
+    } else {
+        Page::parse(&format!("https://{text}")).ok()
+    }
+}
+
+/// The hosts of the websites of a login, once each, as `host` or `host:port`.
+fn login_hosts(login: &SystemLogin) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for value in &login.websites {
+        if Website::parse(value).is_none() {
+            continue;
+        }
+        let rest = value
+            .trim()
+            .split_once("://")
+            .map_or(value.trim(), |(_, rest)| rest);
+        let Ok(page) = Page::parse(&format!("https://{rest}")) else {
+            continue;
+        };
+        let origin = page.origin();
+        let host = origin.trim_start_matches("https://").to_owned();
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
+struct Intake {
+    epoch: Option<[u8; 32]>,
+    ticket: PlatformTicket,
+    task: Task<Result<PlatformReply, Refusal>>,
+}
+
+struct PendingCheck {
+    epoch: [u8; 32],
+    ticket: PlatformTicket,
+    card: Card,
+    stage: CheckStage,
+}
+
+enum CheckStage {
+    Reuse(Task<Option<OwnerProof>>),
+    Card(CardTicket),
+}
+
+const CARD_SOURCE: &str = "autofill";
+const BUSY: &str = "Another owner check is open in Apassy. Finish it, then try again.";
+
+fn refuse_locked(ticket: PlatformTicket) {
+    ticket.fail(
+        "vault_locked",
+        "Apassy is locked. Unlock it to use passkeys.",
+    );
+}
+
+/// Take only the Host receiver. Bridge startup, vault work, and the owner
+/// window's lifecycle probe run outside the Host mutex.
 pub(super) fn service_tick(host: &mut Host) {
-    for event in host.platform.messages(ServiceInbox::for_host) {
+    if !host.platform.services {
+        return;
+    }
+    if host
+        .platform
+        .finishing
+        .as_ref()
+        .is_some_and(|task| !matches!(task.poll(), TaskPoll::Waiting))
+    {
+        host.platform.finishing = None;
+    }
+    poll_check(host);
+    poll_intake(host);
+    while host.platform.intake.is_none() {
+        let Some(event) = host.platform.messages(ServiceInbox::for_host, 1).next() else {
+            break;
+        };
         match event {
             PlatformMessage::Ready(socket) => host.platform.socket = Some(socket),
-            PlatformMessage::Request {
-                mut args, ticket, ..
-            } => {
-                erase_arguments(&mut args);
-                drop(args);
-                ticket.fail(
-                    "stopped",
-                    "The AutoFill service is unavailable. Nothing was filled or signed.",
-                );
-            }
             PlatformMessage::Closed(why) => host.platform.closed(why),
+            PlatformMessage::Request { op, args, ticket } => {
+                let ticket = *ticket;
+                if !ticket.is_live() {
+                    continue;
+                }
+                let epoch = host.session.epoch();
+                let request = PlatformRequest(host.platform_worker());
+                let rid = ticket.rid.clone();
+                let task = Task::spawn_waking(&host.waker, Topic::Cards, move || {
+                    request.read(&op, &rid, args.value())
+                });
+                host.platform.intake = Some(Intake {
+                    epoch,
+                    ticket,
+                    task,
+                });
+            }
         }
+    }
+}
+
+fn poll_intake(host: &mut Host) {
+    let Some(intake) = host.platform.intake.take() else {
+        return;
+    };
+    if !intake.ticket.is_live() {
+        return;
+    }
+    if host.session.epoch() != intake.epoch {
+        refuse_locked(intake.ticket);
+        return;
+    }
+    match intake.task.poll() {
+        TaskPoll::Waiting => host.platform.intake = Some(intake),
+        TaskPoll::Lost => {
+            intake
+                .ticket
+                .fail("refused", "Apassy could not read the AutoFill request.");
+        }
+        TaskPoll::Done(Err((code, message))) => {
+            intake.ticket.fail(code, &message);
+        }
+        TaskPoll::Done(Ok(PlatformReply::Metadata(value))) => {
+            intake.ticket.ok(&value);
+        }
+        TaskPoll::Done(Ok(PlatformReply::Check(request))) => {
+            if let Some(epoch) = intake.epoch {
+                begin_check(host, epoch, request, intake.ticket);
+            } else {
+                refuse_locked(intake.ticket);
+            }
+        }
+    }
+}
+
+fn begin_check(host: &mut Host, epoch: [u8; 32], request: OwnerRequest, ticket: PlatformTicket) {
+    if host.platform.check.is_some() || host.platform.finishing.is_some() {
+        ticket.fail("busy", BUSY);
+        return;
+    }
+    if !ticket.is_live() {
+        return;
+    }
+    let Some((action, reason)) = request
+        .is_ready()
+        .then(|| request.service_action().zip(request.service_reason()))
+        .flatten()
+        .filter(|(action, _)| matches_ticket(action, &ticket.rid))
+    else {
+        ticket.fail("bad_request", "The AutoFill request is not ready.");
+        return;
+    };
+    let card = Card {
+        source: CARD_SOURCE,
+        title: action.touch_id_title().to_owned(),
+        facts: vec![reason],
+        fresh: action.needs_fresh_local_check(),
+        deadline: ticket.deadline,
+        peer_gone: Some(ticket.cancel.clone()),
+        action,
+    };
+    let gate = host.owner_gate();
+    let stage = if !card.fresh {
+        let action = card.action.clone();
+        let cancel = ticket.cancel.clone();
+        let deadline = ticket.deadline;
+        let task = Task::spawn_waking(&host.waker, Topic::Cards, move || {
+            (!cancel.is_set() && Instant::now() < deadline)
+                .then(|| gate.reuse_local(action, LocalWindowSource::AutoFill))
+                .flatten()
+        });
+        CheckStage::Reuse(task)
+    } else {
+        CheckStage::Card(host.cards().post(card.clone()))
+    };
+    host.platform.check = Some(PendingCheck {
+        epoch,
+        ticket,
+        card,
+        stage,
+    });
+    (host.waker)(Topic::Cards);
+}
+
+fn matches_ticket(action: &OwnerAction, ticket_rid: &str) -> bool {
+    match action {
+        OwnerAction::FillSystemLogin { rid, .. }
+        | OwnerAction::FillSystemCode { rid, .. }
+        | OwnerAction::SignPasskey {
+            rid, origin: None, ..
+        }
+        | OwnerAction::CreatePasskey {
+            rid, origin: None, ..
+        } => rid == ticket_rid,
+        _ => false,
+    }
+}
+
+fn poll_check(host: &mut Host) {
+    let Some(mut pending) = host.platform.check.take() else {
+        return;
+    };
+    let end = if !pending.ticket.is_live() {
+        // The socket ticket and card share the deadline and PeerGone flag.
+        (host.waker)(Topic::Cards);
+        return;
+    } else if host.session.epoch() != Some(pending.epoch) {
+        Some(CardEnd::Locked)
+    } else {
+        match &mut pending.stage {
+            CheckStage::Reuse(task) => match task.poll() {
+                TaskPoll::Waiting => None,
+                TaskPoll::Done(Some(proof)) => Some(CardEnd::Passed(proof)),
+                TaskPoll::Done(None) | TaskPoll::Lost => {
+                    pending.stage = CheckStage::Card(host.cards().post(pending.card.clone()));
+                    (host.waker)(Topic::Cards);
+                    None
+                }
+            },
+            CheckStage::Card(ticket) => ticket.try_take(),
+        }
+    };
+    let Some(end) = end else {
+        host.platform.check = Some(pending);
+        return;
+    };
+    (host.waker)(Topic::Cards);
+    match end {
+        CardEnd::Passed(proof) => finish_check(host, pending, proof),
+        CardEnd::Denied | CardEnd::Expired | CardEnd::PeerGone => {
+            // Dropping the ticket sends the same cancellation as closing the egui check.
+        }
+        CardEnd::Locked => refuse_locked(pending.ticket),
+        CardEnd::Busy => {
+            pending.ticket.fail("busy", BUSY);
+        }
+    }
+}
+
+fn finish_check(host: &mut Host, pending: PendingCheck, proof: OwnerProof) {
+    let PendingCheck {
+        epoch,
+        mut ticket,
+        card,
+        ..
+    } = pending;
+    if !ticket.is_live() {
+        return;
+    }
+    if host.session.epoch() != Some(epoch) {
+        refuse_locked(ticket);
+        return;
+    }
+    if !matches_ticket(&card.action, &ticket.rid) {
+        ticket.fail(
+            "refused",
+            "The owner check no longer authorizes this AutoFill request.",
+        );
+        return;
+    }
+    let Ok(mut vault) = host.session.worker() else {
+        refuse_locked(ticket);
+        return;
+    };
+    ticket.delivery_fence = Some(proof.delivery_fence(host.session.shared_vault()));
+    let wake = host.waker.clone();
+    host.platform.finishing = Some(Task::spawn_waking(&host.waker, Topic::Cards, move || {
+        // The worker has the checked epoch. Every Vault call checks it again
+        // while it holds the vault slot, and consumes proof for the exact action.
+        if !ticket.is_live() {
+            return;
+        }
+        let record = |vault: &mut OwnerWorker, item| {
+            vault.record_fill(item, SYSTEM_FILL_ORIGIN)?;
+            wake(Topic::History);
+            Ok(())
+        };
+        match &card.action {
+            OwnerAction::FillSystemLogin {
+                rid,
+                item_id,
+                login,
+            } => {
+                let filled = password_result(&mut vault, rid, *item_id, login, proof);
+                answer_system_fill(ticket, filled, |item| record(&mut vault, item));
+            }
+            OwnerAction::FillSystemCode {
+                rid,
+                item_id,
+                field,
+            } => {
+                let filled = code_result(&mut vault, rid, *item_id, field, proof);
+                answer_system_fill(ticket, filled, |item| record(&mut vault, item));
+            }
+            OwnerAction::SignPasskey { .. } | OwnerAction::CreatePasskey { .. } => {
+                let result = passkey_result(&mut vault, &card.action, proof);
+                let changed = matches!(&result, Ok(PasskeyDone::Created(_)))
+                    || matches!(&result, Ok(PasskeyDone::Signed(assertion)) if blob_written(assertion));
+                answer_passkey(ticket, Some(result));
+                if changed {
+                    wake(Topic::Items);
+                    wake(Topic::History);
+                }
+            }
+            _ => unreachable!("checked AutoFill action"),
+        }
+    }));
+}
+
+/// Owns the decoded bridge payload until request validation ends.
+pub(crate) struct RequestArgs(Value);
+
+impl RequestArgs {
+    pub(crate) fn new(value: Value) -> Self {
+        Self(value)
+    }
+
+    pub(crate) fn value(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl Drop for RequestArgs {
+    fn drop(&mut self) {
+        erase_arguments(&mut self.0);
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for RequestArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RequestArgs(..)")
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<Value> for RequestArgs {
+    fn eq(&self, other: &Value) -> bool {
+        &self.0 == other
     }
 }
 
@@ -392,23 +1479,23 @@ fn erase_arguments(args: &mut Value) {
     }
 }
 
-impl Bridge {
-    fn stop(self) {
-        let Self {
-            mut child,
-            out,
-            waiting,
-            ..
-        } = self;
-        for gone in waiting
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        for gone in self
+            .waiting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
         {
             gone.set();
         }
-        let _ = out.send(Out::Line(json_line(&json!({ "type": "shutdown" }))));
-        let _ = out.send(Out::Stop);
+        let _ = self
+            .out
+            .send(Out::Line(json_line(&json!({ "type": "shutdown" }))));
+        let _ = self.out.send(Out::Stop);
         // The bridge exits at the end of its input. A bridge that does not stops after
         // the grace time, on a thread, so the window never waits for it.
         let _ = std::thread::Builder::new()
@@ -439,8 +1526,6 @@ fn json_line(value: &Value) -> Zeroizing<Vec<u8>> {
 
 /// The way back to one request of the bridge. A ticket that drops without an answer
 /// answers `cancelled`: for example when the owner closes the dialog.
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct PlatformTicket {
     pub(crate) delivery_fence: Option<crate::broker::approvals::OwnerDeliveryFence>,
     pub(crate) rid: String,
@@ -450,13 +1535,12 @@ pub(crate) struct PlatformTicket {
     waiting: Option<Waiting>,
 }
 
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 impl PlatformTicket {
     pub(crate) fn new(
         rid: String,
         out: Sender<Out>,
         cancel: PeerGone,
+        deadline: Instant,
         waiting: Option<Waiting>,
     ) -> Self {
         Self {
@@ -464,7 +1548,7 @@ impl PlatformTicket {
             delivery_fence: None,
             out: Some(out),
             cancel,
-            deadline: Instant::now() + REQUEST_TIME,
+            deadline,
             waiting,
         }
     }
@@ -475,7 +1559,13 @@ impl PlatformTicket {
         let (out, lines) = mpsc::channel();
         let cancel = PeerGone::default();
         (
-            Self::new(rid.to_owned(), out, cancel.clone(), None),
+            Self::new(
+                rid.to_owned(),
+                out,
+                cancel.clone(),
+                Instant::now() + REQUEST_TIME,
+                None,
+            ),
             cancel,
             lines,
         )
@@ -496,32 +1586,23 @@ impl PlatformTicket {
     /// Send `{"ok":true,"result":…}`. False when the bridge is gone. A result with a
     /// secret is written straight into the erasing line buffer.
     pub(crate) fn ok(mut self, result: &impl Serialize) -> bool {
-        if !self.is_live() || self.delivery_fence.as_ref().is_some_and(|f| !f.valid()) {
-            return false;
-        }
         #[derive(Serialize)]
         struct Done<'a, T> {
             ok: bool,
             result: &'a T,
         }
-        self.answer(&Done { ok: true, result })
+        if !self.is_live() {
+            return false;
+        }
+        self.answer(&Done { ok: true, result }, true)
     }
 
     /// Send `{"ok":false,"error":{…}}`, with the error code that the extension knows.
     pub(crate) fn fail(mut self, code: &str, message: &str) -> bool {
-        self.answer(&error_body(native_code(code), message))
+        self.answer(&error_body(native_code(code), message), false)
     }
 
-    pub(crate) fn answer(&mut self, result: &impl Serialize) -> bool {
-        let Some(out) = self.out.take() else {
-            return false;
-        };
-        if let Some(waiting) = &self.waiting {
-            waiting
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&self.rid);
-        }
+    fn answer(&mut self, result: &impl Serialize, success: bool) -> bool {
         #[derive(Serialize)]
         struct Response<'a, T> {
             #[serde(rename = "type")]
@@ -539,26 +1620,44 @@ impl PlatformTicket {
             return false;
         }
         line.push(b'\n');
-        out.send(Out::Line(line)).is_ok() && !self.cancel.is_set()
+        // A window can revoke while Rust prepares the response. Probe before
+        // taking the waiting lock so the reader can still mark a hang-up.
+        if success && self.delivery_fence.as_ref().is_some_and(|f| !f.valid()) {
+            return false;
+        }
+        let mut waiting = self
+            .waiting
+            .as_ref()
+            .map(|waiting| waiting.lock().unwrap_or_else(PoisonError::into_inner));
+        if success && !self.is_live() {
+            return false;
+        }
+        let Some(out) = self.out.take() else {
+            return false;
+        };
+        let delivered = out.send(Out::Line(line)).is_ok() && !self.cancel.is_set();
+        if let Some(waiting) = &mut waiting {
+            waiting.remove(&self.rid);
+        }
+        delivered
     }
 }
 
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 impl Drop for PlatformTicket {
     fn drop(&mut self) {
         if self.out.is_some() {
-            self.answer(&error_body(
-                "cancelled",
-                "The owner check closed before it passed. Nothing was signed.",
-            ));
+            self.answer(
+                &error_body(
+                    "cancelled",
+                    "The owner check closed before it passed. Nothing was signed.",
+                ),
+                false,
+            );
         }
     }
 }
 
 /// The error code of the app as the extension reads it (`ProviderWire.swift`).
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn native_code(code: &str) -> &str {
     match code {
         "vault_locked" => "locked",
@@ -575,8 +1674,6 @@ fn error_body(code: &str, message: &str) -> Value {
 /// The answer of `passkey_assert`, in the shape of the iPhone core (standard base64).
 /// The PRF outputs and a read blob are in erasing buffers until the line is written.
 #[derive(Serialize)]
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct PlatformAssertion {
     credential_id: String,
     user_handle: String,
@@ -590,8 +1687,6 @@ pub(crate) struct PlatformAssertion {
 }
 
 #[derive(Serialize)]
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 struct PlatformPrf {
     #[serde(serialize_with = "secret_text")]
     first: Zeroizing<String>,
@@ -605,8 +1700,6 @@ struct PlatformPrf {
 /// `{"data": …}` for a read of a stored blob, `{"written": bool}` for a write.
 #[derive(Serialize)]
 #[serde(untagged)]
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 enum PlatformLargeBlob {
     Data {
         #[serde(serialize_with = "secret_text")]
@@ -617,8 +1710,6 @@ enum PlatformLargeBlob {
     },
 }
 
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn secret_text<S: serde::Serializer>(
     value: &Zeroizing<String>,
     serializer: S,
@@ -626,8 +1717,6 @@ fn secret_text<S: serde::Serializer>(
     serializer.serialize_str(value)
 }
 
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn optional_secret_text<S: serde::Serializer>(
     value: &Option<Zeroizing<String>>,
     serializer: S,
@@ -638,8 +1727,6 @@ fn optional_secret_text<S: serde::Serializer>(
     }
 }
 
-// moves into Host in S1
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 impl From<&crate::vault::PasskeyAssertion> for PlatformAssertion {
     fn from(assertion: &crate::vault::PasskeyAssertion) -> Self {
         use crate::vault::LargeBlobResult;
@@ -758,7 +1845,7 @@ fn start_bridge(
         return Err(format!("the credential bridge did not start: {err}"));
     }
     Ok(Bridge {
-        child,
+        child: Some(child),
         out,
         events: ServiceInbox::new(events, services),
         waiting,
@@ -807,7 +1894,7 @@ enum Line {
     Request {
         rid: String,
         op: String,
-        args: Value,
+        args: RequestArgs,
         peer: Value,
     },
     Cancel(String),
@@ -816,17 +1903,18 @@ enum Line {
 
 /// Parse one line of the bridge strictly. `None`: not the protocol.
 fn parse_line(bytes: &[u8]) -> Option<Line> {
-    let Value::Object(mut line) = serde_json::from_slice::<Value>(bytes).ok()? else {
+    let mut raw = RequestArgs::new(serde_json::from_slice(bytes).ok()?);
+    let Value::Object(line) = &mut raw.0 else {
         return None;
     };
     let kind = line.get("type")?.as_str()?.to_owned();
     match kind.as_str() {
-        "ready" if exact(&line, &["socket", "type", "v"]) => {
+        "ready" if exact(line, &["socket", "type", "v"]) => {
             Some(Line::Ready(line.get("socket")?.as_str()?.to_owned()))
         }
         "request"
             if exact(
-                &line,
+                line,
                 &["owner_check", "payload", "peer", "rid", "type", "v"],
             ) =>
         {
@@ -838,25 +1926,24 @@ fn parse_line(bytes: &[u8]) -> Option<Line> {
                 .filter(|rid| is_rid(rid))?
                 .to_owned();
             let peer = line.remove("peer")?;
-            let Value::Object(mut payload) = line.remove("payload")? else {
-                return None;
-            };
-            let Value::String(op) = payload.remove("op")? else {
+            let mut args = RequestArgs::new(line.remove("payload")?);
+            let mut op = RequestArgs::new(args.0.as_object_mut()?.remove("op")?);
+            let Value::String(op) = &mut op.0 else {
                 return None;
             };
             Some(Line::Request {
                 rid,
-                op,
-                args: Value::Object(payload),
+                op: std::mem::take(op),
+                args,
                 peer,
             })
         }
-        "cancel" if exact(&line, &["reason", "rid", "type", "v"]) => {
+        "cancel" if exact(line, &["reason", "rid", "type", "v"]) => {
             line.get("reason")?.as_str()?;
             let rid = line.get("rid")?.as_str().filter(|rid| is_rid(rid))?;
             Some(Line::Cancel(rid.to_owned()))
         }
-        "error" if exact(&line, &["code", "message", "type", "v"]) => {
+        "error" if exact(line, &["code", "message", "type", "v"]) => {
             let code = line.get("code")?.as_str()?;
             let code: String = code
                 .chars()
@@ -933,8 +2020,11 @@ pub(crate) fn read_bridge(
                 if table.len() >= MAX_WAITING {
                     break "the credential bridge sent too many requests.".to_owned();
                 }
-                let cancel = PeerGone::default();
-                table.insert(rid.clone(), cancel.clone());
+                let cancel = RequestWait {
+                    gone: PeerGone::default(),
+                    deadline: Instant::now() + REQUEST_TIME,
+                };
+                table.insert(rid.clone(), cancel.gone.clone());
                 PlatformEvent::Request {
                     rid,
                     op,
@@ -958,4 +2048,146 @@ pub(crate) fn read_bridge(
     }
     let _ = events.send(PlatformEvent::Closed(why));
     wake();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broker::approvals::{
+        CheckMethod, OwnerCheck, OwnerFrequency, owner_window::LifecycleProbe,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const PASS: &str = "synthetic platform passphrase";
+    const RP: &str = "login.example.test";
+    const RID: &str = "A1B2C3D4-0000-4000-8000-000000000001";
+    const WAIT: Duration = Duration::from_secs(8);
+
+    fn host(dir: &Path) -> Host {
+        let mut host = Host::idle();
+        host.session
+            .create_file(&dir.join("platform.apassy"), PASS)
+            .unwrap();
+        host.cards().set_epoch(host.session.epoch());
+        host
+    }
+
+    fn register(host: &Host) -> OwnerRequest {
+        let args = json!({
+            "rp_id": RP, "user_name": "Synthetic", "user_handle": "AQ==",
+            "client_data_hash": webauthn::encode_bytes(&[9; 32]),
+        });
+        let result = PlatformRequest(host.platform_worker()).read("passkey_register", RID, &args);
+        let Ok(PlatformReply::Check(request)) = result else {
+            panic!("The registration request did not pass validation.");
+        };
+        request
+    }
+
+    fn reply(line: Out) -> Value {
+        let Out::Line(bytes) = line else {
+            panic!("Expected a bridge reply.");
+        };
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn platform_registration_reuses_the_owner_window_without_holding_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Mutex::new(host(dir.path()));
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let first = AtomicBool::new(true);
+        let (ticket, _, lines) = PlatformTicket::for_test(RID);
+        {
+            let mut host = host.lock().unwrap();
+            let epoch = host.session.epoch().unwrap();
+            let window = &host.session.owner_window;
+            window.set_probe(LifecycleProbe(Arc::new(move || {
+                if first.swap(false, Ordering::SeqCst) {
+                    entered_tx.send(()).unwrap();
+                    return release_rx.lock().unwrap().recv_timeout(WAIT).is_ok();
+                }
+                true
+            })));
+            window.configure(OwnerFrequency::UntilLock);
+            window.observe(true);
+            window.seed(epoch, CheckMethod::Passphrase, window.generation());
+            let request = register(&host);
+            begin_check(&mut host, epoch, request, ticket);
+        }
+        entered.recv_timeout(WAIT).unwrap();
+        let session = host
+            .try_lock()
+            .expect("The lifecycle probe must leave Host available.");
+        assert!(!session.session.is_locked());
+        drop(session);
+        release.send(()).unwrap();
+
+        let deadline = Instant::now() + WAIT;
+        let line = loop {
+            poll_check(&mut host.lock().unwrap());
+            if let Ok(line) = lines.try_recv() {
+                break line;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "No reply arrived for the registration."
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(reply(line)["result"]["ok"], true);
+        let host = host.lock().unwrap();
+        assert_eq!(host.session.passkeys_for(RP, &[]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn platform_drops_a_proof_for_an_expired_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = host(dir.path());
+        let epoch = host.session.epoch().unwrap();
+        let action = register(&host).service_action().unwrap();
+        let proof = host
+            .owner_gate()
+            .authorize(
+                action.clone(),
+                OwnerCheck::Passphrase(PASS.to_owned().into()),
+            )
+            .unwrap();
+        let (mut ticket, gone, lines) = PlatformTicket::for_test(RID);
+        ticket.age();
+        let card = Card {
+            source: CARD_SOURCE,
+            title: action.touch_id_title().into(),
+            facts: vec![],
+            fresh: false,
+            deadline: ticket.deadline,
+            peer_gone: Some(gone),
+            action,
+        };
+        host.platform.check = Some(PendingCheck {
+            epoch,
+            ticket,
+            card,
+            stage: CheckStage::Reuse(Task::ready(Some(proof))),
+        });
+        poll_check(&mut host);
+        assert!(host.platform.check.is_none());
+        assert_eq!(
+            reply(lines.try_recv().unwrap())["result"]["error"]["code"],
+            "cancelled"
+        );
+        assert!(host.session.passkeys_for(RP, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn platform_locked_vault_refuses_identity_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = host(dir.path());
+        host.session.lock().unwrap();
+        let result =
+            PlatformRequest(host.platform_worker()).read("credential_identities", RID, &json!({}));
+        assert!(matches!(result, Err(("vault_locked", _))));
+    }
 }
