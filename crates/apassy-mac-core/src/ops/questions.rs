@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 
-use apassy::host::Host;
 use apassy::host::owner_prompt::{OwnerPrompt, PromptOutcome};
 use apassy::host::questions::{AnswerRequest, QuestionAnswer, QuestionDesk, QuestionError};
+use apassy::host::{Host, cards::CardDesk};
 use apassy::vault::SecretValue;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ use super::{Error, Passphrase, Reply, Result, parse, required};
 
 pub(super) struct State {
     desk: QuestionDesk,
+    cards: CardDesk,
     owner_prompt: Arc<OwnerPrompt>,
 }
 
@@ -21,6 +22,7 @@ impl State {
     pub(super) fn new(context: &super::Context<'_>) -> Self {
         Self {
             desk: QuestionDesk::new(context.host, Arc::clone(context.owner_prompt)),
+            cards: context.host.cards().clone(),
             owner_prompt: Arc::clone(context.owner_prompt),
         }
     }
@@ -99,7 +101,10 @@ fn dispatch(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<
                     PromptOutcome::Passphrase(required(request.passphrase)?.0)
                 }
             };
-            if state.owner_prompt.finish(&check_id, outcome) {
+            if state
+                .cards
+                .finish_prompt(&state.owner_prompt, &check_id, outcome)
+            {
                 Ok(json!({}))
             } else {
                 Err(Error::new(
