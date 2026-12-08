@@ -75,6 +75,12 @@ pub enum Location {
 
 /// The system calls of a check, a download, and the checks of an image.
 pub trait UpdateSystem: Send + Sync {
+    #[cfg(all(target_os = "macos", feature = "insecure-test-kdf"))]
+    fn update_node_stopped(&self, _vault_unlocked: bool) {}
+
+    #[cfg(all(target_os = "macos", feature = "insecure-test-kdf"))]
+    fn update_vault_locked(&self) {}
+
     /// Start the installer. Notify the native shell if the process exits.
     fn start_installer(
         &self,
@@ -1059,24 +1065,24 @@ mod tests {
 
 #[cfg(all(target_os = "macos", not(feature = "desktop")))]
 pub(super) fn native_bundle_can_update(data_dir: &Path) -> bool {
+    use core_foundation::{bundle::CFBundle, string::CFString, url::CFURL};
+
     if cfg!(debug_assertions) || data_dir != crate::paths::data_dir() {
         return false;
     }
-    let Location::Bundle { bundle, .. } = Commands.location() else {
+    let Some(bundle) = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .ok()
+        .and_then(|exe| bundle_of(&exe))
+        .and_then(|path| CFURL::from_path(path, true))
+        .and_then(CFBundle::new)
+    else {
         return false;
     };
-    let plist = bundle.join("Contents/Info.plist");
-    let Ok(info) = Commands.bundle_info(&bundle) else {
-        return false;
-    };
-    if info.identifier != BUNDLE_ID {
-        return false;
-    }
-    let mut command = tool("/usr/bin/plutil");
-    command
-        .args(["-extract", "ApassyMacUI", "raw", "-o", "-"])
-        .arg(plist);
-    run(command, Duration::from_secs(2), 128).is_ok_and(|output| {
-        output.ok && String::from_utf8_lossy(&output.stdout).trim() == "swiftui"
-    })
+    let info = bundle.info_dictionary();
+    let string = |key| info.find(&CFString::new(key))?.downcast::<CFString>();
+    let matches = |key, expected| string(key).is_some_and(|value| value == CFString::new(expected));
+    matches("CFBundleIdentifier", BUNDLE_ID)
+        && matches("ApassyMacUI", "swiftui")
+        && string("CFBundleShortVersionString").is_some()
 }

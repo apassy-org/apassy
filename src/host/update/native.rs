@@ -4,7 +4,9 @@ use crate::host::{Host, Topic, Waker, companion::Listener, owner_prompt::OwnerPr
 use crate::owner::owner_store::ENDED_BY_QUIT;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::{Arc, MutexGuard};
+#[cfg(feature = "insecure-test-kdf")]
+use std::sync::Arc;
+use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
 const BUSY_MAX_AGE: Duration = Duration::from_secs(2);
@@ -16,7 +18,19 @@ pub(super) struct Handoff {
     pub(super) manual_at_quit: Option<Staged>,
     quit_requested: bool,
     hidden: Option<String>,
-    problem: Option<String>,
+    pub(super) show_install_report: bool,
+    pub(super) hide_problem: bool,
+    pub(super) problem: Option<String>,
+}
+
+impl Handoff {
+    fn report_problem_after_lock(&mut self, reason: &str) {
+        self.problem = Some(format!(
+            "{}. Unlock the vault to continue, or select Restart Now to try again.",
+            reason.trim_end_matches('.')
+        ));
+        self.hide_problem = false;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +63,9 @@ pub struct UpdateStatus {
     last_check: Option<u64>,
     last_result: Option<String>,
     last_install: Option<super::InstallReport>,
+    show_install_report: bool,
+    restart_problem: Option<String>,
+    show_restart_problem: bool,
     #[serde(flatten)]
     phase: UpdatePhase,
     show_banner: bool,
@@ -84,6 +101,9 @@ enum UpdatePhase {
         offered_version: String,
     },
     Restarting,
+    RequiresMacos {
+        minimum_macos: String,
+    },
     Error,
 }
 
@@ -114,10 +134,15 @@ impl UpdateControls {
             UpdateAction::Check | UpdateAction::Download => {
                 let download = matches!(action, UpdateAction::Download);
                 let mut state = updater.shared.lock();
-                if state.working || state.request.is_some() || state.native.reserved {
+                if state.working
+                    || state.request.is_some()
+                    || state.native.reserved
+                    || state.native.started
+                {
                     return Err("An update operation is active. Try again when it ends.".to_owned());
                 }
                 state.native.problem = None;
+                state.native.hide_problem = false;
                 state.phase = Phase::Checking;
                 state.request = Some(if download {
                     super::Request::Download
@@ -160,6 +185,8 @@ impl UpdateControls {
             UpdateAction::Later => {
                 let mut state = updater.shared.lock();
                 state.native.hidden = state.file.staged.as_ref().map(|stage| stage.commit.clone());
+                state.native.show_install_report = false;
+                state.native.hide_problem = true;
             }
         }
         (self.wake)(Topic::Updates);
@@ -186,6 +213,16 @@ impl Host {
             UpdatePhase::Disabled
         } else if state.native.quit_requested {
             UpdatePhase::Restarting
+        } else if let Some(minimum) = state.minimum_macos.as_ref()
+            && !matches!(
+                &state.phase,
+                Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. }
+            )
+        {
+            error = None;
+            UpdatePhase::RequiresMacos {
+                minimum_macos: minimum.trim_end_matches(".0").to_owned(),
+            }
         } else {
             match &state.phase {
                 Phase::Idle => UpdatePhase::Idle,
@@ -210,6 +247,7 @@ impl Host {
                     show_banner = state.native.hidden.as_ref() != Some(&stage.commit);
                     can_restart = stage.kind == StagedKind::App
                         && !state.native.reserved
+                        && !state.native.started
                         && !state.working
                         && state.request.is_none();
                     if state.last_check_failed {
@@ -250,11 +288,18 @@ impl Host {
             last_check: state.file.last_check,
             last_result: state.file.last_result.clone(),
             last_install: state.file.last_install.clone(),
+            show_install_report: enabled
+                && !state.native.quit_requested
+                && state.native.show_install_report,
+            restart_problem: state.native.problem.clone(),
+            show_restart_problem: state.native.problem.is_some()
+                && !state.native.hide_problem
+                && !state.native.quit_requested,
             phase,
             show_banner,
             can_restart,
             error,
-            retry_download: state.retry_download,
+            retry_download: state.retry_download && state.minimum_macos.is_none(),
             changelog_url: pipeline::CHANGELOG_URL,
             download_url: pipeline::DOWNLOAD_PAGE_URL,
         }
@@ -263,6 +308,17 @@ impl Host {
     /// The common restart rule also considers the native owner prompt.
     pub fn update_can_restart(&self, prompt: &OwnerPrompt, busy: Option<BusyReport>) -> bool {
         let updater = &self.updates;
+        {
+            let state = updater.shared.lock();
+            if state.native.problem.is_some()
+                || state.native.started
+                || state.minimum_macos.is_some()
+                || state.working
+                || state.request.is_some()
+            {
+                return false;
+            }
+        }
         let view = updater.view();
         let Phase::Ready(stage) = view.phase else {
             return false;
@@ -294,8 +350,12 @@ impl Reservation {
             return Err("Updates are available in the installed app.".to_owned());
         }
         let mut state = updater.shared.lock();
-        if state.working || state.request.is_some() || state.native.reserved {
+        if state.working || state.request.is_some() || state.native.reserved || state.native.started
+        {
             return Err("An update operation is active. Try again when it ends.".to_owned());
+        }
+        if state.minimum_macos.is_some() {
+            return Err("This update needs a newer version of macOS.".to_owned());
         }
         let Phase::Ready(stage) = &state.phase else {
             return Err("No update is ready.".to_owned());
@@ -306,6 +366,7 @@ impl Reservation {
         let stage = stage.clone();
         state.native.reserved = true;
         state.native.problem = None;
+        state.native.hide_problem = false;
         Ok(Self {
             updater: updater.clone(),
             stage,
@@ -359,11 +420,12 @@ impl Restart {
             )
         };
         let reservation = Reservation::acquire(&updater, StagedKind::App, wake.clone())?;
-        let result = updater.install_job(true);
-        (wake)(Topic::Updates);
+        let job = updater.install_job(true).inspect_err(|error| {
+            updater.shared.lock().native.problem = Some(error.clone());
+        })?;
         Ok(Self {
             reservation,
-            job: result?,
+            job,
             mode,
             epoch,
             path,
@@ -408,7 +470,15 @@ impl Restart {
         let updater = &self.reservation.updater;
         if self.mode == RestartMode::Automatic {
             // Save the retry guard before the process starts, without Host held.
-            updater.record_automatic_restart(&self.reservation.stage)?;
+            updater
+                .record_automatic_restart(&self.reservation.stage)
+                .inspect_err(|error| {
+                    updater
+                        .shared
+                        .lock()
+                        .native
+                        .report_problem_after_lock(error);
+                })?;
         }
 
         // The worker stays paused while the installer waits for this process.
@@ -419,32 +489,33 @@ impl Restart {
         let Self {
             reservation, job, ..
         } = self;
-        {
-            let mut state = shared.lock();
-            state.native.quit_requested = true;
-            state.native.started = true;
-        }
+        shared.lock().native.started = true;
         let callback_state = shared.clone();
         let callback_wake = wake.clone();
-        let launched = sys.start_installer(&job, Some(Box::new(move || {
-            {
-                let mut state = callback_state.lock();
-                state.native.quit_requested = false;
-                state.native.problem = Some(
-                    "Apassy could not quit. Unlock the vault to continue, or select Restart Now to try again.".to_owned()
-                );
-            }
-            drop(reservation);
-            callback_wake(Topic::Updates);
-        })));
-        if let Err(ref error) = launched {
+        let launched = sys.start_installer(
+            &job,
+            Some(Box::new(move || {
+                {
+                    let mut state = callback_state.lock();
+                    state.native.quit_requested = false;
+                    state.native.started = false;
+                    state
+                        .native
+                        .report_problem_after_lock("Apassy could not quit.");
+                }
+                drop(reservation);
+                callback_wake(Topic::Updates);
+            })),
+        );
+        {
             let mut state = shared.lock();
-            state.native.quit_requested = false;
-            state.native.started = false;
-            state.native.problem = Some(format!(
-                "{}. Unlock the vault to continue, or select Restart Now to try again.",
-                error.trim_end_matches('.')
-            ));
+            if let Err(ref error) = launched {
+                state.native.started = false;
+                state.native.report_problem_after_lock(error);
+            } else {
+                // The callback can already have run if the installer exited at once.
+                state.native.quit_requested = state.native.started;
+            }
         }
         wake(Topic::Updates);
         launched.map_err(E::from)
@@ -494,6 +565,12 @@ impl Restart {
             let mut host = lock_host()?;
             host.node.node = node;
             self.validate(&host, prompt, busy())?;
+            // Test the sequence on the native handoff, before taking the vault key away.
+            #[cfg(feature = "insecure-test-kdf")]
+            self.reservation
+                .updater
+                .sys
+                .update_node_stopped(host.session.epoch().is_some());
             // The sync above ran outside Host. Do not call the same hook again
             // under Host during lock. Restore it for later owner operations.
             let target = {
@@ -516,6 +593,10 @@ impl Restart {
         };
         if let Listener::Running { mut handle, .. } = companion {
             handle.stop();
+        }
+        #[cfg(feature = "insecure-test-kdf")]
+        if locked.is_ok() {
+            self.reservation.updater.sys.update_vault_locked();
         }
         locked.map_err(|error| error.message.into())
     }

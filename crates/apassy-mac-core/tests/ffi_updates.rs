@@ -3,6 +3,8 @@
 use apassy::host::update::{
     BundleInfo, Location, TestInstallJob, ToolError, UpdateSystem, with_test_system,
 };
+use apassy::owner::owner_store::ENDED_BY_QUIT;
+use apassy::vault::{ActivityDecision, NewActivity, Vault};
 use apassy_mac_core::{
     ApassyMac, apassy_mac_call, apassy_mac_free, apassy_mac_free_string, apassy_mac_new,
 };
@@ -20,15 +22,22 @@ const VERSION: &str = "99.0.0";
 const IMAGE: &[u8] = b"Synthetic update image.";
 
 type ExitCallback = Box<dyn FnOnce() + Send>;
-type VerifyGate = (mpsc::Sender<()>, mpsc::Receiver<()>);
+type Gate = (mpsc::Sender<()>, mpsc::Receiver<()>);
 
 #[derive(Default)]
 struct FakeSystem {
     installed: PathBuf,
     fail_fetch: AtomicBool,
     fail_download: AtomicBool,
+    fail_launch: AtomicBool,
+    read_only: AtomicBool,
+    old_macos: AtomicBool,
+    invalid_signature: AtomicBool,
     installs: Mutex<Vec<(bool, ExitCallback)>>,
-    verify_gate: Mutex<Option<VerifyGate>>,
+    verify_gate: Mutex<Option<Gate>>,
+    download_gate: Mutex<Option<Gate>>,
+    launch_gate: Mutex<Option<Gate>>,
+    order: Mutex<Vec<&'static str>>,
 }
 
 impl UpdateSystem for FakeSystem {
@@ -65,11 +74,19 @@ impl UpdateSystem for FakeSystem {
         }
         std::fs::write(dest, IMAGE).unwrap();
         assert!(progress(IMAGE.len() as u64));
+        if let Some((entered, release)) = self.download_gate.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(8)).unwrap();
+        }
         Ok(())
     }
 
     fn macos_version(&self) -> Result<String, String> {
-        Ok("26.0".to_owned())
+        Ok(if self.old_macos.load(Ordering::SeqCst) {
+            "25.0".to_owned()
+        } else {
+            "26.0".to_owned()
+        })
     }
     fn running_team(&self) -> Result<Option<String>, String> {
         Ok(Some(TEAM.to_owned()))
@@ -77,7 +94,7 @@ impl UpdateSystem for FakeSystem {
     fn location(&self) -> Location {
         Location::Bundle {
             bundle: self.installed.clone(),
-            writable: true,
+            writable: !self.read_only.load(Ordering::SeqCst),
         }
     }
     fn attach(&self, _: &Path, mountpoint: &Path) -> Result<(), String> {
@@ -106,6 +123,11 @@ impl UpdateSystem for FakeSystem {
             entered.send(()).unwrap();
             release.recv_timeout(Duration::from_secs(8)).unwrap();
         }
+        if self.invalid_signature.load(Ordering::SeqCst) {
+            return Err(ToolError::Invalid(
+                "The synthetic signature changed.".to_owned(),
+            ));
+        }
         Ok(())
     }
     fn assess(&self, _: &Path) -> Result<(), String> {
@@ -121,11 +143,31 @@ impl UpdateSystem for FakeSystem {
         Ok(())
     }
 
+    fn update_node_stopped(&self, vault_unlocked: bool) {
+        self.order.lock().unwrap().push(if vault_unlocked {
+            "stop with unlocked vault"
+        } else {
+            "stop with locked vault"
+        });
+    }
+
+    fn update_vault_locked(&self) {
+        self.order.lock().unwrap().push("lock");
+    }
+
     fn start_installer(
         &self,
         job: &TestInstallJob,
         exited: Option<ExitCallback>,
     ) -> Result<(), String> {
+        self.order.lock().unwrap().push("installer");
+        if let Some((entered, release)) = self.launch_gate.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(8)).unwrap();
+        }
+        if self.fail_launch.load(Ordering::SeqCst) {
+            return Err("The synthetic installer did not start.".to_owned());
+        }
         let exited = exited.unwrap_or_else(|| Box::new(|| {}));
         self.installs.lock().unwrap().push((job.relaunch, exited));
         Ok(())
@@ -187,14 +229,26 @@ impl Client {
         }
     }
 
-    fn ready(&self) {
+    fn check(&self) {
         let deadline = Instant::now() + Duration::from_secs(8);
         while self.call(json!({"op":"updates_check"}))["ok"] != true {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        self.wait_for("ready");
-        while self.ok(json!({"op":"updates"}))["can_restart"] != true {
+    }
+
+    fn ready(&self) {
+        self.check();
+        self.restartable_stage();
+    }
+
+    fn restartable_stage(&self) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let status = self.ok(json!({"op":"updates"}));
+            if status["state"] == "ready" && status["can_restart"] == true {
+                return status;
+            }
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -331,7 +385,12 @@ fn verification_does_not_block_session_and_quit_timeout_keeps_the_app_usable() {
         "unlocked"
     );
     drop(client);
-    assert!(fake.installs.lock().unwrap().is_empty());
+    let mut installs = fake.installs.lock().unwrap();
+    assert_eq!(installs.len(), 1);
+    assert!(
+        !installs.pop().unwrap().0,
+        "ordinary quit does not relaunch"
+    );
 }
 
 #[test]
@@ -419,4 +478,223 @@ fn failed_check_or_download_reports_an_error_and_can_retry() {
     client.ready();
     assert!(fake.installs.lock().unwrap().is_empty());
     client.ok(json!({"op":"updates_set", "auto_install":false}));
+}
+
+#[test]
+fn manual_restart_stops_then_locks_the_unlocked_vault_then_starts_the_installer() {
+    let dir = temp_dir();
+    let path = dir.path().join("wait.apassy");
+    let pass = "synthetic passphrase";
+    let mut vault = Vault::create(&path, pass).unwrap();
+    vault.unlock(pass).unwrap();
+    let wait = vault
+        .start_wait(&NewActivity {
+            agent_id: None,
+            agent_name: "Test agent".to_owned(),
+            item_id: None,
+            operation: "Test request".to_owned(),
+            decision: ActivityDecision::Deny,
+            reason: "Test approval".to_owned(),
+        })
+        .unwrap();
+    drop(vault);
+
+    let (client, fake) = clients(dir.path());
+    client.ok(json!({"op":"vault_open", "path":path}));
+    assert_eq!(
+        client.ok(json!({"op":"unlock", "passphrase":pass}))["state"],
+        "unlocked"
+    );
+    client.ready();
+    let ticket = client.prepare(false);
+    assert_eq!(client.ok(json!({"op":"session"}))["state"], "unlocked");
+    assert!(
+        fake.order.lock().unwrap().is_empty(),
+        "prepare is non-destructive"
+    );
+    client.ok(json!({"op":"updates_restart", "step":"commit", "ticket":ticket}));
+    assert_eq!(
+        *fake.order.lock().unwrap(),
+        ["stop with unlocked vault", "lock", "installer"]
+    );
+    assert_eq!(client.ok(json!({"op":"session"}))["state"], "locked");
+    drop(client);
+    assert_eq!(fake.installs.lock().unwrap().len(), 1);
+    let mut vault = Vault::open(&path).unwrap();
+    vault.unlock(pass).unwrap();
+    let events = vault.recent_activity(10).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|entry| entry.reason.starts_with(ENDED_BY_QUIT)),
+        "{events:?}"
+    );
+    drop(wait);
+}
+
+#[test]
+fn a_failed_installer_launch_shows_how_to_continue_and_allows_a_retry() {
+    let dir = temp_dir();
+    let (client, fake) = clients(dir.path());
+    client.ok(json!({"op":"vault_create", "name":"Test", "passphrase":"synthetic passphrase", "touch_id":false}));
+    client.ready();
+    fake.fail_launch.store(true, Ordering::SeqCst);
+    let step = |ticket| json!({"op":"updates_restart", "step":"commit", "ticket":ticket});
+    let (enter, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    *fake.launch_gate.lock().unwrap() = Some((enter, released));
+    std::thread::scope(|scope| {
+        let commit = scope.spawn(|| client.call(step(client.prepare(false))));
+        entered.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(client.ok(json!({"op":"updates"}))["state"], "ready");
+        release.send(()).unwrap();
+        assert_eq!(commit.join().unwrap()["ok"], false);
+    });
+    let visible = client.wait_for("ready");
+    assert_eq!(visible["show_restart_problem"], true);
+    let problem = visible["restart_problem"].as_str().unwrap();
+    assert!(problem.contains("did not start") && problem.contains("Unlock the vault"));
+    assert_eq!(client.ok(json!({"op":"session"}))["state"], "locked");
+    assert_eq!(
+        client.ok(json!({"op":"unlock", "passphrase":"synthetic passphrase"}))["state"],
+        "unlocked"
+    );
+    fake.fail_launch.store(false, Ordering::SeqCst);
+    client.ok(step(client.prepare(false)));
+    client.wait_for("restarting");
+    drop(client);
+    assert_eq!(fake.installs.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn clear_activity_allows_a_checked_stage_to_restart_after_a_failed_check() {
+    let dir = temp_dir();
+    let (client, fake) = clients(dir.path());
+    client.lock_vault();
+    client.ready();
+    fake.fail_fetch.store(true, Ordering::SeqCst);
+    client.check();
+    let status = client.restartable_stage();
+    assert!(
+        status["error"]
+            .as_str()
+            .unwrap()
+            .contains("did not respond")
+    );
+    assert_eq!(
+        client.ok(json!({"op":"updates_busy", "busy":false}))["can_restart"],
+        true
+    );
+    let ticket = client.prepare(true);
+    client.ok(json!({"op":"updates_busy", "busy":false}));
+    client.ok(json!({"op":"updates_restart", "step":"commit", "ticket":ticket}));
+    client.wait_for("restarting");
+    drop(client);
+    assert_eq!(fake.installs.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn preflight_refusal_stops_automatic_attempts_until_a_check() {
+    let dir = temp_dir();
+    let (client, fake) = clients(dir.path());
+    client.lock_vault();
+    client.ready();
+    fake.read_only.store(true, Ordering::SeqCst);
+    let busy = json!({"op":"updates_busy", "busy":false});
+    assert_eq!(client.ok(busy.clone())["can_restart"], true);
+    let prepare = json!({"op":"updates_restart", "step":"prepare", "automatic":true});
+    assert_eq!(client.call(prepare.clone())["ok"], false);
+    let status = client.wait_for("ready");
+    assert_eq!(status["show_restart_problem"], true);
+    assert!(
+        status["restart_problem"]
+            .as_str()
+            .unwrap()
+            .contains("cannot replace itself")
+    );
+    assert_eq!(client.ok(busy.clone())["can_restart"], false);
+    client.ok(json!({"op":"updates_later"}));
+    assert_eq!(
+        client.ok(json!({"op":"updates"}))["show_restart_problem"],
+        false
+    );
+    assert_eq!(client.ok(busy.clone())["can_restart"], false);
+    fake.read_only.store(false, Ordering::SeqCst);
+    client.ready();
+    assert_eq!(client.ok(busy)["can_restart"], true);
+    client.ok(json!({"op":"updates_set", "auto_install":false}));
+    assert!(fake.installs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_rejected_stage_keeps_its_reason_visible_even_after_the_stage_is_removed() {
+    let dir = temp_dir();
+    let (client, fake) = clients(dir.path());
+    client.ready();
+    fake.invalid_signature.store(true, Ordering::SeqCst);
+    let response =
+        client.call(json!({"op":"updates_restart", "step":"prepare", "automatic":false}));
+    assert_eq!(response["ok"], false);
+    let status = client.wait_for("error");
+    assert_eq!(status["show_banner"], false);
+    assert_eq!(status["show_restart_problem"], true);
+    assert!(
+        status["restart_problem"]
+            .as_str()
+            .unwrap()
+            .contains("signature changed"),
+        "{status}"
+    );
+    assert!(fake.installs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn session_responds_while_the_download_is_blocked() {
+    let dir = temp_dir();
+    std::fs::write(dir.path().join("update.json"), r#"{"auto_check":false}"#).unwrap();
+    let (client, fake) = clients(dir.path());
+    let (enter, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    *fake.download_gate.lock().unwrap() = Some((enter, released));
+    client.ok(json!({"op":"updates_download"}));
+    entered.recv_timeout(Duration::from_secs(8)).unwrap();
+    client.wait_for("downloading");
+    let started = Instant::now();
+    assert_eq!(client.ok(json!({"op":"session"}))["state"], "no_vault");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    release.send(()).unwrap();
+    client.wait_for("ready");
+    client.ok(json!({"op":"updates_set", "auto_install":false}));
+}
+
+#[test]
+fn an_incompatible_update_has_a_minimum_version_and_no_retry_error() {
+    let dir = temp_dir();
+    std::fs::write(dir.path().join("update.json"), r#"{"auto_check":false}"#).unwrap();
+    let (client, fake) = clients(dir.path());
+    fake.old_macos.store(true, Ordering::SeqCst);
+    client.ok(json!({"op":"updates_download"}));
+    let status = client.wait_for("requires_macos");
+    assert_eq!(status["minimum_macos"], "26");
+    assert_eq!(status["retry_download"], false);
+    assert!(status["error"].is_null());
+    assert!(!dir.path().join("update/Apassy.app").exists());
+}
+
+#[test]
+fn the_previous_installer_result_is_visible_until_dismissed() {
+    for (result, ok) in [("ok", true), ("failed: test refusal", false)] {
+        let dir = temp_dir();
+        let updates = dir.path().join("update");
+        std::fs::create_dir(&updates).unwrap();
+        std::fs::write(updates.join("install.log"), format!("result: {result}\n")).unwrap();
+        let (client, _) = clients(dir.path());
+        let status = client.ok(json!({"op":"updates"}));
+        assert_eq!(status["show_install_report"], true);
+        assert_eq!(status["last_install"]["ok"], ok);
+        client.ok(json!({"op":"updates_later"}));
+        let hidden = client.ok(json!({"op":"updates"}));
+        assert_eq!(hidden["show_install_report"], false);
+        assert_eq!(hidden["last_install"], status["last_install"]);
+    }
 }

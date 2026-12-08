@@ -161,6 +161,8 @@ struct State {
     retry_download: bool,
     last_check_failed: bool,
     #[cfg(target_os = "macos")]
+    minimum_macos: Option<String>,
+    #[cfg(target_os = "macos")]
     native: native::Handoff,
 }
 
@@ -322,6 +324,8 @@ impl Updater {
                     retry_download: false,
                     last_check_failed: false,
                     #[cfg(target_os = "macos")]
+                    minimum_macos: None,
+                    #[cfg(target_os = "macos")]
                     native: native::Handoff::default(),
                 }),
                 wake: Condvar::new(),
@@ -376,7 +380,10 @@ impl Updater {
         let mut file = UpdateFile::load(&paths.file);
         let before = file.clone();
         let log = install::log_path(&paths.dir);
-        let mut note = install::read_result(&log).map(|result| {
+        let report = install::read_result(&log);
+        #[cfg(target_os = "macos")]
+        let has_new_report = report.is_some();
+        let mut note = report.map(|result| {
             let (ok, message) = match result {
                 Ok(()) => (
                     true,
@@ -437,6 +444,10 @@ impl Updater {
             let mut state = self.shared.lock();
             state.file = file;
             state.phase = phase;
+            #[cfg(target_os = "macos")]
+            {
+                state.native.show_install_report = has_new_report;
+            }
         }
         self.paths = Some(paths);
         note
@@ -719,6 +730,10 @@ impl Updater {
             if state.native.started {
                 return None;
             }
+            #[cfg(not(feature = "desktop"))]
+            if state.minimum_macos.is_some() {
+                return None;
+            }
             state.native.manual_at_quit.as_ref() == Some(&staged)
         };
         #[cfg(not(target_os = "macos"))]
@@ -992,14 +1007,24 @@ fn run_once(
         forget_staged: &forget,
         unchecked_staged: &uncheck,
     };
-    let result = pipeline::run(&check, &mut |phase| {
-        let mut state = shared.lock();
-        state.phase = phase;
-        let go_on = !state.stop;
-        drop(state);
-        repaint();
-        go_on
-    });
+    let mut minimum_macos = None;
+    let result = pipeline::run_reporting_compatibility(
+        &check,
+        &mut |phase| {
+            let mut state = shared.lock();
+            #[cfg(target_os = "macos")]
+            if matches!(&phase, Phase::Checking) {
+                state.native.problem = None;
+                state.native.hide_problem = false;
+            }
+            state.phase = phase;
+            let go_on = !state.stop;
+            drop(state);
+            repaint();
+            go_on
+        },
+        &mut minimum_macos,
+    );
     let mut state = shared.lock();
     if state.stop && result.is_err() {
         // The app quits during the check. The next check starts again.
@@ -1007,6 +1032,10 @@ fn run_once(
     }
     state.file.last_check = Some(unix_now());
     state.last_check_failed = result.is_err();
+    #[cfg(target_os = "macos")]
+    {
+        state.minimum_macos = minimum_macos;
+    }
     state.retry_download = download;
     match result {
         Ok(Outcome::UpToDate) => {
