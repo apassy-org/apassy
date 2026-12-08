@@ -270,7 +270,9 @@ impl DesktopApp {
         }
         if failed {
             self.host.cli.clear_fresh();
-            self.owner_ui.fresh_token = None;
+            if matches!(after, After::Token { .. }) {
+                self.owner_ui.fresh_token = None;
+            }
             ticket.send(Response::error("refused", message));
             return;
         }
