@@ -11,6 +11,7 @@ use apassy::host::owner_prompt::{OwnerPrompt, OwnerPromptEvent};
 use apassy::host::{Host, HostOptions, Topic};
 use serde::Deserialize;
 
+mod command;
 #[allow(unsafe_code)]
 mod ffi;
 mod ops;
@@ -28,15 +29,25 @@ struct Config {
     start_broker: bool,
     #[serde(default)]
     updates: bool,
+    #[serde(default)]
+    node: bool,
+    #[serde(default)]
+    real_host_home: bool,
 }
 
 impl Config {
     fn options(&self) -> Option<HostOptions> {
+        if self.real_host_home && self.data_dir.is_some() {
+            return None;
+        }
         let mut options = HostOptions {
             start_broker: self.start_broker,
             updates: self.updates,
             ..HostOptions::default()
         };
+        if self.node {
+            options.node = Some(Arc::new(apassy_relay::embedded::EmbeddedRelay::default()));
+        }
         if let Some(dir) = &self.data_dir {
             if dir.contains('\0') {
                 return None;
@@ -101,6 +112,7 @@ impl MacCore {
             host: &host,
             owner_prompt: &owner_prompt,
             host_home: config.host_home.as_deref(),
+            real_host_home: config.real_host_home,
         }));
         let poll_domains = Arc::clone(&domains);
         let host = Arc::new(Mutex::new(host));
@@ -200,5 +212,31 @@ fn topic_name(topic: Topic) -> &'static str {
         Topic::Sync => "sync",
         Topic::Updates => "updates",
         Topic::Settings => "settings",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_options_require_explicit_flags() {
+        let config: Config = serde_json::from_str(r#"{"start_broker":false}"#).unwrap();
+        assert!(!config.real_host_home);
+        assert!(config.options().unwrap().node.is_none());
+
+        let config: Config =
+            serde_json::from_str(r#"{"start_broker":false,"node":true,"real_host_home":true}"#)
+                .unwrap();
+        assert!(config.options().unwrap().node.is_some());
+    }
+
+    #[test]
+    fn real_host_home_refuses_data_dir_override() {
+        let config: Config = serde_json::from_str(
+            r#"{"start_broker":false,"data_dir":"/temporary","real_host_home":true}"#,
+        )
+        .unwrap();
+        assert!(config.options().is_none());
     }
 }

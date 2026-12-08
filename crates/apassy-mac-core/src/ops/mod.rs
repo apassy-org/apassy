@@ -14,16 +14,39 @@ macro_rules! stateless_domain {
     };
 }
 
+macro_rules! empty_domain {
+    () => {
+        stateless_domain!();
+
+        pub(super) const OPS: &[&str] = &[];
+
+        pub(super) fn call(
+            _state: &State,
+            _host: &std::sync::Mutex<apassy::host::Host>,
+            _op: &str,
+            _input: &str,
+        ) -> super::Result<super::Reply> {
+            Err(super::Error::invalid_input())
+        }
+    };
+}
+
 mod agents;
+mod cards;
+mod connect;
 mod devices;
 mod history;
 mod item_edit;
 mod items;
 mod menu;
 mod questions;
+mod remote;
+mod review;
 mod session;
 mod settings;
 mod sharing;
+mod tools;
+mod updates;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -113,6 +136,9 @@ pub(super) struct Context<'a> {
     // The agents slice will use this field.
     #[allow(dead_code)]
     pub(super) host_home: Option<&'a Path>,
+    // S10-10 applies this policy to AgentDesk.
+    #[allow(dead_code)]
+    pub(super) real_host_home: bool,
 }
 
 struct Domain {
@@ -149,9 +175,10 @@ macro_rules! domains {
     };
 }
 
-// Shut down the question desk before the other domains and before the host.
+// Shut down the card desk first, then the question desk and the other domains.
 domains!(
-    questions, agents, devices, history, item_edit, items, menu, session, settings, sharing
+    cards, questions, agents, devices, history, item_edit, items, menu, session, settings, sharing,
+    connect, remote, review, tools, updates,
 );
 
 pub(super) fn call(core: &MacCore, input: &str) -> Result<Reply> {
