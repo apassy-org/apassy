@@ -1,0 +1,227 @@
+import Foundation
+import Testing
+@testable import ApassyMacKit
+
+@MainActor
+@Suite struct ConnectTests {
+    private static let fixturesURL = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in
+        url.deletingLastPathComponent()
+    }.appending(path: "docs/contracts/mac-core-v1/fixtures/connect.json")
+
+    private func testCore(_ fixture: String) async throws -> FakeConnect {
+        let fake = try FakeConnect(fixtures: Data(contentsOf: Self.fixturesURL), initial: fixture)
+        await fake.install()
+        return fake
+    }
+
+    private func load(_ model: ConnectModel, fixture: String, from fake: FakeConnect) async {
+        await fake.select(fixture)
+        await model.reload()
+    }
+
+    private func eventually(_ condition: () -> Bool) async throws {
+        for _ in 0..<100 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(condition())
+    }
+
+    private func check(_ attempt: UInt64 = 1, subject: String = "account") -> OwnerCheck {
+        OwnerCheck(
+            checkID: "test-check-\(attempt)", attempt: attempt, question: nil, method: .touchID,
+            title: "Confirm the account action", reason: "Confirm the account action.",
+            fresh: true, allowPassphrase: true, error: nil, subject: subject
+        )
+    }
+
+    @Test(arguments: [
+        ("account_none", nil), ("account_loading", nil), ("account_locked", AccountAction.unlock),
+        ("account_signed_out", .signIn), ("account_unreachable", .refresh), ("account_removed", .forget),
+        ("account_old", .forgetOld), ("account_open", nil), ("account_unsupported", nil),
+        ("account_future_state", nil), ("plan_none", .choosePlan), ("plan_pending", .reopenPayment),
+        ("plan_active", .manageBilling), ("plan_trialing", .manageBilling), ("plan_past_due", .manageBilling),
+        ("plan_read_only", .choosePlan), ("plan_suspended", .manageBilling),
+        ("recovery_unseen", .newCode), ("recovery_changed", .acknowledgeCode)
+    ] as [(String, AccountAction?)])
+    func fixtureHasExpectedSingleNoticeAction(_ fixture: String, _ action: AccountAction?) async throws {
+        let fake = try await testCore(fixture)
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await model.reload()
+        let snapshot = try #require(model.snapshot)
+        let notice = snapshot.stateNotice ?? snapshot.recoveryNotice ?? snapshot.plan?.notice
+        #expect(notice?.action == action)
+        if fixture == "account_future_state" {
+            #expect(notice?.text == snapshot.text)
+        }
+    }
+
+    @Test func codeInputUsesAnErasableRequestAndKeepsAllLines() throws {
+        let fixture = "first line\nsecond \"line\" \\ test\u{0000} Ł"
+        let request = try AccountRequest(op: "account_recover", account_id: "example-account")
+            .bytes(code: AccountCodeInput(fixture))
+        struct Input: Decodable, Sendable {
+            let code: String
+        }
+        let decoded = try request.consume { bytes in
+            try JSONDecoder().decode(Input.self, from: Data(bytes.dropLast()))
+        }
+        #expect(decoded.code == fixture)
+        #expect(throws: CoreError.self) { try request.consume { _ in true } }
+    }
+
+    @Test(arguments: ["close", "lock", "saved"])
+    func recoveryCodeEndsWithItsSheet(_ end: String) async throws {
+        let fake = try await testCore("flow_create_show_code")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await model.showPane()
+        model.show(.create)
+        await model.create(name: "Test Account", device: "Test Mac")
+        let attempt = try #require(model.flow?.attempt)
+        let reply = try await model.secret(attempt, kind: .recoveryCode)
+        #expect(!(try AccountSecretKind.recoveryCode.takeCode(from: reply)).isEmpty)
+        await #expect(throws: CoreError.self) {
+            try await model.secret(attempt, kind: .recoveryCode)
+        }
+        switch end {
+        case "close":
+            await fake.select("recovery_unseen")
+            model.dismissSheet()
+            await model.reload()
+            #expect(model.snapshot?.recoveryNotice?.action == .newCode)
+        case "lock":
+            await fake.transport.simulateAutoLock()
+            await model.receive(CoreEvent(topics: ["session"]))?.value
+        default:
+            await model.acknowledgeCode(attempt: attempt)
+        }
+        #expect(model.sheet == nil)
+        #expect(model.flow == nil)
+        #expect(fake.calls.contains("account_recovery_seen") == (end == "saved"))
+        #expect(fake.calls.filter { $0 == "account_secret" }.count == 1)
+    }
+
+    @Test(arguments: ["https://example.test/checkout", "http://example.test/checkout", "https:invalid",
+                      "https://user@example.test/checkout"])
+    func onlyAnHTTPSPaymentPageOpensAutomaticallyOnce(_ url: String) async throws {
+        var fixtures = try String(contentsOf: Self.fixturesURL, encoding: .utf8)
+        fixtures = fixtures.replacingOccurrences(of: "https://example.test/checkout", with: url)
+        let fake = try FakeConnect(fixtures: Data(fixtures.utf8), initial: "account_open")
+        await fake.install()
+        var urls: [URL] = []
+        let current = ConnectModel(
+            core: MacCore(transport: fake.transport), openURL: { urls.append($0) },
+            now: { Date(timeIntervalSince1970: 1) }
+        )
+        await current.showPane()
+        current.show(.plans)
+        let offer = AccountPlanOffer(id: "personal", name: "Personal", interval: "month", price: "€3.00")
+        await fake.select("flow_checkout_open_url")
+        await current.checkout(offer)
+        await current.reload()
+        await load(current, fixture: "flow_join_waiting", from: fake)
+        let allowed = url == "https://example.test/checkout"
+        #expect(urls.map(\.absoluteString) == (allowed ? [url] : []))
+    }
+
+    @Test func checkArrivesBeforeSettingsOpens() async throws {
+        let fake = try await testCore("flow_recover_owner_check")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        model.start()
+        defer { model.stop() }
+        let request = check()
+        await fake.transport.emitOwnerCheck(.check(request))
+        try await eventually { model.flow?.step == "owner_check" }
+        #expect(model.ownerCheck == nil)
+        await model.showPane()
+        #expect(model.ownerCheck == request)
+        await model.finishTouch(request.checkID, outcome: .passed)
+        #expect(fake.calls.contains("owner_check_finish"))
+    }
+
+    @Test func lateFlowDoesNotReplaceNewAttempt() async throws {
+        let fake = try await testCore("flow_create_working")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await model.showPane()
+        model.show(.create)
+        await model.create(name: "Test Account", device: "Test Mac")
+        model.dismissSheet()
+        await fake.transport.register(op: "account_new_code") { fake, _ in
+            try fake.success(AccountSyncAttempt(attempt: 2))
+        }
+        model.show(.newCode)
+        await model.newCode()
+        await load(model, fixture: "flow_create_show_code", from: fake)
+        #expect(model.sheet == .newCode)
+        #expect(model.flow == nil)
+        #expect(!fake.calls.contains("account_secret"))
+    }
+
+    @Test func deviceCheckStaysInDevicesAndFinishDoesNotBlockAccount() async throws {
+        let fake = try await testCore("flow_link_compare")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        model.start()
+        defer { model.stop() }
+        await model.showPane()
+        model.show(.newCode)
+        await #expect(throws: CoreError.busy) { try await model.link() }
+        model.dismissSheet()
+        let checking = """
+            {"ok":true,"result":{"state":"open","devices":[],"recovery":"ok","shared_vaults":0,
+            "synced_vaults":0,"only_device":false,"can_recover":false,
+            "flow":{"attempt":1,"kind":"link","step":"owner_check"}}}
+            """
+        await fake.transport.register(op: "account") { _, _ in checking }
+        await fake.transport.registerCallGate(op: "account_link") { [request = check()] fake, _ in
+            fake.emitOwnerCheck(.check(request))
+            try await Task.sleep(for: .milliseconds(40))
+            return nil
+        }
+        let attempt = try await model.link()
+        try await eventually { model.ownerCheck?.attempt == attempt }
+        #expect(model.sheet == nil)
+        model.hidePane()
+        #expect(model.ownerCheck?.attempt == attempt)
+        model.endDeviceFlow(attempt: attempt + 1)
+        #expect(model.deviceFlow?.attempt == attempt)
+        await model.finishTouch(check().checkID, outcome: .passed)
+        await fake.transport.register(op: "account") { _, _ in
+            checking.replacingOccurrences(of: "owner_check", with: "done")
+        }
+        await model.reload()
+        #expect(model.deviceFlow?.step == "done")
+        await model.showPane()
+        model.show(.newCode)
+        #expect(model.sheet == .newCode)
+        #expect(model.deviceFlow?.step == "done")
+        model.endDeviceFlow(attempt: attempt)
+        #expect(model.deviceFlow == nil)
+        #expect(model.sheet == .newCode)
+    }
+
+    @Test func closingPendingDeviceStartCancelsTheLateReceipt() async throws {
+        let fake = try await testCore("account_open")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await fake.transport.registerCallGate(op: "account_link") { _, _ in
+            try await Task.sleep(for: .milliseconds(80))
+            return nil
+        }
+        let linking = Task { try await model.link() }
+        try await eventually { model.isDeviceFlowActive }
+        linking.cancel()
+        await #expect(throws: CoreError.cancelled) { try await linking.value }
+        #expect(!model.isDeviceFlowActive)
+        #expect(model.deviceFlow == nil)
+        #expect(fake.calls.contains("account_cancel"))
+    }
+
+    @Test func sessionChangeEndsADeviceFlow() async throws {
+        let fake = try await testCore("flow_link_compare")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        _ = try await model.link()
+        #expect(model.deviceFlow?.kind == "link")
+        await model.receive(CoreEvent(topics: ["session"]))?.value
+        #expect(model.deviceFlow == nil)
+        #expect(!model.isDeviceFlowActive)
+    }
+}

@@ -82,6 +82,7 @@ public struct AccountFlow: Codable, Equatable, Sendable {
     public let deletedCopies: UInt64?
     public let hasRemoteVaults: Bool?
     public let waitingChangeVault: String?
+    public let waitingChangeCount: UInt64?
     public let error: AccountSyncError?
 
     enum CodingKeys: String, CodingKey {
@@ -96,6 +97,7 @@ public struct AccountFlow: Codable, Equatable, Sendable {
         case deletedCopies = "deleted_copies"
         case hasRemoteVaults = "has_remote_vaults"
         case waitingChangeVault = "waiting_change_vault"
+        case waitingChangeCount = "waiting_change_count"
         case error
     }
 }

@@ -1,0 +1,516 @@
+import Foundation
+import Observation
+
+public enum AccountSheet: String, Identifiable, Sendable {
+    case create, join, recover, plans, portal, signOut = "sign_out", newCode = "new_code", delete, forget
+
+    public var id: String { rawValue }
+}
+
+@MainActor @Observable
+public final class ConnectModel: AccountDevices, OwnerCheckHandling {
+    public private(set) var snapshot: AccountSnapshot?
+    public private(set) var flow: AccountFlow?
+    public private(set) var sheet: AccountSheet?
+    public private(set) var isStarting = false
+    public private(set) var isVisible = false
+    public private(set) var ownerCheck: OwnerCheck?
+    public private(set) var isSending = false
+    public private(set) var message: String?
+    public private(set) var errorCode: String?
+    public private(set) var recoveryCopies: UInt64 = 0
+    public private(set) var joinWords: [String] = []
+
+    public var devices: [AccountDevice] { snapshot?.devices ?? [] }
+    public var deviceFlow: AccountFlow? { isDeviceFlowActive ? flow : finishedDeviceFlow }
+    public var deviceErrorCode: String? { isDeviceFlowActive ? errorCode : finishedDeviceFlow?.error?.code }
+    public private(set) var isDeviceFlowActive = false
+    private var finishedDeviceFlow: AccountFlow?
+
+    @ObservationIgnored private let core: MacCore
+    @ObservationIgnored private let openURL: (URL) -> Void
+    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let eventReload = CoreEventReload()
+    @ObservationIgnored private var ownerReader: Task<Void, Never>?
+    @ObservationIgnored private var touchLease: TouchCheckLease?
+    @ObservationIgnored private var pendingCheck: OwnerCheck?
+    @ObservationIgnored private var attempt: UInt64?
+    @ObservationIgnored private var attemptKind: String?
+    @ObservationIgnored private var retired: Set<UInt64> = []
+    @ObservationIgnored private var opened: Set<UInt64> = []
+    @ObservationIgnored private var secretReads: Set<UInt64> = []
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var read = 0
+    @ObservationIgnored private var checkoutOffer: AccountPlanOffer?
+    @ObservationIgnored private var enteringJoin = false
+    @ObservationIgnored private var deviceStartID: UUID?
+    @ObservationIgnored private var paneWasClosed = false
+    @ObservationIgnored private var forgetOld = false
+
+    public init(core: MacCore, openURL: @escaping (URL) -> Void = { _ in }, now: @escaping () -> Date = { .now }) {
+        self.core = core
+        self.openURL = openURL
+        self.now = now
+    }
+
+    public func start() {
+        guard ownerReader == nil else { return }
+        let checks = core.ownerChecks
+        ownerReader = Task { [weak self] in
+            for await json in checks {
+                guard let self, !Task.isCancelled else { return }
+                if let event = try? JSONDecoder().decode(OwnerCheckEvent.self, from: Data(json.utf8)) {
+                    await self.handle(event)
+                }
+            }
+        }
+        receive(CoreEvent(topics: ["connect"]))
+    }
+
+    public func stop() {
+        ownerReader?.cancel()
+        ownerReader = nil
+        eventReload.cancel()
+        closeSheet(cancel: true)
+    }
+
+    @discardableResult
+    public func receive(_ event: CoreEvent) -> Task<Void, Never>? {
+        let sessionChanged = event.topics.contains("session")
+        guard sessionChanged || event.topics.contains("connect") else { return nil }
+        if sessionChanged {
+            finishedDeviceFlow = nil
+        }
+        if sessionChanged, sheet != nil || attempt != nil || isStarting {
+            // A lock and unlock can arrive in one batch. Retire the old attempt
+            // before a new read or a late secret reply can replace the sheet.
+            closeSheet(cancel: true, preserveJoin: true)
+        }
+        return eventReload.schedule(event) { [weak self] _ in await self?.reload() }
+    }
+
+    public func showPane() async {
+        isVisible = true
+        paneWasClosed = false
+        presentResumableFlow()
+        await reload()
+        bindPendingCheck()
+    }
+
+    public func hidePane() {
+        isVisible = false
+        paneWasClosed = true
+        if !isDeviceFlowActive { closeSheet(cancel: true, preserveJoin: true, preserveCheckout: true) }
+    }
+
+    public func show(_ sheet: AccountSheet) {
+        guard self.sheet == nil, !isStarting, attempt == nil else { return }
+        clearFeedback()
+        self.sheet = sheet
+    }
+
+    public func dismissSheet(cancel: Bool = true) {
+        guard !isDeviceFlowActive else { return }
+        closeSheet(cancel: cancel, preserveCheckout: !cancel && flow?.kind == "checkout")
+    }
+
+    public func dismissSheetFromWindow() {
+        guard !isDeviceFlowActive else { return }
+        closeSheet(cancel: true, preserveJoin: true, preserveCheckout: true)
+    }
+
+    public func retrySheet() {
+        guard let sheet else { return }
+        let oldAccount = forgetOld
+        closeSheet(cancel: false)
+        show(sheet)
+        forgetOld = oldAccount
+    }
+
+    public func reload() async {
+        read += 1
+        let requestRead = read
+        let before = generation
+        do {
+            let result: AccountSnapshot = try await core.account(.init(op: "account"))
+            guard requestRead == read, before == generation, !Task.isCancelled else { return }
+            if result.state == "none" || (result.accountId != nil && result.accountId != snapshot?.accountId) {
+                recoveryCopies = 0
+                checkoutOffer = nil
+            }
+            snapshot = result
+            apply(result.flow)
+        } catch {
+            guard requestRead == read, before == generation, !Task.isCancelled else { return }
+            if snapshot == nil { errorCode = "unavailable" }
+        }
+    }
+
+    public func create(name: String, device: String) async {
+        await run(.init(op: "account_create", name: name, device: device), sheet: .create)
+    }
+
+    public func join(device: String, code: AccountCodeInput) async {
+        await run(.init(op: "account_join", device: device), sheet: .join, code: code)
+    }
+
+    public func recover(accountID: String, device: String, code: AccountCodeInput) async {
+        guard snapshot?.canRecover == true else { return }
+        await run(.init(op: "account_recover", device: device, account_id: accountID), sheet: .recover, code: code)
+    }
+
+    public func choosePlan() async { await run(.init(op: "account_plans"), sheet: .plans) }
+    public func manageBilling() async { await run(.init(op: "account_portal"), sheet: .portal) }
+    public func signOut() async { await run(.init(op: "account_sign_out"), sheet: .signOut) }
+    public func newCode() async { await run(.init(op: "account_new_code"), sheet: .newCode) }
+    public func deleteAccount() async {
+        guard snapshot?.sharedVaults == 0 else { return }
+        await run(.init(op: "account_delete"), sheet: .delete)
+    }
+    public func forgetAccount() async { await run(.init(op: "account_forget"), sheet: .forget) }
+
+    public func checkout(_ offer: AccountPlanOffer) async {
+        guard offer.id == "personal", ["month", "year"].contains(offer.interval) else { return }
+        checkoutOffer = offer
+        await run(.init(op: "account_checkout", plan: offer.id, interval: offer.interval), sheet: .plans)
+    }
+
+    public func reopenPayment() async {
+        guard isVisible else { return }
+        if let flow, flow.kind == "checkout", ["waiting", "open_url"].contains(flow.step),
+           let url = usableURL(flow) {
+            openURL(url)
+            return
+        }
+        if let flow, flow.kind == "checkout", ["waiting", "open_url"].contains(flow.step) {
+            closeSheet(cancel: false)
+            await cancelAttempt(flow.attempt)
+            guard isVisible, sheet == nil else { return }
+        }
+        show(.plans)
+        if let checkoutOffer { await checkout(checkoutOffer) }
+        else { await choosePlan() }
+    }
+
+    public func signIn() async { await perform(.init(op: "account_sign_in")) }
+    public func refresh() async { await perform(.init(op: "account_refresh")) }
+
+    public func acknowledgeCode(attempt: UInt64? = nil) async {
+        if let attempt {
+            guard flow?.attempt == attempt, flow?.step == "show_code" else { return }
+        }
+        await perform(.init(op: "account_recovery_seen", attempt: attempt))
+        if let attempt, flow?.attempt == attempt, errorCode == nil { dismissSheet(cancel: false) }
+    }
+
+    public func link() async throws -> UInt64 {
+        try await beginDevice(.init(op: "account_link"))
+    }
+
+    public func remove(device: String) async throws -> UInt64 {
+        guard devices.contains(where: { $0.id == device && $0.removable && !$0.this }) else {
+            throw CoreError.invalidInput
+        }
+        return try await beginDevice(.init(op: "account_device_remove", device: device))
+    }
+
+    public func endDeviceFlow(attempt id: UInt64) {
+        if finishedDeviceFlow?.attempt == id { finishedDeviceFlow = nil }
+        guard isDeviceFlowActive else { return }
+        if attempt == id || (isStarting && pendingCheck?.attempt == id) {
+            closeSheet(cancel: true)
+        }
+    }
+
+    public func confirmLink(attempt: UInt64, join: String) async {
+        await respondToLink("account_link_confirm", attempt: attempt, join: join)
+    }
+
+    public func refuseLink(attempt: UInt64, join: String) async {
+        await respondToLink("account_link_refuse", attempt: attempt, join: join)
+    }
+
+    public func secret(_ id: UInt64, kind: AccountSecretKind) async throws -> SecretReply {
+        guard let flow, flow.attempt == id, flow.step == "show_code",
+              kind == .linkCode ? flow.kind == "link" : sheet != nil && flow.kind != "link",
+              secretReads.insert(id).inserted else { throw CoreError.cancelled }
+        let before = generation
+        let reply = try await core.accountSecret(id, kind: kind)
+        guard generation == before, self.flow?.attempt == id, self.flow?.step == "show_code",
+              !Task.isCancelled else { throw CoreError.cancelled }
+        return reply
+    }
+
+    public func usePassphrase(checkID: String?) async {
+        guard let checkID, ownerCheck?.method == .touchID, ownerCheck?.allowPassphrase == true else { return }
+        await finish(checkID, outcome: .usePassphrase)
+    }
+
+    public func cancel(checkID: String?) async {
+        guard checkID == nil || ownerCheck?.checkID == checkID else { return }
+        closeSheet(cancel: true)
+    }
+
+    public func attachTouch(_ lease: TouchCheckLease, checkID: String) -> Bool {
+        guard ownerCheck?.checkID == checkID, ownerCheck?.method == .touchID else {
+            lease.invalidate()
+            return false
+        }
+        if lease !== touchLease { touchLease?.invalidate() }
+        touchLease = lease
+        return true
+    }
+
+    public func finishTouch(_ id: String, outcome: OwnerCheckOutcome) async {
+        guard ownerCheck?.method == .touchID, outcome != .passphrase else { return }
+        await finish(id, outcome: outcome)
+    }
+
+    public func submitOwnerCheck(passphrase: VaultPassphrase, checkID: String) async {
+        guard ownerCheck?.method == .passphrase, ownerCheck?.allowPassphrase == true else { return }
+        await finish(checkID, outcome: .passphrase, passphrase: passphrase)
+    }
+
+    private func run(_ request: AccountRequest, sheet: AccountSheet, code: AccountCodeInput? = nil) async {
+        guard self.sheet == sheet, !isStarting else { return }
+        do { _ = try await begin(request, expectedSheet: sheet, code: code) }
+        catch CoreError.cancelled {}
+        catch { errorCode = (error as? AccountSyncError)?.code ?? "unavailable" }
+    }
+
+    private func beginDevice(_ request: AccountRequest) async throws -> UInt64 {
+        guard !isStarting, sheet == nil, attempt == nil else { throw CoreError.busy }
+        try Task.checkCancellation()
+        let start = UUID()
+        deviceStartID = start
+        let work = Task {
+            guard deviceStartID == start else { throw CoreError.cancelled }
+            return try await begin(request, expectedSheet: nil)
+        }
+        return try await withTaskCancellationHandler {
+            defer { if deviceStartID == start { deviceStartID = nil } }
+            return try await work.value
+        } onCancel: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.deviceStartID == start else { return }
+                self.closeSheet(cancel: true)
+            }
+        }
+    }
+
+    private func begin(
+        _ request: AccountRequest, expectedSheet: AccountSheet?, code: AccountCodeInput? = nil
+    ) async throws -> UInt64 {
+        guard !isStarting, sheet == expectedSheet else { throw CoreError.busy }
+        if let attempt {
+            guard let flow, ["choose", "done", "failed"].contains(flow.step) else { throw CoreError.busy }
+            retired.insert(attempt)
+        }
+        generation += 1
+        let before = generation
+        let wasJoin = request.op == "account_join"
+        enteringJoin = wasJoin
+        isStarting = true
+        isDeviceFlowActive = expectedSheet == nil
+        attempt = nil
+        attemptKind = nil
+        flow = nil
+        clearFeedback()
+        let started: AccountSyncAttempt
+        do {
+            started = try await core.account(request, code: code)
+        } catch {
+            guard generation == before else { throw CoreError.cancelled }
+            enteringJoin = false
+            isStarting = false
+            if isDeviceFlowActive { closeSheet(cancel: true) }
+            throw error
+        }
+        guard generation == before else {
+            retired.insert(started.attempt)
+            await cancelAttempt(started.attempt)
+            throw CoreError.cancelled
+        }
+        enteringJoin = false
+        isStarting = false
+        attempt = started.attempt
+        attemptKind = request.op == "account_device_remove" ? "remove" : String(request.op.dropFirst("account_".count))
+        await reload()
+        return started.attempt
+    }
+
+    private func perform(_ request: AccountRequest) async {
+        guard !isStarting else { return }
+        let before = generation
+        clearFeedback()
+        do {
+            let _: EmptyResult = try await core.account(request)
+            await reload()
+        } catch CoreError.cancelled {
+        } catch {
+            guard generation == before else { return }
+            errorCode = (error as? AccountSyncError)?.code ?? "unavailable"
+        }
+    }
+
+    private func respondToLink(_ op: String, attempt: UInt64, join: String) async {
+        guard flow?.attempt == attempt, flow?.step == "compare", flow?.join?.id == join else { return }
+        await perform(.init(op: op, attempt: attempt, join: join))
+    }
+
+    private func apply(_ next: AccountFlow?) {
+        guard !isStarting else { return }
+        guard let next, !retired.contains(next.attempt) else { return }
+        if let attempt {
+            guard next.attempt == attempt, next.kind == attemptKind else { return }
+        } else {
+            let resumable = ["join", "checkout"].contains(next.kind)
+            let checksMatch = next.step == "owner_check" && pendingCheck?.attempt == next.attempt && !paneWasClosed
+            guard resumable || checksMatch else { return }
+            attempt = next.attempt
+            attemptKind = next.kind
+        }
+        flow = next
+        if next.kind == "join", let words = next.words { joinWords = words }
+        if next.step != "owner_check" { setCheck(nil) }
+        if next.kind == "recover", let count = next.deletedCopies { recoveryCopies = count }
+        if next.step == "failed" { errorCode = next.error?.code ?? "unavailable" }
+        presentResumableFlow()
+        bindPendingCheck()
+
+        if sheet != nil, next.step == "open_url", ["checkout", "portal"].contains(next.kind), isVisible {
+            if let url = usableURL(next) {
+                if opened.insert(next.attempt).inserted { openURL(url) }
+            } else {
+                errorCode = "invalid_url"
+            }
+        }
+
+        if isDeviceFlowActive, ["done", "failed"].contains(next.step) {
+            finishedDeviceFlow = next
+            closeSheet(cancel: false)
+        } else if next.step == "done", sheet != .join {
+            let addAgain = sheet == .forget && next.kind == "forget" && forgetOld
+            closeSheet(cancel: false)
+            if addAgain, isVisible { show(.join) }
+        }
+    }
+
+    public func showForgetOld() {
+        show(.forget)
+        if sheet == .forget { forgetOld = true }
+    }
+
+    private func presentResumableFlow() {
+        guard isVisible, sheet == nil, let flow else { return }
+        switch flow.kind {
+        case "join": sheet = .join
+        case "checkout":
+            // Keep a background payment in the Plan row until the owner opens it.
+            break
+        default:
+            if pendingCheck?.attempt == flow.attempt { sheet = AccountSheet(rawValue: flow.kind) }
+        }
+    }
+
+    private func usableURL(_ flow: AccountFlow) -> URL? {
+        guard flow.expiresAt.map({ Double($0) > now().timeIntervalSince1970 }) ?? true,
+              let value = flow.url, let url = URL(string: value),
+              url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+
+    private func closeSheet(cancel: Bool, preserveJoin: Bool = false, preserveCheckout: Bool = false) {
+        sheet = nil
+        forgetOld = false
+        clearFeedback()
+        if preserveJoin, enteringJoin || flow?.kind == "join" {
+            if flow?.step != "done", flow?.step != "failed" { return }
+        }
+        if preserveCheckout, flow?.kind == "checkout",
+           let flow, ["waiting", "open_url"].contains(flow.step) { return }
+        generation += 1
+        isStarting = false
+        enteringJoin = false
+        isDeviceFlowActive = false
+        deviceStartID = nil
+        let current = attempt
+        let check = ownerCheck ?? pendingCheck
+        attempt = nil
+        attemptKind = nil
+        flow = nil
+        joinWords = []
+        pendingCheck = nil
+        setCheck(nil)
+        if let current { retired.insert(current) }
+        if cancel {
+            Task { [weak self, core] in
+                if let check { try? await core.ownerCheckFinish(check.checkID, outcome: .cancelled) }
+                if let current { await self?.cancelAttempt(current) }
+            }
+        }
+    }
+
+    private func cancelAttempt(_ id: UInt64) async {
+        let _: EmptyResult? = try? await core.account(.init(op: "account_cancel", attempt: id))
+        await reload()
+    }
+
+    private func handle(_ event: OwnerCheckEvent) async {
+        switch event {
+        case .check(let check):
+            guard check.subject == "account" else { return }
+            let isOrphan = paneWasClosed && !isDeviceFlowActive
+            let isStale = retired.contains(check.attempt) || (attempt != nil && check.attempt != attempt)
+            guard !isOrphan, !isStale else {
+                try? await core.ownerCheckFinish(check.checkID, outcome: .cancelled)
+                return
+            }
+            pendingCheck = check
+            bindPendingCheck()
+            if ownerCheck == nil, !isStarting { await reload() }
+        case .cancel(let id):
+            if pendingCheck?.checkID == id { pendingCheck = nil }
+            if ownerCheck?.checkID == id { setCheck(nil) }
+        }
+    }
+
+    private func bindPendingCheck() {
+        guard let check = pendingCheck, flow?.attempt == check.attempt, flow?.step == "owner_check",
+              (isVisible && sheet != nil) || isDeviceFlowActive else { return }
+        pendingCheck = nil
+        setCheck(check)
+    }
+
+    private func finish(_ id: String, outcome: OwnerCheckOutcome, passphrase: VaultPassphrase? = nil) async {
+        guard ownerCheck?.checkID == id, !isSending else { return }
+        touchLease?.invalidate()
+        touchLease = nil
+        isSending = true
+        do {
+            try await core.ownerCheckFinish(id, outcome: outcome, passphrase: passphrase)
+            if ownerCheck?.checkID == id { setCheck(nil) }
+            await reload()
+        } catch {
+            if ownerCheck?.checkID == id {
+                isSending = false
+                message = "Apassy could not confirm. Try again."
+            }
+        }
+    }
+
+    private func setCheck(_ check: OwnerCheck?) {
+        guard check != ownerCheck else { return }
+        touchLease?.invalidate()
+        touchLease = nil
+        ownerCheck = check
+        isSending = false
+        message = nil
+    }
+
+    private func clearFeedback() {
+        errorCode = nil
+        message = nil
+    }
+}
