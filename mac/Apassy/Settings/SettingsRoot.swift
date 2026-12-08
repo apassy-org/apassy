@@ -41,7 +41,7 @@ struct SettingsRoot: View, AppDomain {
         return SettingsEnvironment(model: model, devices: devicesModel)
     }
 
-    private var activeSection: SettingsSection { available(section) ? section : .security }
+    private var activeSection: SettingsSection { section.availableOrSecurity }
 
     var body: some View {
         if let settings {
@@ -50,7 +50,7 @@ struct SettingsRoot: View, AppDomain {
                     get: { activeSection },
                     set: { if let value = $0 { section = value } }
                 )) {
-                    ForEach(SettingsSection.allCases.filter { available($0) && $0.matches(search) }) { section in
+                    ForEach(SettingsSection.allCases.filter { $0.isAvailable && $0.matches(search) }) { section in
                         Label { Text(section.title) } icon: { Icon(name: section.icon) }
                             .tag(section)
                     }
@@ -92,18 +92,8 @@ struct SettingsRoot: View, AppDomain {
         guard settings.action == nil, case .settings(let value) = router.route else { return }
         let target = SettingsSection(routerValue: value, last: section)
         search = ""
-        section = available(target) ? target : .security
+        section = target.availableOrSecurity
         router.didHandle(.settings(value))
-    }
-
-    private func available(_ section: SettingsSection) -> Bool {
-        switch section {
-        case .devices: DevicesPane.isAvailable
-        case .updates: UpdatesRoot.isAvailable
-        case .tools: ToolsRoot.isAvailable
-        case .connect: ConnectRoot.isAvailable
-        default: true
-        }
     }
 
     @ViewBuilder

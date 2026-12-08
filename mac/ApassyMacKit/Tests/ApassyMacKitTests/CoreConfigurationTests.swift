@@ -67,7 +67,19 @@ func releaseCoreConfigurationWithoutSwiftUIUsesTemporaryData(_ release: String?)
     #expect(fields["data_dir"] is NSNull)
     #expect(fields["start_broker"] as? Bool == true)
     #expect(fields["updates"] as? Bool == false)
+    #expect(fields["node"] as? Bool == false)
+    #expect(fields["real_host_home"] as? Bool == false)
     #expect(!configuration.usesTemporaryData)
+}
+
+@Test func explicitInstalledConfigurationEncodesNodeAndHostHome() throws {
+    let enabled = try configurationJSON(.installed(node: true, realHostHome: true))
+    #expect(enabled["data_dir"] is NSNull)
+    #expect(enabled["node"] as? Bool == true)
+    #expect(enabled["real_host_home"] as? Bool == true)
+    let isolated = try configurationJSON(.directory(URL(fileURLWithPath: "/private/tmp/apassy-test-data")))
+    #expect(isolated["node"] as? Bool == false)
+    #expect(isolated["real_host_home"] as? Bool == false)
 }
 
 private func configurationJSON(_ configuration: CoreConfiguration) throws -> [String: Any] {

@@ -1,7 +1,8 @@
+import ApassyMacKit
 import SwiftUI
 
 struct ToolsRoot: View, AppDomain {
-    static let isAvailable = false
+    static let isAvailable = ToolsDomain.isAvailable
 
     var body: some View { EmptyView() }
 

@@ -62,7 +62,7 @@ pub mod item_edit;
 #[cfg(feature = "vault")]
 pub mod menu;
 #[cfg(feature = "vault")]
-pub(crate) mod node;
+pub mod node;
 #[cfg(feature = "vault")]
 pub mod notify;
 #[cfg(feature = "vault")]

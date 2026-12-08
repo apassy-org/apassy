@@ -92,12 +92,30 @@ at `mac/Apassy/`. Swift model paths start at `mac/ApassyMacKit/Sources/ApassyMac
 | S10-04 Owner CLI | `src/{host,desktop}/owner_cli.rs` and `ffi_cli.rs`. |
 | S10-05 Browser | `src/{host,desktop}/browser.rs`, `src/owner/serve/browser.rs`, `src/broker/browser_fill.rs` and `ffi_browser.rs`. |
 | S10-06 AutoFill | `src/{host,desktop}/passkey_socket.rs` and `ffi_platform.rs`. |
-| S10-07 Updates | `src/host/update/`, `src/desktop/update.rs`, `ops/updates.rs`, native and model `Updates/`, [updates contract](updates.md). |
+| S10-07 Updates | `src/host/update/`, `src/desktop/update.rs`, `ops/updates.rs`, native and model `Updates/` (including `UpdatesMenuRow.swift`), the banner in `MainWindow.swift`, [updates contract](updates.md). |
 | S10-08 Remote | `src/{host,desktop}/node.rs`, `ops/remote.rs`, native `Agents/Remote/`, model `Remote/`, [remote contract](remote.md). |
 | S10-09 Tools and model | `src/host/tools.rs`, `settings/`, text in `devices.rs`, `src/desktop/ui/{cli_tools,browser_settings,autofill_provider}.rs`, `ops/{tools,settings}.rs`, native `Tools/` and `Settings/` except `SettingsRoot.swift`, model `Tools/` and `Settings/`, [tools](tools.md) and [settings](settings.md) contracts. |
-| S10-10 Agents and review | `src/host/{agents,item_edit,review}.rs`, `src/agent_hosts/`, `ops/{agents,item_edit,review}.rs`, native `Agents/*.swift`, `Items/`, `DetailView.swift`, `EmptyVaultView.swift`, model `Agents/`, `ItemEdit/`, `Review/`, [review contract](review.md). |
+| S10-10 Agents and review | `src/host/{agents,item_edit,review}.rs`, `src/agent_hosts/`, `ops/{agents,item_edit,review}.rs`, native `Agents/*.swift`, `Items/`, `DetailView.swift`, `EmptyVaultView.swift`, the counter in `Sidebar.swift`, model `Agents/`, `ItemEdit/`, `Review/`, [review contract](review.md). |
 | S10-12 Connect | `src/host/{connect_account,sync}.rs`, `src/desktop/ui/{connect,sync}/`, `ops/{connect,devices}.rs`, native and model `Connect/`, `Devices/`, the conflict notice in native `CredentialList.swift`, [connect contract](connect.md). |
 
 Each PR owns its domain's FFI tests, Swift tests and contract fixtures.
 The egui `complete_*` and `answer_*_ticket` entry points stay available to the
 service PRs. Leave shared routing, event, and lifecycle files with the scaffold.
+
+
+## Native app integration
+
+Put names for short, read-only operations in `readOperations` in the domain's
+`*Domain.swift` file in ApassyMacKit. The transport uses those lists for the
+interactive queue. Other new operations use the work queue. Updates, Tools and
+Connect also set their Settings availability in those files. S10-07 sets
+`UpdatesDomain.startForInstalledApp` when updates are ready. Temporary and
+explicit data directories keep updates off.
+
+Replace the refusal in the service's own `service_tick` when its handler is ready.
+Until then, it drops the request payload and sends the existing `stopped` error.
+The egui window owns a separate reader selected when each service starts.
+
+Use ApassyMacKit's `requestQuit()` for any quit that code starts. It calls AppKit
+from the main run loop, so the app can process the deferred termination reply
+while the core closes.

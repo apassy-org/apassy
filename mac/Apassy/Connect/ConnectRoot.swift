@@ -1,7 +1,8 @@
+import ApassyMacKit
 import SwiftUI
 
 struct ConnectRoot: View, AppDomain {
-    static let isAvailable = false
+    static let isAvailable = ConnectDomain.isAvailable
 
     var body: some View { EmptyView() }
 

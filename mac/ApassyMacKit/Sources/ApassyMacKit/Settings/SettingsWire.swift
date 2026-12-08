@@ -5,6 +5,17 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
+    public var isAvailable: Bool {
+        switch self {
+        case .updates: UpdatesDomain.isAvailable
+        case .tools: ToolsDomain.isAvailable
+        case .connect: ConnectDomain.isAvailable
+        default: true
+        }
+    }
+
+    public var availableOrSecurity: Self { isAvailable ? self : .security }
+
     public init(routerValue: String, last: SettingsSection = .security) {
         self = routerValue.isEmpty ? last : Self(rawValue: routerValue) ?? .security
     }
