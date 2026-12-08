@@ -2145,14 +2145,15 @@ mod tests {
         let (entered_tx, entered) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
         let release_rx = Mutex::new(release_rx);
-        let first = AtomicBool::new(true);
+        let pause_probe = Arc::new(AtomicBool::new(false));
         let (ticket, _, lines) = PlatformTicket::for_test(RID);
         {
             let mut host = host.lock().unwrap();
             let epoch = host.session.epoch().unwrap();
             let window = &host.session.owner_window;
+            let pause_on_worker = Arc::clone(&pause_probe);
             window.set_probe(LifecycleProbe(Arc::new(move || {
-                if first.swap(false, Ordering::SeqCst) {
+                if pause_on_worker.swap(false, Ordering::SeqCst) {
                     entered_tx.send(()).unwrap();
                     return release_rx.lock().unwrap().recv_timeout(WAIT).is_ok();
                 }
@@ -2161,6 +2162,7 @@ mod tests {
             window.configure(OwnerFrequency::UntilLock);
             window.observe(true);
             window.seed(epoch, CheckMethod::Passphrase, window.generation());
+            pause_probe.store(true, Ordering::SeqCst);
             let request = register(&host);
             begin_check(&mut host, epoch, request, ticket);
         }
@@ -2184,7 +2186,12 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         };
-        assert_eq!(reply(line)["result"]["ok"], true);
+        let response = reply(line);
+        assert_eq!(
+            response["result"]["ok"], true,
+            "{}",
+            response["result"]["error"]["code"]
+        );
         let host = host.lock().unwrap();
         assert_eq!(host.session.passkeys_for(RP, &[]).unwrap().len(), 1);
     }
