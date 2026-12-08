@@ -396,6 +396,8 @@ pub(crate) struct Invocation {
     work: Work,
 }
 
+// Keep immediate socket replies and session actions on the stack.
+#[allow(clippy::large_enum_variant)]
 enum Work {
     Immediate(Step),
     Status(Status),
