@@ -98,6 +98,9 @@ pub fn clean_label(value: &str) -> String {
         .collect()
 }
 
+/// How long a step waits for a running sync round of the worker.
+const OP_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 const RELAY_CHANGE_TEXT: &str =
     "This vault syncs through your own server. Turn sync off first, then turn on Apassy Connect.";
 
@@ -353,10 +356,14 @@ impl Target {
     pub fn matches(&self, host: &Host) -> bool {
         host.vault_list.current.as_deref() == Some(&self.entry.id)
             && host.session.epoch() == Some(self.epoch)
-            && host
-                .registry()
-                .get(&self.entry.id)
-                .is_some_and(|entry| entry.path == self.entry.path && entry.sync == self.entry.sync)
+            && self.same_entry(host)
+    }
+
+    /// The list entry still has the path and sync setting that the caller saw.
+    fn same_entry(&self, host: &Host) -> bool {
+        host.registry()
+            .get(&self.entry.id)
+            .is_some_and(|entry| entry.path == self.entry.path && entry.sync == self.entry.sync)
     }
 
     pub fn id(&self) -> &str {
@@ -416,11 +423,21 @@ impl Target {
         (self.wake)(Topic::Sync);
     }
 
-    pub(super) fn op_lock(&self) -> Result<MutexGuard<'_, ()>> {
-        match self.op.try_lock() {
-            Ok(guard) => Ok(guard),
-            Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => Err(SyncError::Running.into()),
+    /// The sync op lock. A round of the worker can hold it for a while; wait for it
+    /// on the desk worker, but end at a cancel or after `OP_WAIT`.
+    pub(super) fn op_lock(&self, cancel: &ActionCancel) -> Result<MutexGuard<'_, ()>> {
+        let until = std::time::Instant::now() + OP_WAIT;
+        loop {
+            match self.op.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock)
+                    if !cancel.is_cancelled() && std::time::Instant::now() < until =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(TryLockError::WouldBlock) => return Err(SyncError::Running.into()),
+            }
         }
     }
 
@@ -619,13 +636,39 @@ pub fn clean_staged(host: &Mutex<Host>) -> Result<()> {
     Ok(())
 }
 
+/// When the registry may change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Commit {
+    /// Only for the session that the caller saw, and only before a cancel.
+    Session,
+    /// After an irreversible request (the copy was deleted): the link goes even if
+    /// the vault locked or switched since, as long as the entry did not change.
+    AfterFinal,
+}
+
 pub(super) fn commit(
     host: &Mutex<Host>,
     target: &Target,
     cancel: &ActionCancel,
     next: Option<SyncLink>,
-    mut stage: Option<&mut Stage>,
+    stage: Option<&mut Stage>,
 ) -> Result<()> {
+    commit_with(host, target, cancel, next, stage, Commit::Session)
+}
+
+pub(super) fn commit_with(
+    host: &Mutex<Host>,
+    target: &Target,
+    cancel: &ActionCancel,
+    next: Option<SyncLink>,
+    mut stage: Option<&mut Stage>,
+    mode: Commit,
+) -> Result<()> {
+    let removal = next.is_none() && stage.is_none();
+    let allowed = |host: &Host| match mode {
+        Commit::Session => !cancel.is_cancelled() && target.matches(host),
+        Commit::AfterFinal => removal && target.same_entry(host),
+    };
     if let Some(stage) = &mut stage {
         stage.publish()?;
     }
@@ -637,7 +680,7 @@ pub(super) fn commit(
         .map(|name| target.data.join("sync").join(format!("{name}.json")));
     let before = {
         let host = lock_host(host)?;
-        if cancel.is_cancelled() || !target.matches(&host) {
+        if !allowed(&host) {
             return Err(changed());
         }
         host.registry().clone()
@@ -654,10 +697,7 @@ pub(super) fn commit(
         .map_err(|_| Error::new("io", "Apassy could not save the sync setting."))?;
     {
         let mut host = lock_host(host)?;
-        if cancel.is_cancelled()
-            || !target.matches(&host)
-            || before.to_json() != host.registry().to_json()
-        {
+        if !allowed(&host) || before.to_json() != host.registry().to_json() {
             return Err(changed());
         }
         // Only the final registry rename needs to be ordered against a vault
@@ -675,6 +715,10 @@ pub(super) fn commit(
         lock(&host.sync.relay_cache).remove(&target.entry.id);
         host.sync.worker.remove_status(&target.entry.id);
         host.sync_track_open_vault();
+        // The feed reads the new link at its next poll; refresh the account now.
+        if let Some(feed) = host.account_feed() {
+            feed.wake();
+        }
     }
     let _ = fs::File::open(&target.data).and_then(|dir| dir.sync_all());
     if let Some(relay) = old_relay {
@@ -709,7 +753,7 @@ pub fn turn_on(
     destination: Destination,
 ) -> Result<()> {
     target.require(host, cancel)?;
-    let _op = target.op_lock()?;
+    let _op = target.op_lock(cancel)?;
     if target.entry.sync.is_some() {
         target.require_not_shared(host)?;
     }
@@ -884,7 +928,7 @@ pub fn turn_off(
     proof: Option<(&OwnerAction, &OwnerProof)>,
 ) -> Result<()> {
     target.require(host, cancel)?;
-    let _op = target.op_lock()?;
+    let _op = target.op_lock(cancel)?;
     let sync = target.require_sync()?;
     if let Some((action, proof)) = proof {
         target.require_not_shared(host)?;
@@ -899,6 +943,8 @@ pub fn turn_off(
         target.with_vault(|vault| proof.check(action, &vault.epoch()).map_err(|_| changed()))?;
         cancel.enter_final_step()?;
         relay.delete_relay_copy(KeySource::Memory)?;
+        // The copy is gone: the link goes too, even after a lock in the meantime.
+        return commit_with(host, target, cancel, None, None, Commit::AfterFinal);
     }
     // Stop local sync first. An optional device removal never runs before the
     // registry commits, since losing its reply must not keep sync on locally.
@@ -1056,4 +1102,32 @@ pub fn sync_before_sign_out(
         return Err(changed());
     }
     Ok(waiting)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_out_sync_is_an_error_without_the_same_account_or_after_a_cancel() {
+        let host = Mutex::new(Host::idle());
+        let cancel = AuthCancel::new();
+        let other = sync_before_sign_out(&host, "acct_synthetic", &cancel).unwrap_err();
+        assert_eq!(other.code, "changed");
+        cancel.cancel();
+        let cancelled = sync_before_sign_out(&host, "acct_synthetic", &cancel).unwrap_err();
+        assert_eq!(cancelled.code, "cancelled");
+    }
+
+    #[test]
+    fn a_cancel_after_the_final_step_is_too_late() {
+        let cancel = ActionCancel::default();
+        cancel.enter_final_step().unwrap();
+        cancel.cancel();
+        assert!(!cancel.cancelled());
+        let early = ActionCancel::default();
+        early.cancel();
+        assert!(early.cancelled());
+        assert_eq!(early.enter_final_step().unwrap_err().code, "cancelled");
+    }
 }

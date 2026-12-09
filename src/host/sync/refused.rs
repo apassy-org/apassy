@@ -240,7 +240,7 @@ pub fn resolve(
             Ok::<_, Error>((action, proof))
         })
         .transpose()?;
-    let _op = target.op_lock()?;
+    let _op = target.op_lock(cancel)?;
     let current = Target::read(&*controls::lock_host(host)?, &target.entry.id)?;
     if !target.same_session(&current) {
         return Err(changed());
