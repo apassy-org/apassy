@@ -59,6 +59,9 @@ struct AgentDetail {
 struct AddAgent {
     host: AgentHost,
     name: Option<String>,
+    /// Replace the connection of another vault that the last setup showed.
+    #[serde(default)]
+    replace: bool,
 }
 
 #[derive(Deserialize)]
@@ -92,7 +95,7 @@ pub(super) fn call(state: &State, _host: &Mutex<Host>, op: &str, input: &str) ->
         }
         "agent_add" => {
             let add: AddAgent = parse(input)?;
-            json!(desk.add(add.host, add.name.as_deref())?)
+            json!(desk.add(add.host, add.name.as_deref(), add.replace)?)
         }
         "agent_setup" => return setup_reply(desk.setup(&SetupId::parse(input)?.setup)?),
         "agent_setup_finish" => {

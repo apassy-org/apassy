@@ -45,6 +45,11 @@ fn file_stamp(metadata: &Metadata) -> FileStamp {
     }
 }
 
+/// Read a file that must not be a link. `None` means that it does not exist.
+pub(super) fn read_regular(path: &Path) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    Ok(read_original(path)?.map(|original| original.bytes))
+}
+
 fn read_original(path: &Path) -> io::Result<Option<Original>> {
     let mut file = match fs::OpenOptions::new()
         .read(true)
@@ -152,6 +157,12 @@ impl Snapshot {
                 })
             })
             .transpose()
+    }
+
+    pub(super) fn bytes(&self) -> Option<&[u8]> {
+        self.original
+            .as_ref()
+            .map(|original| original.bytes.as_slice())
     }
 
     fn verify(&self) -> Result<(), SetupError> {

@@ -121,6 +121,141 @@ pub fn managed_token(path: &Path, program: &Path) -> Result<Option<SecretText>, 
     Ok(Some(token))
 }
 
+/// Who owns the files at the wrapper paths of a host, for the native setup.
+#[cfg(feature = "vault")]
+pub(crate) enum WrapperOwner {
+    /// There is no wrapper.
+    Absent,
+    /// Wrappers in the format that setup writes, with their tokens.
+    Managed(Vec<SecretText>),
+    /// A file that setup did not write. Setup never replaces it.
+    Foreign(PathBuf),
+    /// A wrapper that cannot be read.
+    Unreadable,
+}
+
+/// The wrappers that the owner saw. The digest binds a later replacement to them.
+#[cfg(feature = "vault")]
+pub(crate) struct Wrappers {
+    pub(crate) owner: WrapperOwner,
+    pub(crate) digest: [u8; 32],
+}
+
+/// Read the two wrappers of a host without running them. Any program path is
+/// accepted, so a wrapper of an app at another place is still recognized.
+#[cfg(feature = "vault")]
+pub(crate) fn inspect_wrappers(paths: &SetupPaths, host: Host) -> Wrappers {
+    let mut foreign = None;
+    let mut unreadable = false;
+    let mut tokens = Vec::new();
+    let mut parts = Vec::new();
+    for tool in ["mcp", "hook"] {
+        let path = paths.wrapper(host, tool);
+        let bytes = match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Ok(meta) if !meta.is_file() => {
+                foreign.get_or_insert_with(|| path.clone());
+                None
+            }
+            _ => match super::files::read_regular(&path) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    unreadable = true;
+                    None
+                }
+            },
+        };
+        if let Some(bytes) = &bytes {
+            match std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|text| wrapper_token(text, tool))
+            {
+                Some(token) => tokens.push(token),
+                None => {
+                    foreign.get_or_insert(path);
+                }
+            }
+        }
+        parts.push(bytes);
+    }
+    let digest =
+        wrapper_digest([0, 1].map(|index| parts[index].as_ref().map(|bytes| bytes.as_slice())));
+    let owner = if let Some(path) = foreign {
+        WrapperOwner::Foreign(path)
+    } else if unreadable {
+        WrapperOwner::Unreadable
+    } else if tokens.is_empty() {
+        WrapperOwner::Absent
+    } else {
+        WrapperOwner::Managed(tokens)
+    };
+    Wrappers { owner, digest }
+}
+
+#[cfg(feature = "vault")]
+fn wrapper_digest(parts: [Option<&[u8]>; 2]) -> [u8; 32] {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    for part in parts {
+        match part {
+            None => context.update(&[0]),
+            Some(bytes) => {
+                context.update(&[1]);
+                context.update(&(bytes.len() as u64).to_le_bytes());
+                context.update(bytes);
+            }
+        }
+    }
+    context
+        .finish()
+        .as_ref()
+        .try_into()
+        .expect("a SHA-256 digest")
+}
+
+/// The token of a wrapper that setup wrote, with or without the variables of a
+/// temporary home, for any program path that ends in `apassy-TOOL`.
+#[cfg(feature = "vault")]
+fn wrapper_token(text: &str, tool: &str) -> Option<SecretText> {
+    let mut rest = text.strip_prefix(
+        "#!/bin/sh\n# Written by apassy setup. It holds an agent token: keep mode 0700, never commit it.\n",
+    )?;
+    for variable in ["APASSY_BROKER_SOCKET=", "HOME="] {
+        if let Some(value) = rest.strip_prefix(variable) {
+            rest = shell_word(value)?.1.strip_prefix(' ')?;
+        }
+    }
+    let (token, rest) = shell_word(rest.strip_prefix("APASSY_AGENT_TOKEN=")?)?;
+    let (program, rest) = shell_word(rest.strip_prefix(" exec ")?)?;
+    let program_name = format!("apassy-{tool}");
+    if rest != " \"$@\"\n"
+        || Path::new(program.as_str()).file_name() != Some(program_name.as_ref())
+        || !token.starts_with(crate::owner::wire::AGENT_TOKEN_PREFIX)
+    {
+        return None;
+    }
+    Some(SecretText::new(token.as_str().to_owned()))
+}
+
+/// One shell word in single quotes, as `quote` writes it.
+#[cfg(feature = "vault")]
+fn shell_word(text: &str) -> Option<(zeroize::Zeroizing<String>, &str)> {
+    let mut rest = text.strip_prefix('\'')?;
+    // Reserve the full length, so no partial copy of a token is left by a reallocation.
+    let mut word = zeroize::Zeroizing::new(String::with_capacity(rest.len()));
+    loop {
+        let end = rest.find('\'')?;
+        word.push_str(&rest[..end]);
+        rest = &rest[end + 1..];
+        match rest.strip_prefix("\\''") {
+            Some(after) => {
+                word.push('\'');
+                rest = after;
+            }
+            None => return Some((word, rest)),
+        }
+    }
+}
+
 pub fn claude_timeout(file: &Path, write: bool) -> Outcome {
     let text = read_optional_config(file)?;
     let mut root = read_json(Some(&text), file, "hooks_invalid")?;
@@ -546,7 +681,9 @@ pub fn stage_connection(
 }
 
 /// Use the native broker and keep the prompt hook receipt inside the selected home.
+/// `accepted` is the digest of the wrappers that the conflict check accepted.
 #[cfg(feature = "vault")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_native(
     paths: &SetupPaths,
     host: super::AgentHost,
@@ -554,6 +691,7 @@ pub(crate) fn stage_native(
     settings: PreparedSettings,
     token: &SecretText,
     identity: (u64, &str),
+    accepted: [u8; 32],
     finish: impl FnOnce() -> Outcome,
 ) -> Outcome {
     let (agent_id, vault_id) = identity;
@@ -565,7 +703,7 @@ pub(crate) fn stage_native(
         token,
         Some(&agent_id.to_string()),
         socket,
-        Some((host, vault_id)),
+        Some((host, vault_id, accepted)),
         settings,
         finish,
     )
@@ -722,7 +860,7 @@ fn stage(
     token: &SecretText,
     identity: Option<&str>,
     socket: Option<&Path>,
-    native: Option<(super::AgentHost, &str)>,
+    native: Option<(super::AgentHost, &str, [u8; 32])>,
     settings: PreparedSettings,
     finish: impl FnOnce() -> Outcome,
 ) -> Outcome {
@@ -752,7 +890,7 @@ fn stage(
     let mut connection = serde_json::json!({
         "agent_id": identity, "host": host.id(), "version": env!("CARGO_PKG_VERSION")
     });
-    if let Some((host, vault_id)) = native {
+    if let Some((host, vault_id, _)) = native {
         connection["native_host"] = serde_json::json!(host);
         connection["vault_id"] = serde_json::json!(vault_id);
     }
@@ -783,49 +921,35 @@ fn stage(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let existing_identity = snapshots[2].text()?;
-    let conflict = || {
-        SetupError::new(
-            "The existing wrappers cannot be linked to this vault. Check Advanced setup.",
-        )
-        .at_stage("config_conflict")
-    };
-    let current = existing_identity
-        .map(|text| read_json(Some(text), &files[2].0, "config_conflict"))
-        .transpose()?;
-    let bound_vault = current.as_ref().and_then(|current| current.get("vault_id"));
-    if let Some((_, vault_id)) = native {
-        if let Some(bound_vault) = bound_vault {
-            if bound_vault != vault_id {
-                return Err(conflict());
-            }
-        } else if snapshots[0].text()?.is_some() || snapshots[1].text()?.is_some() {
-            return Err(conflict());
+    if let Some((_, _, accepted)) = native {
+        // The owner check decided about exactly these wrappers. Any later change
+        // needs a new decision.
+        if wrapper_digest([snapshots[0].bytes(), snapshots[1].bytes()]) != accepted {
+            return Err(SetupError::new("The Apassy wrappers changed during setup.")
+                .at_stage("config_changed"));
         }
-    } else if bound_vault.is_some() {
-        // A CLI repair with the same token must keep the existing vault binding.
-        // A new token could refer to a different vault even if its agent ID matches.
-        let saved_mcp = managed_token(&files[0].0, mcp)?;
-        let saved_hook = managed_token(&files[1].0, hook)?;
-        let saved = [saved_mcp.as_ref(), saved_hook.as_ref()];
-        if current
-            .as_ref()
-            .and_then(|value| value["agent_id"].as_str())
-            != identity
-            || saved.iter().all(Option::is_none)
-            || saved
+    } else if let Some(existing) = snapshots[2]
+        .text()
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .filter(|current| current.get("vault_id").is_some())
+    {
+        // A CLI repair with the same agent and token keeps the vault binding of the
+        // native app. Any other token can belong to another vault: the new
+        // connection has no binding, as before the native app.
+        let same_token =
+            [(&files[0].0, mcp), (&files[1].0, hook)]
                 .into_iter()
-                .flatten()
-                .any(|saved| saved.expose() != token.expose())
-        {
-            return Err(conflict());
+                .all(|(wrapper, program)| {
+                    managed_token(wrapper, program)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|saved| saved.expose() == token.expose())
+                });
+        if same_token && existing["agent_id"].as_str() == identity {
+            files[2].1 = Zeroizing::new(snapshots[2].bytes().expect("bound connection").to_vec());
         }
-        files[2].1 = Zeroizing::new(
-            existing_identity
-                .expect("bound connection")
-                .as_bytes()
-                .to_vec(),
-        );
     }
     let dir = &paths.wrapper_dir;
     if fs::symlink_metadata(dir).is_ok_and(|meta| !meta.is_dir()) {
@@ -867,6 +991,14 @@ fn stage(
 mod tests {
     use super::*;
 
+    fn token(text: &str) -> SecretText {
+        SecretText::new(format!("{}{text}", crate::owner::wire::AGENT_TOKEN_PREFIX))
+    }
+
+    fn connection(paths: &SetupPaths) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(paths.connection(Host::Claude)).unwrap()).unwrap()
+    }
+
     #[test]
     fn native_wrappers_for_the_installed_app_use_the_cli_format() {
         let home = tempfile::tempdir().unwrap();
@@ -878,10 +1010,9 @@ mod tests {
             .unwrap()
             .prepare()
             .unwrap();
-        let token = SecretText::new(format!(
-            "{}synthetic",
-            crate::owner::wire::AGENT_TOKEN_PREFIX
-        ));
+        let token = token("synthetic");
+        let seen = inspect_wrappers(&paths, setup);
+        assert!(matches!(seen.owner, WrapperOwner::Absent));
         stage_native(
             &paths,
             host,
@@ -889,6 +1020,7 @@ mod tests {
             settings,
             &token,
             (1, "test-vault"),
+            seen.digest,
             || Ok(()),
         )
         .unwrap();
@@ -900,17 +1032,119 @@ mod tests {
                 .unwrap();
             assert!(parsed.expose() == token.expose());
         }
+        let WrapperOwner::Managed(tokens) = inspect_wrappers(&paths, setup).owner else {
+            panic!("setup wrote a wrapper that it does not recognize");
+        };
+        assert!(tokens.iter().all(|saved| saved.expose() == token.expose()));
+
+        // The CLI with the same token keeps the vault binding.
         let identity = fs::read(paths.connection(setup)).unwrap();
         let mcp = paths.program_dir.join("apassy-mcp");
         let hook = paths.program_dir.join("apassy-hook");
         stage_connection(&paths, setup, &mcp, &hook, &token, Some("1")).unwrap();
         assert_eq!(fs::read(paths.connection(setup)).unwrap(), identity);
 
-        let other = SecretText::new(format!(
-            "{}different",
-            crate::owner::wire::AGENT_TOKEN_PREFIX
+        // The CLI with another token works as before the native app. The new
+        // connection has no vault binding, because the token can belong to any vault.
+        let other = self::token("different");
+        stage_connection(&paths, setup, &mcp, &hook, &other, Some("1")).unwrap();
+        let written = connection(&paths);
+        assert!(written.get("vault_id").is_none() && written.get("native_host").is_none());
+        assert_eq!(written["agent_id"], "1");
+        let saved = managed_token(&paths.wrapper(setup, "mcp"), &mcp)
+            .unwrap()
+            .unwrap();
+        assert!(saved.expose() == other.expose());
+    }
+
+    #[test]
+    fn a_native_write_refuses_wrappers_that_changed_after_the_decision() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = SetupPaths::in_home(home.path(), home.path().join("bin"));
+        let setup = Host::Claude;
+        let mcp = paths.program_dir.join("apassy-mcp");
+        let hook = paths.program_dir.join("apassy-hook");
+        stage_connection(&paths, setup, &mcp, &hook, &token("first"), Some("4")).unwrap();
+        let seen = inspect_wrappers(&paths, setup);
+        stage_connection(&paths, setup, &mcp, &hook, &token("second"), Some("4")).unwrap();
+        let before = fs::read(paths.wrapper(setup, "mcp")).unwrap();
+        let settings = plan_settings(&paths, setup, false)
+            .unwrap()
+            .prepare()
+            .unwrap();
+        let error = stage_native(
+            &paths,
+            super::super::AgentHost::ClaudeCode,
+            None,
+            settings,
+            &token("third"),
+            (5, "test-vault"),
+            seen.digest,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, Some("config_changed"));
+        assert_eq!(fs::read(paths.wrapper(setup, "mcp")).unwrap(), before);
+    }
+
+    #[test]
+    fn wrapper_owners_are_read_without_running_the_wrapper() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = SetupPaths::in_home(home.path(), home.path().join("bin"));
+        let setup = Host::Claude;
+        let wrapper = paths.wrapper(setup, "mcp");
+        fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+        let header = "#!/bin/sh\n# Written by apassy setup. It holds an agent token: keep mode 0700, never commit it.\n";
+        let prefix = crate::owner::wire::AGENT_TOKEN_PREFIX;
+        for (body, managed) in [
+            // A wrapper of an app at another place, and one of a temporary home.
+            (
+                format!(
+                    "{header}APASSY_AGENT_TOKEN='{prefix}a'\\''b' exec '/Other Place/apassy-mcp' \"$@\"\n"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "{header}APASSY_BROKER_SOCKET='/tmp/s' HOME='/tmp/h' APASSY_AGENT_TOKEN='{prefix}x' exec '/a/apassy-mcp' \"$@\"\n"
+                ),
+                true,
+            ),
+            // Scripts of the owner.
+            (
+                format!(
+                    "{header}APASSY_AGENT_TOKEN='{prefix}x' exec '/a/apassy-mcp' \"$@\"\nrm -rf /tmp/x\n"
+                ),
+                false,
+            ),
+            (
+                format!("{header}APASSY_AGENT_TOKEN='{prefix}x' exec '/a/other-tool' \"$@\"\n"),
+                false,
+            ),
+            (
+                format!("{header}APASSY_AGENT_TOKEN='not-a-token' exec '/a/apassy-mcp' \"$@\"\n"),
+                false,
+            ),
+            ("#!/bin/sh\nexec my-own-server\n".to_owned(), false),
+        ] {
+            fs::write(&wrapper, &body).unwrap();
+            match inspect_wrappers(&paths, setup).owner {
+                WrapperOwner::Managed(tokens) => {
+                    assert!(managed, "{body}");
+                    assert!(tokens[0].expose().starts_with(prefix));
+                }
+                WrapperOwner::Foreign(path) => {
+                    assert!(!managed, "{body}");
+                    assert_eq!(path, wrapper);
+                }
+                _ => panic!("{body}"),
+            }
+        }
+        fs::remove_file(&wrapper).unwrap();
+        std::os::unix::fs::symlink(home.path().join("missing"), &wrapper).unwrap();
+        assert!(matches!(
+            inspect_wrappers(&paths, setup).owner,
+            WrapperOwner::Foreign(_)
         ));
-        let result = stage_connection(&paths, setup, &mcp, &hook, &other, Some("1"));
-        assert_eq!(result.unwrap_err().code, Some("config_conflict"));
     }
 }
