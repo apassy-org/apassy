@@ -119,6 +119,49 @@ pub const UV_MISSING: &str = if cfg!(target_os = "linux") {
 /// The install thread looks at `uv` this often.
 const INSTALL_POLL: Duration = Duration::from_millis(200);
 const INSTALL_TAIL_LINES: usize = 8;
+/// The marker that a package install runs in `laya/`. While it exists, the environment
+/// is not ready, also after Apassy closed or crashed during the install.
+pub const INSTALL_MARKER: &str = ".apassy-install-running";
+/// Free space that a complete install needs: Python, the packages, the `uv` cache, and
+/// the base weights, with a margin. An estimate.
+pub const INSTALL_NEEDED_BYTES: u64 = 4_000_000_000;
+/// Free space that a download of the base weights alone needs (about 800 MB), with a
+/// margin.
+pub const WEIGHTS_NEEDED_BYTES: u64 = 1_000_000_000;
+/// How long [`ModelServer::shutdown`] waits for the install thread to clean up.
+const INSTALL_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+
+/// "Apassy needs 4 GB of free space. This Mac has 1.2 GB."
+pub fn space_text(needed: u64, available: u64) -> String {
+    fn gigabytes(bytes: u64) -> String {
+        let tenths = (bytes + 50_000_000) / 100_000_000;
+        if tenths % 10 == 0 {
+            format!("{} GB", tenths / 10)
+        } else {
+            format!("{}.{} GB", tenths / 10, tenths % 10)
+        }
+    }
+    format!(
+        concat!(
+            "Apassy needs {} of free space. This ",
+            crate::computer!(),
+            " has {}."
+        ),
+        gigabytes(needed),
+        gigabytes(available)
+    )
+}
+
+/// The install log or the error says that the disk is full.
+fn disk_full(reason: &str, tail: &[String]) -> bool {
+    std::iter::once(reason)
+        .chain(tail.iter().map(String::as_str))
+        .any(|line| {
+            line.contains("No space left on device")
+                || line.contains("os error 28")
+                || line.contains("Errno 28")
+        })
+}
 /// Apassy reads the LaunchAgents again after this time.
 const AGENT_SCAN_EVERY: Duration = Duration::from_secs(60);
 const MAX_PLIST_BYTES: u64 = 256 * 1024;
@@ -353,9 +396,19 @@ impl Layout {
         self.laya_dir.join(".venv").join("bin").join("laya-serve")
     }
 
-    /// The Laya environment has `python` and `laya-serve`.
+    /// The Laya environment has `python` and `laya-serve`, and no package install of it
+    /// runs or stopped halfway ([`INSTALL_MARKER`]).
     pub fn venv_ready(&self) -> bool {
-        self.python().is_file() && self.laya_serve().is_file()
+        self.python().is_file() && self.laya_serve().is_file() && !self.install_running()
+    }
+
+    /// [`INSTALL_MARKER`] exists.
+    pub fn install_running(&self) -> bool {
+        fs::symlink_metadata(self.install_marker()).is_ok()
+    }
+
+    pub fn install_marker(&self) -> PathBuf {
+        self.laya_dir.join(INSTALL_MARKER)
     }
 
     /// `~/Library/Logs/Apassy/bouncer-install.log`, next to the server log.
@@ -612,6 +665,11 @@ pub fn preflight(layout: &Layout) -> Result<Ready, Problem> {
         if !needed.is_file() {
             return Err(Problem::NoVenv { program: needed });
         }
+    }
+    if layout.install_running() {
+        return Err(Problem::NoVenv {
+            program: layout.python(),
+        });
     }
     Ok(Ready {
         script,
@@ -953,7 +1011,16 @@ impl ModelServer {
         timing: Timing,
         isolated: Option<PathBuf>,
     ) -> Arc<Self> {
-        let client = if isolated.is_some() {
+        // An isolated data directory never reads `APASSY_BOUNCER_URL` or the default
+        // port. "Managed outside Apassy" with its own address uses that address: Apassy
+        // starts and stops nothing there.
+        let external_url = settings
+            .url
+            .as_deref()
+            .filter(|_| settings.start == StartMode::External);
+        let client = if let (Some(_), Some(url)) = (&isolated, external_url) {
+            BouncerClient::new(url).map(with_start_key)
+        } else if isolated.is_some() {
             std::net::TcpListener::bind(("127.0.0.1", 0))
                 .and_then(|socket| socket.local_addr())
                 .map_err(|_| "Apassy cannot reserve a local port for the model.")
@@ -1311,6 +1378,11 @@ impl ModelServer {
         for child in [child, install].into_iter().flatten() {
             terminate(child, STOP_GRACE);
         }
+        // The install thread removes an unfinished environment. Wait for it, with a bound.
+        let deadline = Instant::now() + INSTALL_SHUTDOWN_WAIT;
+        while self.installer().worker_active && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Wait for a successful readiness inference. Managed modes can start a server;
@@ -1644,8 +1716,11 @@ impl ModelServer {
 
     /// The health check of a server that Apassy did not start.
     fn probe(&self, generation: u64) {
-        if self.isolated.is_some() && self.lock().child.is_none() {
-            return;
+        if self.isolated.is_some() {
+            let inner = self.lock();
+            if inner.settings.start != StartMode::External && inner.child.is_none() {
+                return;
+            }
         }
         let Ok(client) = &self.client else {
             return;
@@ -2236,6 +2311,9 @@ impl ModelServer {
         }
         let uv = find_uv(&self.host.uv_dirs).ok_or_else(|| UV_MISSING.to_owned())?;
         let venv_ready = self.layout.venv_ready();
+        if let Some(problem) = self.space_problem() {
+            return Err(problem);
+        }
         let (generation, weights_only) = {
             let mut installer = self.installer();
             if installer.closed || installer.worker_active {
@@ -2257,7 +2335,7 @@ impl ModelServer {
         let server = Arc::clone(self);
         let spawned = thread::Builder::new()
             .name("apassy-model-install".to_owned())
-            .spawn(move || server.run_install(generation, &uv, weights_only, venv_ready));
+            .spawn(move || server.run_install(generation, &uv, weights_only));
         if let Err(err) = spawned {
             let mut installer = self.installer();
             installer.worker_active = false;
@@ -2291,15 +2369,53 @@ impl ModelServer {
         self.install_status().0
     }
 
+    /// The installed model for Settings: its name and the size of its weights file,
+    /// when Apassy can read it. `None` without a ready environment.
+    pub fn installed_model(&self) -> Option<(String, Option<u64>)> {
+        if !self.model_paths_are_local() || !self.layout.venv_ready() {
+            return None;
+        }
+        if let Some(checkpoint) = self.layout.checkpoints.iter().find(|path| path.is_file()) {
+            let name = checkpoint
+                .file_stem()
+                .map_or_else(|| "apassy-base-v1".to_owned(), |stem| stem.to_string_lossy().into_owned());
+            return Some((name, fs::metadata(checkpoint).ok().map(|meta| meta.len())));
+        }
+        let weights = self.host.hf_cache.as_deref().map(|hub| {
+            hub.join(format!("models--{}", BASE_REPO.replace('/', "--")))
+                .join("snapshots")
+                .join(BASE_REVISION)
+                .join("model.safetensors")
+        });
+        let bytes = weights
+            .and_then(|path| fs::metadata(path).ok())
+            .map(|meta| meta.len());
+        Some(("Laya base model".to_owned(), bytes))
+    }
+
+    /// The free space that the next install needs: the weights alone when the
+    /// environment is ready, else everything.
+    pub fn install_needed_bytes(&self) -> u64 {
+        if self.model_paths_are_local() && self.layout.venv_ready() {
+            WEIGHTS_NEEDED_BYTES
+        } else {
+            INSTALL_NEEDED_BYTES
+        }
+    }
+
+    /// [`space_text`] when this Mac has less free space than the install needs.
+    /// `None` also when Apassy cannot read the free space.
+    pub fn space_problem(&self) -> Option<String> {
+        let needed = self.install_needed_bytes();
+        self.disk_available()
+            .filter(|available| *available < needed)
+            .map(|available| space_text(needed, available))
+    }
+
     /// The install thread.
-    fn run_install(
-        &self,
-        generation: u64,
-        uv: &Path,
-        weights_only: bool,
-        preserve_environment: bool,
-    ) {
+    fn run_install(&self, generation: u64, uv: &Path, weights_only: bool) {
         let log = self.layout.install_log();
+        let needed = self.install_needed_bytes();
         let result = self.install_steps_in_order(generation, uv, &log, weights_only);
         let mut installer = self.installer();
         installer.finishing = true;
@@ -2322,11 +2438,37 @@ impl ModelServer {
             Err(InstallEnd::WeightsFailed(reason)) => Err(InstallEnd::Failed(reason)),
             other => other,
         };
-        if !preserve_environment
-            && matches!(result, Err(InstallEnd::Cancelled | InstallEnd::Failed(_)))
-        {
-            let _ = fs::remove_dir_all(self.layout.laya_dir.join(".venv"));
+        if result.is_err() {
+            if self.layout.install_running() {
+                // The packages did not finish: remove the new environment, then the
+                // marker. When the removal fails, the marker keeps it "not ready".
+                let venv = self.layout.laya_dir.join(".venv");
+                let removed = match fs::remove_dir_all(&venv) {
+                    Ok(()) => true,
+                    Err(err) => err.kind() == io::ErrorKind::NotFound,
+                };
+                if removed {
+                    let _ = fs::remove_file(self.layout.install_marker());
+                }
+            } else if matches!(result, Err(InstallEnd::Cancelled)) {
+                // The environment is complete. Only the partial weights go.
+                self.remove_partial_weights();
+            }
         }
+        let tail = log_tail(&log, INSTALL_TAIL_LINES);
+        // A full disk reads as a full disk, not as an exit status.
+        let result = match result {
+            Err(InstallEnd::Failed(reason)) if disk_full(&reason, &tail) => Err(
+                InstallEnd::Failed(space_text(needed, self.disk_available().unwrap_or(0))),
+            ),
+            Err(InstallEnd::WeightsFailed(reason)) if disk_full(&reason, &tail) => {
+                Err(InstallEnd::WeightsFailed(space_text(
+                    needed,
+                    self.disk_available().unwrap_or(0),
+                )))
+            }
+            other => other,
+        };
         let note = match &result {
             Ok(()) => "apassy: the install finished.".to_owned(),
             Err(InstallEnd::Cancelled) => "apassy: the install stopped.".to_owned(),
@@ -2337,6 +2479,7 @@ impl ModelServer {
         if let Ok(mut file) = open_log(&log) {
             let _ = writeln!(file, "{note}");
         }
+        let environment_ready = matches!(result, Ok(()) | Err(InstallEnd::WeightsFailed(_)));
         let completed = match result {
             Ok(()) => InstallState::Done,
             Err(InstallEnd::Cancelled) => InstallState::Idle,
@@ -2347,8 +2490,6 @@ impl ModelServer {
                 }
             }
         };
-        let environment_ready = matches!(completed, InstallState::Done)
-            || self.layout.venv_ready() && !preserve_environment;
         {
             let mut installer = self.installer();
             installer.worker_active = false;
@@ -2362,6 +2503,47 @@ impl ModelServer {
         }
     }
 
+    /// Delete the unfinished downloads (`*.incomplete`) of the base weights in the
+    /// Hugging Face cache. Complete files stay.
+    fn remove_partial_weights(&self) {
+        let Some(hub) = &self.host.hf_cache else {
+            return;
+        };
+        let blobs = hub
+            .join(format!("models--{}", BASE_REPO.replace('/', "--")))
+            .join("blobs");
+        let Ok(entries) = fs::read_dir(&blobs) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "incomplete")
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    /// The package steps ended: check the environment, then remove [`INSTALL_MARKER`].
+    fn finish_environment(&self) -> Result<(), InstallEnd> {
+        for needed in [self.layout.python(), self.layout.laya_serve()] {
+            if !needed.is_file() {
+                return Err(InstallEnd::Failed(format!(
+                    "uv finished, but {} does not exist.",
+                    needed.display()
+                )));
+            }
+        }
+        match fs::remove_file(self.layout.install_marker()) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(InstallEnd::Failed(format!(
+                "Apassy cannot finish the install ({err})."
+            ))),
+        }
+    }
+
     fn install_steps_in_order(
         &self,
         generation: u64,
@@ -2369,6 +2551,8 @@ impl ModelServer {
         log: &Path,
         weights_only: bool,
     ) -> Result<(), InstallEnd> {
+        use std::os::unix::fs::OpenOptionsExt;
+
         let laya_dir = &self.layout.laya_dir;
         private_dir(laya_dir).map_err(|err| {
             InstallEnd::Failed(format!(
@@ -2381,9 +2565,26 @@ impl ModelServer {
         let mut steps = install_steps(uv, laya_dir, requirements.as_deref(), fetch.as_deref());
         if weights_only {
             steps.retain(|step| step.label == FETCH_LABEL);
+        } else {
+            // Until the package steps end, the environment is not ready, also after a
+            // crash or a forced quit.
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(self.layout.install_marker())
+                .map_err(|err| {
+                    InstallEnd::Failed(format!("Apassy cannot start the install ({err})."))
+                })?;
         }
         let of = steps.len();
         for (index, step) in steps.iter().enumerate() {
+            if step.label == FETCH_LABEL && self.layout.install_running() {
+                // The environment is complete before the weights download. A cancel
+                // or a failure of the download keeps it.
+                self.finish_environment()?;
+            }
             {
                 let mut installer = self.installer();
                 if installer.generation != generation || installer.cancelled {
@@ -2458,15 +2659,7 @@ impl ModelServer {
                 }
             }
         }
-        for needed in [self.layout.python(), self.layout.laya_serve()] {
-            if !needed.is_file() {
-                return Err(InstallEnd::Failed(format!(
-                    "uv finished, but {} does not exist.",
-                    needed.display()
-                )));
-            }
-        }
-        Ok(())
+        self.finish_environment()
     }
 
     /// After an install, or a failed download of the weights with a complete
@@ -4091,6 +4284,54 @@ mod tests {
     }
 
     #[test]
+    fn isolated_external_server_uses_its_own_address_and_starts_nothing() {
+        let temp = TempDir::new().unwrap();
+        let debug = temp.path().join("debug");
+        fs::create_dir_all(debug.join("laya/models")).unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fake = serve_fake_model(listener, Arc::clone(&stop));
+        let settings_path = debug.join(SETTINGS_FILE);
+        BouncerSettings {
+            start: StartMode::External,
+            url: Some(format!("http://{address}")),
+            ..BouncerSettings::default()
+        }
+        .save(&settings_path)
+        .unwrap();
+        let server = ModelServer::start(Some(settings_path), layout(&debug));
+        assert!(server.isolated.is_some());
+        assert_eq!(server.client().unwrap().port(), Some(address.port()));
+        wait_until(Duration::from_secs(10), "the outside server answers", || {
+            matches!(server.state(), ServerState::External { up: Some(true), .. })
+        });
+        assert_eq!(server.before_model(), Ok(()));
+        assert!(server.lock().child.is_none(), "External starts nothing");
+        server.shutdown();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        fake.join().unwrap();
+    }
+
+    #[test]
+    fn isolated_external_mode_without_an_address_never_uses_the_default_port() {
+        let temp = TempDir::new().unwrap();
+        let debug = temp.path().join("debug");
+        fs::create_dir_all(&debug).unwrap();
+        let settings_path = debug.join(SETTINGS_FILE);
+        BouncerSettings {
+            start: StartMode::External,
+            url: None,
+            ..BouncerSettings::default()
+        }
+        .save(&settings_path)
+        .unwrap();
+        let server = ModelServer::start(Some(settings_path), layout(&debug));
+        assert_ne!(server.client().unwrap().port(), Some(8770));
+        server.shutdown();
+    }
+
+    #[test]
     fn isolated_model_files_and_process_are_separate_from_the_owner_paths() {
         let temp = TempDir::new().unwrap();
         let owner = temp.path().join("owner");
@@ -4311,6 +4552,148 @@ mod tests {
         assert_eq!(server.install_state(), InstallState::Idle);
         let log = fs::read_to_string(server.status().install_log).expect("log");
         assert!(log.contains("apassy: the install stopped."), "{log}");
+        server.shutdown();
+    }
+
+    /// A fake `uv` whose environment has a `python` that runs `fetch` for the weights.
+    fn fake_uv_with_python(dir: &Path, pip: &str, fetch: &str) -> Host {
+        let bin = dir.join("bin");
+        executable(
+            &bin.join("uv"),
+            &format!(
+                "#!/bin/sh\necho \"fake uv $*\"\ncase \"$1\" in\n  venv) mkdir -p .venv/bin; cat > .venv/bin/python <<'PY'\n#!/bin/sh\n{fetch}\nPY\nchmod 755 .venv/bin/python;;\n  pip) {pip};;\nesac\n"
+            ),
+        );
+        Host {
+            uv_dirs: vec![bin],
+            launch_agents: None,
+            hf_cache: Some(dir.join("hub")),
+        }
+    }
+
+    #[test]
+    fn an_unfinished_package_install_is_never_a_ready_environment() {
+        let dir = TempDir::new().expect("temp dir");
+        let layout = layout(dir.path());
+        executable(&layout.python(), "#!/bin/sh\n");
+        executable(&layout.laya_serve(), "#!/bin/sh\n");
+        assert!(layout.venv_ready());
+        assert!(preflight(&layout).is_ok());
+        fs::write(layout.install_marker(), b"").expect("marker");
+        assert!(!layout.venv_ready(), "a crash during the install");
+        assert!(matches!(
+            preflight(&layout),
+            Err(Problem::NoVenv { .. })
+        ));
+    }
+
+    #[test]
+    fn closing_apassy_during_the_package_install_removes_the_new_environment() {
+        let dir = TempDir::new().expect("temp dir");
+        let started = dir.path().join("started");
+        let pip = format!(
+            "printf '#!/bin/sh\\n' > .venv/bin/laya-serve; chmod 755 .venv/bin/laya-serve; touch '{}'; sleep 30",
+            started.display()
+        );
+        let layout = layout_without_script(dir.path());
+        let server = ModelServer::start_with_host(
+            None,
+            BouncerSettings::default(),
+            layout.clone(),
+            fake_uv_with_python(dir.path(), &pip, ""),
+        );
+        server.install().expect("install");
+        wait_until(Duration::from_secs(10), "pip runs", || started.is_file());
+        assert!(layout.install_running());
+        assert!(layout.python().is_file() && layout.laya_serve().is_file());
+        assert!(!server.status().venv_ready, "the marker wins");
+        server.shutdown();
+        assert!(!server.installer().worker_active, "shutdown waited");
+        assert!(!layout.laya_dir.join(".venv").exists());
+        assert!(!layout.install_running());
+    }
+
+    #[test]
+    fn cancel_during_the_weights_download_keeps_the_environment() {
+        let dir = TempDir::new().expect("temp dir");
+        let layout = layout(dir.path());
+        executable(layout.script.as_deref().expect("script"), "#!/bin/bash\n");
+        let fetch_script = dir.path().join("tools/basemodel").join(FETCH_SCRIPT);
+        fs::write(&fetch_script, "# fake\n").expect("write");
+        let blobs = dir
+            .path()
+            .join("hub")
+            .join(format!("models--{}", BASE_REPO.replace('/', "--")))
+            .join("blobs");
+        fs::create_dir_all(&blobs).expect("blobs");
+        fs::write(blobs.join("done"), b"complete").expect("blob");
+        let fetch = format!(
+            "touch '{}'\nsleep 30",
+            blobs.join("part.incomplete").display()
+        );
+        let server = ModelServer::start_with_host(
+            None,
+            BouncerSettings::default(),
+            layout.clone(),
+            fake_uv_with_python(
+                dir.path(),
+                "printf '#!/bin/sh\\n' > .venv/bin/laya-serve; chmod 755 .venv/bin/laya-serve",
+                &fetch,
+            ),
+        );
+        server.install().expect("install");
+        wait_until(Duration::from_secs(10), "the weights download", || {
+            blobs.join("part.incomplete").is_file()
+        });
+        assert!(matches!(
+            server.install_state(),
+            InstallState::Installing {
+                label: FETCH_LABEL,
+                ..
+            }
+        ));
+        assert!(layout.venv_ready(), "the packages are complete");
+        server.cancel_install();
+        wait_until(Duration::from_secs(10), "the install thread ends", || {
+            !server.installer().worker_active
+        });
+        assert_eq!(server.install_state(), InstallState::Idle);
+        assert!(layout.venv_ready(), "the environment stays");
+        assert!(!blobs.join("part.incomplete").exists(), "partial weights go");
+        assert_eq!(fs::read(blobs.join("done")).expect("blob"), b"complete");
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_full_disk_reads_as_missing_space() {
+        assert_eq!(
+            space_text(INSTALL_NEEDED_BYTES, 1_234_000_000),
+            format!(
+                "Apassy needs 4 GB of free space. This {} has 1.2 GB.",
+                crate::computer!()
+            )
+        );
+        let dir = TempDir::new().expect("temp dir");
+        let server = ModelServer::start_with_host(
+            None,
+            BouncerSettings::default(),
+            layout_without_script(dir.path()),
+            fake_uv_with_python(
+                dir.path(),
+                "echo 'OSError: [Errno 28] No space left on device'; exit 1",
+                "",
+            ),
+        );
+        server.install().expect("install");
+        let InstallState::Failed { reason, .. } = wait_install(&server) else {
+            panic!("{:?}", server.install_state());
+        };
+        assert!(
+            reason.starts_with("Apassy needs 4 GB of free space."),
+            "{reason}"
+        );
+        assert!(!dir.path().join("laya/.venv").exists());
+        assert!(!server.layout.install_running());
         server.shutdown();
     }
 
