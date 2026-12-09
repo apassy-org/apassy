@@ -126,6 +126,31 @@ fn bundle_tools_write_only_to_a_temporary_home() {
     let browser = install::find("helium").unwrap();
     let manifest = install::manifest_path(home, browser);
 
+    // An older Apassy also connected Chromium. The snapshot removes its manifest once.
+    let chromium = home.join(
+        "Library/Application Support/Chromium/NativeMessagingHosts/com.wydrox.apassy.json",
+    );
+    fs::create_dir_all(chromium.parent().unwrap()).unwrap();
+    fs::write(
+        &chromium,
+        install::manifest(Path::new(
+            "/Applications/Old Apassy.app/Contents/MacOS/apassy-browser-host",
+        )),
+    )
+    .unwrap();
+    let status = core.ok(json!({"op":"tools"}));
+    assert!(!chromium.exists());
+    assert_eq!(status["old_chromium"]["path"], json!(chromium));
+    assert_eq!(status["can_open_store"], false);
+    assert!(
+        status["old_chromium"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Chromium")
+    );
+    let activity = core.ok(json!({"op":"tools_activity"}));
+    assert!(activity.as_object().unwrap().contains_key("browser_problem"));
+
     fs::create_dir_all(manifest.parent().unwrap()).unwrap();
     fs::write(&manifest, b"existing manifest").unwrap();
     for op in ["tools_browser_connect", "tools_browser_disconnect"] {
@@ -140,7 +165,17 @@ fn bundle_tools_write_only_to_a_temporary_home() {
         assert_eq!(fs::read(&manifest).unwrap(), b"existing manifest");
     }
     fs::remove_file(&manifest).unwrap();
-    core.ok(json!({"op":"tools_browser_connect","id":"helium"}));
+    // A temporary home never opens a real browser.
+    let connected = core.ok(json!({"op":"tools_browser_connect","id":"helium"}));
+    assert_eq!(connected["store_opened"], false);
+    let store = core.call(json!({"op":"tools_browser_open_store","id":"helium"}));
+    assert_eq!(store["error"]["code"], "unavailable");
+    assert!(
+        store["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(install::STORE_URL)
+    );
     let actual: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     assert_eq!(actual["path"], json!(expected));
     assert_eq!(

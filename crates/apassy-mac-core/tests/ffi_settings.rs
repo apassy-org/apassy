@@ -590,7 +590,9 @@ fn local_model_install_can_fail_retry_and_cancel_without_a_download() {
     let info = mac.ok(json!({"op":"bouncer_install_info"}));
     assert_eq!(info["can_install"], true);
     assert_eq!(info["download_bytes"], 800_000_000);
-    assert!(info["available_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(info["needed_bytes"], 4_000_000_000u64);
+    assert!(info["available_bytes"].as_u64().unwrap() > 4_000_000_000);
+    assert_eq!(info["space_problem"], Value::Null);
     mac.ok(json!({"op":"bouncer_install"}));
     wait_for(|| install() == "failed");
     assert!(!dir.join("laya/.venv").exists());
@@ -608,6 +610,7 @@ fn local_model_install_can_fail_retry_and_cancel_without_a_download() {
     mac.ok(json!({"op":"bouncer_install"}));
     wait_for(|| dir.join("laya/blocked").exists());
     assert_eq!(install(), "installing");
+    assert!(dir.join("laya/.apassy-install-running").exists());
     assert_eq!(mac.ok(json!({"op":"session"}))["state"], "no_vault");
     mac.ok(json!({"op":"bouncer_cancel_install"}));
     wait_for(|| install() == "idle");
@@ -617,8 +620,9 @@ fn local_model_install_can_fail_retry_and_cancel_without_a_download() {
     mac.ok(json!({"op":"bouncer_install"}));
     wait_for(|| install() == "done");
     assert!(dir.join("laya/.venv/bin/laya-serve").is_file());
-    assert_eq!(
-        mac.ok(json!({"op":"bouncer_install_info"}))["can_install"],
-        false
-    );
+    assert!(!dir.join("laya/.apassy-install-running").exists());
+    let info = mac.ok(json!({"op":"bouncer_install_info"}));
+    assert_eq!(info["can_install"], false);
+    assert_eq!(info["installed"]["name"], "Laya base model");
+    assert_eq!(info["needed_bytes"], 1_000_000_000u64);
 }

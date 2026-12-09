@@ -194,21 +194,38 @@ pub(crate) mod autofill {
             .ok()?;
         let mut stdout = child.stdout.take().expect("piped output");
         let deadline = Instant::now() + limit;
+        const MAX_OUTPUT: usize = 256 * 1024;
         if fcntl_setfl(&stdout, OFlags::NONBLOCK).is_ok() {
             let mut output = Vec::new();
             let mut chunk = [0; 4096];
+            // `Some(true)`: more data, `Some(false)`: nothing now, `None`: stop.
+            let mut read = |output: &mut Vec<u8>| match stdout.read(&mut chunk) {
+                Ok(size) if size > 0 && output.len() + size <= MAX_OUTPUT => {
+                    output.extend_from_slice(&chunk[..size]);
+                    Some(true)
+                }
+                Ok(0) => Some(false),
+                Err(err) if err.kind() == ErrorKind::WouldBlock => Some(false),
+                _ => None,
+            };
             while Instant::now() < deadline {
-                match stdout.read(&mut chunk) {
-                    Ok(size) if size > 0 && output.len() + size <= 256 * 1024 => {
-                        output.extend_from_slice(&chunk[..size]);
-                        continue;
-                    }
-                    Ok(0) => {}
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => {}
-                    _ => break,
+                match read(&mut output) {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => break,
                 }
                 match child.try_wait() {
-                    Ok(Some(status)) => return status.success().then_some(output),
+                    Ok(Some(status)) => {
+                        // Data can arrive between the last read and the exit: read
+                        // what is left in the pipe.
+                        loop {
+                            match read(&mut output) {
+                                Some(true) => {}
+                                Some(false) => return status.success().then_some(output),
+                                None => return None,
+                            }
+                        }
+                    }
                     Ok(None) => std::thread::sleep(Duration::from_millis(20)),
                     Err(_) => break,
                 }
@@ -217,6 +234,25 @@ pub(crate) mod autofill {
         let _ = child.kill();
         let _ = child.wait();
         None
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    #[test]
+    fn autofill_probe_reads_output_that_ends_with_the_process() {
+        use std::process::Command;
+        use std::time::Duration;
+
+        // The output arrives at once before the exit, so the poll that sees the exit
+        // must still read it.
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "/bin/sleep 0.1; i=0; while [ $i -lt 400 ]; do echo line-$i; i=$((i+1)); done",
+        ]);
+        let output = command_output(command, Duration::from_secs(5)).expect("output");
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(text.lines().count(), 400);
+        assert_eq!(text.lines().last(), Some("line-399"));
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -270,6 +306,8 @@ mod mac {
         program: Option<PathBuf>,
         prompt: Arc<OwnerPrompt>,
         mutation: Mutex<()>,
+        /// The Chromium manifest of an older Apassy, removed once per run.
+        old_chromium: Mutex<Option<Option<install::OldChromium>>>,
     }
 
     impl ToolsDesk {
@@ -298,6 +336,7 @@ mod mac {
                 program,
                 prompt,
                 mutation: Mutex::new(()),
+                old_chromium: Mutex::new(None),
             }
         }
 
@@ -311,8 +350,26 @@ mod mac {
             .then_some(host)
         }
 
+        /// macOS: an older Apassy also connected Chromium. Its manifest goes, once per
+        /// run, as in egui. `Some` when Apassy found one.
+        fn retire_old_chromium(&self, host: Option<&Path>) -> Option<install::OldChromium> {
+            let home = self.home.as_deref()?;
+            // Only an app bundle cleans up after an older Apassy, as in egui.
+            if host.is_none() {
+                return None;
+            }
+            let mut checked = self
+                .old_chromium
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            checked
+                .get_or_insert_with(|| install::retire_chromium_manifest(home))
+                .clone()
+        }
+
         pub fn snapshot(&self) -> Value {
             let host = self.browser_host();
+            let old_chromium = self.retire_old_chromium(host.as_deref());
             let destination = self.home.as_ref().map(|home| home.join(".local/bin"));
             let links = self.program.as_deref().zip(destination.as_deref());
             let installed = links.is_some_and(|(source, dest)| links_installed(source, dest));
@@ -346,6 +403,12 @@ mod mac {
                     else if self.home.is_none() { Some("Browser setup is unavailable in this session.") }
                     else { None },
                 "browsers": browsers, "store_url": install::STORE_URL,
+                "can_open_store": self.device_settings,
+                "old_chromium": old_chromium.map(|old| json!({
+                    "text": install::CHROMIUM_UNSUPPORTED,
+                    "path": old.path,
+                    "error": old.error,
+                })),
                 "profiles": profiles, "profiles_unavailable": profiles_unavailable,
             })
         }
@@ -367,6 +430,7 @@ mod mac {
                 "cli_sessions": sessions,
                 "cli_problem": host.cli.problem,
                 "last_request_seconds": host.browser.last_seen.map(|seen| seen.elapsed().as_secs()),
+                "browser_problem": host.browser.problem,
                 "untrusted": self.device_settings.then_some(host.browser.unsafe_instance.as_ref())
                     .flatten().filter(|identity| identity.valid()).map(instance),
                 "can_trust": self.device_settings && epoch.is_some(),
@@ -411,6 +475,32 @@ mod mac {
             host.cli.sessions.clear();
             host.cli.issued = None;
             (host.waker)(Topic::Tools);
+        }
+
+        /// Connect, then open the store page in that browser for "Add to Chrome", as egui
+        /// does. Only the installed app in the real home opens a browser. `true`: the
+        /// page opened.
+        pub fn browser_connect(&self, id: &str) -> ModelResult<bool> {
+            self.browser_change(id, true)?;
+            Ok(self.open_store(id).is_ok())
+        }
+
+        /// Open the store page of the extension in the browser `id`.
+        pub fn open_store(&self, id: &str) -> ModelResult<()> {
+            let browser =
+                install::find(id).ok_or_else(|| error("invalid_input", "Select a browser."))?;
+            if !self.device_settings {
+                return Err(error(
+                    "unavailable",
+                    format!("Open {} in {} and click Add to Chrome.", install::STORE_URL, browser.name),
+                ));
+            }
+            install::open_store_page(browser).map_err(|_| {
+                error(
+                    "unavailable",
+                    format!("{} did not open. Open {} in it.", browser.name, install::STORE_URL),
+                )
+            })
         }
 
         pub fn browser_change(&self, id: &str, connect: bool) -> ModelResult<()> {

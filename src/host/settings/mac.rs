@@ -587,10 +587,14 @@ impl SettingsDesk {
         let status = server.status();
         let log = &status.install_log;
         let has_log = server.model_log_exists();
+        let space_problem = server.space_problem();
         Ok(json!({
-            "can_install": can_install(&status),
+            "can_install": can_install(&status) && space_problem.is_none(),
             "download_bytes": 800_000_000u64,
+            "needed_bytes": server.install_needed_bytes(),
             "available_bytes": server.disk_available(),
+            "space_problem": space_problem,
+            "installed": server.installed_model().map(|(name, bytes)| json!({"name": name, "bytes": bytes})),
             "log": has_log.then_some(log),
             "detail": if !status.settings.start.managed() || status.remote { None }
                 else if status.script_dir.is_none() { Some("The app package does not include the model installer.") }
@@ -600,7 +604,13 @@ impl SettingsDesk {
     }
 
     pub fn model_install(&self, host: &Mutex<Host>, cancel: bool) -> ModelResult<()> {
-        let _mutation = self.begin_mutation()?;
+        // Cancel only asks the install thread to stop. It also works while a backup or
+        // a restore runs.
+        let _mutation = if cancel {
+            None
+        } else {
+            Some(self.begin_mutation()?)
+        };
         let (server, wake) = {
             let host = lock(host)?;
             (model_server(&host)?, Arc::clone(&host.waker))
@@ -787,10 +797,21 @@ fn install_view(state: &InstallState, cancelling: bool) -> Value {
         InstallState::Installing {
             step, of, label, ..
         } => {
-            json!({"state": "installing", "step": step, "total": of, "label": label})
+            json!({"state": "installing", "step": step, "total": of, "label": step_text(label)})
         }
         InstallState::Done => json!({"state": "done"}),
         InstallState::Failed { reason, .. } => json!({"state": "failed", "reason": reason}),
+    }
+}
+
+/// The words of an install step in the Mac app.
+fn step_text(label: &str) -> &'static str {
+    match label {
+        "Create the Python environment" => "Preparing Python",
+        "Install Laya" => "Installing the model server",
+        "Install the base-model packages" => "Installing the model packages",
+        crate::broker::model_server::FETCH_LABEL => "Downloading the model weights",
+        _ => "Preparing",
     }
 }
 
