@@ -62,14 +62,22 @@ unless specified below.
 | `sync_off` | `vault, delete_copy, attempt` of the check | `{attempt}` |
 | `sync_choice` (read) | `vault` | `{kind: departed\|refused\|damaged\|deleted\|move, device, at, token, options:[merge\|replace\|again\|finish\|undo]}` or `null` |
 | `sync_resolve` | `vault, token, option` | `{attempt}`; `token` = opaque ID of store, version and head that Rust keeps; a different head → `changed` |
-| `sync_cancel` (read) | `attempt` | `{}`; cancel before the final step. An old or completed attempt has no effect. |
+| `sync_cancel` (read) | `attempt` | `{}`; sets the cancel flag of the attempt and ends its waiting owner check. It does not wait for the work. An unknown, old or finished attempt has no effect. |
 | `sync_retry` | `vault` | `{}`; wakes feed and worker |
 | `sync_conflicts` (read) | none | `{copies:[{id,name,original:{id,name}\|null}]}` of the open vault; from `OwnerSession::conflict_copies()` |
 
-A cancelled attempt ends with `failed` and error code `cancelled`. A running provider
-call can finish before the attempt ends. After the registry commit or the start of
-deletion, the attempt reports its actual result. A plain relay link can turn off.
-Turn sync on again to use Apassy Connect.
+A cancel before the registry commit (or, at Turn Off, before the delete request is
+sent) ends the attempt with `failed` and error code `cancelled`. The list entry, the
+old place and its state file stay as they were, and staged files are removed. A
+provider call that runs cannot be interrupted: the attempt stays `working` until the
+call returns or its time limit ends. A cancel after the commit or after the delete
+request was sent is too late: the attempt ends with its actual result, never
+`cancelled`.
+
+The `connect` place has `available: false` and `reason: relay` for a vault that syncs
+through its own server. `sync_on` with `place: connect` then fails with `unavailable`
+and the text "This vault syncs through your own server. Turn sync off first, then turn
+on Apassy Connect." Turn Off and then Apassy Connect merge by vault ID.
 
 A damaged-copy replacement checks the copy again before it writes. The copy can
 change between that check and the write. A departed or refused copy permits only
