@@ -483,16 +483,27 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
                     Error::new("changed", "The synced copy changed. Review it again.")
                 })?;
             state.start(host, target, "resolve", move |job| {
-                refused::resolve(
+                let result = refused::resolve(
                     &job.host,
                     &job.target,
                     &choice,
                     &request.option,
                     &job.cancel,
                     |action| job.owner(action),
-                )?;
-                let mut desk = lock(&job.shared);
-                desk.choice = None;
+                );
+                // A token whose copy changed is never accepted again: the owner reviews
+                // the copy as it is now.
+                if result.as_ref().is_ok() || result.as_ref().is_err_and(|e| e.code == "changed") {
+                    let mut desk = lock(&job.shared);
+                    if desk
+                        .choice
+                        .as_ref()
+                        .is_some_and(|(_, shown)| shown.matches_token(&request.token))
+                    {
+                        desk.choice = None;
+                    }
+                }
+                result?;
                 Ok(Done::default())
             })
         }
