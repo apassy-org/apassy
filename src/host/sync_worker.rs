@@ -1556,6 +1556,11 @@ impl SyncWorker {
         lock(&self.shared.out).statuses.remove(id);
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_event_for_test(&self, event: SyncEvent) {
+        lock(&self.shared.out).push(event);
+    }
+
     /// Take the events since the last call.
     // moves into Host in S1
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]

@@ -7,7 +7,7 @@ use apassy::host::owner_prompt::OwnerPrompt;
 use apassy::host::sync::SyncFlow;
 use apassy::host::sync::controls::{self, ActionCancel, OffCheck, Places, Target};
 use apassy::host::sync::refused::{self, Choice};
-use apassy::host::{Host, devices};
+use apassy::host::{Host, devices, sync::notices::ShareNotice};
 use serde::Deserialize;
 
 use super::super::{Context, Error, Passphrase, Reply, Result, parse};
@@ -378,24 +378,7 @@ fn target(host: &Mutex<Host>, vault: &str) -> Result<Target> {
 
 pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str) -> Result<Reply> {
     match op {
-        "sync" => {
-            let host = crate::lock_host(host)?;
-            let current = controls::open_vault_id(&host);
-            let Reply::Json(mut snapshot) = wire(devices::sync(&host))? else {
-                return Err(Error::internal());
-            };
-            if let Some(vaults) = snapshot["vaults"].as_array_mut() {
-                for row in vaults {
-                    if matches!(row["kind"].as_str(), Some("relay" | "connect")) {
-                        row["can_sync_now"] = (current.is_some()
-                            && row["id"].as_str() == current
-                            && row["status"].as_str() != Some("store_deleted"))
-                        .into();
-                    }
-                }
-            }
-            Ok(Reply::Json(snapshot))
-        }
+        "sync" => snapshot(&*crate::lock_host(host)?),
         "sync_now" => {
             let request: Vault = parse(input)?;
             controls::sync_now(host, &request.vault)?;
@@ -538,4 +521,49 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
         "sync_conflicts" => wire(controls::conflicts(&*crate::lock_host(host)?)?),
         _ => Err(Error::invalid_input()),
     }
+}
+
+fn snapshot(host: &Host) -> Result<Reply> {
+    let mut value = serde_json::to_value(devices::sync(host)).map_err(|_| Error::internal())?;
+    if let Some(rows) = value["vaults"].as_array_mut() {
+        for row in rows {
+            let Some(notice) = row["id"]
+                .as_str()
+                .and_then(|id| host.sync_notices().get(id))
+            else {
+                continue;
+            };
+            if let Some(share) = notice.share {
+                row["tag"] = "Shared vault".into();
+                let text = match share {
+                    ShareNotice::Checking => Some("Checking who shares this vault…"),
+                    ShareNotice::Waiting => {
+                        Some("Waiting for a device of a person who shares this vault.")
+                    }
+                    ShareNotice::Ended => Some("Sharing ended. This vault stays on this Mac."),
+                    ShareNotice::Shared => None,
+                };
+                if let Some(text) = text {
+                    row["text"] = text.into();
+                }
+            } else if row["status"] == "up_to_date"
+                && let Some(failure) = &notice.failure
+            {
+                row["text"] = failure.as_str().into();
+            }
+        }
+    }
+    // Sync Now for a relay or Connect vault needs its unlocked session.
+    let current = controls::open_vault_id(host);
+    if let Some(rows) = value["vaults"].as_array_mut() {
+        for row in rows {
+            if matches!(row["kind"].as_str(), Some("relay" | "connect")) {
+                row["can_sync_now"] = (current.is_some()
+                    && row["id"].as_str() == current
+                    && row["status"].as_str() != Some("store_deleted"))
+                .into();
+            }
+        }
+    }
+    Ok(Reply::Json(value))
 }

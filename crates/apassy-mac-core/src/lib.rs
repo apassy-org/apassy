@@ -174,15 +174,24 @@ impl Drop for MacCore {
         }
         // The FFI calls and the poller have stopped. A worker can still own a
         // reference, so take the mutex if exclusive access is unavailable.
-        if let Some(host) = Arc::get_mut(&mut self.host) {
-            host.get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .shutdown();
+        let feed = if let Some(host) = Arc::get_mut(&mut self.host) {
+            let host = host
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let feed = host.stop_account_feed();
+            host.shutdown();
+            feed
         } else {
-            self.host
+            let mut host = self
+                .host
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .shutdown();
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let feed = host.stop_account_feed();
+            host.shutdown();
+            feed
+        };
+        if let Some(feed) = feed {
+            let _ = feed.join();
         }
     }
 }
