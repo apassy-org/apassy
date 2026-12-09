@@ -1102,7 +1102,7 @@ fn joined_store(store: &StoreStatus, title: String, checking: &[String]) -> Othe
 
 pub(crate) use crate::host::connect_account::shared::HeadChecks;
 #[cfg(test)]
-pub(crate) use crate::host::connect_account::shared::{CHECK_FIRST, CHECK_QUIET};
+pub(crate) use crate::host::connect_account::shared::CHECK_QUIET;
 
 // ---- The vault build: the worker and the owner checks. ----
 
