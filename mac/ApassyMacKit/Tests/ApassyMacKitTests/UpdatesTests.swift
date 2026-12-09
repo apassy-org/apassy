@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import ApassyMacKit
 
@@ -59,6 +60,63 @@ struct UpdatesTests {
         #expect(model.status?.state == .restarting)
         let session = try await core.session()
         #expect(session.state == .locked)
+    }
+
+    @Test(arguments: [true, false])
+    func aSheetBlocksManualRestartBeforePreparationOrCommit(openBeforePrepare: Bool) async throws {
+        let fake = FakeTransport(state: .unlocked)
+        await fake.useUpdatesFixture(.ready)
+        let reason = "Close the open sheet first. Then restart."
+        let block = RestartBlock(openBeforePrepare ? reason : nil)
+        let steps = Mutex<[String]>([])
+        await fake.registerCallGate(op: "updates_restart") { _, data in
+            let request = try JSONDecoder().decode(UpdatesRequest.self, from: data)
+            if let step = request.step { steps.withLock { $0.append(step) } }
+            if request.step == "prepare" {
+                await MainActor.run { block.reason = reason }
+            }
+            return nil
+        }
+        let core = MacCore(transport: fake)
+        let model = UpdatesModel(core: core, quit: { Issue.record("Unexpected quit") }, restartBlock: { block.reason })
+        await model.load()
+        await model.restart()
+        #expect(steps.withLock { $0 } == (openBeforePrepare ? [] : ["prepare", "cancel"]))
+        #expect(model.failure == reason)
+        #expect(model.status?.state == .ready)
+        #expect(try await core.session().state == .unlocked)
+    }
+
+    @Test func unsavedChangesBlockManualRestart() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        await fake.useUpdatesFixture(.ready)
+        await fake.registerCallGate(op: "updates_restart") { _, _ in
+            Issue.record("Unexpected restart request")
+            return nil
+        }
+        let reason = "Save or close the open edit first. Then restart."
+        let core = MacCore(transport: fake)
+        let model = UpdatesModel(core: core, quit: { Issue.record("Unexpected quit") }, restartBlock: { reason })
+        await model.load()
+        await model.restart()
+        #expect(model.failure == reason)
+        #expect(try await core.session().state == .unlocked)
+    }
+
+    @Test func aFailedCheckDoesNotHideTheReadyStageFromTheRestartPolicy() async {
+        let fake = FakeTransport(state: .locked)
+        await fake.useUpdatesFixture(.ready, failedCheck: true)
+        var quits = 0
+        let model = UpdatesModel(core: MacCore(transport: fake), quit: { quits += 1 })
+        await model.load()
+        #expect(model.status?.error == "The last check failed: No connection.")
+        await model.considerAutomaticRestart(sampleBusy: { false }, holdInput: { _ in })
+        #expect(quits == 1)
+    }
+
+    @MainActor private final class RestartBlock {
+        var reason: String?
+        init(_ reason: String?) { self.reason = reason }
     }
 
     @Test func secondBusySampleCancelsAutomaticRestart() async {

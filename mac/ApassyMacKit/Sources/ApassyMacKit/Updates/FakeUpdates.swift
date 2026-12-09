@@ -5,22 +5,36 @@ extension FakeTransport {
     static let updatesHandlers: [String: Handler] = updatesFixture(.disabled)
 
     /// Use one independent fake state for each preview or test.
-    public func useUpdatesFixture(_ phase: UpdateStatus.Phase, blocked: Bool = false) {
-        for (name, handler) in Self.updatesFixture(phase, blocked: blocked) {
+    public func useUpdatesFixture(
+        _ phase: UpdateStatus.Phase, blocked: Bool = false, failedCheck: Bool = false, lastInstallOK: Bool? = nil,
+        restartProblem: String? = nil
+    ) {
+        for (name, handler) in Self.updatesFixture(
+            phase, blocked: blocked, failedCheck: failedCheck, lastInstallOK: lastInstallOK,
+            restartProblem: restartProblem
+        ) {
             register(op: name, handler: handler)
         }
     }
 
-    private static func updatesFixture(_ phase: UpdateStatus.Phase, blocked: Bool = false) -> [String: Handler] {
+    private static func updatesFixture(
+        _ phase: UpdateStatus.Phase, blocked: Bool = false, failedCheck: Bool = false, lastInstallOK: Bool? = nil,
+        restartProblem: String? = nil
+    ) -> [String: Handler] {
         let state = Mutex(UpdateStatus(
             enabled: phase != .disabled, version: "0.5.23", build: "abcdef0", buildDate: 1_798_000_000,
             state: phase, autoCheck: true, autoInstall: true,
             lastCheck: 1_798_000_100, lastResult: phase == .idle ? "Apassy 0.5.23 is up to date." : nil,
-            lastInstall: nil, offeredVersion: "0.5.24",
+            lastInstall: lastInstallOK.map { ok in
+                .init(at: 1_798_000_000, ok: ok, message: ok ? "Apassy is updated to 0.5.23." : "The installer could not replace Apassy.")
+            }, showInstallReport: lastInstallOK != nil, restartProblem: restartProblem,
+            showRestartProblem: restartProblem != nil,
+            minimumMacos: phase == .requiresMacos ? "26" : nil, offeredVersion: "0.5.24",
             blocked: blocked ? "This copy of Apassy has no Developer ID signature." : nil,
             received: 38_000_000, total: 110_000_000,
             showBanner: phase == .ready || phase == .image, canRestart: phase == .ready,
-            retryDownload: phase == .error, error: phase == .error ? "Apassy could not download the update." : nil,
+            retryDownload: phase == .error, error: failedCheck ? "The last check failed: No connection." :
+                (phase == .error ? "Apassy could not download the update." : nil),
             changelogURL: URL(string: "https://apassy.wyderka.cc/changelog")!,
             downloadURL: URL(string: "https://apassy.wyderka.cc/#download")!
         ))
@@ -34,7 +48,9 @@ extension FakeTransport {
                 case "updates_set":
                     if let value = request.autoCheck { $0.autoCheck = value }
                     if let value = request.autoInstall { $0.autoInstall = value }
-                case "updates_later": $0.showBanner = false
+                case "updates_later":
+                    $0.showBanner = false
+                    $0.showInstallReport = false
                 case "updates_check":
                     $0.state = .checking
                     $0.error = nil

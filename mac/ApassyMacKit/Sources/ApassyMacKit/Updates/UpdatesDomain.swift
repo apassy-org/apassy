@@ -16,6 +16,7 @@ public enum UpdatesDomain {
 public struct UpdateStatus: Codable, Equatable, Sendable {
     public enum Phase: String, Codable, CaseIterable, Sendable {
         case disabled, idle, checking, available, downloading, verifying, ready, image, restarting, error
+        case requiresMacos = "requires_macos"
     }
 
     public struct InstallReport: Codable, Equatable, Sendable {
@@ -34,6 +35,10 @@ public struct UpdateStatus: Codable, Equatable, Sendable {
     public let lastCheck: TimeInterval?
     public let lastResult: String?
     public let lastInstall: InstallReport?
+    public var showInstallReport: Bool
+    public var restartProblem: String?
+    public var showRestartProblem: Bool
+    public let minimumMacos: String?
     public var offeredVersion: String?
     public let blocked: String?
     public let received: UInt64?
@@ -53,6 +58,10 @@ public struct UpdateStatus: Codable, Equatable, Sendable {
         case lastCheck = "last_check"
         case lastResult = "last_result"
         case lastInstall = "last_install"
+        case showInstallReport = "show_install_report"
+        case restartProblem = "restart_problem"
+        case showRestartProblem = "show_restart_problem"
+        case minimumMacos = "minimum_macos"
         case offeredVersion = "offered_version"
         case showBanner = "show_banner"
         case canRestart = "can_restart"
@@ -127,13 +136,22 @@ public final class UpdatesModel {
 
     @ObservationIgnored private let core: MacCore
     @ObservationIgnored private let quit: @MainActor () -> Void
+    @ObservationIgnored private let restartBlock: @MainActor () -> String?
+    @ObservationIgnored private let holdInput: @MainActor (Bool) -> Void
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
     @ObservationIgnored private var read = 0
     @ObservationIgnored private var askedToQuit = false
 
-    public init(core: MacCore, quit: @escaping @MainActor () -> Void = { requestQuit() }) {
+    public init(
+        core: MacCore,
+        quit: @escaping @MainActor () -> Void = { requestQuit() },
+        restartBlock: @escaping @MainActor () -> String? = { nil },
+        holdInput: @escaping @MainActor (Bool) -> Void = { _ in }
+    ) {
         self.core = core
         self.quit = quit
+        self.restartBlock = restartBlock
+        self.holdInput = holdInput
     }
 
     public func receive(_ event: CoreEvent) {
@@ -185,7 +203,7 @@ public final class UpdatesModel {
     }
 
     public func restart() async {
-        await restart(automatic: false, sampleBusy: { nil }, holdInput: { _ in })
+        await restart(automatic: false, sampleBusy: { nil }, holdInput: { holdInput($0) })
     }
 
     /// The caller samples on the main actor again after Rust verifies the staged app.
@@ -194,7 +212,7 @@ public final class UpdatesModel {
         sampleBusy: @MainActor () -> Bool?, holdInput: @MainActor (Bool) -> Void
     ) async {
         guard !working, !askedToQuit, let status, status.state == .ready,
-              status.autoInstall, status.canRestart, status.error == nil else { return }
+              status.autoInstall, status.canRestart, status.restartProblem == nil else { return }
         await restart(automatic: true, sampleBusy: sampleBusy, holdInput: holdInput)
     }
 
@@ -205,42 +223,48 @@ public final class UpdatesModel {
         working = true
         failure = nil
         defer { working = false }
+        if let reason = restartBlock() {
+            if !automatic { failure = reason }
+            return
+        }
         do {
             if automatic {
                 let allowed = try await core.reportUpdateBusy(sampleBusy())
                 guard allowed, sampleBusy() == false else { return }
             }
             let ticket = try await core.prepareUpdate(automatic: automatic)
-            if automatic {
-                let busy = sampleBusy()
-                guard busy == false else {
-                    _ = try? await core.reportUpdateBusy(busy)
-                    try? await core.finishUpdate(ticket, commit: false)
-                    return
-                }
-                holdInput(true)
-                defer { holdInput(false) }
-                do {
-                    let allowed = try await core.reportUpdateBusy(busy)
+            let busy = sampleBusy()
+            if automatic, busy != false {
+                _ = try? await core.reportUpdateBusy(busy)
+                try await core.finishUpdate(ticket, commit: false)
+                return
+            }
+            holdInput(true)
+            defer { holdInput(false) }
+            do {
+                if automatic {
+                    let allowed = try await core.reportUpdateBusy(false)
                     guard allowed else {
                         try await core.finishUpdate(ticket, commit: false)
                         return
                     }
-                    try await core.finishUpdate(ticket, commit: true)
-                    await load()
-                } catch {
-                    try? await core.finishUpdate(ticket, commit: false)
-                    throw error
                 }
-                return
+                if let reason = restartBlock() {
+                    try await core.finishUpdate(ticket, commit: false)
+                    if !automatic { failure = reason }
+                    return
+                }
+                try await core.finishUpdate(ticket, commit: true)
+                await load()
+            } catch {
+                try? await core.finishUpdate(ticket, commit: false)
+                throw error
             }
-            try await core.finishUpdate(ticket, commit: true)
-            await load()
         } catch {
-            if !Task.isCancelled, !automatic {
+            await load()
+            if !Task.isCancelled, !automatic, status?.restartProblem == nil {
                 failure = message(for: error)
             }
-            await load()
         }
     }
 

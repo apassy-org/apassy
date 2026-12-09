@@ -1,20 +1,24 @@
 import AppKit
 import ApassyMacKit
+import Observation
 
 /// Samples work that can still be active while the vault is locked.
 @MainActor
 final class UpdateActivity {
     private let session: SessionModel
     private var panelOpen = false
-    private var holdInput = false
+    var holdInput = false
     private var editedWindows: Set<Int> = []
+    private var lastSession: Session?
+    private var stopped = false
     private var monitor: Any?
     private var panelTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var textTask: Task<Void, Never>?
 
-    init(context: DomainContext, updates: UpdatesModel) {
+    init(context: DomainContext) {
         session = context.session
+        watchSession()
         let presence = context.panelPresence.subscribe()
         panelTask = Task { [weak self] in
             for await event in presence {
@@ -42,6 +46,9 @@ final class UpdateActivity {
             }
             return discard ? nil : event
         }
+    }
+
+    func watch(_ updates: UpdatesModel) {
         pollTask = Task { [weak self, weak updates] in
             await updates?.load()
             while !Task.isCancelled {
@@ -58,6 +65,7 @@ final class UpdateActivity {
     }
 
     func stop() {
+        stopped = true
         panelTask?.cancel()
         textTask?.cancel()
         pollTask?.cancel()
@@ -67,6 +75,7 @@ final class UpdateActivity {
     }
 
     private func noteEdit() {
+        refreshEdits()
         guard session.session?.state == .locked,
               let window = NSApp.keyWindow,
               let editor = window.firstResponder as? NSTextView, editor.isFieldEditor else { return }
@@ -74,15 +83,45 @@ final class UpdateActivity {
         editedWindows.insert(window.windowNumber)
     }
 
-    private func sampleBusy() -> Bool? {
-        let windows = NSApp.windows
-        editedWindows.formIntersection(windows.map(\.windowNumber))
-        if session.session?.state == .unlocked { editedWindows.removeAll() }
-        guard let state = session.session?.state, state != .unknown else { return nil }
-        let hasSheetOrPanel = windows.contains { window in
-            window.attachedSheet != nil || (window.isVisible && (window.isSheet || window is NSPanel))
+    private func watchSession() {
+        guard !stopped else { return }
+        withObservationTracking {
+            refreshEdits()
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.watchSession() }
         }
-        return state != .locked || session.isWorking || panelOpen || !editedWindows.isEmpty
-            || NSApp.modalWindow != nil || hasSheetOrPanel
+    }
+
+    private func refreshEdits() {
+        let current = session.session
+        if current?.state != lastSession?.state || current?.vault != lastSession?.vault {
+            editedWindows.removeAll()
+        }
+        lastSession = current
+        // A hidden window (Hide Apassy) keeps its typed text, so only a removed window clears its flag.
+        editedWindows.formIntersection(NSApp.windows.map(\.windowNumber))
+    }
+
+    func restartBlock() -> String? {
+        refreshEdits()
+        let windows = NSApp.windows
+        if NSApp.modalWindow != nil || windows.contains(where: { $0.attachedSheet != nil }) {
+            return "Close the open sheet first. Then restart."
+        }
+        if panelOpen {
+            return "Close the open request first. Then restart."
+        }
+        if !editedWindows.isEmpty || windows.contains(where: { $0.isVisible && $0.isDocumentEdited }) {
+            return "Save or close the open edit first. Then restart."
+        }
+        return nil
+    }
+
+    private func sampleBusy() -> Bool? {
+        guard let state = session.session?.state, state != .unknown else { return nil }
+        let hasSheetOrPanel = NSApp.windows.contains { window in
+            window.isVisible && (window.isSheet || window is NSPanel)
+        }
+        return state != .locked || session.isWorking || restartBlock() != nil || hasSheetOrPanel
     }
 }
