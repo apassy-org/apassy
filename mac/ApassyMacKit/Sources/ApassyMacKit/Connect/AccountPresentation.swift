@@ -83,7 +83,8 @@ public extension AccountPlan {
         case "none": return .init(text: "Choose a plan to sync through Apassy Connect.", action: canBuy ? .choosePlan : nil)
         case "pending": return .init(text: "Waiting for the payment.", action: .reopenPayment)
         case "active", "trialing":
-            return .init(text: status == "active" ? "Active" : "Trial", action: canManage ? .manageBilling : nil)
+            return .init(text: status == "active" ? "Active" : "Trial",
+                         instruction: text.map { AccountText.plain($0) }, action: canManage ? .manageBilling : nil)
         case "past_due":
             let instruction = date.map { "Update the payment method by \($0)." } ?? "Update the payment method."
             return .init(text: "The payment failed.", instruction: instruction, action: canManage ? .manageBilling : nil)
@@ -95,6 +96,19 @@ public extension AccountPlan {
             return .init(text: "Sync is paused.", instruction: instruction, action: canManage ? .manageBilling : nil)
         default:
             return text.map { .init(text: AccountText.plain($0)) }
+        }
+    }
+}
+
+public extension AccountFlow {
+    var waitingChangeWarning: String? {
+        guard let waitingChangeVault else { return nil }
+        let name = AccountText.plain(waitingChangeVault)
+        let count = waitingChangeCount ?? 1
+        switch count {
+        case 0, 1: return "The latest changes of “\(name)” are only on this Mac."
+        case 2: return "The latest changes of “\(name)” and 1 other vault are only on this Mac."
+        default: return "The latest changes of “\(name)” and \(count - 1) other vaults are only on this Mac."
         }
     }
 }

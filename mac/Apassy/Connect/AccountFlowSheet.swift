@@ -6,10 +6,10 @@ struct AccountFlowSheet: View {
     let model: ConnectModel
     let sheet: AccountSheet
     let openVault: (any OpenVaultPresenting)?
-    var simulated = ConnectRoot.simulated
+    let simulated: Bool
 
-    @State private var name = NSFullUserName()
-    @State private var device = Host.current().localizedName ?? "Mac"
+    @State private var name: String
+    @State private var device: String
     @State private var accountID = ""
     @State private var pastedCode = ""
     @State private var recoveryCode = ""
@@ -18,6 +18,19 @@ struct AccountFlowSheet: View {
     @State private var selectedInterval: String?
     @State private var savedCode = false
     @FocusState private var focus: Field?
+
+    init(
+        model: ConnectModel, sheet: AccountSheet, openVault: (any OpenVaultPresenting)?,
+        simulated: Bool = ConnectRoot.simulated,
+        accountName: String = NSFullUserName(), deviceName: String = Host.current().localizedName ?? "Mac"
+    ) {
+        self.model = model
+        self.sheet = sheet
+        self.openVault = openVault
+        self.simulated = simulated
+        _name = State(initialValue: accountName)
+        _device = State(initialValue: deviceName)
+    }
 
     private enum Field { case name, device, accountID, code }
 
@@ -41,7 +54,7 @@ struct AccountFlowSheet: View {
         case .signOut: return "Sign Out of This Mac?"
         case .newCode: return "Make a New Recovery Code?"
         case .delete: return "Delete Account?"
-        case .forget: return "Forget Account?"
+        case .forget: return model.isForgettingOldAccount ? "Forget and Add Again?" : "Forget Account?"
         }
     }
 
@@ -75,6 +88,10 @@ struct AccountFlowSheet: View {
         .frame(width: DS.sheet)
         .onAppear { focus = initialFocus }
         .onDisappear { eraseSecrets() }
+        .onExitCommand {
+            eraseSecrets()
+            model.dismissSheetFromWindow()
+        }
         .task(id: showCode ? flow?.attempt : nil) { await readRecoveryCode() }
         .onChange(of: flow?.step) { _, step in
             if step != "show_code" { eraseSecrets() }
@@ -89,16 +106,8 @@ struct AccountFlowSheet: View {
     private var contentLayout: some View {
         VStack(alignment: .leading, spacing: DS.s3) {
             content
-            if sheet == .signOut, let vault = flow?.waitingChangeVault {
-                let name = AccountText.plain(vault)
-                let others = (flow?.waitingChangeCount ?? 1)
-                let names = switch others {
-                case 0, 1: "“\(name)”"
-                case 2: "“\(name)” and 1 other vault"
-                default: "“\(name)” and \(others - 1) other vaults"
-                }
-                Text("The latest changes of \(names) are only on this Mac.")
-                    .foregroundStyle(Color.productionText)
+            if sheet == .signOut, let warning = flow?.waitingChangeWarning {
+                Text(warning).foregroundStyle(Color.productionText)
             }
             if let message = model.message {
                 DeviceFeedback(text: message)
@@ -124,13 +133,13 @@ struct AccountFlowSheet: View {
         } else {
             switch sheet {
             case .create:
-                TextField("Your name", text: $name).focused($focus, equals: .name)
+                field("Your name", text: $name, focus: .name)
                 deviceField
             case .join:
                 joinContent
             case .recover:
                 Text("Use this only if no device of the account is left.")
-                TextField("Account ID", text: $accountID).focused($focus, equals: .accountID)
+                field("Account ID", text: $accountID, focus: .accountID)
                 codeField("Recovery code")
                 deviceField
                 Text("Your other devices lose access. The copies at Apassy Connect are deleted. The vaults on your devices stay. Your plan stays.")
@@ -173,6 +182,7 @@ struct AccountFlowSheet: View {
                     .foregroundStyle(Color.productionText)
             case .forget:
                 Text("Apassy removes the account from this Mac. Vaults stay here.")
+                if model.isForgettingOldAccount { Text("Then add this Mac to the account again.") }
             }
         }
     }
@@ -207,8 +217,6 @@ struct AccountFlowSheet: View {
             ProgressView(savedCode ? "Saving…" : "Opening the recovery code…").controlSize(.small)
         } else {
             Text("It recovers the account if every device is lost. It is shown once. Save it and the account ID in another password manager.")
-            wordGrid(recoveryCode.split(whereSeparator: \.isWhitespace).map(String.init), numbered: true)
-                .privacySensitive()
             if let id = model.snapshot?.accountId {
                 LabeledContent("Account ID", value: AccountText.plain(id))
             }
@@ -218,15 +226,18 @@ struct AccountFlowSheet: View {
                     Button("Copy Account ID") { AccountClipboard.copy(id) }
                 }
             }
-        }
-        if let copies = flow?.deletedCopies, copies > 0 {
-            Text(copies == 1 ? "1 vault must sync again." : "\(copies) vaults must sync again.")
-                .foregroundStyle(.secondary)
+            if let copies = flow?.deletedCopies, copies > 0 {
+                Text(copies == 1 ? "1 vault must sync again." : "\(copies) vaults must sync again.")
+                    .foregroundStyle(.secondary)
+            }
+            wordGrid(recoveryCode.split(whereSeparator: \.isWhitespace).map(String.init), numbered: true)
+                .privacySensitive()
         }
     }
 
     private func wordGrid(_ words: [String], numbered: Bool) -> some View {
-        let columns = [GridItem(.adaptive(minimum: 112), spacing: DS.s2, alignment: .leading)]
+        let minimum: CGFloat = numbered ? 96 : 128
+        let columns = [GridItem(.adaptive(minimum: minimum), spacing: DS.s2, alignment: .leading)]
         return LazyVGrid(columns: columns, alignment: .leading, spacing: DS.s2) {
             ForEach(words.indices, id: \.self) { index in
                 let word = AccountText.plain(words[index])
@@ -243,19 +254,31 @@ struct AccountFlowSheet: View {
     }
 
     private var deviceField: some View {
-        TextField("Name of this Mac", text: $device).focused($focus, equals: .device)
+        field("Name of this Mac", text: $device, focus: .device)
+    }
+
+    private func field(_ label: String, text: Binding<String>, focus field: Field) -> some View {
+        VStack(alignment: .leading, spacing: DS.s1) {
+            Text(label).font(.callout).foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField("", text: text)
+                .accessibilityLabel(label)
+                .focused($focus, equals: field)
+        }
     }
 
     private func codeField(_ label: String) -> some View {
-        HStack {
-            SecureField(label, text: $pastedCode)
-                .accessibilityLabel(label)
-                .focused($focus, equals: .code)
-                .privacySensitive()
-            Button("Paste Code") {
-                if let value = NSPasteboard.general.string(forType: .string) { pastedCode = value }
+        VStack(alignment: .leading, spacing: DS.s1) {
+            Text(label).font(.callout).foregroundStyle(.secondary).accessibilityHidden(true)
+            HStack {
+                SecureField("", text: $pastedCode)
+                    .accessibilityLabel(label)
+                    .focused($focus, equals: .code)
+                    .privacySensitive()
+                Button("Paste Code") {
+                    if let value = NSPasteboard.general.string(forType: .string) { pastedCode = value }
+                }
+                .help("Paste the full code, including all lines.")
             }
-            .help("Paste the full code, including all lines.")
         }
     }
 
@@ -302,17 +325,19 @@ struct AccountFlowSheet: View {
         case (.delete, "conflict"), (.delete, "group_not_empty"):
             text = "Other people use this account. Remove the other people first."
         case (_, "cancelled"):
-            text = "The action stopped. Start again in Account."
+            text = "The action stopped. Try again."
         case (_, "changed"):
-            text = "The account changed during the check. Start again in Account."
+            text = "The account changed during the check. Try again."
         case (_, "invalid_input"):
             text = "Apassy could not use the information you entered. Check it and try again."
+        case (.plans, "invalid_url"):
+            text = "Apassy could not open the payment page. Close this and choose the plan again."
         case (_, "invalid_url"):
             text = "Apassy could not open the page. Try again."
         case (_, "expired"):
-            text = "The request expired. Start again in Account."
+            text = "The request expired. Try again."
         default:
-            text = "Apassy could not finish this action. Start again in Account."
+            text = "Apassy could not finish this action. Try again."
         }
         return DeviceFeedback(text: text)
     }
@@ -326,7 +351,6 @@ struct AccountFlowSheet: View {
                     TouchIDGlyph(check: check, model: model, label: "Confirm", simulated: simulated)
                     OwnerCheckStrip(check: check, model: model, title: "Confirm")
                 }
-                .onExitCommand { model.dismissSheet() }
             case .passphrase where check.allowPassphrase:
                 PassphraseRow(action: "Confirm", check: check, model: model).id(check.checkID)
             default:
@@ -350,8 +374,8 @@ struct AccountFlowSheet: View {
                 PrimaryButton(title: "I Saved It", enabled: !recoveryCode.isEmpty) { saveCode() }
             }
         } else if model.errorCode != nil {
-            if checkout {
-                PrimaryButton(title: "Open the Page Again") { Task { await model.reopenPayment() } }
+            if model.errorCode == "invalid_url", checkout {
+                closeButton("Close")
             } else {
                 PrimaryButton(title: "Try Again") {
                     model.retrySheet()
@@ -401,7 +425,9 @@ struct AccountFlowSheet: View {
                     .disabled(model.snapshot?.sharedVaults != 0)
             case .forget:
                 closeButton("Cancel")
-                destructive("Forget Account") { Task { await model.forgetAccount() } }
+                destructive(model.isForgettingOldAccount ? "Forget and Add Again" : "Forget Account") {
+                    Task { await model.forgetAccount() }
+                }
             }
         }
     }
@@ -467,7 +493,12 @@ struct AccountFlowSheet: View {
             if !Task.isCancelled, model.sheet == sheet, model.flow?.attempt == attempt {
                 codeUnavailable = true
             }
+            return
         }
+        try? await Task.sleep(for: .seconds(model.recoveryCodeLifetime(attempt)))
+        guard !Task.isCancelled, model.flow?.attempt == attempt else { return }
+        eraseSecrets()
+        model.dismissSheet()
     }
 
     private func saveCode() {

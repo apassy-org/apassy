@@ -33,7 +33,7 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     @ObservationIgnored private let eventReload = CoreEventReload()
     @ObservationIgnored private var ownerReader: Task<Void, Never>?
     @ObservationIgnored private var touchLease: TouchCheckLease?
-    @ObservationIgnored private var pendingCheck: OwnerCheck?
+    @ObservationIgnored private(set) var pendingCheck: OwnerCheck?
     @ObservationIgnored private var attempt: UInt64?
     @ObservationIgnored private var attemptKind: String?
     @ObservationIgnored private var retired: Set<UInt64> = []
@@ -45,7 +45,8 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     @ObservationIgnored private var enteringJoin = false
     @ObservationIgnored private var deviceStartID: UUID?
     @ObservationIgnored private var paneWasClosed = false
-    @ObservationIgnored private var forgetOld = false
+    @ObservationIgnored private var isLocking = false
+    public private(set) var isForgettingOldAccount = false
 
     public init(core: MacCore, openURL: @escaping (URL) -> Void = { _ in }, now: @escaping () -> Date = { .now }) {
         self.core = core
@@ -78,15 +79,23 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     public func receive(_ event: CoreEvent) -> Task<Void, Never>? {
         let sessionChanged = event.topics.contains("session")
         guard sessionChanged || event.topics.contains("connect") else { return nil }
-        if sessionChanged {
-            finishedDeviceFlow = nil
-        }
-        if sessionChanged, sheet != nil || attempt != nil || isStarting {
-            // A lock and unlock can arrive in one batch. Retire the old attempt
-            // before a new read or a late secret reply can replace the sheet.
+        // A lock and unlock can arrive in one batch. Retire the old attempt
+        // before a new read or a late secret reply can replace the sheet.
+        if sessionChanged { retireForLock() }
+        return eventReload.schedule(event) { [weak self] _ in await self?.reload() }
+    }
+
+    public func setLocking(_ locking: Bool) {
+        guard locking != isLocking else { return }
+        isLocking = locking
+        if locking { retireForLock() }
+    }
+
+    private func retireForLock() {
+        finishedDeviceFlow = nil
+        if sheet != nil || attempt != nil || isStarting || pendingCheck != nil {
             closeSheet(cancel: true, preserveJoin: true)
         }
-        return eventReload.schedule(event) { [weak self] _ in await self?.reload() }
     }
 
     public func showPane() async {
@@ -104,7 +113,7 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     }
 
     public func show(_ sheet: AccountSheet) {
-        guard self.sheet == nil, !isStarting, attempt == nil else { return }
+        guard !isLocking, self.sheet == nil, !isStarting, attempt == nil else { return }
         clearFeedback()
         self.sheet = sheet
     }
@@ -121,10 +130,10 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
 
     public func retrySheet() {
         guard let sheet else { return }
-        let oldAccount = forgetOld
+        let oldAccount = isForgettingOldAccount
         closeSheet(cancel: false)
         show(sheet)
-        forgetOld = oldAccount
+        isForgettingOldAccount = oldAccount
     }
 
     public func reload() async {
@@ -175,19 +184,37 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         await run(.init(op: "account_checkout", plan: offer.id, interval: offer.interval), sheet: .plans)
     }
 
+    /// Open the waiting payment page again. A new checkout starts only after the
+    /// page expired or the attempt failed: two open pages can mean two payments.
     public func reopenPayment() async {
-        guard isVisible else { return }
-        if let flow, flow.kind == "checkout", ["waiting", "open_url"].contains(flow.step),
-           let url = usableURL(flow) {
-            openURL(url)
+        guard isVisible, !isLocking else { return }
+        guard let flow, flow.kind == "checkout" else {
+            // No payment of this session waits here. The owner chooses the plan again.
+            show(.plans)
+            await choosePlan()
             return
         }
-        if let flow, flow.kind == "checkout", ["waiting", "open_url"].contains(flow.step) {
+        if ["waiting", "open_url"].contains(flow.step) {
+            if let url = usableURL(flow) {
+                openURL(url)
+                return
+            }
+            guard isExpired(flow) else {
+                errorCode = "invalid_url"
+                return
+            }
             closeSheet(cancel: false)
             await cancelAttempt(flow.attempt)
             guard isVisible, sheet == nil else { return }
+            show(.plans)
+        } else if flow.step == "failed" {
+            if sheet == nil {
+                closeSheet(cancel: false)
+                show(.plans)
+            }
+        } else {
+            return
         }
-        show(.plans)
         if let checkoutOffer { await checkout(checkoutOffer) }
         else { await choosePlan() }
     }
@@ -231,7 +258,7 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     }
 
     public func secret(_ id: UInt64, kind: AccountSecretKind) async throws -> SecretReply {
-        guard let flow, flow.attempt == id, flow.step == "show_code",
+        guard !isLocking, let flow, flow.attempt == id, flow.step == "show_code",
               kind == .linkCode ? flow.kind == "link" : sheet != nil && flow.kind != "link",
               secretReads.insert(id).inserted else { throw CoreError.cancelled }
         let before = generation
@@ -239,6 +266,12 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         guard generation == before, self.flow?.attempt == id, self.flow?.step == "show_code",
               !Task.isCancelled else { throw CoreError.cancelled }
         return reply
+    }
+
+    public func recoveryCodeLifetime(_ id: UInt64) -> TimeInterval {
+        guard flow?.attempt == id else { return 0 }
+        guard let expires = flow?.expiresAt else { return 600 }
+        return max(0, min(600, Double(expires) - now().timeIntervalSince1970))
     }
 
     public func usePassphrase(checkID: String?) async {
@@ -289,7 +322,12 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         }
         return try await withTaskCancellationHandler {
             defer { if deviceStartID == start { deviceStartID = nil } }
-            return try await work.value
+            let id = try await work.value
+            if Task.isCancelled {
+                endDeviceFlow(attempt: id)
+                throw CoreError.cancelled
+            }
+            return id
         } onCancel: { [weak self] in
             Task { @MainActor in
                 guard let self, self.deviceStartID == start else { return }
@@ -301,7 +339,7 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     private func begin(
         _ request: AccountRequest, expectedSheet: AccountSheet?, code: AccountCodeInput? = nil
     ) async throws -> UInt64 {
-        guard !isStarting, sheet == expectedSheet else { throw CoreError.busy }
+        guard !isLocking, !isStarting, sheet == expectedSheet else { throw CoreError.busy }
         if let attempt {
             guard let flow, ["choose", "done", "failed"].contains(flow.step) else { throw CoreError.busy }
             retired.insert(attempt)
@@ -336,6 +374,9 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         attempt = started.attempt
         attemptKind = request.op == "account_device_remove" ? "remove" : String(request.op.dropFirst("account_".count))
         await reload()
+        if expectedSheet == nil, attempt != started.attempt, finishedDeviceFlow?.attempt != started.attempt {
+            throw CoreError.cancelled
+        }
         return started.attempt
     }
 
@@ -360,7 +401,11 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
 
     private func apply(_ next: AccountFlow?) {
         guard !isStarting else { return }
-        guard let next, !retired.contains(next.attempt) else { return }
+        guard let next else {
+            if flow != nil { closeSheet(cancel: false) }
+            return
+        }
+        guard !retired.contains(next.attempt) else { return }
         if let attempt {
             guard next.attempt == attempt, next.kind == attemptKind else { return }
         } else {
@@ -381,7 +426,7 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         if sheet != nil, next.step == "open_url", ["checkout", "portal"].contains(next.kind), isVisible {
             if let url = usableURL(next) {
                 if opened.insert(next.attempt).inserted { openURL(url) }
-            } else {
+            } else if next.kind == "portal" || !isExpired(next) {
                 errorCode = "invalid_url"
             }
         }
@@ -390,7 +435,7 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
             finishedDeviceFlow = next
             closeSheet(cancel: false)
         } else if next.step == "done", sheet != .join {
-            let addAgain = sheet == .forget && next.kind == "forget" && forgetOld
+            let addAgain = sheet == .forget && next.kind == "forget" && isForgettingOldAccount
             closeSheet(cancel: false)
             if addAgain, isVisible { show(.join) }
         }
@@ -398,11 +443,11 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
 
     public func showForgetOld() {
         show(.forget)
-        if sheet == .forget { forgetOld = true }
+        if sheet == .forget { isForgettingOldAccount = true }
     }
 
     private func presentResumableFlow() {
-        guard isVisible, sheet == nil, let flow else { return }
+        guard !isLocking, isVisible, sheet == nil, let flow else { return }
         switch flow.kind {
         case "join": sheet = .join
         case "checkout":
@@ -413,8 +458,12 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         }
     }
 
+    private func isExpired(_ flow: AccountFlow) -> Bool {
+        flow.expiresAt.map { Double($0) <= now().timeIntervalSince1970 } ?? false
+    }
+
     private func usableURL(_ flow: AccountFlow) -> URL? {
-        guard flow.expiresAt.map({ Double($0) > now().timeIntervalSince1970 }) ?? true,
+        guard !isExpired(flow),
               let value = flow.url, let url = URL(string: value),
               url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty,
               url.user == nil, url.password == nil else { return nil }
@@ -423,7 +472,7 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
 
     private func closeSheet(cancel: Bool, preserveJoin: Bool = false, preserveCheckout: Bool = false) {
         sheet = nil
-        forgetOld = false
+        isForgettingOldAccount = false
         clearFeedback()
         if preserveJoin, enteringJoin || flow?.kind == "join" {
             if flow?.step != "done", flow?.step != "failed" { return }
