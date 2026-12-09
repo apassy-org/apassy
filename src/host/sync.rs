@@ -19,6 +19,9 @@ const STATE_DIR: &str = "sync";
 
 #[derive(Default)]
 pub(crate) struct SyncFlows {
+    pub(crate) services: bool,
+    pub(crate) feed: Option<super::connect_account::feed::Feed>,
+    pub(crate) notices: notices::SyncNotices,
     pub(crate) hook: Arc<Mutex<HookShared>>,
     hook_installed: bool,
     pub(crate) worker: SyncWorker,
@@ -30,7 +33,8 @@ pub(crate) struct SyncFlows {
 #[derive(Default)]
 pub(crate) struct HookShared {
     /// The sync of the open vault. `None` when sync is off.
-    pub(crate) sync: Option<VaultSync>,
+    pub(crate) sync: Option<(String, VaultSync)>,
+    pub(crate) result_id: Option<String>,
     /// A failed sync, for a note.
     pub(crate) failure: Option<String>,
     /// What the sync did.
@@ -271,7 +275,7 @@ impl Host {
             self.session
                 .set_before_lock(Some(Box::new(move |vault: &mut Vault| {
                     let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    let Some(sync) = shared.sync.clone() else {
+                    let Some((id, sync)) = shared.sync.clone() else {
                         return;
                     };
                     let result = match &sync {
@@ -295,6 +299,11 @@ impl Host {
                         }
                         VaultSync::Folder(_) => sync.sync(vault),
                     };
+                    if shared.result_id.as_ref() != Some(&id) {
+                        shared.failure = None;
+                        shared.outcome = None;
+                    }
+                    shared.result_id = Some(id);
                     match result {
                         Ok(outcome) => {
                             shared.failure = None;
@@ -314,7 +323,7 @@ impl Host {
             .hook
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .sync = current.as_ref().map(|(_, sync)| sync.clone());
+            .sync = current.clone();
         self.sync_send_list();
         self.sync
             .worker
