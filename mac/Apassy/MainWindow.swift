@@ -72,6 +72,7 @@ struct MainWindow: View {
             CreateVaultSheet(model: model)
                 .interactiveDismissDisabled()
         }
+        .modifier(OpenVaultPresentation(session: model))
         .modifier(SharingSheets(session: model))
         .alert("Apassy", isPresented: showError) {
             Button("Dismiss", role: .cancel) { model.clearError() }

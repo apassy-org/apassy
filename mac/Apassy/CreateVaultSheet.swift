@@ -9,8 +9,9 @@ struct CreateVaultSheet: View {
     @State private var passphrase = ""
     @State private var repeatedPassphrase = ""
     @State private var touchID = true
+    @Environment(DevicesModel.self) private var devices: DevicesModel?
     @State private var showImporter = false
-    @State private var fileError = false
+    @State private var fileError: String?
 
     private var vaultName: String {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -22,7 +23,7 @@ struct CreateVaultSheet: View {
     }
 
     private var errorText: String? {
-        if fileError { return "Apassy could not open the vault file." }
+        if let fileError { return fileError }
         if let error = model.error { return error.userMessage }
         if !repeatedPassphrase.isEmpty && !passphrase.utf8.elementsEqual(repeatedPassphrase.utf8) {
             return "The passphrases do not match."
@@ -63,6 +64,9 @@ struct CreateVaultSheet: View {
                         }
                     }
                 }
+                if model.session?.state == .noVault {
+                    OpenVaultEntry(disabled: model.isWorking)
+                }
                 if let errorText {
                     Text(errorText).font(.callout).foregroundStyle(Color.productionText)
                 }
@@ -73,7 +77,7 @@ struct CreateVaultSheet: View {
             .disabled(model.isWorking)
             HStack(spacing: DS.s2) {
                 Button("Open Vault File…") {
-                    fileError = false
+                    fileError = nil
                     model.clearError()
                     showImporter = true
                 }
@@ -91,7 +95,7 @@ struct CreateVaultSheet: View {
                     let enableTouchID = model.touchIDAvailable && touchID
                     passphrase = ""
                     repeatedPassphrase = ""
-                    fileError = false
+                    fileError = nil
                     Task { await model.create(name: name, passphrase: input, touchID: enableTouchID) }
                 }
             }
@@ -101,16 +105,28 @@ struct CreateVaultSheet: View {
             .background(.background)
         }
         .frame(width: DS.sheet)
-        .fileImporter(isPresented: $showImporter, allowedContentTypes: [UTType(filenameExtension: "apassy") ?? .data]) {
+        .modifier(OpenVaultPresentation(
+            session: model, insideCreateSheet: true, hasEdits: !passphrase.isEmpty || !repeatedPassphrase.isEmpty
+        ))
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: VaultFileTypes.all) {
             switch $0 {
             case .success(let url):
                 Task {
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    await model.open(path: url.path)
+                    if let opener = devices?.openVault, opener.isAvailable {
+                        do {
+                            if try await opener.openLocalFile(url) { await model.load() }
+                        } catch {
+                            fileError = (error as? DevicesFailure).map { deviceDisplayText($0.message) }
+                                ?? "Apassy could not open the vault file."
+                        }
+                    } else {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        await model.open(path: url.path)
+                    }
                 }
             case .failure:
-                fileError = true
+                fileError = "Apassy could not open the vault file."
             }
         }
     }

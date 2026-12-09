@@ -11,6 +11,8 @@ struct VaultSwitcher: View {
     let waiting: Int
     let open: (String) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(DevicesModel.self) private var devices: DevicesModel?
+    @State private var fileError: String?
 
     init(
         vaults: [VaultRef], session: Session,
@@ -39,6 +41,15 @@ struct VaultSwitcher: View {
                     actionRow("Open Vault File…", icon: "folder-open") {
                         Task { await pickVaultFile(openFile) }
                     }
+                }
+                if let opener = devices?.openVault, opener.isAvailable {
+                    actionRow("\(openVaultTitle)…", icon: "download") {
+                        dismiss()
+                        opener.presentOpenVault(file: nil)
+                    }
+                }
+                if let fileError {
+                    DeviceFeedback(text: fileError).padding(.horizontal, DS.s2)
                 }
                 if let name = session.vault?.name,
                    let notice = VaultSwitchNotice.message(name: name, state: session.state, waiting: waiting) {
@@ -99,13 +110,22 @@ struct VaultSwitcher: View {
     }
 
     private func pickVaultFile(_ open: (String) async -> Void) async {
-        guard let vaultType = UTType(filenameExtension: "apassy") else { return }
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [vaultType]
+        panel.allowedContentTypes = VaultFileTypes.all
         panel.allowsOtherFileTypes = false
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         guard await panel.begin() == .OK, let url = panel.url else { return }
+        if let opener = devices?.openVault, opener.isAvailable {
+            do {
+                _ = try await opener.openLocalFile(url)
+                dismiss()
+            } catch {
+                fileError = (error as? DevicesFailure).map { deviceDisplayText($0.message) }
+                    ?? "Apassy could not open the vault file."
+            }
+            return
+        }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         await open(url.path)

@@ -117,6 +117,7 @@ struct SettingsRoot: View, AppDomain {
                 ToolsRoot()
             case .connect:
                 ConnectRoot()
+                    .environment(\.accountOpenVaultPresenter, Self.devicesModel?.openVault)
             case .vault:
                 VaultPane(vault: settings.vault, model: model) {
                     model.clearFeedback()

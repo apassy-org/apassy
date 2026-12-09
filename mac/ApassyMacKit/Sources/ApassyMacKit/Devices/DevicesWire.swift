@@ -89,6 +89,16 @@ public enum VaultSyncStatus: String, Codable, Sendable {
     case signedOut = "signed_out"
     case hostedEnded = "hosted_ended"
     case storeDeleted = "store_deleted"
+    case offline, departed, refused, removed, unknown
+    case checkingDevices = "checking_devices"
+    case waitingForDevice = "waiting_for_device"
+    case unfinishedMove = "unfinished_move"
+    case planNeeded = "plan_needed"
+
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: raw) ?? .unknown
+    }
 }
 
 public struct VaultSyncRow: Codable, Equatable, Identifiable, Sendable {
@@ -110,6 +120,12 @@ public struct VaultSyncRow: Codable, Equatable, Identifiable, Sendable {
 
 public struct VaultSyncSnapshot: Codable, Equatable, Sendable {
     public let vaults: [VaultSyncRow]
+    public let current: String?
+
+    init(vaults: [VaultSyncRow], current: String? = nil) {
+        self.vaults = vaults
+        self.current = current
+    }
 }
 
 public struct PairCodeRequest: Encodable, Sendable {
@@ -169,6 +185,15 @@ struct DevicesRequest: Codable, Sendable {
     var id: String? = nil
     var watches: [String]? = nil
     var vault: String? = nil
+    var place: String? = nil
+    var folder: String? = nil
+    var attempt: UInt64? = nil
+    var delete_copy: Bool? = nil
+    var token: String? = nil
+    var option: String? = nil
+    var file: String? = nil
+    var path: String? = nil
+
 
     func bytes(passphrase: VaultPassphrase? = nil) throws -> CoreRequestBytes {
         let data = try JSONEncoder().encode(self)
@@ -180,9 +205,18 @@ extension MacCore {
     func devicesReply<Result: Decodable & Sendable>(
         _ request: DevicesRequest, passphrase: VaultPassphrase? = nil
     ) async throws -> Result {
+        guard let result: Result = try await devicesSnapshot(request, passphrase: passphrase) else {
+            throw DevicesFailure(code: "internal", message: "Invalid Devices response.")
+        }
+        return result
+    }
+
+    func devicesSnapshot<Result: Decodable & Sendable>(
+        _ request: DevicesRequest, passphrase: VaultPassphrase? = nil
+    ) async throws -> Result? {
         let json = try await call(raw: request.bytes(passphrase: passphrase))
         let envelope = try JSONDecoder().decode(CoreEnvelope<Result>.self, from: Data(json.utf8))
-        if envelope.ok, let result = envelope.result { return result }
+        if envelope.ok { return envelope.result }
         if !envelope.ok, let error = envelope.error {
             throw DevicesFailure(code: error.code, message: error.message)
         }

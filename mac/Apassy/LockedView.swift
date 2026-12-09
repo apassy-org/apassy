@@ -14,7 +14,7 @@ struct LockedView: View {
         } description: {
             Text("Agents’ requests wait until you unlock.")
         } actions: {
-            UnlockView(model: model)
+            UnlockView(model: model, offersSyncedVaults: true)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle("All credentials")
