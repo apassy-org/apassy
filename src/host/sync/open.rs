@@ -29,6 +29,7 @@ use crate::vault::{Vault, VaultErrorKind};
 use crate::vaults::{self, Registry, RegistryError, SyncLink};
 
 const POLL: Duration = Duration::from_secs(2);
+const RECEIPT_LIMIT: Duration = Duration::from_secs(5);
 const EMPTY: &str = "No synced vaults found. Turn on sync on your other Mac first.";
 const WAIT_DEVICE: &str = "Open this vault on your other Mac once. Then it appears here.";
 
@@ -360,6 +361,11 @@ impl OpenDesk {
         }
         if state.flow.as_ref().is_some_and(Flow::active) {
             return Err(Error::new("busy", "An open attempt is active."));
+        }
+        if let Some(old) = state.flow.take() {
+            // A finished attempt may still send its receipt. Its watcher ends it, so the
+            // new attempt does not wait for that request.
+            old.attempt.cancel();
         }
         let attempt = Arc::new(Attempt {
             fence: Fence::of(&host_guard),
@@ -730,6 +736,42 @@ impl Known {
         })
     }
 
+    /// A quit or crash between the staging of an adopted vault and the registry save
+    /// leaves an `adopted-` directory that no registry lists. Only the open worker makes
+    /// them. Keep every directory that the registry in memory or on disk lists, and keep
+    /// all of them when the registry on disk cannot be read.
+    fn remove_stale_staging(&self) {
+        let Ok(on_disk) = Registry::read(&self.data) else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(vaults::vaults_dir(&self.data)) else {
+            return;
+        };
+        let listed: Vec<&Path> = self
+            .registry
+            .entries()
+            .iter()
+            .chain(on_disk.as_ref().map(Registry::entries).unwrap_or_default())
+            .map(|entry| entry.path.as_path())
+            .collect();
+        for entry in entries.flatten() {
+            if !entry.file_name().to_string_lossy().starts_with("adopted-")
+                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                continue;
+            }
+            let dir = entry.path();
+            let real = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if listed
+                .iter()
+                .any(|path| path.starts_with(&dir) || path.starts_with(&real))
+            {
+                continue;
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
     fn linked_file(&self, file: &Path) -> Option<String> {
         self.registry
             .entries()
@@ -788,19 +830,31 @@ impl Worker {
             action,
         } = work;
         if let Action::Passphrase(passphrase, reply) = action {
-            let result = self.adopt(&host, &attempt, local, passphrase);
-            if let Err(error) = &result {
-                let step = if error.code == "wrong_passphrase" {
-                    Step::Passphrase
-                } else {
-                    Step::Failed
-                };
-                self.failure(&attempt, step, error.clone());
-                if step == Step::Failed {
+            match self.adopt(&host, &attempt, local, passphrase) {
+                Ok(receipt) => {
+                    // Remove the download before the reply. Keep the watcher until the
+                    // receipt ends, so a cancel or quit still ends that request.
+                    let watch = local.download_watch.take();
                     *local = Local::default();
+                    let _ = reply.send(Ok(()));
+                    if let Some((joined, version)) = receipt {
+                        joined.send_adoption_receipt(version, RECEIPT_LIMIT);
+                    }
+                    drop(watch);
+                }
+                Err(error) => {
+                    let step = if error.code == "wrong_passphrase" {
+                        Step::Passphrase
+                    } else {
+                        Step::Failed
+                    };
+                    self.failure(&attempt, step, error.clone());
+                    if step == Step::Failed {
+                        *local = Local::default();
+                    }
+                    let _ = reply.send(Err(error));
                 }
             }
-            let _ = reply.send(result);
             return;
         }
 
@@ -849,6 +903,7 @@ impl Worker {
         file: Option<PathBuf>,
     ) -> Result<()> {
         let known = Known::read(host, attempt)?;
+        known.remove_stale_staging();
         if let Some(file) = file {
             if let Some(id) = known.linked_file(&file) {
                 return self.open_here(host, attempt, known, id);
@@ -1200,6 +1255,8 @@ impl Worker {
         let Some((joined, origin)) = joined else {
             return Err(failure.unwrap_or_else(Error::changed));
         };
+        // End an earlier watcher first: its end closes the session that it watches.
+        local.download_watch = None;
         local.download_watch = Some(DownloadWatch::new(attempt, joined.clone())?);
         attempt.check(&lock(host))?;
         let dir = self.work_dir(local)?;
@@ -1325,8 +1382,10 @@ impl Worker {
         }
         let visible = attempt.clone();
         let prompt = &self.shared.prompt;
-        // After #246, use authorize_touch_id_prompted(prompt, &gate, &action,
-        // context, &cancel) here when has_vault is false.
+        // After #246 and s10-12-4-owner-prompt.patch: when `has_vault` is false, call
+        // `authorize_touch_id_prompted(prompt, &gate, &action, context, &AuthCancel::new())`
+        // instead (no passphrase field, no fallback). Until then the gate refuses a
+        // passphrase without a vault, and the closure below refuses Use Passphrase.
         let proof = authorize_prompted(
             prompt,
             &gate,
@@ -1495,7 +1554,7 @@ impl Worker {
         attempt: &Arc<Attempt>,
         local: &mut Local,
         passphrase: Zeroizing<String>,
-    ) -> Result<()> {
+    ) -> Result<Option<(Arc<JoinedDevice>, u64)>> {
         let ready = local.ready.as_ref().ok_or_else(Error::not_ready)?;
         let known = Known::read(host, attempt)?;
         let vault_id = match &ready.copy {
@@ -1512,11 +1571,7 @@ impl Worker {
             }
         };
         if let Some(id) = known.identities.get(&vault_id).cloned() {
-            let result = self.open_here(host, attempt, known, id);
-            if result.is_ok() {
-                *local = Local::default();
-            }
-            return result;
+            return self.open_here(host, attempt, known, id).map(|()| None);
         }
 
         let mut registry = known.registry.clone();
@@ -1591,8 +1646,12 @@ impl Worker {
                 staged: Some(staged),
             }),
         )?;
-        *local = Local::default();
-        Ok(())
+        Ok(match &ready.copy {
+            Copy::Connect {
+                joined, download, ..
+            } => Some((joined.clone(), download.version())),
+            Copy::Folder { .. } => None,
+        })
     }
 
     fn commit(
@@ -1626,6 +1685,11 @@ impl Worker {
             // changes will go up on the next unlock, without a network call here.
             host.session.set_before_lock(None);
             host.sync.hook_installed = false;
+            if host.session.has_file() {
+                // As `Host::open_vault`: the node records the end of its sessions
+                // while the old vault is still selected.
+                host.stop_node();
+            }
             let _ = host.lock_ending_runs(crate::owner::owner_store::ENDED_BY_SWITCH);
             let path = vault.path().to_owned();
             let epoch = (!vault.is_locked()).then(|| vault.epoch());

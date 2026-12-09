@@ -366,8 +366,9 @@ struct State {
     /// The next creations answer `409 account_id_taken` whatever their id.
     taken_ids: usize,
     lost_answers: Vec<(String, usize)>,
-    /// The next requests that start with the prefix wait this long before their step.
+    /// One relay answer that stops after its headers until the test releases it.
     body_hold: Option<BodyHold>,
+    /// The next requests that start with the prefix wait this long before their step.
     slow_answers: Vec<(String, usize, std::time::Duration)>,
     /// Requests that start with the prefix answer this status and error code instead.
     route_errors: Vec<(String, u16, String)>,

@@ -287,11 +287,15 @@ fn a_placeholder_can_be_cancelled_and_old_downloads_leave_at_start() {
     fs::rename(&copy, &placeholder).unwrap();
     let stale = make_dir(downloads(&data).join("attempt-crash"));
     fs::write(stale.join("partial"), b"synthetic partial").unwrap();
+    // A quit between the staging and the registry save left this vault directory.
+    let staged = make_dir(data.join("vaults/adopted-crash"));
+    fs::write(staged.join("Work.db"), b"synthetic staged vault").unwrap();
 
     let core = Core::new(&data, &home);
     let attempt = core.attempt(Some(&copy));
     core.wait("waiting");
     assert!(!stale.exists());
+    assert!(!staged.exists());
     assert_eq!(
         core.call(json!({"op":"open_begin"}))["error"]["code"],
         "busy"
@@ -543,6 +547,8 @@ fn first_run_joins_an_account_and_opens_a_connect_vault() {
         "connect"
     );
     assert!(contents(&downloads(&data)).is_empty());
+    // The relay learns that this Mac took the copy.
+    until(|| (cloud.relay.count("POST /v1/sync/receipt") > 0).then_some(()));
 }
 
 #[test]

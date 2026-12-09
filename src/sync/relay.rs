@@ -4072,6 +4072,15 @@ impl JoinedDevice {
         self.session.close();
     }
 
+    /// Tell the relay that this Mac took `version` (best effort, at most `limit`). The
+    /// host sends it after it committed the adopted vault; a stop ends it at once.
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn send_adoption_receipt(&self, version: u64, limit: Duration) {
+        RelayTransport::new(Arc::clone(&self.session), None, 0, None, MAX_SNAPSHOT_BYTES)
+            .with_deadline(Some(Instant::now() + limit))
+            .send_receipt(version);
+    }
+
     /// The team name.
     pub fn team(&self) -> &str {
         &self.team
