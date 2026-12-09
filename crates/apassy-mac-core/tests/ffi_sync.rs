@@ -5,10 +5,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use apassy::connect::{ConnectAccount, ConnectClient, MemoryKeyStore, account_file};
+use apassy::broker::SharedVault;
+use apassy::broker::approvals::{OwnerAction, OwnerCheck, OwnerGate, OwnerProof};
+use apassy::connect::{
+    AccountSigner, ConnectAccount, ConnectClient, JoinPoll, JoinRequest, MemoryKeyStore,
+    account_file,
+};
 use apassy::contracts::CredentialKind;
 use apassy::host::owner_prompt::OwnerPromptEvent;
-use apassy::sync::{self as relay_api, FolderSync, RelayConfig, RelaySync, SyncConfig};
+use apassy::sync::{
+    self as relay_api, FolderSync, HeadFields, PendingJoin, RelayConfig, RelaySync, SyncConfig,
+    sha256_hex,
+};
 use apassy::vault::{Field, ItemDraft, SecretValue, Vault};
 use apassy::vaults::{Registry, SyncLink, now};
 use apassy_mac_core::{
@@ -22,7 +30,7 @@ mod fake_connect;
 mod fake_relay;
 
 use fake_connect::FakeConnect;
-use fake_relay::FakeRelay;
+use fake_relay::{FakeRelay, StoredHead};
 
 impl fake_connect::StoreRelay for fake_relay::FakeRelay {
     fn url(&self) -> String {
@@ -128,11 +136,17 @@ impl Client {
     }
 
     fn finish(&self, attempt: u64) -> Value {
-        wait_for(|| {
+        let until = Instant::now() + WAIT;
+        loop {
             let flow = self.ok(json!({"op":"sync_flow"}));
-            (flow["attempt"] == attempt && matches!(flow["step"].as_str(), Some("done" | "failed")))
-                .then_some(flow)
-        })
+            if flow["attempt"] == attempt
+                && matches!(flow["step"].as_str(), Some("done" | "failed"))
+            {
+                return flow;
+            }
+            assert!(Instant::now() < until, "The flow did not end: {flow}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn folder(&self, id: &str, folder: &Path) -> Value {
@@ -353,6 +367,7 @@ fn turning_off_with_a_waiting_change_says_so_and_keeps_both_files() {
     assert_eq!(client.finish(off)["step"], "done");
     client.ok(json!({"op":"sync_cancel", "attempt":off}));
     assert_eq!(client.finish(off)["step"], "done");
+    drop(client);
     assert!(link(root.path(), &id).is_none());
     assert!(path.is_file());
     assert!(disconnected.join(report.file_name).is_file());
@@ -511,22 +526,28 @@ fn a_restored_vault_does_not_sync_until_turned_on_and_then_merges() {
     let copy = sync.enable(&mut original, "Work").unwrap();
     let restored_path = root.path().join("restored.db");
     original.backup(&restored_path).unwrap();
+    original.unlock(PASS).unwrap();
     original.add(draft("After backup")).unwrap();
     sync.sync(&mut original).unwrap();
     drop(original);
+
+    let mut restored = Vault::open(&restored_path).unwrap();
+    restored.unlock(PASS).unwrap();
+    assert_eq!(restored.item_refs().unwrap().len(), 1);
+    drop(restored);
+    let synced = std::fs::read(folder.join(&copy.file_name)).unwrap();
 
     let id = list_vault(root.path(), &restored_path, None);
     let client = Client::new(root.path());
     client.unlock();
     assert_eq!(client.row(&id)["kind"], "off");
     assert!(link(root.path(), &id).is_none());
-    let mut restored = Vault::open(&restored_path).unwrap();
-    restored.unlock(PASS).unwrap();
-    assert_eq!(restored.item_refs().unwrap().len(), 1);
-    drop(restored);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(std::fs::read(folder.join(&copy.file_name)).unwrap(), synced);
 
     assert_eq!(client.folder(&id, &folder)["step"], "done");
     assert_eq!(link(root.path(), &id).unwrap().file, copy.file_name);
+    drop(client);
     let mut restored = Vault::open(&restored_path).unwrap();
     restored.unlock(PASS).unwrap();
     assert!(
@@ -651,11 +672,18 @@ fn a_head_that_changes_during_the_owner_check_is_not_taken() {
     );
     let client = Client::connect(root.path(), &relay.url, Arc::new(MemoryKeyStore::new()));
     client.unlock();
-    let choice = wait_for(|| {
-        let _ = client.call(json!({"op":"sync_now","vault":id}));
+    let mut seen = Vec::new();
+    let until = Instant::now() + WAIT;
+    let choice = loop {
+        let now = client.call(json!({"op":"sync_now","vault":id}));
         let choice = client.ok(json!({"op":"sync_choice","vault":id}));
-        (choice["kind"] == "refused").then_some(choice)
-    });
+        if choice["kind"] == "refused" {
+            break choice;
+        }
+        seen.push((now, client.row(&id), choice));
+        assert!(Instant::now() < until, "{:?}", seen.last());
+        std::thread::sleep(Duration::from_millis(25));
+    };
     assert_eq!(choice["options"], json!(["merge"]));
     let attempt = client
         .start(json!({"op":"sync_resolve","vault":id,"token":choice["token"],"option":"merge"}));
@@ -701,4 +729,483 @@ fn a_vault_switch_during_setup_keeps_the_first_link() {
     assert_eq!(flow["error"]["code"], "changed", "{flow}");
     assert_eq!(link(root.path(), &id), saved);
     assert_eq!(client.row(&id)["kind"], "folder");
+}
+
+fn connect_team(root: &Path, id: &str) -> String {
+    link(root, id).unwrap().relay.unwrap().team_id
+}
+
+/// Turn on Apassy Connect for a new vault of a fresh host with an active plan.
+fn connected(root: &Path, cloud: &Cloud) -> (Client, String, PathBuf) {
+    let (home, path) = vault_at(root, "local");
+    drop(home);
+    let id = list_vault(root, &path, None);
+    let client = Client::connect(root, &cloud.connect.url, cloud.keys.clone());
+    client.unlock();
+    client.wait_account(&id, None);
+    let flow = client.finish(client.start(json!({"op":"sync_on", "vault":id, "place":"connect"})));
+    assert_eq!(flow["step"], "done", "{flow}");
+    (client, id, path)
+}
+
+#[test]
+fn the_copy_is_deleted_only_while_this_mac_is_the_last_device() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let (client, id, path) = connected(root.path(), &cloud);
+    let team = connect_team(root.path(), &id);
+
+    // The check passed while this Mac was alone; a device joins before the request.
+    let check = client.off_check(&id);
+    assert_eq!(check["can_delete"], true);
+    let off = client.start(
+        json!({"op":"sync_off", "vault":id, "delete_copy":true, "attempt":check["attempt"]}),
+    );
+    client.owner_check_with(off, true, || {
+        cloud
+            .relay
+            .add_store_device(&team, "Synthetic Mac mini", &[4; 65]);
+    });
+    assert_eq!(client.finish(off)["error"]["code"], "changed");
+    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 0);
+    assert_eq!(client.row(&id)["kind"], "connect");
+
+    // With two devices the check offers no deletion, and the op refuses it.
+    let check = client.off_check(&id);
+    assert_eq!(check["last_device"], false);
+    assert_eq!(check["can_delete"], false);
+    let refused = client
+        .call(json!({"op":"sync_off", "vault":id, "delete_copy":true, "attempt":check["attempt"]}));
+    assert_eq!(refused["error"]["code"], "changed");
+    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 0);
+    assert!(path.is_file());
+    assert!(link(root.path(), &id).is_some());
+}
+
+#[test]
+fn a_cancel_after_the_delete_request_is_too_late_and_the_result_is_done() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let (client, id, path) = connected(root.path(), &cloud);
+    let check = client.off_check(&id);
+    assert_eq!(check["can_delete"], true);
+    let hold = cloud.relay.hold("DELETE /v1/sync", Duration::from_secs(8));
+    let off = client.start(
+        json!({"op":"sync_off", "vault":id, "delete_copy":true, "attempt":check["attempt"]}),
+    );
+    client.owner_check(off, true);
+    hold.wait_entered();
+    client.ok(json!({"op":"sync_cancel", "attempt":off}));
+    hold.release();
+    let flow = client.finish(off);
+    assert_eq!(flow["step"], "done", "{flow}");
+    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 1);
+    assert!(link(root.path(), &id).is_none());
+    assert!(path.is_file());
+}
+
+#[test]
+fn the_feed_and_worker_follow_each_new_place_without_a_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let (client, id, _path) = connected(root.path(), &cloud);
+    // The feed gives the new link its signers: Sync Now succeeds through Connect.
+    wait_for(|| {
+        let reply = client.call(json!({"op":"sync_now", "vault":id}));
+        (reply["ok"] == true && client.row(&id)["status"] == "up_to_date").then_some(())
+    });
+    assert_eq!(client.row(&id)["kind"], "connect");
+    assert_eq!(client.row(&id)["can_sync_now"], true);
+
+    // Connect → folder: the folder syncs and Connect gets no more requests.
+    let folder = root.path().join("folder");
+    assert_eq!(client.folder(&id, &folder)["step"], "done");
+    assert_eq!(client.row(&id)["kind"], "folder");
+    let requests = cloud.relay.log().len();
+    client.ok(json!({"op":"sync_now", "vault":id}));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(cloud.relay.log().len(), requests);
+    assert_eq!(relay_api::list_folder_vaults(&folder).unwrap().len(), 1);
+
+    // Folder → off.
+    let check = client.off_check(&id);
+    let off = client.start(
+        json!({"op":"sync_off", "vault":id, "delete_copy":false, "attempt":check["attempt"]}),
+    );
+    assert_eq!(client.finish(off)["step"], "done");
+    assert_eq!(client.row(&id)["kind"], "off");
+}
+
+#[test]
+fn a_new_passphrase_through_a_plain_relay_is_taken_over_the_host() {
+    const NEW: &str = "Synthetic relay new passphrase";
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let relay = FakeRelay::start();
+    let (mut vault_a, path_a) = vault_at(other.path(), "a");
+    vault_a.add(draft("Alpha")).unwrap();
+    let sync_a = RelaySync::new(RelayConfig::in_data_dir(
+        other.path(),
+        &path_a,
+        &relay.url,
+        "a",
+    ));
+    sync_a
+        .create_team(
+            &mut vault_a,
+            "Work",
+            &relay.team_code(),
+            "Synthetic MacBook",
+        )
+        .unwrap();
+    let code = sync_a.create_link(&vault_a).unwrap();
+    let pending = PendingJoin::request(&code.link, "", "Synthetic Mac mini").unwrap();
+    let links = sync_a.pending_links(&vault_a, Some(&code)).unwrap();
+    sync_a.confirm_link(&vault_a, &links[0]).unwrap();
+    let joined = pending.poll().unwrap().unwrap();
+    let path = root.path().join("local.db");
+    let sync_b = RelaySync::new(RelayConfig::in_data_dir(
+        root.path(),
+        &path,
+        &relay.url,
+        "plain",
+    ));
+    let download = joined.download(&root.path().join("sync")).unwrap();
+    let (vault_b, report) = sync_b.adopt(&joined, &download, PASS).unwrap();
+    drop(vault_b);
+    drop(sync_b);
+    let id = list_vault(
+        root.path(),
+        &path,
+        Some(SyncLink::relay("plain", report.link)),
+    );
+
+    vault_a.change_passphrase(PASS, NEW).unwrap();
+    vault_a.add(draft("Beta")).unwrap();
+    assert!(sync_a.sync(&mut vault_a).unwrap().pushed);
+
+    let client = Client::new(root.path());
+    client.unlock();
+    wait_for(|| {
+        let _ = client.call(json!({"op":"sync_now", "vault":id}));
+        (client.row(&id)["status"] == "needs_passphrase").then_some(())
+    });
+    client.ok(json!({"op":"sync_passphrase", "vault":id, "passphrase":NEW}));
+    wait_for(|| (client.row(&id)["status"] == "up_to_date").then_some(()));
+    client.ok(json!({"op":"lock"}));
+    assert_eq!(
+        client.call(json!({"op":"unlock", "passphrase":PASS}))["ok"],
+        false
+    );
+    client.ok(json!({"op":"unlock", "passphrase":NEW}));
+}
+
+// ---- A copy that a removed device left (two devices of one account). ----
+
+fn owner_proof(action: OwnerAction) -> (OwnerProof, [u8; 32]) {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, _) = vault_at(dir.path(), "owner");
+    let shared: SharedVault = Arc::new(std::sync::Mutex::new(Some(vault)));
+    let gate = OwnerGate::new(Arc::clone(&shared), None);
+    let proof = gate
+        .authorize(action, OwnerCheck::passphrase(PASS))
+        .unwrap();
+    let epoch = shared.lock().unwrap().as_ref().unwrap().epoch();
+    (proof, epoch)
+}
+
+struct Departed {
+    root: tempfile::TempDir,
+    _other: tempfile::TempDir,
+    cloud: Cloud,
+    id: String,
+    team: String,
+    signer_a: Arc<AccountSigner>,
+    signer_b: Arc<AccountSigner>,
+    device_a: u64,
+    device_b: u64,
+    vault_b: Vault,
+}
+
+/// Mac B of the account pushes last and is removed before this Mac (A) took its head.
+fn departed() -> Departed {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let mut account_a = ConnectAccount::open(cloud.keys.as_ref(), &account_file(root.path()))
+        .unwrap()
+        .unwrap();
+    let keys_b = MemoryKeyStore::new();
+    let link = account_a.start_link().unwrap();
+    let mut request = JoinRequest::start(
+        ConnectClient::new(&cloud.connect.url).unwrap(),
+        &keys_b,
+        &account_file(other.path()),
+        link.code(),
+        "Synthetic Mac mini",
+    )
+    .unwrap();
+    assert!(matches!(request.poll().unwrap(), JoinPoll::Waiting));
+    let pending = account_a.pending_joins(&link).unwrap();
+    let (proof, epoch) = owner_proof(pending[0].owner_action(&account_a.state().account_id));
+    account_a
+        .confirm_join(&link, &pending[0], proof, &epoch)
+        .unwrap();
+    let JoinPoll::Confirmed(account_b) = request.poll().unwrap() else {
+        panic!("not confirmed");
+    };
+    let mut account_b = *account_b;
+
+    let (mut vault_a, path_a) = vault_at(root.path(), "local");
+    vault_a.add(draft("Alpha")).unwrap();
+    let path_b = other.path().join("b.db");
+    std::fs::copy(&path_a, &path_b).unwrap();
+    let mut vault_b = Vault::open(&path_b).unwrap();
+    vault_b.unlock(PASS).unwrap();
+    let sync_a = RelaySync::new(RelayConfig::in_data_dir(
+        root.path(),
+        &path_a,
+        &cloud.connect.url,
+        "a",
+    ));
+    let report = sync_a
+        .enable_on_connect(&mut vault_a, &mut account_a, "Work")
+        .unwrap();
+    let team = report.team_id.clone();
+    let mut relay_link = report.enable.link;
+    relay_link.connect = true;
+    let sync_b = RelaySync::new(RelayConfig::in_data_dir(
+        other.path(),
+        &path_b,
+        &cloud.connect.url,
+        "b",
+    ));
+    sync_b
+        .enable_on_connect(&mut vault_b, &mut account_b, "Work")
+        .unwrap();
+    vault_b.add(draft("Beta")).unwrap();
+    assert!(sync_b.sync(&mut vault_b).unwrap().pushed);
+
+    let target = account_a
+        .view()
+        .unwrap()
+        .devices
+        .into_iter()
+        .find(|device| device.device_id == account_b.state().device_id)
+        .unwrap();
+    let (proof, epoch) = owner_proof(account_a.revoke_action(&target));
+    account_a.revoke(&target, proof, &epoch).unwrap();
+
+    let heads = cloud.relay.heads_of(&team);
+    let device_a = HeadFields::parse(&heads[0].text).unwrap().device_id;
+    let device_b = HeadFields::parse(&heads.last().unwrap().text)
+        .unwrap()
+        .device_id;
+    assert_ne!(device_a, device_b);
+    let signer_a = account_a.signer().unwrap();
+    let signer_b = account_b.signer().unwrap();
+    drop(vault_a);
+    drop(account_a);
+    let id = list_vault(root.path(), &path_a, Some(SyncLink::relay("a", relay_link)));
+    Departed {
+        root,
+        _other: other,
+        cloud,
+        id,
+        team,
+        signer_a,
+        signer_b,
+        device_a,
+        device_b,
+        vault_b,
+    }
+}
+
+/// A head after `last`, signed by `signer` as store device `device_id`. With `vault`,
+/// over a real sync copy that merges; without it, over bytes that do not.
+fn head_after(
+    last: &StoredHead,
+    device_id: u64,
+    signer: &AccountSigner,
+    vault: Option<(&mut Vault, &Path)>,
+) -> (StoredHead, Vec<u8>) {
+    let bytes = match vault {
+        Some((vault, work)) => {
+            let path = work.join(format!("forged-{}", last.version + 1));
+            vault.write_sync_copy(&path, "Synthetic").unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            bytes
+        }
+        None => b"synthetic copy".to_vec(),
+    };
+    let fields = HeadFields {
+        version: last.version + 1,
+        previous: last.hash(),
+        snapshot_sha256: sha256_hex(&bytes),
+        size: bytes.len() as u64,
+        device_id,
+        ..HeadFields::parse(&last.text).unwrap()
+    };
+    let signed = signer.sign_head(fields).unwrap();
+    (
+        StoredHead {
+            version: last.version + 1,
+            text: signed.text,
+            signature: signed.signature,
+            device_id,
+        },
+        bytes,
+    )
+}
+
+impl Departed {
+    fn client(&self) -> Client {
+        let client = Client::connect(
+            self.root.path(),
+            &self.cloud.connect.url,
+            self.cloud.keys.clone(),
+        );
+        client.unlock();
+        client
+    }
+
+    fn choice(&self, client: &Client) -> Value {
+        wait_for(|| {
+            let _ = client.call(json!({"op":"sync_now", "vault":self.id}));
+            let choice = client.ok(json!({"op":"sync_choice", "vault":self.id}));
+            (choice["kind"] == "departed" && choice["device"] == "Synthetic Mac mini")
+                .then_some(choice)
+        })
+    }
+
+    fn last(&self) -> StoredHead {
+        self.cloud
+            .relay
+            .heads_of(&self.team)
+            .last()
+            .cloned()
+            .unwrap()
+    }
+
+    fn titles(&self) -> Vec<String> {
+        let path = Registry::read(self.root.path())
+            .unwrap()
+            .unwrap()
+            .get(&self.id)
+            .unwrap()
+            .path
+            .clone();
+        let mut vault = Vault::open(&path).unwrap();
+        vault.unlock(PASS).unwrap();
+        let mut titles: Vec<_> = vault
+            .item_refs()
+            .unwrap()
+            .into_values()
+            .map(|item| item.title)
+            .collect();
+        titles.sort();
+        titles
+    }
+}
+
+#[test]
+fn another_departed_head_at_the_transport_call_is_changed_and_nothing_merges() {
+    let left = departed();
+    let client = left.client();
+    let choice = left.choice(&client);
+    assert_eq!(choice["options"], json!(["merge"]));
+    let version = left.last().version;
+    let attempt = client.start(
+        json!({"op":"sync_resolve", "vault":left.id, "token":choice["token"], "option":"merge"}),
+    );
+    client.owner_check_with(attempt, true, || {
+        let head = head_after(&left.last(), left.device_b, &left.signer_b, None);
+        left.cloud.relay.replace_store_from(&left.team, vec![head]);
+    });
+    let flow = client.finish(attempt);
+    assert_eq!(flow["error"]["code"], "changed", "{flow}");
+    assert_eq!(left.cloud.relay.version_of(&left.team), version + 1);
+    drop(client);
+    assert_eq!(left.titles(), ["Alpha"]);
+}
+
+#[test]
+fn a_live_signer_head_at_the_transport_call_syncs_normally_and_ends_done() {
+    let mut left = departed();
+    let client = left.client();
+    let choice = left.choice(&client);
+    let work = tempfile::tempdir().unwrap();
+    let attempt = client.start(
+        json!({"op":"sync_resolve", "vault":left.id, "token":choice["token"], "option":"merge"}),
+    );
+    let last = left.last();
+    let (device_a, signer_a) = (left.device_a, Arc::clone(&left.signer_a));
+    let head = head_after(
+        &last,
+        device_a,
+        &signer_a,
+        Some((&mut left.vault_b, work.path())),
+    );
+    client.owner_check_with(attempt, true, || {
+        left.cloud.relay.replace_store_from(&left.team, vec![head]);
+    });
+    let flow = client.finish(attempt);
+    assert_eq!(flow["step"], "done", "{flow}");
+    assert!(flow["error"].is_null());
+    drop(client);
+    assert_eq!(left.titles(), ["Alpha", "Beta"]);
+}
+
+#[test]
+fn a_restored_vault_stays_off_until_connect_is_turned_on_and_then_merges() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let mut account = ConnectAccount::open(cloud.keys.as_ref(), &account_file(root.path()))
+        .unwrap()
+        .unwrap();
+    let (mut original, path) = vault_at(root.path(), "original");
+    original.add(draft("Before backup")).unwrap();
+    let restored_path = root.path().join("restored.db");
+    original.backup(&restored_path).unwrap();
+    original.unlock(PASS).unwrap();
+    original.add(draft("After backup")).unwrap();
+    let sync = RelaySync::new(RelayConfig::in_data_dir(
+        root.path(),
+        &path,
+        &cloud.connect.url,
+        "old",
+    ));
+    let report = sync
+        .enable_on_connect(&mut original, &mut account, "Work")
+        .unwrap();
+    let version = cloud.relay.version_of(&report.team_id);
+    drop(original);
+    drop(account);
+
+    let id = list_vault(root.path(), &restored_path, None);
+    let client = Client::connect(root.path(), &cloud.connect.url, cloud.keys.clone());
+    client.unlock();
+    client.wait_account(&id, None);
+    assert_eq!(client.row(&id)["kind"], "off");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(cloud.relay.version_of(&report.team_id), version);
+
+    let flow = client.finish(client.start(json!({"op":"sync_on", "vault":id, "place":"connect"})));
+    assert_eq!(flow["step"], "done", "{flow}");
+    assert_eq!(connect_team(root.path(), &id), report.team_id);
+    drop(client);
+    let mut restored = Vault::open(&restored_path).unwrap();
+    restored.unlock(PASS).unwrap();
+    let titles: Vec<_> = restored
+        .item_refs()
+        .unwrap()
+        .into_values()
+        .map(|item| item.title)
+        .collect();
+    assert!(
+        titles.iter().any(|title| title == "After backup"),
+        "{titles:?}"
+    );
+    assert!(titles.iter().any(|title| title == "Before backup"));
 }
