@@ -14,10 +14,12 @@ struct QuickAccessView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            searchBar
-            Divider()
-            content
-            footer
+            if !session.isLocking {
+                searchBar
+                Divider()
+                content
+                footer
+            }
         }
         .frame(width: DS.quickAccess)
         .fixedSize(horizontal: false, vertical: true)
@@ -25,6 +27,9 @@ struct QuickAccessView: View {
         .clipShape(RoundedRectangle(cornerRadius: DS.rWindow))
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { resize($0) }
         .onAppear { focusSearch() }
+        .onChange(of: session.isLocking) {
+            if session.isLocking, model.isOpen { close() }
+        }
         .onChange(of: model.isOpen) { focusSearch() }
         .onChange(of: model.isCopying) { if !model.isCopying { focusSearch() } }
         .onChange(of: model.state) {

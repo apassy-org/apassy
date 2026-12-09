@@ -11,7 +11,7 @@ use super::{
     browser::{self, BrowserHost},
     cards::CardDesk,
     companion::Listener,
-    connect_account::ConnectAccess,
+    connect_account::{ConnectAccess, feed::Feed},
     node::NodeFlows,
     notify::NotificationCenter,
     owner_cli::{self, CliHost},
@@ -375,6 +375,10 @@ impl Host {
             self.connect_session(),
             &options.data_dir,
         );
+        self.sync.services = options.services;
+        if options.services {
+            self.sync.feed = Some(Feed::spawn(self.connect_session(), self.waker.clone()));
+        }
         self.model_server = Some(ModelServer::start(
             Some(
                 options
@@ -493,12 +497,22 @@ impl Host {
             }
         }
         self.connect.tidy();
-        if let Follow::Read(ticket) = self.connect.follow(self.session.epoch()) {
+        if let Follow::Read(ticket) = self
+            .connect
+            .follow(self.session.epoch().or_else(|| self.connect.start_epoch()))
+        {
             let connect = self.connect_session();
             // The account session applies the result itself, including its epoch check.
             Task::spawn_waking(&self.waker, Topic::Session, move || {
                 connect.open_now(ticket)
             });
+        }
+        if self.sync.services {
+            self.read_sync_events();
+            if let Some(mut feed) = self.sync.feed.take() {
+                feed.poll(self);
+                self.sync.feed = Some(feed);
+            }
         }
         let mut next = self.auto_lock_poll_interval();
         self.sync_node(&mut |delay| next = Some(next.map_or(delay, |current| current.min(delay))));
@@ -550,6 +564,10 @@ impl Host {
             questions.forget();
         }
         self.connect.close();
+        if let Some(mut feed) = self.sync.feed.take() {
+            feed.clear(self);
+            self.sync.feed = Some(feed);
+        }
         (self.waker)(Topic::Session);
         result
     }
@@ -579,6 +597,25 @@ impl Host {
         }
     }
 
+    /// Change the schedule of the native account feed.
+    pub fn account_feed(&mut self) -> Option<&mut Feed> {
+        self.sync.feed.as_mut()
+    }
+
+    /// Use the short share refresh interval while a native owner window is visible.
+    pub fn set_owner_window_visible(&mut self, visible: bool) {
+        if let Some(feed) = &mut self.sync.feed
+            && feed.set_visible(visible)
+        {
+            (self.waker)(Topic::Connect);
+        }
+    }
+
+    /// Stop new feed work. Join the returned thread after releasing the Host lock.
+    pub fn stop_account_feed(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.sync.feed.take().map(Feed::stop)
+    }
+
     /// Stop the services and lock the vault before the owner process exits.
     pub fn shutdown(&mut self) {
         self.cards.shutdown();
@@ -587,6 +624,9 @@ impl Host {
         let _ = self.lock_ending_runs(ENDED_BY_QUIT);
         self.stop_native();
         self.finish_shutdown();
+        if let Some(feed) = self.stop_account_feed() {
+            let _ = feed.join();
+        }
         // Background workers can retain the vault slot beyond shutdown. Close
         // the locked file here so those references cannot keep its file lock.
         self.session
@@ -642,6 +682,9 @@ impl Drop for Host {
             self.stop_request_services();
             let _ = self.lock_ending_runs(ENDED_BY_QUIT);
             self.stop_native();
+            if let Some(feed) = self.stop_account_feed() {
+                let _ = feed.join();
+            }
             server.shutdown();
             self.updates.stop();
         }
