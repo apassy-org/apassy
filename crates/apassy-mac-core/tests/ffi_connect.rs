@@ -1,0 +1,877 @@
+#![cfg(all(target_os = "macos", debug_assertions))]
+
+use std::cell::RefCell;
+use std::ffi::{CStr, CString};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use apassy::connect::{
+    ConnectAccount, ConnectClient, DeviceKeyError, DeviceKeyStore, JoinRequest, MemoryKeyStore,
+    account_file, has_pending_join, has_pending_recovery,
+};
+use apassy::host::owner_prompt::OwnerPromptEvent;
+use apassy::sync as relay_api;
+use apassy_mac_core::{ApassyMac, apassy_mac_call, apassy_mac_free, apassy_mac_free_string};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+#[path = "../../../tests/common/fake_connect.rs"]
+mod fake_connect;
+
+use fake_connect::FakeConnect;
+
+const PASS: &str = "Synthetic account test vault";
+const WAIT: Duration = Duration::from_secs(12);
+
+#[derive(Default)]
+struct Store {
+    memory: MemoryKeyStore,
+    refuse: AtomicBool,
+}
+
+impl DeviceKeyStore for Store {
+    fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, DeviceKeyError> {
+        if self.refuse.load(Ordering::SeqCst) {
+            Err(DeviceKeyError::Cancelled)
+        } else {
+            self.memory.read()
+        }
+    }
+
+    fn store(&self, key: &[u8]) -> Result<(), DeviceKeyError> {
+        self.memory.store(key)
+    }
+
+    fn delete(&self) -> Result<bool, DeviceKeyError> {
+        self.memory.delete()
+    }
+}
+
+struct Home {
+    dir: tempfile::TempDir,
+    store: Arc<Store>,
+}
+
+impl Home {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            store: Arc::new(Store::default()),
+        }
+    }
+
+    fn file(&self) -> PathBuf {
+        account_file(self.dir.path())
+    }
+
+    fn create(&self, service: &FakeConnect) -> (ConnectAccount, apassy::connect::RecoveryCode) {
+        ConnectAccount::create(
+            ConnectClient::new(&service.url).unwrap(),
+            self.store.as_ref(),
+            &self.file(),
+            "Synthetic Account",
+            "Synthetic Mac",
+        )
+        .unwrap()
+    }
+
+    fn open(&self, service: &FakeConnect) -> Core {
+        let config = json!({
+            "data_dir": self.dir.path(),
+            "start_broker": false,
+            "log_decisions": false,
+            "updates": false
+        });
+        let (send_check, checks) = mpsc::channel();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let topic_log = Arc::clone(&events);
+        let check_log = Arc::clone(&events);
+        let handle = ApassyMac::with_test_connect(
+            &config.to_string(),
+            self.store.clone(),
+            service.url.clone(),
+            move |topics| {
+                topic_log
+                    .lock()
+                    .unwrap()
+                    .push(json!({"topics":topics}).to_string())
+            },
+            Some(move |event: OwnerPromptEvent<'_>| {
+                let wire = serde_json::to_value(event).unwrap();
+                check_log.lock().unwrap().push(wire.to_string());
+                let _ = send_check.send(wire);
+            }),
+        )
+        .unwrap();
+        Core {
+            handle: Box::into_raw(handle),
+            checks,
+            events,
+            replies: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+struct Core {
+    handle: *mut ApassyMac,
+    checks: mpsc::Receiver<Value>,
+    events: Arc<Mutex<Vec<String>>>,
+    replies: RefCell<Vec<String>>,
+}
+
+impl Core {
+    fn call(&self, request: Value) -> Value {
+        let secret = request["op"] == "account_secret";
+        let request = CString::new(request.to_string()).unwrap();
+        // SAFETY: The core and the input live through the call.
+        let reply = unsafe { apassy_mac_call(self.handle, request.as_ptr()) };
+        assert!(!reply.is_null());
+        // SAFETY: The reply lives until the call to apassy_mac_free_string.
+        let text = unsafe { CStr::from_ptr(reply) }.to_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        if !secret || parsed["ok"] != true {
+            self.replies.borrow_mut().push(text.to_owned());
+        }
+        // SAFETY: This is the last read of the reply.
+        unsafe { apassy_mac_free_string(reply) };
+        parsed
+    }
+
+    fn ok(&self, request: Value) -> Value {
+        let reply = self.call(request);
+        assert!(
+            reply["ok"] == true,
+            "Account operation failed with code {}.",
+            reply["error"]["code"]
+        );
+        reply["result"].clone()
+    }
+
+    fn vault(&self) -> PathBuf {
+        self.ok(json!({"op":"vault_create","name":"Work","passphrase":PASS,"touch_id":false}));
+        let status = self.ok(json!({"op":"session"}));
+        PathBuf::from(status["vault"]["path"].as_str().unwrap())
+    }
+
+    fn snapshot(&self) -> Value {
+        self.ok(json!({"op":"account"}))
+    }
+
+    fn state(&self, expected: &str) -> Value {
+        self.until(|snapshot| snapshot["state"] == expected)
+    }
+
+    fn flow(&self, attempt: u64, step: &str) -> Value {
+        self.until(|snapshot| {
+            snapshot["flow"]["attempt"] == attempt && snapshot["flow"]["step"] == step
+        })["flow"]
+            .clone()
+    }
+
+    fn until(&self, predicate: impl Fn(&Value) -> bool) -> Value {
+        let start = Instant::now();
+        loop {
+            let state = self.snapshot();
+            if predicate(&state) {
+                return state;
+            }
+            assert!(
+                start.elapsed() < WAIT,
+                "Account op timed out in state {} and step {}.",
+                state["state"],
+                state["flow"]["step"]
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn start(&self, request: Value) -> u64 {
+        self.ok(request)["attempt"].as_u64().unwrap()
+    }
+
+    fn check(&self, attempt: u64, method: &str) -> Value {
+        loop {
+            let check = self.checks.recv_timeout(WAIT).expect("owner check");
+            if check["subject"] == "account" && check["attempt"] == attempt {
+                assert_eq!(check["method"], method);
+                assert_eq!(check["fresh"], true);
+                return check;
+            }
+        }
+    }
+
+    fn answer(&self, check: &Value, outcome: &str, passphrase: Option<&str>) -> Value {
+        self.call(json!({
+            "op":"owner_check_finish",
+            "check_id":check["check_id"],
+            "outcome":outcome,
+            "passphrase":passphrase
+        }))
+    }
+
+    fn pass(&self, attempt: u64) {
+        let check = self.check(attempt, "touch_id");
+        assert_eq!(self.answer(&check, "passed", None)["ok"], true);
+    }
+
+    fn cancel(&self, attempt: u64) {
+        self.ok(json!({"op":"account_cancel","attempt":attempt}));
+    }
+
+    fn secret(&self, attempt: u64, kind: &str) -> Zeroizing<String> {
+        Zeroizing::new(
+            self.ok(json!({"op":"account_secret","attempt":attempt,"kind":kind}))["code"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    }
+
+    fn no_leak(&self, code: &str) {
+        assert!(!code.is_empty());
+        for text in self
+            .replies
+            .borrow()
+            .iter()
+            .chain(self.events.lock().unwrap().iter())
+        {
+            assert!(
+                !text.contains(code),
+                "An account reply or event contains a secret."
+            );
+            assert!(
+                !text.contains(PASS),
+                "An account reply or event contains the vault passphrase."
+            );
+        }
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        // SAFETY: Core owns the only handle. Its callbacks live through free.
+        unsafe { apassy_mac_free(self.handle) };
+    }
+}
+
+fn wait_until(predicate: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !predicate() {
+        assert!(
+            start.elapsed() < WAIT,
+            "The fake service did not reach the expected state."
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn the_recovery_code_leaves_once_and_stays_unseen_until_acknowledged() {
+    let service = FakeConnect::start();
+    let home = Home::new();
+    let core = home.open(&service);
+    core.vault();
+    assert_eq!(core.state("none")["can_recover"], true);
+
+    let attempt = core.start(json!({"op":"account_create","name":"Account","device":"This Mac"}));
+    core.flow(attempt, "show_code");
+    let code = core.secret(attempt, "recovery_code");
+    assert_eq!(
+        core.call(json!({"op":"account_secret","attempt":attempt,"kind":"recovery_code"}))["error"]
+            ["code"],
+        "not_found"
+    );
+    core.state("open");
+    assert_eq!(core.snapshot()["recovery"], "unseen");
+    core.ok(json!({"op":"account_recovery_seen","attempt":attempt}));
+    core.flow(attempt, "done");
+    assert_eq!(core.snapshot()["recovery"], "ok");
+    core.no_leak(&code);
+}
+
+#[test]
+fn cancel_and_lock_erase_the_code_and_leave_the_unseen_notice() {
+    let service = FakeConnect::start();
+    let home = Home::new();
+    let core = home.open(&service);
+    core.vault();
+    core.state("none");
+    let attempt = core.start(json!({"op":"account_create","name":"Account","device":"This Mac"}));
+    core.flow(attempt, "show_code");
+    core.cancel(attempt);
+    assert_eq!(
+        core.call(json!({"op":"account_secret","attempt":attempt,"kind":"recovery_code"}))["ok"],
+        false
+    );
+    assert_eq!(core.state("open")["recovery"], "unseen");
+
+    let rotation = core.start(json!({"op":"account_new_code"}));
+    core.pass(rotation);
+    core.flow(rotation, "show_code");
+    core.ok(json!({"op":"lock"}));
+    assert_eq!(
+        core.call(json!({"op":"account_secret","attempt":rotation,"kind":"recovery_code"}))["ok"],
+        false
+    );
+    assert!(core.state("locked")["flow"].is_null());
+    core.ok(json!({"op":"unlock","passphrase":PASS}));
+    assert_eq!(core.state("open")["recovery"], "unseen");
+}
+
+#[test]
+fn sign_out_offline_changes_nothing() {
+    let service = FakeConnect::start();
+    let home = Home::new();
+    let (account, _) = home.create(&service);
+    let account_id = account.state().account_id.clone();
+    let core = home.open(&service);
+    core.vault();
+    let state = core.state("open");
+    let device = state["devices"][0]["id"].clone();
+    assert_eq!(
+        core.call(json!({"op":"account_device_remove","device":device}))["error"]["code"],
+        "invalid_input"
+    );
+    let file = std::fs::read(home.file()).unwrap();
+    let devices = service.live_devices(&account_id);
+    service.answer_route_error("GET /v1/account", 503, "offline");
+    let attempt = core.start(json!({"op":"account_sign_out"}));
+    core.pass(attempt);
+    assert_eq!(core.flow(attempt, "failed")["error"]["code"], "network");
+    assert!(home.store.memory.has_key());
+    assert!(std::fs::read(home.file()).unwrap() == file);
+    assert_eq!(service.live_devices(&account_id), devices);
+    assert_eq!(core.snapshot()["account_id"], account_id);
+
+    service.clear_route_errors();
+    let attempt = core.start(json!({"op":"account_sign_out"}));
+    core.pass(attempt);
+    core.flow(attempt, "done");
+    core.state("none");
+    assert!(!home.store.memory.has_key());
+    assert!(!home.file().exists());
+}
+
+#[test]
+fn a_refused_key_can_sign_in_and_a_removed_key_stays_until_forget() {
+    let service = FakeConnect::start();
+    let home = Home::new();
+    let (account, _) = home.create(&service);
+    let device = account.state().device_id.clone();
+    home.store.refuse.store(true, Ordering::SeqCst);
+    let core = home.open(&service);
+    core.vault();
+    core.state("signed_out");
+
+    home.store.refuse.store(false, Ordering::SeqCst);
+    core.ok(json!({"op":"account_sign_in"}));
+    core.state("open");
+    core.ok(json!({"op":"lock"}));
+    service.revoke(&device);
+    core.ok(json!({"op":"unlock","passphrase":PASS}));
+    core.state("removed");
+    assert!(home.file().exists() && home.store.memory.has_key());
+
+    let attempt = core.start(json!({"op":"account_forget"}));
+    core.flow(attempt, "done");
+    core.state("none");
+    assert!(!home.file().exists() && !home.store.memory.has_key());
+}
+
+#[test]
+fn account_plans_checkout_and_portal_use_the_fake_service() {
+    let service = FakeConnect::start();
+    let home = Home::new();
+    let (account, _) = home.create(&service);
+    let account_id = &account.state().account_id;
+    let core = home.open(&service);
+    core.vault();
+    core.state("open");
+    assert_eq!(core.snapshot()["plan"]["status"], "none");
+    let attempt = core.start(json!({"op":"account_plans"}));
+    let offers = core.flow(attempt, "choose")["plans"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(offers.iter().all(|plan| plan["id"] == "personal"));
+    assert!(offers.iter().any(|plan| plan["interval"] == "month"));
+    assert!(offers.iter().any(|plan| plan["interval"] == "year"));
+
+    let request = json!({"op":"account_checkout","plan":"personal","interval":"month"});
+    let attempt = core.start(request.clone());
+    let open = core.flow(attempt, "open_url");
+    assert!(
+        open["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://checkout.stripe.com/")
+    );
+    let waiting = core.flow(attempt, "waiting");
+    assert_eq!(open["url"], waiting["url"]);
+    assert_eq!(core.start(request), attempt);
+    assert_eq!(
+        core.call(json!({"op":"account_checkout","plan":"personal","interval":"year"}))["error"]["code"],
+        "busy"
+    );
+    let checkout = service.checkouts();
+    assert_eq!(checkout.len(), 1);
+    assert!(service.complete_checkout(&checkout[0].0));
+    core.flow(attempt, "done");
+    assert_eq!(core.snapshot()["plan"]["status"], "active");
+
+    let attempt = core.start(json!({"op":"account_portal"}));
+    let portal = core.flow(attempt, "open_url");
+    assert!(
+        portal["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://billing.stripe.com/")
+    );
+    core.cancel(attempt);
+    assert!(core.snapshot()["flow"].is_null());
+
+    for status in ["pending", "past_due", "read_only", "suspended", "trialing"] {
+        service.set_plan(
+            account_id,
+            json!({"plan":"personal","status":status,"entitled":false}),
+        );
+        core.ok(json!({"op":"account_refresh"}));
+        core.until(|s| s["plan"]["status"] == status);
+    }
+}
+
+#[test]
+fn a_slow_account_request_leaves_session_reads_available() {
+    let service = FakeConnect::start();
+    let home = Home::new();
+    home.create(&service);
+    let core = home.open(&service);
+    core.vault();
+    core.state("open");
+
+    let count = service.count("GET /v1/account");
+    service.slow_next_answers("GET /v1/account", 1, Duration::from_millis(500));
+    core.ok(json!({"op":"account_refresh"}));
+    wait_until(|| service.count("GET /v1/account") > count);
+    let now = Instant::now();
+    assert_eq!(core.ok(json!({"op":"session"}))["state"], "unlocked");
+    assert!(now.elapsed() < Duration::from_millis(200));
+}
+
+fn candidate(core: &Core, service: &FakeConnect, other: &Home) -> (u64, JoinRequest) {
+    let link = core.start(json!({"op":"account_link"}));
+    core.flow(link, "show_code");
+    let code = core.secret(link, "link_code");
+    assert_eq!(
+        core.call(json!({"op":"account_secret","attempt":link,"kind":"link_code"}))["ok"],
+        false
+    );
+    let joined = JoinRequest::start(
+        ConnectClient::new(&service.url).unwrap(),
+        other.store.as_ref(),
+        &other.file(),
+        &code,
+        "Second Mac",
+    )
+    .unwrap();
+    core.no_leak(&code);
+    (link, joined)
+}
+
+#[test]
+fn link_words_require_explicit_confirmation_and_a_refusal_sends_no_confirmation() {
+    let service = FakeConnect::start();
+    let home = Home::new();
+    let (account, _) = home.create(&service);
+    let account_id = &account.state().account_id;
+    let core = home.open(&service);
+    core.vault();
+    core.state("open");
+
+    let other = Home::new();
+    let (attempt, joined) = candidate(&core, &service, &other);
+    let pending = core.flow(attempt, "compare");
+    assert_eq!(
+        pending["words"],
+        json!(joined.words().split_whitespace().collect::<Vec<_>>())
+    );
+    assert_eq!(pending["join"]["device"], "Second Mac");
+    assert_eq!(service.live_devices(account_id).len(), 1);
+    let join = pending["join"]["id"].as_str().unwrap();
+    core.ok(json!({"op":"account_link_refuse","attempt":attempt,"join":join}));
+    core.flow(attempt, "done");
+    assert_eq!(service.count("POST /v1/account/devices/pending/"), 1);
+    assert_eq!(service.live_devices(account_id).len(), 1);
+
+    let (attempt, joined) = candidate(&core, &service, &other);
+    let pending = core.flow(attempt, "compare");
+    assert_eq!(
+        pending["words"],
+        json!(joined.words().split_whitespace().collect::<Vec<_>>())
+    );
+    core.ok(json!({"op":"account_link_confirm","attempt":attempt,"join":pending["join"]["id"]}));
+    core.pass(attempt);
+    core.flow(attempt, "done");
+    let verified = core.until(|s| s["devices"].as_array().unwrap().len() == 2);
+    let other_id = verified["devices"][1]["id"].clone();
+    assert_eq!(verified["devices"][1]["removable"], true);
+    let remove = core.start(json!({"op":"account_device_remove","device":other_id}));
+    core.pass(remove);
+    core.flow(remove, "done");
+    core.until(|s| s["devices"].as_array().unwrap().len() == 1);
+    assert_eq!(service.live_devices(account_id).len(), 1);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FreshAction {
+    Confirm,
+    Remove,
+    SignOut,
+    Recover,
+    NewCode,
+    Delete,
+    ForgetOld,
+}
+
+impl FreshAction {
+    const ALL: [Self; 7] = [
+        Self::Confirm,
+        Self::Remove,
+        Self::SignOut,
+        Self::Recover,
+        Self::NewCode,
+        Self::Delete,
+        Self::ForgetOld,
+    ];
+
+    fn calls(self, service: &FakeConnect) -> usize {
+        match self {
+            Self::Confirm => service.count("POST /v1/account/devices/pending/"),
+            Self::Remove | Self::SignOut => service.count("DELETE /v1/account/devices/"),
+            Self::Recover => service.count("POST /v1/account/recover"),
+            Self::NewCode => service.count("POST /v1/account/recovery"),
+            Self::Delete => service.count("DELETE /v1/account"),
+            Self::ForgetOld => service.log().len(),
+        }
+    }
+
+    fn prepare(
+        self,
+        core: &Core,
+        service: &FakeConnect,
+        other: &Home,
+        recovery: Option<(String, Zeroizing<String>)>,
+    ) -> u64 {
+        match self {
+            Self::Confirm | Self::Remove => {
+                let (link, _) = candidate(core, service, other);
+                let pending = core.flow(link, "compare");
+                core.ok(json!({"op":"account_link_confirm","attempt":link,"join":pending["join"]["id"]}));
+                if matches!(self, Self::Confirm) {
+                    return link;
+                }
+                core.pass(link);
+                core.flow(link, "done");
+                let snapshot = core.until(|s| s["devices"].as_array().unwrap().len() == 2);
+                core.start(
+                    json!({"op":"account_device_remove","device":snapshot["devices"][1]["id"]}),
+                )
+            }
+            Self::SignOut => core.start(json!({"op":"account_sign_out"})),
+            Self::Recover => {
+                let (id, code) = recovery.unwrap();
+                core.start(json!({"op":"account_recover","account_id":id,"code":&*code,"device":"Recovery Mac"}))
+            }
+            Self::NewCode => core.start(json!({"op":"account_new_code"})),
+            Self::Delete => core.start(json!({"op":"account_delete"})),
+            Self::ForgetOld => core.start(json!({"op":"account_forget"})),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Refusal {
+    Cancelled,
+    WrongPassphrase,
+    Locked,
+    Changed,
+}
+
+fn refusal_matrix(refusal: Refusal) {
+    for case in FreshAction::ALL {
+        let service = FakeConnect::start();
+        let home = Home::new();
+        let other = Home::new();
+        let recovery = match case {
+            FreshAction::Recover => {
+                let (account, code) = other.create(&service);
+                service.revoke(&account.state().device_id);
+                Some((account.state().account_id.clone(), code.words()))
+            }
+            FreshAction::ForgetOld => {
+                std::fs::create_dir_all(home.file().parent().unwrap()).unwrap();
+                std::fs::write(home.file(), "{}").unwrap();
+                None
+            }
+            _ => {
+                home.create(&service);
+                None
+            }
+        };
+        let core = home.open(&service);
+        core.vault();
+        core.state(match case {
+            FreshAction::Recover => "none",
+            FreshAction::ForgetOld => "old",
+            _ => "open",
+        });
+        let attempt = case.prepare(&core, &service, &other, recovery);
+        let check = core.check(attempt, "touch_id");
+        let before = case.calls(&service);
+        match refusal {
+            Refusal::Cancelled => {
+                core.cancel(attempt);
+                core.until(|s| s["flow"].is_null());
+                loop {
+                    let event = core.checks.recv_timeout(WAIT).unwrap();
+                    if event["type"] == "cancel" && event["check_id"] == check["check_id"] {
+                        break;
+                    }
+                }
+                assert_eq!(core.answer(&check, "passed", None)["ok"], false);
+            }
+            Refusal::WrongPassphrase => {
+                assert_eq!(core.answer(&check, "use_passphrase", None)["ok"], true);
+                let typed = core.check(attempt, "passphrase");
+                assert_eq!(
+                    core.answer(&typed, "passphrase", Some("Synthetic wrong passphrase"))["ok"],
+                    true
+                );
+                let wrong = core.check(attempt, "passphrase");
+                assert_eq!(wrong["error"], "wrong_passphrase");
+                assert_eq!(core.answer(&wrong, "cancelled", None)["ok"], true);
+                core.flow(attempt, "failed");
+            }
+            Refusal::Locked => {
+                core.ok(json!({"op":"lock"}));
+                core.state("locked");
+                let _ = core.answer(&check, "passed", None);
+                assert!(core.snapshot()["flow"].is_null());
+            }
+            Refusal::Changed => {
+                match case {
+                    FreshAction::Recover | FreshAction::ForgetOld => {
+                        std::fs::create_dir_all(home.file().parent().unwrap()).unwrap();
+                        std::fs::write(home.file(), "{ \"updated\": true }").unwrap();
+                    }
+                    FreshAction::Confirm => service.rename_pending_joins("Changed during check"),
+                    _ => {
+                        let path = home.file();
+                        let mut contents: Value =
+                            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                        contents["name"] = json!("Account with a new name");
+                        std::fs::write(path, serde_json::to_vec(&contents).unwrap()).unwrap();
+                    }
+                }
+                assert_eq!(core.answer(&check, "passed", None)["ok"], true);
+                assert_eq!(
+                    core.flow(attempt, "failed")["error"]["code"],
+                    "changed",
+                    "{case:?}"
+                );
+            }
+        }
+        assert_eq!(case.calls(&service), before, "{case:?}");
+    }
+}
+
+#[test]
+fn every_fresh_action_stops_when_cancelled() {
+    refusal_matrix(Refusal::Cancelled);
+}
+
+#[test]
+fn every_fresh_action_stops_after_a_wrong_passphrase() {
+    refusal_matrix(Refusal::WrongPassphrase);
+}
+
+#[test]
+fn every_fresh_action_stops_when_the_vault_locks() {
+    refusal_matrix(Refusal::Locked);
+}
+
+#[test]
+fn every_fresh_action_stops_when_its_data_changes() {
+    refusal_matrix(Refusal::Changed);
+}
+
+#[test]
+fn an_unknown_connect_refusal_is_unavailable_without_the_server_text() {
+    let service = FakeConnect::start();
+    let home = Home::new();
+    home.create(&service);
+    let core = home.open(&service);
+    core.vault();
+    core.state("open");
+
+    let message = "Synthetic service canary";
+    service.answer_route_error("GET /v1/plans", 418, message);
+    let attempt = core.start(json!({"op":"account_plans"}));
+    assert_eq!(core.flow(attempt, "failed")["error"]["code"], "unavailable");
+    core.no_leak(message);
+}
+
+#[test]
+fn quitting_keeps_a_pending_join_and_the_next_core_can_finish_it() {
+    let service = FakeConnect::start();
+    let owner = Home::new();
+    let joiner = Home::new();
+    owner.create(&service);
+    let core = owner.open(&service);
+    core.vault();
+    core.state("open");
+
+    let link = core.start(json!({"op":"account_link"}));
+    core.flow(link, "show_code");
+    let code = core.secret(link, "link_code");
+    let join = joiner.open(&service);
+    let path = join.vault();
+    join.state("none");
+    let attempt = join.start(json!({"op":"account_join","code":&*code,"device":"Joining Mac"}));
+    let words = join.flow(attempt, "compare")["words"].clone();
+    assert_eq!(words.as_array().unwrap().len(), 6);
+    join.no_leak(&code);
+    drop(join);
+    assert!(has_pending_join(&joiner.file()));
+
+    let join = joiner.open(&service);
+    join.ok(json!({"op":"vault_open","path":path}));
+    join.ok(json!({"op":"unlock","passphrase":PASS}));
+    let restored = join.until(|snapshot| snapshot["flow"]["step"] == "compare");
+    let restored_attempt = restored["flow"]["attempt"].as_u64().unwrap();
+    assert_eq!(restored["flow"]["words"], words);
+    let compare = core.flow(link, "compare");
+    assert_eq!(compare["words"], words);
+    core.ok(json!({"op":"account_link_confirm","attempt":link,"join":compare["join"]["id"]}));
+    core.pass(link);
+    core.flow(link, "done");
+    let finished = join.flow(restored_attempt, "done");
+    assert_eq!(finished["has_remote_vaults"], false);
+    join.state("open");
+    assert!(!has_pending_join(&joiner.file()));
+}
+
+#[test]
+fn an_unanswered_recovery_resumes_after_restart() {
+    let service = FakeConnect::start();
+    let former = Home::new();
+    let (account, recovery) = former.create(&service);
+    let words = recovery.words();
+    let id = &account.state().account_id;
+    service.revoke(&account.state().device_id);
+
+    let home = Home::new();
+    let core = home.open(&service);
+    let path = core.vault();
+    core.state("none");
+    service.lose_next_answers("POST /v1/account/recover", 2);
+    service.answer_route_error("POST /v1/account/challenge", 503, "busy");
+    let attempt = core.start(
+        json!({"op":"account_recover","account_id":id,"code":&*words,"device":"Recovered Mac"}),
+    );
+    core.pass(attempt);
+    core.flow(attempt, "failed");
+    assert!(has_pending_recovery(&home.file()));
+    core.no_leak(&words);
+    drop(core);
+
+    service.keep_answers();
+    service.clear_route_errors();
+    let core = home.open(&service);
+    core.ok(json!({"op":"vault_open","path":path}));
+    core.ok(json!({"op":"unlock","passphrase":PASS}));
+    core.state("open");
+    assert!(!has_pending_recovery(&home.file()));
+    core.no_leak(&words);
+}
+
+#[derive(Clone, Copy)]
+enum JoinCancel {
+    Waiting,
+    Confirmed,
+    Offline,
+}
+
+fn cancel_join_during_poll(outcome: JoinCancel) {
+    use apassy::broker::approvals::{OwnerCheck, OwnerGate};
+    use apassy::vault::Vault;
+
+    let service = FakeConnect::start();
+    let owner = Home::new();
+    let joiner = Home::new();
+    let (mut account, _) = owner.create(&service);
+    let account_id = account.state().account_id.clone();
+    let link = account.start_link().unwrap();
+    let core = joiner.open(&service);
+    core.vault();
+    core.state("none");
+    let polls = service.count("POST /v1/account/challenge");
+    service.slow_next_answers("POST /v1/account/challenge", 1, Duration::from_millis(750));
+    let attempt =
+        core.start(json!({"op":"account_join","code":link.code(),"device":"Joining Mac"}));
+    let words = core.flow(attempt, "compare")["words"].clone();
+    wait_until(|| service.count("POST /v1/account/challenge") > polls);
+    if matches!(outcome, JoinCancel::Confirmed) {
+        let row = account.pending_joins(&link).unwrap().pop().unwrap();
+        let path = owner.dir.path().join("proof.db");
+        let mut vault = Vault::create(&path, PASS).unwrap();
+        vault.unlock(PASS).unwrap();
+        let epoch = vault.epoch();
+        let gate = OwnerGate::new(Arc::new(Mutex::new(Some(vault))), None);
+        let proof = gate
+            .authorize(row.owner_action(&account_id), OwnerCheck::passphrase(PASS))
+            .unwrap();
+        account.confirm_join(&link, &row, proof, &epoch).unwrap();
+    }
+    if matches!(outcome, JoinCancel::Offline) {
+        service.answer_route_error("POST /v1/account/devices/join/cancel", 503, "offline");
+    }
+    core.cancel(attempt);
+    assert!(core.snapshot()["flow"].is_null());
+
+    if matches!(outcome, JoinCancel::Confirmed) {
+        core.state("open");
+        assert!(!has_pending_join(&joiner.file()));
+        assert_eq!(service.count("POST /v1/account/devices/join/cancel"), 0);
+    } else {
+        wait_until(|| service.count("POST /v1/account/devices/join/cancel") == 1);
+        if matches!(outcome, JoinCancel::Offline) {
+            assert!(has_pending_join(&joiner.file()));
+            service.clear_route_errors();
+            let next =
+                core.start(json!({"op":"account_join","code":link.code(),"device":"Joining Mac"}));
+            assert_ne!(next, attempt);
+            assert_eq!(core.flow(next, "compare")["words"], words);
+        } else {
+            wait_until(|| !has_pending_join(&joiner.file()));
+        }
+    }
+}
+
+#[test]
+fn cancel_during_a_waiting_join_poll_cancels_the_pending_request() {
+    cancel_join_during_poll(JoinCancel::Waiting);
+}
+
+#[test]
+fn cancel_during_a_confirmed_join_keeps_the_account() {
+    cancel_join_during_poll(JoinCancel::Confirmed);
+}
+
+#[test]
+fn an_offline_join_cancel_stops_polls_until_a_new_visit() {
+    cancel_join_during_poll(JoinCancel::Offline);
+}

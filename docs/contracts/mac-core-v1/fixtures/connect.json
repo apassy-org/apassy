@@ -125,7 +125,7 @@
   },
   "flow_sign_out_owner_check": {
     "request": {"op": "account"},
-    "response": {"ok": true, "result": {"state": "open", "text": null, "name": "Test Account", "account_id": "example-account", "checked_at": 1764875000, "plan": null, "devices": [], "recovery": "ok", "group": null, "shared_vaults": 0, "synced_vaults": 0, "only_device": false, "can_recover": false, "flow": {"attempt": 1, "kind": "sign_out", "step": "owner_check", "words": null, "join": null, "url": null, "expires_at": 1764875000, "plans": null, "deleted_copies": null, "waiting_change_vault": "Work", "error": null}}}
+    "response": {"ok": true, "result": {"state": "open", "text": null, "name": "Test Account", "account_id": "example-account", "checked_at": 1764875000, "plan": null, "devices": [], "recovery": "ok", "group": null, "shared_vaults": 0, "synced_vaults": 0, "only_device": false, "can_recover": false, "flow": {"attempt": 1, "kind": "sign_out", "step": "owner_check", "words": null, "join": null, "url": null, "expires_at": 1764875000, "plans": null, "deleted_copies": null, "waiting_change_vault": "Work", "waiting_change_count": 2, "error": null}}}
   },
   "flow_new_code_show_code": {
     "request": {"op": "account"},

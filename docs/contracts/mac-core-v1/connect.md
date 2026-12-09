@@ -1,7 +1,6 @@
 # Account operations
 
-These operations return `unavailable` until the account service is installed in the
-core. The account snapshot uses the `connect` event topic. Owner checks use the
+The account snapshot uses the `connect` event topic. Owner checks use the
 `account` subject.
 
 Read operations use the interactive queue. Other calls start work and return.
@@ -39,13 +38,14 @@ Account {
     step: working|owner_check|show_code|compare|waiting|open_url|choose|done|failed,
     words: [string]|null, join: { id, device }|null, url: string|null, expires_at,
     plans: [{ id, name, interval, price }]|null, deleted_copies: n|null,
-    has_remote_vaults: bool|null, waiting_change_vault: string|null, error: { code, text }|null } }
+    has_remote_vaults: bool|null, waiting_change_vault: string|null, waiting_change_count: n|null, error: { code, text }|null } }
 ```
 
 For a completed join, `has_remote_vaults` is true if Apassy Connect has a vault
 that is not on this Mac. In the `owner_check` step of `sign_out`,
-`waiting_change_vault` names a vault with local changes that did not sync.
-Both fields are optional.
+`waiting_change_vault` names the first vault whose latest changes are not
+confirmed at Connect. `waiting_change_count` gives the number of these vaults.
+These fields are optional.
 
 Use `callSecret` for `account_secret`. Its result contains one `code` field.
 The account snapshot and events contain no code.
@@ -57,3 +57,4 @@ The `id` of an account device is the part of its Devices row ID after
 `account:`. Read `removable` from the account snapshot.
 
 [Fixtures](fixtures/connect.json)
+

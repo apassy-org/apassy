@@ -55,6 +55,7 @@ use crate::connect::{
 };
 use crate::desktop::DesktopApp;
 use crate::desktop::owner_check::{OwnerRequest, Task, TaskPoll};
+use crate::host::connect_account::desk as account_work;
 use crate::sync::StorePlan;
 
 type Slot<T> = Arc<Mutex<Option<T>>>;
@@ -1904,11 +1905,9 @@ fn run_guarded(
                 let Some(link) = link.as_ref() else {
                     return Outcome::Confirmed(Err(ConnectError::JoinRefused));
                 };
-                Outcome::Confirmed(
-                    account
-                        .confirm_join(link, &join, proof, &epoch)
-                        .map(|device| device.name),
-                )
+                Outcome::Confirmed(account_work::confirm_join(
+                    account, link, &join, proof, &epoch,
+                ))
             });
         }
         Guarded::Revoke { device_id } => {
@@ -1923,17 +1922,21 @@ fn run_guarded(
                 return;
             };
             live.with_account(ctx, move |account| {
-                Outcome::Revoked(account.revoke(&device, proof, &epoch).and_then(|outcome| {
-                    if !outcome.this_device {
-                        return Ok(None);
-                    }
-                    match (store, path) {
-                        (Some(store), Some(path)) => {
-                            forget_this_device(store.as_ref(), &path).map(Some)
-                        }
-                        _ => Err(ConnectError::Local),
-                    }
-                }))
+                Outcome::Revoked(
+                    account_work::revoke_device(account, &device, proof, &epoch).and_then(
+                        |this_device| {
+                            if !this_device {
+                                return Ok(None);
+                            }
+                            match (store, path) {
+                                (Some(store), Some(path)) => {
+                                    forget_this_device(store.as_ref(), &path).map(Some)
+                                }
+                                _ => Err(ConnectError::Local),
+                            }
+                        },
+                    ),
+                )
             });
         }
         Guarded::ForgetOld => {
@@ -1957,11 +1960,12 @@ fn run_guarded(
                 let (Some(account), Some(store)) = (session.take(), store) else {
                     return Outcome::Deleted(Err(ConnectError::SignedOut));
                 };
-                Outcome::Deleted(
-                    account
-                        .delete(store.as_ref(), proof, &epoch)
-                        .map(|(_, forgotten)| forgotten),
-                )
+                Outcome::Deleted(account_work::delete_account(
+                    account,
+                    store.as_ref(),
+                    proof,
+                    &epoch,
+                ))
             });
         }
         Guarded::NewRecoveryCode => {
@@ -2462,7 +2466,7 @@ pub(crate) fn choose(app: &mut DesktopApp, ctx: &egui::Context, choice: SheetCho
             app.ui.connect.live.spawn(ctx, move || {
                 Outcome::Created(client.and_then(|client| {
                     let (account, recovery) =
-                        ConnectAccount::create(client, store.as_ref(), &path, &typed, &device)?;
+                        account_work::create(client, store.as_ref(), &path, &typed, &device)?;
                     // The note of a new device key, as at a join: an account of an earlier
                     // join that still lists this device, else the new key.
                     let note = match account.left_in_other_account() {
@@ -2609,7 +2613,7 @@ pub(crate) fn choose(app: &mut DesktopApp, ctx: &egui::Context, choice: SheetCho
             let pasted = code.clone();
             app.ui.connect.live.spawn(ctx, move || {
                 Outcome::JoinStarted(client.and_then(|client| {
-                    let request = JoinRequest::start(
+                    let request = account_work::start_join(
                         client,
                         store.as_ref(),
                         &path,
