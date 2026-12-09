@@ -11,9 +11,15 @@ struct UpdatesRoot: View, AppDomain {
 
     static func start(_ context: DomainContext) {
         guard model == nil else { return }
-        let model = UpdatesModel(core: context.core)
+        let activity = UpdateActivity(context: context)
+        let model = UpdatesModel(
+            core: context.core,
+            restartBlock: { [weak activity] in activity?.restartBlock() },
+            holdInput: { [weak activity] in activity?.holdInput = $0 }
+        )
         self.model = model
-        activity = UpdateActivity(context: context, updates: model)
+        self.activity = activity
+        activity.watch(model)
     }
 
     static func stop() {
@@ -72,7 +78,7 @@ struct UpdatesRoot: View, AppDomain {
                     if let blocked = status.blocked {
                         Text(blocked).foregroundStyle(.secondary)
                     }
-                    if let failure = status.error ?? model.failure {
+                    if let failure = model.failure ?? status.error {
                         Text(failure).foregroundStyle(Color.productionText)
                     }
                     if status.state == .downloading, let total = status.total, total > 0 {
@@ -99,7 +105,8 @@ struct UpdatesRoot: View, AppDomain {
                             Text(Date(timeIntervalSince1970: date), format: .dateTime)
                         }
                     }
-                    if let result = status.lastResult, status.state != .idle, result != status.error {
+                    if let result = status.lastResult, status.state != .idle,
+                       status.state != .requiresMacos, result != status.error {
                         Text(result).foregroundStyle(.secondary)
                     }
                     if let install = status.lastInstall {
@@ -132,7 +139,9 @@ struct UpdatesRoot: View, AppDomain {
                     Button("Open Disk Image") { Task { await model.open() } }
                 default: EmptyView()
                 }
-                if status.state == .error || status.error != nil || model.failure != nil {
+                if status.state == .requiresMacos {
+                    Button("Check Now") { Task { await model.check() } }
+                } else if status.state == .error || status.error != nil {
                     Button("Try Again") { Task { await model.retry() } }
                 } else {
                     Button("Check Now") { Task { await model.check() } }
@@ -161,38 +170,71 @@ extension UpdateStatus {
         case .image: "The disk image for Apassy \(offeredVersion ?? version) is ready."
         case .restarting: "Apassy will restart."
         case .error: "The update operation failed."
+        case .requiresMacos: "This version needs macOS \(minimumMacos ?? "26")."
         }
     }
 }
 
 struct UpdatesBanner: View {
     @Environment(UpdatesModel.self) private var updates: UpdatesModel?
+    @Environment(AppRouter.self) private var router: AppRouter?
 
     var body: some View {
-        if let updates, let status = updates.status, status.showBanner {
-            VStack(alignment: .leading, spacing: DS.s1) {
-                HStack(spacing: DS.s3) {
-                    Icon(name: "badge-check")
-                    Text(status.updateTitle).font(.callout.weight(.medium))
-                    Spacer(minLength: DS.s2)
-                    Button("Later") { Task { await updates.later() } }
-                    if status.state == .image {
-                        Button("Open Disk Image") { Task { await updates.open() } }
-                    } else {
-                        Button("Restart Now") { Task { await updates.restart() } }
-                            .disabled(!status.canRestart)
-                    }
-                }
-                if let failure = status.error ?? updates.failure {
-                    Text(failure).font(.callout).foregroundStyle(.secondary)
-                }
+        if let updates, let status = updates.status,
+           status.showBanner || status.showInstallReport || status.showRestartProblem {
+            VStack(spacing: 0) {
+                content(status, updates)
+                Divider()
             }
-            .padding(.horizontal, DS.s4)
-            .padding(.vertical, DS.s2)
-            .background(.bar)
-            .disabled(updates.working)
-            Divider()
+            .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private func content(_ status: UpdateStatus, _ model: UpdatesModel) -> some View {
+        VStack(alignment: .leading, spacing: DS.s1) {
+            HStack(spacing: DS.s3) {
+                Icon(name: "badge-check")
+                Text(title(status)).font(.callout.weight(.medium))
+                Spacer(minLength: DS.s2)
+                Button("Later") { Task { await model.later() } }
+                action(status, model)
+            }
+            if status.showInstallReport && (status.showBanner || status.showRestartProblem) {
+                Text(installTitle(status)).font(.callout).foregroundStyle(.secondary)
+            }
+            if let failure = visibleProblem(status, model) {
+                Text(failure).font(.callout).foregroundStyle(.secondary).lineLimit(3)
+            }
+        }
+        .padding(.horizontal, DS.s4)
+        .padding(.vertical, DS.s2)
+        .background(.bar)
+        .disabled(model.working)
+    }
+
+    @ViewBuilder private func action(_ status: UpdateStatus, _ model: UpdatesModel) -> some View {
+        if status.showBanner, status.state == .image {
+            Button("Open Disk Image") { Task { await model.open() } }
+        } else if status.showBanner, status.state == .ready {
+            Button("Restart Now") { Task { await model.restart() } }.disabled(!status.canRestart)
+        } else {
+            Button("Open Updates") { router?.openSettings(section: SettingsSection.updates.rawValue) }
+        }
+    }
+
+    private func title(_ status: UpdateStatus) -> String {
+        if status.showBanner { return status.updateTitle }
+        if status.showRestartProblem { return "The update could not start." }
+        return installTitle(status)
+    }
+
+    private func visibleProblem(_ status: UpdateStatus, _ model: UpdatesModel) -> String? {
+        let problem = status.showRestartProblem ? status.restartProblem : nil
+        return model.failure ?? problem ?? (status.showBanner ? status.error : nil)
+    }
+
+    private func installTitle(_ status: UpdateStatus) -> String {
+        status.lastInstall?.ok == true ? "Apassy is updated to \(status.version)." : "The last update did not install."
     }
 }
 
