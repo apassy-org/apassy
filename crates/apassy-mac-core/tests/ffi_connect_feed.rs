@@ -92,6 +92,25 @@ fn a_host_with_its_own_data_dir_has_no_keychain_store() {
 }
 
 #[test]
+fn the_window_visibility_signal_is_optional_and_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(dir.path());
+    assert_eq!(core.ok(json!({"op":"session"}))["state"], "no_vault");
+    for visible in [true, true, false] {
+        assert_eq!(
+            core.ok(json!({"op":"window_visibility","visible":visible})),
+            json!({})
+        );
+    }
+    for request in [
+        json!({"op":"window_visibility"}),
+        json!({"op":"window_visibility","visible":"yes"}),
+    ] {
+        assert_eq!(core.call(&request)["error"]["code"], "invalid_input");
+    }
+}
+
+#[test]
 fn poll_keeps_a_start_session() {
     let dir = tempfile::tempdir().unwrap();
     let mut host = host(dir.path(), true);
