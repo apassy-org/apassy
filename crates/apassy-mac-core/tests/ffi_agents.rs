@@ -666,7 +666,7 @@ fn configuration_cases(root: &Path) {
         fs::write(&hooks, original_hooks).unwrap();
         permissions(&target, 0o640);
         permissions(&hooks, 0o644);
-        let vault_file = data.join("test.apassy");
+        let vault_file = data.join("test.vault");
         drop(Vault::create(&vault_file, PASS).unwrap());
         let client = Client::new(&data, Some(&home), root, false);
         client.ok(json!({"op":"vault_open","path":vault_file}));
@@ -963,7 +963,7 @@ fn other_vault_cases(
         "{name} is connected to another vault. If you replace the connection, {name} stops using that vault."
     );
     // An agent of the other vault has the same number as the connected one.
-    let other_path = data.join("other.apassy");
+    let other_path = data.join("other.vault");
     let mut other = Vault::create(&other_path, PASS).unwrap();
     other.unlock(PASS).unwrap();
     let other_agent = loop {
@@ -1063,7 +1063,7 @@ fn invalid_settings_and_rollback(root: &Path) {
     let paths = SetupPaths::in_home(&home, root.join("bin"));
     let (config, settings) = paths.config_files(SetupHost::Claude);
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    let vault_path = data.join("blocked.apassy");
+    let vault_path = data.join("blocked.vault");
     let mut vault = Vault::create(&vault_path, PASS).unwrap();
     vault.unlock(PASS).unwrap();
     vault
@@ -1174,7 +1174,7 @@ fn invalid_settings_and_rollback(root: &Path) {
     assert!(!copy.exists() && !backup_path(&settings).exists());
     assert!(!paths.connection(SetupHost::Claude).exists());
 
-    let next = data.join("next.apassy");
+    let next = data.join("next.vault");
     drop(Vault::create(&next, PASS).unwrap());
     client.ok(json!({"op":"vault_open","path":next}));
     client.ok(json!({"op":"unlock","passphrase":PASS}));
