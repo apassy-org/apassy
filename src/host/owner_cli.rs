@@ -3289,46 +3289,40 @@ fn poll_work(host: &mut Host) {
                 continue;
             }
         };
-        let response = match result {
-            WorkResult::Invocation(step, effects) => {
-                apply_step(host, ticket, step, effects);
-                continue;
-            }
-            WorkResult::Checked(result) => {
-                finish_checked(host, ticket, result);
-                continue;
-            }
+        // Every arm answers the ticket itself: on Linux only the first two arms exist.
+        match result {
+            WorkResult::Invocation(step, effects) => apply_step(host, ticket, step, effects),
+            WorkResult::Checked(result) => finish_checked(host, ticket, result),
             #[cfg(target_os = "macos")]
             WorkResult::Rekey { path, current, new } => match ticket.check(host) {
-                Ok(()) => {
-                    commit_rekey(host, ticket, path, current, new);
-                    continue;
-                }
-                Err(refusal) => refusal.into(),
+                Ok(()) => commit_rekey(host, ticket, path, current, new),
+                Err(refusal) => finish_native(host, ticket, refusal.into()),
             },
             #[cfg(target_os = "macos")]
             WorkResult::TouchId {
                 result,
                 path,
                 epoch,
-            } => match result {
-                Ok(removed) => {
-                    if removed {
-                        if host.session.location() == Some(path.as_path())
-                            && host.session.epoch() == epoch
-                        {
-                            host.note_touch_id_setting(false);
-                            (host.waker)(Topic::Settings);
-                        } else {
-                            host.refresh_touch_id_setting();
+            } => {
+                let response = match result {
+                    Ok(removed) => {
+                        if removed {
+                            if host.session.location() == Some(path.as_path())
+                                && host.session.epoch() == epoch
+                            {
+                                host.note_touch_id_setting(false);
+                                (host.waker)(Topic::Settings);
+                            } else {
+                                host.refresh_touch_id_setting();
+                            }
                         }
+                        Response::ok(PASSPHRASE_CHANGED, Data::None)
                     }
-                    Response::ok(PASSPHRASE_CHANGED, Data::None)
-                }
-                Err(err) => Refusal::from(err).into(),
-            },
-        };
-        finish_native(host, ticket, response);
+                    Err(err) => Refusal::from(err).into(),
+                };
+                finish_native(host, ticket, response);
+            }
+        }
     }
 }
 
