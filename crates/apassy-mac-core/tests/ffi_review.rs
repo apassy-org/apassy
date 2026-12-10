@@ -26,6 +26,7 @@ const LIMIT: Duration = Duration::from_secs(12);
 unsafe extern "C" fn event(context: *mut c_void, input: *const c_char) {
     // SAFETY: Client keeps the sender alive until free.
     let send = unsafe { &*context.cast::<Sender<Value>>() };
+    // SAFETY: the core passes a NUL-terminated event that stays valid during this call.
     let bytes = unsafe { CStr::from_ptr(input) }.to_bytes();
     if let Ok(value) = serde_json::from_slice(bytes) {
         let _ = send.send(value);
@@ -71,7 +72,9 @@ impl Client {
         // SAFETY: Client owns the handle and the NUL-terminated request.
         let reply = unsafe { apassy_mac_call(self.handle, request.as_ptr()) };
         assert!(!reply.is_null());
+        // SAFETY: the core returns an owned NUL-terminated reply. It is read before it is freed.
         let value = unsafe { serde_json::from_slice(CStr::from_ptr(reply).to_bytes()) };
+        // SAFETY: `reply` came from `apassy_mac_call`, is not used after this, and is freed once.
         unsafe { apassy_mac_free_string(reply) };
         value.unwrap()
     }
