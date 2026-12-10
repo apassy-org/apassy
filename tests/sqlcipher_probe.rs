@@ -243,9 +243,14 @@ fn assert_sqlcipher4_defaults(defaults: &CipherDefaults) {
         defaults.plaintext_header_size, 0,
         "cipher_plaintext_header_size must stay 0 so the SQLite header is not left in plaintext"
     );
+    let expected_provider = if cfg!(all(target_vendor = "apple", not(feature = "openssl"))) {
+        "commoncrypto"
+    } else {
+        "openssl"
+    };
     assert!(
-        defaults.provider.to_ascii_lowercase().contains("openssl"),
-        "cipher_provider must report OpenSSL for bundled-sqlcipher-vendored-openssl, got {}",
+        defaults.provider.eq_ignore_ascii_case(expected_provider),
+        "cipher_provider must report {expected_provider}, got {}",
         defaults.provider
     );
     assert!(

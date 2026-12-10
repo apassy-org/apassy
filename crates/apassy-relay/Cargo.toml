@@ -1,12 +1,18 @@
 [package]
 name = "apassy-relay"
-version = "0.5.23"
+version = "0.5.24"
 edition = "2024"
 rust-version = "1.97"
 publish = false
 license = "Apache-2.0"
 repository = "https://github.com/apassy-org/apassy"
 description = "The team relay of Apassy: a team vault, a decision per run, and a reverse proxy that swaps placeholders"
+
+[features]
+# The distributed relay uses vendored OpenSSL. Watch core tests use the relay on
+# a Mac with default features disabled to exercise Apple's CommonCrypto provider.
+default = ["openssl"]
+openssl = ["apassy/openssl"]
 
 [dependencies]
 # The core crate of this workspace. `vault` enables the broker: analysis, packs,
@@ -17,7 +23,7 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.157"
 zeroize = "=1.9.0"
 # Exactly the core version and features: libsqlite3-sys is a `links` crate.
-rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "backup"] }
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled-sqlcipher", "backup"] }
 getrandom = "=0.4.3"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "=0.7.0"

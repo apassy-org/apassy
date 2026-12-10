@@ -2,7 +2,7 @@
 //!
 //! - **macOS**: the Keychain through the signed helper
 //!   ([`super::device_key::KeychainDeviceKeyStore`]): this device only, not
-//!   synchronizable, behind Touch ID with the current fingerprints.
+//!   synchronizable, unlocked with Touch ID or the Mac login password for new keys.
 //! - **Linux**: [`FileKeyStore`], a private file of the user in the app's data directory:
 //!   `connect/device-key` next to the account file, mode 0600 in a 0700 directory,
 //!   owned by this user, never a symlink, written atomically (a new private file, then a

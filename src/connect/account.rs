@@ -1280,8 +1280,8 @@ impl ConnectAccount {
     }
 
     /// The account of this Mac from the account file at `path`, with its key from
-    /// `store` (Touch ID in the Keychain). `None` without an account file. A key that is
-    /// missing or differs from the file is [`ConnectError::KeyLost`].
+    /// `store`. Returns `None` without an account file. A missing key or one that differs
+    /// from the file is [`ConnectError::KeyLost`].
     pub fn open(store: &dyn DeviceKeyStore, path: &Path) -> Result<Option<Self>, ConnectError> {
         let Some(state) = AccountState::load(path)? else {
             return Ok(None);
@@ -1641,7 +1641,7 @@ impl ConnectAccount {
         ConnectError::Revoked
     }
 
-    /// Read the account device key of this Mac again from `store` (Touch ID) after a
+    /// Read the account device key of this Mac again from `store` after a
     /// sign-out. A missing key, or another key than the account file names, is
     /// [`ConnectError::KeyLost`].
     pub fn reopen_signer(&mut self, store: &dyn DeviceKeyStore) -> Result<(), ConnectError> {

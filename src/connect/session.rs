@@ -22,8 +22,8 @@
 //!   vault from another Mac" › "Apassy Connect" (or paste a link for the account's origin)
 //!   on the start screen. Only for that explicit step the desktop opens the session with
 //!   [`AccountSession::open_for_start`]: a random epoch of its own stands for the vault
-//!   session, and the key is read once (on the Mac the Keychain read asks for Touch ID; the
-//!   key file of Linux asks nothing). A join of this device in that step installs its
+//!   session. The key is read once. On macOS, Keychain authenticates the owner. The
+//!   Linux key file opens without a prompt. A join of this device in that step installs its
 //!   account for the same epoch. [`AccountSession::end_start`] closes it when the owner
 //!   leaves the step, a lock closes it as always, and the first vault session closes it
 //!   ([`AccountSession::follow`] with the vault's epoch): the vault's session then reads
@@ -452,7 +452,7 @@ impl AccountSession {
     }
 
     /// Read the key from the store and open the account: the one read of an unlock. It
-    /// blocks (the Keychain asks for Touch ID): run it on a worker. A ticket of an earlier
+    /// blocks while Keychain authenticates the owner. Run it on a worker. A ticket of an earlier
     /// vault session, or one that a close ended, opens nothing and drops what it read.
     pub fn open_now(&self, ticket: OpenTicket) -> SessionState {
         let (store, path) = (self.store(), self.path());
@@ -500,7 +500,7 @@ impl AccountSession {
     }
 
     /// The account key that the Touch ID unlock read together with the vault's unlock key
-    /// (one Touch ID, the same access control). It opens the session of the vault session
+    /// using the same authenticated context. It opens the session of the vault session
     /// that this unlock starts ([`Self::open_offered`]), and nothing else: a failed unlock
     /// drops it ([`Self::drop_offered`]), and so does a lock.
     pub fn offer_key(&self, pkcs8: Zeroizing<Vec<u8>>) {

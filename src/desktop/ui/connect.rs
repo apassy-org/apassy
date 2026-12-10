@@ -284,8 +284,11 @@ pub(crate) const FORGET_LEAD: &str = concat!(
 );
 pub(crate) const JOIN_ACCOUNT_TITLE: &str =
     concat!("Add This ", crate::computer_cap!(), " to an Account");
-pub(crate) const JOIN_ACCOUNT_LEAD: &str =
-    "Paste the code of Add a Device… from another device of the account.";
+pub(crate) const JOIN_ACCOUNT_LEAD: &str = if cfg!(target_os = "macos") {
+    "Paste the code from Add a Device… on your other device. You can unlock a new Connect key with your Mac login password or Touch ID."
+} else {
+    "Paste the code of Add a Device… from another device of the account."
+};
 pub(crate) const JOINED_TITLE: &str = concat!("This ", crate::computer_cap!(), " Is Added");
 
 pub(crate) const INVITE_LEAD: &str =

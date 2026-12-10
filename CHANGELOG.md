@@ -4,6 +4,27 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+## [0.5.24] - 2026-12-10
+
+### Changed
+
+- **A native Mac app:** Apassy on the Mac is now a SwiftUI app over the same Rust core ([ADR 0050](docs/adr/0050-native-mac-app.md)). Every question (a run, a credential request, an access request, a browser card) shows in one panel above every app and Space, with Touch ID in the panel. The menu bar opens a small window with Quick Access and the vault switcher. Your vault, agents, devices and Apassy Connect account stay as they are. The app needs macOS 26.
+- **Project answers can expire:** **Allow in Project** lasts until Apassy locks, for 24 hours, or always. Existing answers stay **Always**.
+- **A run waits for the unlock:** a local run that arrives while the vault is locked waits until you unlock, within the usual question deadline, instead of failing.
+- **iPhone requests show the purpose:** a waiting request shows the agent's purpose and what you asked above the command.
+
+### Fixed
+
+- A Mac without Touch ID can join Apassy Connect: the Mac login password or Touch ID unlocks its new device key. Existing Touch ID-only keys keep their protection.
+- An Apple Watch creates its questions-only vault after the safety words again.
+- A timed answer ends when the system clock moves back.
+
+### Upgrade notes
+
+- **Update every device together.** The vault schema goes from 36 to 37 (a duration for each project answer). A Mac, iPhone or Apple Watch of 0.5.23 or older refuses a vault copy of schema 37 until it updates.
+- A Mac on macOS 15 keeps 0.5.23: its updater says that 0.5.24 needs macOS 26.
+- The relay team schema and the relay directory do not change. The relay reads webhook bodies with a size limit; the Linux node and the edge Worker change only their version.
+
 ## [0.5.23] - 2026-12-03
 
 ### Added

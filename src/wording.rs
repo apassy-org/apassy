@@ -518,7 +518,7 @@ macro_rules! shift_shortcut {
 #[macro_export]
 macro_rules! connect_key_lost {
     () => {
-        "This Mac's Apassy Connect key is gone (the Touch ID fingerprints changed). Add this Mac again from another device, or recover the account."
+        "This Mac can no longer use its Apassy Connect key. Add this Mac again from another device, or recover the account."
     };
 }
 /// On Linux: the file is missing, damaged, or not private.
@@ -552,7 +552,7 @@ macro_rules! connect_key_unavailable {
 #[macro_export]
 macro_rules! connect_key_cancelled {
     () => {
-        "Touch ID was cancelled. Nothing changed."
+        "Authentication was cancelled. Try again to continue."
     };
 }
 /// On Linux: the owner check or the keyring request.
@@ -643,9 +643,9 @@ mod tests {
                 "⌘S",
                 "⌘⇧H",
                 "⇧⌘M",
-                "This Mac's Apassy Connect key is gone (the Touch ID fingerprints changed). Add this Mac again from another device, or recover the account.",
+                "This Mac can no longer use its Apassy Connect key. Add this Mac again from another device, or recover the account.",
                 "The Keychain is not available to this build. Apassy Connect works only in Apassy.app.",
-                "Touch ID was cancelled. Nothing changed.",
+                "Authentication was cancelled. Try again to continue.",
             ]
         );
     }
