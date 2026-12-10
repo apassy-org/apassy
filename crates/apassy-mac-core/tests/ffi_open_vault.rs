@@ -32,6 +32,11 @@ const WAIT: Duration = Duration::from_secs(8);
 
 struct Core(*mut ApassyMac);
 
+// SAFETY: the core handle takes calls from any thread (the app calls it from several
+// queues); the test frees it once, after every call returned.
+unsafe impl Send for Core {}
+unsafe impl Sync for Core {}
+
 impl Core {
     fn new(data: &Path, home: &Path) -> Self {
         let config = CString::new(config(data, home)).unwrap();
@@ -340,6 +345,16 @@ fn a_vault_removed_from_the_list_keeps_its_file() {
     };
     let dir = adopted.parent().unwrap();
     assert!(!dir.join(".staging").exists());
+    // A marker left in a listed folder (a crash after an older save) goes at the next
+    // start of the flow, and the vault stays.
+    fs::write(dir.join(".staging"), b"").unwrap();
+    {
+        let core = Core::new(&data, &home);
+        core.attempt(None);
+        core.wait("choose");
+        assert!(!dir.join(".staging").exists());
+        assert!(adopted.exists());
+    }
     // "Remove from List" keeps the file on disk.
     let mut registry = apassy::vaults::Registry::read(&data).unwrap().unwrap();
     let id = registry.find_path(&adopted).unwrap().id.clone();
@@ -361,9 +376,21 @@ fn open_begin_checks_the_file_and_its_folder() {
     let copy = folder_copy(&home, root.path());
     let core = Core::new(&data, &home);
 
-    let plain = copy.with_file_name("Work.db");
-    let reply = core.call(json!({"op":"open_begin", "file":plain}));
-    assert_eq!(reply["error"]["code"], "synced_folder", "{reply}");
+    // Any other file in a synced folder: the first answer says what to do.
+    for name in ["Work.db", "Work.txt"] {
+        let reply = core.call(json!({"op":"open_begin", "file":copy.with_file_name(name)}));
+        assert_eq!(reply["error"]["code"], "synced_folder", "{reply}");
+    }
+    // A vault file outside a synced folder is not called synced.
+    let local = root.path().join("source.db");
+    let reply = core.call(json!({"op":"open_begin", "file":local}));
+    assert_eq!(reply["error"]["code"], "invalid_input", "{reply}");
+    assert!(
+        !reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("synced folder")
+    );
 
     // A copy beside the data folder: its folder holds Apassy's own data.
     let beside = root.path().join("Beside.apassy");
@@ -398,6 +425,45 @@ fn open_begin_checks_the_file_and_its_folder() {
     assert_eq!(core.passphrase(id, PASS)["ok"], true);
     let vaults = core.ok(json!({"op":"vaults"}));
     assert_eq!(vaults["vaults"][0]["name"], "Work", "{vaults}");
+}
+
+#[test]
+fn the_session_answers_while_the_commit_stops_the_node() {
+    let root = tempfile::tempdir().unwrap();
+    let data = make_dir(root.path().join("data"));
+    let home = make_dir(root.path().join("home"));
+    let copy = folder_copy(&home, root.path());
+    let core = Core::new(&data, &home);
+    core.create_local("Local", OTHER);
+    let id = core.attempt(Some(&copy));
+    core.wait("passphrase");
+
+    // A slow node stop: the commit waits here, outside the Host lock.
+    let (entered, observed) = mpsc::channel();
+    let (release, resume) = mpsc::channel::<()>();
+    let resume = Arc::new(Mutex::new(resume));
+    apassy::host::sync::open::test_hooks::on_node_stop(Some(Arc::new(move || {
+        let _ = entered.send(());
+        let _ = resume.lock().unwrap().recv_timeout(WAIT);
+    })));
+    std::thread::scope(|scope| {
+        let adopt = scope.spawn(|| core.passphrase(id, PASS));
+        observed.recv_timeout(WAIT).unwrap();
+        for op in ["session", "open_status", "vaults"] {
+            let start = Instant::now();
+            core.ok(json!({"op":op}));
+            assert!(
+                start.elapsed() < Duration::from_millis(200),
+                "{op} waited for the node stop"
+            );
+        }
+        assert_eq!(core.ok(json!({"op":"session"}))["vault"]["name"], "Local");
+        release.send(()).unwrap();
+        assert_eq!(adopt.join().unwrap()["ok"], true);
+    });
+    apassy::host::sync::open::test_hooks::on_node_stop(None);
+    core.wait("done");
+    assert_eq!(core.ok(json!({"op":"session"}))["vault"]["name"], "Work");
 }
 
 impl fake_connect::StoreRelay for FakeRelay {

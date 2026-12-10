@@ -309,6 +309,8 @@ pub struct OpenDesk {
     shared: Arc<Shared>,
     sender: mpsc::Sender<Message>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// The configured home folder of a test or debug host, beside the user's own.
+    home: Option<PathBuf>,
 }
 
 impl OpenDesk {
@@ -320,9 +322,8 @@ impl OpenDesk {
         });
         let (sender, receiver) = mpsc::channel();
         let data = host.vault_list.data_dir.clone();
-        let home = home.map(Path::to_owned);
         let work = Worker {
-            home,
+            home: home.map(Path::to_owned),
             discover_platform: data == crate::paths::data_dir(),
             downloads: data.join("sync/open-vault-downloads"),
             shared: shared.clone(),
@@ -335,6 +336,7 @@ impl OpenDesk {
             shared,
             sender,
             thread: Mutex::new(thread),
+            home: home.map(Path::to_owned),
         }
     }
 
@@ -346,10 +348,23 @@ impl OpenDesk {
     }
 
     pub fn begin(&self, host: &Arc<Mutex<Host>>, file: Option<PathBuf>) -> Result<u64> {
-        if let Some(path) = &file {
-            check_file(path)?;
-        }
+        // Resolve aliases before the Host lock: it is file work.
+        let real = file
+            .as_ref()
+            .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()));
         let host_guard = lock(host);
+        if let Some((path, real)) = file.as_ref().zip(real.as_ref()) {
+            let homes: Vec<PathBuf> = self
+                .home
+                .iter()
+                .cloned()
+                .chain(std::env::home_dir())
+                .collect();
+            check_file(
+                path,
+                in_synced_folder(host_guard.registry(), path, real, &homes),
+            )?;
+        }
         let mut state = lock(&self.shared.state);
         if state.stopped {
             return Err(Error::cancelled());
@@ -1742,6 +1757,8 @@ impl Worker {
             if let Some(node) = node {
                 node.stop();
             }
+            #[cfg(debug_assertions)]
+            test_hooks::node_stopped();
         }
         let mut host = lock(host);
         attempt.check(&host)?;
@@ -1755,9 +1772,22 @@ impl Worker {
         if host.registry() != original {
             return Err(Error::changed());
         }
-        let (seed, epoch) = if let Some(Selection { vault, staged }) = selection {
-            registry.mark_opened(id, vaults::now())?;
-            registry.save(&host.vault_list.data_dir)?;
+        let (seed, epoch) = if let Some(Selection { vault, mut staged }) = selection {
+            // The marker goes first, while its lock is still held: a crash before the
+            // save then leaves an unlisted folder, never a listed vault with a marker
+            // that a later cleanup could take for an abandoned staging.
+            let saved = registry.mark_opened(id, vaults::now()).and_then(|()| {
+                if let Some(staged) = staged.as_mut() {
+                    staged.release_marker();
+                }
+                registry.save(&host.vault_list.data_dir)
+            });
+            if let Err(error) = saved {
+                // The database closes before its staging directory goes.
+                drop(vault);
+                drop(staged);
+                return Err(error.into());
+            }
             if let Some(mut staged) = staged {
                 staged.keep();
             }
@@ -1818,7 +1848,15 @@ struct Staged {
 }
 
 impl Staged {
-    /// The registry lists the vault now: keep its directory and remove the marker.
+    /// Remove the marker file just before the registry save. Its lock stays held until
+    /// [`Self::keep`] or the drop, so no other instance acts on the folder meanwhile.
+    fn release_marker(&mut self) {
+        if let Some((marker, _)) = self.marker.as_ref() {
+            let _ = fs::remove_file(marker);
+        }
+    }
+
+    /// The registry lists the vault now: keep its directory and release the marker.
     fn keep(&mut self) {
         self.wrote_state = false;
         if let Some(dir) = self.dir.take() {
@@ -1827,6 +1865,33 @@ impl Staged {
         if let Some((marker, held)) = self.marker.take() {
             let _ = fs::remove_file(&marker);
             drop(held);
+        }
+    }
+}
+
+/// Test seams of the open flow. Debug builds only.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub mod test_hooks {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+
+    static NODE_STOPPED: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// Run `hook` where a commit stops the node, outside the Host lock. A test can hold
+    /// the commit there as a slow node stop.
+    pub fn on_node_stop(hook: Option<Hook>) {
+        *NODE_STOPPED.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    pub(super) fn node_stopped() {
+        let hook = NODE_STOPPED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 }
@@ -1861,9 +1926,9 @@ fn private_dir(path: &Path) -> Result<()> {
 /// Check a file that the app passes to `open_begin`. A synced copy ends in exactly
 /// [`SYNC_FILE_EXTENSION`]: folder sync links that exact name, so a copy whose extension
 /// differs only in case gets a clear request to rename it, not a second copy beside it
-/// later. A plain vault file (`.db`) in a synced folder is not a synced copy:
-/// `vault_open` refuses it there, and this flow cannot adopt it.
-fn check_file(path: &Path) -> Result<()> {
+/// later. Any other file in a synced folder (`synced`) is not a synced copy: `vault_open`
+/// sends it here, and this flow cannot adopt it, so the answer says what to do at once.
+fn check_file(path: &Path, synced: bool) -> Result<()> {
     if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(Error::new(
             "invalid_input",
@@ -1881,13 +1946,37 @@ fn check_file(path: &Path) -> Result<()> {
             "Rename the file so that it ends in “.apassy”, then choose it again.",
         ));
     }
-    if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("db")) {
+    if synced {
         return Err(Error::new(
             "synced_folder",
-            "This vault file is in a synced folder. Move it to a folder on this Mac to open it, or choose its synced copy.",
+            "This file is in a synced folder. To open it as a vault, move it to a folder on this Mac. To use a synced vault, choose its file that ends in “.apassy”.",
         ));
     }
-    Err(Error::new("invalid_input", "Choose a synced vault file."))
+    Err(Error::new(
+        "invalid_input",
+        "Choose a synced vault file that ends in “.apassy”.",
+    ))
+}
+
+/// Whether `path` (`real` with aliases resolved) is in a folder that sync uses: the
+/// folder of a registered folder sync link, or iCloud Drive, a CloudStorage provider or
+/// Dropbox in one of `homes`. These are the roots of the guard of `vault_open`.
+fn in_synced_folder(registry: &Registry, path: &Path, real: &Path, homes: &[PathBuf]) -> bool {
+    let inside = |folder: &Path| path.starts_with(folder) || real.starts_with(folder);
+    registry
+        .entries()
+        .iter()
+        .filter_map(|entry| entry.sync.as_ref())
+        .any(|link| !link.is_relay() && link.folder.is_absolute() && inside(&link.folder))
+        || homes.iter().any(|home| {
+            [
+                "Library/Mobile Documents",
+                "Library/CloudStorage",
+                "Dropbox",
+            ]
+            .iter()
+            .any(|folder| inside(&home.join(folder)))
+        })
 }
 
 /// A name for the vault list: without control, format and other hidden characters, at
@@ -1978,21 +2067,48 @@ mod tests {
 
     #[test]
     fn open_begin_names_each_file_that_it_cannot_take() {
-        assert!(check_file(Path::new("/tmp/Work.apassy")).is_ok());
-        let upper = check_file(Path::new("/tmp/Work.APASSY")).unwrap_err();
+        assert!(check_file(Path::new("/tmp/Work.apassy"), true).is_ok());
+        let upper = check_file(Path::new("/tmp/Work.APASSY"), true).unwrap_err();
         assert_eq!(upper.code, "invalid_input");
         assert!(upper.text.contains("Rename"));
+        for file in ["/tmp/Work.db", "/tmp/Work.txt"] {
+            assert_eq!(
+                check_file(Path::new(file), true).unwrap_err().code,
+                "synced_folder"
+            );
+            let outside = check_file(Path::new(file), false).unwrap_err();
+            assert_eq!(outside.code, "invalid_input");
+            assert!(!outside.text.contains("synced folder"));
+        }
         assert_eq!(
-            check_file(Path::new("/tmp/Work.db")).unwrap_err().code,
-            "synced_folder"
-        );
-        assert_eq!(
-            check_file(Path::new("Work.apassy")).unwrap_err().code,
+            check_file(Path::new("Work.apassy"), true).unwrap_err().code,
             "invalid_input"
         );
-        assert_eq!(
-            check_file(Path::new("/tmp/Work.txt")).unwrap_err().code,
-            "invalid_input"
-        );
+    }
+
+    #[test]
+    fn synced_folders_are_linked_folders_and_the_known_roots() {
+        let home = PathBuf::from("/Users/synthetic");
+        let mut registry = Registry::new();
+        let id = registry.add("Work", Path::new("/data/work.db"), 1).unwrap();
+        registry.entry_mut(&id).unwrap().sync = Some(SyncLink::new(
+            &id,
+            Path::new("/Volumes/Shared/Apassy"),
+            "Work.apassy",
+        ));
+        let synced = |path: &str| {
+            in_synced_folder(
+                &registry,
+                Path::new(path),
+                Path::new(path),
+                std::slice::from_ref(&home),
+            )
+        };
+        assert!(synced("/Volumes/Shared/Apassy/Other.db"));
+        assert!(synced("/Users/synthetic/Dropbox/Apassy/Work.db"));
+        assert!(synced(
+            "/Users/synthetic/Library/Mobile Documents/com~apple~CloudDocs/Work.db"
+        ));
+        assert!(!synced("/Users/synthetic/Documents/Work.db"));
     }
 }

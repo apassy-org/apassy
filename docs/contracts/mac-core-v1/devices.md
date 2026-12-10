@@ -88,8 +88,9 @@ Additional error codes are `synced_copy`, `synced_folder`, `plan_needed`,
 `signed_out`, `removed`, `limit`, and `not_ready`. If `vault_open` returns
 `synced_copy`, use `open_begin` with that file. `open_begin` takes a synced copy
 that ends in `.apassy`. Another case of that extension is `invalid_input` with a
-request to rename the file. A plain vault file (`.db`) in a synced folder is
-`synced_folder`: the owner moves it to a folder on this Mac first.
+request to rename the file. Any other file in a synced folder (for
+example a plain vault file, `.db`) is `synced_folder`: the owner moves it to a
+folder on this Mac first, or chooses the synced copy.
 Passphrases use the secret input buffer.
 If a locked local vault has no saved sync record, a new copy with the same vault ID can appear beside it.
 
