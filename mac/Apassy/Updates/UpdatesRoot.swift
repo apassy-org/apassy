@@ -193,10 +193,11 @@ struct UpdatesBanner: View {
     private func content(_ status: UpdateStatus, _ model: UpdatesModel) -> some View {
         VStack(alignment: .leading, spacing: DS.s1) {
             HStack(spacing: DS.s3) {
-                Icon(name: "badge-check")
+                Icon(name: icon(status, model))
                 Text(title(status)).font(.callout.weight(.medium))
                 Spacer(minLength: DS.s2)
-                Button("Later") { Task { await model.later() } }
+                // An update can wait; a report or a problem is only dismissed.
+                Button(status.showBanner ? "Later" : "Dismiss") { Task { await model.later() } }
                 action(status, model)
             }
             if status.showInstallReport && (status.showBanner || status.showRestartProblem) {
@@ -217,9 +218,16 @@ struct UpdatesBanner: View {
             Button("Open Disk Image") { Task { await model.open() } }
         } else if status.showBanner, status.state == .ready {
             Button("Restart Now") { Task { await model.restart() } }.disabled(!status.canRestart)
-        } else {
+        } else if status.showRestartProblem || status.lastInstall?.ok != true {
             Button("Open Updates") { router?.openSettings(section: SettingsSection.updates.rawValue) }
         }
+    }
+
+    private func icon(_ status: UpdateStatus, _ model: UpdatesModel) -> String {
+        if visibleProblem(status, model) != nil || (status.showInstallReport && status.lastInstall?.ok != true) {
+            return "circle-alert"
+        }
+        return status.showBanner ? "badge-check" : "circle-check"
     }
 
     private func title(_ status: UpdateStatus) -> String {

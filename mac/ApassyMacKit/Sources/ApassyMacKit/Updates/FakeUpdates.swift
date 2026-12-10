@@ -33,8 +33,9 @@ extension FakeTransport {
             blocked: blocked ? "This copy of Apassy has no Developer ID signature." : nil,
             received: 38_000_000, total: 110_000_000,
             showBanner: phase == .ready || phase == .image, canRestart: phase == .ready,
-            retryDownload: phase == .error, error: failedCheck ? "The last check failed: No connection." :
-                (phase == .error ? "Apassy could not download the update." : nil),
+            // Rust reports a restart problem as the error too.
+            retryDownload: phase == .error, error: restartProblem ?? (failedCheck ? "The last check failed: No connection." :
+                (phase == .error ? "Apassy could not download the update." : nil)),
             changelogURL: URL(string: "https://apassy.wyderka.cc/changelog")!,
             downloadURL: URL(string: "https://apassy.wyderka.cc/#download")!
         ))
