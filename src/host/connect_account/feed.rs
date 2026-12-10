@@ -164,13 +164,13 @@ impl Feed {
         }
     }
 
-    /// Ask the feed to refresh on its next poll.
     /// How many share reads the feed took. For tests.
     #[doc(hidden)]
     pub fn share_reads(&self) -> u64 {
         self.share_reads
     }
 
+    /// Ask the feed to refresh on its next poll.
     pub fn wake(&mut self) {
         self.next = None;
         self.next_shares = None;
