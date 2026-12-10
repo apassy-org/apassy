@@ -11,7 +11,9 @@ fi
 export MACOSX_DEPLOYMENT_TARGET=26.0
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 export APASSY_MAC_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
+export APASSY_BUILD_COMMIT APASSY_BUILD_DATE
 target=aarch64-apple-darwin
+host_features=host,vault
 core=crates/apassy-mac-core
 output=${APASSY_MAC_CORE_BUILD_DIR:-"$core/build"}
 mkdir -p "$output"
@@ -29,6 +31,17 @@ fi
 args=(--locked -p apassy-mac-core --lib --target "$target")
 if [[ "$profile" == release ]]; then
     args+=(--release)
+    # Release builds must exclude the test features, including through dependencies.
+    features=$(cargo tree --locked -p apassy-mac-core -p apassy --features "$host_features" \
+        --target "$target" -e normal,build,features -i apassy)
+    if ! grep -Fq 'apassy feature "host"' <<<"$features"; then
+        echo "Cargo did not report the apassy host feature." >&2
+        exit 1
+    fi
+    if grep -Eq 'apassy feature "(test-clipboard|insecure-test-kdf)"' <<<"$features"; then
+        echo "The Mac release build includes a test feature." >&2
+        exit 1
+    fi
 fi
 
 log=$(mktemp)
@@ -47,9 +60,10 @@ cp "$core/include/apassy_mac_core.h" "$core/include/module.modulemap" "$output/"
 printf '%s\n' "$flags" > "$output/link-flags.txt"
 
 helpers=(apassy-mcp apassy-hook apassy-sandbox)
-helper_args=(--locked -p apassy --features host,vault --target "$target")
+helper_args=(--locked -p apassy --features "$host_features" --target "$target")
 if [[ "$profile" == release ]]; then
     helper_args+=(--release)
+    helpers+=(apassy-browser-host)
 fi
 for helper in "${helpers[@]}"; do
     helper_args+=(--bin "$helper")
