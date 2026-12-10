@@ -59,17 +59,47 @@ func releaseCoreConfigurationWithoutSwiftUIUsesTemporaryData(_ release: String?)
     #expect(attributes[.posixPermissions] as? Int == 0o700)
 }
 
-@Test func releaseCoreConfigurationWithSwiftUIUsesTheStandardDataDirectory() throws {
+@Test func releaseCoreConfigurationWithSwiftUIUsesTheInstalledConfiguration() throws {
     let configuration = try CoreConfiguration.forApp(
         debug: false, release: "swiftui", environment: ["APASSY_DEBUG_DATA_DIR": "/private/tmp/apassy-test-data"]
     )
+    guard case .installed(node: true, realHostHome: true) = configuration else {
+        Issue.record("The installed app must get the node and the real host home.")
+        return
+    }
     let fields = try configurationJSON(configuration)
     #expect(fields["data_dir"] is NSNull)
     #expect(fields["start_broker"] as? Bool == true)
-    #expect(fields["updates"] as? Bool == false)
+    #expect(fields["updates"] as? Bool == UpdatesDomain.startForInstalledApp)
+    #expect(fields["node"] as? Bool == true)
+    #expect(fields["real_host_home"] as? Bool == true)
+    #expect(!configuration.usesTemporaryData)
+}
+
+@Test(arguments: [
+    (true, "swiftui" as String?, false),
+    (true, "swiftui" as String?, true),
+    (true, nil as String?, false),
+    (false, nil as String?, false),
+    (false, "egui" as String?, false),
+    (false, "SWIFTUI" as String?, false),
+])
+func onlyTheInstalledAppGetsRealDataHostHomeOrNode(debug: Bool, release: String?, explicitDirectory: Bool) throws {
+    let files = FileManager.default
+    let root = files.temporaryDirectory.appending(path: "apassy-config-\(UUID())", directoryHint: .isDirectory)
+    try files.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: root) }
+
+    let environment = explicitDirectory ? ["APASSY_DEBUG_DATA_DIR": root.path] : [:]
+    let configuration = try CoreConfiguration.forApp(
+        debug: debug, release: release, environment: environment, temporaryRoot: root
+    )
+    let fields = try configurationJSON(configuration)
+    let path = try #require(fields["data_dir"] as? String)
+    #expect(path.hasPrefix(root.path))
     #expect(fields["node"] as? Bool == false)
     #expect(fields["real_host_home"] as? Bool == false)
-    #expect(!configuration.usesTemporaryData)
+    #expect(fields["updates"] as? Bool == false)
 }
 
 @Test func explicitInstalledConfigurationEncodesNodeAndHostHome() throws {
