@@ -189,6 +189,15 @@ public enum AccountFailure {
         }
     }
 
+    /// The row of the account panel after an action failed outside a sheet: the sentence of the core's code,
+    /// with Try Again. Only without a code does the row say that the action failed.
+    public static func panelNotice(code: String?, text: String?) -> AccountNotice {
+        guard let code else {
+            return .init(text: "Apassy could not finish the account action.", instruction: "Try again.", action: .refresh)
+        }
+        return .init(text: Self.text(code: code, text: text), action: .refresh)
+    }
+
     /// A code that Try Again cannot help.
     public static func isFinal(sheet: AccountSheet, code: String) -> Bool {
         if ["removed", "exists", "signed_out", "plan_needed"].contains(code) { return true }

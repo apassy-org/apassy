@@ -176,8 +176,7 @@ struct AccountPane: View {
                 noticeRow(.init(text: count == 1 ? "1 vault must sync again." : "\(count) vaults must sync again.",
                                 action: .syncAgain))
             } else if model.sheet == nil, model.errorCode != nil {
-                noticeRow(.init(text: "Apassy could not finish the account action.",
-                                instruction: "Try again.", action: .refresh))
+                noticeRow(AccountFailure.panelNotice(code: model.errorCode, text: model.errorText))
             }
         }
         if editable {
