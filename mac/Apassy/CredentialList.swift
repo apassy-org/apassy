@@ -4,16 +4,87 @@ import SwiftUI
 struct CredentialList: View {
     let model: SessionModel
 
+    @Environment(DevicesModel.self) private var devices: DevicesModel?
+    @State private var reviewsConflicts: Bool
+
+    /// `reviewing` starts in the conflict filter. Previews and renders use it.
+    init(model: SessionModel, reviewing: Bool = false) {
+        self.model = model
+        _reviewsConflicts = State(initialValue: reviewing)
+    }
+
     var body: some View {
+        let conflicts = devices?.syncControls.conflicts ?? ConflictReview([])
+        VStack(spacing: 0) {
+            if conflicts.count > 0 {
+                notice(count: conflicts.count)
+                Divider()
+            }
+            if reviewsConflicts, conflicts.count > 0 {
+                List(selection: selection) {
+                    ForEach(conflicts.rows) { row in
+                        conflictRow(row).tag(row.id)
+                    }
+                }
+            } else {
+                credentialList(conflicts: conflicts)
+            }
+        }
+        .onChange(of: model.session?.vault?.path) { reviewsConflicts = false }
+        .onChange(of: conflicts.count) { if conflicts.count == 0 { reviewsConflicts = false } }
+    }
+
+    private func notice(count: Int) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
+            Icon(name: "triangle-alert").foregroundStyle(Color.warningText).accessibilityHidden(true)
+            Text(count == 1
+                 ? "One credential was changed on two devices."
+                 : "\(count) credentials were changed on two devices.")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button(reviewsConflicts ? "Show All" : "Review") {
+                reviewsConflicts.toggle()
+                if reviewsConflicts, let row = devices?.syncControls.conflicts.rows.first {
+                    Task { await model.select(row.id) }
+                } else if let item = model.items.first {
+                    Task { await model.select(item.id) }
+                }
+            }
+            .fixedSize()
+        }
+        .padding(DS.s2)
+        .accessibilityElement(children: .contain)
+    }
+
+    private func conflictRow(_ row: ConflictReview.Row) -> some View {
+        HStack(spacing: DS.s3) {
+            Tile(icon: row.isCopy ? "copy" : "key-round")
+            VStack(alignment: .leading, spacing: DS.s0_5) {
+                Text(deviceDisplayText(row.name)).fontWeight(.medium)
+                if let original = row.originalName {
+                    Text("Other version of “\(deviceDisplayText(original))”")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else if row.isCopy {
+                    Text("Other version").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: DS.s1)
+        }
+        .padding(.vertical, 3)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func credentialList(conflicts: ConflictReview) -> some View {
         let folder = model.folder
         let items = model.items
-        List(selection: selection) {
+        return List(selection: selection) {
             ForEach(items) { item in
                 if let folder {
                     FolderCredentialRow(item: item, folder: folder, core: model.core)
                         .tag(item.id)
                 } else {
-                    CredRow(item: item)
+                    CredRow(item: item, conflict: conflicts.copies[item.id])
                         .draggable("apassy-item:\(item.id)")
                         .tag(item.id)
                 }
@@ -72,9 +143,13 @@ private struct FolderCredentialRow: View {
 
 struct CredRow: View {
     let item: ItemSummary
+    var conflict: ConflictReview.Row?
 
     private var subtitle: String {
-        [item.kind.title, item.project, item.service]
+        if let conflict {
+            return conflict.originalName.map { "Other version of “\(deviceDisplayText($0))”" } ?? "Other version"
+        }
+        return [item.kind.title, item.project, item.service]
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
     }

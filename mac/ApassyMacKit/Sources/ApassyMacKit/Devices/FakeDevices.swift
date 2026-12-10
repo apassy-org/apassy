@@ -220,9 +220,9 @@ private struct FakeDevices {
                   tag: needsPassphrase ? "New Passphrase" : "Saved to sync folder",
                   text: needsPassphrase ? "Enter the new passphrase for this copy." : "Apassy saved a copy to iCloud Drive.",
                   at: needsPassphrase ? nil : Self.now,
-                  canSyncNow: session.state == .unlocked && session.vault?.name == "Personal"),
+                  canSyncNow: session.state == .unlocked && session.vault?.name == "Personal", since: nil),
             .init(id: "family", name: "Family", kind: .off, place: nil, status: .off,
-                  tag: "Off", text: "Sync is off.", at: nil, canSyncNow: false),
-        ])
+                  tag: "Off", text: "Sync is off.", at: nil, canSyncNow: false, since: nil),
+        ], current: session.vault?.name == "Personal" ? "personal" : nil)
     }
 }

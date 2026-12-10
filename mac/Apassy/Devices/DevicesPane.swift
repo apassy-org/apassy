@@ -5,15 +5,19 @@ struct DevicesPane: View {
     static let isAvailable = true
 
     @Environment(DevicesModel.self) private var model: DevicesModel?
+    @Environment(\.devicesAccount) private var account
+    @Environment(AppRouter.self) private var router: AppRouter?
+    @State private var accountSheet: AccountDeviceSheetKind?
     @State private var removal: DeviceRemoval?
 
     var body: some View {
         if let model {
-            let showsPairing = model.pairing != nil
+            let showsPairing = model.pairing != nil && !model.isClosingPairing
             content(model)
                 .task { await model.showDevices() }
                 .onDisappear {
                     removal = nil
+                    accountSheet = nil
                     Task { await model.hideDevices() }
                 }
                 .sheet(isPresented: Binding(
@@ -21,6 +25,12 @@ struct DevicesPane: View {
                     set: { if !$0 { Task { await model.closePairing() } } }
                 )) {
                     PairSheet(model: model)
+                }
+                .onChange(of: model.syncControls.sessionRevision) { accountSheet = nil }
+                .sheet(item: $accountSheet) { kind in
+                    if let account {
+                        AccountDeviceSheet(kind: kind, account: account) { accountSheet = nil }
+                    }
                 }
                 .sheet(item: $removal) { removal in
                     RemoveDeviceSheet(removal: removal) { watches in
@@ -37,35 +47,51 @@ struct DevicesPane: View {
             let removable = snapshot.devices.filter { $0.canRemove }
             Form {
                 Section {
-                    ForEach(snapshot.devices.sorted { first, second in
-                        first.state != .thisMac && second.state == .thisMac
-                    }) { row in
-                        SettingsDeviceRow(row: row, disabled: model.removing) {
-                            let watches = removable.filter {
-                                $0.kind == .watch && $0.parent == row.id && $0.state != .notRemoved
+                    if let account, account.snapshot != nil {
+                        ForEach(AccountDeviceModel.rows(snapshot.devices, account: account)) { row in
+                            if row.isAccountOnly, let device = row.account {
+                                accountRow(device, hostRow: row.existing, account: account)
+                            } else if let device = row.existing {
+                                requestRow(device, removable: removable, model: model,
+                                           accountDevice: row.account)
                             }
-                            removal = DeviceRemoval(rows: [row], watches: watches, all: false, onlyThisMac: false)
+                        }
+                    } else {
+                        ForEach(snapshot.devices.sorted { first, second in
+                            first.state != .thisMac && second.state == .thisMac
+                        }) { row in
+                            requestRow(row, removable: removable, model: model)
                         }
                     }
                 } header: {
-                    Text("Devices that can answer")
+                    Text(account?.snapshot == nil ? "Devices that can answer" : "Devices")
                 } footer: {
                     Text("Requests reach every connected device. The first answer wins.")
                 }
                 Section {
                     LabeledContent {
                         Menu {
-                            Button("iPhone") { Task { await model.startPairing(.iphone) } }
-                            Button("Apple Watch") { Task { await model.startPairing(.watch) } }
+                            if let account, let state = account.snapshot?.state {
+                                Menu("iPhone or Watch") { phoneButtons(model) }
+                                    .disabled(!snapshot.canAdd)
+                                Button("Mac or Linux Computer") {
+                                    if state == "none" { router?.openSettings(section: "connect") }
+                                    else { accountSheet = .add }
+                                }
+                                .disabled(state != "open" && state != "none")
+                            } else {
+                                phoneButtons(model)
+                            }
                         } label: {
                             Text("Add Device…")
                         }
                         .menuStyle(.borderedButton)
                         .fixedSize()
-                        .disabled(!snapshot.canAdd || model.removing)
+                        .disabled(model.removing || (!snapshot.canAdd && account?.snapshot?.state != "open"
+                            && account?.snapshot?.state != "none"))
                     } label: {
-                        Text("Another iPhone or Apple Watch")
-                        if let note = snapshot.addNote { Text(note) }
+                        Text(account?.snapshot == nil ? "Another iPhone or Apple Watch" : "What do you want to add?")
+                        if let note = snapshot.addNote { Text(deviceDisplayText(note)) }
                     }
                 }
                 Section {
@@ -100,11 +126,56 @@ struct DevicesPane: View {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
+
+    @ViewBuilder private func phoneButtons(_ model: DevicesModel) -> some View {
+        Button("iPhone") { Task { await model.startPairing(.iphone) } }
+        Button("Apple Watch") { Task { await model.startPairing(.watch) } }
+    }
+
+    private func requestRow(
+        _ row: DeviceRow, removable: [DeviceRow], model: DevicesModel, accountDevice: AccountDevice? = nil
+    ) -> some View {
+        let detail = accountDevice != nil ? "Answers requests · Syncs vaults" :
+            (account?.snapshot != nil && !row.id.hasPrefix("linux:") ? "Answers requests" : nil)
+        return SettingsDeviceRow(row: row, disabled: model.removing, additionalDetail: detail) {
+            let watches = removable.filter {
+                $0.kind == .watch && $0.parent == row.id && $0.state != .notRemoved
+            }
+            removal = DeviceRemoval(rows: [row], watches: watches, all: false, onlyThisMac: false)
+        }
+    }
+
+    private func accountRow(_ device: AccountDevice, hostRow: DeviceRow?, account: any AccountDevices) -> some View {
+        LabeledContent {
+            if device.this {
+                Tag(text: "This Mac")
+            } else if device.removable {
+                Menu {
+                    Button("Remove…", role: .destructive) { accountSheet = .remove(device) }
+                } label: {
+                    Icon(name: "ellipsis").frame(width: DS.iconButton, height: DS.iconButton)
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("More for \(deviceDisplayText(device.name))")
+                .disabled(account.snapshot?.state != "open")
+            }
+        } label: {
+            HStack(spacing: DS.s3) {
+                Tile(icon: (hostRow?.kind ?? .mac).settingsIcon, size: DS.s6)
+                VStack(alignment: .leading, spacing: DS.s0_5) {
+                    Text(deviceDisplayText(device.name))
+                    Text("Syncs vaults").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
 }
 
 private struct SettingsDeviceRow: View {
     let row: DeviceRow
     let disabled: Bool
+    var additionalDetail: String? = nil
     let remove: () -> Void
 
     private var tag: String {
@@ -126,6 +197,7 @@ private struct SettingsDeviceRow: View {
     }
 
     private var detail: String {
+        if let additionalDetail { return additionalDetail }
         if row.removable, row.state == .offline, let lastSeen = row.lastSeen {
             let relative = Date(timeIntervalSince1970: Double(lastSeen)).formatted(.relative(presentation: .named))
             return "Last seen \(relative)."
@@ -148,8 +220,8 @@ private struct SettingsDeviceRow: View {
                     .fixedSize()
                     .frame(width: DS.iconButton, height: DS.iconButton)
                     .disabled(disabled)
-                    .accessibilityLabel("More for \(row.name)")
-                    .help("More for \(row.name)")
+                    .accessibilityLabel("More for \(deviceDisplayText(row.name))")
+                    .help("More for \(deviceDisplayText(row.name))")
                 } else {
                     Color.clear.frame(width: DS.iconButton, height: DS.iconButton).accessibilityHidden(true)
                 }
@@ -158,9 +230,9 @@ private struct SettingsDeviceRow: View {
             HStack(spacing: DS.s3) {
                 Tile(icon: row.kind.settingsIcon, size: DS.s6)
                 VStack(alignment: .leading, spacing: DS.s0_5) {
-                    Text(row.name)
+                    Text(deviceDisplayText(row.name))
                     if !detail.isEmpty {
-                        Text(detail).font(.callout).foregroundStyle(.secondary)
+                        Text(deviceDisplayText(detail)).font(.callout).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -203,7 +275,7 @@ private struct DeviceRemoval: Identifiable {
     let onlyThisMac: Bool
 
     var title: String {
-        all ? "Remove all these devices?" : "Remove \(rows.first?.name ?? "this device")?"
+        all ? "Remove all these devices?" : "Remove \(deviceDisplayText(rows.first?.name ?? "this device"))?"
     }
 
     var consequence: String {
@@ -223,7 +295,7 @@ private struct RemoveDeviceSheet: View {
             Text(removal.title).font(.headline)
             Text(removal.consequence)
             ForEach(removal.watches) { watch in
-                Toggle("Also remove \(watch.name)", isOn: Binding(
+                Toggle("Also remove \(deviceDisplayText(watch.name))", isOn: Binding(
                     get: { selected.contains(watch.id) },
                     set: { if $0 { selected.insert(watch.id) } else { selected.remove(watch.id) } }
                 ))
