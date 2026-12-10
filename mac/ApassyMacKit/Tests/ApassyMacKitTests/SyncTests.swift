@@ -150,6 +150,58 @@ struct SyncTests {
         #expect(model.action(for: row) == .review)
     }
 
+    @Test(arguments: ["b", nil] as [String?])
+    func theCurrentRowComesOnlyFromTheCoreID(current: String?) async throws {
+        let fake = FakeTransport(state: .unlocked)
+        await setupSyncFixture(fake)
+        let mark = current.map { "\"\($0)\"" } ?? "null"
+        await fake.register(op: "sync") { _, _ in
+            #"{"ok":true,"result":{"current":\#(mark),"vaults":[{"id":"a","name":"Personal","kind":"folder","status":"up_to_date","tag":"Up to date","text":"Up to date.","can_sync_now":true},{"id":"b","name":"Personal","kind":"connect","status":"up_to_date","tag":"Up to date","text":"Up to date.","can_sync_now":true}]}}"#
+        }
+        let model = SyncModel(core: MacCore(transport: fake))
+        await model.showControls()
+        // The open vault of the fake core is named "Personal" too: the name never decides.
+        #expect(model.vault == current)
+        #expect((model.options != nil) == (current != nil))
+    }
+
+    @Test func checkingDevicesOffersTryAgainOnlyAfterTenMinutes() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        await setupSyncFixture(fake)
+        let model = SyncModel(core: MacCore(transport: fake))
+        await model.showControls()
+        func row(since: String) throws -> VaultSyncRow {
+            try JSONDecoder().decode(VaultSyncRow.self, from: Data(
+                #"{"id":"work","name":"Personal","kind":"connect","status":"checking_devices","tag":"Checking","text":"Apassy still checks which devices can change this vault.","can_sync_now":false,"since":\#(since)}"#.utf8
+            ))
+        }
+        let started = try row(since: "1764875000")
+        #expect(started.since == 1_764_875_000)
+        #expect(model.action(for: started, now: Date(timeIntervalSince1970: 1_764_875_000 + 599)) == nil)
+        #expect(model.action(for: started, now: Date(timeIntervalSince1970: 1_764_875_000 + 600)) == .retry)
+        #expect(model.action(for: try row(since: "null"), now: Date(timeIntervalSince1970: 0)) == .retry)
+    }
+
+    @Test(arguments: [true, false])
+    func offlineOffersSyncNowOnlyWhenTheCoreAllowsIt(canSyncNow: Bool) async throws {
+        let fake = FakeTransport(state: .unlocked)
+        await setupSyncFixture(fake)
+        let model = SyncModel(core: MacCore(transport: fake))
+        await model.showControls()
+        let row = try JSONDecoder().decode(VaultSyncRow.self, from: Data(
+            #"{"id":"work","name":"Personal","kind":"connect","status":"offline","tag":"Offline","text":"Apassy Connect cannot be reached.","can_sync_now":\#(canSyncNow)}"#.utf8
+        ))
+        #expect(model.action(for: row) == (canSyncNow ? .now : nil))
+    }
+
+    @Test(arguments: ["departed", "plan_needed"])
+    func statusesThatTheCoreNeverSendsAreUnknown(status: String) throws {
+        let row = try JSONDecoder().decode(VaultSyncRow.self, from: Data(
+            #"{"id":"work","name":"Personal","kind":"connect","status":"\#(status)","tag":"Review","text":"A sentence.","can_sync_now":false}"#.utf8
+        ))
+        #expect(row.status == .unknown)
+    }
+
     @Test func unknownStatusKeepsItsText() throws {
         let value = try JSONDecoder().decode(VaultSyncRow.self, from: Data(
             #"{"id":"work","name":"Personal","kind":"connect","status":"future","tag":"Waiting","text":"A new sync state.","can_sync_now":false}"#.utf8
