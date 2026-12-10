@@ -400,6 +400,7 @@ pub(crate) fn authorize_prompted(
 /// against. The panel shows no passphrase field, Use Passphrase ends the check as
 /// cancelled, and when Touch ID is unavailable the check ends with
 /// [`OwnerAuthError::TouchIdUnavailable`]. Nothing falls back to a passphrase.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn authorize_touch_id_prompted(
     prompt: &Arc<OwnerPrompt>,
     gate: &OwnerGate,
@@ -451,6 +452,7 @@ impl PromptAuthenticator {
     }
 
     /// The check of [`authorize_touch_id_prompted`]: no passphrase field, no fallback.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn touch_id_only(
         prompt: Arc<OwnerPrompt>,
         context: Arc<PromptContext>,
