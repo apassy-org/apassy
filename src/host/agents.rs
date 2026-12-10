@@ -16,18 +16,19 @@ use super::{
     owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted},
 };
 use crate::agent_hosts::{
-    AgentHost, HostDirs, SetupHost, SetupPaths, failure_message, host_health, write,
+    AgentHost, HostDirs, SetupHost, SetupPaths, host_health,
+    write::{self, WrapperOwner},
 };
 use crate::broker::{
     SharedVault,
-    approvals::{ApprovalQueue, OwnerAction, OwnerAuthError, OwnerGate},
+    approvals::{ApprovalQueue, OwnerAction, OwnerAuthError, OwnerGate, OwnerProof},
 };
 use crate::decision_log::{self, DecisionOutcome};
 use crate::native::AuthCancel;
 use crate::owner::{owner_store::OwnerSession, wire::SecretText};
 use crate::vault::{
     AgentSummary, Declaration, Environment, Field, ItemDraft, Reversibility, RiskLevel, Scope,
-    SecretValue, Vault, VaultError, VaultErrorKind, exceptions::ExceptionKind, stats,
+    SecretValue, Vault, VaultError, VaultErrorKind, stats,
 };
 
 const SANDBOX: &str = "apassy-sandbox";
@@ -46,6 +47,9 @@ pub struct AgentError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
+    /// The digest of the wrappers that the owner can replace after `other_vault`.
+    #[serde(skip)]
+    replace: Option<[u8; 32]>,
 }
 
 impl AgentError {
@@ -54,6 +58,7 @@ impl AgentError {
             code,
             message: message.into(),
             reason: None,
+            replace: None,
         }
     }
 
@@ -171,6 +176,8 @@ struct ProjectRow {
 #[derive(Serialize)]
 struct ExceptionRow {
     credential: String,
+    item_id: u64,
+    revision: u64,
     rule: &'static str,
 }
 
@@ -194,6 +201,7 @@ struct Snapshot {
     agents: Vec<AgentSummary>,
     activity: BTreeMap<u64, Activity>,
     epoch: [u8; 32],
+    vault_id: String,
 }
 
 #[derive(Default)]
@@ -289,6 +297,8 @@ struct SetupSlot {
     token_until: Option<Instant>,
     mcp_command: Option<PathBuf>,
     finished: bool,
+    /// After `other_vault`: the host and the wrappers that the owner saw.
+    replace: Option<(Option<SetupHost>, [u8; 32])>,
 }
 
 #[derive(Default)]
@@ -306,6 +316,36 @@ struct PollChanges {
     receipts: [Option<SystemTime>; 2],
 }
 
+/// The installed app explicitly selects Real. All other callers use a temporary home.
+pub enum HostHome {
+    Temporary,
+    Under(PathBuf),
+    Real,
+}
+
+impl HostHome {
+    fn resolve(self, temporary: Option<&Path>) -> Option<PathBuf> {
+        match self {
+            Self::Temporary => temporary.and_then(temporary_path),
+            Self::Under(path) => temporary_path(&path),
+            Self::Real => {
+                #[cfg(any(test, feature = "insecure-test-kdf"))]
+                panic!("Agent setup tests cannot use the real home.");
+                #[cfg(not(any(test, feature = "insecure-test-kdf")))]
+                {
+                    let home = PathBuf::from(std::env::var_os("HOME")?);
+                    if !home.is_absolute() {
+                        return None;
+                    }
+                    fs::canonicalize(home)
+                        .ok()
+                        .filter(|home| home.is_dir() && home.parent().is_some())
+                }
+            }
+        }
+    }
+}
+
 /// Uses its own vault reference, so checks and file writes never lock the host.
 pub struct AgentDesk {
     log_cache: Mutex<DecisionLogCache>,
@@ -315,6 +355,7 @@ pub struct AgentDesk {
     gate: OwnerGate,
     approvals: Option<Arc<ApprovalQueue>>,
     paths: Option<SetupPaths>,
+    confined_home: bool,
     sandbox: PathBuf,
     socket: Option<PathBuf>,
     waker: Waker,
@@ -323,9 +364,9 @@ pub struct AgentDesk {
 }
 
 impl AgentDesk {
-    pub fn new(host: &Host, prompt: Arc<OwnerPrompt>, host_home: Option<&Path>) -> Self {
-        let temporary_home = host_home
-            .is_none()
+    pub fn new(host: &Host, prompt: Arc<OwnerPrompt>, host_home: HostHome) -> Self {
+        let confined_home = !matches!(host_home, HostHome::Real);
+        let temporary_home = matches!(host_home, HostHome::Temporary)
             .then(|| {
                 tempfile::Builder::new()
                     .prefix("apassy-host-")
@@ -334,10 +375,15 @@ impl AgentDesk {
                     .ok()
             })
             .flatten();
-        let home = host_home.or_else(|| temporary_home.as_ref().map(tempfile::TempDir::path));
-        let paths = home.and_then(temporary_path).and_then(|home| {
+        let home = host_home.resolve(temporary_home.as_ref().map(tempfile::TempDir::path));
+        let paths = home.and_then(|home| {
             let program = program_directory()?;
-            Some(SetupPaths::in_home(home, program))
+            let paths = SetupPaths::in_home(home, program);
+            Some(if confined_home {
+                paths
+            } else {
+                paths.with_host_overrides()
+            })
         });
         let waker = Arc::clone(&host.waker);
         let approvals = host.approvals();
@@ -357,6 +403,7 @@ impl AgentDesk {
             gate: host.owner_gate(),
             approvals,
             paths,
+            confined_home,
             sandbox: host.vault_list.data_dir.join(SANDBOX),
             socket,
             waker,
@@ -370,14 +417,15 @@ impl AgentDesk {
             agents,
             mut activity,
             epoch,
+            vault_id,
         } = self.read(None, None)?;
         let connections = Connections::read(self.paths.as_ref());
         let agents: Vec<_> = agents
             .into_iter()
             .map(|agent| {
-                let host = connections.host(&agent);
+                let (host, legacy) = connections.host(&agent, &vault_id);
                 let activity = activity.remove(&agent.id).unwrap_or_default();
-                let checklist = self.checklist(&agent, host, activity.first.as_ref());
+                let checklist = self.checklist(&agent, host, legacy, activity.first.as_ref());
                 AgentRow {
                     state: state(&agent, &checklist),
                     id: agent.id,
@@ -419,14 +467,15 @@ impl AgentDesk {
             agents,
             mut activity,
             epoch,
+            vault_id,
         } = self.read(Some(id), since)?;
         let agent = agents
             .into_iter()
             .next()
             .ok_or_else(AgentError::not_found)?;
-        let host = Connections::read(self.paths.as_ref()).host(&agent);
+        let (host, legacy) = Connections::read(self.paths.as_ref()).host(&agent, &vault_id);
         let mut activity = activity.remove(&id).unwrap_or_default();
-        let checklist = self.checklist(&agent, host, activity.first.as_ref());
+        let checklist = self.checklist(&agent, host, legacy, activity.first.as_ref());
         if let Some(first) = &mut activity.first {
             first.log_at = lock(&self.log_cache)
                 .contains_run(id, first.at)
@@ -440,10 +489,12 @@ impl AgentDesk {
             vault
                 .agent_exceptions(id)?
                 .into_iter()
-                .filter(|exception| exception.kind != ExceptionKind::Only)
                 .map(|exception| {
+                    let item = vault.details(exception.item_id)?.summary;
                     Ok(ExceptionRow {
-                        credential: vault.details(exception.item_id)?.summary.title,
+                        credential: item.title,
+                        item_id: item.id,
+                        revision: item.revision,
                         rule: exception.kind.as_str(),
                     })
                 })
@@ -515,7 +566,9 @@ impl AgentDesk {
         })
     }
 
-    pub fn add(&self, host: AgentHost, name: Option<&str>) -> Result<SetupStarted> {
+    /// Start a setup. With `replace`, the setup may replace the wrappers of another
+    /// vault, but only the exact wrappers of the last `other_vault` refusal.
+    pub fn add(&self, host: AgentHost, name: Option<&str>, replace: bool) -> Result<SetupStarted> {
         let epoch = with_vault(&self.vault, |vault| Ok(vault.epoch()))?;
         let name = name.unwrap_or_else(|| host.agent_name()).trim();
         if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
@@ -541,6 +594,23 @@ impl AgentDesk {
             ));
         }
         self.helpers(host)?;
+        let replace = if replace {
+            let shown = setups
+                .slot
+                .as_ref()
+                .filter(|slot| slot.epoch == epoch && slot.phase == SetupPhase::Failed)
+                .and_then(|slot| slot.replace)
+                .filter(|(shown, _)| host.setup().is_some() && *shown == host.setup())
+                .map(|(_, digest)| digest);
+            Some(shown.ok_or_else(|| {
+                AgentError::new(
+                    "invalid_input",
+                    "There is no connection to replace. Start the setup again.",
+                )
+            })?)
+        } else {
+            None
+        };
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes)
             .map_err(|_| AgentError::new("internal", "Cannot start agent setup."))?;
@@ -557,6 +627,8 @@ impl AgentDesk {
             prompt: Arc::clone(&self.prompt),
             vault: Arc::clone(&self.vault),
             paths: self.paths.clone(),
+            confined_home: self.confined_home,
+            replace,
             sandbox: self.sandbox.clone(),
             socket: self.socket.clone(),
             setups: Arc::clone(&self.setups),
@@ -574,6 +646,7 @@ impl AgentDesk {
             token_until: None,
             mcp_command: None,
             finished: false,
+            replace: None,
         });
         let worker = thread::Builder::new()
             .name("apassy-agent-setup".into())
@@ -713,16 +786,17 @@ impl AgentDesk {
     }
 
     fn read(&self, only: Option<u64>, since: Option<u64>) -> Result<Snapshot> {
-        let (agents, epoch) = with_vault(&self.vault, |vault| {
+        let (agents, epoch, vault_id) = with_vault(&self.vault, |vault| {
             let mut agents = local_agents(vault)?;
             agents.retain(|agent| only.is_none_or(|id| id == agent.id));
-            Ok((agents, vault.epoch()))
+            Ok((agents, vault.epoch(), vault.sync_identity()?.vault_id))
         })?;
         if agents.is_empty() {
             return Ok(Snapshot {
                 agents,
                 activity: BTreeMap::new(),
                 epoch,
+                vault_id,
             });
         }
         let created: BTreeMap<_, _> = agents
@@ -756,6 +830,7 @@ impl AgentDesk {
             agents,
             activity,
             epoch,
+            vault_id,
         })
     }
 
@@ -763,9 +838,11 @@ impl AgentDesk {
         &self,
         agent: &AgentSummary,
         host: AgentHost,
+        legacy: bool,
         first: Option<&FirstRequest>,
     ) -> Vec<Check> {
         let mut checks = Vec::new();
+        let mut legacy_ready = false;
         if let Some((host, paths)) = host.setup().zip(self.paths.as_ref()) {
             let health = host_health(&HostDirs::from(paths), host);
             checks.push(Check::required(
@@ -773,12 +850,18 @@ impl AgentDesk {
                 health.mcp && health.mcp_executable,
                 "mcp_missing",
             ));
+            legacy_ready = legacy
+                && health.mcp
+                && health.mcp_executable
+                && health.hook
+                && health.hook_executable
+                && !health.hooks_disabled;
             let at = health.broker_ack_at.filter(|at| *at >= agent.created_at);
             let (state, reason) = if health.hooks_disabled {
                 (CheckState::Failed, Some("hooks_disabled"))
             } else if !health.hook || !health.hook_executable {
                 (CheckState::Failed, Some("hook_missing"))
-            } else if at.is_some() {
+            } else if at.is_some() || legacy_ready {
                 (CheckState::Done, None)
             } else if host == SetupHost::Codex {
                 (CheckState::Waiting, Some("hook_untrusted"))
@@ -798,6 +881,10 @@ impl AgentDesk {
                 reason: None,
                 at: Some(agent.token_issued_at),
             });
+        }
+        if legacy_ready {
+            // The previous app did not require a recorded sandbox request.
+            return checks;
         }
         let (state, at) = match first {
             None => (CheckState::Waiting, None),
@@ -904,19 +991,43 @@ impl Poll {
     }
 }
 
+struct Connection {
+    id: u64,
+    host: AgentHost,
+    legacy: bool,
+    vault_id: Option<String>,
+}
+
 struct Connections {
-    claude: Option<u64>,
-    codex: Option<u64>,
+    claude: Option<Connection>,
+    codex: Option<Connection>,
 }
 
 impl Connections {
     fn read(paths: Option<&SetupPaths>) -> Self {
-        let read = |host| {
+        let read = |host: SetupHost| {
             let raw = fs::read(paths?.connection(host)).ok()?;
             let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-            value["agent_id"]
+            if value["host"] != host.id() {
+                return None;
+            }
+            let id = value["agent_id"]
                 .as_u64()
-                .or_else(|| value["agent_id"].as_str()?.parse().ok())
+                .or_else(|| value["agent_id"].as_str()?.parse().ok())?;
+            let native_host = serde_json::from_value::<AgentHost>(value["native_host"].clone())
+                .ok()
+                .filter(|native| native.setup() == Some(host));
+            let default = match host {
+                SetupHost::Claude => AgentHost::ClaudeCode,
+                SetupHost::Codex => AgentHost::Codex,
+            };
+            let legacy = value.get("native_host").is_none();
+            Some(Connection {
+                id,
+                host: if legacy { default } else { native_host? },
+                legacy,
+                vault_id: value["vault_id"].as_str().map(str::to_owned),
+            })
         };
         Self {
             claude: read(SetupHost::Claude),
@@ -924,18 +1035,29 @@ impl Connections {
         }
     }
 
-    fn host(&self, agent: &AgentSummary) -> AgentHost {
-        if self.codex == Some(agent.id) {
-            AgentHost::Codex
-        } else if self.claude == Some(agent.id) {
-            if AgentHost::guess(&agent.name) == AgentHost::T3Code {
-                AgentHost::T3Code
-            } else {
-                AgentHost::ClaudeCode
+    fn host(&self, agent: &AgentSummary, vault_id: &str) -> (AgentHost, bool) {
+        for connection in [self.codex.as_ref(), self.claude.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if connection.id == agent.id
+                && connection
+                    .vault_id
+                    .as_deref()
+                    .is_none_or(|id| id == vault_id)
+            {
+                let host = if connection.legacy
+                    && connection.host == AgentHost::ClaudeCode
+                    && AgentHost::guess(&agent.name) == AgentHost::T3Code
+                {
+                    AgentHost::T3Code
+                } else {
+                    connection.host
+                };
+                return (host, connection.legacy);
             }
-        } else {
-            AgentHost::Other
         }
+        (AgentHost::Other, false)
     }
 }
 
@@ -992,6 +1114,21 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
+/// The time of the owner check. The FFI fixture moves it some days forward, so a
+/// token of the fixture has expired; the file is read only in a test build, whose
+/// setup refuses the real home.
+fn check_time(paths: &SetupPaths) -> u64 {
+    #[cfg(feature = "insecure-test-kdf")]
+    if let Some(days) = fs::read_to_string(paths.home.join(".apassy-test-days-later"))
+        .ok()
+        .and_then(|days| days.trim().parse::<u64>().ok())
+    {
+        return unix_now().saturating_add(days.saturating_mul(86_400));
+    }
+    let _ = paths;
+    unix_now()
+}
+
 struct SetupWork {
     id: String,
     host: AgentHost,
@@ -1003,6 +1140,8 @@ struct SetupWork {
     prompt: Arc<OwnerPrompt>,
     vault: SharedVault,
     paths: Option<SetupPaths>,
+    confined_home: bool,
+    replace: Option<[u8; 32]>,
     sandbox: PathBuf,
     socket: Option<PathBuf>,
     setups: Arc<Mutex<Setups>>,
@@ -1029,6 +1168,7 @@ impl SetupWork {
                 Err(error) if error.code == "cancelled" => slot.phase = SetupPhase::Cancelled,
                 Err(error) => {
                     slot.phase = SetupPhase::Failed;
+                    slot.replace = error.replace.map(|digest| (self.host.setup(), digest));
                     slot.error = Some(error);
                 }
             }
@@ -1036,15 +1176,21 @@ impl SetupWork {
         drop(setups);
         if start_poll {
             lock(&self.poll).begin(self.epoch);
+            (self.waker)(Topic::Items);
         }
         (self.waker)(Topic::Agents);
     }
 
     fn perform(&self) -> Result<(u64, Option<Zeroizing<String>>)> {
         let managed = self.host.setup().zip(self.paths.as_ref());
-        if let Some((host, paths)) = managed {
-            with_vault(&self.vault, |vault| self.check_conflict(vault, host, paths))?;
-        }
+        managed
+            .map(|(host, paths)| {
+                self.check_conflict(host, paths)?;
+                write::plan_settings(paths, host, self.confined_home)
+                    .map(|_| ())
+                    .map_err(|error| self.config_error(error))
+            })
+            .transpose()?;
         let action = OwnerAction::RegisterSetupAgent {
             name: self.name.clone(),
         };
@@ -1094,29 +1240,65 @@ impl SetupWork {
         }
         (self.waker)(Topic::Agents);
 
+        let mut proof = Some(proof);
+        for attempt in 1..=3 {
+            let result = (|| {
+                let prepared = managed
+                    .map(|(host, paths)| {
+                        let wrappers = self.check_conflict(host, paths)?;
+                        write::plan_settings(paths, host, self.confined_home)
+                            .and_then(write::SettingsPlan::prepare)
+                            .map(|settings| (settings, wrappers))
+                            .map_err(|error| self.config_error(error))
+                    })
+                    .transpose()?;
+                prepare_sandbox_folder(&self.sandbox)?;
+                self.register_and_write(managed.map(|(_, paths)| paths).zip(prepared), &mut proof)
+            })();
+            if attempt == 3
+                || proof.is_none()
+                || !matches!(&result, Err(error) if error.reason == Some("config_changed"))
+            {
+                return result;
+            }
+        }
+        unreachable!("the last attempt returns its result")
+    }
+
+    fn register_and_write(
+        &self,
+        managed: Option<(&SetupPaths, (write::PreparedSettings, [u8; 32]))>,
+        proof: &mut Option<OwnerProof>,
+    ) -> Result<(u64, Option<Zeroizing<String>>)> {
         // Keeping this vault session open through commit makes rollback independent of
         // a lock or vault switch. The host mutex is not needed for this work.
         with_vault(&self.vault, |vault| {
-            if vault.epoch() != self.epoch {
+            if vault.epoch() != self.epoch || self.cancel.is_cancelled() {
                 return Err(cancelled());
             }
-            if let Some((host, paths)) = managed {
-                self.check_conflict(vault, host, paths)?;
+            if let Some((_, (settings, _))) = &managed {
+                settings
+                    .verify()
+                    .map_err(|error| self.config_error(error))?;
             }
+            let vault_id = vault.sync_identity()?.vault_id;
+            let proof = proof.take().expect("proof before registration");
             let (agent, token) =
                 OwnerSession::register_setup_agent_in(vault, &self.name, true, proof)
                     .map_err(|error| AgentError::new("setup_failed", error.message))?;
-            let result = if let Some((host, paths)) = managed {
+            let result = if let Some((paths, (prepared, wrappers))) = managed {
                 let token = SecretText::new(token.expose().to_owned());
                 let mut sandbox_error = None;
                 write::stage_native(
                     paths,
-                    host,
+                    self.host,
                     self.socket.as_deref(),
+                    prepared,
                     &token,
-                    &agent.id.to_string(),
+                    (agent.id, &vault_id),
+                    wrappers,
                     || {
-                        ensure_sandbox(vault, &self.sandbox).map_err(|error| {
+                        ensure_sandbox(vault).map_err(|error| {
                             sandbox_error = Some(error);
                             crate::agent_hosts::SetupError::new("Cannot prepare the sandbox.")
                                 .at_stage("sandbox_failed")
@@ -1129,12 +1311,11 @@ impl SetupWork {
                     if reason == "sandbox_failed" {
                         sandbox_error.unwrap_or_else(AgentError::sandbox_failure)
                     } else {
-                        config_failure(reason)
+                        self.config_error(error)
                     }
                 })
             } else {
-                ensure_sandbox(vault, &self.sandbox)
-                    .map(|()| Some(Zeroizing::new(token.expose().to_owned())))
+                ensure_sandbox(vault).map(|()| Some(Zeroizing::new(token.expose().to_owned())))
             };
             match result {
                 Ok(token) => Ok((agent.id, token)),
@@ -1146,33 +1327,141 @@ impl SetupWork {
         })
     }
 
-    fn check_conflict(&self, vault: &Vault, host: SetupHost, paths: &SetupPaths) -> Result<()> {
-        if vault.epoch() != self.epoch {
-            return Err(cancelled());
-        }
+    /// Decide who owns the installed wrappers, by their tokens in the open vault.
+    /// Returns the digest of the wrappers that this setup may replace.
+    fn check_conflict(&self, host: SetupHost, paths: &SetupPaths) -> Result<[u8; 32]> {
+        let wrappers = write::inspect_wrappers(paths, host);
         let connections = Connections::read(Some(paths));
-        let current = match host {
+        let connection = match host {
             SetupHost::Claude => connections.claude,
             SetupHost::Codex => connections.codex,
         };
-        if let Some(id) = current
-            && vault
-                .list_agents()?
-                .iter()
-                .any(|agent| agent.id == id && !agent.revoked)
-        {
-            return Err(config_failure("config_conflict"));
-        }
-        let (config, _) = paths.config_files(host);
-        let wrapper = paths.wrapper(host, "mcp");
-        let existing = match host {
-            SetupHost::Claude => write::claude_server_present(&config, &wrapper),
-            SetupHost::Codex => write::read_optional_config(&config).and_then(|current| {
-                write::codex_section_present(&current, &write::codex_section(&wrapper))
-            }),
+        let failure = |reason, detail: Option<&Path>| host_failure(reason, host, paths, detail);
+        let tokens = match &wrappers.owner {
+            // A script of the owner is never replaced, also not on request.
+            WrapperOwner::Foreign(path) => return Err(failure("wrapper_foreign", Some(path))),
+            WrapperOwner::Managed(tokens) => tokens.as_slice(),
+            WrapperOwner::Absent | WrapperOwner::Unreadable => &[],
         };
-        existing.map_err(|error| config_failure(error.code.unwrap_or("failed")))?;
-        Ok(())
+        if self.replace.is_some_and(|shown| shown != wrappers.digest) {
+            return Err(AgentError {
+                reason: Some("config_changed"),
+                ..failure("wrappers_changed", None)
+            });
+        }
+        // Some(true): this vault wrote the connection; Some(false): another vault did;
+        // None: the connection does not name a vault (egui, the command line, or none).
+        let (owner, written_here) = with_vault(&self.vault, |vault| {
+            if vault.epoch() != self.epoch {
+                return Err(cancelled());
+            }
+            let written_here = match connection.as_ref().and_then(|c| c.vault_id.as_deref()) {
+                Some(id) => Some(id == vault.sync_identity()?.vault_id.as_str()),
+                None => None,
+            };
+            if matches!(wrappers.owner, WrapperOwner::Unreadable) {
+                return Ok((Owner::Unknown, written_here));
+            }
+            let mut found = Vec::new();
+            for token in tokens {
+                // Constant-time comparison in the vault. The token is never logged.
+                found.push(match vault.identify_agent(token.expose()) {
+                    Ok(agent) => Some(agent),
+                    Err(error) if error.kind() == VaultErrorKind::NotFound => None,
+                    Err(error) => return Err(error.into()),
+                });
+            }
+            // The vault finds no revoked agent by its token. A connection that this
+            // vault wrote names its agent and vault, so it can identify a removed agent.
+            let removed_here = match &connection {
+                Some(connection) if written_here == Some(true) => vault
+                    .list_agents()?
+                    .iter()
+                    .any(|agent| agent.id == connection.id && agent.revoked),
+                _ => false,
+            };
+            Ok((
+                wrapper_owner(&found, removed_here, check_time(paths)),
+                written_here,
+            ))
+        })?;
+        match owner {
+            Owner::Replaceable => Ok(wrappers.digest),
+            Owner::Active(name) => Err(AgentError {
+                message: format!(
+                    "{} is already connected as \u{201c}{name}\u{201d}. Remove that agent first.",
+                    host.default_name()
+                ),
+                ..failure("already_connected", None)
+            }),
+            Owner::Unknown if self.replace.is_some() => Ok(wrappers.digest),
+            // Only a connection that names another vault is called one. Without a
+            // vault in the connection, the text names only the unknown token.
+            Owner::Unknown => Err(AgentError {
+                reason: Some("other_vault"),
+                replace: Some(wrappers.digest),
+                ..failure(
+                    if written_here == Some(false) {
+                        "other_vault"
+                    } else {
+                        "unknown_token"
+                    },
+                    None,
+                )
+            }),
+        }
+    }
+
+    fn config_error(&self, error: crate::agent_hosts::SetupError) -> AgentError {
+        let reason = error.code.unwrap_or("failed");
+        match (self.host.setup(), &self.paths) {
+            (Some(host), Some(paths)) => {
+                let mut failure = host_failure(reason, host, paths, None);
+                if reason == "json_ambiguous" {
+                    // The message names the file and the problem, never a value.
+                    let (config, hooks) = paths.config_files(host);
+                    for file in [config, hooks] {
+                        if let Some(name) = file.file_name().and_then(|name| name.to_str())
+                            && let Some(problem) = error.message.strip_prefix(name)
+                        {
+                            failure.message = format!("{}{problem}", shown(paths, &file));
+                        }
+                    }
+                }
+                failure
+            }
+            _ => AgentError {
+                code: "setup_failed",
+                message: "Cannot set up the agent. Try again.".into(),
+                reason: Some(reason),
+                replace: None,
+            },
+        }
+    }
+}
+
+/// The owner of installed wrappers, from the agents of the open vault.
+#[derive(Debug, PartialEq, Eq)]
+enum Owner {
+    /// No wrapper, or the wrappers of a revoked or expired agent of this vault.
+    Replaceable,
+    /// An agent of this vault that can still use the wrappers.
+    Active(String),
+    /// Another vault, or wrappers that cannot be read. The owner decides.
+    Unknown,
+}
+
+fn wrapper_owner(found: &[Option<AgentSummary>], removed_here: bool, now: u64) -> Owner {
+    if let Some(agent) = found
+        .iter()
+        .flatten()
+        .find(|agent| !agent.token_expired_at(now))
+    {
+        Owner::Active(agent.name.clone())
+    } else if found.iter().any(Option::is_none) && !removed_here {
+        Owner::Unknown
+    } else {
+        Owner::Replaceable
     }
 }
 
@@ -1180,15 +1469,84 @@ fn cancelled() -> AgentError {
     AgentError::new("cancelled", "Agent setup was cancelled.")
 }
 
-fn config_failure(reason: &'static str) -> AgentError {
-    AgentError {
-        code: "setup_failed",
-        message: failure_message(reason.as_bytes()).into(),
-        reason: Some(reason),
+/// A path for a message: below the home it starts with `~`, so no user name is shown.
+fn shown(paths: &SetupPaths, path: &Path) -> String {
+    match path.strip_prefix(&paths.home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
     }
 }
 
-fn ensure_sandbox(vault: &mut Vault, folder: &Path) -> Result<()> {
+/// The text of a setup failure in the native app. It names the file and the next
+/// step. `failure_message` stays the text of egui and the command line.
+fn host_failure(
+    reason: &'static str,
+    host: SetupHost,
+    paths: &SetupPaths,
+    detail: Option<&Path>,
+) -> AgentError {
+    let (config, hooks) = paths.config_files(host);
+    let (config, hooks) = (shown(paths, &config), shown(paths, &hooks));
+    let folder = shown(paths, &paths.wrapper_dir);
+    let name = host.default_name();
+    let format = match host {
+        SetupHost::Claude => "JSON",
+        SetupHost::Codex => "TOML",
+    };
+    let message = match reason {
+        "config_read" => format!("Cannot read {config}. Check its permissions, then try again."),
+        "config_invalid" => format!("{config} is not valid {format}. Correct it, then try again."),
+        "config_conflict" => format!(
+            "{config} has another server with the name apassy. Remove it there, then try again."
+        ),
+        "config_write" => format!(
+            "Cannot save {config}. Make sure that it is a file you can change, then try again."
+        ),
+        "config_changed" => format!("{config} or {hooks} changed during setup. Try again."),
+        "hooks_read" => format!("Cannot read {hooks}. Check its permissions, then try again."),
+        "hooks_invalid" => format!("{hooks} is not valid JSON. Correct it, then try again."),
+        "hooks_disabled" => format!(
+            "{hooks} turns off all hooks with disableAllHooks. Remove that setting, then try again."
+        ),
+        "hooks_write" => format!(
+            "Cannot save {hooks}. Make sure that it is a file you can change, then try again."
+        ),
+        "wrapper_write" => format!(
+            "Cannot save the Apassy files in {folder}. Check the permissions of the folder, then try again."
+        ),
+        "wrapper_foreign" => format!(
+            "{} is not an Apassy file. Move it to another folder, then try again.",
+            detail.map_or(folder.clone(), |path| shown(paths, path))
+        ),
+        "wrappers_changed" => {
+            format!("The {name} connection in {folder} changed. Add the agent again.")
+        }
+        "other_vault" => format!(
+            "{name} is connected to another vault. If you replace the connection, {name} stops using that vault."
+        ),
+        "unknown_token" => format!(
+            "{name} is connected with a token that this vault does not know. If you replace the connection, {name} stops using that token."
+        ),
+        "already_connected" => format!("{name} is already connected. Remove that agent first."),
+        "rollback_failed" => format!(
+            "Setup failed, and Apassy cannot undo all its changes. Compare {config} and {hooks} with their .before-apassy copies."
+        ),
+        "json_ambiguous" => {
+            format!(
+                "{config} or {hooks} has a value that Apassy cannot save without a change. Correct it, then try again."
+            )
+        }
+        _ => format!("Cannot set up {name}. Try again."),
+    };
+    AgentError {
+        code: "setup_failed",
+        message,
+        reason: Some(reason),
+        replace: None,
+    }
+}
+
+fn prepare_sandbox_folder(folder: &Path) -> Result<()> {
     let bad = |_| AgentError::sandbox_failure();
     match fs::DirBuilder::new().mode(0o700).create(folder) {
         Ok(()) => {}
@@ -1202,6 +1560,10 @@ fn ensure_sandbox(vault: &mut Vault, folder: &Path) -> Result<()> {
     if folder_metadata.permissions().mode() & 0o777 != 0o700 {
         fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).map_err(bad)?;
     }
+    Ok(())
+}
+
+fn ensure_sandbox(vault: &mut Vault) -> Result<()> {
     let mut existing = vault
         .search(SANDBOX_TITLE)?
         .into_iter()
@@ -1269,7 +1631,7 @@ fn ensure_sandbox(vault: &mut Vault, folder: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Until S10, managed writes are confined to an existing temporary directory.
+/// Test writes are confined to an existing temporary directory.
 /// Canonicalization rejects a symlink that redirects the selected home out of it.
 fn temporary_path(home: &Path) -> Option<PathBuf> {
     let home = fs::canonicalize(home).ok()?;
@@ -1294,6 +1656,12 @@ mod tests {
     use super::*;
 
     #[test]
+    #[should_panic(expected = "Agent setup tests cannot use the real home.")]
+    fn real_home_is_unavailable_in_tests() {
+        HostHome::Real.resolve(None);
+    }
+
+    #[test]
     fn cancelled_write_and_expired_other_token_revoke_the_agent() {
         const PASSPHRASE: &str = "synthetic passphrase";
         let directory = tempfile::tempdir().unwrap();
@@ -1314,6 +1682,7 @@ mod tests {
             token_until: None,
             mcp_command: None,
             finished: true,
+            replace: None,
         };
         slot.complete(
             &vault,
@@ -1345,6 +1714,116 @@ mod tests {
                 .iter()
                 .all(|agent| agent.revoked)))
             .unwrap()
+        );
+    }
+
+    fn agent(name: &str, expires_at: u64) -> AgentSummary {
+        AgentSummary {
+            id: 7,
+            name: name.into(),
+            created_at: 0,
+            revoked: false,
+            token_issued_at: 0,
+            token_expires_at: expires_at,
+        }
+    }
+
+    #[test]
+    fn wrapper_tokens_decide_the_owner_of_a_connection() {
+        let now = 1_000;
+        let active = Some(agent("Claude Code", now + 1));
+        let expired = Some(agent("Old Claude Code", now));
+        assert_eq!(wrapper_owner(&[], false, now), Owner::Replaceable);
+        assert_eq!(
+            wrapper_owner(&[expired.clone(), active.clone()], false, now),
+            Owner::Active("Claude Code".into())
+        );
+        assert_eq!(
+            wrapper_owner(&[None, active], true, now),
+            Owner::Active("Claude Code".into())
+        );
+        // An expired agent of this vault is replaced without a question.
+        assert_eq!(
+            wrapper_owner(&[expired.clone(), expired.clone()], false, now),
+            Owner::Replaceable
+        );
+        // A token that this vault does not know belongs to another vault, unless
+        // this vault wrote the connection for an agent that it removed.
+        assert_eq!(wrapper_owner(&[None, None], false, now), Owner::Unknown);
+        assert_eq!(wrapper_owner(&[expired, None], false, now), Owner::Unknown);
+        assert_eq!(wrapper_owner(&[None, None], true, now), Owner::Replaceable);
+    }
+
+    #[test]
+    fn native_setup_texts_name_the_file_and_never_egui() {
+        let paths =
+            SetupPaths::in_home("/Users/someone", "/Applications/Apassy.app/Contents/MacOS");
+        let reasons = [
+            "config_read",
+            "config_invalid",
+            "config_conflict",
+            "config_write",
+            "config_changed",
+            "hooks_read",
+            "hooks_invalid",
+            "hooks_disabled",
+            "hooks_write",
+            "wrapper_write",
+            "wrapper_foreign",
+            "wrappers_changed",
+            "other_vault",
+            "unknown_token",
+            "already_connected",
+            "rollback_failed",
+            "json_ambiguous",
+            "failed",
+        ];
+        for host in [SetupHost::Claude, SetupHost::Codex] {
+            let mut messages = BTreeSet::new();
+            for reason in reasons {
+                let failure = host_failure(reason, host, &paths, None);
+                let message = failure.message;
+                assert_eq!(failure.reason, Some(reason));
+                assert!(!message.contains("Advanced"), "{reason}: {message}");
+                assert!(!message.contains("someone"), "{reason}: {message}");
+                assert!(
+                    message.contains("~/")
+                        || matches!(
+                            reason,
+                            "other_vault" | "unknown_token" | "already_connected" | "failed"
+                        ),
+                    "{reason}: {message}"
+                );
+                assert!(messages.insert(message), "{reason} repeats a text");
+            }
+        }
+        let claude = host_failure("config_conflict", SetupHost::Claude, &paths, None);
+        assert_eq!(
+            claude.message,
+            "~/.claude.json has another server with the name apassy. Remove it there, then try again."
+        );
+        let codex = host_failure("hooks_invalid", SetupHost::Codex, &paths, None);
+        assert_eq!(
+            codex.message,
+            "~/.codex/hooks.json is not valid JSON. Correct it, then try again."
+        );
+        let other = host_failure("other_vault", SetupHost::Claude, &paths, None);
+        assert_eq!(
+            other.message,
+            "Claude Code is connected to another vault. If you replace the connection, Claude Code stops using that vault."
+        );
+        let unknown = host_failure("unknown_token", SetupHost::Codex, &paths, None);
+        assert!(!unknown.message.contains("vault."), "{}", unknown.message);
+        let foreign = host_failure(
+            "wrapper_foreign",
+            SetupHost::Claude,
+            &paths,
+            Some(&paths.wrapper(SetupHost::Claude, "mcp")),
+        );
+        assert!(
+            foreign
+                .message
+                .starts_with("~/.config/apassy/apassy-mcp-claude.sh is not")
         );
     }
 }

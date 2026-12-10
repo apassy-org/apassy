@@ -157,7 +157,10 @@ pub fn start_with_model_server(
     socket: &Path,
     server: &Arc<ModelServer>,
 ) -> io::Result<BrokerHandle> {
-    let _ = super::packs::activate_local_dir(&super::packs::default_local_dir());
+    let _ = match server.data_dir() {
+        Some(dir) => super::packs::activate_for_data_dir(dir),
+        None => super::packs::activate_local_dir(&super::packs::default_local_dir()),
+    };
     let mut options = BrokerOptions::with_tls(TlsClient::platform()?);
     options.bouncer = server.client().ok();
     options.model_gate = Some(Arc::clone(server) as Arc<dyn ModelGate>);

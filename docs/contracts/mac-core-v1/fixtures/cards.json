@@ -1,0 +1,35 @@
+{
+  "interrupted": {
+    "request": {"op": "cards"},
+    "reply": {
+      "ok": true,
+      "result": {
+        "questions": [
+          {
+            "id": 9007199254740993,
+            "title": "Fill a login",
+            "source": "browser",
+            "facts": [],
+            "rows": [
+              {"label": "Origin", "value": "https://example.test", "kind": "origin"},
+              {"label": "Account", "value": "owner@example.test", "kind": "target"}
+            ],
+            "warnings": ["If you did not ask for it in your browser just now, click Deny."],
+            "mail_body": null,
+            "seconds_left": 30,
+            "read_only": false,
+            "can_allow": true,
+            "auto_start": true,
+            "priority": true,
+            "choices": [],
+            "device": null,
+            "notification_key": null
+          }
+        ],
+        "attempt": null,
+        "interrupted_run": 7,
+        "interruption": 2
+      }
+    }
+  }
+}

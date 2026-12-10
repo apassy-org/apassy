@@ -1,0 +1,8 @@
+# Keep this comment.
+model = "fixture"
+[mcp_servers.other]
+command = "other-mcp" # Keep this comment too.
+
+[mcp_servers.apassy]
+command = "$FIXTURE_HOME/.config/apassy/apassy-mcp-codex.sh"
+tool_timeout_sec = 660

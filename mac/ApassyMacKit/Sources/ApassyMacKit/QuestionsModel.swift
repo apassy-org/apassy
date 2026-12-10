@@ -18,6 +18,12 @@ public final class QuestionsModel: OwnerCheckHandling {
     @ObservationIgnored private var read = 0
     @ObservationIgnored private var supportsQuestions = true
     @ObservationIgnored private var cardSnapshot: CardSnapshot?
+    @ObservationIgnored private var handledInterruption = Interruption()
+    @ObservationIgnored private var hasSeenCheck = false
+    // A run that the owner opened from the menu or a notification. A priority card does not take its place.
+    @ObservationIgnored private var ownerChoice: UInt64?
+    /// Cards whose body does not fit and whose last target row was not yet visible.
+    public private(set) var unseenTargets: Set<UInt64> = []
     @ObservationIgnored private var hidden: Set<UInt64> = []
     @ObservationIgnored private var panelShown = false
     @ObservationIgnored private var autoStarted = false
@@ -112,10 +118,11 @@ public final class QuestionsModel: OwnerCheckHandling {
               !isSending, tray.state == .answers, tray.attempt == nil,
               let question, question.answers.once else { return nil }
         if question.kind != .run {
-            guard let card = question.card, card.autoStart, !card.readOnly, card.choices.count < 2 else { return nil }
+            guard let card = question.card, card.autoStart, !card.readOnly, card.choices.count < 2,
+                  !unseenTargets.contains(question.id) else { return nil }
         }
         autoStarted = true
-        let delay = question.kind == .card ? automaticDelay : .zero
+        let delay = (question.kind == .card || hasSeenCheck) ? automaticDelay : .zero
         automaticDelayPending = delay > .zero
         let task = Task {
             defer {
@@ -127,7 +134,13 @@ public final class QuestionsModel: OwnerCheckHandling {
                 do { try await Task.sleep(for: delay) } catch { return }
             }
             automaticDelayPending = false
+            if delay > .zero { hasSeenCheck = false }
             guard panelShown else { return }
+            if question.kind == .card, unseenTargets.contains(question.id) {
+                // The owner scrolled back or the body changed: wait until every target was visible.
+                autoStarted = false
+                return
+            }
             await send(.once, question: question, scope: nil, automatic: true)
         }
         automaticSend = task
@@ -144,6 +157,7 @@ public final class QuestionsModel: OwnerCheckHandling {
             show(target)
             await pendingCancellation?.value
         }
+        if id != nil, target.kind == .run { ownerChoice = target.id }
     }
 
     @discardableResult
@@ -164,6 +178,7 @@ public final class QuestionsModel: OwnerCheckHandling {
             show(target)
             await pendingCancellation?.value
         }
+        if target.kind == .run { ownerChoice = target.id }
         return true
     }
 
@@ -177,6 +192,7 @@ public final class QuestionsModel: OwnerCheckHandling {
         case .once:
             guard question.kind == .run || question.kind == .card, question.answers.once else { return }
             if let card = question.card {
+                guard !unseenTargets.contains(question.id) else { return }
                 if let choice {
                     guard card.choices.indices.contains(choice) else { return }
                 } else if card.choices.count > 1 {
@@ -266,11 +282,13 @@ public final class QuestionsModel: OwnerCheckHandling {
                 return
             }
             if startingAnswer, tray.attempt == nil, questionID == question?.id {
+                hasSeenCheck = true
                 if let old = earlyCheck, old.checkID != check.checkID { queueCancellation(old) }
                 earlyCheck = check
                 return
             }
             if tray.handle(event) {
+                hasSeenCheck = true
                 if check.method == .unknown {
                     Task { @MainActor in await finish(check.checkID, outcome: .cancelled) }
                 }
@@ -315,6 +333,29 @@ public final class QuestionsModel: OwnerCheckHandling {
             await unlock(passphrase: passphrase)
         } else if case .passphrase(let check) = tray.state, check.checkID == checkID {
             await finish(check.checkID, outcome: .passphrase, passphrase: passphrase)
+        }
+    }
+
+    /// The card view reports whether the last target row of a card was visible.
+    /// Allow and the automatic Touch ID wait while a card that does not fit hides a target.
+    public func setTargetsSeen(_ seen: Bool, for id: UInt64) {
+        if seen {
+            guard unseenTargets.remove(id) != nil else { return }
+            if question?.id == id { startAutomaticCheck() }
+        } else if !unseenTargets.contains(id) {
+            unseenTargets.insert(id)
+        }
+    }
+
+    public func engagePassphrase(checkID: String) {
+        guard tray.engagePassphrase(checkID) else { return }
+        struct Request: Encodable, Sendable {
+            let op = "owner_check_engaged"
+            let check_id: String
+        }
+        struct Reply: Decodable, Sendable {}
+        Task {
+            let _: Reply? = try? await core.send(Request(check_id: checkID))
         }
     }
 
@@ -363,9 +404,10 @@ public final class QuestionsModel: OwnerCheckHandling {
             show(next)
             await pendingCancellation?.value
         } else {
-            hidden.formUnion(waiting.map(\.id))
-            presence?.post(.later)
-            show(nil)
+            hidden.formUnion(waiting.filter { $0.kind != .card }.map(\.id))
+            let nextCard = waiting.first { $0.kind == .card && !hidden.contains($0.id) }
+            if nextCard == nil { presence?.post(.later) }
+            show(nextCard)
             await pendingCancellation?.value
             try? await core.questionLater()
         }
@@ -508,10 +550,18 @@ public final class QuestionsModel: OwnerCheckHandling {
         hidden.formIntersection(waiting.map(\.id))
         let hasArrival = waiting.contains { !previousIDs.contains($0.id) }
 
-        if let shown = question, shown.kind == .run, shown.id == cardSnapshot?.interruptedRun,
-           let next = waiting.first(where: { $0.card?.priority == true && !hidden.contains($0.id) }) {
-            show(next)
-            return
+        unseenTargets.formIntersection(waiting.map(\.id))
+        let interruption = Interruption(
+            run: cardSnapshot?.interruptedRun, generation: cardSnapshot?.interruption
+        )
+        if interruption != handledInterruption {
+            handledInterruption = interruption
+            if let shown = question, shown.kind == .run, shown.id == interruption.run,
+               shown.id != ownerChoice, !isSending, !tray.hasOwnerAnswer,
+               let next = waiting.first(where: { $0.card?.priority == true && !hidden.contains($0.id) }) {
+                show(next)
+                return
+            }
         }
         if let attempt = displayedAttempt, tray.update(attempt) {
             releaseTouch(nil)
@@ -564,6 +614,8 @@ public final class QuestionsModel: OwnerCheckHandling {
         hold?.cancel()
         hold = nil
         self.question = question
+        if question == nil { hasSeenCheck = false }
+        if question?.id != ownerChoice { ownerChoice = nil }
         message = nil
         panelShown = false
         autoStarted = false
@@ -605,4 +657,9 @@ public final class QuestionsModel: OwnerCheckHandling {
             try? await core.ownerCheckFinish(check.checkID, outcome: .cancelled)
         }
     }
+}
+
+private struct Interruption: Equatable {
+    var run: UInt64?
+    var generation: UInt64?
 }

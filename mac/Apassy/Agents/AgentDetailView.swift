@@ -4,6 +4,7 @@ import SwiftUI
 
 struct AgentDetailView: View {
     let detail: AgentDetails
+    let exceptionEditor: ItemEditModel
     let remove: () -> Void
     @Environment(AppRouter.self) private var router: AppRouter?
     @State private var copied = false
@@ -38,14 +39,29 @@ struct AgentDetailView: View {
                 if detail.exceptions.isEmpty {
                     Text("No exceptions.").foregroundStyle(.secondary)
                 } else {
-                    ForEach(Array(detail.exceptions.enumerated()), id: \.offset) { _, exception in
-                        LabeledContent(exception.credential, value: ruleName(exception.rule))
+                    ForEach(detail.exceptions) { exception in
+                        LabeledContent {
+                            Button("Remove") {
+                                Task { await exceptionEditor.removeException(agent: detail.id, exception: exception) }
+                            }
+                            .accessibilityLabel("Remove exception for \(exception.credential)")
+                            .disabled(exception.rule == .unknown || exceptionEditor.isWorking)
+                            .fixedSize()
+                        } label: {
+                            Text(exception.credential)
+                            Text(ruleName(exception.rule))
+                        }
                     }
                 }
             } header: {
                 Text("Exceptions")
             } footer: {
                 Text("An exception is stronger than an answer in a project.")
+            }
+            if let check = exceptionEditor.ownerCheck {
+                Section { ItemOwnerCheck(check: check, model: exceptionEditor) }
+            } else if case .failed(let message) = exceptionEditor.status {
+                Text(message).foregroundStyle(Color.warningText)
             }
             Section("Projects") {
                 if detail.projects.isEmpty {
@@ -67,6 +83,7 @@ struct AgentDetailView: View {
             }
         }
         .formStyle(.grouped)
+        .onDisappear { exceptionEditor.deselect() }
         .onChange(of: detail) { old, new in
             guard new.id == old.id else {
                 copied = false
@@ -184,6 +201,7 @@ struct AgentDetailView: View {
         switch rule {
         case .never: "Never"
         case .alwaysAsk: "Always ask"
+        case .only: "Listed credential"
         case .unknown: "Rule unavailable"
         }
     }

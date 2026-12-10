@@ -21,7 +21,10 @@
           }
         ],
         "clipboard": true,
-        "clipboard_note": null
+        "clipboard_note": null,
+        "always_ask": false,
+        "answers": [],
+        "review": null
       }
     }
   },

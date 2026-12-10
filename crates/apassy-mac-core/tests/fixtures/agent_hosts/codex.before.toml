@@ -1,0 +1,4 @@
+# Keep this comment.
+model = "fixture"
+[mcp_servers.other]
+command = "other-mcp" # Keep this comment too.

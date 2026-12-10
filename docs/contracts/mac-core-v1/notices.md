@@ -28,5 +28,6 @@ and display text as an entry in the list does not get a new entry.
 `kind` is `info` or `warning`. A malformed request returns `invalid_input`.
 The `notices` topic tells the app to read the list again. A post, dismissal, or
 clear sends the topic only when it changes the list. Rust does not set a timer.
-The Mac window dismisses the visible Info after ten seconds as the key window.
+The Mac app dismisses an Info notice after it shows for ten seconds in the visible
+key window. The timer pauses when the window loses focus or another notice shows.
 The owner can dismiss either kind. Neither operation needs an owner check.
