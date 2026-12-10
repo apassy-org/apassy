@@ -499,7 +499,7 @@ impl Host {
         self.connect.tidy();
         if let Follow::Read(ticket) = self
             .connect
-            .follow(self.session.epoch().or_else(|| self.connect.start_epoch()))
+            .follow(self.sync_epoch().or_else(|| self.connect.start_epoch()))
         {
             let connect = self.connect_session();
             // The account session applies the result itself, including its epoch check.
@@ -554,6 +554,7 @@ impl Host {
     }
 
     pub(crate) fn lock_ending_runs(&mut self, reason: &str) -> ModelResult<()> {
+        self.end_lock_push();
         self.cards.set_epoch(None);
         let approvals = self.approvals();
         let result = self.session.lock_ending_runs(approvals.as_deref(), reason);
@@ -602,12 +603,11 @@ impl Host {
         self.sync.feed.as_mut()
     }
 
-    /// Use the short share refresh interval while a native owner window is visible.
+    /// Use the short share refresh interval while a native owner window is visible. No
+    /// snapshot changes, so no topic is sent; the next poll reads the new schedule.
     pub fn set_owner_window_visible(&mut self, visible: bool) {
-        if let Some(feed) = &mut self.sync.feed
-            && feed.set_visible(visible)
-        {
-            (self.waker)(Topic::Connect);
+        if let Some(feed) = &mut self.sync.feed {
+            feed.set_visible(visible);
         }
     }
 
