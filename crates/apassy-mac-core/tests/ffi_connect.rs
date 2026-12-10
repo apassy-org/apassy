@@ -451,14 +451,43 @@ fn a_slow_account_request_leaves_session_reads_available() {
     let core = home.open(&service);
     core.vault();
     core.state("open");
+    let reads_answer_fast = || {
+        for op in ["session", "account"] {
+            let now = Instant::now();
+            core.ok(json!({"op":op}));
+            assert!(
+                now.elapsed() < Duration::from_millis(200),
+                "{op} waited for Connect"
+            );
+        }
+    };
 
+    // A refresh of the account waits at Connect.
     let count = service.count("GET /v1/account");
-    service.slow_next_answers("GET /v1/account", 1, Duration::from_millis(500));
+    service.slow_next_answers("GET /v1/account", 2, Duration::from_secs(3));
     core.ok(json!({"op":"account_refresh"}));
     wait_until(|| service.count("GET /v1/account") > count);
-    let now = Instant::now();
-    assert_eq!(core.ok(json!({"op":"session"}))["state"], "unlocked");
-    assert!(now.elapsed() < Duration::from_millis(200));
+    reads_answer_fast();
+    thread::sleep(Duration::from_millis(500));
+    reads_answer_fast();
+
+    // A new recovery code waits at Connect after the approved owner check.
+    let count = service.count("POST /v1/account/recovery");
+    service.slow_next_answers("POST /v1/account/recovery", 1, Duration::from_secs(3));
+    // The held refresh ends first; until then the desk answers busy.
+    let attempt = loop {
+        let reply = core.call(json!({"op":"account_new_code"}));
+        if reply["ok"] == true {
+            break reply["result"]["attempt"].as_u64().unwrap();
+        }
+        assert_eq!(reply["error"]["code"], "busy");
+        thread::sleep(Duration::from_millis(50));
+    };
+    core.pass(attempt);
+    wait_until(|| service.count("POST /v1/account/recovery") > count);
+    reads_answer_fast();
+    core.flow(attempt, "show_code");
+    core.cancel(attempt);
 }
 
 fn candidate(core: &Core, service: &FakeConnect, other: &Home) -> (u64, JoinRequest) {
@@ -663,7 +692,11 @@ fn refusal_matrix(refusal: Refusal) {
                 core.flow(attempt, "failed");
             }
             Refusal::Expired => {
-                core.flow(attempt, "failed");
+                assert_eq!(
+                    core.flow(attempt, "failed")["error"]["code"],
+                    "expired",
+                    "{case:?}"
+                );
                 assert_eq!(core.answer(&check, "passed", None)["ok"], false);
             }
             Refusal::Locked => {
@@ -946,7 +979,7 @@ fn an_unreachable_service_keeps_the_last_known_account() {
     let open = core.state("open");
     let checked = open["checked_at"].clone();
 
-    service.answer_route_error("GET /v1/account", 503, "offline");
+    service.answer_route_error("GET /v1/account", 502, "offline");
     core.ok(json!({"op":"account_refresh"}));
     let unreachable = core.state("unreachable");
     assert_eq!(unreachable["account_id"], account_id);
@@ -1088,4 +1121,65 @@ fn the_feed_follows_each_account_change_without_a_restart() {
         core.flow(attempt, "show_code");
         core.cancel(attempt);
     });
+}
+
+#[test]
+fn a_delete_that_connect_did_not_take_keeps_the_account_open() {
+    let service = FakeConnect::start();
+    let home = Home::new();
+    let (account, _) = home.create(&service);
+    let account_id = account.state().account_id.clone();
+    let core = home.open(&service);
+    core.vault();
+    core.state("open");
+
+    // A 502 is not tried again.
+    service.answer_route_error("DELETE /v1/account", 502, "bad_gateway");
+    let attempt = core.start(json!({"op":"account_delete"}));
+    core.pass(attempt);
+    let failed = core.flow(attempt, "failed");
+    assert_eq!(failed["error"]["code"], "network");
+    assert_eq!(
+        failed["error"]["text"],
+        "Apassy Connect cannot be reached. Try again later."
+    );
+    let open = core.state("open");
+    assert_eq!(open["account_id"], account_id);
+    assert!(home.store.memory.has_key() && home.file().exists());
+
+    service.clear_route_errors();
+    let attempt = core.start(json!({"op":"account_delete"}));
+    core.pass(attempt);
+    core.flow(attempt, "done");
+    core.state("none");
+    assert!(!home.store.memory.has_key() && !home.file().exists());
+}
+
+#[test]
+fn sign_out_without_a_device_list_says_that_connect_cannot_be_reached() {
+    let service = FakeConnect::start();
+    let home = Home::new();
+    home.create(&service);
+    // Offline since the start: the desk never read the device list.
+    service.answer_route_error("GET /v1/account", 502, "bad_gateway");
+    let core = home.open(&service);
+    core.vault();
+    core.state("unreachable");
+    let file = std::fs::read(home.file()).unwrap();
+
+    let attempt = core.start(json!({"op":"account_sign_out"}));
+    let failed = core.flow(attempt, "failed");
+    assert_eq!(failed["error"]["code"], "network");
+    assert!(
+        failed["error"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("This Mac is still signed in.")
+    );
+    assert!(
+        core.checks.try_recv().is_err(),
+        "no owner check without a device list"
+    );
+    assert!(home.store.memory.has_key());
+    assert!(std::fs::read(home.file()).unwrap() == file);
 }
