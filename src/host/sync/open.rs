@@ -1483,7 +1483,7 @@ impl Worker {
         }
         .map_err(|error| {
             let code = match error {
-                OwnerAuthError::Cancelled => "cancelled",
+                OwnerAuthError::Cancelled | OwnerAuthError::TouchIdCancelled => "cancelled",
                 OwnerAuthError::SessionChanged => "changed",
                 _ => "owner_check_failed",
             };
