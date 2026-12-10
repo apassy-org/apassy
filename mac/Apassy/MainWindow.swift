@@ -76,6 +76,7 @@ struct MainWindow: View {
                 .interactiveDismissDisabled()
         }
         .modifier(SharingSheets(session: model))
+        .modifier(AgentSetupPresentation())
         .alert("Apassy", isPresented: showError) {
             Button("Dismiss", role: .cancel) { model.clearError() }
         } message: {

@@ -227,3 +227,87 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     }
     try #require(condition())
 }
+
+@MainActor
+@Test func answersTightenWithoutACheckAndAlwaysAskNeedsACheckToTurnOff() async throws {
+    let core = MacCore(transport: FakeTransport(state: .unlocked))
+    let model = ItemEditModel(core: core)
+    model.start()
+    defer { model.stop() }
+    await model.select(id: 12, revision: 3)
+
+    let answer = try #require(model.actions?.answers.first)
+    await model.removeAnswer(id: 12, revision: 3, answer: answer.id)
+    #expect(model.actions?.answers.contains(answer) == false)
+    #expect(model.ownerCheck == nil)
+
+    await model.setAlwaysAsk(id: 12, revision: 3, on: true)
+    #expect(model.actions?.alwaysAsk == true)
+    #expect(model.ownerCheck == nil)
+    await model.setAlwaysAsk(id: 12, revision: 3, on: false)
+    let check = try await waitForCheck(model)
+    #expect(model.actions?.alwaysAsk == true)
+    await model.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: check.checkID)
+    #expect(model.actions?.alwaysAsk == false)
+}
+
+@MainActor
+@Test func reviewListChangesOnlyAfterConfirmation() async throws {
+    let transport = FakeTransport(state: .unlocked)
+    let core = MacCore(transport: transport)
+    let review = ReviewModel(core: core)
+    let model = ItemEditModel(core: core)
+    model.start()
+    defer { model.stop(); review.stop() }
+    await review.receive(CoreEvent(topics: ["session"]))?.value
+    #expect(review.items.map(\.id) == [13])
+    #expect(review.items.map(\.name) == ["Stripe live"])
+    await model.select(id: 13, revision: 3)
+    let settings = try #require(model.actions?.review)
+    #expect(settings.connector == "https://api.stripe.com")
+    await model.confirmReview(id: 13, revision: 3, digest: "old-digest")
+    guard case .failed = model.status else { Issue.record("Expected a conflict"); return }
+    #expect(model.actions?.review?.digest == settings.digest)
+    await model.confirmReview(id: 13, revision: 3, digest: settings.digest)
+    let check = try await waitForCheck(model)
+    #expect(review.count == 1)
+    await model.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: check.checkID)
+    await review.receive(CoreEvent(topics: ["review"]))?.value
+    #expect(model.actions?.review == nil)
+    #expect(review.count == 0)
+}
+
+
+@MainActor
+@Test func reviewListReloadsOnSyncAndClearsOnLockAndVaultChange() async throws {
+    let transport = FakeTransport(state: .unlocked)
+    let core = MacCore(transport: transport)
+    let review = ReviewModel(core: core)
+    defer { review.stop() }
+
+    await review.refresh()?.value
+    #expect(review.items.map(\.id) == [13])
+    await transport.register(op: "review_items") { fake, _ in
+        if fake.session.vault?.path == "/fake/Personal.apassy", fake.session.state == .unlocked {
+            return try fake.success(ReviewItems(items: [ReviewItem(id: 101, name: "Synced key")]))
+        }
+        return try fake.success(ReviewItems(items: []))
+    }
+    await review.receive(CoreEvent(topics: ["sync"]))?.value
+    #expect(review.items.map(\.name) == ["Synced key"])
+
+    _ = try await core.lock()
+    let locked = review.receive(CoreEvent(topics: ["session"]))
+    #expect(review.items.isEmpty)
+    await locked?.value
+    #expect(review.items.isEmpty)
+    _ = try await core.unlock(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase))
+    await review.refresh()?.value
+    #expect(review.items.map(\.id) == [101])
+    _ = try await core.vaultOpen(path: "/fake/Family.apassy")
+    _ = try await core.unlock(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase))
+    let changed = review.receive(CoreEvent(topics: ["session"]))
+    #expect(review.items.isEmpty)
+    await changed?.value
+    #expect(review.items.isEmpty)
+}

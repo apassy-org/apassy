@@ -61,12 +61,12 @@ struct ItemActions: View, AppDomain {
                !actions.copyable.isEmpty || !actions.codes.isEmpty, let note = actions.clipboardNote {
                 Text(note).font(.callout).foregroundStyle(.secondary)
             }
-            if presentation?.sheet != .edit, let check = model.ownerCheck,
+            if presentation?.sheet != .edit, !model.isConfirmingReview, let check = model.ownerCheck,
                check.item.flatMap(Int64.init(exactly:)) == item.id {
                 Section {
                     ItemOwnerCheck(check: check, model: model)
                 }
-            } else if case .failed(let message) = model.status {
+            } else if case .failed(let message) = model.status, model.reviewMessage == nil || model.actions?.review == nil {
                 Text(message).foregroundStyle(Color.warningText)
             } else if case .done(let attempt) = model.status, attempt.id == item.id,
                       attempt.outcome == .copied {

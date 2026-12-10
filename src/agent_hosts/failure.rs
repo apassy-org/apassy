@@ -49,6 +49,7 @@ pub fn failure_message(code: &[u8]) -> &'static str {
         b"config_invalid" => {
             "The host configuration is not valid. Correct it in Advanced setup, then try again."
         }
+        b"config_changed" => "The host file changed during setup. Try again.",
         b"config_conflict" => {
             "The host has different Apassy settings. Check the existing server in Advanced setup before you try again."
         }
