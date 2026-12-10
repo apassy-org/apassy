@@ -197,6 +197,11 @@ DMG="$OUT/$IMAGE_NAME"
 [[ "$MIN_MACOS" =~ ^[0-9.]+$ ]] || fail "unexpected LSMinimumSystemVersion: $MIN_MACOS"
 COMMIT="$(git rev-parse HEAD)"
 BUILD="${COMMIT:0:7}"
+# latest.json names this commit, and an installed app refuses an update whose app names
+# another build (src/host/update/pipeline.rs). Package only an app of this checkout.
+APP_COMMIT="$(plutil -extract ApassyBuildCommit raw -o - "$APP/Contents/Info.plist" 2>/dev/null || true)"
+[ -z "$APP_COMMIT" ] || [ "$APP_COMMIT" = "$COMMIT" ] \
+  || fail "the app is build $APP_COMMIT, but the checkout is $COMMIT. Run scripts/build-app.sh again."
 echo "Version: $VERSION, build $BUILD"
 
 NOTARY=()

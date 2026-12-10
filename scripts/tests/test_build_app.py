@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import tempfile
 import unittest
@@ -34,6 +35,25 @@ class BuildAppTests(unittest.TestCase):
                 result = self.run_selector(ui)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("this script runs on macOS only", result.stderr)
+
+    def test_swiftui_release_keeps_the_name_and_identity_of_the_released_app(self):
+        # Xcode names its product "Apassy Next.app". The release copies only its
+        # executable into Apassy.app with the Info.plist of the egui releases.
+        script = SCRIPT.read_text()
+        for line in (
+            'APP="$STAGE/Apassy.app"',
+            'fill_plist packaging/Info.plist "$APP/Contents/Info.plist"',
+            'cp "$MAIN_EXE_SOURCE" "$APP/Contents/MacOS/apassy"',
+            'Set :LSMinimumSystemVersion 26.0',
+            'Add :ApassyMacUI string swiftui',
+        ):
+            self.assertIn(line, script)
+        with (SCRIPT.parents[1] / "packaging/Info.plist").open("rb") as stream:
+            info = plistlib.load(stream)
+        self.assertEqual(info["CFBundleIdentifier"], "com.wydrox.apassy")
+        self.assertEqual(info["CFBundleExecutable"], "apassy")
+        self.assertEqual(info["CFBundleName"], "Apassy")
+        self.assertEqual(info["CFBundleDisplayName"], "Apassy")
 
     def test_rejects_other_values_before_checking_the_host(self):
         for ui in ("", "SwiftUI", "unknown"):
