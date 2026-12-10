@@ -243,6 +243,8 @@ struct AccountFlowSheet: View {
                 let word = AccountText.plain(words[index])
                 Text(numbered ? "\(index + 1). \(word)" : word)
                     .font(.system(.body, design: .monospaced))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                     .padding(.vertical, DS.s1)
                     .padding(.horizontal, DS.s2)
                     .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
@@ -375,6 +377,9 @@ struct AccountFlowSheet: View {
             }
         } else if model.errorCode != nil {
             if model.errorCode == "invalid_url", checkout {
+                closeButton("Close")
+            } else if sheet == .delete, ["conflict", "group_not_empty"].contains(model.errorCode ?? "") {
+                // Trying again cannot help while other people use the account.
                 closeButton("Close")
             } else {
                 PrimaryButton(title: "Try Again") {
