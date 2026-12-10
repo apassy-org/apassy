@@ -2,7 +2,7 @@ import Foundation
 
 public enum AccountAction: Equatable, Sendable {
     case unlock, signIn, refresh, forget, forgetOld
-    case choosePlan, reopenPayment, manageBilling, newCode, acknowledgeCode, syncAgain
+    case choosePlan, reopenPayment, checkAgain, manageBilling, newCode, acknowledgeCode, syncAgain
 
     public var title: String {
         switch self {
@@ -13,6 +13,7 @@ public enum AccountAction: Equatable, Sendable {
         case .forgetOld: "Forget and Add Again…"
         case .choosePlan: "Choose a Plan…"
         case .reopenPayment: "Open the Page Again"
+        case .checkAgain: "Check Again"
         case .manageBilling: "Manage Billing…"
         case .newCode: "Make a New Code…"
         case .acknowledgeCode: "I Know"
@@ -81,7 +82,8 @@ public extension AccountPlan {
         let date = until.map { Date(timeIntervalSince1970: Double($0)).formatted(.dateTime.day().month(.wide)) }
         switch status {
         case "none": return .init(text: "Choose a plan to sync through Apassy Connect.", action: canBuy ? .choosePlan : nil)
-        case "pending": return .init(text: "Waiting for the payment.", action: .reopenPayment)
+        // The page can be opened again only from a known checkout flow (see ConnectModel.notice(for:)).
+        case "pending": return .init(text: "Waiting for the payment.", action: .checkAgain)
         case "active", "trialing":
             return .init(text: status == "active" ? "Active" : "Trial",
                          instruction: text.map { AccountText.plain($0) }, action: canManage ? .manageBilling : nil)

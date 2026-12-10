@@ -20,6 +20,9 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     public private(set) var errorCode: String?
     public private(set) var recoveryCopies: UInt64 = 0
     public private(set) var joinWords: [String] = []
+    /// A checkout that waits for the payment while no sheet shows it. It never holds the sheet's attempt,
+    /// so other account actions stay possible: they ask the owner to close it first.
+    public private(set) var paymentFlow: AccountFlow?
 
     public var devices: [AccountDevice] { snapshot?.devices ?? [] }
     public var deviceFlow: AccountFlow? { isDeviceFlowActive ? flow : finishedDeviceFlow }
@@ -46,7 +49,19 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     @ObservationIgnored private var deviceStartID: UUID?
     @ObservationIgnored private var paneWasClosed = false
     @ObservationIgnored private var isLocking = false
+    @ObservationIgnored private weak var session: SessionModel?
+    @ObservationIgnored private var sessionRead = 0
+    @ObservationIgnored private var sessionKnown = false
+    @ObservationIgnored private var vaultPath: String?
     public private(set) var isForgettingOldAccount = false
+
+    /// The open sheet must first ask to close the waiting payment, because the core runs one account flow at a time.
+    public var paymentBlocksSheet: Bool {
+        sheet != nil && paymentFlow != nil && attempt == nil && !isStarting
+    }
+
+    /// From the click on Lock until the reply, nothing new starts and no secret leaves.
+    private var locking: Bool { isLocking || session?.isLocking == true }
 
     public init(core: MacCore, openURL: @escaping (URL) -> Void = { _ in }, now: @escaping () -> Date = { .now }) {
         self.core = core
@@ -65,7 +80,24 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
                 }
             }
         }
-        receive(CoreEvent(topics: ["connect"]))
+        receive(CoreEvent(topics: ["connect", "session"]))
+    }
+
+    /// Follow the Lock click of the app session in the model itself, so a late reply is dropped
+    /// even before the views see the change.
+    public func follow(_ session: SessionModel) {
+        self.session = session
+        observeLocking()
+    }
+
+    private func observeLocking() {
+        guard let session else { return }
+        let locking = withObservationTracking {
+            session.isLocking
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.observeLocking() }
+        }
+        setLocking(locking)
     }
 
     public func stop() {
@@ -79,10 +111,30 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     public func receive(_ event: CoreEvent) -> Task<Void, Never>? {
         let sessionChanged = event.topics.contains("session")
         guard sessionChanged || event.topics.contains("connect") else { return nil }
-        // A lock and unlock can arrive in one batch. Retire the old attempt
-        // before a new read or a late secret reply can replace the sheet.
-        if sessionChanged { retireForLock() }
-        return eventReload.schedule(event) { [weak self] _ in await self?.reload() }
+        return eventReload.schedule(event) { [weak self] event in await self?.reload(after: event) }
+    }
+
+    private func reload(after event: CoreEvent) async {
+        if event.topics.contains("session") { await checkSession() }
+        guard !Task.isCancelled else { return }
+        await reload()
+    }
+
+    /// The core sends `session` also for settings that do not lock (Touch ID, passphrase, show the window).
+    /// Only a lock, a closed vault or another vault ends the account sheets. A lock and unlock in one batch
+    /// ends them through the next snapshot: the core ends the flow, and `apply(nil)` closes the sheet.
+    private func checkSession() async {
+        sessionRead += 1
+        let request = sessionRead
+        guard let current = try? await core.session() else {
+            if request == sessionRead { retireForLock() }
+            return
+        }
+        guard request == sessionRead else { return }
+        let path = current.state == .unlocked ? current.vault?.path : nil
+        if current.state != .unlocked || (sessionKnown && path != vaultPath) { retireForLock() }
+        sessionKnown = true
+        vaultPath = path
     }
 
     public func setLocking(_ locking: Bool) {
@@ -113,7 +165,12 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     }
 
     public func show(_ sheet: AccountSheet) {
-        guard !isLocking, self.sheet == nil, !isStarting, attempt == nil else { return }
+        guard !locking, self.sheet == nil, !isStarting else { return }
+        if attempt != nil {
+            // A join continues in the background. Show it instead of a button that does nothing.
+            if isVisible, flow?.kind == "join" { self.sheet = .join }
+            return
+        }
         clearFeedback()
         self.sheet = sheet
     }
@@ -186,14 +243,10 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
 
     /// Open the waiting payment page again. A new checkout starts only after the
     /// page expired or the attempt failed: two open pages can mean two payments.
+    /// Without a known page nothing starts here; the Plan row offers Check Again.
     public func reopenPayment() async {
-        guard isVisible, !isLocking else { return }
-        guard let flow, flow.kind == "checkout" else {
-            // No payment of this session waits here. The owner chooses the plan again.
-            show(.plans)
-            await choosePlan()
-            return
-        }
+        guard isVisible, !locking else { return }
+        guard let flow = paymentFlow ?? (self.flow?.kind == "checkout" ? self.flow : nil) else { return }
         if ["waiting", "open_url"].contains(flow.step) {
             if let url = usableURL(flow) {
                 openURL(url)
@@ -203,7 +256,12 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
                 errorCode = "invalid_url"
                 return
             }
-            closeSheet(cancel: false)
+            if paymentFlow?.attempt == flow.attempt {
+                paymentFlow = nil
+                retired.insert(flow.attempt)
+            } else {
+                closeSheet(cancel: false)
+            }
             await cancelAttempt(flow.attempt)
             guard isVisible, sheet == nil else { return }
             show(.plans)
@@ -217,6 +275,28 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         }
         if let checkoutOffer { await checkout(checkoutOffer) }
         else { await choosePlan() }
+    }
+
+    /// End the waiting payment after the owner confirmed it. The payment page in the browser is not changed;
+    /// the plan still appears if the owner pays there.
+    public func endPayment() async {
+        guard let payment = paymentFlow, !locking else { return }
+        paymentFlow = nil
+        retired.insert(payment.attempt)
+        await cancelAttempt(payment.attempt)
+    }
+
+    /// The Plan row action. "Open the Page Again" only when the waiting page is known.
+    public func notice(for plan: AccountPlan) -> AccountNotice? {
+        if paymentFlow?.url != nil, ["none", "pending", "read_only"].contains(plan.status) {
+            return .init(text: "Waiting for the payment.", action: .reopenPayment)
+        }
+        return plan.notice
+    }
+
+    /// The owner went to sync the vaults again; the line is not shown again.
+    public func acknowledgeSyncAgain() {
+        recoveryCopies = 0
     }
 
     public func signIn() async { await perform(.init(op: "account_sign_in")) }
@@ -258,12 +338,12 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     }
 
     public func secret(_ id: UInt64, kind: AccountSecretKind) async throws -> SecretReply {
-        guard !isLocking, let flow, flow.attempt == id, flow.step == "show_code",
+        guard !locking, let flow, flow.attempt == id, flow.step == "show_code",
               kind == .linkCode ? flow.kind == "link" : sheet != nil && flow.kind != "link",
               secretReads.insert(id).inserted else { throw CoreError.cancelled }
         let before = generation
         let reply = try await core.accountSecret(id, kind: kind)
-        guard generation == before, self.flow?.attempt == id, self.flow?.step == "show_code",
+        guard !locking, generation == before, self.flow?.attempt == id, self.flow?.step == "show_code",
               !Task.isCancelled else { throw CoreError.cancelled }
         return reply
     }
@@ -308,7 +388,20 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         guard self.sheet == sheet, !isStarting else { return }
         do { _ = try await begin(request, expectedSheet: sheet, code: code) }
         catch CoreError.cancelled {}
-        catch { errorCode = (error as? AccountSyncError)?.code ?? "unavailable" }
+        catch { errorCode = Self.code(for: error) }
+    }
+
+    /// The wire code of the core, or a local code. A local failure never reads as "cannot be reached".
+    static func code(for error: any Error) -> String {
+        if let error = error as? AccountSyncError { return error.code }
+        switch error {
+        case CoreError.busy: return "busy"
+        case CoreError.changed: return "changed"
+        case CoreError.invalidInput: return "invalid_input"
+        case CoreError.locked, CoreError.noVault: return "locked"
+        case CoreError.unavailable: return "unavailable"
+        default: return "internal"
+        }
     }
 
     private func beginDevice(_ request: AccountRequest) async throws -> UInt64 {
@@ -339,7 +432,9 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     private func begin(
         _ request: AccountRequest, expectedSheet: AccountSheet?, code: AccountCodeInput? = nil
     ) async throws -> UInt64 {
-        guard !isLocking, !isStarting, sheet == expectedSheet else { throw CoreError.busy }
+        guard !locking, !isStarting, sheet == expectedSheet else { throw CoreError.busy }
+        // The core runs one account flow at a time. The owner closes the waiting payment first.
+        guard paymentFlow == nil else { throw AccountSyncError(code: "payment_open", text: "") }
         if let attempt {
             guard let flow, ["choose", "done", "failed"].contains(flow.step) else { throw CoreError.busy }
             retired.insert(attempt)
@@ -381,7 +476,7 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     }
 
     private func perform(_ request: AccountRequest) async {
-        guard !isStarting else { return }
+        guard !locking, !isStarting else { return }
         let before = generation
         clearFeedback()
         do {
@@ -390,7 +485,7 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         } catch CoreError.cancelled {
         } catch {
             guard generation == before else { return }
-            errorCode = (error as? AccountSyncError)?.code ?? "unavailable"
+            errorCode = Self.code(for: error)
         }
     }
 
@@ -402,14 +497,21 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     private func apply(_ next: AccountFlow?) {
         guard !isStarting else { return }
         guard let next else {
+            paymentFlow = nil
             if flow != nil { closeSheet(cancel: false) }
             return
         }
         guard !retired.contains(next.attempt) else { return }
+        if next.kind == "checkout", attempt != next.attempt {
+            // A payment that no sheet shows (closed sheet, restart). It does not take the attempt.
+            paymentFlow = ["waiting", "open_url"].contains(next.step) ? next : nil
+            return
+        }
+        paymentFlow = nil
         if let attempt {
             guard next.attempt == attempt, next.kind == attemptKind else { return }
         } else {
-            let resumable = ["join", "checkout"].contains(next.kind)
+            let resumable = next.kind == "join"
             let checksMatch = next.step == "owner_check" && pendingCheck?.attempt == next.attempt && !paneWasClosed
             guard resumable || checksMatch else { return }
             attempt = next.attempt
@@ -447,12 +549,9 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     }
 
     private func presentResumableFlow() {
-        guard !isLocking, isVisible, sheet == nil, let flow else { return }
+        guard !locking, isVisible, sheet == nil, let flow else { return }
         switch flow.kind {
         case "join": sheet = .join
-        case "checkout":
-            // Keep a background payment in the Plan row until the owner opens it.
-            break
         default:
             if pendingCheck?.attempt == flow.attempt { sheet = AccountSheet(rawValue: flow.kind) }
         }
@@ -477,8 +576,10 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         if preserveJoin, enteringJoin || flow?.kind == "join" {
             if flow?.step != "done", flow?.step != "failed" { return }
         }
-        if preserveCheckout, flow?.kind == "checkout",
-           let flow, ["waiting", "open_url"].contains(flow.step) { return }
+        // A waiting payment moves to the Plan row. Its attempt stays alive, and the sheet's place is free.
+        let keepPayment = preserveCheckout && flow?.kind == "checkout" &&
+            ["waiting", "open_url"].contains(flow?.step ?? "")
+        if keepPayment { paymentFlow = flow }
         generation += 1
         isStarting = false
         enteringJoin = false
@@ -492,6 +593,7 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         joinWords = []
         pendingCheck = nil
         setCheck(nil)
+        if keepPayment { return }
         if let current { retired.insert(current) }
         if cancel {
             Task { [weak self, core] in
@@ -533,7 +635,7 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     }
 
     private func finish(_ id: String, outcome: OwnerCheckOutcome, passphrase: VaultPassphrase? = nil) async {
-        guard ownerCheck?.checkID == id, !isSending else { return }
+        guard !locking, ownerCheck?.checkID == id, !isSending else { return }
         touchLease?.invalidate()
         touchLease = nil
         isSending = true

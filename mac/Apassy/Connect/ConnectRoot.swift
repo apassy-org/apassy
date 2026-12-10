@@ -34,6 +34,7 @@ struct ConnectRoot: View, AppDomain {
             if !simulated { NSWorkspace.shared.open(url) }
         })
         self.model = model
+        model.follow(context.session)
         model.start()
     }
 
@@ -106,7 +107,13 @@ struct AccountPane: View {
                                     instruction: "Try again.", action: .refresh))
                 }
             } else {
-                Section { ProgressView("Opening your account…").controlSize(.small) }
+                Section {
+                    HStack(spacing: DS.s2) {
+                        ProgressView().controlSize(.small)
+                        Text("Opening your account…").foregroundStyle(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
             }
         }
         .formStyle(.grouped)
@@ -153,8 +160,11 @@ struct AccountPane: View {
             }
             if let checked = snapshot.checkedAt {
                 let date = Date(timeIntervalSince1970: Double(checked))
-                Text("Checked \(date.formatted(.relative(presentation: .named)))")
-                    .foregroundStyle(.secondary)
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    Text("Checked \(date.formatted(.relative(presentation: .named, unitsStyle: .wide)))")
+                        .foregroundStyle(.secondary)
+                        .id(context.date)
+                }
             }
             if let group = snapshot.group {
                 Text(AccountText.plain(group)).foregroundStyle(.secondary)
@@ -174,7 +184,7 @@ struct AccountPane: View {
             Section("Plan") {
                 if let plan = snapshot.plan {
                     if plan.status != "none" { Text(AccountText.plain(plan.name)) }
-                    if let notice = plan.notice { noticeRow(notice) }
+                    if let notice = model.notice(for: plan) { noticeRow(notice) }
                 } else {
                     noticeRow(.init(text: "Choose a plan to sync through Apassy Connect.", action: .choosePlan))
                 }
@@ -194,7 +204,7 @@ struct AccountPane: View {
                 } label: {
                     Text("Delete this account")
                     if snapshot.sharedVaults > 0 {
-                        Text("This vault is shared. You cannot change this here yet.")
+                        Text("Other people use a vault of this account. Remove the other people first.")
                     }
                 }
             }
@@ -245,12 +255,15 @@ struct AccountPane: View {
                 show(.plans)
                 Task { await model.choosePlan() }
             case .reopenPayment: Task { await model.reopenPayment() }
+            case .checkAgain: Task { await model.refresh() }
             case .manageBilling:
                 show(.portal)
                 Task { await model.manageBilling() }
             case .newCode: show(.newCode)
             case .acknowledgeCode: Task { await model.acknowledgeCode() }
-            case .syncAgain: syncAgain()
+            case .syncAgain:
+                model.acknowledgeSyncAgain()
+                syncAgain()
             }
         }
     }
